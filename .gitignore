@@ -1,0 +1,14 @@
+# Verilator / build outputs
+build/
+obj_dir/
+*.o
+*.d
+*.a
+*.so
+*.vcd
+*.fst
+*.mem
+
+# Editor / OS noise
+.DS_Store
+*.swp

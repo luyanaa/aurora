@@ -1,0 +1,273 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// SX-RV sequencer: the coprocessor end of CVA6's CV-X-IF, and the whole reason the
+// scalar core stays single-issue.
+//
+//   CVA6 issue stage  --1 instruction/cycle-->  [ sequencer ]  --2/cycle-->  6 units
+//                                                  |  RAT 32 -> 192
+//                                                  |  16-entry VIQ
+//                                                  |  result / fault / commit
+//
+// Contract with CVA6 (wiring table in reports/09):
+//   * X_ISSUE_REGISTER_SPLIT = 0, i.e. issue and register transactions are synchronous;
+//     rs1/rs2 are captured on the accept cycle.
+//   * issue_ready never rises when a physical register cannot be allocated, so the
+//     scalar pipeline stalls instead of dropping an instruction.
+//   * issue-as-commit: a non-writing operation frees its CVA6 scoreboard slot as soon
+//     as its unit completes (the overlay releases it); a writing operation holds until
+//     its result is delivered, so scalar writes stay in program order.
+//   * kill_valid_i is a conservative full flush: CV-X-IF ids are allocated in issue
+//     order, so killing id X implies dropping X and everything younger.
+
+`ifndef SXRV_SEQUENCER_SV
+`define SXRV_SEQUENCER_SV
+
+module sxrv_sequencer #(
+    parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
+    parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU
+) (
+    input  logic                        clk_i,
+    input  logic                        rst_ni,
+    // ---------------------------------------------------------------- CV-X-IF issue
+    input  logic                        issue_valid_i,
+    output logic                        issue_ready_o,
+    input  logic [31:0]                 issue_instr_i,
+    input  logic [sxrv_pkg::ID_W-1:0]   issue_id_i,
+    output logic                        issue_accept_o,   // -> x_issue_resp.accept
+    input  logic [63:0]                 issue_rs1_i,
+    input  logic [63:0]                 issue_rs2_i,
+    input  logic                        issue_rs_valid_i,
+    // Vector state sideband, captured with the instruction.
+    input  logic [63:0]                 vl_i,
+    input  logic [63:0]                 vtype_i,
+    input  logic                        vl_valid_i,
+    // ---------------------------------------------------------------- kill / flush
+    input  logic                        kill_valid_i,
+    input  logic [sxrv_pkg::ID_W-1:0]   kill_id_i,
+    input  logic                        flush_i,
+    // ---------------------------------------------------------------- result
+    output logic                        result_valid_o,
+    input  logic                        result_ready_i,
+    output logic [sxrv_pkg::ID_W-1:0]   result_id_o,
+    output logic [63:0]                 result_data_o,
+    output logic [4:0]                  result_rd_o,
+    output logic                        result_we_o,
+    // Precise fault, surfaced one cycle before the retire that would commit it.
+    output logic                        fault_valid_o,
+    output logic [sxrv_pkg::ID_W-1:0]   fault_id_o,
+    output logic [63:0]                 fault_tval_o,
+    // ---------------------------------------------------------------- dispatch
+    output logic [DISP_PORTS-1:0]       disp_valid_o,
+    input  logic [DISP_PORTS-1:0]       disp_ready_i,
+    output sxrv_pkg::disp_req_t         disp_req_o [DISP_PORTS],
+    output logic [DISP_PORTS-1:0]       disp_fire_o,
+    // ---------------------------------------------------------------- completion
+    input  logic [NUM_FU-1:0]           done_valid_i,
+    input  sxrv_pkg::done_t             done_i [NUM_FU],
+    input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_i,
+    // ---------------------------------------------------------------- status
+    output logic                        busy_o,
+    output logic                        empty_o,
+    output logic                        full_o,
+    output logic [4:0]                  count_o,
+    output logic [7:0]                  free_pr_o,
+    output logic                        barrier_o,
+    output logic [31:0]                 perf_accept_o,
+    output logic [31:0]                 perf_dispatch_o,
+    output logic [31:0]                 perf_dual_o,
+    output logic [31:0]                 perf_fence_stall_o
+);
+
+  // ---------------------------------------------------------------------------
+  // Declarations first: no implicit nets, and the RAT/VIQ instances reference these.
+  // ---------------------------------------------------------------------------
+  sxrv_pkg::decoded_t   dec;
+  logic                 flush_all;
+
+  logic [sxrv_pkg::AR_BITS-1:0] lookup_arch [3];
+  logic [sxrv_pkg::PR_BITS-1:0] lookup_pr   [3];
+  logic [sxrv_pkg::PR_BITS-1:0] alloc_pr;
+  logic                         alloc_ok;
+  logic                         alloc_req;
+
+  logic                 accept_fire;
+  logic                 push_ready;
+  logic                 viq_full;
+  logic                 viq_empty;
+  logic [4:0]           viq_count;
+  logic                 barrier_int;
+
+  logic                 retire_valid;
+  sxrv_pkg::viq_entry_t retire_entry;
+  logic [63:0]          retire_data;
+  logic                 retire_fault;
+  logic [63:0]          retire_tval;
+  logic                 retire_ack;
+  logic                 retire_fire;
+
+  logic                 perf_dual_pulse;
+  logic [5:0]           seq_cnt;
+
+  sxrv_pkg::viq_entry_t entry_in;
+
+  assign dec       = sxrv_pkg::sxrv_decode(issue_instr_i);
+  assign flush_all = flush_i | kill_valid_i;
+
+  // ---------------------------------------------------------------------------
+  // Rename: three read ports (vs1, vs2, vd) and one allocate port.
+  // ---------------------------------------------------------------------------
+  assign lookup_arch[0] = dec.vs1;
+  assign lookup_arch[1] = dec.vs2;
+  assign lookup_arch[2] = dec.vd;
+  assign alloc_req      = issue_valid_i && dec.valid && dec.writes_vreg && !flush_all;
+
+  sxrv_rat #(
+      .ARCH (sxrv_pkg::ARCH_VREGS),
+      .PHYS (sxrv_pkg::PHYS_VREGS)
+  ) i_rat (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .flush_i       (flush_all),
+      .alloc_valid_i (alloc_req),
+      .alloc_arch_i  (dec.vd),
+      .alloc_pr_o    (alloc_pr),
+      .alloc_ok_o    (alloc_ok),
+      .remap_valid_i (accept_fire && dec.writes_vreg),
+      .remap_arch_i  (dec.vd),
+      .remap_pr_i    (alloc_pr),
+      .commit_valid_i(retire_fire && retire_entry.writes_vreg),
+      .commit_arch_i (retire_entry.vd_arch),
+      .commit_pr_i   (retire_entry.pr_dst),
+      .free_valid_i  (retire_fire && retire_entry.writes_vreg),
+      .free_pr_i     (retire_entry.pr_old),
+      .lookup_arch_i (lookup_arch),
+      .lookup_pr_o   (lookup_pr),
+      .free_count_o  (free_pr_o)
+  );
+
+  // ---------------------------------------------------------------------------
+  // Issue handshake
+  // ---------------------------------------------------------------------------
+  assign issue_ready_o  = !flush_all && push_ready && (!dec.writes_vreg || alloc_ok);
+  assign issue_accept_o = dec.valid;
+  assign accept_fire    = issue_valid_i && issue_ready_o && dec.valid;
+
+  // ---------------------------------------------------------------------------
+  // Entry construction
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    entry_in              = '0;
+    entry_in.valid        = 1'b1;
+    entry_in.instr        = issue_instr_i;
+    entry_in.id           = issue_id_i;
+    entry_in.fu           = dec.fu;
+    entry_in.op           = dec.op;
+    entry_in.vd_arch      = dec.vd;
+    entry_in.vs1_arch     = dec.vs1;
+    entry_in.vs2_arch     = dec.vs2;
+    entry_in.pr_dst       = alloc_pr;
+    entry_in.pr_old       = lookup_pr[2];
+    entry_in.pr_src1      = lookup_pr[0];
+    entry_in.pr_src2      = lookup_pr[1];
+    entry_in.has_pr_dst   = dec.writes_vreg;
+    entry_in.wb           = dec.wb;
+    entry_in.rd           = dec.rd;
+    entry_in.writes_vreg  = dec.writes_vreg;
+    entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V);
+    entry_in.is_dmawait   = (dec.op == sxrv_pkg::OP_DMA_WAIT);
+    entry_in.dma_tag      = dec.dma_tag;
+    entry_in.rs1          = issue_rs1_i;
+    entry_in.rs2          = issue_rs2_i;
+    entry_in.vl           = vl_i;
+    entry_in.vtype        = vtype_i;
+    entry_in.seq          = seq_cnt;
+  end
+
+  // ---------------------------------------------------------------------------
+  // VIQ
+  // ---------------------------------------------------------------------------
+  sxrv_viq #(
+      .DEPTH (sxrv_pkg::VIQ_DEPTH),
+      .PORTS (DISP_PORTS)
+  ) i_viq (
+      .clk_i          (clk_i),
+      .rst_ni         (rst_ni),
+      .flush_i        (flush_all),
+      .push_valid_i   (accept_fire),
+      .push_ready_o   (push_ready),
+      .push_entry_i   (entry_in),
+      .disp_valid_o   (disp_valid_o),
+      .disp_ready_i   (disp_ready_i),
+      .disp_req_o     (disp_req_o),
+      .disp_fire_o    (disp_fire_o),
+      .done_valid_i   (done_valid_i),
+      .done_i         (done_i),
+      .dma_done_i     (dma_done_i),
+      .retire_valid_o (retire_valid),
+      .retire_ack_i   (retire_ack),
+      .retire_entry_o (retire_entry),
+      .retire_data_o  (retire_data),
+      .retire_fault_o (retire_fault),
+      .retire_tval_o  (retire_tval),
+      .empty_o        (viq_empty),
+      .full_o         (viq_full),
+      .count_o        (viq_count),
+      .barrier_o      (barrier_int),
+      .dual_dispatch_o(perf_dual_pulse)
+  );
+
+  // ---------------------------------------------------------------------------
+  // Retire / result / fault
+  // ---------------------------------------------------------------------------
+  assign retire_ack     = retire_valid && (!retire_entry.wb || result_ready_i);
+  assign retire_fire    = retire_valid && retire_ack;
+
+  assign result_valid_o = retire_valid && retire_entry.wb;
+  assign result_id_o    = retire_entry.id;
+  assign result_data_o  = retire_data;
+  assign result_rd_o    = retire_entry.rd;
+  assign result_we_o    = retire_entry.wb;
+
+  assign fault_valid_o  = retire_valid && retire_fault && !retire_entry.wb;
+  assign fault_id_o     = retire_entry.id;
+  assign fault_tval_o   = retire_tval;
+
+  assign empty_o        = viq_empty;
+  assign full_o         = viq_full;
+  assign count_o        = viq_count;
+  assign barrier_o      = barrier_int;
+  assign busy_o         = !viq_empty;
+
+  // ---------------------------------------------------------------------------
+  // Sequence counter and performance counters
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      seq_cnt            <= '0;
+      perf_accept_o      <= '0;
+      perf_dispatch_o    <= '0;
+      perf_dual_o        <= '0;
+      perf_fence_stall_o <= '0;
+    end else if (flush_all) begin
+      seq_cnt <= '0;
+    end else begin
+      if (accept_fire) seq_cnt <= 6'(seq_cnt + 1'b1);
+      if (accept_fire) perf_accept_o <= perf_accept_o + 32'd1;
+      if (disp_fire_o[0]) perf_dispatch_o <= perf_dispatch_o + 32'd1;
+      if (disp_fire_o[1]) perf_dispatch_o <= perf_dispatch_o + 32'd1;
+      if (perf_dual_pulse) perf_dual_o <= perf_dual_o + 32'd1;
+      if (barrier_int && !viq_empty && !disp_fire_o[0] && !disp_fire_o[1])
+        perf_fence_stall_o <= perf_fence_stall_o + 32'd1;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Interface signals not consumed in v0 (kept explicit so a lint run tracks them)
+  // ---------------------------------------------------------------------------
+  logic unused_ok;
+  assign unused_ok = &{1'b0, issue_rs_valid_i, vl_valid_i, kill_id_i[0]};
+
+endmodule
+
+`endif

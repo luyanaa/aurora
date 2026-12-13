@@ -1,0 +1,14 @@
+# SX-RV integration area budget (kGE, 16/14 nm equivalent, pre-layout estimates)
+# confidence: measured | published | interpolated | extrapolated | assumed
+side,block,kge,confidence,note
+cva6,frontend_macrofusion_and_vtype,25,extrapolated,"addi+bne peephole, 4-entry vtype CAM, custom OP-V passthrough"
+cva6,issue_scoreboard_sideband,15,extrapolated,"vl/vtype sideband, post-increment ALU update in the shadow of an idle slot"
+cva6,commit_gate,10,extrapolated,"fault admission, issue-as-commit early release, fence.v/dma.wait stall logic"
+cva6,mmu_lsu_extension,85,extrapolated,"shared L2 TLB port and 3-way PTW arbiter wiring, store-buffer drain gate"
+sxrv,rename_file,22,extrapolated,"32x8 spec + 32x8 arch maps, 192-bit free bitmap, 3 read ports, priority encoder"
+sxrv,viq_array,95,extrapolated,"16 entries x ~120 bits, 16x16 dependency comparators, age and barrier logic"
+sxrv,dispatcher,28,extrapolated,"2 x 16-way select with FU conflict exclusion, 2 parallel request builders"
+sxrv,retire_commit_result,12,extrapolated,"in-order retire, result channel, precise-fault surfacing"
+sxrv,fence_dmawait_csr,14,extrapolated,"barrier FSM, 8-bit DMA completion bitmap, vtype/vl shadow CSRs"
+sxrv,shared_l2tlb,260,extrapolated,"64-entry 4-way TLB, 3 request ports, 3-way PTW arbiter, merge path"
+sxrv,tile_dma_queue,80,assumed,"descriptor queue, 2D address generator, tag bitmap (design not frozen)"

@@ -1,0 +1,126 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// Rename allocator: 32 architectural vector registers -> 192 physical registers.
+//
+// The 6 x 32 geometry implies six checkpoints, but an in-order retire engine only needs
+// one recovery point: the architectural map at flush. A future out-of-order retire
+// engine can add checkpoints behind this same interface.
+
+`ifndef SXRV_RAT_SV
+`define SXRV_RAT_SV
+
+module sxrv_rat #(
+    parameter int unsigned ARCH    = sxrv_pkg::ARCH_VREGS,
+    parameter int unsigned PHYS    = sxrv_pkg::PHYS_VREGS,
+    parameter int unsigned AR_BITS = sxrv_pkg::AR_BITS,
+    parameter int unsigned PR_BITS = sxrv_pkg::PR_BITS
+) (
+    input  logic                    clk_i,
+    input  logic                    rst_ni,
+    // Flush: drop all speculative mappings, restore the committed map.
+    input  logic                    flush_i,
+    // Allocation: combinational pick, registered commit.
+    input  logic                    alloc_valid_i,
+    input  logic [AR_BITS-1:0]      alloc_arch_i,
+    output logic [PR_BITS-1:0]      alloc_pr_o,
+    output logic                    alloc_ok_o,
+    // Remap on accept (speculative) and on retire (architectural).
+    input  logic                    remap_valid_i,
+    input  logic [AR_BITS-1:0]      remap_arch_i,
+    input  logic [PR_BITS-1:0]      remap_pr_i,
+    input  logic                    commit_valid_i,
+    input  logic [AR_BITS-1:0]      commit_arch_i,
+    input  logic [PR_BITS-1:0]      commit_pr_i,
+    // Release the old mapping of a retired instruction.
+    input  logic                    free_valid_i,
+    input  logic [PR_BITS-1:0]      free_pr_i,
+    // Source lookups.
+    input  logic [AR_BITS-1:0]      lookup_arch_i [3],
+    output logic [PR_BITS-1:0]      lookup_pr_o [3],
+    // Status.
+    output logic [7:0]              free_count_o
+);
+
+  localparam int unsigned PHYS_N = PHYS;
+
+  logic [PR_BITS-1:0] spec [ARCH];
+  logic [PR_BITS-1:0] arch [ARCH];
+  logic [PHYS_N-1:0]  free_bm;
+  logic [PHYS_N-1:0]  free_bm_next;
+
+  logic [PR_BITS-1:0] alloc_pr;
+  logic               alloc_ok;
+  logic [PHYS_N-1:0]  free_after_alloc;
+
+  // ---------------------------------------------------------------------------
+  // First-free search. Synthesis maps this to a priority encoder; 192 flops plus
+  // ~192 x 4 gates is the deliberate price of a single-cycle allocate-and-remap
+  // path, against a linked list that would serialise it.
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    alloc_pr         = '0;
+    alloc_ok         = 1'b0;
+    free_after_alloc = free_bm;
+    for (int unsigned p = 0; p < PHYS_N; p++) begin
+      if (free_bm[p] && !alloc_ok) begin
+        alloc_pr = PR_BITS'(p);
+        alloc_ok = 1'b1;
+      end
+    end
+    if (alloc_ok) free_after_alloc[alloc_pr] = 1'b0;
+  end
+
+  assign alloc_pr_o = alloc_pr;
+  assign alloc_ok_o = alloc_ok;
+
+  for (genvar a = 0; a < 3; a++) begin : gen_lookup
+    assign lookup_pr_o[a] = spec[lookup_arch_i[a]];
+  end
+
+  // ---------------------------------------------------------------------------
+  // Next-state of the free bitmap
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    free_bm_next = (alloc_valid_i && alloc_ok) ? free_after_alloc : free_bm;
+    if (flush_i) begin
+      free_bm_next = '1;
+      for (int unsigned a = 0; a < ARCH; a++) free_bm_next[arch[a]] = 1'b0;
+    end else begin
+      if (free_valid_i) free_bm_next[free_pr_i] = 1'b1;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Sequential state
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      for (int unsigned a = 0; a < ARCH; a++) begin
+        spec[a] <= PR_BITS'(a);
+        arch[a] <= PR_BITS'(a);
+      end
+      for (int unsigned p = 0; p < PHYS_N; p++) begin
+        free_bm[p] <= (p >= ARCH);
+      end
+    end else if (flush_i) begin
+      free_bm <= free_bm_next;
+      for (int unsigned a = 0; a < ARCH; a++) spec[a] <= arch[a];
+    end else begin
+      free_bm <= free_bm_next;
+      if (remap_valid_i && alloc_valid_i) spec[remap_arch_i] <= remap_pr_i;
+      if (commit_valid_i) arch[commit_arch_i] <= commit_pr_i;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Free count (PMU / assertions)
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    free_count_o = '0;
+    for (int unsigned p = 0; p < PHYS_N; p++) free_count_o += 8'(free_bm[p]);
+  end
+
+endmodule
+
+`endif

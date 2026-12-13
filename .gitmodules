@@ -1,0 +1,3 @@
+[submodule "deps/cva6"]
+	path = deps/cva6
+	url = https://github.com/openhwfoundation/cva6

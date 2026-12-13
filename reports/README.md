@@ -1,0 +1,66 @@
+# SX-RV design reports
+
+This directory holds the English edition of the SX-RV architecture study: five parts,
+seventeen chapters, plus one implementation report, redistributed into ten files — nine
+chapter reports plus a parameter baseline. The text is a top-down argument, not a chronological log — each part supplies the
+quantitative constraints the next part spends.
+
+The set was reorganised from the Chinese working document of the same revision. Repetition
+introduced during the original iterative study has been removed; where an early figure is
+kept for its historical thread (the old global routing factor 4.4, the 2.47× generation
+ratio, the "V-shaped" error claim, 32-lane single-core sizing), it is labelled as superseded
+and the calibrated value is cross-referenced.
+
+## Index
+
+| File | Chapters | What it answers |
+| --- | --- | --- |
+| [`00-baseline.md`](00-baseline.md) | — | The calibrated parameter table, six design decisions, four open questions, confidence rules. The authoritative numbers. |
+| [`01-lineage-and-isa.md`](01-lineage-and-isa.md) | 1–3 | Which SX invariants survive thirty-five years; how RVV 1.0 carries them; what Aurora teaches about write policy, bandwidth ladders and register organisation. |
+| [`02-microarchitecture.md`](02-microarchitecture.md) | 4–5 | Why the default tile is 8 lane × 4 cores; the Ara2-calibrated area model and iso-area scan; chaining, dual-source group forwarding, early WAR release, the T1 reference. |
+| [`03-memory-isolation-and-scalar-core.md`](03-memory-isolation-and-scalar-core.md) | 6–7 | HBLSU/HOLSU split by access pattern; the MMU–coherence–address-rate trilemma and how the AP stays a first-class execution environment; why one issue plus two vector ports is enough, and what an out-of-order core actually costs. |
+| [`04-memory-matrix-and-prefill.md`](04-memory-matrix-and-prefill.md) | 8–9 | Dropping HBM: DDR5, LPDDR5X, GDDR7 trade-offs; three target configurations; matrix and low-precision datapaths; the Transformer Prefill increments and their measured cost and benefit. |
+| [`05-generator-and-node-sweep.md`](05-generator-and-node-sweep.md) | 10–11 | The `sxrv` generator's structure and coefficients; anchor backtests on SX-6 and VE10; the fifteen-node sweep and the frequency-derate migration. |
+| [`06-memory-pareto-and-multidie.md`](06-memory-pareto-and-multidie.md) | 12–13 | Memory-generation sweep, PHY area and power, four-objective Pareto front, and what multi-die really costs once yield, SerDes PHY silicon and communication overhead are counted. |
+| [`07-pdk-calibration.md`](07-pdk-calibration.md) | 14–15 | Seven open PDKs, the SX-4 eight-chip teardown, reverse-solving the routing coefficient to 2.00–2.27, and the 38% flip-flop penalty that pulls 32 lanes back to 16. |
+| [`08-roadmap-risks-and-open-items.md`](08-roadmap-risks-and-open-items.md) | 16–17 | Target-configuration estimate, P0–P4 gates, three-layer verification, risk list and the three measurements that must happen next. |
+| [`09-cva6-1i2p-integration.md`](09-cva6-1i2p-integration.md) | 18 | The 1i-2p CVA6 integration: five boundaries and six anchors, the CV-X-IF contract, rename/VIQ/dispatch rules, the commit and fault model, the area budget and what the 56 directed checks prove. |
+| [`figures/README.md`](figures/README.md) | — | Figure inventory and the data each figure needs. |
+
+## How to read the numbers
+
+Every quantitative claim carries one of five confidence labels — `measured`, `published`,
+`interpolated`, `extrapolated`, `assumed`. The classification is not decoration: the
+sensitivity study in `06` shows that the area prediction is dominated by the routing
+coefficient, the power prediction by DRAM energy per bit, and the performance prediction by
+the frequency derate, and those three have very different evidence quality.
+
+Two rules apply without exception:
+
+1. **Anchor beats formula.** Where a measured point exists (Ara2 kGE per lane, VE10 die
+   area, SX-6 die area, ASAP7 density), the model reproduces the anchor exactly and only
+   interpolates between anchors.
+2. **A cross-standard comparison is wrong by construction.** DRAM energy per bit is quoted
+   either per chip or per full channel; the two differ by roughly 40% for HBM and by more
+   for GDDR. The model uses the full-channel convention throughout and does not mix.
+
+## Superseded figures still visible in the text
+
+| Early figure | Status | Calibrated value | Where settled |
+| --- | --- | --- | --- |
+| Global `DIE_OVERHEAD = 4.4` | superseded | 2.00–2.27 node-dependent, with `f_dff = 0.38` | `07-pdk-calibration.md` |
+| `0.38` as an area multiplier | reinterpreted | density multiplier: 0.38 × 95 = 36.1 vs 36.7 measured | `07-pdk-calibration.md` |
+| 2.47× density per generation | superseded | 1.91× (0.13→0.055), 2.73× (0.055→0.007) | `07-pdk-calibration.md` |
+| 7 nm model error "1.34× high" | corrected | 1.006× (ASAP7 Liberty 11 431 vs model 11 500) | `07-pdk-calibration.md` |
+| "V-shaped" error curve | corrected | anchored at both ends, 2–3× adrift in the middle | `07-pdk-calibration.md` |
+| DFF/NAND2 = 2.50 at 7 nm | corrected | 3.33 (Liberty); 5.33–5.80 at older nodes | `07-pdk-calibration.md` |
+| 32-lane single core as the default | superseded | 8 lane × 4 cores default, 32-lane single core as an option | `02-microarchitecture.md` |
+| 2-issue or 4–6-wide out-of-order scalar core | superseded | 1 issue + 2 vector issue ports; upgrade only if measured f_s > 3% | `03-memory-isolation-and-scalar-core.md` |
+| Multi-die "linear area, 5.8–8.1% cost premium" | superseded | die-split is 14.9–45.0% *cheaper* at 32/28 and 16/14 nm, 8.0–13.5% dearer at 7/5 nm | `06-memory-pareto-and-multidie.md` |
+| SX-6 −17.4% / VE10 +9.1% die-area residual | calibrated | −1.9% and +0.1% (54% of the VE10 die now explained) | `05-generator-and-node-sweep.md` |
+
+## Figures
+
+The source revision referenced fifteen figures. None of the assets exist in this tree yet;
+[`figures/README.md`](figures/README.md) lists each one with the caption it must carry and
+the data series it needs. Prose in the reports does not depend on the images.

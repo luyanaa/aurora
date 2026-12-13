@@ -1,0 +1,139 @@
+# Aurora — a RISC-V vector processor in the SX tradition
+
+Aurora (design name **SX-RV**) is a vector processor for RISC-V that keeps what is worth
+keeping from NEC's SX line — 256-element vector length, register-to-register execution,
+first-class masks, full memory-access-pattern coverage, a deliberately thin scalar side —
+and replaces what was an artifact of its time (bipolar clocks, liquid cooling, 512-way
+interleaved SRAM, a proprietary ISA) with RVV 1.0, CMOS, GDDR7/DDR5 memory and a small
+number of custom opcodes that all have software fallbacks.
+
+The project is at the end of its documentation phase and the start of its RTL phase. What
+exists: a calibrated design argument, the quantitative models behind it, and a verified
+hardware scaffold for the issue boundary — rename, 16-entry queue, two-port dispatch,
+sequencer, shared TLB, store-buffer gate and frontend hooks, all lint-clean and passing 56
+directed checks under Verilator. What does not exist: the vector datapath itself, the
+`sxrv` generator package, and an elaborated CVA6 overlay (the anchors are mapped and
+machine-checked; the elaboration is a P1 gate).
+
+```
+Status        pre-P0 — architecture frozen, SX-RV RTL scaffold verified in simulation
+Baseline      docs + RTL, revision 1
+ISA           RVV 1.0 + four custom opcode classes (OP-V, funct3=111)
+Default tile  8 lane × 4 cores, VLEN = 16384 (256 × 64-bit), 1.6 GHz
+Issue model   1 scalar issue + 2 decoupled vector issue ports, 16-entry VIQ
+Dependencies  deps/cva6 (git submodule, openhwfoundation/cva6), Verilator, Python 3.10+
+```
+
+## Why this shape
+
+Three observations drive every decision in the design documents.
+
+1. **Vector length 256 never changed** across thirty-five years and ten generations
+   (1983–2020). It is the value that makes a 32-lane unit cost eight cycles per instruction
+   and still keep start-up overhead amortised.
+2. **Bytes per FLOP fell by ~16×** over the same period, from 8.2 B/FLOP on SX-2 to
+   0.5 B/FLOP on Aurora. Every memory decision in this design is an answer to that curve:
+   the cache hierarchy is a *bandwidth amplifier*, sized by the amplification factor and
+   not by hit rate.
+3. **The scalar core is a supply problem, not a prestige problem.** With `VL = 256` and
+   32 lanes, a single-issue core plus two vector issue ports reaches ρ ≈ 0.88; a 6-wide
+   out-of-order core would consume 48–81% of the compute area to fix a bottleneck that the
+   measurement does not show.
+
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `README.md` | This file: project intent, baseline at a glance, conventions. |
+| `reports/` | The design documents — nine English reports covering the five parts of the architecture. Start at [`reports/README.md`](reports/README.md). |
+| `reports/00-baseline.md` | The single source of truth for parameters, the decision record, and the open items. |
+| `reports/figures/` | Figure inventory (assets not yet produced). |
+| `rtl/sxrv/` | The SX-RV hardware: rename file, 16-entry issue queue, sequencer, shared L2 TLB, store gate, frontend hooks. |
+| `rtl/area/` | Area budget for the integration, checked against the 1.05 MGE red line. |
+| `overlay/` | The CVA6 side: the CV-X-IF shim and the machine-checked integration anchors. Nothing here edits `deps/cva6`. |
+| `verif/` | Two directed testbenches and a function-unit stub; `make sim` runs 56 checks. |
+| `scripts/` | `check_area.py`, `check_anchors.py`. |
+| `deps/cva6` | CVA6 scalar-core dependency, pinned as a submodule. |
+| `.gitmodules` | Submodule definition for `deps/cva6`. |
+
+## Baseline at a glance
+
+| Dimension | Baseline |
+| --- | --- |
+| ISA | RVV 1.0 (VLEN-agnostic, SEW up to 64) + `vrec`, `vscan`, `vexpand`, `vbrev`, each CSR-gated with a software fallback |
+| Vector unit | 8 lane × 4 cores default; 32-lane single core kept as the long-vector option; hierarchical interconnect above 8 lanes |
+| Register file | 32 architectural × 2 KB = 64 KB per core (LMUL=8 gives four 16 KB "large vectors"); background register window is a P3 option |
+| Issue | CVA6-class in-order core, 1 issue + 2 vector issue ports, 16-entry vector instruction queue, 8-entry chaining window |
+| Data movement | HBLSU (unit stride, wide) / HOLSU (stride + indexed, deep) split by access pattern; 16 elements/cycle address generation, 32 elements/cycle data |
+| Memory | GDDR7-32000 × 4–12 as the bandwidth tier, DDR5 as the capacity tier, HBM only as a C-tier variant; 4 MB SPM, 16 MB shared LLC |
+| Write policy | private tier write-through and bypassable; shared LLC write-back |
+| Physical | 1.6 GHz at 16/14 nm; 4-core × 8-lane baseline ≈ 89.6 mm² / 60.3 W before the Prefill increment |
+| Verification gates | P3 exit: scalar time share f_s ≤ 3% (vector operation ratio ≥ 97%), not the older "≥ 90%" |
+
+Exact numbers, their provenance and their confidence labels live in
+[`reports/00-baseline.md`](reports/00-baseline.md). If a number in a chapter disagrees with
+that file, the baseline file wins.
+
+## Reading paths
+
+- **Ten minutes.** `reports/00-baseline.md` — parameters, six design decisions, four open
+  questions.
+- **Architect.** `reports/01-lineage-and-isa.md` → `reports/02-microarchitecture.md` →
+  `reports/03-memory-isolation-and-scalar-core.md`.
+- **Quantitative.** `reports/05-generator-and-node-sweep.md` →
+  `reports/06-memory-pareto-and-multidie.md`.
+- **Physical / sceptical.** `reports/07-pdk-calibration.md` — the seven open PDKs, the
+  eight-chip SX-4 teardown, and why the routing coefficient moved from 4.4 to 2.00–2.27.
+
+## Getting the dependency, running the checks
+
+```bash
+git submodule update --init --recursive   # CVA6, needed by the anchor check
+make check                                # lint + sim + area + anchors
+```
+
+`make check` runs Verilator lint over every SX-RV module, executes the two directed
+testbenches (56 checks: 1i-2p dispatch, queue depth, rename, RAW, `fence.v`, `dma.wait`,
+kill, TLB merge and priority, store-buffer gate, macro-fusion), verifies the area budget
+(CVA6 1 039 kGE against a 1 050 kGE red line) and confirms that all six CVA6 integration
+anchors still exist exactly once.
+
+CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
+never modified in place: `overlay/anchors.json` maps the six points where the overlay
+attaches, and `scripts/check_anchors.py` fails when a submodule bump moves one.
+
+## Conventions used throughout
+
+- **Area** in kGE = two-input NAND-equivalent gates, or in mm² at a named node; the
+  conversion is `1 mm² ≈ 2430 kGE` at 16/14 nm and is recomputed per node.
+- **B/FLOP** is *bytes of effective off-chip bandwidth per FLOP of peak*; the design floor
+  is 0.5, the design target 1.6–2.1.
+- **Confidence labels**: `measured` (silicon or a real PDK), `published` (vendor or paper
+  figure), `interpolated` (log-log between anchors), `extrapolated` (explicit formula
+  outside the anchor range), `assumed` (no public data — trend only, never for a quote).
+- **Numbers carry provenance.** A figure without a source is a bug; open an issue rather
+  than rounding it.
+
+## Roadmap gates
+
+| Phase | Content | Exit criterion |
+| --- | --- | --- |
+| P0 | Spike functional model + custom opcode plugin | Semantics frozen, RVV compliance green |
+| P1 | CVA6 + 4-lane VLEN=1024 unit, Verilator then FPGA | 250 MHz; STREAM, DAXPY, FFT correct; ≥ 1.5 GF |
+| P2 | Masks, compress/expand, gather/scatter, recurrence, bit reversal; SPM + DDR; LLVM intrinsics | All 14 Livermore kernels run |
+| P3 | 16–32 lane 16 nm implementation; CP/AP SoC | PPA report; f_s ≤ 3% |
+| P4 | 4-core cluster and CXL card form factor | HPL/HPCG perf-per-watt benchmark |
+
+## Known gaps in this tree
+
+- The `sxrv` Python generator (`params`, `nodes`, `memory`, `blocks`, `system`, `pareto`)
+  is described in `reports/05` and `reports/06` but **is not present here**; the CLI
+  invocations quoted in the documents are the contract it has to satisfy.
+- The CVA6 overlay is **written but not elaborated**: the shim and the six anchor changes
+  are frozen, the full `cva6_top` elaboration is a P1 exit criterion
+  (see `reports/09`). The area figures are pre-layout estimates.
+- The modular opcode map in `rtl/sxrv/sxrv_pkg.sv` is provisional v0, one file to change
+  before freeze.
+- Figure assets referenced by the source revision are not in the tree; see
+  [`reports/figures/README.md`](reports/figures/README.md).
+- PCIe PHY/controller modelling is explicitly out of scope for this revision.

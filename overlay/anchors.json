@@ -1,0 +1,74 @@
+{
+  "cva6_submodule": "deps/cva6",
+  "comment": "Machine-checked integration map. scripts/check_anchors.py fails if any anchor disappears, so this table cannot rot silently. 'change' is what the integration patch must do at that point; nothing here is applied to deps/cva6.",
+  "boundaries": [
+    {
+      "id": "B1",
+      "name": "interface split (single in, double out)",
+      "file": "core/cva6.sv",
+      "anchor": "    .cvxif_req_o(cvxif_req_o),",
+      "change": "no edit: CV-X-IF already carries one issue per cycle. The shell connects cvxif_req_o/cvxif_resp_i to sxrv_sequencer.",
+      "sxrv_side": [
+        "sxrv_sequencer",
+        "sxrv_rat",
+        "sxrv_viq"
+      ],
+      "area_kge": 0
+    },
+    {
+      "id": "B2a",
+      "name": "instruction-queue output hook for addi+bne fusion",
+      "file": "core/frontend/frontend.sv",
+      "anchor": "  ) i_instr_queue (",
+      "change": "insert sxrv_macrofusion between the queue output and the fetch_entry_if presented to id_stage; guarded by `ifdef SXRV_ENABLE, default off.",
+      "sxrv_side": [
+        "sxrv_macrofusion"
+      ],
+      "area_kge": 25
+    },
+    {
+      "id": "B2b",
+      "name": "vtype/vl shadow and custom decode passthrough",
+      "file": "core/id_stage.sv",
+      "anchor": "  scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0]       decoded_instruction;",
+      "change": "no ISA state is added to CVA6: vsetvli is decoded on the SX-RV side (CV-X-IF) and the 4-entry shadow feeds vl/vtype to the sequencer. Only the OP-V funct3=111 space must be forwarded, which CV-X-IF already does.",
+      "sxrv_side": [
+        "sxrv_vtype_cache"
+      ],
+      "area_kge": 0
+    },
+    {
+      "id": "B3",
+      "name": "commit gate and early release",
+      "file": "core/commit_stage.sv",
+      "anchor": "  assign pc_o = commit_instr_i[0].pc;",
+      "change": "insert the fault-admission gate: a vector memory operation reaches commit only when the HBLSU head/tail check returned no_fault; on fault, drive x_commit.commit_kill and raise the precise exception. Non-writing CV-X-IF operations release their scoreboard slot here instead of waiting for a result.",
+      "sxrv_side": [
+        "sxrv_sequencer"
+      ],
+      "area_kge": 10
+    },
+    {
+      "id": "B4a",
+      "name": "store-buffer drain gate",
+      "file": "core/load_store_unit.sv",
+      "anchor": "      .store_buffer_empty_i (store_buffer_empty),",
+      "change": "insert sxrv_store_gate in front of the vector port: a vector load/store or 2D DMA waits until the store buffer drains (<= 8 entries) instead of carrying a per-element CAM.",
+      "sxrv_side": [
+        "sxrv_store_gate"
+      ],
+      "area_kge": 85
+    },
+    {
+      "id": "B4b",
+      "name": "shared L2 TLB and 3-way PTW arbitration",
+      "file": "core/cva6_mmu/cva6_mmu.sv",
+      "anchor": "  assign new_ptw_req = shared_tlb_vaddr == shared_tlb_vaddr_prev ? '0 : shared_tlb_access && !shared_tlb_hit;",
+      "change": "insert sxrv_l2tlb between the shared TLB/PTW request path and cva6_ptw: port 0 scalar (highest priority), port 1 HBLSU head/tail, port 2 HOLSU merged misses. The existing PTW is reused, not duplicated.",
+      "sxrv_side": [
+        "sxrv_l2tlb"
+      ],
+      "area_kge": 0
+    }
+  ]
+}
