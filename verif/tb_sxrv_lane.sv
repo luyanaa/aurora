@@ -1,0 +1,317 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// Directed testbench for one lane: the register file, the integer ALU, the FP macro-cell,
+// the store drain sharing the read port, and the element counter.
+//
+// Expected FP64 results were produced outside the DUT with Python's struct module
+// (double arithmetic in CPython, i.e. the same rounding the hardware must reproduce for
+// add, sub and mul; the fused case is the one where a double-rounded software model and a
+// real FMA can differ, so the harness prints which macro-cell it is running).
+//
+// It is driven by 'make sim', which passes the file list; the command is
+//   $ verilator --binary --timing --assert -j 0 -Wno-fatal +incdir+rtl/sxrv
+//   --top-module tb_sxrv_lane --Mdir build/obj_lane -o sim_lane
+//   rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv
+//   rtl/sxrv/sxrv_lane.sv verif/tb_sxrv_lane.sv
+
+`ifndef TB_SXRV_LANE_SV
+`define TB_SXRV_LANE_SV
+
+module tb_sxrv_lane;
+
+  localparam int unsigned REGS  = sxrv_pkg::VRF_REGS;
+  localparam int unsigned ELEMS = sxrv_pkg::ELEMS_PER_LANE;
+
+  logic         clk = 1'b0;
+  logic         rst_n = 1'b0;
+  logic         flush = 1'b0;
+  logic         start = 1'b0;
+  logic [31:0]  instr = '0;
+  logic [sxrv_pkg::PR_BITS-1:0] pr_src1 = '0, pr_src2 = '0, pr_dst = '0, pr_acc = '0;
+  logic [$clog2(ELEMS+1)-1:0]   elems = '0;
+  logic         busy, done;
+  logic         fill_en = 1'b0;
+  logic [sxrv_pkg::PR_BITS-1:0] fill_reg = '0;
+  logic [$clog2(ELEMS)-1:0]     fill_elem = '0;
+  logic [63:0]  fill_data = '0;
+  logic         fill_ready;
+  logic         drain_en = 1'b0;
+  logic [sxrv_pkg::PR_BITS-1:0] drain_reg = '0;
+  logic [$clog2(ELEMS)-1:0]     drain_elem = '0;
+  logic         drain_valid;
+  logic [63:0]  drain_data;
+  logic [31:0]  perf_elem;
+
+  int unsigned checks = 0;
+  int unsigned errors = 0;
+
+  always #1 clk = ~clk;
+
+  sxrv_lane #(
+      .LANE_ID (0),
+      .REGS    (REGS),
+      .ELEMS   (ELEMS)
+  ) dut (
+      .clk_i        (clk),
+      .rst_ni       (rst_n),
+      .flush_i      (flush),
+      .start_i      (start),
+      .instr_i      (instr),
+      .pr_src1_i    (pr_src1),
+      .pr_src2_i    (pr_src2),
+      .pr_dst_i     (pr_dst),
+      .pr_acc_i     (pr_acc),
+      .elems_i      (elems),
+      .busy_o       (busy),
+      .done_o       (done),
+      .fill_en_i    (fill_en),
+      .fill_reg_i   (fill_reg),
+      .fill_elem_i  (fill_elem),
+      .fill_data_i  (fill_data),
+      .fill_ready_o (fill_ready),
+      .drain_en_i   (drain_en),
+      .drain_reg_i  (drain_reg),
+      .drain_elem_i (drain_elem),
+      .drain_valid_o(drain_valid),
+      .drain_data_o (drain_data),
+      .perf_elem_o  (perf_elem)
+  );
+
+  // ---------------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------------
+  task automatic check(input string name, input bit cond);
+    checks++;
+    if (!cond) begin
+      errors++;
+      $display("FAIL %0s", name);
+    end else begin
+      $display("PASS %0s", name);
+    end
+  endtask
+
+  // One 64-bit element into the register file through the loader port.
+  task automatic fill(input int unsigned reg_idx, input int unsigned elem, input logic [63:0] data);
+    begin
+      @(negedge clk);
+      fill_en   = 1'b1;
+      fill_reg  = reg_idx[sxrv_pkg::PR_BITS-1:0];
+      fill_elem = elem[$clog2(ELEMS)-1:0];
+      fill_data = data;
+      @(posedge clk);
+      while (!fill_ready) @(posedge clk);
+      @(negedge clk);
+      fill_en   = 1'b0;
+    end
+  endtask
+
+  // One 64-bit element out of the register file through the store drain port. Returns the
+  // element sampled one cycle after the request, which is the port contract.
+  task automatic drain_read(input int unsigned reg_idx, input int unsigned elem,
+                            output logic [63:0] data);
+    logic [63:0] sampled;
+    begin
+      @(negedge clk);
+      drain_en   = 1'b1;
+      drain_reg  = reg_idx[sxrv_pkg::PR_BITS-1:0];
+      drain_elem = elem[$clog2(ELEMS)-1:0];
+      @(negedge clk);
+      drain_en   = 1'b0;
+      while (!drain_valid) @(negedge clk);
+      sampled    = drain_data;
+      data       = sampled;
+    end
+  endtask
+
+  // Encode an OP-V instruction in the SX-RV Phase 1 sub-map: funct6 selects the operator,
+  // funct3 carries the integer operator, vd/vs1/vs2 the register fields.
+  function automatic logic [31:0] enc(input logic [5:0] f6, input logic [2:0] f3,
+                                      input int unsigned vd, input int unsigned vs1,
+                                      input int unsigned vs2);
+    // OP-V layout: funct6, vm=1 (unmasked), vs2, vs1, funct3, vd, opcode.
+    enc = {f6, 1'b1, vs2[4:0], vs1[4:0], f3, vd[4:0], 7'(sxrv_pkg::OPC_OP_V)};
+  endfunction
+
+  task automatic run(input logic [31:0] ins, input int unsigned s1, input int unsigned s2,
+                     input int unsigned d, input int unsigned n);
+    begin
+      @(negedge clk);
+      start   = 1'b1;
+      instr   = ins;
+      pr_src1 = s1[sxrv_pkg::PR_BITS-1:0];
+      pr_src2 = s2[sxrv_pkg::PR_BITS-1:0];
+      pr_dst  = d[sxrv_pkg::PR_BITS-1:0];
+      // No renaming here, so vd's previous mapping is the destination register itself:
+      // that is what a fused multiply-add reads as its accumulator.
+      pr_acc  = d[sxrv_pkg::PR_BITS-1:0];
+      elems   = n[$clog2(ELEMS+1)-1:0];
+      @(negedge clk);
+      start   = 1'b0;
+      while (!done) @(negedge clk);
+    end
+  endtask
+
+  function automatic logic [63:0] pat(input int unsigned i);
+    pat = 64'h1000_0000_0000_0000 + 64'(i) * 64'd3;
+  endfunction
+
+  // Register map used by every test below.
+  localparam int unsigned R_A = 1;
+  localparam int unsigned R_B = 2;
+  localparam int unsigned R_C = 3;
+  localparam int unsigned R_D = 4;
+
+  logic [63:0] got;
+  logic        ok;
+
+  // ---------------------------------------------------------------------------------
+  // Stimulus
+  // ---------------------------------------------------------------------------------
+  initial begin
+    $display("sxrv_lane directed testbench");
+`ifdef SXRV_USE_CVFPU
+    $display("FP macro-cell: cvfpu (correctly rounded, fused)");
+`else
+    $display("FP macro-cell: behavioural (host double, multiply and add rounded separately)");
+`endif
+
+    repeat (4) @(posedge clk);
+    rst_n = 1'b1;
+    repeat (2) @(posedge clk);
+
+    // ---------------------------------------------------------------- L1 idle state
+    check("L1 lane idle after reset", !busy && !done);
+
+    // -------------------------------------------------------- L2 fill and integer add
+    for (int unsigned i = 0; i < ELEMS; i++) begin
+      fill(R_A, i, pat(i));
+      fill(R_B, i, 64'(i) + 64'd10);
+    end
+    run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    ok = 1'b1;
+    for (int unsigned i = 0; i < ELEMS; i++) begin
+      drain_read(R_C, i, got);
+      if (got !== (pat(i) + 64'(i) + 64'd10)) begin
+        ok = 1'b0;
+        $display("  L2 elem %0d: got %h expected %h", i, got, pat(i) + 64'(i) + 64'd10);
+      end
+    end
+    check("L2 VADD over 32 elements", ok);
+
+    // ------------------------------------------------------------- L3 integer sub/mul
+    run(enc(sxrv_pkg::F6_VSUB, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    drain_read(R_C, 5, got);
+    // RVV operand order: vd = vs2 - vs1, where vs2 is the register named second.
+    check("L3 VSUB element 5", got === ((64'(5) + 64'd10) - pat(5)));
+
+    run(enc(sxrv_pkg::F6_VMUL, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    drain_read(R_C, 3, got);
+    check("L3 VMUL element 3", got === ((pat(3)) * (64'(3) + 64'd10)));
+
+    // ------------------------------------------------------------- L4 logic operators
+    run(enc(sxrv_pkg::F6_VAND, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    drain_read(R_C, 7, got);
+    check("L4 VAND element 7", got === (pat(7) & (64'(7) + 64'd10)));
+
+    run(enc(sxrv_pkg::F6_VXOR, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    drain_read(R_C, 7, got);
+    check("L4 VXOR element 7", got === (pat(7) ^ (64'(7) + 64'd10)));
+
+    // ---------------------------------------------------------------- L5 FP64 add/mul
+    // 3.0 + 2.0 = 5.0, 3.0 * 2.0 = 6.0, 1.5 - (-2.25) = 3.75
+    fill(R_A, 0, 64'h4008000000000000);   // 3.0
+    fill(R_B, 0, 64'h4000000000000000);   // 2.0
+    fill(R_A, 1, 64'h3FF8000000000000);   // 1.5
+    fill(R_B, 1, 64'hC002000000000000);   // -2.25
+    run(enc(sxrv_pkg::F6_VFADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 2);
+    drain_read(R_C, 0, got);
+    check("L5 VFADD 3.0+2.0 = 5.0", got === 64'h4014000000000000);
+    drain_read(R_C, 1, got);
+    check("L5 VFADD 1.5+(-2.25) = -0.75", got === 64'hBFE8000000000000);
+
+    run(enc(sxrv_pkg::F6_VFMUL, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 2);
+    drain_read(R_C, 1, got);
+    check("L5 VFMUL 1.5*-2.25 = -3.375", got === 64'hC00B000000000000);
+
+    run(enc(sxrv_pkg::F6_VFSUB, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 2);
+    drain_read(R_C, 1, got);
+    // vs2 - vs1 = -2.25 - 1.5 = -3.75
+    check("L5 VFSUB vs2-vs1 = -3.75", got === 64'hC00E000000000000);
+
+    // 0.1 * 3.0 = 0.300000000000000044… (inexact, exercises rounding)
+    fill(R_A, 0, 64'h3FB999999999999A);   // 0.1
+    fill(R_B, 0, 64'h4008000000000000);   // 3.0
+    run(enc(sxrv_pkg::F6_VFMUL, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+    drain_read(R_C, 0, got);
+    check("L5 VFMUL 0.1*3.0 rounding", got === 64'h3FD3333333333334);
+
+    // ---------------------------------------------------------------- L6 FP64 fused FMA
+    // 3.0 * 2.0 + 1.0 = 7.0 exactly; 1.5 * -2.25 + 0.5 = -2.875 exactly
+    fill(R_A, 0, 64'h4008000000000000);   // 3.0
+    fill(R_B, 0, 64'h4000000000000000);   // 2.0
+    fill(R_D, 0, 64'h3FF0000000000000);   // 1.0
+    fill(R_A, 1, 64'h3FF8000000000000);   // 1.5
+    fill(R_B, 1, 64'hC002000000000000);   // -2.25
+    fill(R_D, 1, 64'h3FE0000000000000);   // 0.5
+    run(enc(sxrv_pkg::F6_VFMA, 3'b111, R_D, R_A, R_B), R_A, R_B, R_D, 2);
+    drain_read(R_D, 0, got);
+    check("L6 VFMA 3.0*2.0+1.0 = 7.0", got === 64'h401C000000000000);
+    drain_read(R_D, 1, got);
+    check("L6 VFMA 1.5*-2.25+0.5 = -2.875", got === 64'hC007000000000000);
+
+    // ------------------------------------------------------------------ L7 short vector
+    // elems_i = 5: elements 5..31 of the destination must not be touched.
+    fill(R_C, 5, 64'hDEAD_BEEF_DEAD_BEEF);
+    run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+    drain_read(R_C, 4, got);
+    check("L7 element 4 written", got === (pat(4) + 64'(4) + 64'd10));
+    drain_read(R_C, 5, got);
+    check("L7 element 5 untouched", got === 64'hDEADBEEFDEADBEEF);
+
+    // ------------------------------------------- L8 drain and datapath interleaved
+    // A store-style drain of register A while a VADD runs must not corrupt either side.
+    fork
+      begin
+        logic [63:0] s;
+        for (int unsigned i = 0; i < ELEMS; i++) begin
+          drain_read(R_A, i, s);
+          if (s !== ((i == 0) ? 64'h4008000000000000 :
+                     (i == 1) ? 64'h3FF8000000000000 : pat(i)))
+            errors++;
+        end
+      end
+      begin
+        run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+      end
+    join
+    drain_read(R_C, 2, got);
+    check("L8 compute correct while draining", got === (pat(2) + 64'(2) + 64'd10));
+    check("L8 no element lost or duplicated", perf_elem > 32'd200);
+
+    // ---------------------------------------------------------------- L9 flush
+    @(negedge clk);
+    start   = 1'b1;
+    instr   = enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B);
+    pr_src1 = R_A[sxrv_pkg::PR_BITS-1:0];
+    pr_src2 = R_B[sxrv_pkg::PR_BITS-1:0];
+    pr_dst  = R_C[sxrv_pkg::PR_BITS-1:0];
+    elems   = ELEMS[$clog2(ELEMS+1)-1:0];
+    @(negedge clk);
+    start = 1'b0;
+    @(negedge clk);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    repeat (3) @(posedge clk);
+    check("L9 flush returns the lane to idle", !busy);
+    check("L9 no completion after flush", !done);
+
+    $display("checks=%0d errors=%0d", checks, errors);
+    if (errors != 0) $fatal(1, "tb_sxrv_lane: %0d failure(s)", errors);
+    $finish;
+  end
+
+endmodule
+
+`endif

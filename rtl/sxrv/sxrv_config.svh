@@ -30,7 +30,7 @@
 `define SXRV_CFG_MEM_UNITS          4        // GDDR7-32000 channels/units
 `define SXRV_CFG_ID_W               8        // CV-X-IF transaction id width
 `define SXRV_CFG_DMA_TAGS           8        // async 2D DMA completion tags
-`define SXRV_CFG_NUM_FU             6        // VFU, MXU, SFU, HBLSU, HOLSU, DMA
+`define SXRV_CFG_NUM_FU             8        // VFU, MXU, SFU, HBLSU, HOLSU, DMA, PERM, reserved
 `define SXRV_CFG_TLB_ENTRIES        64       // shared L2 TLB entries (128 when the die allows)
 `define SXRV_CFG_TLB_WAYS           4        // shared L2 TLB associativity
 `define SXRV_CFG_PTW_PORTS          3        // page-table walker arbitration ports

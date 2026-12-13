@@ -7,6 +7,8 @@ directory holds the piece that attaches SX-RV to it.
 | --- | --- | --- |
 | `sxrv_cvxif_shim.sv` | The only module that knows both CVA6's packed CV-X-IF types and the sequencer's flat ports. Unpacks issue/register/commit, packs result, exports the fault channel. | Inside the CVA6 build only — it takes `x_issue_req_t` and friends as `parameter type`. |
 | `anchors.json` | The six attachment points: file, exact anchor line, required change, area. Checked by `scripts/check_anchors.py`. | — |
+| `patches/` | The three phase-1 changes as unified diffs: `core/id_stage.sv` twice, `core/commit_stage.sv` once. Applied to a **copy** of the pinned commit. | `git apply -p1`, from the root of that copy. |
+| `../scripts/apply_overlay.py` | Extracts the pinned commit with `git archive` into `build/cva6-overlay` and applies `patches/` in order. `--check` is the dry run. | — |
 
 ## Why an anchor map instead of a patch
 
@@ -22,19 +24,122 @@ does not:
    default, so an unmodified CVA6 build is bit-identical to upstream until the integration
    is deliberately switched on.
 
+The map says *where*; the patches say *what*, in the only form a compiler can answer for.
+`apply_overlay.py --check` is the third check, next to `make anchors`: the map can still be
+accurate while the diff has drifted, and only an apply catches that.
+
+## The three patches
+
+Applied in order from the root of a tree at the pinned commit. Every added line of all
+three sits inside `` `ifdef SXRV_CVXIF ``, which is off by default.
+
+| Patch | File | Lines | What the hunk does |
+| --- | --- | --- | --- |
+| `0001-id-stage-opv-passthrough.patch` | `core/id_stage.sv` | +71 | Claims OP-V (`0x57`) and the vector widths of `0x07`/`0x27` for the sequencer and forwards them as `CVXIF`/`OFFLOAD` instead of an illegal instruction. Also clears `rd` for the operations that write no x-register, and sets the memory marker, which is what patch 0003 reads. |
+| `0002-id-stage-vtype-cache.patch` | `core/id_stage.sv` | +56 | Instantiates `rtl/sxrv/sxrv_vtype_cache.sv` beside the decode path: lookup keyed on the vset* on the decode port, rollback on the front-end `flush_i`, and three sideband nets named after the shim's `vl_i` / `vtype_i` / `vl_valid_i`. |
+| `0003-commit-stage-issue-as-commit.patch` | `core/commit_stage.sv` | +61 | Issue-as-commit: a non-writing coprocessor operation at the head of the ROB is acknowledged without waiting for a result. And `rtl/sxrv/sxrv_store_gate.sv` in front of the admission of a vector memory operation. |
+
+Why each hunk is this small:
+
+- **0001** is three comparisons and one override of the decoded entry. It does not touch
+  `decoder.sv`, because the decoder's job is unchanged: it still reports the encoding as
+  illegal, and the `CvxifEn` block still turns that into an `OFFLOAD`. What the override
+  adds is the guarantee that the opcode reaches the coprocessor whatever the width field
+  says — the scalar FP widths (`flh`/`flw`/`fld`) are left alone.
+- **0002** is one instance, three `assign`s and the sideband nets. No CVA6 state is added:
+  the cache holds speculative copies, the committed `(vtype, vl)` stays in the sequencer's
+  CSR shadow, and invalidation on flush is therefore a complete rollback.
+- **0003** adds no ports. Two predicates and one instance of the gate, then two edits
+  inside the existing commit process: widen the condition that opens a commit, and clear
+  the acknowledge while the gate says the store buffer has not drained.
+
+### Two scoreboard bits are borrowed, on purpose
+
+`scoreboard_entry_t` has no field for "this is a vector memory operation" and the commit
+stage never sees the instruction word. Rather than add ports to `id_stage`, `issue_stage`
+and `cva6.sv` in this phase, the decode writes two bits the core already carries:
+
+| Bit | Borrowed meaning | Why it is free |
+| --- | --- | --- |
+| `rd == 0` | no x-register result | the convention CVA6 itself uses for a CV-X-IF transaction that does not write back. |
+| `use_pc` | touches memory | read only to force operand A from the PC; the coprocessor's operands come from the register transaction. |
+
+Both belong in a proper sideband type at P1, at which point this table and the two
+`assign`s in patch 0003 go away.
+
+### What the patches do not do
+
+- The three sideband nets stop at the `id_stage` boundary. Connecting them to
+  `sxrv_cvxif_shim.vl_i` / `vtype_i` / `vl_valid_i` is three lines in `core/cva6.sv`, left
+  out because it would add ports to `id_stage` and touch a fourth file.
+- The fill port of the shadow is tied off. The resolve comes from the sequencer; until the
+  sideband exists there is nothing to fill from, so the lookup misses and the counters stay
+  at zero. The `avl_imm_i` key also means a register-AVL `vsetvl` cannot hit by
+  construction.
+- The gate's occupancy input is one bit (`no_st_pending_i`), not a count, so it sees empty
+  or not-empty rather than "≤ 8 entries". The drain loop releases on empty or after eight
+  cycles either way.
+- The fault channel the shim exports (`fault_valid` / `fault_id` / `fault_tval`) has no port
+  into `commit_stage`, so the *precise-fault* half of B3 is not in these patches. Before
+  the define is enabled in a simulator, the scoreboard assertion from
+  `reports/09-cva6-1i2p-integration.md` §12.2 is also still owed: a released slot must not
+  be reused before its id is retired, otherwise a late result can land on a younger
+  instruction.
+- `dma.2d` lives in `CUSTOM0` and is not claimed by 0001; it still reaches the sequencer
+  through the generic illegal-to-`OFFLOAD` path.
+
+## Where the anchor map and the code disagree
+
+Recorded here because `anchors.json` and `reports/09` are edited elsewhere and both need
+the correction.
+
+1. **B2b: "Only the OP-V `funct3 = 111` space must be forwarded, which CV-X-IF already
+   does."** CV-X-IF already forwards *every* encoding the decoder rejects, so the sentence
+   is right about the effect and wrong about the mechanism, and it is right only while the
+   map keeps `funct3 = 111`. On the standard RVV widths, `0x07 funct3 = 010` is `flw`: a
+   vector load would decode into the FPU and the LSU without ever reaching the coprocessor.
+2. **B2b: "No edit" and "the 4-entry shadow lives beside the sequencer".** Phase 1
+   instantiates the shadow in `id_stage.sv`, which is where it can see the decode port, and
+   the anchor's area figure (0 kGE) does not describe a 4-entry CAM.
+3. **B2a names the define `SXRV_ENABLE`; the patches use `SXRV_CVXIF`.** One name has to
+   win, or a build will switch on the frontend half and not the decode half.
+4. **B3 is one anchor for two changes with different costs.** The early release needs no
+   new port and is in patch 0003; the fault-admission gate needs the sequencer's fault
+   channel as a new `commit_stage` input and is not.
+5. **The shim's `vtype_i` is 64 bits, the shadow's `vtype_o` is 11.** One of the two is
+   wrong; the architectural `vtype` CSR is 64 bits wide and only its low bits are defined,
+   so the adapter in 0002 zero-extends and the shim is the side to look at.
+
 ## The six points
 
 | ID | File | What happens there |
 | --- | --- | --- |
 | B1 | `core/cva6.sv` | No edit: `cvxif_req_o`/`cvxif_resp_i` already carry one issue per cycle to the shim. |
 | B2a | `core/frontend/frontend.sv` | `sxrv_macrofusion` between the instruction queue output and the entry handed to `id_stage`. |
-| B2b | `core/id_stage.sv` | No new architectural state: `vsetvli` is decoded on the SX-RV side, the 4-entry shadow lives beside the sequencer. |
-| B3 | `core/commit_stage.sv` | Fault admission for vector memory operations; early release of a non-writing coprocessor slot. |
+| B2b | `core/id_stage.sv` | No new architectural state: `vsetvli` is decoded on the SX-RV side, the 4-entry shadow lives beside the sequencer. Patch 0002 puts a speculative copy of it in `id_stage`. |
+| B3 | `core/commit_stage.sv` | Fault admission for vector memory operations; early release of a non-writing coprocessor slot. Patch 0003 implements the second half. |
 | B4a | `core/load_store_unit.sv` | `sxrv_store_gate` in front of the vector port: drain ≤ 8 entries, no per-element CAM. |
 | B4b | `core/cva6_mmu/cva6_mmu.sv` | `sxrv_l2tlb` between the shared-TLB/PTW request path and `cva6_ptw`; the existing PTW is reused. |
 
+## Running it
+
+```
+python3 scripts/apply_overlay.py --check        # every patch still applies, deps/cva6 untouched
+python3 scripts/apply_overlay.py                # build/cva6-overlay: pinned commit + three patches
+python3 scripts/apply_overlay.py --dest /tmp/x  # somewhere else
+```
+
+The copy is a plain tree at the pinned commit with no `.git`, so `git -C deps/cva6 status`
+stays empty and a submodule bump stays a one-line change. The `core/cvfpu`, `vendor/` and
+`core/cache_subsystem/hpdcache` submodules are not part of `git archive`; a build of the
+copy needs them copied in, plus `rtl/sxrv/*.sv` on the file list for the two instantiations.
+
 ## Status
 
-The shim is written and reviewed but **not elaborated**: a full `cva6_top` build is a P1
-exit criterion (see `reports/09-cva6-1i2p-integration.md`). The area figures for these
-boundaries are pre-layout estimates recorded in `rtl/area/area_budget.csv`.
+The three patches apply and elaborate, nothing more. Checked: `slang 12.1`, target
+`cv32a60x` (which sets `CvxifEn`), top `cva6_example_obi`, 0 errors and the same 12
+warnings with `SXRV_CVXIF` defined and undefined. Not checked: any simulation, the
+resulting netlist, and the shim itself, which is still not part of any compile — a full
+`cva6_top` plus shim build remains a P1 exit criterion (see
+`reports/09-cva6-1i2p-integration.md`). The area figures for these boundaries are pre-layout
+estimates recorded in `rtl/area/area_budget.csv`.

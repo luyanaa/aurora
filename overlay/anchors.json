@@ -1,6 +1,6 @@
 {
   "cva6_submodule": "deps/cva6",
-  "comment": "Machine-checked integration map. scripts/check_anchors.py fails if any anchor disappears, so this table cannot rot silently. 'change' is what the integration patch must do at that point; nothing here is applied to deps/cva6.",
+  "comment": "Machine-checked integration map. scripts/check_anchors.py fails if any anchor disappears, so this table cannot rot silently. 'change' is what the integration does at that point; nothing here is applied to deps/cva6. The mechanism for the three Phase 1 changes is overlay/patches/*.patch, applied to a copy of the pinned commit by scripts/apply_overlay.py with the SXRV_CVXIF define; this file is the description, the patches are the code, and the anchor strings are what the check verifies. Corrections made after the patches were written are marked 'corrected:' - each one is a place where the original text and the upstream code disagreed.",
   "boundaries": [
     {
       "id": "B1",
@@ -13,6 +13,7 @@
         "sxrv_rat",
         "sxrv_viq"
       ],
+      "patch": null,
       "area_kge": 0
     },
     {
@@ -20,55 +21,65 @@
       "name": "instruction-queue output hook for addi+bne fusion",
       "file": "core/frontend/frontend.sv",
       "anchor": "  ) i_instr_queue (",
-      "change": "insert sxrv_macrofusion between the queue output and the fetch_entry_if presented to id_stage; guarded by `ifdef SXRV_ENABLE, default off.",
+      "change": "Phase 2: insert sxrv_macrofusion between the queue output and the fetch_entry_if presented to id_stage. Not in the Phase 1 patch set, so the module is written and tested but not instantiated. corrected: the guard is SXRV_CVXIF, the same define the other two patches use - an earlier draft called it SXRV_ENABLE, and two names would let a build switch on the decode half without the frontend half.",
       "sxrv_side": [
         "sxrv_macrofusion"
       ],
+      "patch": null,
       "area_kge": 25
     },
     {
       "id": "B2b",
-      "name": "vtype/vl shadow and custom decode passthrough",
+      "name": "OP-V passthrough and the 4-entry (vtype, vl) shadow",
       "file": "core/id_stage.sv",
       "anchor": "  scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0]       decoded_instruction;",
-      "change": "no ISA state is added to CVA6: vsetvli is decoded on the SX-RV side (CV-X-IF) and the 4-entry shadow feeds vl/vtype to the sequencer. Only the OP-V funct3=111 space must be forwarded, which CV-X-IF already does.",
+      "change": "Two changes in one file, patches 0001 and 0002. corrected, and the correction matters: an unknown opcode does NOT stay in the decoder. decoder.sv reports it as illegal_instr and the CvxifEn block below rewrites that into CVXIF/OFFLOAD, so OP-V already reached the coprocessor before this patch. The real reason the patch is needed is the scalar FP overlap: at the standard RVV widths, 0x07 funct3=010 is flw and 0x27 funct3=010 is fsw, which decode into the FPU and the LSU and never reach CV-X-IF at all. The patch claims those opcodes outright (funct3 101/110/111) and leaves 000-011 alone, and it makes the sequencer's issue_resp.accept the only thing that decides legality. No ISA state is added to CVA6: vsetvli is decoded on the SX-RV side and the 4-entry shadow is instantiated here because id_stage is the only module that sees the decode port. corrected: the area line was 0 kGE, which cannot be right for a 4-entry vtype/AVL CAM plus its comparators; it is 8 kGE. corrected: the module exposes hit_o, not vl_valid_o, and it keys on avl_imm_i, so a register-AVL vsetvl can never hit - the shim drives vl_vl_valid from the committed CSR value and uses hit_o only as the speculative fast path.",
       "sxrv_side": [
         "sxrv_vtype_cache"
       ],
-      "area_kge": 0
+      "patch": "overlay/patches/0001-id-stage-opv-passthrough.patch, overlay/patches/0002-id-stage-vtype-cache.patch",
+      "area_kge": 8
     },
     {
       "id": "B3",
-      "name": "commit gate and early release",
+      "name": "commit path: issue-as-commit early release (Phase 1) and HBLSU fault admission (Phase 2)",
       "file": "core/commit_stage.sv",
       "anchor": "  assign pc_o = commit_instr_i[0].pc;",
-      "change": "insert the fault-admission gate: a vector memory operation reaches commit only when the HBLSU head/tail check returned no_fault; on fault, drive x_commit.commit_kill and raise the precise exception. Non-writing CV-X-IF operations release their scoreboard slot here instead of waiting for a result.",
+      "change": "Two changes live here and only the first is Phase 1. (a) Early release, patch 0003: a coprocessor operation that writes no scalar register (fu == CVXIF, rd == 0) opens the commit slot without waiting for completion, so a 110-cycle vector access cannot block the scalar ROB; it needs no new port, which is what keeps the patch inside commit_stage.sv. (b) Fault admission, Phase 2: a vector memory operation must not commit before the HBLSU head/tail lookup returns no_fault. corrected: (b) needs fault_valid/fault_id/fault_tval as new commit_stage inputs, so it does not fit the no-new-port shape of (a) and is deliberately absent; the 10 kGE in the ledger covers both, and the split is recorded here so that the remaining 4 kGE of port and routing cost is not mistaken for headroom.",
       "sxrv_side": [
         "sxrv_sequencer"
       ],
-      "area_kge": 10
+      "patch": "overlay/patches/0003-commit-stage-issue-as-commit.patch",
+      "area_kge": 6
     },
     {
       "id": "B4a",
-      "name": "store-buffer drain gate",
+      "name": "store-buffer drain gate in front of the vector port",
       "file": "core/load_store_unit.sv",
-      "anchor": "      .store_buffer_empty_i (store_buffer_empty),",
-      "change": "insert sxrv_store_gate in front of the vector port: a vector load/store or 2D DMA waits until the store buffer drains (<= 8 entries) instead of carrying a per-element CAM.",
+      "anchor": "  logic store_buffer_empty;",
+      "change": "Phase 2 at this file: sxrv_store_gate between the store buffer and the vector port, draining at most 8 entries and no per-element CAM. corrected: Phase 1 does not put the gate here. Patch 0003 instantiates it at the commit boundary instead, fed by the single no_st_pending_i bit rather than by an occupancy count, because that shape fits commit_stage.sv without adding ports. The two gates are therefore a coarse (commit) and a fine (per-port) version of the same policy, not duplicates; when this anchor lands, the commit-side copy becomes redundant and should be deleted rather than kept.",
       "sxrv_side": [
         "sxrv_store_gate"
       ],
+      "patch": null,
       "area_kge": 85
     },
     {
       "id": "B4b",
       "name": "shared L2 TLB and 3-way PTW arbitration",
       "file": "core/cva6_mmu/cva6_mmu.sv",
-      "anchor": "  assign new_ptw_req = shared_tlb_vaddr == shared_tlb_vaddr_prev ? '0 : shared_tlb_access && !shared_tlb_hit;",
-      "change": "insert sxrv_l2tlb between the shared TLB/PTW request path and cva6_ptw: port 0 scalar (highest priority), port 1 HBLSU head/tail, port 2 HOLSU merged misses. The existing PTW is reused, not duplicated.",
+      "anchor": "  ) i_ptw (",
+      "change": "Phase 2: insert sxrv_l2tlb between the shared TLB/PTW request path and cva6_ptw; port 0 scalar (highest priority, protects the precise trap), port 1 the HBLSU head/tail double lookup, port 2 the HOLSU merge port. Not in the Phase 1 patch set; the module passes its own testbench and the memory path is physically addressed until this lands.",
       "sxrv_side": [
         "sxrv_l2tlb"
       ],
+      "patch": null,
       "area_kge": 0
     }
+  ],
+  "open_items": [
+    "Sideband width: sxrv_cvxif_shim.vl_i/vtype_i are 64-bit (they match the sequencer's flat ports and the disp_req_t fields), while sxrv_vtype_cache.vtype_o is the 11 architectural bits. Patch 0002 zero-extends, which is correct because RVV vtype is an XLEN-wide CSR that only ever carries 11 defined bits, but the asymmetry should be resolved when the RVV CSR block lands - one of the two sides should change, and the shim is the cheaper place.",
+    "dma.2d lives in CUSTOM0 and is not claimed by patch 0001; the DMA unit is a stub in Phase 1, so the opcode needs no owner yet.",
+    "The patches elaborate and lint clean, but nothing exercises their behaviour: no simulation runs the patched core, and the shim still appears in no compile. Both are P1 exit criteria, not Phase 1 deliverables."
   ]
 }

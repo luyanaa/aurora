@@ -1,0 +1,251 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// Vector function unit: the lane array behind one dispatch port.
+//
+// The sequencer knows one unit called VFU. This module turns that single dispatch into
+// N_LANES lane starts, waits for the slowest lane, and completes the VIQ slot exactly once.
+// It is also where an operation the Phase 1 lanes cannot execute becomes a precise fault
+// instead of a hang: OP_VREC, OP_VSCAN, OP_VEXPAND and OP_VBREV all decode to FU_VFU with a
+// non-ALU op, and Phase 1 answers them with done.fault = 1. That keeps the unimplemented
+// half of the custom map honest - a program that uses it stops with a fault and a tval, and
+// no software-visible state is corrupted.
+//
+// Element partition: block interleaving, lane L owns elements [L*ELEMS, (L+1)*ELEMS). With
+// VL = N_LANES * ELEMS every lane executes a full slice. With a shorter VL the trailing
+// lanes execute nothing, which is why `elems` is clamped per lane and why a lane with a
+// zero count is marked inactive instead of being waited on.
+
+`ifndef SXRV_VFU_SV
+`define SXRV_VFU_SV
+
+module sxrv_vfu #(
+    parameter int unsigned N_LANES = sxrv_pkg::SIM_LANES,
+    parameter int unsigned REGS    = sxrv_pkg::VRF_REGS,
+    parameter int unsigned ELEMS   = sxrv_pkg::ELEMS_PER_LANE
+) (
+    input  logic                    clk_i,
+    input  logic                    rst_ni,
+    input  logic                    flush_i,
+    // ------------------------------------------------------------ dispatch (FU_VFU)
+    input  logic                    disp_valid_i,
+    output logic                    disp_ready_o,
+    input  sxrv_pkg::disp_req_t     disp_req_i,
+    output logic                    done_valid_o,
+    output sxrv_pkg::done_t         done_o,
+    // ------------------------------------------------------------ loader fill (per lane)
+    input  logic [N_LANES-1:0]                        fill_en_i,
+    input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      fill_reg_i,
+    input  logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     fill_elem_i,
+    input  logic [N_LANES-1:0][63:0]                  fill_data_i,
+    output logic [N_LANES-1:0]                        fill_ready_o,
+    // ------------------------------------------------------------ store drain (per lane)
+    input  logic [N_LANES-1:0]                        drain_en_i,
+    input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      drain_reg_i,
+    input  logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     drain_elem_i,
+    output logic [N_LANES-1:0]                        drain_valid_o,
+    output logic [N_LANES-1:0][63:0]                  drain_data_o,
+    // ------------------------------------------------------------ status
+    output logic                    busy_o,
+    output logic [31:0]             perf_done_o,    // operations completed
+    output logic [31:0]             perf_elems_o    // elements written by all lanes
+);
+
+  localparam int unsigned CW = $clog2(ELEMS + 1);
+
+  logic                         busy_q;
+  logic [3:0]                   idx_q, gen_q;
+  logic [31:0]                  instr_q;
+  logic [sxrv_pkg::PR_BITS-1:0] src1_q, src2_q, dst_q, acc_q;
+  logic                         op_supported_q;
+  logic [N_LANES-1:0]           lane_active_q;   // lanes that must complete this operation
+  logic [N_LANES-1:0]           lane_done_q;     // sticky per-operation lane completions
+  logic [N_LANES-1:0]           lane_done;       // one-cycle pulses from the lanes
+  logic [N_LANES-1:0]           start;
+  logic [N_LANES-1:0][CW-1:0]   elems;
+  logic                         fault_now;
+  logic                         done_now;
+  logic [31:0]                  perf_q;
+  logic [N_LANES-1:0]           lane_busy;
+  logic [N_LANES-1:0][31:0]     lane_elems;
+
+  // ---------------------------------------------------------------------------
+  // Per-lane element counts, clamped to the vector length
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    for (int unsigned l = 0; l < N_LANES; l++) begin
+      automatic int unsigned base = l * ELEMS;
+      automatic int unsigned left = (disp_req_i.vl > 64'(base)) ? int'(disp_req_i.vl) - base : 0;
+      elems[l] = (left > ELEMS) ? CW'(ELEMS) : CW'(left);
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Dispatch: broadcast the operation to every lane on one cycle
+  // ---------------------------------------------------------------------------
+  assign disp_ready_o = !busy_q;
+  assign busy_o       = busy_q;
+
+  // Phase 1 lanes implement OP_VALU only; everything else on this port faults.
+  logic op_supported;
+  assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
+                        (sxrv_pkg::sxrv_lane_decode(disp_req_i.instr) != sxrv_pkg::LOP_NONE);
+
+  always_comb begin
+    start = '0;
+    if (disp_valid_i && disp_ready_o && op_supported) begin
+      for (int unsigned l = 0; l < N_LANES; l++)
+        // A lane whose slice is empty must not be started at all: it has nothing to
+        // compute and would walk its FSM with elems = 0.
+        if (elems[l] != '0) start[l] = 1'b1;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // What the lanes see on the start cycle
+  //
+  // `start` is combinational with the dispatch, so on that cycle the registered copies
+  // still hold the *previous* operation. The lanes therefore read the dispatch request
+  // directly while it is on the port, and the registers are used from the next cycle on
+  // (for the completion path and for the fault's tval).
+  // ---------------------------------------------------------------------------
+  logic                    start_now;
+  logic [31:0]             instr_lane;
+  logic [sxrv_pkg::PR_BITS-1:0] src1_lane, src2_lane, dst_lane, acc_lane;
+
+  assign start_now  = disp_valid_i && disp_ready_o;
+  assign instr_lane = start_now ? disp_req_i.instr : instr_q;
+  assign src1_lane  = start_now ? disp_req_i.pr_src1 : src1_q;
+  assign src2_lane  = start_now ? disp_req_i.pr_src2 : src2_q;
+  assign dst_lane   = start_now ? disp_req_i.pr_dst : dst_q;
+  assign acc_lane   = start_now ? disp_req_i.pr_acc : acc_q;
+
+  // ---------------------------------------------------------------------------
+  // Lanes
+  // ---------------------------------------------------------------------------
+  for (genvar l = 0; l < N_LANES; l++) begin : gen_lane
+    sxrv_lane #(
+        .LANE_ID (l),
+        .REGS    (REGS),
+        .ELEMS   (ELEMS)
+    ) i_lane (
+        .clk_i         (clk_i),
+        .rst_ni        (rst_ni),
+        .flush_i       (flush_i),
+        .start_i       (start[l]),
+        .instr_i       (instr_lane),
+        .pr_src1_i     (src1_lane),
+        .pr_src2_i     (src2_lane),
+        .pr_dst_i      (dst_lane),
+        .pr_acc_i      (acc_lane),
+        .elems_i       (elems[l]),
+        .busy_o        (lane_busy[l]),
+        .done_o        (lane_done[l]),
+        .fill_en_i     (fill_en_i[l]),
+        .fill_reg_i    (fill_reg_i[l]),
+        .fill_elem_i   (fill_elem_i[l]),
+        .fill_data_i   (fill_data_i[l]),
+        .fill_ready_o  (fill_ready_o[l]),
+        .drain_en_i    (drain_en_i[l]),
+        .drain_reg_i   (drain_reg_i[l]),
+        .drain_elem_i  (drain_elem_i[l]),
+        .drain_valid_o (drain_valid_o[l]),
+        .drain_data_o  (drain_data_o[l]),
+        .perf_elem_o   (lane_elems[l])
+    );
+  end
+
+  // ---------------------------------------------------------------------------
+  // Completion: every active lane done, or an immediate fault for an unsupported op
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    fault_now = busy_q && !op_supported_q;
+    done_now  = busy_q && (fault_now || (&(lane_done_q | ~lane_active_q)));
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      busy_q         <= 1'b0;
+      idx_q          <= '0;
+      gen_q          <= '0;
+      instr_q        <= '0;
+      src1_q         <= '0;
+      src2_q         <= '0;
+      dst_q          <= '0;
+      op_supported_q <= 1'b0;
+      lane_active_q  <= '0;
+      lane_done_q    <= '0;
+      done_valid_o   <= 1'b0;
+      done_o         <= '0;
+      perf_q         <= '0;
+    end else begin
+      done_valid_o <= 1'b0;
+      done_o       <= '0;
+
+      if (flush_i) begin
+        busy_q        <= 1'b0;
+        lane_active_q <= '0;
+        lane_done_q   <= '0;
+      end else begin
+        if (disp_valid_i && disp_ready_o) begin
+          busy_q         <= 1'b1;
+          idx_q          <= disp_req_i.idx;
+          gen_q          <= disp_req_i.gen;
+          instr_q        <= disp_req_i.instr;
+          src1_q         <= disp_req_i.pr_src1;
+          src2_q         <= disp_req_i.pr_src2;
+          dst_q          <= disp_req_i.pr_dst;
+          acc_q          <= disp_req_i.pr_acc;
+          op_supported_q <= op_supported;
+          lane_done_q    <= '0;
+          for (int unsigned l = 0; l < N_LANES; l++)
+            lane_active_q[l] <= op_supported && (elems[l] != '0);
+        end else begin
+          for (int unsigned l = 0; l < N_LANES; l++)
+            if (lane_done[l]) lane_done_q[l] <= 1'b1;
+        end
+
+        if (done_now) begin
+          done_valid_o  <= 1'b1;
+          done_o.idx    <= idx_q;
+          done_o.data   <= '0;
+          done_o.fault  <= fault_now;
+          done_o.tval   <= fault_now ? {32'h0, instr_q} : '0;
+          done_o.gen    <= gen_q;
+          busy_q        <= 1'b0;
+          lane_active_q <= '0;
+          lane_done_q   <= '0;
+          perf_q        <= perf_q + 32'd1;
+        end
+      end
+    end
+  end
+
+  assign perf_done_o = perf_q;
+  always_comb begin
+    perf_elems_o = '0;
+    for (int unsigned l = 0; l < N_LANES; l++) perf_elems_o += lane_elems[l];
+  end
+
+  // ---------------------------------------------------------------------------
+  // Simulation checks
+  // ---------------------------------------------------------------------------
+  // synopsys translate_off
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && !flush_i && done_valid_o && !fault_now) begin
+      // No lane may still be working when the operation is declared complete.
+      if (|lane_busy) $error("sxrv_vfu: completion while a lane is still busy");
+      // A lane that was started must have contributed its elements.
+      for (int unsigned l = 0; l < N_LANES; l++)
+        if (lane_active_q[l] && !lane_done_q[l])
+          $error("sxrv_vfu: lane %0d active but not done at completion", l);
+    end
+    if (rst_ni && !flush_i && disp_valid_i && disp_ready_o && !op_supported)
+      $display("sxrv_vfu: faulting unsupported op (op=%0d instr=%h)",
+               disp_req_i.op, disp_req_i.instr);
+  end
+  // synopsys translate_on
+
+endmodule
+
+`endif

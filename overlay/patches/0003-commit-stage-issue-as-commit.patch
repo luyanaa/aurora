@@ -1,0 +1,97 @@
+# 0003 -- core/commit_stage.sv: issue-as-commit and the store-buffer drain gate
+#
+# Releases the ROB head as soon as a non-writing coprocessor operation reaches it
+# instead of waiting for a result, and admits a vector memory operation only when
+# rtl/sxrv/sxrv_store_gate.sv reports the scalar store buffer drained. Both are
+# inside `ifdef SXRV_CVXIF; with the define undefined the preprocessed file is
+# byte-identical to upstream.
+#
+# Apply with `git apply -p1` after 0001 and 0002.
+#
+diff --git a/core/commit_stage.sv b/core/commit_stage.sv
+index 2644cc3..e7d701c 100644
+--- a/core/commit_stage.sv
++++ b/core/commit_stage.sv
+@@ -121,6 +121,50 @@ CVA6Cfg.NrCommitPorts
+   end
+ 
+   assign pc_o = commit_instr_i[0].pc;
++`ifdef SXRV_CVXIF
++  // ---------------------------------------------------------------------------
++  // SX-RV commit boundary
++  // (overlay/patches/0003-commit-stage-issue-as-commit.patch)
++  //
++  // Two changes, both compiled out unless the overlay is switched on.
++  //
++  // 1. issue-as-commit. A coprocessor operation that writes no scalar register
++  //    has nothing left to wait for: x_commit fires when issue accepts the
++  //    transaction, so the head of the ROB may be released then instead of when
++  //    a result comes back. Without it a 110-cycle vector access holds the
++  //    scalar ROB. The decode marks the destination as x0 for exactly this
++  //    class (patch 0001), the same convention the scoreboard uses for a
++  //    transaction that does not write back.
++  //
++  // 2. store-buffer drain gate. A vector memory operation is admitted to the
++  //    memory side by this acknowledge, so holding the acknowledge holds it at
++  //    the head of the ROB until sxrv_store_gate reports the scalar store
++  //    buffer drained. The LSU exports one bit, not an occupancy count, so the
++  //    gate sees "empty" or "not empty": enough for the drain loop, which
++  //    releases on empty or after eight cycles.
++  // ---------------------------------------------------------------------------
++  logic sxrv_x_nonwriting;     // head is a coprocessor op with no x-register result
++  logic sxrv_x_mem;            // ... and it is a vector memory operation
++  logic sxrv_x_store_release;  // the scalar store buffer is drained for it
++  logic [3:0] sxrv_sb_entries;
++
++  assign sxrv_x_nonwriting = commit_instr_i[0].fu == CVXIF && commit_instr_i[0].rd == 5'b0;
++  // use_pc carries the memory marker for these operations, see patch 0001
++  assign sxrv_x_mem        = sxrv_x_nonwriting && commit_instr_i[0].use_pc;
++  assign sxrv_sb_entries   = no_st_pending_i ? 4'd0 : 4'd1;
++
++  sxrv_store_gate i_sxrv_store_gate (
++      .clk_i        (clk_i),
++      .rst_ni       (rst_ni),
++      .flush_i      (flush_dcache_i),
++      .vec_mem_req_i(sxrv_x_mem),
++      .sb_entries_i (sxrv_sb_entries),
++      .release_o    (sxrv_x_store_release),
++      .drain_o      (),
++      .drained_o    (),
++      .perf_stall_o ()
++  );
++`endif
+   // Dirty the FP state if we are committing anything related to the FPU
+   always_comb begin : dirty_fp_state
+     dirty_fp_state_o = 1'b0;
+@@ -179,7 +223,15 @@ CVA6Cfg.NrCommitPorts
+     flush_commit_o = 1'b0;
+ 
+     // we do not commit the instruction yet if we requested a halt
++`ifdef SXRV_CVXIF
++    // SX-RV: a non-writing coprocessor operation is committable as soon as it
++    // reaches the head of the ROB, whether or not a result is on its way. The
++    // else branch is the upstream condition verbatim, so that the preprocessed
++    // output of a build without the define is unchanged.
++    if ((commit_instr_i[0].valid || sxrv_x_nonwriting) && !halt_i) begin
++`else
+     if (commit_instr_i[0].valid && !halt_i) begin
++`endif
+       // we will not commit the instruction if we took an exception
+       if (commit_instr_i[0].ex.valid
+       || ((CVA6Cfg.SdtrigEtrigger || CVA6Cfg.SdtrigItrigger) && sdtrig_commit_std_exception_valid_i
+@@ -215,6 +267,15 @@ CVA6Cfg.NrCommitPorts
+             commit_ack_o[0] = 1'b0;
+           end
+         end
++`ifdef SXRV_CVXIF
++        // SX-RV: a vector memory operation is admitted here, so it is held until
++        // the scalar store buffer has drained. It must not read a location a
++        // scalar store has produced but not yet written out.
++        if (sxrv_x_mem && !sxrv_x_store_release) begin
++          commit_ack_o[0] = 1'b0;
++          we_gpr_o[0]     = 1'b0;
++        end
++`endif
+         // ---------
+         // FPU Flags
+         // ---------

@@ -244,7 +244,7 @@ module tb_sxrv_sequencer;
     fu_hold = '0;
 
     for (int unsigned i = 0; i < 8; i++) begin
-      INSTR_VALU[i] = enc_opv(6'h00, 5'(i), 5'(i), 5'(i + 1));
+      INSTR_VALU[i] = enc_opv(sxrv_pkg::F6_VADD, 5'(i), 5'(i), 5'(i + 1));
       INSTR_VLD[i]  = enc_load(5'(i), 5'(i));
     end
 
@@ -254,7 +254,8 @@ module tb_sxrv_sequencer;
 
     // ------------------------------------------------------------------ T1 reset
     check("T1 empty after reset", empty && (count == 0));
-    check("T1 free list holds 160 physical registers", free_pr == 8'd160);
+    check("T1 free list holds PHYS-ARCH registers",
+          free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
 
     // ------------------------------------------------------------------ T2 one op
     issue(INSTR_VALU[0], 8'd1);
@@ -264,7 +265,8 @@ module tb_sxrv_sequencer;
     check("T2 dispatched once", perf_dispatch == 1);
     wait_cycles(8);
     check("T2 retired and queue empty", empty);
-    check("T2 physical register returned", free_pr == 8'd160);
+    check("T2 physical register returned",
+          free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
 
     // -------------------------------------------------------------- T3 dual issue
     fu_hold[0] = 1'b1;  // hold the VFU
@@ -301,12 +303,13 @@ module tb_sxrv_sequencer;
     flush = 1'b0;
     wait_cycles(1);
     check("T5 flush empties the queue", empty && (count == 0));
-    check("T5 flush restores the free list", free_pr == 8'd160);
+    check("T5 flush restores the free list",
+          free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
     fu_hold[3] = 1'b0;
 
     // ------------------------------------------------------------------ T6 RAW
     issue(INSTR_VLD[5], 8'd50);                      // writes v5
-    issue(enc_opv(6'h00, 5'd6, 5'd5, 5'd7), 8'd51);  // reads v5
+    issue(enc_opv(sxrv_pkg::F6_VADD, 5'd6, 5'd5, 5'd7), 8'd51);  // reads v5
     wait_cycles(1);
     check("T6 consumer not dispatched beside the producer",
           (dispatch_time[51] == 0) || (dispatch_time[51] > dispatch_time[50]));
@@ -353,7 +356,8 @@ module tb_sxrv_sequencer;
     wait_cycles(2);
     kill_valid = 1'b0;
     check("T9 kill drops the queue", empty);
-    check("T9 kill restores the free list", free_pr == 8'd160);
+    check("T9 kill restores the free list",
+          free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
     fu_hold[0] = 1'b0;
 
     // ------------------------------------------------------------------ T10 stream
@@ -371,7 +375,8 @@ module tb_sxrv_sequencer;
     wait_cycles(60);
     check("T10 every issued instruction was accepted", perf_accept == accepts_expected);
     check("T10 drained", empty);
-    check("T10 free list intact at the end", free_pr == 8'd160);
+    check("T10 free list intact at the end",
+          free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (cycles=%0d)", checks, errors, cycle);

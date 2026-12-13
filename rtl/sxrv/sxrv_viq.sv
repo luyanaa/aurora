@@ -120,6 +120,12 @@ module sxrv_viq #(
           if (ent[j].writes_vreg &&
               ((ent[j].vd_arch == ent[i].vs1_arch) || (ent[j].vd_arch == ent[i].vs2_arch)))
             cand[i] = 1'b0;
+          // A read-modify-write operation also consumes the register vd names, so it
+          // depends on the producer of the *old* mapping. Renaming removed the WAR hazard
+          // on vd; it did not remove this RAW, and leaving it out lets an FMA dispatch
+          // while the load that fills its accumulator is still in flight.
+          if (ent[j].writes_vreg && ent[i].reads_vd && (ent[j].vd_arch == ent[i].vd_arch))
+            cand[i] = 1'b0;
           if (sxrv_pkg::sxrv_is_mem(ent[i].op) && sxrv_pkg::sxrv_is_mem(ent[j].op) &&
               !dispatched[j])
             cand[i] = 1'b0;
@@ -199,6 +205,7 @@ module sxrv_viq #(
       disp_req_o[p].wb            = ent[sel_idx[p]].wb;
       disp_req_o[p].rd            = ent[sel_idx[p]].rd;
       disp_req_o[p].gen           = ent[sel_idx[p]].gen;
+      disp_req_o[p].pr_acc        = ent[sel_idx[p]].pr_old;
     end
   end
 

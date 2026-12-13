@@ -1,0 +1,841 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// End-to-end testbench for the Phase 1 SX-RV core: CV-X-IF issue, sequencer, lane array,
+// unit-stride loader/storer, AXI4 memory model.
+//
+// It drives the core the way CVA6 will: one instruction per cycle on the issue port, with
+// rs1 carrying the base address and vl/vtype on the sideband. The building blocks are
+// therefore the real things - a load fills the vector register file through the HBLSU, an
+// ALU or FMA operation consumes it in the lanes, a store drains it back - and every check
+// is made against memory that the testbench itself wrote and read through the hierarchy of
+// the AXI model, not against an internal signal.
+//
+// Memory map (byte addresses into the RAM model):
+//   0x1000 A   0x2000 B   0x3000 C      integer vectors, 128 elements of 64 bits
+//   0x4000 X   0x5000 Y   0x6000 Z      FP64 vectors, 128 elements of 64 bits
+//
+// The test programs:
+//   T2  C = A + B                       integer add through the memory path
+//   T3  Z = X*Y + Z                     the DAXPY-shaped kernel, FP64 fused multiply-add
+//   T4  C = A + B with vl = 40          a short VFU operation must not touch the tail
+//   T5  vmmacc.k32                       a reserved unit must raise a precise fault
+//   T6  vadd, fence.v, vadd              the barrier orders them and both results are right
+//   T7  two independent operations       the two dispatch ports must be used together
+//   T8  the same add on N_LANES = 8      one parameter, twice the lanes, same answer
+
+`ifndef TB_SXRV_CORE_SV
+`define TB_SXRV_CORE_SV
+
+module tb_sxrv_core;
+
+  localparam int unsigned L4     = 4;
+  localparam int unsigned L8     = 8;
+  localparam int unsigned ELEMS  = sxrv_pkg::ELEMS_PER_LANE;
+  localparam int unsigned VL4    = L4 * ELEMS;   // 128
+  localparam int unsigned VL8    = L8 * ELEMS;   // 256
+  localparam int unsigned AXI_W  = 512;
+  localparam int unsigned AXI_ID = 4;
+
+  logic clk = 1'b0;
+  logic rst_n = 1'b0;
+  always #1 clk = ~clk;
+
+  // Cycle counter. A vector core's first-order performance number is elements per cycle,
+  // and it is the only way to state honestly how far the Phase 1 element cadence is from
+  // the 32-elements-per-cycle target: every element costs a register-file read per
+  // operand, which is the operand collector's job (Phase 2).
+  int unsigned cyc;
+  always_ff @(posedge clk) if (!rst_n) cyc <= 0; else cyc <= cyc + 1;
+
+  int unsigned checks = 0;
+  int unsigned errors = 0;
+
+  // binary64 conversion for the expected-value side, so the testbench does not have to
+  // hand-write 128 constants.
+  function automatic logic [63:0] f64(input real v);
+    f64 = $realtobits(v);
+  endfunction
+
+  task automatic check(input string name, input bit cond);
+    checks++;
+    if (!cond) begin
+      errors++;
+      $display("FAIL %0s", name);
+    end else begin
+      $display("PASS %0s", name);
+    end
+  endtask
+
+  // ---------------------------------------------------------------------------------
+  // Two cores: four lanes (the simulation default) and eight lanes (the parameter proof)
+  // ---------------------------------------------------------------------------------
+  // CV-X-IF issue
+  logic             i_valid, i_ready, i_accept;
+  logic [31:0]      i_instr;
+  logic [7:0]       i_id;
+  logic [63:0]      i_rs1, i_rs2, i_vl, i_vtype;
+
+  // Result / fault
+  logic             r_valid, r_ready, r_we;
+  logic [7:0]       r_id;
+  logic [63:0]      r_data;
+  logic [4:0]       r_rd;
+  logic             f_valid;
+  logic [7:0]       f_id;
+  logic [63:0]      f_tval;
+
+  // Status
+  logic             busy, empty, barrier;
+  logic [4:0]       viq_count;
+  logic [7:0]       free_pr;
+  logic [31:0]      perf_accept, perf_dispatch, perf_dual, perf_elem;
+
+  // AXI master
+  logic [AXI_ID-1:0] arid, awid, rid, bid;
+  logic [31:0]       araddr, awaddr;
+  logic [7:0]        arlen, awlen;
+  logic [2:0]        arsize, awsize;
+  logic [1:0]        arburst, awburst, rresp, bresp;
+  logic              arvalid, arready, rvalid, rready, rlast;
+  logic [AXI_W-1:0]  rdata;
+  logic              awvalid, awready, wvalid, wready, wlast, bvalid, bready;
+  logic [AXI_W-1:0]  wdata;
+  logic [AXI_W/8-1:0] wstrb;
+
+  sxrv_core #(
+      .N_LANES    (L4),
+      .ELEMS      (ELEMS),
+      .AXI_DATA_W (AXI_W),
+      .AXI_ID_W   (AXI_ID)
+  ) dut (
+      .clk_i           (clk),
+      .rst_ni          (rst_n),
+      .issue_valid_i   (i_valid),
+      .issue_ready_o   (i_ready),
+      .issue_instr_i   (i_instr),
+      .issue_id_i      (i_id),
+      .issue_accept_o  (i_accept),
+      .issue_rs1_i     (i_rs1),
+      .issue_rs2_i     (i_rs2),
+      .vl_i            (i_vl),
+      .vtype_i         (i_vtype),
+      .kill_valid_i    (1'b0),
+      .kill_id_i       (8'h0),
+      .flush_i         (1'b0),
+      .result_valid_o  (r_valid),
+      .result_ready_i  (r_ready),
+      .result_id_o     (r_id),
+      .result_data_o   (r_data),
+      .result_rd_o     (r_rd),
+      .result_we_o     (r_we),
+      .fault_valid_o   (f_valid),
+      .fault_id_o      (f_id),
+      .fault_tval_o    (f_tval),
+      .axi_arid_o      (arid),
+      .axi_araddr_o    (araddr),
+      .axi_arlen_o     (arlen),
+      .axi_arsize_o    (arsize),
+      .axi_arburst_o   (arburst),
+      .axi_arvalid_o   (arvalid),
+      .axi_arready_i   (arready),
+      .axi_rid_i       (rid),
+      .axi_rdata_i     (rdata),
+      .axi_rresp_i     (rresp),
+      .axi_rlast_i     (rlast),
+      .axi_rvalid_i    (rvalid),
+      .axi_rready_o    (rready),
+      .axi_awid_o      (awid),
+      .axi_awaddr_o    (awaddr),
+      .axi_awlen_o     (awlen),
+      .axi_awsize_o    (awsize),
+      .axi_awburst_o   (awburst),
+      .axi_awvalid_o   (awvalid),
+      .axi_awready_i   (awready),
+      .axi_wdata_o     (wdata),
+      .axi_wstrb_o     (wstrb),
+      .axi_wlast_o     (wlast),
+      .axi_wvalid_o    (wvalid),
+      .axi_wready_i    (wready),
+      .axi_bid_i       (bid),
+      .axi_bresp_i     (bresp),
+      .axi_bvalid_i    (bvalid),
+      .axi_bready_o    (bready),
+      .busy_o          (busy),
+      .empty_o         (empty),
+      .viq_count_o     (viq_count),
+      .free_pr_o       (free_pr),
+      .barrier_o       (barrier),
+      .perf_accept_o   (perf_accept),
+      .perf_dispatch_o (perf_dispatch),
+      .perf_dual_o     (perf_dual),
+      .perf_elem_o     (perf_elem)
+  );
+
+  sxrv_axi_ram #(
+      .DATA_W  (AXI_W),
+      .ID_W    (AXI_ID),
+      .LATENCY (4)
+  ) i_ram (
+      .clk_i     (clk),
+      .rst_ni    (rst_n),
+      .arid_i    (arid),
+      .araddr_i  (araddr),
+      .arlen_i   (arlen),
+      .arsize_i  (arsize),
+      .arburst_i (arburst),
+      .arvalid_i (arvalid),
+      .arready_o (arready),
+      .rid_o     (rid),
+      .rdata_o   (rdata),
+      .rresp_o   (rresp),
+      .rlast_o   (rlast),
+      .rvalid_o  (rvalid),
+      .rready_i  (rready),
+      .awid_i    (awid),
+      .awaddr_i  (awaddr),
+      .awlen_i   (awlen),
+      .awsize_i  (awsize),
+      .awburst_i (awburst),
+      .awvalid_i (awvalid),
+      .awready_o (awready),
+      .wdata_i   (wdata),
+      .wstrb_i   (wstrb),
+      .wlast_i   (wlast),
+      .wvalid_i  (wvalid),
+      .wready_o  (wready),
+      .bid_o     (bid),
+      .bresp_o   (bresp),
+      .bvalid_o  (bvalid),
+      .bready_i  (bready),
+      .tb_we_i   (ram_we),
+      .tb_addr_i (ram_addr),
+      .tb_data_i (ram_wdata),
+      .tb_rdata_o(ram_rdata)
+  );
+
+  // The 8-lane proof uses its own core and its own memory so the two never interact.
+  logic             i8_valid, i8_ready, i8_accept;
+  logic [31:0]      i8_instr;
+  logic [7:0]       i8_id;
+  logic [63:0]      i8_rs1, i8_vl;
+  logic             r8_valid, f8_valid;
+  logic [7:0]       f8_id;
+  logic [63:0]      f8_tval;
+  logic [AXI_ID-1:0] arid8, awid8, rid8, bid8;
+  logic [31:0]       araddr8, awaddr8;
+  logic [7:0]        arlen8, awlen8;
+  logic [2:0]        arsize8, awsize8;
+  logic [1:0]        arburst8, awburst8, rresp8, bresp8;
+  logic              arvalid8, arready8, rvalid8, rready8, rlast8;
+  logic [AXI_W-1:0]  rdata8;
+  logic              awvalid8, awready8, wvalid8, wready8, wlast8, bvalid8, bready8;
+  logic [AXI_W-1:0]  wdata8;
+  logic [AXI_W/8-1:0] wstrb8;
+
+  sxrv_core #(
+      .N_LANES    (L8),
+      .ELEMS      (ELEMS),
+      .AXI_DATA_W (AXI_W),
+      .AXI_ID_W   (AXI_ID)
+  ) dut8 (
+      .clk_i           (clk),
+      .rst_ni          (rst_n),
+      .issue_valid_i   (i8_valid),
+      .issue_ready_o   (i8_ready),
+      .issue_instr_i   (i8_instr),
+      .issue_id_i      (i8_id),
+      .issue_accept_o  (i8_accept),
+      .issue_rs1_i     (i8_rs1),
+      .issue_rs2_i     ('0),
+      .vl_i            (i8_vl),
+      .vtype_i         (64'h0),
+      .kill_valid_i    (1'b0),
+      .kill_id_i       (8'h0),
+      .flush_i         (1'b0),
+      .result_valid_o  (r8_valid),
+      .result_ready_i  (1'b1),
+      .result_id_o     (),
+      .result_data_o   (),
+      .result_rd_o     (),
+      .result_we_o     (),
+      .fault_valid_o   (f8_valid),
+      .fault_id_o      (f8_id),
+      .fault_tval_o    (f8_tval),
+      .axi_arid_o      (arid8),
+      .axi_araddr_o    (araddr8),
+      .axi_arlen_o     (arlen8),
+      .axi_arsize_o    (arsize8),
+      .axi_arburst_o   (arburst8),
+      .axi_arvalid_o   (arvalid8),
+      .axi_arready_i   (arready8),
+      .axi_rid_i       (rid8),
+      .axi_rdata_i     (rdata8),
+      .axi_rresp_i     (rresp8),
+      .axi_rlast_i     (rlast8),
+      .axi_rvalid_i    (rvalid8),
+      .axi_rready_o    (rready8),
+      .axi_awid_o      (awid8),
+      .axi_awaddr_o    (awaddr8),
+      .axi_awlen_o     (awlen8),
+      .axi_awsize_o    (awsize8),
+      .axi_awburst_o   (awburst8),
+      .axi_awvalid_o   (awvalid8),
+      .axi_awready_i   (awready8),
+      .axi_wdata_o     (wdata8),
+      .axi_wstrb_o     (wstrb8),
+      .axi_wlast_o     (wlast8),
+      .axi_wvalid_o    (wvalid8),
+      .axi_wready_i    (wready8),
+      .axi_bid_i       (bid8),
+      .axi_bresp_i     (bresp8),
+      .axi_bvalid_i    (bvalid8),
+      .axi_bready_o    (bready8),
+      .busy_o          (),
+      .empty_o         (),
+      .viq_count_o     (),
+      .free_pr_o       (),
+      .barrier_o       (),
+      .perf_accept_o   (),
+      .perf_dispatch_o (),
+      .perf_dual_o     (),
+      .perf_elem_o     ()
+  );
+
+  sxrv_axi_ram #(
+      .DATA_W  (AXI_W),
+      .ID_W    (AXI_ID),
+      .LATENCY (4)
+  ) i_ram8 (
+      .clk_i     (clk),
+      .rst_ni    (rst_n),
+      .arid_i    (arid8),
+      .araddr_i  (araddr8),
+      .arlen_i   (arlen8),
+      .arsize_i  (arsize8),
+      .arburst_i (arburst8),
+      .arvalid_i (arvalid8),
+      .arready_o (arready8),
+      .rid_o     (rid8),
+      .rdata_o   (rdata8),
+      .rresp_o   (rresp8),
+      .rlast_o   (rlast8),
+      .rvalid_o  (rvalid8),
+      .rready_i  (rready8),
+      .awid_i    (awid8),
+      .awaddr_i  (awaddr8),
+      .awlen_i   (awlen8),
+      .awsize_i  (awsize8),
+      .awburst_i (awburst8),
+      .awvalid_i (awvalid8),
+      .awready_o (awready8),
+      .wdata_i   (wdata8),
+      .wstrb_i   (wstrb8),
+      .wlast_i   (wlast8),
+      .wvalid_i  (wvalid8),
+      .wready_o  (wready8),
+      .bid_o     (bid8),
+      .bresp_o   (bresp8),
+      .bvalid_o  (bvalid8),
+      .bready_i  (bready8),
+      .tb_we_i   (ram8_we),
+      .tb_addr_i (ram8_addr),
+      .tb_data_i (ram8_wdata),
+      .tb_rdata_o(ram8_rdata)
+  );
+
+  // ---------------------------------------------------------------------------------
+  // Instruction encoders (provisional Phase 1 map, see sxrv_pkg)
+  // ---------------------------------------------------------------------------------
+  function automatic logic [31:0] enc_vld(input logic [4:0] vd, input logic [4:0] rs1);
+    return {6'h00, 1'b1, 5'b0, rs1, 3'b111, vd, 7'b0000111};
+  endfunction
+
+  function automatic logic [31:0] enc_vst(input logic [4:0] vs2, input logic [4:0] rs1);
+    return {6'h00, 1'b1, vs2, rs1, 3'b111, 5'b0, 7'b0100111};
+  endfunction
+
+  function automatic logic [31:0] enc_opv(input logic [5:0] f6, input logic [2:0] f3,
+                                           input logic [4:0] vd, input logic [4:0] vs1,
+                                           input logic [4:0] vs2);
+    return {f6, 1'b1, vs2, vs1, f3, vd, 7'b1010111};
+  endfunction
+
+  function automatic logic [31:0] enc_mmacc(input logic [4:0] vd, input logic [5:0] k);
+    return {sxrv_pkg::F6_VMMACC, 1'b1, 5'b0, k[4:0], 3'b111, vd, 7'b1010111};
+  endfunction
+
+  function automatic logic [31:0] enc_fence();
+    return {sxrv_pkg::F6_FENCE_V, 1'b1, 5'b0, 5'b0, 3'b111, 5'b0, 7'b1010111};
+  endfunction
+
+  // ---------------------------------------------------------------------------------
+  // Memory helpers: the testbench owns the RAM model through its own tasks
+  // ---------------------------------------------------------------------------------
+  // The RAM model exposes a byte port (tb_we/tb_addr/tb_data/tb_rdata) instead of tasks.
+  // The reason is a tool limitation, not a style choice: the simulator resolves
+  // hierarchical *signals* but not hierarchical task calls, so a port is the only thing a
+  // testbench can actually drive or sample.
+  logic        ram_we, ram8_we;
+  logic [31:0] ram_addr, ram8_addr;
+  logic [7:0]  ram_wdata, ram8_wdata;
+  logic [7:0]  ram_rdata, ram8_rdata;
+
+  task automatic poke64(input int unsigned addr, input logic [63:0] data);
+    for (int unsigned b = 0; b < 8; b++) begin
+      @(negedge clk);
+      ram_we    = 1'b1;
+      ram_addr  = addr + b;
+      ram_wdata = data[b*8 +: 8];
+    end
+    @(negedge clk);
+    ram_we = 1'b0;
+  endtask
+
+  task automatic peek64(input int unsigned addr, output logic [63:0] data);
+    for (int unsigned b = 0; b < 8; b++) begin
+      @(negedge clk);
+      ram_addr = addr + b;
+      @(negedge clk);
+      data[b*8 +: 8] = ram_rdata;
+    end
+  endtask
+
+  task automatic poke64_8(input int unsigned addr, input logic [63:0] data);
+    for (int unsigned b = 0; b < 8; b++) begin
+      @(negedge clk);
+      ram8_we    = 1'b1;
+      ram8_addr  = addr + b;
+      ram8_wdata = data[b*8 +: 8];
+    end
+    @(negedge clk);
+    ram8_we = 1'b0;
+  endtask
+
+  task automatic peek64_8(input int unsigned addr, output logic [63:0] data);
+    for (int unsigned b = 0; b < 8; b++) begin
+      @(negedge clk);
+      ram8_addr = addr + b;
+      @(negedge clk);
+      data[b*8 +: 8] = ram8_rdata;
+    end
+  endtask
+
+  // ---------------------------------------------------------------------------------
+  // Issue: one CV-X-IF transaction, accepted in issue order
+  // ---------------------------------------------------------------------------------
+  int unsigned timeouts;
+  task automatic issue(input logic [31:0] instr, input logic [7:0] id,
+                       input logic [63:0] rs1, input logic [63:0] vl);
+    begin
+      @(negedge clk);
+      i_valid = 1'b1;
+      i_instr = instr;
+      i_id    = id;
+      i_rs1   = rs1;
+      i_rs2   = '0;
+      i_vl    = vl;
+      i_vtype = 64'h0;
+      // accept is gated by readiness, so waiting for it is the whole handshake; the
+      // extra cycle keeps two issues from sharing a rising edge in the counter monitors.
+      // The transaction completes on a cycle where the request is valid, the coprocessor
+      // accepts, *and* it can take it. Sampling accept alone would take a combinational
+      // response as a completed handshake.
+      // Wait at least one clock edge before sampling: accept and ready are combinational,
+      // so sampling them in the same time step that valid rises would complete the
+      // handshake without a single rising edge having seen the request.
+      timeouts = 0;
+      do begin
+        @(negedge clk);
+        timeouts++;
+      end while (!(i_accept && i_ready) && timeouts < 100);
+      i_valid = 1'b0;
+      @(negedge clk);
+      if (verbose_issue)
+        $display("  issue id=%0d instr=%h -> accept_total=%0d dispatch_total=%0d viq=%0d",
+                 id, instr, perf_accept, perf_dispatch, viq_count);
+    end
+  endtask
+
+  bit verbose_issue = 1'b0;
+
+  // Push without the idle cycle `issue` leaves behind. Two of these in a row sustain one
+  // instruction per cycle, which is the rate CVA6 delivers and the only way the queue can
+  // hold two dispatchable operations at once. `issue` is the interactive form: it is used
+  // wherever the test wants to observe the core in a known state between instructions.
+  task automatic push(input logic [31:0] instr, input logic [7:0] id,
+                      input logic [63:0] rs1, input logic [63:0] vl);
+    int unsigned n;
+    begin
+      i_valid = 1'b1;
+      i_instr = instr;
+      i_id    = id;
+      i_rs1   = rs1;
+      i_rs2   = '0;
+      i_vl    = vl;
+      i_vtype = 64'h0;
+      n = 0;
+      do begin
+        @(negedge clk);
+        n++;
+      end while (!(i_accept && i_ready) && n < 100);
+      if (n >= 100) $display("  push id=%0d: not accepted in 100 cycles", id);
+    end
+  endtask
+
+  // Release the request line after a run of pushes.
+  task automatic push_end();
+    begin
+      @(negedge clk);
+      i_valid = 1'b0;
+      @(negedge clk);
+    end
+  endtask
+
+  task automatic wait_idle(input int unsigned limit);
+    int unsigned n = 0;
+    while ((!empty || busy) && n < limit) begin
+      @(negedge clk);
+      n++;
+    end
+    if (n >= limit) $display("  wait_idle: timed out after %0d cycles", limit);
+  endtask
+
+  // Dispatch trace: what the sequencer actually sends to which unit.
+  always_ff @(posedge clk) begin
+    if (rst_n && verbose_issue) begin
+      for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
+        if (dut.unit_valid[f] && dut.unit_ready[f])
+          $display("  dispatch fu=%0d op=%0d instr=%h dst=%0d src1=%0d src2=%0d acc=%0d",
+                   f, dut.unit_req[f].op, dut.unit_req[f].instr, dut.unit_req[f].pr_dst,
+                   dut.unit_req[f].pr_src1, dut.unit_req[f].pr_src2, dut.unit_req[f].pr_acc);
+      end
+    end
+  end
+
+  // AXI activity counters: the first thing to look at when a program produces no data.
+  int unsigned n_ar, n_aw, n_w, n_r, n_b;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      n_ar <= 0; n_aw <= 0; n_w <= 0; n_r <= 0; n_b <= 0;
+    end else begin
+      if (arvalid && arready) n_ar <= n_ar + 1;
+      if (awvalid && awready) n_aw <= n_aw + 1;
+      if (wvalid  && wready)  n_w  <= n_w  + 1;
+      if (rvalid  && rready)  n_r  <= n_r  + 1;
+      if (bvalid  && bready)  n_b  <= n_b  + 1;
+    end
+  end
+
+  // Fault monitor. A count, not a sticky flag: the tests snapshot the count before the
+  // instruction and compare afterwards, so nothing but this process ever writes it. An
+  // earlier version cleared a sticky flag from the program, which is a second driver of
+  // the same variable and read back as a race under Verilator.
+  int unsigned fault_cnt;
+  logic [63:0] last_fault_tval;
+  logic [7:0]  last_fault_id;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      fault_cnt       <= 0;
+      last_fault_tval <= '0;
+      last_fault_id   <= '0;
+    end else if (f_valid) begin
+      fault_cnt       <= fault_cnt + 1;
+      last_fault_tval <= f_tval;
+      last_fault_id   <= f_id;
+    end
+  end
+
+  // ---------------------------------------------------------------------------------
+  // Programs
+  // ---------------------------------------------------------------------------------
+  logic [63:0] got, want;
+
+  task automatic run_add(input int unsigned a_addr, input int unsigned b_addr,
+                         input int unsigned c_addr, input logic [63:0] vl,
+                         input int unsigned elems_to_check);
+    begin
+      issue(enc_vld(5'd1, 5'd0), 8'd1, 64'(a_addr), vl);
+      issue(enc_vld(5'd2, 5'd0), 8'd2, 64'(b_addr), vl);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd3, 5'd1, 5'd2), 8'd3, 64'd0, vl);
+      issue(enc_vst(5'd3, 5'd0), 8'd4, 64'(c_addr), vl);
+      wait_idle(20000);
+    end
+  endtask
+
+  int unsigned i;
+  int unsigned fault_base;
+  int unsigned cyc_base;
+  int unsigned elem_cyc;
+  logic [31:0] elem_base;
+  logic [63:0] pat_a, pat_b;
+
+  initial begin
+    i_valid  = 1'b0;
+    i8_valid = 1'b0;
+    r_ready  = 1'b1;
+    i_instr  = '0;
+    i_id     = '0;
+    i_rs1    = '0;
+    i_rs2    = '0;
+    i_vl     = '0;
+    i_vtype  = '0;
+    i8_instr = '0;
+    i8_id    = '0;
+    i8_rs1   = '0;
+    i8_vl    = '0;
+    ram_we   = 1'b0;
+    ram8_we  = 1'b0;
+    ram_addr = '0;
+    ram8_addr= '0;
+    ram_wdata= '0;
+    ram8_wdata='0;
+
+    $display("sxrv_core end-to-end testbench");
+`ifdef SXRV_USE_CVFPU
+    $display("FP macro-cell: cvfpu");
+`else
+    $display("FP macro-cell: behavioural");
+`endif
+
+    repeat (4) @(posedge clk);
+    rst_n = 1'b1;
+    repeat (2) @(posedge clk);
+
+    // ---------------------------------------------------------------- T1 reset state
+    check("T1 core idle after reset", empty && !busy && (viq_count == 0));
+    check("T1 free list holds PHYS-ARCH registers", free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
+
+    // ------------------------------------------------------- T2 integer add via memory
+    for (i = 0; i < VL4; i++) begin
+      poke64(32'h1000 + i*8, 64'h1000_0000_0000_0000 + 64'(i));
+      poke64(32'h2000 + i*8, 64'h0000_0000_0000_0002 * 64'(i));
+    end
+    cyc_base = cyc;
+    run_add(32'h1000, 32'h2000, 32'h3000, 64'(VL4), VL4);
+    $display("  T2 whole program: %0d cycles for 3 vector ops and 128 elements", cyc - cyc_base);
+    $display("  T2 debug: accept=%0d dispatch=%0d dual=%0d ar=%0d r=%0d aw=%0d w=%0d b=%0d elems=%0d",
+             perf_accept, perf_dispatch, perf_dual, n_ar, n_r, n_aw, n_w, n_b, perf_elem);
+    check("T2 four operations dispatched", perf_dispatch == 32'd4);
+
+    begin
+      bit ok;
+      ok = 1'b1;
+      for (i = 0; i < VL4; i++) begin
+        peek64(32'h3000 + i*8, got);
+        want = (64'h1000_0000_0000_0000 + 64'(i)) + 64'd2 * 64'(i);
+        if (got !== want) begin
+          ok = 1'b0;
+          $display("  T2 elem %0d: got %h expected %h", i, got, want);
+        end
+      end
+      check("T2 C = A + B over 128 elements", ok);
+    end
+
+    // ---------------------------------------------------------------- T3 FP64 DAXPY
+    // X[i] = 1.5, Y[i] = -2.25 + 0.5*i, Z[i] = 1.0  ->  Z = X*Y + Z
+    for (i = 0; i < VL4; i++) begin
+      poke64(32'h4000 + i*8, 64'h3FF8000000000000);   // 1.5
+      // -2.25 + 0.5*i, built from the exact value in binary64
+      poke64(32'h5000 + i*8, f64(-2.25 + 0.5 * i));
+      poke64(32'h6000 + i*8, 64'h3FF0000000000000);   // 1.0
+    end
+    issue(enc_vld(5'd4, 5'd0), 8'd10, 64'h4000, 64'(VL4));
+    issue(enc_vld(5'd5, 5'd0), 8'd11, 64'h5000, 64'(VL4));
+    issue(enc_vld(5'd6, 5'd0), 8'd12, 64'h6000, 64'(VL4));
+    issue(enc_opv(sxrv_pkg::F6_VFMA, 3'b111, 5'd6, 5'd4, 5'd5), 8'd13, 64'd0, 64'(VL4));
+    issue(enc_vst(5'd6, 5'd0), 8'd14, 64'h6000, 64'(VL4));
+    wait_idle(20000);
+    begin
+      bit ok;
+      ok = 1'b1;
+      for (i = 0; i < VL4; i++) begin
+        peek64(32'h6000 + i*8, got);
+        want = f64(1.5 * (-2.25 + 0.5 * i) + 1.0);
+        if (got !== want) begin
+          ok = 1'b0;
+          $display("  T3 elem %0d: got %h expected %h", i, got, want);
+        end
+      end
+      check("T3 Z = X*Y + Z over 128 elements", ok);
+    end
+
+    // ------------------------------------------------------------ T4 short VFU op
+    // Re-load C (already the sum), add A again with vl = 40, and check two things: the
+    // elements below vl are right, and the datapath executed exactly 40 of them.
+    //
+    // The tail is deliberately not checked, because Phase 1 is tail-agnostic (vta = 1):
+    // a lane executes its whole 32-element slice, lanes past vl are not started at all,
+    // and the destination is a freshly renamed register, so elements >= vl hold whatever
+    // the physical register held. That is legal RVV only while vsetvl encodes vta = 1,
+    // which is what the Phase 1 compiler contract says; merging the tail needs the
+    // operand collector that Phase 2 introduces (reports/13). Checking the tail here
+    // would be asserting a contract the design does not claim.
+    for (i = 0; i < VL4; i++)
+      poke64(32'h3000 + i*8, 64'hAAAA_0000_0000_0000 + 64'(i));
+    issue(enc_vld(5'd7, 5'd0), 8'd20, 64'h3000, 64'(VL4));
+    issue(enc_vld(5'd1, 5'd0), 8'd21, 64'h1000, 64'(VL4));
+    wait_idle(20000);
+    elem_base = perf_elem;
+    elem_cyc  = cyc;
+    issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd7, 5'd7, 5'd1), 8'd22,
+          64'd0, 64'd40);
+    wait_idle(20000);
+    elem_cyc = cyc - elem_cyc;      // the operation alone, dispatch to last element
+    issue(enc_vst(5'd7, 5'd0), 8'd23, 64'h3000, 64'(VL4));
+    wait_idle(20000);
+    begin
+      bit ok_head;
+      ok_head = 1'b1;
+      for (i = 0; i < 40; i++) begin
+        peek64(32'h3000 + i*8, got);
+        want = (64'hAAAA_0000_0000_0000 + 64'(i)) + (64'h1000_0000_0000_0000 + 64'(i));
+        if (got !== want) ok_head = 1'b0;
+      end
+      check("T4 vl=40 updated the first 40 elements", ok_head);
+      check("T4 vl=40 executed exactly 40 elements, not 128",
+            (perf_elem - elem_base) == 32'd40);
+    end
+    // Same operation, 128 elements: two points are enough to separate the fixed startup
+    // cost from the marginal element cost, which is the number that matters when the
+    // operand collector arrives in Phase 2.
+    begin
+      int unsigned c128;
+      c128 = cyc;
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd7, 5'd7, 5'd1), 8'd24, 64'd0, 64'(VL4));
+      wait_idle(40000);
+      c128 = cyc - c128;
+      $display("  T4 128-element VADD alone: %0d cycles, %0d.%02d per element of the vector",
+               c128, c128 / 128, (c128 * 100 / 128) % 100);
+      check("T4 128-element op costs less per element than the 40-element one",
+            (c128 * 40) < (elem_cyc * 128));
+      // vl = 40 gives lane 0 thirty-two elements and lane 1 eight, so the operation still
+      // costs the same as a full 128-element one: the critical lane runs 32 elements at
+      // about five cycles each (one register read per operand) either way. That equality
+      // is the Phase 1 shape of the wide-vector story in reports/02, not a measurement
+      // artefact.
+      $display("  T4 vl=40 VADD alone: %0d cycles, %0d.%02d per element of the vector",
+               elem_cyc, elem_cyc / 40, (elem_cyc * 100 / 40) % 100);
+    end
+
+    // -------------------------------------------------------- T5 reserved unit faults
+    fault_base = fault_cnt;
+    issue(enc_mmacc(5'd8, 6'd32), 8'd30, 64'd0, 64'(VL4));
+    wait_idle(20000);
+    check("T5 vmmacc raised a precise fault", fault_cnt > fault_base);
+    check("T5 fault carries the instruction word", last_fault_tval[31:0] === enc_mmacc(5'd8, 6'd32));
+    check("T5 fault not attributed to the wrong id", last_fault_id == 8'd30);
+
+    // ------------------------------------------------------------- T6 fence.v barrier
+    issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd9, 5'd1, 5'd2), 8'd40, 64'd0, 64'(VL4));
+    issue(enc_fence(), 8'd41, 64'd0, 64'(VL4));
+    issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd10, 5'd9, 5'd1), 8'd42, 64'd0, 64'(VL4));
+    issue(enc_vst(5'd10, 5'd0), 8'd43, 64'h7000, 64'(VL4));
+    wait_idle(20000);
+    begin
+      bit ok;
+      ok = 1'b1;
+      for (i = 0; i < VL4; i++) begin
+        peek64(32'h7000 + i*8, got);
+        // (A+B) + A
+        want = 2*(64'h1000_0000_0000_0000 + 64'(i)) + 64'd2 * 64'(i);
+        if (got !== want) begin
+          ok = 1'b0;
+          if (i < 3) $display("  T6 elem %0d: got %h expected %h", i, got, want);
+        end
+      end
+      check("T6 fence.v ordered the chain and the result is right", ok);
+    end
+
+    // --------------------------------------------------------- T7 dual dispatch used
+    // Two operations must reach two different units in the same cycle.
+    //
+    // A note on how this is provoked, because the honest answer is not "just push two
+    // instructions". Dispatch happens the cycle an entry becomes eligible, so with a
+    // serial front end and an idle core the first instruction leaves before the second
+    // one is even in the queue: two dispatches in one cycle need two entries that become
+    // eligible *together*. The barrier is the deterministic way to arrange that, and it
+    // is the shape the second port exists for - a backlog released at once. Long vadd
+    // blocks everything behind the fence, the fence retires when that vadd retires, and
+    // the load and the add behind it become eligible in the same cycle: HBLSU on port 0,
+    // VFU on port 1.
+    begin
+      int unsigned dual_base;
+      dual_base = perf_dual;
+      push(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd20, 5'd1, 5'd1), 8'd50, 64'd0, 64'(VL4));
+      push(enc_fence(), 8'd51, 64'd0, 64'(VL4));
+      push(enc_vld(5'd12, 5'd0), 8'd52, 64'h1000, 64'(VL4));
+      push(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd21, 5'd1, 5'd2), 8'd53, 64'd0, 64'(VL4));
+      push(enc_vst(5'd21, 5'd0), 8'd54, 64'h8000, 64'(VL4));
+      push_end();
+      wait_idle(40000);
+      check("T7 two ports dispatched in the same cycle", perf_dual > dual_base);
+      begin
+        bit ok;
+        ok = 1'b1;
+        for (i = 0; i < VL4; i++) begin
+          peek64(32'h8000 + i*8, got);
+          want = (64'h1000_0000_0000_0000 + 64'(i)) + 64'd2 * 64'(i);
+          if (got !== want) begin
+            ok = 1'b0;
+            if (i < 3) $display("  T7 elem %0d: got %h expected %h", i, got, want);
+          end
+        end
+        check("T7 the dual-dispatched operations still compute A+B", ok);
+      end
+    end
+
+    // ------------------------------------------------------- T8 eight-lane core works
+    for (i = 0; i < VL8; i++) begin
+      poke64_8(32'h1000 + i*8, 64'h2000_0000_0000_0000 + 64'(i));
+      poke64_8(32'h2000 + i*8, 64'd5 * 64'(i));
+    end
+    @(negedge clk);
+    i8_valid = 1'b1; i8_instr = enc_vld(5'd1, 5'd0); i8_id = 8'd1; i8_rs1 = 64'h1000; i8_vl = 64'(VL8);
+    do @(negedge clk); while (!(i8_accept && i8_ready));
+    i8_valid = 1'b0;
+    @(negedge clk);
+    i8_valid = 1'b1; i8_instr = enc_vld(5'd2, 5'd0); i8_id = 8'd2; i8_rs1 = 64'h2000; i8_vl = 64'(VL8);
+    do @(negedge clk); while (!(i8_accept && i8_ready));
+    i8_valid = 1'b0;
+    @(negedge clk);
+    i8_valid = 1'b1; i8_instr = enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd3, 5'd1, 5'd2);
+    i8_id = 8'd3; i8_rs1 = '0; i8_vl = 64'(VL8);
+    do @(negedge clk); while (!(i8_accept && i8_ready));
+    i8_valid = 1'b0;
+    @(negedge clk);
+    i8_valid = 1'b1; i8_instr = enc_vst(5'd3, 5'd0); i8_id = 8'd4; i8_rs1 = 64'h3000; i8_vl = 64'(VL8);
+    do @(negedge clk); while (!(i8_accept && i8_ready));
+    i8_valid = 1'b0;
+    begin
+      int unsigned n;
+      n = 0;
+      while (n < 40000) begin
+        @(negedge clk);
+        n++;
+        if (!dut8.busy_o && dut8.empty_o) n = 40000;
+      end
+    end
+    begin
+      bit ok;
+      ok = 1'b1;
+      for (i = 0; i < VL8; i++) begin
+        peek64_8(32'h3000 + i*8, got);
+        want = (64'h2000_0000_0000_0000 + 64'(i)) + 64'd5 * 64'(i);
+        if (got !== want) begin
+          ok = 1'b0;
+          if (i < 3) $display("  T8 elem %0d: got %h expected %h", i, got, want);
+        end
+      end
+      check("T8 N_LANES=8 produces the same 256-element sum", ok);
+    end
+
+    $display("  total: %0d cycles, %0d elements written by the datapaths", cyc, perf_elem);
+    $display("checks=%0d errors=%0d", checks, errors);
+    if (errors != 0) $fatal(1, "tb_sxrv_core: %0d failure(s)", errors);
+    $finish;
+  end
+
+endmodule
+
+`endif

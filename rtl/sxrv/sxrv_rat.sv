@@ -43,6 +43,10 @@ module sxrv_rat #(
 );
 
   localparam int unsigned PHYS_N = PHYS;
+  // Width of a *storage* index (log2 of the physical count). The tag carried by the
+  // queue and the CV-X-IF protocol is wider (PR_BITS) so that raising the storage in
+  // Phase 2 does not change any packet; the bitmap is indexed with PW.
+  localparam int unsigned PW      = $clog2(PHYS);
 
   logic [PR_BITS-1:0] spec [ARCH];
   logic [PR_BITS-1:0] arch [ARCH];
@@ -68,7 +72,7 @@ module sxrv_rat #(
         alloc_ok = 1'b1;
       end
     end
-    if (alloc_ok) free_after_alloc[alloc_pr] = 1'b0;
+    if (alloc_ok) free_after_alloc[PW'(alloc_pr)] = 1'b0;
   end
 
   assign alloc_pr_o = alloc_pr;
@@ -85,9 +89,9 @@ module sxrv_rat #(
     free_bm_next = (alloc_valid_i && alloc_ok) ? free_after_alloc : free_bm;
     if (flush_i) begin
       free_bm_next = '1;
-      for (int unsigned a = 0; a < ARCH; a++) free_bm_next[arch[a]] = 1'b0;
+      for (int unsigned a = 0; a < ARCH; a++) free_bm_next[PW'(arch[a])] = 1'b0;
     end else begin
-      if (free_valid_i) free_bm_next[free_pr_i] = 1'b1;
+      if (free_valid_i) free_bm_next[PW'(free_pr_i)] = 1'b1;
     end
   end
 

@@ -1,7 +1,8 @@
 # SX-RV integration checks. Requires verilator >= 5.020 and python3 >= 3.10.
 #
 #   make lint      strict lint of every SX-RV module
-#   make sim       run the two directed testbenches
+#   make sim       run the directed testbenches (sequencer, peripherals, lane, HBLSU, core)
+#   make sim-fpu   the lane and core testbenches against the real cvfpu FMA
 #   make area      check the CVA6 / SX-RV area budget
 #   make anchors   verify the CVA6 integration anchors still exist
 #   make generator regenerate the RTL header and reports/generated/*
@@ -18,6 +19,19 @@ PKG  := rtl/sxrv/sxrv_pkg.sv
 SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_sequencer.sv
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
         rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv
+EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv
+CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_sequencer.sv \
+        rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
+        rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
+        rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv rtl/sxrv/sxrv_core.sv
+
+# The cvfpu sources of the pinned CVA6 dependency supply the correctly rounded FP64/FP32
+# FMA. They live in a nested submodule, so `make deps-fpu` initialises it once; without it
+# the lanes fall back to host-double arithmetic and `make sim-fpu` refuses to run rather
+# than quietly testing the wrong thing.
+CVFPU_DIR := deps/cva6/core/cvfpu
+CVFPU_INC := $(CVFPU_DIR)/src/common_cells/include
+FPU_FLAGS := -DSXRV_USE_CVFPU -I$(CVFPU_INC) -f rtl/sxrv/cvfpu_filelist.f
 
 # rtl/sxrv is on the include path for the generated sxrv_config.svh.
 INC_DIRS   := +incdir+rtl/sxrv
@@ -26,7 +40,7 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
               -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET $(INC_DIRS)
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
-.PHONY: all lint sim area anchors generator gen-test gen-check check clean \
+.PHONY: all lint sim sim-fpu deps-fpu area anchors overlay generator gen-test gen-check check clean \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare
 
@@ -39,6 +53,14 @@ lint:
 	@for top in sxrv_l2tlb sxrv_macrofusion sxrv_vtype_cache sxrv_store_gate; do \
 	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top $(PER) || exit 1; \
 	done
+	@for top in sxrv_vrf sxrv_lane; do \
+	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top $(EXEC) || exit 1; \
+	done
+	@for top in sxrv_hblsu sxrv_axi_ram; do \
+	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top \
+	    $(PKG) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv || exit 1; \
+	done
+	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
 
 sim:
 	@mkdir -p $(BUILD)
@@ -48,12 +70,47 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_periph --Mdir $(BUILD)/obj_periph \
 	  -o sim_periph $(PER) verif/tb_sxrv_periph.sv
 	./$(BUILD)/obj_periph/sim_periph
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_lane --Mdir $(BUILD)/obj_lane \
+	  -o sim_lane $(EXEC) verif/tb_sxrv_lane.sv
+	./$(BUILD)/obj_lane/sim_lane
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu --Mdir $(BUILD)/obj_hblsu \
+	  -o sim_hblsu $(PKG) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
+	  verif/tb_sxrv_hblsu.sv
+	./$(BUILD)/obj_hblsu/sim_hblsu
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core \
+	  -o sim_core $(CORE) verif/tb_sxrv_core.sv
+	./$(BUILD)/obj_core/sim_core
+
+# Same two execution testbenches, this time against the real cvfpu FMA instead of the
+# behavioural macro-cell. Slow to build (the FPU is ~40 s of Verilator), so not in `check`.
+sim-fpu:
+	@test -f $(CVFPU_DIR)/src/fpnew_top.sv || \
+	  { echo "cvfpu not initialised: run 'make deps-fpu'"; exit 2; }
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_fp_fma --Mdir $(BUILD)/obj_fp \
+	  -o sim_fp rtl/sxrv/sxrv_fp_fma.sv verif/tb_sxrv_fp_fma.sv
+	./$(BUILD)/obj_fp/sim_fp
+	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_lane --Mdir $(BUILD)/obj_lane_fpu \
+	  -o sim_lane_fpu $(EXEC) verif/tb_sxrv_lane.sv
+	./$(BUILD)/obj_lane_fpu/sim_lane_fpu
+	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core_fpu \
+	  -o sim_core_fpu $(CORE) verif/tb_sxrv_core.sv
+	./$(BUILD)/obj_core_fpu/sim_core_fpu
+
+deps-fpu:
+	git -C deps/cva6 submodule update --init --recursive core/cvfpu
 
 area:
 	$(PYTHON) scripts/check_area.py
 
 anchors:
 	$(PYTHON) scripts/check_anchors.py
+
+# The anchor map says where the integration attaches; the patches say what it does there,
+# in the only form a compiler can answer for. A map can still be accurate while a diff has
+# drifted, so the dry run belongs in `check` next to the anchor count.
+overlay:
+	$(PYTHON) scripts/apply_overlay.py --check
 
 generator:
 	PYTHONPATH=generator $(PYTHON) -m sxrvgen all
@@ -91,7 +148,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint sim area anchors gen-check
+check: lint sim area anchors overlay gen-check
 
 clean:
 	rm -rf $(BUILD)

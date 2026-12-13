@@ -40,6 +40,24 @@ package sxrv_pkg;
   parameter int unsigned DMA_TAGS    = `SXRV_CFG_DMA_TAGS;
 
   parameter int unsigned NUM_FU      = `SXRV_CFG_NUM_FU;
+
+  // ---------------------------------------------------------------------------
+  // Phase 1 execution geometry
+  // ---------------------------------------------------------------------------
+  // The die carries LANES (8) lanes per core; RTL simulation defaults to four of them
+  // so that a full vector instruction retires in a testbench-sized number of cycles.
+  // One parameter flips it: `sxrv_core #(.N_LANES(8))`, and the testbench runs the
+  // same program on both.
+  parameter int unsigned SIM_LANES   = 4;
+
+  // Vector register file, per lane: BANKS x BANK_BYTES, one 128-bit word per address,
+  // one read and one write per bank per cycle. At the specification geometry
+  // (32 registers x 32 elements x 64 bits) that is 8 x 1 KB; at the Phase 1 rename
+  // point (PHYS 64) it is the same eight banks at 2 KB each.
+  parameter int unsigned VRF_BANKS      = 8;
+  parameter int unsigned VRF_WORD_BITS  = 128;
+  parameter int unsigned VRF_REGS       = 64;   // physical vector registers per lane
+  parameter int unsigned VRF_PHYS_SIM   = 64;   // RAT allocation point in Phase 1
   parameter int unsigned TLB_ENTRIES = `SXRV_CFG_TLB_ENTRIES; // 128 when the die allows
   parameter int unsigned TLB_WAYS    = `SXRV_CFG_TLB_WAYS;
   parameter int unsigned PTW_PORTS   = `SXRV_CFG_PTW_PORTS;    // scalar, hblsu, holsu
@@ -53,7 +71,13 @@ package sxrv_pkg;
     FU_SFU   = 3'd2,  // exp2/log2/rcp/rsqrt/sin/cos, reductions
     FU_HBLSU = 3'd3,  // unit-stride wide path
     FU_HOLSU = 3'd4,  // stride + indexed, deep outstanding
-    FU_DMA   = 3'd5   // async 2D tile DMA
+    FU_DMA   = 3'd5,  // async 2D tile DMA
+    // Reserved in Phase 1. The slot exists so that the dispatcher, the scoreboard and the
+    // completion channels already carry a port for it: enabling the permutation unit in
+    // Phase 2 is then a matter of driving disp_ready_i[FU_PERM] and done_valid_i[FU_PERM],
+    // not of widening every struct and re-timing the queue.
+    FU_PERM  = 3'd6,
+    FU_TIE   = 3'd7   // deliberately unassigned; decode never produces it
   } fu_e;
 
   // ---------------------------------------------------------------------------
@@ -89,7 +113,29 @@ package sxrv_pkg;
   localparam logic [6:0] OPC_CUSTOM0  = 7'b0001011;
   localparam logic [2:0] F3_VECTOR    = 3'b111;
 
-  localparam logic [5:0] F6_VALU       = 6'h00;
+  // Phase 1 lane sub-encodings. The whole OP-V/funct3=111 space is ours (see the map
+  // above), so the vector ALU and the FP64 FMA get their own funct6 codes here. They are
+  // provisional in exactly the same sense as the map: one file to change before freeze.
+  // Note that bit 31 of an OP-V word is 1 by construction (it is funct6[5]), so every
+  // legal funct6 is >= 6'h20. The integer ALU therefore lives at 6'h25 and the FP64
+  // operators at 6'h26..6'h29; 6'h20..6'h24 and 6'h30/6'h38/6'h3E/6'h3F were already
+  // taken by the provisional map above. An earlier revision placed the ALU at 6'h00,
+  // which cannot be encoded as OP-V at all.
+  // One funct6 per operator. funct3 is *not* available to carry the operator: an OP-V
+  // word must keep funct3 = 111 to stay inside the encoding this project owns, so the
+  // operator has to live in funct6. An earlier revision put it in funct3 and the
+  // sequencer, which checks funct3 = 111, silently dropped every ALU instruction.
+  localparam logic [5:0] F6_VADD       = 6'h2A;   // integer operators, one code each
+  localparam logic [5:0] F6_VSUB       = 6'h2B;
+  localparam logic [5:0] F6_VAND       = 6'h2C;
+  localparam logic [5:0] F6_VOR        = 6'h2D;
+  localparam logic [5:0] F6_VXOR       = 6'h2E;
+  localparam logic [5:0] F6_VMUL       = 6'h2F;
+  localparam logic [5:0] F6_VFADD      = 6'h26;   // vd = vs2 + vs1, IEEE-754 binary64
+  localparam logic [5:0] F6_VFSUB      = 6'h27;
+  localparam logic [5:0] F6_VFMUL      = 6'h28;
+  localparam logic [5:0] F6_VFMA       = 6'h29;   // vd = vs2 * vs1 + vd (fused)
+
   localparam logic [5:0] F6_VLD        = 6'h00;
   localparam logic [5:0] F6_VLD_ACC    = 6'h01;
   localparam logic [5:0] F6_VST        = 6'h00;
@@ -140,6 +186,12 @@ package sxrv_pkg;
     logic        wb;
     logic [4:0]  rd;
     logic        writes_vreg;
+    // The operation reads vd as a third source (vfmacc-style read-modify-write), so it
+    // depends on whoever produced the *old* mapping of vd. Renaming removes WAR, but this
+    // is a genuine RAW and the queue has to track it: without the flag an FMA can dispatch
+    // before the load that fills the accumulator retires, and reads whatever the physical
+    // register happened to hold.
+    logic        reads_vd;
     logic        is_fence;
     logic        is_dmawait;
     logic [2:0]  dma_tag;
@@ -173,6 +225,10 @@ package sxrv_pkg;
     logic        wb;
     logic [4:0]  rd;
     logic [3:0]  gen;
+    // Old mapping of vd, i.e. the register the operation reads as an accumulator
+    // (vfmacc-style read-modify-write). It is not pr_dst: pr_dst is the fresh physical
+    // register the result is written to, and reading that one would read garbage.
+    logic [PR_BITS-1:0] pr_acc;
   } disp_req_t;
 
   // Completion response from a function unit
@@ -183,6 +239,48 @@ package sxrv_pkg;
     logic [63:0] tval;
     logic [3:0]  gen;          // must match the slot's incarnation
   } done_t;
+
+  // ---------------------------------------------------------------------------
+  // Lane operation: what one lane executes for a dispatched OP_VALU
+  // ---------------------------------------------------------------------------
+  typedef enum logic [3:0] {
+    LOP_NONE = 4'd0,
+    LOP_ADD  = 4'd1,   // 64-bit integer
+    LOP_SUB  = 4'd2,
+    LOP_AND  = 4'd3,
+    LOP_OR   = 4'd4,
+    LOP_XOR  = 4'd5,
+    LOP_MUL  = 4'd6,
+    LOP_FADD = 4'd7,   // IEEE-754 binary64
+    LOP_FSUB = 4'd8,
+    LOP_FMUL = 4'd9,
+    LOP_FFMA = 4'd10   // vd = vs2 * vs1 + vd, one rounding
+  } lane_op_e;
+
+  function automatic lane_op_e sxrv_lane_decode(input logic [31:0] instr);
+    logic [5:0] f6;
+    begin
+      f6 = instr[31:26];
+      sxrv_lane_decode = LOP_NONE;
+      case (f6)
+        F6_VADD:  sxrv_lane_decode = LOP_ADD;
+        F6_VSUB:  sxrv_lane_decode = LOP_SUB;
+        F6_VAND:  sxrv_lane_decode = LOP_AND;
+        F6_VOR:   sxrv_lane_decode = LOP_OR;
+        F6_VXOR:  sxrv_lane_decode = LOP_XOR;
+        F6_VMUL:  sxrv_lane_decode = LOP_MUL;
+        F6_VFADD: sxrv_lane_decode = LOP_FADD;
+        F6_VFSUB: sxrv_lane_decode = LOP_FSUB;
+        F6_VFMUL: sxrv_lane_decode = LOP_FMUL;
+        F6_VFMA:  sxrv_lane_decode = LOP_FFMA;
+        default:  sxrv_lane_decode = LOP_NONE;
+      endcase
+    end
+  endfunction
+
+  function automatic logic sxrv_lane_is_fp(input lane_op_e op);
+    return (op == LOP_FADD) || (op == LOP_FSUB) || (op == LOP_FMUL) || (op == LOP_FFMA);
+  endfunction
 
   // ---------------------------------------------------------------------------
   // Decode
@@ -233,7 +331,16 @@ package sxrv_pkg;
             d.writes_vreg = 1'b1;
             d.fu          = FU_VFU;
             unique case (f6)
-              F6_VALU:     d.op = OP_VALU;
+              F6_VADD,
+              F6_VSUB,
+              F6_VAND,
+              F6_VOR,
+              F6_VXOR,
+              F6_VMUL,
+              F6_VFADD,
+              F6_VFSUB,
+              F6_VFMUL,
+              F6_VFMA:     d.op = OP_VALU;
               F6_VREC:     d.op = OP_VREC;
               F6_VSCAN:    d.op = OP_VSCAN;
               F6_VEXPAND:  begin d.op = OP_VEXPAND; d.fu = FU_SFU; end

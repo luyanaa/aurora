@@ -1,0 +1,77 @@
+# 0002 -- core/id_stage.sv: the 4-entry speculative (vtype, vl) shadow
+#
+# Instantiates rtl/sxrv/sxrv_vtype_cache.sv beside the decode path, looks it up
+# from the vset* instruction on the decode port, rolls it back on the front-end
+# flush, and drives the three sideband nets that are the shim's
+# vl_i / vtype_i / vl_valid_i. CVA6 gains no architectural state: the shadow is
+# a cache of the sequencer's CSR shadow and invalidation is a full rollback.
+#
+# Apply with `git apply -p1` after 0001 -- both touch the same file.
+#
+diff --git a/core/id_stage.sv b/core/id_stage.sv
+index 84432a0..11f0c07 100644
+--- a/core/id_stage.sv
++++ b/core/id_stage.sv
+@@ -219,6 +219,62 @@ module id_stage #(
+   // Decoder signals
+   logic              [CVA6Cfg.NrIssuePorts-1:0]       is_illegal_deco;
+   logic              [CVA6Cfg.NrIssuePorts-1:0][31:0] instruction_deco;
++`ifdef SXRV_CVXIF
++  // ---------------------------------------------------------------------------
++  // SX-RV 4-entry speculative (vtype, vl) shadow
++  // (overlay/patches/0002-id-stage-vtype-cache.patch)
++  //
++  // A cache of state the sequencer owns, not new architectural state in CVA6:
++  // the committed (vtype, vl) lives in the sequencer's CSR shadow, the four
++  // entries here are speculative copies, and an invalidation on flush is a
++  // complete rollback because nothing outside this block holds a copy.
++  //
++  // The lookup rides the decode port: vsetvli, vsetvl and vsetivli carry the
++  // 11-bit vtype in [30:20] and the immediate AVL in [19:15], which is exactly
++  // the key the module compares. The fill is the sequencer's resolved vsetvli.
++  //
++  // The three nets below are the shim's vl_i / vtype_i / vl_valid_i. Wiring them
++  // up means three lines in core/cva6.sv, which is not part of this patch set:
++  // it would add ports to id_stage and touch a fourth file.
++  logic [63:0] sxrv_vl;         // -> sxrv_cvxif_shim.vl_i
++  logic [63:0] sxrv_vtype;      // -> sxrv_cvxif_shim.vtype_i
++  logic        sxrv_vl_valid;   // -> sxrv_cvxif_shim.vl_valid_i
++  logic [10:0] sxrv_vtype_field;
++
++  logic        sxrv_vset_valid;
++  logic [10:0] sxrv_vset_vtype;
++  logic [4:0]  sxrv_vset_avl;
++
++  // a vset* is OP-V with bit 31 clear (every operator of the map has it set)
++  assign sxrv_vset_valid = (instruction_deco[0][6:0] == riscv::OpcodeVec) && !instruction_deco[0][31];
++  assign sxrv_vset_vtype = instruction_deco[0][30:20];
++  assign sxrv_vset_avl   = instruction_deco[0][19:15];
++
++  sxrv_vtype_cache #(
++      .ENTRIES(4)
++  ) i_sxrv_vtype_cache (
++      .clk_i         (clk_i),
++      .rst_ni        (rst_ni),
++      // rollback to the committed entry: the speculative copies go, the
++      // sequencer's CSR shadow is untouched
++      .flush_i       (flush_i),
++      .lookup_valid_i(sxrv_vset_valid),
++      .vtype_i       (sxrv_vset_vtype),
++      .avl_imm_i     (sxrv_vset_avl),
++      .hit_o         (sxrv_vl_valid),
++      .vl_o          (sxrv_vl),
++      .vtype_o       (sxrv_vtype_field),
++      // the fill comes from the sequencer; tied off until the sideband exists
++      .fill_valid_i  (1'b0),
++      .fill_vtype_i  (11'b0),
++      .fill_avl_i    (5'b0),
++      .fill_vl_i     (64'b0),
++      .perf_hit_o    (),
++      .perf_miss_o   ()
++  );
++
++  assign sxrv_vtype = {53'b0, sxrv_vtype_field};
++`endif
+   logic              [CVA6Cfg.NrIssuePorts-1:0]       is_compressed_deco;
+ 
+ 

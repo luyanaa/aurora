@@ -25,7 +25,14 @@
 
 module sxrv_sequencer #(
     parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
-    parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU
+    parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU,
+    // Physical registers the renamer may allocate. The die point is 192
+    // (sxrv_pkg::PHYS_VREGS), but the per-lane register file of Phase 1 holds 64
+    // (sxrv_pkg::VRF_REGS), and a RAT that hands out a tag the lane cannot store would
+    // alias two live values into one slot. The tag width stays PR_BITS so the queue
+    // entries, the completion protocol and the CV-X-IF ids do not change when the
+    // storage grows in Phase 2 - only this number does.
+    parameter int unsigned PHYS        = sxrv_pkg::VRF_PHYS_SIM
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -124,7 +131,7 @@ module sxrv_sequencer #(
 
   sxrv_rat #(
       .ARCH (sxrv_pkg::ARCH_VREGS),
-      .PHYS (sxrv_pkg::PHYS_VREGS)
+      .PHYS (PHYS)
   ) i_rat (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
@@ -150,7 +157,11 @@ module sxrv_sequencer #(
   // Issue handshake
   // ---------------------------------------------------------------------------
   assign issue_ready_o  = !flush_all && push_ready && (!dec.writes_vreg || alloc_ok);
-  assign issue_accept_o = dec.valid;
+  // CV-X-IF: accept tells the core the instruction has been taken. Asserting it merely
+  // because the instruction decodes would lose it whenever the queue is full or a
+  // physical register cannot be allocated, so it is gated by the same readiness that
+  // makes the entry stick.
+  assign issue_accept_o = dec.valid && issue_ready_o;
   assign accept_fire    = issue_valid_i && issue_ready_o && dec.valid;
 
   // ---------------------------------------------------------------------------
@@ -174,6 +185,9 @@ module sxrv_sequencer #(
     entry_in.wb           = dec.wb;
     entry_in.rd           = dec.rd;
     entry_in.writes_vreg  = dec.writes_vreg;
+    // Read-modify-write forms read vd as a third source. Phase 1 has exactly one of them,
+    // the fused multiply-add, and the lane decoder is the single place that decides.
+    entry_in.reads_vd     = (sxrv_pkg::sxrv_lane_decode(issue_instr_i) == sxrv_pkg::LOP_FFMA);
     entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V);
     entry_in.is_dmawait   = (dec.op == sxrv_pkg::OP_DMA_WAIT);
     entry_in.dma_tag      = dec.dma_tag;

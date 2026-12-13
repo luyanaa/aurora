@@ -54,7 +54,9 @@ def _macros(dp: DesignPoint) -> list[tuple[str, int, str]]:
         ("MEM_UNITS", dp.mem_units, f"{dp.mem_gen} channels/units"),
         ("ID_W", 8, "CV-X-IF transaction id width"),
         ("DMA_TAGS", 8, "async 2D DMA completion tags"),
-        ("NUM_FU", 6, "VFU, MXU, SFU, HBLSU, HOLSU, DMA"),
+        # One completion channel per enumerator of fu_e, not per implemented unit: the
+        # reserved MXU/PERM slots must have a channel to hand a fault back on.
+        ("NUM_FU", 8, "VFU, MXU, SFU, HBLSU, HOLSU, DMA, PERM, reserved"),
         ("TLB_ENTRIES", 64, "shared L2 TLB entries (128 when the die allows)"),
         ("TLB_WAYS", 4, "shared L2 TLB associativity"),
         ("PTW_PORTS", 3, "page-table walker arbitration ports"),

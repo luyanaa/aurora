@@ -1,0 +1,98 @@
+# 0001 -- core/id_stage.sv: OP-V and vector-memory passthrough to CV-X-IF
+#
+# Claims the opcode space the SX-RV sequencer owns and forwards it to the
+# coprocessor, so the decoder stops treating it as an illegal instruction. Every
+# added line sits inside `ifdef SXRV_CVXIF, which is off by default: with the
+# define undefined the preprocessed file is byte-identical to upstream.
+#
+# Apply with `git apply -p1` from the root of the CVA6 tree, before 0002 and 0003.
+#
+diff --git a/core/id_stage.sv b/core/id_stage.sv
+index 5ee4ccd..84432a0 100644
+--- a/core/id_stage.sv
++++ b/core/id_stage.sv
+@@ -128,6 +128,57 @@ module id_stage #(
+ 
+   logic              [CVA6Cfg.NrIssuePorts-1:0]       is_control_flow_instr;
+   scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0]       decoded_instruction;
++`ifdef SXRV_CVXIF
++  // ---------------------------------------------------------------------------
++  // SX-RV decode passthrough
++  // (overlay/patches/0001-id-stage-opv-passthrough.patch)
++  //
++  // OP-V (0x57) and the vector widths of the two FP memory opcodes belong to the
++  // sequencer behind CV-X-IF, not to this decoder. An unknown opcode already
++  // reaches the coprocessor as an OFFLOAD, but only *after* the decoder has
++  // called it illegal, and a vector load or store that lands on a scalar width
++  // is decoded into the FPU and the LSU instead. This block claims the opcodes
++  // outright and forwards them, so the sequencer's issue_resp.accept decides
++  // legality - which is where an unimplemented encoding is rejected.
++  //
++  // Everything in the SXRV_CVXIF blocks is compiled out when the overlay is off,
++  // so an unpatched build is unchanged.
++  function automatic logic sxrv_seq_opcode(input logic [31:0] instr);
++    unique case (instr[6:0])
++      riscv::OpcodeVec: return 1'b1;  // 0x57 OP-V, the whole opcode
++      // 0x07 / 0x27: only the widths that are not a scalar FP access in any
++      // configuration. 110/111/101 are the 32/64/16-bit vector widths; 001/010/
++      // 011 are flh/flw/fld and 000 is flb whenever XF8 is enabled, so those
++      // four keep the encoding they have upstream.
++      riscv::OpcodeLoadFp, riscv::OpcodeStoreFp:
++      return instr[14:12] inside {3'b101, 3'b110, 3'b111};
++      default: return 1'b0;
++    endcase
++  endfunction
++
++  // vsetvli/vsetvl/vsetivli and dma.wait are the only operations of the map that
++  // report into an x-register; everything else writes the vector register file.
++  // Every operator of the SX-RV map sits at funct6 >= 0x20, so bit 31 clear is
++  // exactly the vset* family, and 6'h3F is sxrv_pkg::F6_DMA_WAIT.
++  function automatic logic sxrv_scalar_dest(input logic [31:0] instr);
++    unique case (instr[6:0])
++      riscv::OpcodeVec: return !instr[31] || (instr[31:26] == 6'h3F);
++      default: return 1'b0;
++    endcase
++  endfunction
++
++  // Does this operation touch memory? Load, store and gather do; the vector ALU,
++  // the masks and fence.v do not. dma.2d lives in CUSTOM0 and is not claimed
++  // here. The answer rides to the commit stage in use_pc, a scoreboard bit no
++  // coprocessor operation reads otherwise; see patch 0003.
++  function automatic logic sxrv_seq_mem(input logic [31:0] instr);
++    unique case (instr[6:0])
++      riscv::OpcodeLoadFp, riscv::OpcodeStoreFp: return 1'b1;
++      riscv::OpcodeVec: return instr[31:26] == 6'h24;  // sxrv_pkg::F6_VGATHER
++      default: return 1'b0;
++    endcase
++  endfunction
++`endif
+   scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0]       decoder_instruction;
+   logic              [CVA6Cfg.NrIssuePorts-1:0]       decoded_instruction_valid;
+   logic              [CVA6Cfg.NrIssuePorts-1:0][31:0] orig_instr;
+@@ -405,6 +456,26 @@ module id_stage #(
+     always_comb begin
+       decoded_instruction[i] = decoder_instruction[i];
+       decoded_instruction[i].fragsize_m1 = fetch_entry_i[i].fragsize_m1;
++`ifdef SXRV_CVXIF
++      // SX-RV passthrough (patch 0001): the sequencer owns these opcodes
++      if (sxrv_seq_opcode(instruction_deco[i])) begin
++        // no illegal-instruction trap from here: the coprocessor answers the
++        // issue transaction and rejects what it does not implement
++        decoded_instruction[i].ex.valid = 1'b0;
++        decoded_instruction[i].fu       = ariane_pkg::CVXIF;
++        decoded_instruction[i].op       = ariane_pkg::OFFLOAD;
++        decoded_instruction[i].rs1      = instruction_deco[i][19:15];
++        decoded_instruction[i].rs2      = instruction_deco[i][24:20];
++        decoded_instruction[i].use_imm  = 1'b0;
++        // x0 means "writes no scalar register", the same convention the
++        // scoreboard uses for a transaction that does not write back; the
++        // commit stage releases the slot on it. use_pc is the memory marker.
++        decoded_instruction[i].rd = sxrv_scalar_dest(
++            instruction_deco[i]
++        ) ? instruction_deco[i][11:7] : 5'b0;
++        decoded_instruction[i].use_pc = sxrv_seq_mem(instruction_deco[i]);
++      end
++`endif
+     end
+   end
+ 
