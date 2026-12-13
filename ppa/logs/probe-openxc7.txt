@@ -1,0 +1,26 @@
+WARNING: The requested image's platform (linux/amd64) does not match the detected host platform (linux/arm64/v8.2) and no specific platform was requested
+=== tools ===
+yosys                /usr/local/bin/yosys
+nextpnr-xilinx       /usr/local/bin/nextpnr-xilinx
+nextpnr-himbaechel   -
+python3              /usr/bin/python3
+openfpgaloader       -
+fujprog              -
+openocd              -
+prjxray-tools        -
+bit2fasm             -
+fasm2frames          -
+xc7frames2bit        /usr/local/bin/xc7frames2bit
+=== versions ===
+Yosys 0.68 (git sha1 38e001a6f, Release, GNU /usr/bin/c++ 13.3.0)
+"nextpnr-xilinx" -- Next Generation Place and Route (Version 0.8.2-81-g1743d0f4)
+=== chipdb ===
+=== share ===
+aclocal
+bison
+ca-certificates
+doc
+info
+locale
+man
+yosys

@@ -1,0 +1,90 @@
+{
+  "host": {
+    "docker": "Docker version 29.10.2, build 57d3ebd",
+    "oss_cad_suite": {
+      "has_nextpnr_xilinx": false,
+      "nextpnr": [
+        "nextpnr-ecp5",
+        "nextpnr-generic",
+        "nextpnr-himbaechel",
+        "nextpnr-ice40",
+        "nextpnr-nexus"
+      ],
+      "path": "/home/debian/oss-cad-suite",
+      "present": true,
+      "yosys": "Yosys 0.71+243 (git sha1 f67048a5f, Release, GNU /usr/bin/aarch64-linux-gnu-g++ 15.2.0)"
+    },
+    "python": "Python 3.13.5",
+    "uname_m": "aarch64"
+  },
+  "images": {
+    "iic-osic-tools": {
+      "digest": "hpretl/iic-osic-tools@sha256:3c371645b19c6f6564dc8c7b21e39ad1c1833d274fe5b85639afe1ba9d7987e7",
+      "docker_present": true,
+      "image": "hpretl/iic-osic-tools:latest",
+      "pdk-root": {
+        "path": "/foss/pdks"
+      },
+      "pdks": [
+        "ciel",
+        "gf180mcuD",
+        "ihp-sg13cmos5l",
+        "ihp-sg13g2",
+        "sky130A",
+        "versions.txt"
+      ],
+      "platform": "linux/arm64",
+      "tools": {
+        "ghdl": "/foss/tools/bin/ghdl",
+        "iverilog": "/foss/tools/bin/iverilog",
+        "java": "/usr/bin/java",
+        "klayout": "/foss/tools/klayout/klayout",
+        "magic": "/foss/tools/bin/magic",
+        "netgen": "/foss/tools/bin/netgen",
+        "ngspice": "/foss/tools/bin/ngspice",
+        "openroad": "/foss/tools/bin/openroad",
+        "python3": "/usr/bin/python3",
+        "sbt": "/usr/bin/sbt",
+        "slang": "/foss/tools/bin/slang",
+        "sta": "/foss/tools/bin/sta",
+        "verilator": "/foss/tools/bin/verilator",
+        "xschem": "/foss/tools/bin/xschem",
+        "yosys": "/foss/tools/bin/yosys"
+      },
+      "versions": {
+        "output": [
+          "Yosys 0.68 (git sha1 38e001a6f, Release, GNU /usr/bin/c++ 13.3.0)",
+          "26Q3-1621-g21512b0ab ",
+          "3.1.0",
+          "Verilator 5.050 2026-07-01 rev v5.050"
+        ]
+      }
+    },
+    "openxc7": {
+      "chipdb": [
+        "no prebuilt chipdb"
+      ],
+      "digest": "regymm/openxc7@sha256:35c910739e3a4b40850b85de31ebc8954985a66e982009f09123b70dbb0e75da",
+      "docker_present": true,
+      "image": "regymm/openxc7:latest",
+      "platform": "linux/amd64",
+      "prjxray-db": [
+        "CONTRIBUTING.md Info.md LICENSE Makefile README.md artix7 kintex7 spartan7 zynq7 "
+      ],
+      "tools": {
+        "bbasm": "/usr/local/bin/bbasm",
+        "nextpnr-xilinx": "/usr/local/bin/nextpnr-xilinx",
+        "openfpgaloader": "missing",
+        "python3": "/usr/bin/python3",
+        "xc7frames2bit": "/usr/local/bin/xc7frames2bit",
+        "yosys": "/usr/local/bin/yosys"
+      },
+      "versions": {
+        "output": [
+          "Yosys 0.68 (git sha1 38e001a6f, Release, GNU /usr/bin/c++ 13.3.0)",
+          "\"nextpnr-xilinx\" -- Next Generation Place and Route (Version 0.8.2-81-g1743d0f4)"
+        ]
+      }
+    }
+  }
+}

@@ -1,8 +1,8 @@
 # SX-RV design reports
 
 This directory holds the English edition of the SX-RV architecture study: five parts,
-seventeen chapters, plus one implementation report, redistributed into ten files — nine
-chapter reports plus a parameter baseline. The text is a top-down argument, not a chronological log — each part supplies the
+seventeen chapters, plus four engineering reports, redistributed into thirteen files —
+twelve chapter reports plus a parameter baseline. The text is a top-down argument, not a chronological log — each part supplies the
 quantitative constraints the next part spends.
 
 The set was reorganised from the Chinese working document of the same revision. Repetition
@@ -25,6 +25,10 @@ and the calibrated value is cross-referenced.
 | [`07-pdk-calibration.md`](07-pdk-calibration.md) | 14–15 | Seven open PDKs, the SX-4 eight-chip teardown, reverse-solving the routing coefficient to 2.00–2.27, and the 38% flip-flop penalty that pulls 32 lanes back to 16. |
 | [`08-roadmap-risks-and-open-items.md`](08-roadmap-risks-and-open-items.md) | 16–17 | Target-configuration estimate, P0–P4 gates, three-layer verification, risk list and the three measurements that must happen next. |
 | [`09-cva6-1i2p-integration.md`](09-cva6-1i2p-integration.md) | 18 | The 1i-2p CVA6 integration: five boundaries and six anchors, the CV-X-IF contract, rename/VIQ/dispatch rules, the commit and fault model, the area budget and what the 56 directed checks prove. |
+| [`10-generator-analyzer.md`](10-generator-analyzer.md) | 19 | The `generator/` tree: vendored model vs analyzer, the six studies, the emitted RTL header and report tables, and the drift check that keeps them consistent. |
+| [`11-ppa-infrastructure.md`](11-ppa-infrastructure.md) | 20 | The `ppa/` tree: the two container images, the ASIC and FPGA flows, the measured kGE of every RTL block, the RISC-V core registry, and the two RTL defects the flows found. |
+| [`12-cva6-regression.md`](12-cva6-regression.md) | 21 | The `regression/` tree: nine stages against the pinned CVA6 commit, why lint and simulation use different targets, the Verilator 5.032 vs 5.050 drift, the newlib `ecall` trap behind `hello-original_0`, and what the CV-X-IF-carrying configurations do and do not prove. |
+| [`generated/README.md`](generated/README.md) | — | Generated tables, CSV and `summary.json`; produced by `make generator`, never edited by hand. |
 | [`figures/README.md`](figures/README.md) | — | Figure inventory and the data each figure needs. |
 
 ## How to read the numbers

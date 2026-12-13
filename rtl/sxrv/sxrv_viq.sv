@@ -222,7 +222,11 @@ module sxrv_viq #(
       count         <= '0;
       barrier_seq   <= '0;
       barrier_valid <= 1'b0;
-      gen_ctr       <= 4'(gen_ctr + 1'b1);
+      // A constant reset value is required: an async reset that loads an expression
+      // becomes an async-load flop ($aldff), which no open standard-cell library has,
+      // and which yosys reports as an unmapped cell with unknown area. The generation
+      // counter is bumped on flush and on push, not on reset.
+      gen_ctr       <= '0;
       for (int unsigned i = 0; i < DEPTH; i++) begin
         ent[i].valid   <= 1'b0;
         dispatched[i]  <= 1'b0;

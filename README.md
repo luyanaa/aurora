@@ -8,12 +8,13 @@ interleaved SRAM, a proprietary ISA) with RVV 1.0, CMOS, GDDR7/DDR5 memory and a
 number of custom opcodes that all have software fallbacks.
 
 The project is at the end of its documentation phase and the start of its RTL phase. What
-exists: a calibrated design argument, the quantitative models behind it, and a verified
-hardware scaffold for the issue boundary — rename, 16-entry queue, two-port dispatch,
-sequencer, shared TLB, store-buffer gate and frontend hooks, all lint-clean and passing 56
-directed checks under Verilator. What does not exist: the vector datapath itself, the
-`sxrv` generator package, and an elaborated CVA6 overlay (the anchors are mapped and
-machine-checked; the elaboration is a P1 gate).
+exists: a calibrated design argument, the quantitative model behind it — vendored under
+`generator/engine/`, driven by one JSON design point, and wired into both the RTL header
+and the generated report tables — and a verified hardware scaffold for the issue boundary:
+rename, 16-entry queue, two-port dispatch, sequencer, shared TLB, store-buffer gate and
+frontend hooks, all lint-clean and passing 56 directed checks under Verilator. What does
+not exist: the vector datapath itself, and an elaborated CVA6 overlay (the anchors are
+mapped and machine-checked; the elaboration is a P1 gate).
 
 ```
 Status        pre-P0 — architecture frozen, SX-RV RTL scaffold verified in simulation
@@ -45,14 +46,18 @@ Three observations drive every decision in the design documents.
 | Path | Contents |
 | --- | --- |
 | `README.md` | This file: project intent, baseline at a glance, conventions. |
-| `reports/` | The design documents — nine English reports covering the five parts of the architecture. Start at [`reports/README.md`](reports/README.md). |
+| `reports/` | The design documents — twelve English reports covering the five parts of the architecture plus the CVA6 integration, the generator, the PPA infrastructure and the dependency regression. Start at [`reports/README.md`](reports/README.md). |
 | `reports/00-baseline.md` | The single source of truth for parameters, the decision record, and the open items. |
+| `reports/generated/` | Generated tables, CSV and `summary.json`. Written by `make generator`, never edited by hand. |
 | `reports/figures/` | Figure inventory (assets not yet produced). |
-| `rtl/sxrv/` | The SX-RV hardware: rename file, 16-entry issue queue, sequencer, shared L2 TLB, store gate, frontend hooks. |
+| `rtl/sxrv/` | The SX-RV hardware: rename file, 16-entry issue queue, sequencer, shared L2 TLB, store gate, frontend hooks. `sxrv_config.svh` is generated. |
 | `rtl/area/` | Area budget for the integration, checked against the 1.05 MGE red line. |
 | `overlay/` | The CVA6 side: the CV-X-IF shim and the machine-checked integration anchors. Nothing here edits `deps/cva6`. |
 | `verif/` | Two directed testbenches and a function-unit stub; `make sim` runs 56 checks. |
 | `scripts/` | `check_area.py`, `check_anchors.py`. |
+| `ppa/` | Measured area, timing and FPGA fit: two container images (IIC-OSIC-TOOLS, OpenXC7), the ASIC/FPGA/core flows, and the committed results. See [`ppa/README.md`](ppa/README.md). |
+| `regression/` | Runs against the *dependencies*: the pinned CVA6 commit, the open toolchains, the PDKs. Nine stages from `env` to `sim-run`, results in `regression/results/`. See [`regression/README.md`](regression/README.md) and [`reports/12`](reports/12-cva6-regression.md). |
+| `generator/` | The analyzer and config generator: vendored quantitative model (`engine/`), `DesignPoint`, six studies, emitters, drift check. See [`generator/README.md`](generator/README.md). |
 | `deps/cva6` | CVA6 scalar-core dependency, pinned as a submodule. |
 | `.gitmodules` | Submodule definition for `deps/cva6`. |
 
@@ -126,9 +131,10 @@ attaches, and `scripts/check_anchors.py` fails when a submodule bump moves one.
 
 ## Known gaps in this tree
 
-- The `sxrv` Python generator (`params`, `nodes`, `memory`, `blocks`, `system`, `pareto`)
-  is described in `reports/05` and `reports/06` but **is not present here**; the CLI
-  invocations quoted in the documents are the contract it has to satisfy.
+- The `sxrv` Python model is now vendored in `generator/engine/` and wrapped by the
+  analyzer in `generator/sxrvgen/`; its gaps are inherited, not fixed — no PCIe PHY, a
+  3.5× unexplained VE10 per-core area, and one full-channel DRAM energy anchor. See
+  [`generator/engine/PROVENANCE.md`](generator/engine/PROVENANCE.md) and `reports/10`.
 - The CVA6 overlay is **written but not elaborated**: the shim and the six anchor changes
   are frozen, the full `cva6_top` elaboration is a P1 exit criterion
   (see `reports/09`). The area figures are pre-layout estimates.

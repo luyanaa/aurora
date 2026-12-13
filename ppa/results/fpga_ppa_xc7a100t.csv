@@ -1,0 +1,15 @@
+block,device,tool,lut,ff,carry,bram,dsp,muxf,io,lut_pct,ff_pct,fmax_mhz,note
+sxrv_l2tlb,xc7a100t,docker,7557,5268,24,0,0,1488,557,11.9,4.2,0.0,synthesis only
+sxrv_l2tlb,xc7a100t,host,8143,5268,24,0,0,0,557,12.8,4.2,0.0,synthesis only
+sxrv_macrofusion,xc7a100t,docker,21,0,0,0,0,4,132,0.0,0.0,0.0,synthesis only
+sxrv_macrofusion,xc7a100t,host,27,0,0,0,0,0,132,0.0,0.0,0.0,synthesis only
+sxrv_rat,xc7a100t,docker,7709,704,2,0,0,90,102,12.2,0.6,0.0,synthesis only
+sxrv_rat,xc7a100t,host,6430,704,2,0,0,7,102,10.1,0.6,0.0,synthesis only
+sxrv_sequencer,xc7a100t,docker,29784,8554,63,0,0,4805,2165,47.0,6.7,0.0,synthesis only
+sxrv_sequencer,xc7a100t,host,26292,8554,47,0,0,54,2165,41.5,6.7,0.0,synthesis only
+sxrv_store_gate,xc7a100t,docker,13,8,1,0,0,3,15,0.0,0.0,0.0,synthesis only
+sxrv_store_gate,xc7a100t,host,12,8,1,0,0,0,15,0.0,0.0,0.0,synthesis only
+sxrv_viq,xc7a100t,docker,23421,8100,27,0,0,716,2447,36.9,6.4,0.0,synthesis only
+sxrv_viq,xc7a100t,host,23217,8100,11,0,0,59,2447,36.6,6.4,0.0,synthesis only
+sxrv_vtype_cache,xc7a100t,docker,337,342,4,0,0,246,193,0.5,0.3,0.0,synthesis only
+sxrv_vtype_cache,xc7a100t,host,316,342,4,0,0,0,193,0.5,0.3,0.0,synthesis only

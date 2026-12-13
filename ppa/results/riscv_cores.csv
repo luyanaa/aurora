@@ -1,0 +1,2 @@
+core,pdk,clock_mhz,cells,dff_cells,area_um2,kge,status,tool
+picorv32,sky130,200.0,11936,1597,76927.5,20.5,ok,host

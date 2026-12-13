@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""ASIC PPA of the SX-RV RTL blocks, measured in the IIC-OSIC-TOOLS container.
+
+Flow per block and PDK:
+
+    read_slang  ->  synth (generic)  ->  dfflibmap  ->  abc -liberty  ->  stat -liberty
+
+Two things about this flow are deliberate and worth knowing before reading the numbers:
+
+* **`read_slang`, not `read_verilog -sv`.** Yosys 0.68's native SystemVerilog frontend
+  cannot parse the package functions in `sxrv_pkg.sv`: it rejects `return` inside a
+  package function and rejects writes to packed-struct members. The slang frontend in
+  the same image parses the file unchanged. That is why the flow names the frontend
+  explicitly instead of relying on yosys defaults.
+* **The clock is a sanity clock, not the architecture clock.** These PDKs are 130 and
+  180 nm; the baseline in `generator/config/baseline.json` is 16/14 nm at 1.41 GHz.
+  Area is compared in GE (area / NAND2 area of the same library), which is
+  technology-normalised; the clock only fixes the area-versus-speed point.
+
+Usage:
+    python3 ppa/flows/asic_ppa.py                # sky130 + gf180 + ihp, all blocks
+    python3 ppa/flows/asic_ppa.py --pdk sky130   # one PDK
+    python3 ppa/flows/asic_ppa.py --block sxrv_viq --pdk sky130 --delay-ps 2000
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import pathlib
+import re
+import subprocess
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+BUILD = ROOT / "build" / "ppa"
+LOGS = ROOT / "ppa" / "logs"
+RESULTS = ROOT / "ppa" / "results"
+
+PDKS = {
+    "sky130": {
+        "lib": "/foss/pdks/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib",
+        "nand2": "sky130_fd_sc_hd__nand2_1",
+        "delay_ps": 5000,          # 200 MHz, a comfortable 130 nm point
+        "nand2_um2": 3.7536,
+        "local": "sky130.lib",
+        "node_um": 0.13,
+    },
+    "gf180": {
+        "lib": "/foss/pdks/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/lib/"
+               "gf180mcu_fd_sc_mcu7t5v0__tt_025C_5v00.lib",
+        "nand2": "gf180mcu_fd_sc_mcu7t5v0__nand2_1",
+        "delay_ps": 6700,          # 150 MHz
+        "nand2_um2": 10.976,
+        "local": "gf180.lib",
+        "node_um": 0.18,
+    },
+    "ihp-sg13g2": {
+        "lib": "/foss/pdks/ihp-sg13g2/libs.ref/sg13g2_stdcell/lib/sg13g2_stdcell_typ_1p20V_25C.lib",
+        "nand2": "sg13g2_nand2_1",
+        "delay_ps": 3300,          # 300 MHz
+        "nand2_um2": 7.2576,
+        "local": "ihp-sg13g2.lib",
+        "node_um": 0.13,
+    },
+}
+
+# top -> (sources, rows in rtl/area/area_budget.csv it should be compared with, caveat).
+# The comparison is the *sum* of the listed rows, because a synthesised top can span
+# several budget lines (the sequencer is rename + queue + dispatcher). An empty list means
+# the budget row covers integration work that this RTL does not contain yet, so no ratio
+# is reported rather than a misleading one.
+BLOCKS = {
+    "sxrv_rat": (["rtl/sxrv/sxrv_rat.sv"], ["sxrv/rename_file"], "exact scope"),
+    "sxrv_viq": (["rtl/sxrv/sxrv_viq.sv"], ["sxrv/viq_array"], "exact scope"),
+    "sxrv_sequencer": (["rtl/sxrv/sxrv_rat.sv", "rtl/sxrv/sxrv_viq.sv",
+                        "rtl/sxrv/sxrv_sequencer.sv"],
+                       ["sxrv/rename_file", "sxrv/viq_array", "sxrv/dispatcher"],
+                       "the top instantiates rat + viq, so the budget is the sum"),
+    "sxrv_l2tlb": (["rtl/sxrv/sxrv_l2tlb.sv"], ["sxrv/shared_l2tlb"], "exact scope"),
+    "sxrv_macrofusion": (["rtl/sxrv/sxrv_macrofusion.sv"], [],
+                         "budget row covers the CVA6-side integration, not this matcher"),
+    "sxrv_vtype_cache": (["rtl/sxrv/sxrv_vtype_cache.sv"], [],
+                         "budget row covers the CVM/queue wiring, not this cache"),
+    "sxrv_store_gate": (["rtl/sxrv/sxrv_store_gate.sv"], [],
+                        "budget row covers the LSU edit, not this comparator"),
+}
+
+STAT_AREA = re.compile(r"Chip area for module '\\?(\w+)':\s+([0-9.]+)")
+# yosys stat -liberty prints "   <count>   <area>   <cell>" per type, area in scientific
+# notation. Parse all three so the CSV can carry the flop share rather than just area.
+CELL_LINE = re.compile(r"^\s+(\d+)\s+[0-9.]+E?[+\-]?\d*\s+([A-Za-z_][\w$]*)\s*$")
+
+
+def resolve_toolchain(requested: str) -> str:
+    """auto -> host when ~/oss-cad-suite is present, else docker."""
+    if requested in ("host", "docker"):
+        return requested
+    suite = pathlib.Path(os.environ.get("SXRV_OSS_CAD_SUITE",
+                                        pathlib.Path.home() / "oss-cad-suite"))
+    return "host" if (suite / "bin" / "yosys").exists() else "docker"
+
+
+def lib_path(pdk: dict, toolchain: str) -> str:
+    """Liberty path as seen by the toolchain: local copy for host, /foss for docker."""
+    if toolchain == "host":
+        return str(ROOT / "build" / "pdk" / pdk["local"])
+    return pdk["lib"]
+
+
+def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
+                 toolchain: str = "docker") -> str:
+    reads = " ".join(sources)
+    lib = lib_path(pdk, toolchain)
+    return "\n".join([
+        f"read_slang -Irtl/sxrv --top {top} rtl/sxrv/sxrv_pkg.sv {reads}",
+        f"hierarchy -top {top}",
+        f"synth -top {top} -flatten",
+        "memory_map",
+        f"dfflibmap -liberty {lib}",
+        f"abc -liberty {lib} -D {delay_ps}",
+        "setundef -zero",
+        "opt_clean -purge",
+        f"stat -liberty {lib}",
+        f"write_verilog -noattr -noexpr build/ppa/{top}_{pdk['nand2'].split('__')[0]}.v",
+        "",
+    ])
+
+
+def nand2_area(pdk: dict, measure: bool = True, toolchain: str = "docker") -> float:
+    """Area of the library's NAND2, read out of the Liberty the mapping used.
+
+    Delegated to `ppa/tools/library_area.py` inside the container: Liberty quoting and
+    indentation vary per PDK, and a range-based shell extraction fails silently.
+    """
+    if not measure and pdk.get("nand2_um2"):
+        return pdk["nand2_um2"]
+    if toolchain == "host":
+        out = subprocess.run(
+            [sys.executable, str(ROOT / "ppa/tools/library_area.py"),
+             lib_path(pdk, "host"), pdk["nand2"]],
+            capture_output=True, text=True).stdout.strip()
+    else:
+        out = run_in_container(
+            f"python3 ppa/tools/library_area.py {pdk['lib']} {pdk['nand2']}", check=False)
+    m = re.search(r"^([0-9]+\.[0-9]+)\s*$", out, re.M)
+    if m:
+        return float(m.group(1))
+    raise SystemExit(f"cannot find area of {pdk['nand2']} in {pdk['lib']}")
+
+
+def run_in_container(cmd: str, check: bool = True, toolchain: str = "docker") -> str:
+    backend = "host" if toolchain == "host" else "iic"
+    proc = subprocess.run(
+        [str(ROOT / "ppa/tools/run.sh"), backend, cmd],
+        cwd=ROOT, capture_output=True, text=True)
+    if check and proc.returncode != 0:
+        sys.stderr.write(proc.stdout[-3000:] + proc.stderr[-3000:])
+        raise SystemExit(f"container command failed: {cmd}")
+    text = proc.stdout + proc.stderr
+    # The IIC image prints a PATH/PYTHONPATH banner on every login shell; it carries
+    # version strings that look like numbers ("python3.12") and confuses naive parsing.
+    return "\n".join(l for l in text.splitlines() if not l.startswith("[INFO]"))
+
+
+def parse_stat(text: str) -> dict:
+    cells = dff = 0
+    for line in text.splitlines():
+        m = CELL_LINE.match(line)
+        if not m:
+            continue
+        n, name = int(m.group(1)), m.group(2)
+        cells += n
+        if re.search(r"(df|dlat|latch)", name):   # dfxtp, edfxtp, dfrtp, dlxtp, ...
+            dff += n
+    m = STAT_AREA.search(text)
+    area = float(m.group(2)) if m else 0.0
+    return {"cells": cells, "dff_cells": dff, "area_um2": area}
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--pdk", action="append", choices=sorted(PDKS))
+    ap.add_argument("--block", action="append", choices=sorted(BLOCKS))
+    ap.add_argument("--delay-ps", type=int, default=None, help="override the ABC target")
+    ap.add_argument("--toolchain", default="auto", choices=["auto", "host", "docker"],
+                    help="yosys backend: oss-cad-suite on the host, or the IIC container")
+    ap.add_argument("--from-logs", action="store_true",
+                    help="re-parse ppa/logs/asic_* instead of re-synthesising")
+    args = ap.parse_args(argv)
+
+    toolchain = resolve_toolchain(args.toolchain)
+    if toolchain == "host" and not (ROOT / "build" / "pdk" / "sky130.lib").exists():
+        raise SystemExit("host toolchain needs thePDK Liberty files: run "
+                         "ppa/tools/fetch_pdks.sh first")
+    pdks = args.pdk or list(PDKS)
+    blocks = args.block or list(BLOCKS)
+    BUILD.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(parents=True, exist_ok=True)
+    RESULTS.mkdir(parents=True, exist_ok=True)
+
+    rows = []
+    for pname in pdks:
+        pdk = dict(PDKS[pname])
+        delay = args.delay_ps or pdk["delay_ps"]
+        n2 = nand2_area(pdk, measure=not args.from_logs, toolchain=toolchain)
+        print(f"{pname}: NAND2 = {n2:.4f} µm², ABC target {delay} ps", flush=True)
+        for top in blocks:
+            sources, budget_rows, caveat = BLOCKS[top]
+            budget_row = "+".join(budget_rows)
+            log = LOGS / f"asic_{pname}_{top}.{toolchain}.log"
+            if args.from_logs:
+                if not log.exists():
+                    print(f"  {top}: no log for {pname}; skipped", flush=True)
+                    continue
+                out = log.read_text()
+            else:
+                script = BUILD / f"{top}_{pname}.ys"
+                script.write_text(yosys_script(top, sources, pdk, delay, toolchain))
+                out = run_in_container(
+                    f"yosys -s {script.relative_to(ROOT)} 2>&1 | tee {log.relative_to(ROOT)}",
+                    check=False, toolchain=toolchain)
+            st = parse_stat(out)
+            if st["area_um2"] == 0.0:
+                print(f"  {top}: FAILED (see {log.relative_to(ROOT)})", flush=True)
+                rows.append({"block": top, "pdk": pname, "clock_mhz": round(1e6 / delay, 1),
+                             "cells": 0, "dff_cells": 0, "area_um2": 0.0, "nand2_um2": n2,
+                             "ge": 0, "kge": 0.0, "tool": toolchain,
+                                 "budget_row": budget_row, "caveat": caveat,
+                             "status": "failed"})
+                continue
+            ge = st["area_um2"] / n2          # GE = area / area of one NAND2
+            kge = ge / 1000.0
+            print(f"  {top}: {st['cells']} cells, {st['dff_cells']} FF, "
+                  f"{st['area_um2']:.1f} µm² = {ge:.0f} GE = {kge:.1f} kGE", flush=True)
+            rows.append({"block": top, "pdk": pname, "clock_mhz": round(1e6 / delay, 1),
+                         "cells": st["cells"], "dff_cells": st["dff_cells"],
+                         "area_um2": round(st["area_um2"], 1), "nand2_um2": n2,
+                         "ge": round(ge), "kge": round(kge, 1), "tool": toolchain,
+                         "budget_row": budget_row, "caveat": caveat,
+                         "status": "ok"})
+
+    out_csv = RESULTS / "asic_ppa.csv"
+    merged: dict[tuple[str, str, str], dict] = {}
+    if out_csv.exists():
+        with out_csv.open() as fh:
+            for row in csv.DictReader(fh):
+                key = (row["block"], row["pdk"], row.get("tool") or "docker")
+                row["tool"] = key[2]
+                merged[key] = row
+    for row in rows:                       # a fresh run replaces its own rows
+        merged[(row["block"], row["pdk"], row["tool"])] = {k: str(v) for k, v in row.items()}
+    ordered = [merged[k] for k in sorted(merged)]
+    with out_csv.open("w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(ordered)
+    print(f"wrote {out_csv.relative_to(ROOT)}")
+    bad = [r for r in rows if r["status"] != "ok"]
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

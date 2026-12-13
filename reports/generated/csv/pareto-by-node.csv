@@ -1,0 +1,7 @@
+node,front points,best GFLOPS
+32/28nm,0,0
+22nm,1,10.8
+16/14nm,6,45.1
+10nm,6,47.1
+7nm,15,803
+5nm,15,852

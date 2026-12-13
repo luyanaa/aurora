@@ -4,7 +4,10 @@
 #   make sim       run the two directed testbenches
 #   make area      check the CVA6 / SX-RV area budget
 #   make anchors   verify the CVA6 integration anchors still exist
-#   make check     all of the above
+#   make generator regenerate the RTL header and reports/generated/*
+#   make gen-check fail if the generated files are stale or an anchor drifts
+#   make ppa-*     PPA flows in the IIC-OSIC-TOOLS / OpenXC7 containers (needs docker)
+#   make check     all of the above except the ppa-* targets
 
 VERILATOR ?= verilator
 PYTHON    ?= python3
@@ -16,11 +19,16 @@ SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_sequencer
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
         rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv
 
-LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
-              -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET
-SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal
+# rtl/sxrv is on the include path for the generated sxrv_config.svh.
+INC_DIRS   := +incdir+rtl/sxrv
 
-.PHONY: all lint sim area anchors check clean
+LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
+              -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET $(INC_DIRS)
+SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
+
+.PHONY: all lint sim area anchors generator gen-test gen-check check clean \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
+        regress-cva6 regress-cva6-prepare
 
 all: check
 
@@ -47,7 +55,43 @@ area:
 anchors:
 	$(PYTHON) scripts/check_anchors.py
 
-check: lint sim area anchors
+generator:
+	PYTHONPATH=generator $(PYTHON) -m sxrvgen all
+
+gen-test:
+	PYTHONPATH=generator $(PYTHON) -m unittest discover -s generator/tests -t generator -v
+
+gen-check:
+	PYTHONPATH=generator $(PYTHON) -m sxrvgen check
+
+# PPA flows. Deliberately not part of `check`: they need docker, a 20 GB image and the
+# open PDKs, none of which a plain clone has.
+ppa-pdks:
+	ppa/tools/fetch_pdks.sh
+
+ppa-inventory:
+	$(PYTHON) ppa/tools/inventory.py
+
+ppa-asic:
+	$(PYTHON) ppa/flows/asic_ppa.py
+
+ppa-fpga:
+	$(PYTHON) ppa/flows/fpga_ppa.py
+
+ppa-cores:
+	$(PYTHON) ppa/flows/riscv_core.py --list
+
+ppa-check:
+	$(PYTHON) ppa/tools/check_results.py
+
+# CVA6 regression: runs the upstream core itself, not just our anchors inside it.
+regress-cva6:
+	$(PYTHON) regression/cva6/run.py
+
+regress-cva6-prepare:
+	$(PYTHON) regression/cva6/run.py --prepare
+
+check: lint sim area anchors gen-check
 
 clean:
 	rm -rf $(BUILD)

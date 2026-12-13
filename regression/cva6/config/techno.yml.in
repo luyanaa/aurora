@@ -1,0 +1,15 @@
+# Technology map for the CVA6 synthesis recipes. The numbers come from the Liberty file
+# the SX-RV PPA flows already extracted (ppa/tools/fetch_pdks.sh), so a CVA6 area number
+# and an SX-RV area number are measured against the same library.
+sky130: &sky130
+    NAND2_AREA: "@NAND2_AREA@"
+    FOUNDRY_PATH: "@PDK_LIB@"
+    LIB_NAME: "sky130_fd_sc_hd__tt_025C_1v80"
+    TECH_NAME: "sky130A"
+    CORNER_SYNTH: "tt_025C_1v80"
+    SCENARIO_SYNTH_NAME: "tt_025C_1v80"
+    CORNER_POWER: "tt_025C_1v80"
+    SCENARIO_POWER_NAME: "tt_025C_1v80"
+    LIB_VERILOG: ""
+    FOUNDRY_RAM_PATH: ""
+default_techno: *sky130

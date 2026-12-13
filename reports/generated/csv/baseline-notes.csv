@@ -1,0 +1,3 @@
+note
+片内互连建模未开启（NoCConfig.enabled=False）
+单片瓶颈在内存带宽

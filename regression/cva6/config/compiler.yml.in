@@ -1,0 +1,17 @@
+# CVA6 toolchain map for the SX-RV regression run.
+#
+# Rendered from this template by regression/cva6/run.py with @TOOLCHAIN_BIN@ replaced by
+# the real bin directory, because YAML cannot read the environment and a checked-in
+# absolute path would rot. `xpack-gcc15` is the toolchain this repository downloads;
+# `gcc-15` is the name the upstream recipes and documentation use, so it is an alias of
+# the same entry and either can be passed to `-c`.
+xpack-gcc15: &xpack15
+    TOOLS_PATH: "@TOOLCHAIN_ROOT@"
+    CLANG:
+    GCC: "riscv-none-elf-gcc"
+    OBJDUMP: "riscv-none-elf-objdump"
+    NM: "riscv-none-elf-nm"
+    TARGET_TOOLCHAIN: "riscv-none-elf"
+
+gcc-15: *xpack15
+default_toolchain: *xpack15

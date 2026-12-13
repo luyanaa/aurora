@@ -1,0 +1,84 @@
+{
+  "generated_at": "2026-12-13T10:00:01Z",
+  "target": "cv32a60x",
+  "sim_target": "profile_perf32_axi",
+  "test": "hello-world",
+  "sim_tests": [
+    {
+      "test": "hello-original_0",
+      "status": "known",
+      "detail": "26s, known: printf -> _sbrk -> ecall, no M-mode syscall handler in the TestHarness (toolchain skew, see reports/12-cva6-regression.md)"
+    },
+    {
+      "test": "hello-uart_0",
+      "status": "pass",
+      "detail": "27s"
+    }
+  ],
+  "versions": {
+    "tree_commit": "b5bb9983a7e97002a8dbda27586a1f9efa680235",
+    "submodule_commit": "b5bb9983a7e97002a8dbda27586a1f9efa680235",
+    "toolchain": "riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC aarch64) 15.2.0",
+    "verilator": "Verilator 5.032 2025-01-01 rev (Debian 5.032-1+b2)",
+    "python": "Python 3.13.5",
+    "cook": "recipes from the tree"
+  },
+  "stages": [
+    {
+      "stage": "env",
+      "status": "ok",
+      "detail": "cva6 b5bb9983a, Verilator 5.032 2025-01-01 rev (Debian 5.032-1+b2), riscv-none-elf-gcc (xPack GNU RISC-V Emb"
+    },
+    {
+      "stage": "config",
+      "status": "ok",
+      "detail": "CONFIG_DIR=/home/debian/aurora/build/cva6/config"
+    },
+    {
+      "stage": "deps",
+      "status": "ok",
+      "detail": "1s, log cva6-deps.log"
+    },
+    {
+      "stage": "self-check",
+      "status": "ok",
+      "detail": "5 tools found, 37 absent (vendor EDA), rc=0; Verilator expects 5.050"
+    },
+    {
+      "stage": "spike",
+      "status": "ok",
+      "detail": "spike 1.1.1-dev b137fd2, fesvr/riscv/disasm/yaml-cpp present"
+    },
+    {
+      "stage": "sw-hello",
+      "status": "ok",
+      "detail": "1s, log cva6-sw-hello.log"
+    },
+    {
+      "stage": "lint",
+      "status": "ok",
+      "detail": "8s, 0 errors, 2 warning-count drifts vs baseline (host Verilator): ASCRANGE 7 (Count changed from 5 to 7), SELRANGE 54 (Count changed from 52 to 54); log cva6-lint.log"
+    },
+    {
+      "stage": "sim-comp",
+      "status": "ok",
+      "detail": "profile_perf32_axi, 173s, log cva6-sim-comp.log"
+    },
+    {
+      "stage": "sw-sim",
+      "status": "ok",
+      "detail": "profile_perf32_axi, 2s, 2 programs from testlist_verilator_testharness_smoke.yaml"
+    },
+    {
+      "stage": "sim-run",
+      "status": "ok",
+      "detail": "profile_perf32_axi, 53s, hello-original_0: known; hello-uart_0: pass"
+    },
+    {
+      "stage": "anchors",
+      "status": "ok",
+      "detail": "0s, log cva6-anchors.log"
+    }
+  ],
+  "ok": true
+}

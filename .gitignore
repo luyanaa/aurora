@@ -12,3 +12,13 @@ obj_dir/
 # Editor / OS noise
 .DS_Store
 *.swp
+
+# Python
+__pycache__/
+*.pyc
+
+# PPA raw logs (results are committed, logs are not)
+ppa/logs/*.log
+
+# Regression run logs (results are committed, raw logs are not)
+regression/logs/*.log

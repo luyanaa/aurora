@@ -1,13 +1,22 @@
 # 00 — Baseline parameters, decisions, open items
 
-This file is the contract between the prose and the model. If a chapter quotes a number that
-disagrees with this page, this page is right and the chapter is stale.
+This file is the contract between the prose and the decision record. If a chapter quotes a
+*parameter* that disagrees with this page, this page is right and the chapter is stale; if a
+*computed* number disagrees with [`generated/`](generated/README.md), the generated table is
+right and this page needs the correction.
 
 Revision note: the values below are the final calibrated set. They were produced by the
 `sxrv` generator once the routing coefficient, the flip-flop share and the DRAM energy
 convention were reconciled against open PDKs and two silicon anchors (SX-6, VE10). Early
 figures that still appear in the narrative for continuity are marked *superseded* at first
 mention.
+
+> **Where the numbers now live.** This page is the human record of the decisions; the
+> machine copy is `generator/config/baseline.json`, and the tables recomputed from it are
+> in [`generated/`](generated/README.md). The RTL sizes come from the same design point
+> via the generated `rtl/sxrv/sxrv_config.svh`. If this page and the generated tables
+> disagree, the generated tables are right — and `make gen-check` fails until this page is
+> corrected. See [`10-generator-analyzer.md`](10-generator-analyzer.md).
 
 ## 1. Calibrated parameter table
 

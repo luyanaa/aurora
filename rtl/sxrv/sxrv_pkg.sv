@@ -12,25 +12,37 @@
 `ifndef SXRV_PKG_SV
 `define SXRV_PKG_SV
 
+// Structural parameters are generated from the design point in
+// generator/config/baseline.json so that the RTL and the analyzer cannot disagree
+// about a size. Edit the JSON and run `make generator`; the header is checked in and
+// `make check` fails when it is stale.
+`include "sxrv_config.svh"
+
 package sxrv_pkg;
 
   // ---------------------------------------------------------------------------
-  // Sizing
+  // Sizing (generated: rtl/sxrv/sxrv_config.svh)
   // ---------------------------------------------------------------------------
-  parameter int unsigned XLEN        = 64;
-  parameter int unsigned VIQ_DEPTH   = 16;   // chaining/issue window (VC 8 -> 16)
-  parameter int unsigned DISP_PORTS  = 2;    // vector issue ports (1i-2p)
-  parameter int unsigned ARCH_VREGS  = 32;
-  parameter int unsigned PHYS_VREGS  = 192;  // 6 x 32, one checkpoint per retire group
+  parameter int unsigned XLEN        = `SXRV_CFG_XLEN;
+  parameter int unsigned CORES       = `SXRV_CFG_CORES;
+  parameter int unsigned LANES       = `SXRV_CFG_LANES;
+  parameter int unsigned VLEN_BITS   = `SXRV_CFG_VLEN_BITS;
+  parameter int unsigned VL_ELEMS    = `SXRV_CFG_VL_ELEMS;
+  parameter int unsigned ELEMS_PER_LANE = `SXRV_CFG_ELEMS_PER_LANE;
+  parameter int unsigned VIQ_DEPTH   = `SXRV_CFG_VIQ_DEPTH;   // chaining/issue window
+  parameter int unsigned DISP_PORTS  = `SXRV_CFG_DISP_PORTS;  // vector issue ports (1i-2p)
+  parameter int unsigned SCALAR_ISSUE_WIDTH = `SXRV_CFG_SCALAR_ISSUE_WIDTH;  // CVA6 stays 1
+  parameter int unsigned ARCH_VREGS  = `SXRV_CFG_ARCH_VREGS;
+  parameter int unsigned PHYS_VREGS  = `SXRV_CFG_PHYS_VREGS;  // 6 x 32, one checkpoint per group
   parameter int unsigned AR_BITS     = $clog2(ARCH_VREGS);   // 5
   parameter int unsigned PR_BITS     = $clog2(PHYS_VREGS);   // 8
-  parameter int unsigned ID_W        = 8;    // CV-X-IF transaction id
-  parameter int unsigned DMA_TAGS    = 8;
+  parameter int unsigned ID_W        = `SXRV_CFG_ID_W;        // CV-X-IF transaction id
+  parameter int unsigned DMA_TAGS    = `SXRV_CFG_DMA_TAGS;
 
-  parameter int unsigned NUM_FU      = 6;
-  parameter int unsigned TLB_ENTRIES = 64;   // 64 default, 128 when the die allows
-  parameter int unsigned TLB_WAYS    = 4;
-  parameter int unsigned PTW_PORTS   = 3;    // scalar, hblsu, holsu
+  parameter int unsigned NUM_FU      = `SXRV_CFG_NUM_FU;
+  parameter int unsigned TLB_ENTRIES = `SXRV_CFG_TLB_ENTRIES; // 128 when the die allows
+  parameter int unsigned TLB_WAYS    = `SXRV_CFG_TLB_WAYS;
+  parameter int unsigned PTW_PORTS   = `SXRV_CFG_PTW_PORTS;    // scalar, hblsu, holsu
 
   // ---------------------------------------------------------------------------
   // Function units

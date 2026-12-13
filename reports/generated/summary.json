@@ -1,0 +1,68 @@
+{
+  "anchor_failures": [],
+  "anchors_ok": true,
+  "design_point": {
+    "arch_vreg": 32,
+    "b_per_flop_req": 0.5,
+    "cores": 4,
+    "dff_area_fraction": 0.38,
+    "dies": 1,
+    "fma_per_lane": 1,
+    "freq_derate": 0.32,
+    "issue_width": null,
+    "lanes": 8,
+    "link_kind": "none",
+    "llc_mb": 16.0,
+    "mem_efficiency": 0.85,
+    "mem_gen": "GDDR7-32000",
+    "mem_units": 4,
+    "memory_sharing": "private",
+    "name": "SX-RV baseline",
+    "node": "16/14nm",
+    "phys_vreg": 192,
+    "s_and_v": 7,
+    "scalar_kind": "inorder",
+    "scalar_time_fraction": 0.03,
+    "vec_ports": 2,
+    "viq_depth": 16,
+    "vl_typical": 256,
+    "vlen_bits": 16384
+  },
+  "fingerprint": "dea6529a65083e73",
+  "generated_by": "generator/sxrvgen (python -m sxrvgen emit)",
+  "metrics": {
+    "achieved_gflops": 90.11,
+    "area_mm2": 89.601,
+    "b_per_flop": 4.83,
+    "cost_usd": 7.991,
+    "die_yield": 0.924,
+    "freq_ghz": 1.408,
+    "peak_gflops": 90.11,
+    "power_w": 59.328
+  },
+  "studies": {
+    "anchors": [
+      "anchors",
+      "ve10-breakdown"
+    ],
+    "baseline": [
+      "baseline",
+      "baseline-area",
+      "baseline-power",
+      "baseline-notes"
+    ],
+    "memory-sweep": [
+      "memory-sweep"
+    ],
+    "node-sweep": [
+      "node-sweep"
+    ],
+    "pareto": [
+      "pareto",
+      "pareto-by-node"
+    ],
+    "sensitivity": [
+      "sensitivity"
+    ]
+  }
+}

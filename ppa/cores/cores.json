@@ -1,0 +1,63 @@
+{
+  "_comment": [
+    "Candidate RISC-V cores for the scalar side, with the command that produces their",
+    "RTL. 'kind' says where the RTL comes from: in-tree (a submodule), fetch (a plain",
+    "repository of RTL), or generator (a parameterised generator that emits RTL).",
+    "The generator entries are the ones that actually deserve the name: rocket-chip and",
+    "VexRiscv are Scala/Chisel generators, Ibex is configured by FuseSoC, CVA6 by its",
+    "config package. status records whether this repository has run it end to end."
+  ],
+  "cores": [
+    {
+      "name": "picorv32",
+      "kind": "fetch",
+      "repo": "https://github.com/YosysHQ/picorv32",
+      "ref": "master",
+      "top": "picorv32",
+      "files": ["picorv32.v"],
+      "language": "verilog",
+      "status": "synthesised",
+      "note": "Minimal RV32I MCU core. Not a candidate for the scalar side of SX-RV; it is the low bound of the anchor, and it proves the core-synthesis path end to end."
+    },
+    {
+      "name": "cva6",
+      "kind": "in-tree",
+      "path": "deps/cva6",
+      "top": "cva6",
+      "files": ["core/Flist.cva6"],
+      "language": "systemverilog",
+      "status": "present, not yet synthesised",
+      "note": "The scalar core the 1i-2p design assumes. Synthesis needs the file list plus include dirs; expect tens of minutes and a large netlist."
+    },
+    {
+      "name": "ibex",
+      "kind": "generator",
+      "repo": "https://github.com/lowRISC/ibex",
+      "generator": "fusesoc run --target=synth lowrisc:ibex:ibex_top",
+      "top": "ibex_top",
+      "language": "systemverilog",
+      "status": "documented",
+      "note": "Configured through FuseSoC (ibex_configs.yaml). Slim RV32IMC; the natural comparison point for 'how small can the scalar side be'."
+    },
+    {
+      "name": "vexriscv",
+      "kind": "generator",
+      "repo": "https://github.com/SpinalHDL/VexRiscv",
+      "generator": "sbt 'runMain vexriscv.GenCoreDefault'",
+      "top": "VexRiscv",
+      "language": "verilog",
+      "status": "documented",
+      "note": "SpinalHDL generator; sbt and a JDK are in the IIC-OSIC-TOOLS image. Emits plain Verilog, which makes the synthesis step trivial once generated."
+    },
+    {
+      "name": "rocket",
+      "kind": "generator",
+      "repo": "https://github.com/chipsalliance/rocket-chip",
+      "generator": "sbt 'runMain freechips.rocketchip.system.Generator /tmp/rocket freechips.rocketchip.system.DefaultSmallConfig'",
+      "top": "Rocket",
+      "language": "verilog",
+      "status": "documented",
+      "note": "Chisel generator. Heaviest of the four: first run downloads the Scala toolchain and compiles Chisel, so budget tens of minutes."
+    }
+  ]
+}
