@@ -22,6 +22,7 @@
 //   T5  vmmacc.k32                       a reserved unit must raise a precise fault
 //   T6  vadd, fence.v, vadd              the barrier orders them and both results are right
 //   T7  two independent operations       the two dispatch ports must be used together
+//   T9  vgather of 128 permuted addresses  the indexed path, through the same AXI port
 //   T8  the same add on N_LANES = 8      one parameter, twice the lanes, same answer
 
 `ifndef TB_SXRV_CORE_SV
@@ -89,7 +90,7 @@ module tb_sxrv_core;
   logic             busy, empty, barrier;
   logic [4:0]       viq_count;
   logic [7:0]       free_pr;
-  logic [31:0]      perf_accept, perf_dispatch, perf_dual, perf_elem;
+  logic [31:0]      perf_accept, perf_dispatch, perf_dual, perf_elem, perf_compute, perf_stall;
 
   // AXI master
   logic [AXI_ID-1:0] arid, awid, rid, bid;
@@ -169,7 +170,9 @@ module tb_sxrv_core;
       .perf_accept_o   (perf_accept),
       .perf_dispatch_o (perf_dispatch),
       .perf_dual_o     (perf_dual),
-      .perf_elem_o     (perf_elem)
+      .perf_elem_o     (perf_elem),
+      .perf_compute_o  (perf_compute),
+      .perf_stall_o    (perf_stall)
   );
 
   sxrv_axi_ram #(
@@ -567,7 +570,7 @@ module tb_sxrv_core;
   int unsigned fault_base;
   int unsigned cyc_base;
   int unsigned elem_cyc;
-  logic [31:0] elem_base;
+  logic [31:0] elem_base, comp_base;
   logic [63:0] pat_a, pat_b;
 
   initial begin
@@ -677,6 +680,7 @@ module tb_sxrv_core;
     issue(enc_vld(5'd1, 5'd0), 8'd21, 64'h1000, 64'(VL4));
     wait_idle(20000);
     elem_base = perf_elem;
+    comp_base = perf_compute;
     elem_cyc  = cyc;
     issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd7, 5'd7, 5'd1), 8'd22,
           64'd0, 64'd40);
@@ -685,16 +689,22 @@ module tb_sxrv_core;
     issue(enc_vst(5'd7, 5'd0), 8'd23, 64'h3000, 64'(VL4));
     wait_idle(20000);
     begin
-      bit ok_head;
+      bit ok_head, ok_tail;
       ok_head = 1'b1;
+      ok_tail = 1'b1;
       for (i = 0; i < 40; i++) begin
         peek64(32'h3000 + i*8, got);
         want = (64'hAAAA_0000_0000_0000 + 64'(i)) + (64'h1000_0000_0000_0000 + 64'(i));
         if (got !== want) ok_head = 1'b0;
       end
+      for (i = 40; i < VL4; i++) begin
+        peek64(32'h3000 + i*8, got);
+        if (got !== (64'hAAAA_0000_0000_0000 + 64'(i))) ok_tail = 1'b0;
+      end
       check("T4 vl=40 updated the first 40 elements", ok_head);
-      check("T4 vl=40 executed exactly 40 elements, not 128",
-            (perf_elem - elem_base) == 32'd40);
+      check("T4 vta=0 kept the tail of the destination", ok_tail);
+      check("T4 vl=40 computed exactly 40 elements, not 128",
+            (perf_compute - comp_base) == 32'd40);
     end
     // Same operation, 128 elements: two points are enough to separate the fixed startup
     // cost from the marginal element cost, which is the number that matters when the
@@ -782,6 +792,43 @@ module tb_sxrv_core;
           end
         end
         check("T7 the dual-dispatched operations still compute A+B", ok);
+      end
+    end
+
+    // ------------------------------------------------------------ T9 indexed gather
+    // The HOLSU lives behind the same AXI4 master as the HBLSU, so this is the only place
+    // where the indexed path can be checked inside a core: an address list in memory, a
+    // gather, a store, and a comparison against memory the testbench itself fills. The
+    // addresses are a permutation of a 1 KiB region so a unit that ignored the index and
+    // walked the list linearly produces a different answer - 37 is odd and coprime with 128,
+    // so i*37 mod 128 visits every slot exactly once.
+    begin
+      int unsigned perm;
+      // data region: 0x10000 + j*8 holds 0x1000_0000_0000_0000 + j
+      for (i = 0; i < VL4; i++)
+        poke64(32'h10000 + i*8, 64'h1000_0000_0000_0000 + 64'(i));
+      // address list at 0x9000: element i must read the slot perm(i)
+      for (i = 0; i < VL4; i++) begin
+        perm = (i * 37) % VL4;
+        poke64(32'h9000 + i*8, 64'(32'h10000 + perm*8));
+      end
+      issue(enc_vld(5'd4, 5'd0), 8'd60, 64'h9000, 64'(VL4));
+      issue(enc_opv(sxrv_pkg::F6_VGATHER, 3'b111, 5'd5, 5'd0, 5'd4), 8'd61, 64'd0, 64'(VL4));
+      issue(enc_vst(5'd5, 5'd0), 8'd62, 64'hC000, 64'(VL4));
+      wait_idle(60000);
+      begin
+        bit ok;
+        ok = 1'b1;
+        for (i = 0; i < VL4; i++) begin
+          perm = (i * 37) % VL4;
+          peek64(32'hC000 + i*8, got);
+          want = 64'h1000_0000_0000_0000 + 64'(perm);
+          if (got !== want) begin
+            ok = 1'b0;
+            if (i < 3) $display("  T9 elem %0d: got %h expected %h", i, got, want);
+          end
+        end
+        check("T9 vgather followed the address list, not the element order", ok);
       end
     end
 

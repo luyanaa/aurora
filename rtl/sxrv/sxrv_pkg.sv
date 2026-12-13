@@ -58,6 +58,16 @@ package sxrv_pkg;
   parameter int unsigned VRF_WORD_BITS  = 128;
   parameter int unsigned VRF_REGS       = 64;   // physical vector registers per lane
   parameter int unsigned VRF_PHYS_SIM   = 64;   // RAT allocation point in Phase 1
+  // Read ports per lane: three datapath operands (vs1, vs2 and the vd accumulator that the
+  // tail merge and the FMA both read) plus one for the store drain. Four is the number the
+  // Phase 2 lane needs; the bank remains physically 1R1W and arbitration is per bank, so
+  // this parameter sizes the read decoders and the output muxing, not the storage.
+  parameter int unsigned VRF_RD_PORTS   = 4;
+  // Read-port indices, so the lane and the register file cannot disagree about them.
+  parameter int unsigned RD_PORT_VS1    = 0;
+  parameter int unsigned RD_PORT_VS2    = 1;
+  parameter int unsigned RD_PORT_ACC    = 2;
+  parameter int unsigned RD_PORT_DRAIN  = 3;
   parameter int unsigned TLB_ENTRIES = `SXRV_CFG_TLB_ENTRIES; // 128 when the die allows
   parameter int unsigned TLB_WAYS    = `SXRV_CFG_TLB_WAYS;
   parameter int unsigned PTW_PORTS   = `SXRV_CFG_PTW_PORTS;    // scalar, hblsu, holsu

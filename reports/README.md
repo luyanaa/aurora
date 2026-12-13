@@ -1,8 +1,8 @@
 # SX-RV design reports
 
 This directory holds the English edition of the SX-RV architecture study: five parts,
-seventeen chapters, plus eight engineering reports, redistributed into fourteen files —
-thirteen chapter reports plus a parameter baseline. The text is a top-down argument, not a chronological log — each part supplies the
+seventeen chapters, plus nine engineering reports, redistributed into fifteen files —
+fourteen chapter reports plus a parameter baseline. The text is a top-down argument, not a chronological log — each part supplies the
 quantitative constraints the next part spends.
 
 The set was reorganised from the Chinese working document of the same revision. Repetition
@@ -29,6 +29,7 @@ and the calibrated value is cross-referenced.
 | [`11-ppa-infrastructure.md`](11-ppa-infrastructure.md) | 20 | The `ppa/` tree: the two container images, the ASIC and FPGA flows, the measured kGE of every RTL block, the RISC-V core registry, and the two RTL defects the flows found. |
 | [`12-cva6-regression.md`](12-cva6-regression.md) | 21 | The `regression/` tree: nine stages against the pinned CVA6 commit, why lint and simulation use different targets, the Verilator 5.032 vs 5.050 drift, the newlib `ecall` trap behind `hello-original_0`, and what the CV-X-IF-carrying configurations do and do not prove. |
 | [`13-phase1-rtl.md`](13-phase1-rtl.md) | 22 | The Phase 1 RTL: the banked VRF, the lane and both FP datapaths, the VFU, the unit-stride HBLSU with its latency-injectable memory model, the FU-agnostic core, the measured 146 checks and two honest cycle numbers, the twelve defects that only building it could find, the area ledger split into integration and execution, and the list of what Phase 1 deliberately does not do. |
+| [`14-operand-collector-and-tail.md`](14-operand-collector-and-tail.md) | 23 | The Phase 2 lane and the indexed path: the register-rotated bank hash, the four read ports, the operand collector that captures partial operands and cannot livelock, the tail merge that turned a documented limitation into an enforced check, the measured 0.56 cycles per element of the vector, what 312 kGE of read ports bought, the gather/scatter unit whose page-tagged walk merges by construction (1 request for 128 elements in one page, 8 for eight pages), the AXI master it now shares with the unit-stride unit, the ten defects of the rewrite and the eight corrections the indexed unit forced on the earlier reports. |
 | [`generated/README.md`](generated/README.md) | — | Generated tables, CSV and `summary.json`; produced by `make generator`, never edited by hand. |
 | [`figures/README.md`](figures/README.md) | — | Figure inventory and the data each figure needs. |
 

@@ -13,8 +13,15 @@
 //
 // Element partition: block interleaving, lane L owns elements [L*ELEMS, (L+1)*ELEMS). With
 // VL = N_LANES * ELEMS every lane executes a full slice. With a shorter VL the trailing
-// lanes execute nothing, which is why `elems` is clamped per lane and why a lane with a
-// zero count is marked inactive instead of being waited on.
+// lanes compute nothing, which is why `elems` is clamped per lane.
+//
+// Two counts per lane, not one. Since the Phase 2 lane merges the tail (vta = 0), a lane
+// whose whole slice is past vl still has work to do: it copies vd's old mapping into the
+// newly renamed register. The lanes are therefore started when their *walk* is non-empty -
+// `walk = vta ? elems : ELEMS` - and `elems` only says how many of those elements are
+// computed. With vta = 1 the walk collapses back onto elems and an idle lane is not started
+// at all, which is the Phase 1 behaviour and still the fastest one when the compiler can
+// promise tail-agnostic semantics.
 
 `ifndef SXRV_VFU_SV
 `define SXRV_VFU_SV
@@ -48,7 +55,9 @@ module sxrv_vfu #(
     // ------------------------------------------------------------ status
     output logic                    busy_o,
     output logic [31:0]             perf_done_o,    // operations completed
-    output logic [31:0]             perf_elems_o    // elements written by all lanes
+    output logic [31:0]             perf_elems_o,   // elements written by all lanes
+    output logic [31:0]             perf_compute_o, // of those, elements actually computed
+    output logic [31:0]             perf_stall_o    // cycles lost to a denied bank read
 );
 
   localparam int unsigned CW = $clog2(ELEMS + 1);
@@ -68,6 +77,10 @@ module sxrv_vfu #(
   logic [31:0]                  perf_q;
   logic [N_LANES-1:0]           lane_busy;
   logic [N_LANES-1:0][31:0]     lane_elems;
+  logic [N_LANES-1:0][31:0]     lane_comp;
+  logic [N_LANES-1:0][31:0]     lane_stall;
+  logic                         vta;
+  logic [N_LANES-1:0][CW-1:0]   walk;
 
   // ---------------------------------------------------------------------------
   // Per-lane element counts, clamped to the vector length
@@ -77,8 +90,13 @@ module sxrv_vfu #(
       automatic int unsigned base = l * ELEMS;
       automatic int unsigned left = (disp_req_i.vl > 64'(base)) ? int'(disp_req_i.vl) - base : 0;
       elems[l] = (left > ELEMS) ? CW'(ELEMS) : CW'(left);
+      // vta (vtype bit 6) is 1 for tail-agnostic operations: the tail need not be merged and
+      // a lane with no computed elements is not started at all.
+      walk[l]  = disp_req_i.vtype[6] ? elems[l] : CW'(ELEMS);
     end
   end
+
+  assign vta = disp_req_i.vtype[6];
 
   // ---------------------------------------------------------------------------
   // Dispatch: broadcast the operation to every lane on one cycle
@@ -95,9 +113,9 @@ module sxrv_vfu #(
     start = '0;
     if (disp_valid_i && disp_ready_o && op_supported) begin
       for (int unsigned l = 0; l < N_LANES; l++)
-        // A lane whose slice is empty must not be started at all: it has nothing to
-        // compute and would walk its FSM with elems = 0.
-        if (elems[l] != '0) start[l] = 1'b1;
+        // A lane with nothing to walk must not be started: with vta = 1 and no computed
+        // elements there is neither a result nor a tail to merge.
+        if (walk[l] != '0) start[l] = 1'b1;
     end
   end
 
@@ -139,6 +157,7 @@ module sxrv_vfu #(
         .pr_dst_i      (dst_lane),
         .pr_acc_i      (acc_lane),
         .elems_i       (elems[l]),
+        .vta_i         (vta),
         .busy_o        (lane_busy[l]),
         .done_o        (lane_done[l]),
         .fill_en_i     (fill_en_i[l]),
@@ -151,7 +170,9 @@ module sxrv_vfu #(
         .drain_elem_i  (drain_elem_i[l]),
         .drain_valid_o (drain_valid_o[l]),
         .drain_data_o  (drain_data_o[l]),
-        .perf_elem_o   (lane_elems[l])
+        .perf_elem_o   (lane_elems[l]),
+        .perf_compute_o(lane_comp[l]),
+        .perf_stall_o  (lane_stall[l])
     );
   end
 
@@ -199,7 +220,7 @@ module sxrv_vfu #(
           op_supported_q <= op_supported;
           lane_done_q    <= '0;
           for (int unsigned l = 0; l < N_LANES; l++)
-            lane_active_q[l] <= op_supported && (elems[l] != '0);
+            lane_active_q[l] <= op_supported && (walk[l] != '0);
         end else begin
           for (int unsigned l = 0; l < N_LANES; l++)
             if (lane_done[l]) lane_done_q[l] <= 1'b1;
@@ -223,8 +244,14 @@ module sxrv_vfu #(
 
   assign perf_done_o = perf_q;
   always_comb begin
-    perf_elems_o = '0;
-    for (int unsigned l = 0; l < N_LANES; l++) perf_elems_o += lane_elems[l];
+    perf_elems_o   = '0;
+    perf_compute_o = '0;
+    perf_stall_o   = '0;
+    for (int unsigned l = 0; l < N_LANES; l++) begin
+      perf_elems_o   += lane_elems[l];
+      perf_compute_o += lane_comp[l];
+      perf_stall_o   += lane_stall[l];
+    end
   end
 
   // ---------------------------------------------------------------------------

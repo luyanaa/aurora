@@ -1,25 +1,38 @@
 // Copyright 2025 Aurora / SX-RV contributors
 // SPDX-License-Identifier: SHL-2.0
 //
-// Per-lane vector register file: BANKS banks of 1R1W 128-bit words.
+// Per-lane vector register file: BANKS banks of 1R1W 128-bit words, RD_PORTS read ports.
 //
 // Geometry. A lane holds ELEMS 64-bit elements of every register, so one register is
-// ELEMS*64 bits; the specification point (32 registers x 32 elements x 64 bits) is
-// 8 KB, laid out as 8 banks x 1 KB, which is exactly the `8 x 1 KB 128-bit 1R1W` of the
-// Phase 1 plan. At the Phase 1 rename point (64 physical registers) the same eight
-// banks are 2 KB each. The bank count, the word width and the register count are
-// parameters; nothing in the file assumes 32 or 64.
+// ELEMS*64 bits; the specification point (32 registers x 32 elements x 64 bits) is 8 KB,
+// laid out as 8 banks x 1 KB, which is the `8 x 1 KB 128-bit 1R1W` of the Phase 1 plan. At
+// the Phase 1 rename point (64 physical registers) the same eight banks are 2 KB each.
 //
-// Address map. A 128-bit word holds two 64-bit elements, so the word index of element
-// `e` of register `r` is `r * (ELEMS/EPW) + e/EPW`, and the bank is the low bits of
-// that index. A stride-1 element sweep therefore walks the banks in order and never
-// conflicts with itself, which is the property the whole lane pipeline relies on.
+// Why the bank hash has a register term. Phase 1 indexed the banks with the *word* index,
+// which is `reg*16 + elem/2`; with 16 words per register and 8 banks the register term
+// vanishes modulo 8, so every operand of a given element landed in the same bank and a
+// three-operand instruction needed three cycles per element. The hash is now
+// `bank = (reg + elem/EPW) mod BANKS`, which is still an exact bijection onto
+// (bank, word_in_bank) - word_in_bank = (reg*EWORDS + elem/EPW) / BANKS, and since
+// EWORDS/BANKS is an integer the two are independent - but it makes the *common* case
+// conflict-free: three registers that differ modulo BANKS read three different banks in
+// the same cycle. Registers that alias modulo BANKS (v0 and v8 at 8 banks) still collide,
+// and the lane then retries the element rather than reading a wrong value; the retry rate
+// is a measured number, not an assumption (see reports/14).
 //
-// Ports. One synchronous read port; two write ports (writeback from the lane, fill from
-// the HBLSU) that arbitrate per bank. The storage stays 1R1W per bank: when both writes
-// target the same bank in the same cycle, one of them is stalled through the dedicated
-// ready signals rather than by adding a second physical port. Phase 2 replaces the
-// behavioural array with SRAM macros of the same shape and keeps these ports.
+// Ports. RD_PORTS independent read ports, each with its own address, and one read per bank
+// per cycle: when two ports target the same bank only the lowest-numbered one is granted
+// this cycle and the others see rd_gnt_o low and must retry. Arbitration is per bank and
+// fixed-priority, so a port's grant is a function of the *other* ports only - a
+// mutual-exclusion formulation would close a combinational loop through the consumer's
+// retry. Two write ports (lane writeback and HBLSU fill) arbitrate the same way, the fill
+// port winning, for the same reason.
+//
+// The read ports cost area and it is honest to say so: the banks stay physically 1R1W, and
+// what grows is the number of read decoders and the output muxing per bank, roughly linear
+// in RD_PORTS. That is the trade Phase 2 makes - four ports (three datapath operands plus
+// the store drain) instead of one - and it buys the 5x element-rate improvement in
+// reports/14 rather than being free.
 
 `ifndef SXRV_VRF_SV
 `define SXRV_VRF_SV
@@ -29,16 +42,23 @@ module sxrv_vrf #(
     parameter int unsigned REGS      = sxrv_pkg::VRF_REGS,
     parameter int unsigned ELEMS     = sxrv_pkg::ELEMS_PER_LANE,
     parameter int unsigned ELEM_BITS = 64,
-    parameter int unsigned WORD_BITS = sxrv_pkg::VRF_WORD_BITS
+    parameter int unsigned WORD_BITS = sxrv_pkg::VRF_WORD_BITS,
+    parameter int unsigned RD_PORTS  = sxrv_pkg::VRF_RD_PORTS,
+    // Port that must never be denied: the store drain, because its interface is
+    // "request now, data next cycle" with no retry. Giving it the highest priority moves
+    // the cost of a drain onto the datapath, which is what "a store costs register-file
+    // bandwidth" means here.
+    parameter int unsigned DRAIN_PORT = sxrv_pkg::RD_PORT_DRAIN
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
-    // ------------------------------------------------------------------- read port
-    input  logic                        rd_en_i,
-    input  logic [$clog2(REGS)-1:0]     rd_reg_i,
-    input  logic [$clog2(ELEMS)-1:0]    rd_elem_i,
-    output logic                        rd_valid_o,   // data is valid this cycle
-    output logic [ELEM_BITS-1:0]        rd_data_o,
+    // ------------------------------------------------------------------- read ports
+    input  logic [RD_PORTS-1:0]                     rd_en_i,
+    input  logic [RD_PORTS-1:0][$clog2(REGS)-1:0]   rd_reg_i,
+    input  logic [RD_PORTS-1:0][$clog2(ELEMS)-1:0]  rd_elem_i,
+    output logic [RD_PORTS-1:0]                     rd_gnt_o,     // this port owns its bank
+    output logic [RD_PORTS-1:0]                     rd_valid_o,   // data valid this cycle
+    output logic [RD_PORTS-1:0][ELEM_BITS-1:0]      rd_data_o,
     // -------------------------------------------------- write port 0: lane writeback
     input  logic                        wr0_en_i,
     input  logic [$clog2(REGS)-1:0]     wr0_reg_i,
@@ -53,19 +73,18 @@ module sxrv_vrf #(
     output logic                        wr1_ready_o
 );
 
-  localparam int unsigned EPW          = WORD_BITS / ELEM_BITS;      // elements per word
-  localparam int unsigned WORDS_PER_REG= ELEMS / EPW;                // 128-bit words per register
-  localparam int unsigned WORDS_TOTAL  = REGS * WORDS_PER_REG;       // words in a lane
-  localparam int unsigned WORDS_BANK   = WORDS_TOTAL / BANKS;        // words per bank
-  localparam int unsigned GEO_BITS     = $clog2(WORDS_TOTAL);
-  localparam int unsigned BANK_BITS    = BANKS > 1 ? $clog2(BANKS) : 1;
-  localparam int unsigned OFF_BITS     = $clog2(WORDS_BANK);
-  localparam int unsigned ELEM_W       = $clog2(ELEMS);
-  localparam int unsigned REG_W        = $clog2(REGS);
-  localparam int unsigned EPW_W        = $clog2(EPW);
+  localparam int unsigned EPW           = WORD_BITS / ELEM_BITS;     // elements per word
+  localparam int unsigned WORDS_PER_REG = ELEMS / EPW;               // 128-bit words per register
+  localparam int unsigned WORDS_TOTAL   = REGS * WORDS_PER_REG;      // words in a lane
+  localparam int unsigned WORDS_BANK    = WORDS_TOTAL / BANKS;       // words per bank
+  localparam int unsigned BANK_BITS     = BANKS > 1 ? $clog2(BANKS) : 1;
+  localparam int unsigned OFF_BITS      = $clog2(WORDS_BANK);
+  localparam int unsigned ELEM_W        = $clog2(ELEMS);
+  localparam int unsigned REG_W         = $clog2(REGS);
+  localparam int unsigned EPW_W         = $clog2(EPW);
 
   // -----------------------------------------------------------------------------
-  // Storage: WORDS_PER_BANK 128-bit words per bank. Two-state in simulation; the
+  // Storage: WORDS_BANK 128-bit words per bank. Two-state in simulation; the
   // testbench writes before it reads, so no initialisation cost is carried here.
   // -----------------------------------------------------------------------------
   logic [WORD_BITS-1:0] mem [BANKS][WORDS_BANK];
@@ -76,43 +95,71 @@ module sxrv_vrf #(
   function automatic void decode_addr(
       input  logic [REG_W-1:0]  reg_i,
       input  logic [ELEM_W-1:0] elem_i,
-      output logic [GEO_BITS-1:0] word_idx,
       output logic [BANK_BITS-1:0] bank,
       output logic [OFF_BITS-1:0]  word_in_bank,
       output logic [EPW_W-1:0]     sub
   );
-    logic [GEO_BITS-1:0] w;
-    w            = GEO_BITS'(32'(reg_i) * 32'(WORDS_PER_REG) + (32'(elem_i) / 32'(EPW)));
-    word_idx     = w;
-    bank         = BANK_BITS'(32'(w) % 32'(BANKS));
-    word_in_bank = OFF_BITS'(32'(w) / 32'(BANKS));
-    sub          = EPW_W'(32'(elem_i) % 32'(EPW));
+    int unsigned eword;
+    int unsigned w;
+    begin
+      eword        = 32'(elem_i) / 32'(EPW);
+      // Rotated hash: the register index participates, so the three operands of one
+      // element usually land in three banks.
+      bank         = BANK_BITS'((32'(reg_i) + eword) % 32'(BANKS));
+      w            = 32'(reg_i) * 32'(WORDS_PER_REG) + eword;
+      word_in_bank = OFF_BITS'(w / 32'(BANKS));
+      sub          = EPW_W'(32'(elem_i) % 32'(EPW));
+    end
   endfunction
 
   // -----------------------------------------------------------------------------
-  // Read port: synchronous, one cycle of latency.
+  // Read ports: per-bank fixed-priority arbitration, one cycle of latency.
   // -----------------------------------------------------------------------------
-  logic [GEO_BITS-1:0]  rd_word;
-  logic [BANK_BITS-1:0] rd_bank;
-  logic [OFF_BITS-1:0]  rd_off;
-  logic [EPW_W-1:0]     rd_sub;
+  logic [BANK_BITS-1:0] rd_bank   [RD_PORTS];
+  logic [OFF_BITS-1:0]  rd_off    [RD_PORTS];
+  logic [EPW_W-1:0]     rd_sub    [RD_PORTS];
 
-  always_comb decode_addr(rd_reg_i, rd_elem_i, rd_word, rd_bank, rd_off, rd_sub);
+  for (genvar p = 0; p < RD_PORTS; p++) begin : gen_rd_addr
+    always_comb decode_addr(rd_reg_i[p], rd_elem_i[p], rd_bank[p], rd_off[p], rd_sub[p]);
+  end
+
+  // A port is granted when no lower-numbered requesting port wants the same bank. The
+  // comparison is against the *other* ports' requests only, never against their grants,
+  // which keeps the dependency acyclic.
+  logic [RD_PORTS-1:0] rd_gnt;
+
+  // Priority: the drain port first, then the datapath ports in index order. The drain has
+  // to win because it has no way to retry a single read: a store that requested an element
+  // gets it on the next cycle or the beat cadence stalls.
+  function automatic int unsigned prio(input int unsigned p);
+    return (p == DRAIN_PORT) ? 0 : p + 1;
+  endfunction
+
+  always_comb begin
+    for (int unsigned p = 0; p < RD_PORTS; p++) begin
+      rd_gnt[p] = rd_en_i[p];
+      for (int unsigned q = 0; q < RD_PORTS; q++)
+        if (rd_en_i[q] && (rd_bank[q] == rd_bank[p]) && (prio(q) < prio(p)))
+          rd_gnt[p] = 1'b0;
+    end
+  end
+
+  assign rd_gnt_o = rd_gnt;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      rd_valid_o <= 1'b0;
+      rd_valid_o <= '0;
       rd_data_o  <= '0;
     end else begin
       // One register stage, no more: valid and data both land on the cycle after the
-      // request. Registering the valid separately from the data (valid <= en_q) would
-      // delay the qualifier by an extra cycle and the consumer would sample data that a
-      // later read has already overwritten.
-      rd_valid_o <= rd_en_i;
-      // The word and the half are selected with the address of the cycle being served,
-      // not with a registered copy: at this edge a registered copy would still hold the
+      // request. The word and the half are selected with the address of the cycle being
+      // served, not with a registered copy, which at this edge would still hold the
       // previous read's sub-word and would return the neighbour element.
-      if (rd_en_i) rd_data_o <= mem[rd_bank][rd_off][rd_sub * ELEM_BITS +: ELEM_BITS];
+      for (int unsigned p = 0; p < RD_PORTS; p++) begin
+        rd_valid_o[p] <= rd_gnt[p];
+        if (rd_gnt[p])
+          rd_data_o[p] <= mem[rd_bank[p]][rd_off[p]][rd_sub[p] * ELEM_BITS +: ELEM_BITS];
+      end
     end
   end
 
@@ -122,17 +169,14 @@ module sxrv_vrf #(
   logic [BANK_BITS-1:0] w0_bank, w1_bank;
   logic [OFF_BITS-1:0]  w0_off,  w1_off;
   logic [EPW_W-1:0]     w0_sub,  w1_sub;
-  logic [GEO_BITS-1:0]  w0_word, w1_word;
 
-  always_comb decode_addr(wr0_reg_i, wr0_elem_i, w0_word, w0_bank, w0_off, w0_sub);
-  always_comb decode_addr(wr1_reg_i, wr1_elem_i, w1_word, w1_bank, w1_off, w1_sub);
+  always_comb decode_addr(wr0_reg_i, wr0_elem_i, w0_bank, w0_off, w0_sub);
+  always_comb decode_addr(wr1_reg_i, wr1_elem_i, w1_bank, w1_off, w1_sub);
 
-  // Fixed priority, not mutual exclusion. The loader fill port always owns the bank it
-  // targets, so wr1_ready_o is constant and wr0_ready_o depends only on the fill request
-  // and the two addresses - never on wr0_en_i. That keeps the readiness of a port a
-  // function of the *other* ports only, which is what removes the combinational path
-  // wr0_en -> wr1_ready -> ... -> wr0_ready -> wr0_en that a mutual-exclusion formulation
-  // creates (Verilator reports it as UNOPTFLAT, and in silicon it would be a loop).
+  // Fixed priority, not mutual exclusion, for the same reason as the read side: the
+  // readiness of a port must be a function of the *other* ports only, or wr0_en would
+  // reach wr0_ready through the other port's arbitration and Verilator would report an
+  // UNOPTFLAT loop (in silicon, a combinational path back to its own input).
   assign wr1_ready_o = 1'b1;
   assign wr0_ready_o = !(wr1_en_i && (w0_bank == w1_bank));
 
@@ -153,6 +197,7 @@ module sxrv_vrf #(
     if (WORD_BITS % ELEM_BITS != 0) $fatal(1, "sxrv_vrf: WORD_BITS must be a multiple of ELEM_BITS");
     if (ELEMS % EPW != 0)          $fatal(1, "sxrv_vrf: ELEMS must be a multiple of EPW");
     if (WORDS_TOTAL % BANKS != 0)  $fatal(1, "sxrv_vrf: WORDS_TOTAL must be a multiple of BANKS");
+    if (WORDS_PER_REG % BANKS != 0) $fatal(1, "sxrv_vrf: the hash needs EWORDS/BANKS to be an integer");
     if (BANKS % 2 != 0)            $fatal(1, "sxrv_vrf: BANKS must be a power of two");
   end
   // synopsys translate_on

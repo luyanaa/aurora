@@ -268,8 +268,11 @@ module sxrv_sequencer #(
     end else begin
       if (accept_fire) seq_cnt <= 6'(seq_cnt + 1'b1);
       if (accept_fire) perf_accept_o <= perf_accept_o + 32'd1;
-      if (disp_fire_o[0]) perf_dispatch_o <= perf_dispatch_o + 32'd1;
-      if (disp_fire_o[1]) perf_dispatch_o <= perf_dispatch_o + 32'd1;
+      // One addend for both ports. Two separate nonblocking assignments onto the same
+      // register in one always_ff look like they increment twice; they do not - the second
+      // wins - so a cycle with two dispatches used to move the counter by one and made
+      // every dispatch-per-cycle figure in the reports slightly wrong.
+      perf_dispatch_o <= perf_dispatch_o + 32'(disp_fire_o[0]) + 32'(disp_fire_o[1]);
       if (perf_dual_pulse) perf_dual_o <= perf_dual_o + 32'd1;
       if (barrier_int && !viq_empty && !disp_fire_o[0] && !disp_fire_o[1])
         perf_fence_stall_o <= perf_fence_stall_o + 32'd1;

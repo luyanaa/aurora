@@ -3,6 +3,7 @@
 #   make lint      strict lint of every SX-RV module
 #   make sim       run the directed testbenches (sequencer, peripherals, lane, HBLSU, core)
 #   make sim-fpu   the lane and core testbenches against the real cvfpu FMA
+#   make sim-shim  the CV-X-IF shim against CVA6's own packed typedefs
 #   make area      check the CVA6 / SX-RV area budget
 #   make anchors   verify the CVA6 integration anchors still exist
 #   make generator regenerate the RTL header and reports/generated/*
@@ -23,7 +24,8 @@ EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_sequencer.sv \
         rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
-        rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv rtl/sxrv/sxrv_core.sv
+        rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
+        rtl/sxrv/sxrv_core.sv
 
 # The cvfpu sources of the pinned CVA6 dependency supply the correctly rounded FP64/FP32
 # FMA. They live in a nested submodule, so `make deps-fpu` initialises it once; without it
@@ -40,7 +42,7 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
               -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET $(INC_DIRS)
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
-.PHONY: all lint sim sim-fpu deps-fpu area anchors overlay generator gen-test gen-check check clean \
+.PHONY: all lint sim sim-fpu sim-shim deps-fpu area anchors overlay generator gen-test gen-check check clean \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare
 
@@ -56,10 +58,12 @@ lint:
 	@for top in sxrv_vrf sxrv_lane; do \
 	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top $(EXEC) || exit 1; \
 	done
-	@for top in sxrv_hblsu sxrv_axi_ram; do \
+	@for top in sxrv_hblsu sxrv_holsu; do \
 	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top \
-	    $(PKG) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv || exit 1; \
+	    $(PKG) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv || exit 1; \
 	done
+	@echo "lint sxrv_axi_ram"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_axi_ram \
+	  $(PKG) rtl/sxrv/sxrv_axi_ram.sv || exit 1
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
 
 sim:
@@ -77,6 +81,10 @@ sim:
 	  -o sim_hblsu $(PKG) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_hblsu.sv
 	./$(BUILD)/obj_hblsu/sim_hblsu
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_holsu --Mdir $(BUILD)/obj_holsu \
+	  -o sim_holsu $(PKG) rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
+	  verif/tb_sxrv_holsu.sv
+	./$(BUILD)/obj_holsu/sim_holsu
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core \
 	  -o sim_core $(CORE) verif/tb_sxrv_core.sv
 	./$(BUILD)/obj_core/sim_core
@@ -99,6 +107,29 @@ sim-fpu:
 
 deps-fpu:
 	git -C deps/cva6 submodule update --init --recursive core/cvfpu
+
+# The shim testbench compiles CVA6's real CV-X-IF typedefs and the sequencer stack together,
+# which is the only thing that proves the two worlds meet: the shim is otherwise in no
+# compile. It needs the config package from the pinned submodule, not the whole core.
+SHIM_PKGS := $(CVFPU_DIR)/src/common_cells/src/cf_math_pkg.sv \
+             $(CVFPU_DIR)/src/fpnew_pkg.sv \
+             deps/cva6/vendor/pulp-platform/obi/src/obi_pkg.sv \
+             deps/cva6/core/include/config_pkg.sv \
+             deps/cva6/config/target/cv32a60x/rtl_cfg_pkg.sv \
+             deps/cva6/core/include/riscv_pkg.sv deps/cva6/core/include/ariane_pkg.sv \
+             deps/cva6/vendor/pulp-platform/axi/src/axi_pkg.sv \
+             deps/cva6/core/include/build_config_pkg.sv
+
+sim-shim:
+	@test -f $(CVFPU_DIR)/src/fpnew_pkg.sv || \
+	  { echo "cvfpu not initialised: run 'make deps-fpu'"; exit 2; }
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) -Ideps/cva6/core/include +incdir+rtl/sxrv \
+	  --top-module tb_sxrv_shim --Mdir $(BUILD)/obj_shim -o sim_shim \
+	  $(SHIM_PKGS) rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv \
+	  rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv overlay/sxrv_cvxif_shim.sv \
+	  verif/tb_sxrv_shim.sv
+	./$(BUILD)/obj_shim/sim_shim
 
 area:
 	$(PYTHON) scripts/check_area.py

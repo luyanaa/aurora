@@ -7,7 +7,7 @@ directory holds the piece that attaches SX-RV to it.
 | --- | --- | --- |
 | `sxrv_cvxif_shim.sv` | The only module that knows both CVA6's packed CV-X-IF types and the sequencer's flat ports. Unpacks issue/register/commit, packs result, exports the fault channel. | Inside the CVA6 build only — it takes `x_issue_req_t` and friends as `parameter type`. |
 | `anchors.json` | The six attachment points: file, exact anchor line, required change, area. Checked by `scripts/check_anchors.py`. | — |
-| `patches/` | The three phase-1 changes as unified diffs: `core/id_stage.sv` twice, `core/commit_stage.sv` once. Applied to a **copy** of the pinned commit. | `git apply -p1`, from the root of that copy. |
+| `patches/` | The four phase-1 changes as unified diffs: `core/id_stage.sv` twice, `core/commit_stage.sv` once, `core/cva6.sv` once. Applied to a **copy** of the pinned commit. | `git apply -p1`, from the root of that copy. |
 | `../scripts/apply_overlay.py` | Extracts the pinned commit with `git archive` into `build/cva6-overlay` and applies `patches/` in order. `--check` is the dry run. | — |
 
 ## Why an anchor map instead of a patch
@@ -28,16 +28,17 @@ The map says *where*; the patches say *what*, in the only form a compiler can an
 `apply_overlay.py --check` is the third check, next to `make anchors`: the map can still be
 accurate while the diff has drifted, and only an apply catches that.
 
-## The three patches
+## The four patches
 
 Applied in order from the root of a tree at the pinned commit. Every added line of all
-three sits inside `` `ifdef SXRV_CVXIF ``, which is off by default.
+four sits inside `` `ifdef SXRV_CVXIF ``, which is off by default.
 
 | Patch | File | Lines | What the hunk does |
 | --- | --- | --- | --- |
 | `0001-id-stage-opv-passthrough.patch` | `core/id_stage.sv` | +71 | Claims OP-V (`0x57`) and the vector widths of `0x07`/`0x27` for the sequencer and forwards them as `CVXIF`/`OFFLOAD` instead of an illegal instruction. Also clears `rd` for the operations that write no x-register, and sets the memory marker, which is what patch 0003 reads. |
 | `0002-id-stage-vtype-cache.patch` | `core/id_stage.sv` | +56 | Instantiates `rtl/sxrv/sxrv_vtype_cache.sv` beside the decode path: lookup keyed on the vset* on the decode port, rollback on the front-end `flush_i`, and three sideband nets named after the shim's `vl_i` / `vtype_i` / `vl_valid_i`. |
 | `0003-commit-stage-issue-as-commit.patch` | `core/commit_stage.sv` | +61 | Issue-as-commit: a non-writing coprocessor operation at the head of the ROB is acknowledged without waiting for a result. And `rtl/sxrv/sxrv_store_gate.sv` in front of the admission of a vector memory operation. |
+| `0004-cva6-shim-instantiation.patch` | `core/cva6.sv` | +160 | Instantiates `sxrv_cvxif_shim.sv` with the core's own CV-X-IF typedefs, answers the pipeline from the shim's response net instead of the `cvxif_resp_i` port (B1), and exposes the shim's sequencer-facing ports as `sxrv_*` ports of `cva6`: the `(vl, vtype, vl_valid)` sideband, `flush`, two dispatch ports, eight completion channels, the DMA tag bitmap, the precise-fault channel, `empty`/`count`/`free_pr` and three performance counters. The sequencer is *not* instantiated; that is what makes `verif/tb_sxrv_shim.sv` the first compile the shim ever appears in. |
 
 Why each hunk is this small:
 
@@ -69,9 +70,11 @@ Both belong in a proper sideband type at P1, at which point this table and the t
 
 ### What the patches do not do
 
-- The three sideband nets stop at the `id_stage` boundary. Connecting them to
-  `sxrv_cvxif_shim.vl_i` / `vtype_i` / `vl_valid_i` is three lines in `core/cva6.sv`, left
-  out because it would add ports to `id_stage` and touch a fourth file.
+- The three sideband nets stop at the `id_stage` boundary: patch `0002` keeps `vl`,
+  `vtype` and `vl_valid` inside `id_stage`, so nothing reaches `core/cva6.sv` and the shim's
+  `vl_i` / `vtype_i` / `vl_valid_i` are unconnected in the patched tree. Carrying them out
+  costs ports on `id_stage` and a fourth file; patch `0004` shows what that edit looks like
+  for the shim itself (20 flat ports on `cva6`, all inside `` `ifdef SXRV_CVXIF ``).
 - The fill port of the shadow is tied off. The resolve comes from the sequencer; until the
   sideband exists there is nothing to fill from, so the lookup misses and the counters stay
   at zero. The `avl_imm_i` key also means a register-AVL `vsetvl` cannot hit by
@@ -125,7 +128,7 @@ the correction.
 
 ```
 python3 scripts/apply_overlay.py --check        # every patch still applies, deps/cva6 untouched
-python3 scripts/apply_overlay.py                # build/cva6-overlay: pinned commit + three patches
+python3 scripts/apply_overlay.py                # build/cva6-overlay: pinned commit + four patches
 python3 scripts/apply_overlay.py --dest /tmp/x  # somewhere else
 ```
 

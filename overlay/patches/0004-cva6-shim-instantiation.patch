@@ -1,0 +1,287 @@
+# 0004 -- core/cva6.sv: the CV-X-IF shim inside the scalar core, and the flat vector ports
+#
+# Instantiates overlay/sxrv_cvxif_shim.sv at the B1 anchor and turns the shim's
+# sequencer-facing port list into ports of cva6, so that a SoC testbench can drive the
+# sequencer from outside a CVA6 build. Every added line sits inside `ifdef SXRV_CVXIF,
+# which is off by default: with the define undefined the preprocessed file is
+# byte-identical to upstream.
+#
+# Apply with `git apply -p1` after 0001, 0002 and 0003. Those three touch core/id_stage.sv
+# and core/commit_stage.sv; this one is the only patch of the four that touches
+# core/cva6.sv, so the order is a reading order and not a dependency.
+#
+# Why the shim lives in cva6.sv and not in a wrapper
+# --------------------------------------------------
+# 1. The packed CV-X-IF types are localparams of cva6, expanded from CVA6Cfg by
+#    cvxif_types.svh. A wrapper would have to re-derive cvxif_req_t / cvxif_resp_t from
+#    the same CVA6Cfg outside the core, and nothing would force the two derivations to
+#    agree - a mismatch is silent, because both are `struct packed`. Here the shim's type
+#    parameters are the core's own types, so the packed world and the flat world meet by
+#    construction.
+# 2. CV-X-IF in and out are ports of cva6, so a wrapper can only attach between cva6_top
+#    and cva6. That edits cva6_top.sv, cva6_example_*.sv and corev_apu/src/ariane.sv -
+#    three upstream files - and makes each of them choose between the wrapper and the
+#    core. One define inside cva6.sv leaves every one of them alone and keeps the default
+#    build upstream verbatim.
+# 3. B1 is the request port of the cva6_pipeline instance. The shim must read exactly the
+#    net driven there and answer exactly the net consumed there; two lines in this scope,
+#    against a re-plumbed port list anywhere else.
+# 4. The "shell" that anchors.json B1 describes still exists - it is now this module.
+#    cva6_top, cva6_example_obi and ariane.sv keep instantiating `cva6` and keep seeing a
+#    single-issue CV-X-IF interface; only a build with the define sees the flat ports.
+#
+# The three hunks
+# ---------------
+# hunk 1, the port list: the flat vector interface, inserted directly below the CV-X-IF
+#   ports it takes over from. Nothing here is state and nothing here is logic.
+# hunk 2, before the pipeline instance: one response net and one instance of the shim.
+#   The sequencer is NOT instantiated: the shim owns it, but the units, the register file
+#   and the memory are the SoC's, and this patch deliberately stops at the boundary.
+# hunk 3, at B1: the pipeline is answered from the shim's response net instead of from the
+#   cvxif_resp_i port. Without it the shim's issue_ready/accept/result would reach nobody
+#   and the core would wait forever on a coprocessor response that never comes.
+#
+# Why each added port is necessary
+# --------------------------------
+# sxrv_vl_i, sxrv_vtype_i, sxrv_vl_valid_i
+#     The (vtype, vl) sideband. The sequencer captures it with every accepted instruction;
+#     CVA6 cannot produce it (vsetvli is an SX-RV instruction, patches 0001/0002, and the
+#     4-entry shadow of patch 0002 only holds the speculative answer). Without it every
+#     operation would dispatch with vl = 0.
+# sxrv_flush_i
+#     A trap, a mispredict or a fence.i must empty the VIQ. CVA6's flush is internal to the
+#     pipeline and never reaches the module boundary, so this is the only flush a
+#     coprocessor in this position can be given. icache_flush_o is not a substitute: it
+#     does not fire on a branch mispredict.
+# sxrv_disp_ready_i, sxrv_done_valid_i, sxrv_done_i, sxrv_dma_done_i
+#     The dispatch handshake (two ports), the eight completion channels and the DMA tag
+#     bitmap. Without them the queue dispatches into nothing and no entry can ever retire,
+#     so a non-writing operation would hold the ROB head forever - precisely the failure
+#     patch 0003 exists to remove. sxrv_dma_done_i is separate from the done channels
+#     because dma.wait(tag) gates dispatch on a bitmap, not on a completion.
+# sxrv_disp_valid_o, sxrv_disp_req_o, sxrv_disp_fire_o
+#     The two dispatch ports. disp_fire_o is exported next to disp_valid_o because it is
+#     the pulse a unit uses to start an operation; deriving it as valid&&ready at the unit
+#     would duplicate the handshake and drift from it.
+# sxrv_fault_valid_o, sxrv_fault_id_o, sxrv_fault_tval_o
+#     The precise-fault channel. A precise fault has no encoding on the CV-X-IF result
+#     channel, so it leaves through here; the B3 commit gate that consumes it is Phase 2.
+#     These three ports are what makes a vector fault observable at all in the meantime,
+#     and a fault nobody can see becomes a hang.
+# sxrv_empty_o
+#     Quiescence, which a context switch or a fence has to test before it may reuse the
+#     vector state. sxrv_busy_o is its complement and is deliberately not exported - one
+#     of the two is enough, and the shim's busy_o is left unconnected inside.
+# sxrv_count_o, sxrv_free_pr_o
+#     VIQ occupancy and free physical registers: the only observable form of the 16-entry
+#     queue and of the 32 -> 64 rename from outside a CVA6 build.
+# sxrv_perf_accept_o, sxrv_perf_dispatch_o, sxrv_perf_dual_o
+#     Accept, dispatch and same-cycle dual-dispatch counters. "One issue port, two vector
+#     dispatches per cycle" is the 1i-2p claim of reports/09, and perf_dual_o is the only
+#     place in a CVA6 build where it can be measured.
+# Not exported, on purpose: busy_o (complement of empty_o), full_o, barrier_o,
+# perf_fence_stall_o. Each is either derived from an exported port or is a Phase 2
+# measurement, and every port costs a wire across the SoC boundary.
+#
+# What this patch does not do
+# ---------------------------
+# - It does not instantiate the sequencer, a function unit, the vector register file or a
+#   memory model. Those are wired to the ports above by the SoC, which in this phase means
+#   verif/tb_sxrv_shim.sv.
+# - It does not add the commit-stage fault gate (B3). The fault ports end at cva6.
+# - Nothing inside CVA6 drives the new inputs: cva6_top and cva6_example_obi leave them
+#   open, so a build with the define elaborates and a simulation of it would stall on an
+#   unconnected handshake. That is deliberate - the point of this patch is to put the shim
+#   in a compile, not to claim it boots.
+# - The id width is not checked here. CVA6 derives X_ID_WIDTH from
+#   $clog2(NrScoreboardEntries): 2 bits on cv32a60x, against sxrv_pkg::ID_W = 8. Both
+#   sides carry the low bits unchanged, so an id round-trips, but at most four
+#   transactions are distinguishable and the sequencer can hold sixteen. Fixing that means
+#   widening TRANS_ID_BITS in the target configuration or narrowing ID_W, and it is
+#   recorded as a P1 item rather than papered over in this hunk.
+diff --git a/core/cva6.sv b/core/cva6.sv
+index e96e29e..600421f 100644
+--- a/core/cva6.sv
++++ b/core/cva6.sv
+@@ -74,6 +74,44 @@ module cva6
+     output cvxif_req_t cvxif_req_o,
+     // CVXIF response - SUBSYSTEM
+     input cvxif_resp_t cvxif_resp_i,
++`ifdef SXRV_CVXIF
++    // ---------------------------------------------------------------------------------
++    // SX-RV vector interface (overlay/patches/0004-cva6-shim-instantiation.patch)
++    //
++    // With SXRV_CVXIF defined the CV-X-IF responder is inside this module, so these
++    // flat ports are what the SoC actually wires: the (vtype, vl) sideband in, the two
++    // dispatch ports and the eight completion channels out to the units, the precise
++    // fault out to the B3 gate, and the sequencer's status and counters. The argument
++    // for each one is written out at the shim instance below; cvxif_req_o and
++    // cvxif_resp_i stay in the port list so that the default build is upstream
++    // verbatim, and both are idle when the define is set.
++    // ---------------------------------------------------------------------------------
++    // committed vector state, captured with every accepted instruction
++    input  logic                                    sxrv_vl_i,
++    input  logic                                    sxrv_vtype_i,
++    input  logic                                    sxrv_vl_valid_i,
++    // trap / mispredict / fence.i
++    input  logic                                    sxrv_flush_i,
++    // dispatch and completion of the function units
++    input  logic [sxrv_pkg::DISP_PORTS-1:0]         sxrv_disp_ready_i,
++    input  logic [sxrv_pkg::NUM_FU-1:0]             sxrv_done_valid_i,
++    input  sxrv_pkg::done_t                         sxrv_done_i [sxrv_pkg::NUM_FU],
++    input  logic [sxrv_pkg::DMA_TAGS-1:0]           sxrv_dma_done_i,
++    output logic [sxrv_pkg::DISP_PORTS-1:0]         sxrv_disp_valid_o,
++    output sxrv_pkg::disp_req_t                     sxrv_disp_req_o [sxrv_pkg::DISP_PORTS],
++    output logic [sxrv_pkg::DISP_PORTS-1:0]         sxrv_disp_fire_o,
++    // precise fault, consumed by the B3 commit gate in Phase 2
++    output logic                                    sxrv_fault_valid_o,
++    output logic [sxrv_pkg::ID_W-1:0]                sxrv_fault_id_o,
++    output logic [63:0]                             sxrv_fault_tval_o,
++    // status and counters
++    output logic                                    sxrv_empty_o,
++    output logic [4:0]                              sxrv_count_o,
++    output logic [7:0]                              sxrv_free_pr_o,
++    output logic [31:0]                             sxrv_perf_accept_o,
++    output logic [31:0]                             sxrv_perf_dispatch_o,
++    output logic [31:0]                             sxrv_perf_dual_o,
++`endif
+     // noc request, can be AXI or OpenPiton - SUBSYSTEM
+     output noc_req_t noc_req_o,
+     // noc response, can be AXI or OpenPiton - SUBSYSTEM
+@@ -246,6 +284,121 @@ module cva6
+   // Pipeline
+   // -------------------
+ 
++`ifdef SXRV_CVXIF
++  // ---------------------------------------------------------------------------------
++  // SX-RV CV-X-IF shim (overlay/patches/0004-cva6-shim-instantiation.patch)
++  //
++  // Why the shim is instantiated here and not in a wrapper around the core:
++  //
++  //   1. The packed CV-X-IF types are localparams of *this* module, expanded from
++  //      CVA6Cfg by cvxif_types.svh. A wrapper would have to re-derive cvxif_req_t and
++  //      cvxif_resp_t from CVA6Cfg itself - fifteen lines of macro expansion duplicated
++  //      outside the core, with nothing forcing the two derivations to agree. Here the
++  //      shim's type parameters *are* the core's own types, so the packed CV-X-IF world
++  //      and the flat SX-RV world meet by construction, which is the one property a
++  //      CV-X-IF adapter must not get wrong silently.
++  //   2. The CV-X-IF request and response are ports of this module, so a wrapper could
++  //      only attach by sitting between cva6_top and cva6: that edits cva6_top.sv,
++  //      cva6_example_*.sv and corev_apu/src/ariane.sv, three upstream files, and makes
++  //      every one of them choose between the wrapper and the core. One define inside
++  //      cva6.sv is one switch, and with the define off the file preprocesses to
++  //      upstream.
++  //   3. The B1 anchor is the request port of the pipeline instance below. The shim has
++  //      to read exactly that net and drive exactly the response net the pipeline
++  //      consumes, which is a two-line change in this scope and a re-plumbed port list
++  //      in any other.
++  //
++  // The sequencer is *not* instantiated in this patch. The shim owns it - it is the
++  // coprocessor - but the units, the vector register file and the memory model are the
++  // SoC's, which is why the shim's unit-facing ports are exported in the port list at
++  // the top of this file (`ifdef SXRV_CVXIF) instead of being wired to something here.
++  // CVA6 gains no vector state and no vector logic of its own: everything below is an
++  // instance and nets, which is what keeps the define a build switch rather than a fork.
++  //
++  // Why each exported port is necessary:
++  //
++  //   sxrv_vl_i, sxrv_vtype_i, sxrv_vl_valid_i  the (vtype, vl) pair the sequencer
++  //       captures with every accepted instruction. Nothing in CVA6 can produce it:
++  //       vsetvli is an SX-RV instruction (patches 0001/0002), and the 4-entry shadow
++  //       that patch 0002 instantiates only knows the speculative answer. Without these
++  //       three, every operation would dispatch with vl = 0.
++  //   sxrv_flush_i  a trap, a mispredict or a fence.i must empty the VIQ. CVA6's internal
++  //       flush never crosses the module boundary, so this is the only flush a
++  //       coprocessor in this position can be given; icache_flush_o would miss every
++  //       mispredict.
++  //   sxrv_disp_ready_i, sxrv_done_valid_i, sxrv_done_i, sxrv_dma_done_i  the dispatch
++  //       handshake and the completion channels of the eight function units plus the DMA
++  //       tag bitmap. Without them the queue can dispatch into nothing and no entry can
++  //       ever retire, so a non-writing operation would hold the ROB forever - the exact
++  //       failure that patch 0003 removes once the units exist.
++  //   sxrv_disp_valid_o, sxrv_disp_req_o, sxrv_disp_fire_o  the two dispatch ports, and
++  //       disp_fire is the pulse a unit needs to start an operation.
++  //   sxrv_fault_valid_o, sxrv_fault_id_o, sxrv_fault_tval_o  the precise-fault channel.
++  //       A precise fault has no encoding on the CV-X-IF result channel, and the B3
++  //       commit gate that consumes it is Phase 2, so until that gate lands these ports
++  //       are the only way a vector fault is observable at all - a fault that cannot be
++  //       seen is a fault that becomes a hang.
++  //   sxrv_empty_o  the quiescence test a context switch, a fence or a reset sequence
++  //       needs before it may reuse the vector state. (sxrv_busy_o is its complement and
++  //       is deliberately not exported: one of the two is enough.)
++  //   sxrv_count_o, sxrv_free_pr_o  queue occupancy and free physical registers. These
++  //       are the only evidence, from outside a CVA6 build, that the 16-entry VIQ and the
++  //       32 -> 64 rename behave; the area ledger and the P1 exit criteria both quote
++  //       them.
++  //   sxrv_perf_accept_o, sxrv_perf_dispatch_o, sxrv_perf_dual_o  accept, dispatch and
++  //       same-cycle dual-dispatch counters. The 1i-2p decision in reports/09 rests on
++  //       "two dispatches per cycle from one issue port", and this counter is the only
++  //       place in a CVA6 build where that claim can be measured.
++  // ---------------------------------------------------------------------------------
++
++  // The coprocessor's response net. With the define on, the CV-X-IF responder is inside
++  // this module, so the pipeline reads this instead of the cvxif_resp_i port.
++  cvxif_resp_t sxrv_cvxif_resp;
++
++  sxrv_cvxif_shim #(
++      // CVA6's own packed types - the reason the instance lives in this scope
++      .x_issue_req_t (x_issue_req_t),
++      .x_issue_resp_t(x_issue_resp_t),
++      .x_register_t  (x_register_t),
++      .x_commit_t    (x_commit_t),
++      .x_result_t    (x_result_t),
++      .cvxif_req_t   (cvxif_req_t),
++      .cvxif_resp_t  (cvxif_resp_t),
++      .DISP_PORTS    (sxrv_pkg::DISP_PORTS)
++  ) i_sxrv_cvxif_shim (
++      .clk_i          (clk_i),
++      .rst_ni         (rst_ni),
++      // one issue per cycle in, one result per transaction out
++      .cvxif_req_i    (cvxif_req_o),
++      .cvxif_resp_o   (sxrv_cvxif_resp),
++      // committed vector state and the only flush a coprocessor can be given
++      .vl_i           (sxrv_vl_i),
++      .vtype_i        (sxrv_vtype_i),
++      .vl_valid_i     (sxrv_vl_valid_i),
++      .flush_i        (sxrv_flush_i),
++      // two dispatch ports, eight completion channels, one DMA bitmap
++      .disp_valid_o   (sxrv_disp_valid_o),
++      .disp_ready_i   (sxrv_disp_ready_i),
++      .disp_req_o     (sxrv_disp_req_o),
++      .disp_fire_o    (sxrv_disp_fire_o),
++      .done_valid_i   (sxrv_done_valid_i),
++      .done_i         (sxrv_done_i),
++      .dma_done_i     (sxrv_dma_done_i),
++      // precise fault, for the B3 commit gate (Phase 2)
++      .fault_valid_o  (sxrv_fault_valid_o),
++      .fault_id_o     (sxrv_fault_id_o),
++      .fault_tval_o   (sxrv_fault_tval_o),
++      // status and counters
++      .busy_o         (),  // complement of empty_o, not exported; see the port list
++      .empty_o        (sxrv_empty_o),
++      .count_o        (sxrv_count_o),
++      .free_pr_o      (sxrv_free_pr_o),
++      .perf_accept_o  (sxrv_perf_accept_o),
++      .perf_dispatch_o(sxrv_perf_dispatch_o),
++      .perf_dual_o    (sxrv_perf_dual_o)
++  );
++`endif
++
+   cva6_pipeline #(
+       // CVA6 config
+       .CVA6Cfg                   (CVA6Cfg),
+@@ -293,7 +446,14 @@ module cva6
+       .debug_req_i(debug_req_i),
+       .rvfi_probes_o(rvfi_probes_o),
+       .cvxif_req_o(cvxif_req_o),
++`ifdef SXRV_CVXIF
++      // B1: the shim above is the CV-X-IF responder, so the pipeline is answered from
++      // its response net. The port stays declared and idle; the `else branch is
++      // upstream verbatim, which is what keeps a build without the define identical.
++      .cvxif_resp_i(sxrv_cvxif_resp),
++`else
+       .cvxif_resp_i(cvxif_resp_i),
++`endif
+ 
+       // FROM/TO ICACHE SUBSYSTEM
+ 

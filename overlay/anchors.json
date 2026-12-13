@@ -7,14 +7,14 @@
       "name": "interface split (single in, double out)",
       "file": "core/cva6.sv",
       "anchor": "    .cvxif_req_o(cvxif_req_o),",
-      "change": "no edit: CV-X-IF already carries one issue per cycle. The shell connects cvxif_req_o/cvxif_resp_i to sxrv_sequencer.",
+      "change": "Patch 0004, the one edit at this anchor. The shim is instantiated here, beside the pipeline instance, and the pipeline's cvxif_resp_i is answered from the shim instead of from the module port; the preprocessed file with SXRV_CVXIF undefined is byte-identical to upstream. corrected: this entry used to say \"no edit\" and to list the sequencer, the RAT and the VIQ as the SX-RV side - the patch reaches them through the shim's flat ports and instantiates none of them, so the sequencer is still the shell's job. The shim lives here rather than in a wrapper because the packed CV-X-IF typedefs are localparams of this module derived from CVA6Cfg: a wrapper would re-derive them, and a mismatch between two struct-packed types is silent.",
       "sxrv_side": [
         "sxrv_sequencer",
         "sxrv_rat",
         "sxrv_viq"
       ],
-      "patch": null,
-      "area_kge": 0
+      "patch": "overlay/patches/0004-cva6-shim-instantiation.patch",
+      "area_kge": 6
     },
     {
       "id": "B2a",
@@ -78,8 +78,11 @@
     }
   ],
   "open_items": [
-    "Sideband width: sxrv_cvxif_shim.vl_i/vtype_i are 64-bit (they match the sequencer's flat ports and the disp_req_t fields), while sxrv_vtype_cache.vtype_o is the 11 architectural bits. Patch 0002 zero-extends, which is correct because RVV vtype is an XLEN-wide CSR that only ever carries 11 defined bits, but the asymmetry should be resolved when the RVV CSR block lands - one of the two sides should change, and the shim is the cheaper place.",
-    "dma.2d lives in CUSTOM0 and is not claimed by patch 0001; the DMA unit is a stub in Phase 1, so the opcode needs no owner yet.",
-    "The patches elaborate and lint clean, but nothing exercises their behaviour: no simulation runs the patched core, and the shim still appears in no compile. Both are P1 exit criteria, not Phase 1 deliverables."
+    "CV-X-IF transaction id width: CVA6 derives X_ID_WIDTH from NrScoreboardEntries, and the cv32a60x configuration has 4 entries, so id_t is 2 bits against sxrv_pkg::ID_W = 8. The shim truncates on the way in and zero-extends on the way out, so an id round-trips, but only four transactions are distinguishable while the VIQ holds sixteen - which issue-as-commit makes worse, not better. Either the CVA6 configuration grows its scoreboard or the sequencer keys its completions on its own tag; reports/09's claim that ids are 8 bits wide is wrong for this target.",
+    "Sideband width: sxrv_cvxif_shim.vl_i/vtype_i are 64-bit (they match the sequencer's flat ports and the disp_req_t fields), while sxrv_vtype_cache.vtype_o is the 11 architectural bits. Patch 0002 zero-extends, which is correct because RVV vtype is an XLEN-wide CSR that only ever carries 11 defined bits, but the asymmetry should be resolved when the RVV CSR block lands - the shim is the cheaper place.",
+    "dma.wait decodes to FU_VFU, not FU_DMA: sxrv_decode sets fu = FU_VFU for the whole OP-V space and F6_DMA_WAIT does not override it. FU_DMA belongs to dma.2d in CUSTOM0, which is a stub. Anything that wires \"the DMA unit\" to dma.wait will find a dead handshake.",
+    "The overlay elaborates (slang, define on and off) and the shim is now simulated against CVA6's own typedefs, but nothing yet runs the patched core with the sequencer attached: the 20 flat ports patch 0004 adds to cva6 are unconnected in every build so far, and their unconnected-port warnings are the list of work the P1 exit criterion still owes. A boot test needs the sequencer, a unit and a memory model wired to those ports, plus a toolchain-built binary.",
+    "A scatter has no encoding: sxrv_pkg has no F6_VSCATTER and no OP_VSCATTER, and op_e is a full 4-bit enum (0-15 all assigned), so adding one widens every struct that carries an op code. sxrv_holsu therefore classifies the direction from the instruction word (gather at 0x57, scatter at 0x27) and only cross-checks disp_req_i.op; a scatter is reachable at unit level, where the testbench drives the unit directly, but not inside the core. Reports/14 section 14.11 records this and the seven other corrections the indexed unit forced.",
+    "The indexed path is physically addressed (BYPASS = 1) and the shared-L2-TLB adapter for its walker port is not written: sxrv_holsu wants a pulse-plus-ack handshake, sxrv_l2tlb port 2 takes {vpn, 12'b0} with is_2m = 0. About twenty lines of glue, and the unit's AXI payload sits at lane 0 with WSTRB = 8'hFF rather than at AXI4's rotated narrow-transfer lane, which sxrv_axi_ram decodes and a real crossbar would not."
   ]
 }

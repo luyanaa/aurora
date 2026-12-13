@@ -55,6 +55,16 @@ module sxrv_cvxif_shim #(
     input  sxrv_pkg::done_t           done_i [sxrv_pkg::NUM_FU],
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_i,
 
+    // ------------------------------------------------------------------ precise fault
+    // The sequencer's fault channel, exported. A precise vector fault has no encoding on
+    // the CV-X-IF result channel, so it leaves through here: the commit-stage gate (B3,
+    // Phase 2) takes these three, raises the exception with this id and kills the
+    // transaction. They are also the only way to observe the sequencer's fault path from
+    // outside the shim, which is what the P1 fault test needs.
+    output logic                      fault_valid_o,
+    output logic [sxrv_pkg::ID_W-1:0] fault_id_o,
+    output logic [63:0]               fault_tval_o,
+
     // ------------------------------------------------------------------ status
     output logic                      busy_o,
     output logic                      empty_o,
@@ -81,10 +91,6 @@ module sxrv_cvxif_shim #(
   logic [63:0]               result_data;
   logic [4:0]                result_rd;
   logic                      result_we;
-
-  logic                      fault_valid;
-  logic [sxrv_pkg::ID_W-1:0] fault_id;
-  logic [63:0]               fault_tval;
 
   assign issue_valid    = cvxif_req_i.issue_valid;
   assign issue_instr    = cvxif_req_i.issue_req.instr;
@@ -122,9 +128,9 @@ module sxrv_cvxif_shim #(
       .result_data_o     (result_data),
       .result_rd_o       (result_rd),
       .result_we_o       (result_we),
-      .fault_valid_o     (fault_valid),
-      .fault_id_o        (fault_id),
-      .fault_tval_o      (fault_tval),
+      .fault_valid_o     (fault_valid_o),
+      .fault_id_o        (fault_id_o),
+      .fault_tval_o      (fault_tval_o),
       .disp_valid_o      (disp_valid_o),
       .disp_ready_i      (disp_ready_i),
       .disp_req_o        (disp_req_o),
@@ -161,20 +167,6 @@ module sxrv_cvxif_shim #(
   assign cvxif_resp_o.result.data             = result_data;
   assign cvxif_resp_o.result.rd               = result_rd;
   assign cvxif_resp_o.result.we               = {result_we};
-
-  // ---------------------------------------------------------------------------
-  // Fault reporting
-  //
-  // A precise vector fault cannot ride the CV-X-IF result channel (it has no trap
-  // encoding), so it is exported to the commit-stage gate, which raises the exception
-  // with the trapped id and kills the transaction. See boundary B3.
-  // ---------------------------------------------------------------------------
-  logic                      sxrv_fault_valid;
-  logic [sxrv_pkg::ID_W-1:0] sxrv_fault_id;
-  logic [63:0]               sxrv_fault_tval;
-  assign sxrv_fault_valid = fault_valid;
-  assign sxrv_fault_id    = fault_id;
-  assign sxrv_fault_tval  = fault_tval;
 
 endmodule
 

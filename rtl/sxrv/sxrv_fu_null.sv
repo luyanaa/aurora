@@ -8,7 +8,9 @@
 // sits behind those ports for now: it accepts the operation and completes it with
 // done.fault = 1 and the instruction word in tval, which is exactly the contract an
 // implemented unit would use to report an illegal encoding. The sequencer turns that into a
-// precise fault one cycle before the retire that would have committed it, so a program that
+// precise fault in the cycle of the retire that would have committed it (a single pulse,
+// concurrent with commit_valid; there is no earlier cycle in which the fault could be
+// delivered without inventing one), so a program that
 // reaches Phase 2 territory stops where it should instead of waiting forever or, worse,
 // silently doing nothing.
 //

@@ -1,5 +1,16 @@
 # 13 — Phase 1 RTL: what the first column of the integration table actually contains
 
+> **Superseded in four places by [`14`](14-operand-collector-and-tail.md)**, and kept as the
+> Phase 1 record. The operand collector and the tail merge (§13.2, §13.6, §13.8) landed in
+> Phase 2: the lane is no longer tail-agnostic, the element rate is 0.56 rather than 1.31
+> cycles per element of the vector, and the register file now has four read ports, which moved
+> the `vrf_per_lane` area row from 118 to 196 kGE (§13.9). The CVA6 overlay also grew a fourth
+> patch that puts the shim in a compile, so §13.8's "appears in no compile" is closed. The
+> `HOLSU` slot also stopped being a null unit: §14.11 lands the indexed path and shares the
+> core's single AXI4 master between the two memory units. Where a
+> number below is superseded, report `14` states the current one and this report keeps the
+> Phase 1 value for the thread.
+>
 > **Scope.** This report covers the Phase 1 RTL that now closes the main line end to end:
 > the parameterised lane with a banked register file and both FP datapaths, the vector
 > function unit, the unit-stride HBLSU with a 512-bit AXI4 master, the latency-injectable
@@ -117,7 +128,8 @@ hierarchical *signals* but not hierarchical task calls — a limitation, not a s
 they drive. `unit_valid[f]`/`unit_ready[f]` are OR-muxes over the ports, and
 `disp_ready[p] = unit_ready[disp_req[p].fu]`, so adding a unit is a wiring change and never
 a change to the arbiter. Units present: VFU, HBLSU, and six null units (MXU, SFU, HOLSU,
-DMA, PERM, reserved). AXI4 passes through untouched, which is what lets the testbench put
+DMA, PERM, reserved). [Report `14` replaced the HOLSU null unit with the real thing and gave
+it a share of the same AXI4 master; the other five are still null units.] AXI4 passes through untouched, which is what lets the testbench put
 either a latency model or a real interconnect on the other side.
 
 The core also exports the counters the report quotes: accept count, dispatch count,
@@ -244,7 +256,13 @@ when the RVV CSR block lands, and the shim is the cheaper place.
 
 Stated as contracts, because each one is a Phase 2 exit criterion rather than an oversight:
 
-* **No masking, and the tail is agnostic.** A lane executes its whole 32-element slice and
+* ~~**No masking, and the tail is agnostic.**~~ *Implemented in Phase 2 (report `14`): with
+  `vta = 0` the lane now reads vd's old mapping every cycle and writes it back for elements at
+  or past `vl`, so the tail is a contract the core testbench enforces. `vta = 1` still skips
+  the copy. The Phase 1 position is kept here because it explains why the first version of
+  `T4` did not look at the tail.* Phase 1:
+
+  **No masking, and the tail is agnostic.** A lane executes its whole 32-element slice and
   lanes past `vl` are not started. Elements ≥ `vl` of the destination therefore hold
   whatever the freshly renamed physical register held. That is legal RVV only while `vsetvl`
   encodes `vta = 1`, which is the Phase 1 compiler contract; `vta = 0` (tail undisturbed)
@@ -252,12 +270,16 @@ Stated as contracts, because each one is a Phase 2 exit criterion rather than an
   The core testbench checks the elements below `vl` and checks that *exactly* `vl` elements
   were executed, and deliberately does not check the tail — a test that asserts a contract
   the design does not claim is worse than no test.
-* **No operand collector, no bank-conflict resolution.** One read per cycle, so a three-operand
-  instruction takes six cycles per element. This is the throughput number in §13.6.
+* ~~**No operand collector, no bank-conflict resolution.**~~ *Implemented in Phase 2 (report
+  `14`): four read ports, a register-rotated bank hash and a collector that captures partial
+  operands and retries only the missing ones. Phase 1 spent one read per operand, which is the
+  throughput number in §13.6 and the reason that number moved.*
 * **One outstanding memory operation.** The HBLSU accepts one dispatch at a time, so the
   queue's memory ordering is trivially right; multiple outstanding loads need the MSHR-style
   merge path HOLSU introduces.
-* **No gather/scatter, no SPM, no 2D DMA, no LLC.** Slot reservation only.
+* **No gather/scatter, no SPM, no 2D DMA, no LLC.** Slot reservation only — except gather and
+  scatter, which report `14` section 14.11 landed (a gather works end to end in the core; a
+  scatter still has no encoding).
 * **No L2 TLB or PTW wiring in RTL.** The Phase-1 memory path is physically addressed: the
   AXI master is driven with the base address as given. `sxrv_l2tlb` exists and passes its own
   testbench, and the MMU hookup is an overlay patch against `core/cva6_mmu` (Phase 2).
@@ -269,7 +291,11 @@ Stated as contracts, because each one is a Phase 2 exit criterion rather than an
   latter including `sxrv_vtype_cache` and `sxrv_store_gate`), and the *preprocessed* output
   with the define off is byte-identical to upstream for both touched files. What is **not**
   verified is behaviour: no simulation runs the patched core, so early release and the drain
-  gate are elaborated, never exercised, and `sxrv_cvxif_shim.sv` still appears in no compile.
+  gate are elaborated, never exercised. *Phase 2 added patch `0004`, which instantiates the
+  shim in `core/cva6.sv`, plus `verif/tb_sxrv_shim.sv`, which compiles CVA6's real CV-X-IF
+  typedefs and runs 59 checks against the shim and the sequencer - the shim is now in both a
+  compile and a simulation (report `14` §14.6). The 20 flat ports that patch adds to `cva6`
+  are unconnected in every build so far, and that is the remaining P1 work.*
   Attaching the shim and the sequencer to a booting `cva6_top` remains the P1 exit criterion.
 
 ## 13.9 Area ledger
@@ -281,7 +307,7 @@ what made the single 520 kGE figure meaningless the moment a lane existed.
 
 | Block | kGE each | Count (4 lanes) | Class | Confidence | Basis |
 | --- | --- | --- | --- | --- | --- |
-| `vrf_per_lane` | 118 | 4 | execution | extrapolated | 16 KB of 1R1W storage at the 55 nm SRAM density model plus 8:1 banking overhead; in a Phase 1 lane this is the largest single block |
+| `vrf_per_lane` | 118 → **196** | 4 | execution | extrapolated | 16 KB of 1R1W storage at the 55 nm SRAM density model plus 8:1 banking overhead; the Phase 2 collector added three read decoders and output muxes per bank (~26 kGE each), which is the 196 in report `14` |
 | `lane_datapath_per_lane` | 46 | 4 | execution | extrapolated | integer ALU, element muxing, the read-port FSM and its capture registers |
 | `fp_fma_shared` | 72 | 1 | execution | published | cvfpu `fpnew_top`, MERGED FP64/FP32 ADDMUL, one instance per core |
 | `vfu` | 12 | 1 | execution | extrapolated | per-lane element split, start masking, done reduction |

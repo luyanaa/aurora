@@ -12,7 +12,7 @@ exists: a calibrated design argument, the quantitative model behind it — vendo
 `generator/engine/`, driven by one JSON design point, and wired into both the RTL header
 and the generated report tables — and a verified hardware scaffold for the issue boundary:
 rename, 16-entry queue, two-port dispatch, sequencer, shared TLB, store-buffer gate and
-frontend hooks, all lint-clean and passing 56 directed checks under Verilator. What does
+frontend hooks, all lint-clean and passing 207 directed checks under Verilator. What does
 not exist: the vector datapath itself, and an elaborated CVA6 overlay (the anchors are
 mapped and machine-checked; the elaboration is a P1 gate).
 
@@ -46,14 +46,14 @@ Three observations drive every decision in the design documents.
 | Path | Contents |
 | --- | --- |
 | `README.md` | This file: project intent, baseline at a glance, conventions. |
-| `reports/` | The design documents — thirteen English reports covering the five parts of the architecture plus the CVA6 integration, the generator, the PPA infrastructure, the dependency regression and the Phase 1 RTL. Start at [`reports/README.md`](reports/README.md). |
+| `reports/` | The design documents — fourteen English reports covering the five parts of the architecture plus the CVA6 integration, the generator, the PPA infrastructure, the dependency regression and the Phase 1 RTL. Start at [`reports/README.md`](reports/README.md). |
 | `reports/00-baseline.md` | The single source of truth for parameters, the decision record, and the open items. |
 | `reports/generated/` | Generated tables, CSV and `summary.json`. Written by `make generator`, never edited by hand. |
 | `reports/figures/` | Figure inventory (assets not yet produced). |
-| `rtl/sxrv/` | The SX-RV hardware. Integration: rename file, 16-entry issue queue, sequencer, dispatcher, shared L2 TLB, store gate, frontend hooks. Execution (Phase 1): banked vector register file, lane with integer ALU and the cvfpu FP64 FMA, vector function unit, unit-stride HBLSU with a 512-bit AXI4 master, latency-injectable RAM model, and the core that routes dispatch ports to units. `sxrv_config.svh` is generated. |
+| `rtl/sxrv/` | The SX-RV hardware. Integration: rename file, 16-entry issue queue, sequencer, dispatcher, shared L2 TLB, store gate, frontend hooks. Execution (Phase 1): banked vector register file, lane with integer ALU and the cvfpu FP64 FMA, vector function unit, unit-stride HBLSU and indexed HOLSU sharing one 512-bit AXI4 master, latency-injectable RAM model, and the core that routes dispatch ports to units. `sxrv_config.svh` is generated. |
 | `rtl/area/` | Area budget, split into a fixed *integration* cost (checked against the 520 kGE planning figure) and a per-lane *execution* cost (checked against a 1 000 kGE ceiling at the default lane count). The CVA6 delta is checked against the 1.05 MGE red line. |
 | `overlay/` | The CVA6 side: the CV-X-IF shim and the machine-checked integration anchors. Nothing here edits `deps/cva6`. |
-| `verif/` | Five directed testbenches and a function-unit stub; `make sim` runs 146 checks, `make sim-fpu` re-runs two of them against the real cvfpu FMA. |
+| `verif/` | Seven directed testbenches (sequencer, peripherals, lane, HBLSU, HOLSU, core, CV-X-IF shim) plus a function-unit stub; `make sim` runs 207 checks, `make sim-shim` runs 59 more against CVA6's own CV-X-IF typedefs, and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA. |
 | `scripts/` | `check_area.py`, `check_anchors.py`, `apply_overlay.py`. |
 | `ppa/` | Measured area, timing and FPGA fit: two container images (IIC-OSIC-TOOLS, OpenXC7), the ASIC/FPGA/core flows, and the committed results. See [`ppa/README.md`](ppa/README.md). |
 | `regression/` | Runs against the *dependencies*: the pinned CVA6 commit, the open toolchains, the PDKs. Nine stages from `env` to `sim-run`, results in `regression/results/`. See [`regression/README.md`](regression/README.md) and [`reports/12`](reports/12-cva6-regression.md). |
@@ -97,16 +97,18 @@ git submodule update --init --recursive   # CVA6, needed by the anchor check
 make check                                # lint + sim + area + anchors
 ```
 
-`make check` runs Verilator lint over every SX-RV module (12 modules, zero warnings),
-executes the five directed testbenches — 146 checks: 1i-2p dispatch, queue depth, rename,
+`make check` runs Verilator lint over every SX-RV module (13 modules, zero warnings),
+executes the six directed testbenches — 207 checks: 1i-2p dispatch, queue depth, rename,
 RAW, `fence.v`, `dma.wait`, kill, TLB merge and priority, store-buffer gate, macro-fusion,
 32-element lane sweeps with integer and FP64 arithmetic, byte-exact load/store at 4, 28 and
 110 cycles of injected latency, and eight whole programs through the real AXI path on both
 a 4-lane and an 8-lane core — verifies the area budget (CVA6 1 039 kGE against a 1 050 kGE
 red line, SX-RV 511 kGE integration + 792 kGE execution at four lanes) and confirms that
-all six CVA6 integration anchors still exist exactly once. `make sim-fpu` repeats the lane
-and core testbenches against the correctly rounded cvfpu FMA; it needs `make deps-fpu` once,
-because cvfpu is a submodule of the CVA6 submodule.
+all six CVA6 integration anchors still exist exactly once and that all four overlay patches
+still apply to the pinned commit. `make sim-fpu` repeats the FP macro-cell, lane and core
+testbenches against the correctly rounded cvfpu FMA, and `make sim-shim` compiles the shim with
+CVA6's real packed CV-X-IF typedefs and runs 59 checks through the sequencer; both need
+`make deps-fpu` once, because cvfpu is a submodule of the CVA6 submodule.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay
@@ -145,12 +147,11 @@ attaches, and `scripts/check_anchors.py` fails when a submodule bump moves one.
   (see `reports/09`). The area figures are pre-layout estimates.
 - The modular opcode map in `rtl/sxrv/sxrv_pkg.sv` is provisional v0, one file to change
   before freeze.
-- Phase 1 is **tail-agnostic** (`vta = 1`): a lane executes its whole 32-element slice and
-  lanes past `vl` are not started, so elements beyond `vl` of the destination are undefined.
-  Merging the tail is part of the operand collector in Phase 2. The lane also spends one
-  register read per operand — 1.3 cycles per element of the vector at four lanes against a
-  target of 32 elements per cycle. See `reports/13` for both, and for the twelve defects the
-  bring-up found.
+- The lane is **no longer tail-agnostic** and no longer spends one read per operand: Phase 2's
+  collector and four read ports brought it to 0.56 cycles per element of the vector at four
+  lanes, against a target of 32 elements per cycle per core. A short `vl` still pays a full
+  lane slice because the tail is copied — 40 elements cost the same 72 cycles as 128 — which is
+  what tail-undisturbed means at lane granularity. See `reports/13` and `reports/14`.
 - Figure assets referenced by the source revision are not in the tree; see
   [`reports/figures/README.md`](reports/figures/README.md).
 - PCIe PHY/controller modelling is explicitly out of scope for this revision.

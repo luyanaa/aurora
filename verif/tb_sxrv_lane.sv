@@ -41,7 +41,12 @@ module tb_sxrv_lane;
   logic [$clog2(ELEMS)-1:0]     drain_elem = '0;
   logic         drain_valid;
   logic [63:0]  drain_data;
-  logic [31:0]  perf_elem;
+  logic [31:0]  perf_elem, perf_compute, perf_stall;
+  logic         vta = 1'b0;
+  int unsigned  cyc;
+  int unsigned  last_cycles;
+
+  always_ff @(posedge clk) cyc <= cyc + 1;
 
   int unsigned checks = 0;
   int unsigned errors = 0;
@@ -75,7 +80,10 @@ module tb_sxrv_lane;
       .drain_elem_i (drain_elem),
       .drain_valid_o(drain_valid),
       .drain_data_o (drain_data),
-      .perf_elem_o  (perf_elem)
+      .vta_i         (vta),
+      .perf_elem_o   (perf_elem),
+      .perf_compute_o(perf_compute),
+      .perf_stall_o  (perf_stall)
   );
 
   // ---------------------------------------------------------------------------------
@@ -135,6 +143,7 @@ module tb_sxrv_lane;
 
   task automatic run(input logic [31:0] ins, input int unsigned s1, input int unsigned s2,
                      input int unsigned d, input int unsigned n);
+    int unsigned cyc0;
     begin
       @(negedge clk);
       start   = 1'b1;
@@ -148,7 +157,9 @@ module tb_sxrv_lane;
       elems   = n[$clog2(ELEMS+1)-1:0];
       @(negedge clk);
       start   = 1'b0;
+      cyc0    = cyc;
       while (!done) @(negedge clk);
+      last_cycles = cyc - cyc0;
     end
   endtask
 
@@ -289,7 +300,71 @@ module tb_sxrv_lane;
     check("L8 compute correct while draining", got === (pat(2) + 64'(2) + 64'd10));
     check("L8 no element lost or duplicated", perf_elem > 32'd200);
 
-    // ---------------------------------------------------------------- L9 flush
+    // ------------------------------------------------- L9 element rate, now one per cycle
+    // The Phase 2 point of the whole exercise. A 32-element integer VADD must retire in
+    // roughly ELEMS cycles plus the pipeline fill, not five per element. The check is loose
+    // on purpose (a hard equality would break on any added pipeline stage) but it fails
+    // immediately if the collector regresses to one operand per cycle.
+    begin
+      int unsigned stall0;
+      stall0 = perf_stall;
+      run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+      $display("    L9 32-element VADD: %0d cycles, %0d stalls, %0d computed",
+               last_cycles, perf_stall - stall0, perf_compute);
+      check("L9 a conflict-free operation never stalls", perf_stall == stall0);
+    end
+    check("L9 an integer element costs one cycle, not five", last_cycles <= (ELEMS + 8));
+
+    // Same operation on registers whose banks alias: v1 and v9 differ by 8, and the hash
+    // rotates by register, so both operands want the same bank every element. The element
+    // is retried and scored, so the result must still be right - only slower.
+    for (int unsigned i = 0; i < ELEMS; i++) fill(9, i, 64'(i) + 64'd100);
+    begin
+      int unsigned stall_before;
+      stall_before = perf_stall;
+      run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, 9), R_A, 9, R_C, ELEMS);
+      $display("    L10 aliasing banks: %0d cycles, %0d stalls", last_cycles,
+               perf_stall - stall_before);
+      drain_read(R_C, 3, got);
+      check("L10 aliased VADD element 3 is correct", got === (pat(3) + (64'(3) + 64'd100)));
+      check("L10 aliasing costs a stall on most of the 32 elements",
+            (perf_stall - stall_before) >= 16);
+    end
+
+    // ------------------------------------------------------ L11 tail merge (vta = 0)
+    // elems_i = 5 with vta = 0: elements 5..31 must keep the value vd had before the
+    // operation. This is the property Phase 1 could not provide.
+    for (int unsigned i = 0; i < ELEMS; i++) fill(R_C, i, 64'h1111_0000_0000_0000 + 64'(i));
+    vta = 1'b0;
+    run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+    begin
+      bit ok;
+      ok = 1'b1;
+      for (int unsigned i = 5; i < ELEMS; i++) begin
+        drain_read(R_C, i, got);
+        if (got !== (64'h1111_0000_0000_0000 + 64'(i))) ok = 1'b0;
+      end
+      check("L11 vta=0 merged the tail of the destination", ok);
+      drain_read(R_C, 4, got);
+      check("L11 vta=0 computed the elements below vl", got === (pat(4) + 64'(4) + 64'd10));
+    end
+
+    // --------------------------------------------------------- L12 vta = 1 skips the tail
+    // With vta = 1 the tail is architecturally undefined and must not cost writes: the walk
+    // collapses to vl, so the operation is shorter and the write count smaller.
+    begin
+      int unsigned writes_before;
+      writes_before = perf_elem;
+      vta = 1'b1;
+      run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+      vta = 1'b0;
+      check("L12 vta=1 writes only the elements below vl", (perf_elem - writes_before) == 32'd5);
+      check("L12 vta=1 is shorter than vta=0", last_cycles <= 12);
+      drain_read(R_C, 4, got);
+      check("L12 vta=1 still computes the head", got === (pat(4) + 64'(4) + 64'd10));
+    end
+
+    // ---------------------------------------------------------------- L13 flush
     @(negedge clk);
     start   = 1'b1;
     instr   = enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B);
@@ -304,8 +379,8 @@ module tb_sxrv_lane;
     @(negedge clk);
     flush = 1'b0;
     repeat (3) @(posedge clk);
-    check("L9 flush returns the lane to idle", !busy);
-    check("L9 no completion after flush", !done);
+    check("L13 flush returns the lane to idle", !busy);
+    check("L13 no completion after flush", !done);
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_lane: %0d failure(s)", errors);

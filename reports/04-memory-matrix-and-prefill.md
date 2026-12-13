@@ -267,7 +267,9 @@ a variant of C, not a product line.
 
 All three obey the same skeleton: 1 issue plus 2 vector issue ports, hierarchical interconnect
 above 8 lanes, 16 elements/cycle of address generation, private tier write-through and
-bypassable, shared LLC write-back. The matrix unit and low-precision datapath are increments
+bypassable, shared LLC write-back. (The *implemented* Phase 2 unit issues one element per
+cycle per unit — report `14` section 14.11 — because eight per cycle needs eight AXI channels,
+not a parameter; the requirement below stands and the gap is scheduled, not forgotten.) The matrix unit and low-precision datapath are increments
 for B and C; A can skip them.
 
 Three uncertainties must be labelled: GDDR7's cost advantage may narrow in 2026; array and
@@ -316,7 +318,7 @@ Chapter 1 (the AP runs a complete process): control plane precise, data plane gr
 | --- | --- | --- | --- |
 | Scalar core (CVA6) | full Sv39/Sv48 MMU (L1 ITLB/DTLB + shared L2 TLB + PTW) | precise | complete processes, system-call proxying, debug, page protection |
 | HBLSU (unit-stride wide path) | **first-and-last lookup plus segment/large-page TLB** (no per-element TLB) | instruction-precise, checked before issue | a 256 × 64-bit unit-stride access spans only 2 KB — at most two 4 KB pages, essentially never a page at 2 MB — so two lookups validate the whole vector instruction and handle the crossing split: no port explosion, and multi-process virtual-memory isolation preserved |
-| HOLSU (stride, gather, scatter) | small L1 vTLB + shared L2 TLB + merged-request PTW | non-precise at vector boundaries (`issue-as-commit`) | rate-limited to 8–16 elements/cycle (Aurora's half-rate policy); explicit fences when one array is shared with scalar or HBLSU |
+| HOLSU (gather, scatter) | small L1 vTLB + shared L2 TLB + merged-request PTW | non-precise at vector boundaries (`issue-as-commit`) | one element per cycle per unit today (8–16 is the Phase 3 target, Aurora's half-rate policy the reference); explicit fences when one array is shared with scalar or HBLSU |
 
 ### Five core-level increments for Prefill
 
@@ -432,7 +434,7 @@ conflict modelling produced four results that fixed the design.
 3. **Three levels of bank conflict, and XOR hashing.** VRF bank conflicts cost 0.0% with eight
    128-bit 1R1W banks per lane; column-direction accumulator writeback (`vst.acc.v`) without
    swizzle bursts 1 792 conflict cycles and drags the MXU to 88.8%, while `(r^c)%32` XOR
-   swizzle zeroes it and yields **98.3%**; HOLSU gather at 16 elements/cycle against 32-bank
+   swizzle zeroes it and yields **98.3%**; a hypothetical HOLSU at 16 elements/cycle against 32-bank
    LLC/SPM achieves only **41.6%** effective throughput randomly and **6.2%** at
    `stride = 32`, so LLC/SPM address decoding must include XOR bank hashing.
 4. **Dual Q-tile ping-pong FlashAttention, and the memory boundary.** Two Q-tiles (32×128 each)

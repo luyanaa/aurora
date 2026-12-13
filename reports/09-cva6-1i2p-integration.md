@@ -81,8 +81,14 @@ The shim (`overlay/sxrv_cvxif_shim.sv`) assumes, and the integration must preser
   and rejected through `issue_resp.accept`, which CVA6 turns into an illegal instruction.
   A coprocessor that deasserts ready on an unknown opcode hangs the pipeline; that is a
   classic first-silicon bug and it is excluded by construction here.
-- Ids are 8 bits wide in our target configuration. CVA6 allocates them in issue order,
-  which is what lets a kill be treated as "drop this id and everything younger".
+- Ids are **2 bits** wide in our target configuration, not 8: CVA6 derives `X_ID_WIDTH`
+  from `NrScoreboardEntries`, and `cv32a60x` has four, while `sxrv_pkg::ID_W` is 8. An id
+  round-trips (the shim truncates in and zero-extends out) but only four transactions are
+  distinguishable while the VIQ holds sixteen, which issue-as-commit makes worse rather than
+  better. Either the scoreboard grows or the sequencer keys completions on its own tag;
+  report `14` section 14.6 records the first compile in which the two typedef worlds met and
+  this fell out. Ids are still allocated in issue order, which is what lets a kill be treated
+  as "drop this id and everything younger".
 
 Timing on the accept edge:
 
@@ -135,9 +141,10 @@ the test.
   order and present `result` with the original CV-X-IF id, so scalar writes stay
   program-ordered.
 - **Precise faults** cannot ride the result channel — it has no trap encoding. The
-  sequencer surfaces `fault_valid`/`fault_id`/`fault_tval` one cycle before the retire that
-  would commit the operation, and the commit-stage gate (B3) raises the exception and
-  kills the transaction. A vector load is admitted only after the head/tail check returned
+  sequencer surfaces `fault_valid`/`fault_id`/`fault_tval` **in** the cycle the transaction
+  retires — one pulse, concurrent with `commit_valid`, which is what the RTL does and what
+  `tb_sxrv_core` checks — and the commit-stage gate (B3) raises the exception and kills the
+  transaction in that cycle. A vector load is admitted only after the head/tail check returned
   `no_fault`, which is why the check has to happen at issue and not at completion.
 - **Kill** is a conservative full flush: ids are allocated in issue order, so killing id
   `k` implies dropping `k` and everything younger. The price is paid only on traps and

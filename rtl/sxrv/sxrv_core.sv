@@ -108,7 +108,9 @@ module sxrv_core #(
     output logic [31:0]                 perf_accept_o,
     output logic [31:0]                 perf_dispatch_o,
     output logic [31:0]                 perf_dual_o,
-    output logic [31:0]                 perf_elem_o
+    output logic [31:0]                 perf_elem_o,
+    output logic [31:0]                 perf_compute_o,
+    output logic [31:0]                 perf_stall_o
 );
 
   logic        viq_full;
@@ -116,6 +118,8 @@ module sxrv_core #(
   logic        vfu_busy;
 
   localparam int unsigned CW = $clog2(ELEMS + 1);
+  localparam int unsigned REG_W  = $clog2(REGS);
+  localparam int unsigned ELEM_W = $clog2(ELEMS);
 
   // ---------------------------------------------------------------------------
   // Sequencer <-> units
@@ -140,7 +144,7 @@ module sxrv_core #(
   logic [N_LANES-1:0][63:0]                 lane_drain_data;
   logic [N_LANES-1:0]                       lane_drain_valid;
 
-  logic [31:0] vfu_done, vfu_elems;
+  logic [31:0] vfu_done, vfu_elems, vfu_compute, vfu_stall;
 
   // ---------------------------------------------------------------------------
   // Blocking assignments into the unit ports are driven per port below; the array form
@@ -251,8 +255,75 @@ module sxrv_core #(
       .drain_data_o (lane_drain_data),
       .busy_o       (vfu_busy),
       .perf_done_o  (vfu_done),
-      .perf_elems_o (vfu_elems)
+      .perf_elems_o (vfu_elems),
+      .perf_compute_o(vfu_compute),
+      .perf_stall_o (vfu_stall)
   );
+
+  // ---------------------------------------------------------------------------
+  // Memory units: one at a time
+  //
+  // HBLSU (unit stride) and HOLSU (indexed) are separate units because the access patterns
+  // want opposite structures (reports/03 chapter 6), but they share the lanes' single fill
+  // port and single drain port, and neither of those has a retry: a fill or a drain request
+  // is answered on the next cycle or the unit stalls. Rather than arbitrate the ports -
+  // which would mean changing both units' contracts - the two units are serialised at the
+  // dispatch stage: a memory operation is not dispatched while the other memory unit is
+  // busy. The multiplexers below then have exactly one live source, which is why they are a
+  // select on `holsu_busy` and not an arbiter. Multiple outstanding memory operations need
+  // an MSHR and are Phase 3 work, as reports/13 section 13.8 records.
+  // ---------------------------------------------------------------------------
+  logic        hblsu_ready, hblsu_busy, holsu_ready, holsu_busy;
+  // Neither memory unit exposes a busy flag, and neither needs to: it accepts one operation
+  // at a time, so "not ready to accept" is exactly "working".
+  assign hblsu_busy = !hblsu_ready;
+  assign holsu_busy = !holsu_ready;
+  logic [N_LANES-1:0]        hb_fill_en,  ho_fill_en;
+  logic [N_LANES-1:0][REG_W-1:0] hb_fill_reg, ho_fill_reg;
+  logic [N_LANES-1:0][ELEM_W-1:0] hb_fill_elem, ho_fill_elem;
+  logic [N_LANES-1:0][63:0]   hb_fill_data_d, ho_fill_data_d;
+  logic [N_LANES-1:0]        hb_drain_en, ho_drain_en;
+  // The two memory units' AXI4 masters, merged onto the core's single AXI port below.
+  logic [AXI_ID_W-1:0]   holsu_axi_arid,  holsu_axi_awid;
+  logic [31:0]           holsu_axi_araddr, holsu_axi_awaddr;
+  logic [7:0]            holsu_axi_arlen,  holsu_axi_awlen;
+  logic [2:0]            holsu_axi_arsize, holsu_axi_awsize;
+  logic [1:0]            holsu_axi_arburst, holsu_axi_awburst;
+  logic                  holsu_axi_arvalid, holsu_axi_awvalid, holsu_axi_wvalid, holsu_axi_wlast;
+  logic                  holsu_axi_rready,  holsu_axi_bready;
+  logic [AXI_DATA_W-1:0] holsu_axi_wdata;
+  logic [AXI_DATA_W/8-1:0] holsu_axi_wstrb;
+  logic                  mem_sel_holsu;
+  // HBLSU master, before the mux onto the core's AXI4 port
+  logic [AXI_ID_W-1:0]     hb_axi_arid,  hb_axi_awid;
+  logic [31:0]             hb_axi_araddr, hb_axi_awaddr;
+  logic [7:0]              hb_axi_arlen,  hb_axi_awlen;
+  logic [2:0]              hb_axi_arsize, hb_axi_awsize;
+  logic [1:0]              hb_axi_arburst, hb_axi_awburst;
+  logic                    hb_axi_arvalid, hb_axi_awvalid, hb_axi_wvalid, hb_axi_wlast;
+  logic                    hb_axi_rready, hb_axi_bready;
+  logic [AXI_DATA_W-1:0]   hb_axi_wdata;
+  logic [AXI_DATA_W/8-1:0] hb_axi_wstrb;
+
+  // Outputs the Phase 2 core does not use, kept named rather than left dangling so that the
+  // lint is clean and so that connecting them later is a visible edit.
+  logic [N_LANES-1:0]    holsu_drain_valid;
+  logic                  holsu_ptw_req_valid;
+  logic [51:0]           holsu_ptw_req_vpn;
+  logic [N_LANES-1:0][REG_W-1:0] hb_drain_reg, ho_drain_reg;
+  logic [N_LANES-1:0][ELEM_W-1:0] hb_drain_elem, ho_drain_elem;
+
+  assign unit_ready[int'(sxrv_pkg::FU_HBLSU)] = hblsu_ready && !holsu_busy;
+  assign unit_ready[int'(sxrv_pkg::FU_HOLSU)] = holsu_ready && !hblsu_busy;
+
+  // One live source at a time: the unit that is busy owns the lanes' ports.
+  assign lane_fill_en   = holsu_busy ? ho_fill_en   : hb_fill_en;
+  assign lane_fill_reg  = holsu_busy ? ho_fill_reg  : hb_fill_reg;
+  assign lane_fill_elem = holsu_busy ? ho_fill_elem : hb_fill_elem;
+  assign lane_fill_data = holsu_busy ? ho_fill_data_d : hb_fill_data_d;
+  assign lane_drain_en   = holsu_busy ? ho_drain_en   : hb_drain_en;
+  assign lane_drain_reg  = holsu_busy ? ho_drain_reg  : hb_drain_reg;
+  assign lane_drain_elem = holsu_busy ? ho_drain_elem : hb_drain_elem;
 
   // ---------------------------------------------------------------------------
   // FU_HBLSU: unit-stride load and store
@@ -267,52 +338,150 @@ module sxrv_core #(
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
       .req_valid_i  (unit_valid[int'(sxrv_pkg::FU_HBLSU)]),
-      .req_ready_o  (unit_ready[int'(sxrv_pkg::FU_HBLSU)]),
+      .req_ready_o  (hblsu_ready),
       .req_i        (unit_req[int'(sxrv_pkg::FU_HBLSU)]),
       .done_valid_o (done_valid[int'(sxrv_pkg::FU_HBLSU)]),
       .done_o       (done[int'(sxrv_pkg::FU_HBLSU)]),
-      .fill_en_o    (lane_fill_en),
-      .fill_reg_o   (lane_fill_reg),
-      .fill_elem_o  (lane_fill_elem),
-      .fill_data_o  (lane_fill_data),
+      .fill_en_o    (hb_fill_en),
+      .fill_reg_o   (hb_fill_reg),
+      .fill_elem_o  (hb_fill_elem),
+      .fill_data_o  (hb_fill_data_d),
       .fill_ready_i (lane_fill_ready),
-      .drain_en_o   (lane_drain_en),
-      .drain_reg_o  (lane_drain_reg),
-      .drain_elem_o (lane_drain_elem),
+      .drain_en_o   (hb_drain_en),
+      .drain_reg_o  (hb_drain_reg),
+      .drain_elem_o (hb_drain_elem),
       .drain_data_i (lane_drain_data),   // one cycle after drain_en_o, per the VRF contract
-      .axi_arid_o   (axi_arid_o),
-      .axi_araddr_o (axi_araddr_o),
-      .axi_arlen_o  (axi_arlen_o),
-      .axi_arsize_o (axi_arsize_o),
-      .axi_arburst_o(axi_arburst_o),
-      .axi_arvalid_o(axi_arvalid_o),
+      .axi_arid_o   (hb_axi_arid),
+      .axi_araddr_o (hb_axi_araddr),
+      .axi_arlen_o  (hb_axi_arlen),
+      .axi_arsize_o (hb_axi_arsize),
+      .axi_arburst_o(hb_axi_arburst),
+      .axi_arvalid_o(hb_axi_arvalid),
       .axi_arready_i(axi_arready_i),
       .axi_rid_i    (axi_rid_i),
       .axi_rdata_i  (axi_rdata_i),
       .axi_rresp_i  (axi_rresp_i),
       .axi_rlast_i  (axi_rlast_i),
       .axi_rvalid_i (axi_rvalid_i),
-      .axi_rready_o (axi_rready_o),
-      .axi_awid_o   (axi_awid_o),
-      .axi_awaddr_o (axi_awaddr_o),
-      .axi_awlen_o  (axi_awlen_o),
-      .axi_awsize_o (axi_awsize_o),
-      .axi_awburst_o(axi_awburst_o),
-      .axi_awvalid_o(axi_awvalid_o),
+      .axi_rready_o (hb_axi_rready),
+      .axi_awid_o   (hb_axi_awid),
+      .axi_awaddr_o (hb_axi_awaddr),
+      .axi_awlen_o  (hb_axi_awlen),
+      .axi_awsize_o (hb_axi_awsize),
+      .axi_awburst_o(hb_axi_awburst),
+      .axi_awvalid_o(hb_axi_awvalid),
       .axi_awready_i(axi_awready_i),
-      .axi_wdata_o  (axi_wdata_o),
-      .axi_wstrb_o  (axi_wstrb_o),
-      .axi_wlast_o  (axi_wlast_o),
-      .axi_wvalid_o (axi_wvalid_o),
+      .axi_wdata_o  (hb_axi_wdata),
+      .axi_wstrb_o  (hb_axi_wstrb),
+      .axi_wlast_o  (hb_axi_wlast),
+      .axi_wvalid_o (hb_axi_wvalid),
       .axi_wready_i (axi_wready_i),
       .axi_bid_i    (axi_bid_i),
       .axi_bresp_i  (axi_bresp_i),
       .axi_bvalid_i (axi_bvalid_i),
-      .axi_bready_o (axi_bready_o)
+      .axi_bready_o (hb_axi_bready)
   );
 
   // ---------------------------------------------------------------------------
-  // Reserved units: MXU, SFU, HOLSU, DMA, PERM and the unassigned encodings
+  // FU_HOLSU: indexed gather and scatter, with its own L1 vTLB
+  //
+  // BYPASS = 1: the Phase 2 core is physically addressed, so the walker interface is tied
+  // off and the vTLB is not elaborated. When the shared L2 TLB lands (anchors B4b) these
+  // ports hook to its port 2 through the small adapter sxrv_holsu's header describes, and
+  // BYPASS becomes a configuration parameter rather than a constant.
+  // ---------------------------------------------------------------------------
+  sxrv_holsu #(
+      .LANES      (N_LANES),
+      .ELEMS      (ELEMS),
+      .VRF_REGS   (REGS),
+      .AXI_DATA_W (AXI_DATA_W),
+      .AXI_ID_W   (AXI_ID_W),
+      .BYPASS     (1'b1)
+  ) i_holsu (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .flush_i       (flush_i),
+      .disp_valid_i  (unit_valid[int'(sxrv_pkg::FU_HOLSU)]),
+      .disp_ready_o  (holsu_ready),
+      .disp_req_i    (unit_req[int'(sxrv_pkg::FU_HOLSU)]),
+      .done_valid_o  (done_valid[int'(sxrv_pkg::FU_HOLSU)]),
+      .done_o        (done[int'(sxrv_pkg::FU_HOLSU)]),
+      .fill_en_o     (ho_fill_en),
+      .fill_reg_o    (ho_fill_reg),
+      .fill_elem_o   (ho_fill_elem),
+      .fill_data_o   (ho_fill_data_d),
+      .fill_ready_i  (lane_fill_ready),
+      .drain_en_o    (ho_drain_en),
+      .drain_reg_o   (ho_drain_reg),
+      .drain_elem_o  (ho_drain_elem),
+      .drain_valid_o (holsu_drain_valid),
+      .drain_data_i  (lane_drain_data),
+      .ptw_req_valid_o(holsu_ptw_req_valid),
+      .ptw_req_vpn_o  (holsu_ptw_req_vpn),
+      .ptw_req_ready_i(1'b0),
+      .ptw_rsp_valid_i(1'b0),
+      .ptw_rsp_ppn_i  ('0),
+      .ptw_rsp_fault_i(1'b0),
+      .axi_arid_o    (holsu_axi_arid),
+      .axi_araddr_o  (holsu_axi_araddr),
+      .axi_arlen_o   (holsu_axi_arlen),
+      .axi_arsize_o  (holsu_axi_arsize),
+      .axi_arburst_o (holsu_axi_arburst),
+      .axi_arvalid_o (holsu_axi_arvalid),
+      .axi_arready_i (axi_arready_i),
+      .axi_rid_i     (axi_rid_i),
+      .axi_rdata_i   (axi_rdata_i),
+      .axi_rresp_i   (axi_rresp_i),
+      .axi_rlast_i   (axi_rlast_i),
+      .axi_rvalid_i  (axi_rvalid_i),
+      .axi_rready_o  (holsu_axi_rready),
+      .axi_awid_o    (holsu_axi_awid),
+      .axi_awaddr_o  (holsu_axi_awaddr),
+      .axi_awlen_o   (holsu_axi_awlen),
+      .axi_awsize_o  (holsu_axi_awsize),
+      .axi_awburst_o (holsu_axi_awburst),
+      .axi_awvalid_o (holsu_axi_awvalid),
+      .axi_awready_i (axi_awready_i),
+      .axi_wdata_o   (holsu_axi_wdata),
+      .axi_wstrb_o   (holsu_axi_wstrb),
+      .axi_wlast_o   (holsu_axi_wlast),
+      .axi_wvalid_o  (holsu_axi_wvalid),
+      .axi_wready_i  (axi_wready_i),
+      .axi_bid_i     (axi_bid_i),
+      .axi_bresp_i   (axi_bresp_i),
+      .axi_bvalid_i  (axi_bvalid_i),
+      .axi_bready_o  (holsu_axi_bready)
+  );
+
+  // The two memory units share the core's single AXI4 master. Dispatch serialisation above
+  // guarantees that only one of them is ever live, so the master is a mux and not an
+  // arbiter: the unit that is busy owns the channel, and ownership cannot change with beats
+  // in flight because a unit is not ready again until it has consumed every response of its
+  // own operation. The read and write data inputs fan out to both, which is free because the
+  // idle unit never asserts a ready.
+  assign mem_sel_holsu = holsu_busy;
+
+  assign axi_arid_o    = mem_sel_holsu ? holsu_axi_arid    : hb_axi_arid;
+  assign axi_araddr_o  = mem_sel_holsu ? holsu_axi_araddr  : hb_axi_araddr;
+  assign axi_arlen_o   = mem_sel_holsu ? holsu_axi_arlen   : hb_axi_arlen;
+  assign axi_arsize_o  = mem_sel_holsu ? holsu_axi_arsize  : hb_axi_arsize;
+  assign axi_arburst_o = mem_sel_holsu ? holsu_axi_arburst : hb_axi_arburst;
+  assign axi_arvalid_o = mem_sel_holsu ? holsu_axi_arvalid : hb_axi_arvalid;
+  assign axi_rready_o  = mem_sel_holsu ? holsu_axi_rready  : hb_axi_rready;
+  assign axi_awid_o    = mem_sel_holsu ? holsu_axi_awid    : hb_axi_awid;
+  assign axi_awaddr_o  = mem_sel_holsu ? holsu_axi_awaddr  : hb_axi_awaddr;
+  assign axi_awlen_o   = mem_sel_holsu ? holsu_axi_awlen   : hb_axi_awlen;
+  assign axi_awsize_o  = mem_sel_holsu ? holsu_axi_awsize  : hb_axi_awsize;
+  assign axi_awburst_o = mem_sel_holsu ? holsu_axi_awburst : hb_axi_awburst;
+  assign axi_awvalid_o = mem_sel_holsu ? holsu_axi_awvalid : hb_axi_awvalid;
+  assign axi_wdata_o   = mem_sel_holsu ? holsu_axi_wdata   : hb_axi_wdata;
+  assign axi_wstrb_o   = mem_sel_holsu ? holsu_axi_wstrb   : hb_axi_wstrb;
+  assign axi_wlast_o   = mem_sel_holsu ? holsu_axi_wlast   : hb_axi_wlast;
+  assign axi_wvalid_o  = mem_sel_holsu ? holsu_axi_wvalid  : hb_axi_wvalid;
+  assign axi_bready_o  = mem_sel_holsu ? holsu_axi_bready  : hb_axi_bready;
+
+  // ---------------------------------------------------------------------------
+  // Reserved units: MXU, SFU, DMA, PERM and the unassigned encodings
   //
   // They accept the operation and complete it with a fault, which the sequencer converts
   // into a precise trap. Phase 2 replaces each instance with its unit and nothing else
@@ -321,7 +490,8 @@ module sxrv_core #(
   logic [31:0] null_done [NUM_FU];
 
   for (genvar f = 0; f < NUM_FU; f++) begin : gen_reserved
-    if ((f != int'(sxrv_pkg::FU_VFU)) && (f != int'(sxrv_pkg::FU_HBLSU))) begin : gen_null
+    if ((f != int'(sxrv_pkg::FU_VFU)) && (f != int'(sxrv_pkg::FU_HBLSU)) &&
+        (f != int'(sxrv_pkg::FU_HOLSU))) begin : gen_null
       sxrv_fu_null #(
           .FAULT_ON_USE (1'b1)
       ) u_null (
@@ -341,6 +511,8 @@ module sxrv_core #(
   assign viq_full_o         = viq_full;
   assign perf_fence_stall_o = perf_fence_stall;
   assign perf_elem_o        = vfu_elems;
+  assign perf_compute_o     = vfu_compute;
+  assign perf_stall_o       = vfu_stall;
 
   // The VFU's busy output is a status line only: the queue knows the operation is in
   // flight because the slot is not completed yet, so nothing in the datapath consumes it.

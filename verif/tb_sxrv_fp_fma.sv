@@ -58,8 +58,8 @@
 // its own NaN payload and cannot raise NV, so only the cvfpu path is compared
 // there.  Everything else is checked on both engines.
 //
-// Run: verilator --binary --timing --assert -j 0 -Wno-fatal \
-//        -I<cvfpu>/src/common_cells/include -f rtl/sxrv/cvfpu_filelist.f \
+// Run: make sim-fpu, or by hand: verilator --binary --timing --assert -j 0 -Wno-fatal with
+// -I<cvfpu>/src/common_cells/include and -f rtl/sxrv/cvfpu_filelist.f and
 //        verif/tb_sxrv_fp_fma.sv --top-module tb_sxrv_fp_fma -Mdir build/obj_fp
 
 `ifndef TB_SXRV_FP_FMA_SV

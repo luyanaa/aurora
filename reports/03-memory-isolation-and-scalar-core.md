@@ -22,9 +22,12 @@ The reason is structural: unit-stride access is limited by bytes moved per cycle
 access by round-trip latency per access. One path serving both fails both ways — which is
 exactly where Aurora's "32 elements of data, 16 elements of address" asymmetry came from.
 
-The recommendation: unit stride on the wide path, width matched to the lane width; constant
-stride and indexed on the narrow path with a deeper in-flight queue, following HOLSU's
-Inflight Tracker; the two paths get separate MSHR budgets. T1 keeps only three MSHRs per
+The recommendation: unit stride on the wide path, width matched to the lane width; indexed on
+the narrow path with a deeper in-flight queue, following HOLSU's Inflight Tracker; the two
+paths get separate MSHR budgets. **Constant stride goes with unit stride** — same address
+arithmetic, sequential access, and the RTL settles it (`OP_VLD`/`OP_VST` with a stride field
+in `sxrv_hblsu`); T1 bundles it into HOLSU because its narrow path has nothing better to do,
+which is a fact about T1 and not a principle. T1 keeps only three MSHRs per
 memory bank but records thousands of transaction states per instruction in FIFO order —
 trading instruction-level ordering guarantees for a small MSHR array.
 
@@ -71,7 +74,7 @@ From T1's documentation, the kind of thing you only learn by building it:
 | Path | MMU | Coherence | Why |
 | --- | --- | --- | --- |
 | Unit stride (HBLSU-like) | no per-element MMU; segment/large-page IOMMU plus physically contiguous regions | through the LLC | bandwidth first; a 256 × 64-bit unit-stride access spans 2 KB, so at 4 KB pages it crosses at most two pages, and at 2 MB pages almost never; two TLB lookups (first and last element) validate the whole instruction and handle the crossing split — no port explosion, no loss of isolation |
-| Constant stride and indexed (HOLSU-like) | yes, small L1 vTLB + shared L2 TLB | explicit fences against scalar and HBLSU | latency first; indexed access is unpredictable and needs page protection; mixed use of one array across paths requires a runtime or compiler-inserted writeback/invalidate barrier |
+| Indexed only (HOLSU) — constant stride stays with the unit-stride unit | yes, small L1 vTLB + shared L2 TLB | explicit fences against scalar and HBLSU | latency first; indexed access is unpredictable and needs page protection; mixed use of one array across paths requires a runtime or compiler-inserted writeback/invalidate barrier |
 | Scalar core | full | full | precise exceptions and debug capability |
 
 The cost lands on the software stack and the system boundary: the compiler and runtime must

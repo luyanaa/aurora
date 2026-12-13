@@ -1,0 +1,1198 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// Directed, self-checking testbench for the Phase 2 HOLSU, its L1 vTLB and its AXI4 path.
+//
+// Build and run from the repository root, with the tool in $VERILATOR:
+//   $VERILATOR --binary --timing --assert -j 0 -Wno-fatal +incdir+rtl/sxrv
+//     --top-module tb_sxrv_holsu --Mdir build/obj_holsu -o sim_holsu
+//     rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv
+//     verif/tb_sxrv_holsu.sv
+//   ./build/obj_holsu/sim_holsu
+// The tool name is never the first word of a comment line here: it is read as a
+// meta-comment and turns the next token into a syntax error.
+//
+// Three environments run three different parameterisations, because the three claims the
+// unit makes are independent and want different models behind them:
+//
+//   env0  BYPASS, 4-cycle memory   gather and scatter byte-exact against sxrv_axi_ram,
+//                                  scattered addresses, back-pressure, flush, AXI shape
+//   env1  vTLB, 28-cycle memory,   the merge (one walk for a page, not one per element or
+//         a 12-cycle walker        per lane), the hit path, a walker fault, a stalled
+//                                  walker and the flush of the translations
+//   env2  vTLB, read-only perms    the perms field of a vTLB entry, which is real logic
+//                                  only if something can deny an access
+//
+// The page-table walker is a model, not a page walker: it accepts requests with a small
+// queue (so a second request would be *accepted*, which is what makes the merge count a
+// real check), answers each with a fixed latency, and looks the answer up in a 16-entry
+// table the test fills. Nothing here knows about Sv39 PTEs, because the unit does not.
+//
+// The lane register file is modelled locally (a plain four-lane array) rather than by
+// instantiating sxrv_vrf: this test is about HOLSU's use of the fill and drain ports, and
+// the drain port is a synchronous read with one cycle of latency, which the model
+// reproduces exactly. Everything is driven and sampled at negedges, so no test action
+// races the clock.
+
+// ---------------------------------------------------------------------------
+// One HOLSU + memory model + lane VRF + page-table walker model.
+// ---------------------------------------------------------------------------
+module tb_holsu_env #(
+    parameter int unsigned ENV_ID     = 0,
+    parameter bit          BYPASS     = 1'b1,
+    parameter int unsigned LATENCY    = 4,
+    parameter int unsigned WALK_LAT   = 12,
+    parameter logic [2:0]  WALK_PERMS = 3'b011,
+    parameter int unsigned MEM_BYTES  = 262144
+) (
+    input logic clk_i,
+    input logic rst_ni
+);
+
+  localparam int unsigned LANES      = sxrv_pkg::SIM_LANES;              // 4
+  localparam int unsigned ELEMS      = sxrv_pkg::ELEMS_PER_LANE;         // 32
+  localparam int unsigned VL_ELEMS   = LANES * ELEMS;                    // 128
+  localparam int unsigned VREGS      = sxrv_pkg::VRF_REGS;               // 64
+  localparam int unsigned AXI_DATA_W = 512;
+  localparam int unsigned AXI_ID_W   = 4;
+  localparam int unsigned OUTSTANDING = 4;
+  localparam int unsigned LANE_W     = $clog2(LANES);
+  localparam int unsigned VPN_W      = 52;
+  localparam int unsigned PPN_W      = 44;
+  localparam int unsigned BUDGET     = 40000;
+  localparam int unsigned WF_DEPTH   = 8;
+
+  // Address map. Everything the physical master can reach lives below MEM_BYTES; the
+  // translated tests put the virtual pages 1 MiB up so that an address that skipped
+  // translation would wrap into the poison region instead of quietly working.
+  localparam logic [31:0] BP_G      = 32'h0000_8000;   // bypass gather region, 1 KiB
+  localparam logic [31:0] BP_S      = 32'h0000_9000;   // bypass scatter region, 1 KiB
+  localparam logic [31:0] PH        = 32'h0001_0000;   // where translated pages land
+  localparam logic [31:0] ALIAS     = 32'h0000_0000;   // where an untranslated access goes
+  localparam logic [31:0] VA_BASE   = 32'h0010_0000;   // virtual base of the mapped pages
+  localparam logic [31:0] FAULT_PAGE= 32'h0012_0000;   // virtual page with no translation
+  localparam logic [51:0] VPN_BASE   = 52'h0000_0000_0100;   // VA_BASE >> 12
+  localparam logic [51:0] VPN_FAULT  = 52'h0000_0000_0120;   // FAULT_PAGE >> 12
+  localparam logic [43:0] PPN_BASE   = 44'h0000_0000_0010;   // 0x1_0000 >> 12
+
+  // Register numbers. Physical indices are used directly, all below VREGS.
+  localparam int unsigned AREG_G   = 1;
+  localparam int unsigned DST_G    = 2;
+  localparam int unsigned AREG_S   = 3;
+  localparam int unsigned DREG_S   = 4;
+  localparam int unsigned DECOY    = 5;
+  localparam int unsigned DST_2    = 6;
+  localparam int unsigned DST_3    = 7;
+  localparam logic [63:0] DECOY_PAT = 64'hDEAD_DEAD_DEAD_0000;
+  // A plain unit-stride store word: funct6 = F6_VST, funct3 = 111, opcode 0x27. It decodes
+  // to FU_HBLSU's operation, so dispatching it here is the "wrong unit wired" case.
+  localparam logic [31:0] INSTR_PLAIN_VST = {sxrv_pkg::F6_VST, 1'b0, 5'd0, 5'd0,
+                                             sxrv_pkg::F3_VECTOR, 5'd0, sxrv_pkg::OPC_STORE_FP};
+
+  // 37 is coprime with 128, so g*37 mod 128 is a bijection over the elements: the address
+  // vector covers 1 KiB exactly, but element g+1 is almost never next to element g. This
+  // is the case a unit-stride unit cannot express at all.
+  localparam int unsigned PERM_MUL = 37;
+
+  int unsigned checks;
+  int unsigned errors;
+
+  function automatic int unsigned perm(input int unsigned g);
+    return int'((g * PERM_MUL) % VL_ELEMS);
+  endfunction
+
+  // Value that element g carries in memory: distinct per element and distinct per byte,
+  // so a byte-lane or byte-order error is a mismatch, not a coincidence.
+  function automatic logic [63:0] pat(input int unsigned g);
+    return 64'hB0B0_0000_0000_0000 | (64'(g + 1) * 64'h0000_0000_0001_0101);
+  endfunction
+
+  // The same shape with every bit inverted, used where a test has to tell a write from
+  // "the preload was already there".
+  function automatic logic [63:0] pat2(input int unsigned g);
+    return ~pat(g);
+  endfunction
+
+  // mode 0: bypass gather (non-monotonic)      mode 1: bypass scatter (descending)
+  // mode 2: one 4 KiB virtual page             mode 3: eight virtual pages, 16 elem each
+  // mode 4: the page no translation exists for
+  function automatic logic [31:0] elem_va(input int unsigned mode, input int unsigned g);
+    unique case (mode)
+      0:       return BP_G + 32'(8 * perm(g));
+      1:       return BP_S + 32'(8 * (VL_ELEMS - 1 - perm(g)));
+      2:       return VA_BASE + 32'(8 * perm(g));
+      3:       return VA_BASE + 32'((g / 16) * 4096 + (g % 16) * 8);
+      default: return FAULT_PAGE + 32'(8 * perm(g));
+    endcase
+  endfunction
+
+  // Where those elements really live once translated.
+  function automatic logic [31:0] elem_pa(input int unsigned mode, input int unsigned g);
+    unique case (mode)
+      0:       return elem_va(0, g);
+      1:       return elem_va(1, g);
+      2:       return PH + 32'(8 * perm(g));
+      3:       return PH + 32'((g / 16) * 4096 + (g % 16) * 8);
+      default: return FAULT_PAGE + 32'(8 * perm(g));
+    endcase
+  endfunction
+
+  // ---------------------------------------------------------------------------
+  // DUT and models
+  // ---------------------------------------------------------------------------
+  logic                 disp_valid;
+  logic                 disp_ready;
+  sxrv_pkg::disp_req_t  disp_req;
+  logic                 done_valid;
+  sxrv_pkg::done_t      done;
+  sxrv_pkg::done_t      done_snap;
+  logic                 flush;
+
+  logic [LANES-1:0]                     fill_en;
+  logic [LANES-1:0][$clog2(VREGS)-1:0]  fill_reg;
+  logic [LANES-1:0][$clog2(ELEMS)-1:0]  fill_elem;
+  logic [LANES-1:0][63:0]               fill_data;
+  logic [LANES-1:0]                     fill_ready;
+  logic [LANES-1:0]                     drain_en;
+  logic [LANES-1:0][$clog2(VREGS)-1:0]  drain_reg;
+  logic [LANES-1:0][$clog2(ELEMS)-1:0]  drain_elem;
+  logic [LANES-1:0]                     drain_valid;
+  logic [LANES-1:0][63:0]               drain_data;
+
+  logic [AXI_ID_W-1:0]     arid, awid, rid, bid;
+  logic [31:0]             araddr, awaddr;
+  logic [7:0]              arlen, awlen;
+  logic [2:0]              arsize, awsize;
+  logic [1:0]              arburst, awburst, rresp, bresp;
+  logic                    arvalid, arready, rvalid, rready, rlast;
+  logic [AXI_DATA_W-1:0]   rdata;
+  logic                    awvalid, awready, wvalid, wready, wlast, bvalid, bready;
+  logic [AXI_DATA_W-1:0]   wdata;
+  logic [AXI_DATA_W/8-1:0] wstrb;
+
+  logic              ptw_req_valid;
+  logic [VPN_W-1:0]  ptw_req_vpn;
+  logic              ptw_req_ready;
+  logic              ptw_rsp_valid;
+  logic [PPN_W-1:0]  ptw_rsp_ppn;
+  logic              ptw_rsp_fault;
+
+  sxrv_holsu #(
+      .LANES      (LANES),
+      .ELEMS      (ELEMS),
+      .VRF_REGS   (VREGS),
+      .AXI_DATA_W (AXI_DATA_W),
+      .AXI_ID_W   (AXI_ID_W),
+      .OUTSTANDING(OUTSTANDING),
+      .BYPASS     (BYPASS),
+      .TLB_ENTRIES(16),
+      .WALK_PERMS (WALK_PERMS)
+  ) i_dut (
+      .clk_i          (clk_i),
+      .rst_ni         (rst_ni),
+      .flush_i        (flush),
+      .disp_valid_i   (disp_valid),
+      .disp_ready_o   (disp_ready),
+      .disp_req_i     (disp_req),
+      .done_valid_o   (done_valid),
+      .done_o         (done),
+      .fill_en_o      (fill_en),
+      .fill_reg_o     (fill_reg),
+      .fill_elem_o    (fill_elem),
+      .fill_data_o    (fill_data),
+      .fill_ready_i   (fill_ready),
+      .drain_en_o     (drain_en),
+      .drain_reg_o    (drain_reg),
+      .drain_elem_o   (drain_elem),
+      .drain_valid_o  (drain_valid),
+      .drain_data_i   (drain_data),
+      .ptw_req_valid_o(ptw_req_valid),
+      .ptw_req_vpn_o  (ptw_req_vpn),
+      .ptw_req_ready_i(ptw_req_ready),
+      .ptw_rsp_valid_i(ptw_rsp_valid),
+      .ptw_rsp_ppn_i  (ptw_rsp_ppn),
+      .ptw_rsp_fault_i(ptw_rsp_fault),
+      .axi_arid_o     (arid),
+      .axi_araddr_o   (araddr),
+      .axi_arlen_o    (arlen),
+      .axi_arsize_o   (arsize),
+      .axi_arburst_o  (arburst),
+      .axi_arvalid_o  (arvalid),
+      .axi_arready_i  (arready),
+      .axi_rid_i      (rid),
+      .axi_rdata_i    (rdata),
+      .axi_rresp_i    (rresp),
+      .axi_rlast_i    (rlast),
+      .axi_rvalid_i   (rvalid),
+      .axi_rready_o   (rready),
+      .axi_awid_o     (awid),
+      .axi_awaddr_o   (awaddr),
+      .axi_awlen_o    (awlen),
+      .axi_awsize_o   (awsize),
+      .axi_awburst_o  (awburst),
+      .axi_awvalid_o  (awvalid),
+      .axi_awready_i  (awready),
+      .axi_wdata_o    (wdata),
+      .axi_wstrb_o    (wstrb),
+      .axi_wlast_o    (wlast),
+      .axi_wvalid_o   (wvalid),
+      .axi_wready_i   (wready),
+      .axi_bid_i      (bid),
+      .axi_bresp_i    (bresp),
+      .axi_bvalid_i   (bvalid),
+      .axi_bready_o   (bready)
+  );
+
+  logic        ram_tb_we;
+  logic [31:0] ram_tb_addr;
+  logic [7:0]  ram_tb_data;
+  logic [7:0]  ram_tb_rdata;
+
+  sxrv_axi_ram #(
+      .DATA_W   (AXI_DATA_W),
+      .ID_W     (AXI_ID_W),
+      .LATENCY  (LATENCY),
+      .MEM_BYTES(MEM_BYTES),
+      .ADDR_W   (32)
+  ) i_ram (
+      .clk_i    (clk_i),
+      .rst_ni   (rst_ni),
+      .arid_i   (arid),
+      .araddr_i (araddr),
+      .arlen_i  (arlen),
+      .arsize_i (arsize),
+      .arburst_i(arburst),
+      .arvalid_i(arvalid),
+      .arready_o(arready),
+      .rid_o    (rid),
+      .rdata_o  (rdata),
+      .rresp_o  (rresp),
+      .rlast_o  (rlast),
+      .rvalid_o (rvalid),
+      .rready_i (rready),
+      .awid_i   (awid),
+      .awaddr_i (awaddr),
+      .awlen_i  (awlen),
+      .awsize_i (awsize),
+      .awburst_i(awburst),
+      .awvalid_i(awvalid),
+      .awready_o(awready),
+      .wdata_i  (wdata),
+      .wstrb_i  (wstrb),
+      .wlast_i  (wlast),
+      .wvalid_i (wvalid),
+      .wready_o (wready),
+      .bid_o    (bid),
+      .bresp_o  (bresp),
+      .bvalid_o (bvalid),
+      .bready_i (bready),
+      .tb_we_i  (ram_tb_we),
+      .tb_addr_i(ram_tb_addr),
+      .tb_data_i(ram_tb_data),
+      .tb_rdata_o(ram_tb_rdata)
+  );
+
+  // ---------------------------------------------------------------------------
+  // Local lane register file: fill is the second write port, drain is the synchronous
+  // read port whose data arrives one cycle after the address, exactly as sxrv_vrf
+  // behaves. Allocated fills are also histogrammed, so a lost or repeated element is
+  // visible even when the final data happens to match.
+  // ---------------------------------------------------------------------------
+  logic [63:0] vrf_mem [LANES][VREGS][ELEMS];
+  int unsigned fill_hits [LANES][ELEMS];
+
+  always_ff @(posedge clk_i) begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      if (fill_en[l] && fill_ready[l]) begin
+        vrf_mem[l][fill_reg[l]][fill_elem[l]] <= fill_data[l];
+        fill_hits[l][fill_elem[l]]            <= fill_hits[l][fill_elem[l]] + 1;
+      end
+    end
+  end
+
+  always_ff @(posedge clk_i) begin
+    for (int unsigned l = 0; l < LANES; l++)
+      drain_data[l] <= drain_en[l] ? vrf_mem[l][drain_reg[l]][drain_elem[l]] : '0;
+  end
+
+  // ---------------------------------------------------------------------------
+  // Page-table walker model: a request queue, a fixed latency per page, and a 16-entry
+  // table. The queue is the point - a second request would be *accepted* here, so "one
+  // page walk per page" is a property of the unit and not of this model.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned PT_N = 16;
+
+  logic [VPN_W-1:0]  pt_vpn [PT_N];
+  logic [PPN_W-1:0]  pt_ppn [PT_N];
+  logic              pt_fault [PT_N];
+  logic              pt_valid [PT_N];
+
+  logic              ptw_stall;        // test-controlled back-pressure on the request port
+  logic [VPN_W-1:0]  wf_vpn [WF_DEPTH];
+  int unsigned       wf_tmr [WF_DEPTH];
+  int unsigned       wf_rd, wf_wr, wf_n;
+
+  int unsigned       ptw_requests;     // accepted request handshakes
+  int unsigned       ptw_responses;
+  int unsigned       ptw_bad_req;      // request withdrawn or changed before ready
+  int unsigned       ptw_multi;        // more than one walk outstanding
+  logic [VPN_W-1:0]  ptw_log [256];    // accepted VPNs, for the page checks
+  int unsigned       ptw_log_n;
+
+  function automatic logic [PPN_W-1:0] pt_lookup_ppn(input logic [VPN_W-1:0] vpn);
+    for (int unsigned i = 0; i < PT_N; i++)
+      if (pt_valid[i] && (pt_vpn[i] == vpn)) return pt_ppn[i];
+    return '0;
+  endfunction
+
+  function automatic logic pt_lookup_fault(input logic [VPN_W-1:0] vpn);
+    for (int unsigned i = 0; i < PT_N; i++)
+      if (pt_valid[i] && (pt_vpn[i] == vpn)) return pt_fault[i];
+    return 1'b1;                       // no entry: the walker reports a fault
+  endfunction
+
+  // In bypass mode nothing is attached to the walker port at all: ready is tied low and
+  // no response ever arrives, which is the state a Phase 1 core will wire it in.
+  generate
+    if (BYPASS) begin : gen_no_walker
+      assign ptw_req_ready = 1'b0;
+      assign ptw_rsp_valid = 1'b0;
+      assign ptw_rsp_ppn   = '0;
+      assign ptw_rsp_fault = 1'b0;
+    end else begin : gen_walker
+      assign ptw_req_ready = !ptw_stall && (wf_n != WF_DEPTH);
+      assign ptw_rsp_valid = (wf_n != 0) && (wf_tmr[wf_rd] == 1);
+      assign ptw_rsp_ppn   = pt_lookup_ppn(wf_vpn[wf_rd]);
+      assign ptw_rsp_fault = pt_lookup_fault(wf_vpn[wf_rd]);
+    end
+  endgenerate
+
+  logic ptw_push, ptw_pop;
+  assign ptw_push = ptw_req_valid && ptw_req_ready;
+  assign ptw_pop  = ptw_rsp_valid;
+
+  // The queue only exists in the translated environments; the counters below stay zero in
+  // bypass mode, which is what the "no walker" check reads.
+  logic ptw_walk_en;
+  assign ptw_walk_en = !BYPASS;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      wf_n      <= 0;
+      wf_rd     <= 0;
+      wf_wr     <= 0;
+      ptw_requests  <= 0;
+      ptw_responses <= 0;
+      ptw_bad_req   <= 0;
+      ptw_multi     <= 0;
+      ptw_log_n     <= 0;
+    end else begin
+      if (ptw_push) begin
+        wf_vpn[wf_wr] <= ptw_req_vpn;
+        wf_tmr[wf_wr] <= WALK_LAT;
+        wf_wr         <= (wf_wr + 1) % WF_DEPTH;
+        ptw_requests  <= ptw_requests + 1;
+        if (ptw_log_n < 256) begin
+          ptw_log[ptw_log_n] <= ptw_req_vpn;
+          ptw_log_n          <= ptw_log_n + 1;
+        end
+      end
+      if (wf_n != 0) begin
+        if (wf_tmr[wf_rd] > 1) wf_tmr[wf_rd] <= wf_tmr[wf_rd] - 1;
+        else                   wf_rd <= (wf_rd + 1) % WF_DEPTH;
+      end
+      wf_n          <= wf_n + (ptw_walk_en ? int'(ptw_push) - int'(ptw_pop) : 0);
+      ptw_responses <= ptw_responses + int'(ptw_pop);
+      // One walk at a time is a property of the unit, not of this model: the model would
+      // accept a second request in the same cycle the first one arrives.
+      if (ptw_push && ((wf_n - int'(ptw_pop)) != 0)) ptw_multi <= ptw_multi + 1;
+    end
+  end
+
+  logic        ptw_wait_q;
+  logic [VPN_W-1:0] ptw_wait_vpn;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ptw_wait_q   <= 1'b0;
+      ptw_wait_vpn <= '0;
+    end else begin
+      ptw_wait_q <= ptw_req_valid && !ptw_req_ready;
+      if (ptw_req_valid && !ptw_req_ready) ptw_wait_vpn <= ptw_req_vpn;
+      if (ptw_wait_q && (!ptw_req_valid || (ptw_req_vpn != ptw_wait_vpn)))
+        ptw_bad_req <= ptw_bad_req + 1;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Memory preload and inspection through the model's testbench port
+  // ---------------------------------------------------------------------------
+  initial begin
+    ram_tb_we   = 1'b0;
+    ram_tb_addr = '0;
+    ram_tb_data = '0;
+  end
+
+  // One 64-bit word, one byte per cycle, through the byte-addressed preload port.
+  task automatic tb_wr64(input logic [31:0] addr, input logic [63:0] data);
+    for (int unsigned k = 0; k < 8; k++) begin
+      @(negedge clk_i);
+      ram_tb_we   = 1'b1;
+      ram_tb_addr = addr + 32'(k);
+      ram_tb_data = data[k*8 +: 8];
+    end
+    @(negedge clk_i);
+    ram_tb_we = 1'b0;
+  endtask
+
+  task automatic tb_rd64(input logic [31:0] addr, output logic [63:0] data);
+    for (int unsigned k = 0; k < 8; k++) begin
+      ram_tb_addr = addr + 32'(k);
+      #1;
+      data[k*8 +: 8] = ram_tb_rdata;
+    end
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+  task automatic check(input string name, input bit cond);
+    checks = checks + 1;
+    if (cond) begin
+      $display("PASS [env%0d] %s", ENV_ID, name);
+    end else begin
+      errors = errors + 1;
+      $display("FAIL [env%0d] %s", ENV_ID, name);
+    end
+  endtask
+
+  task automatic clear_hits();
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) fill_hits[l][e] = 0;
+  endtask
+
+  task automatic hit_stats(output int unsigned dups, output int unsigned total);
+    dups  = 0;
+    total = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        if (fill_hits[l][e] > 1) dups = dups + 1;
+        total = total + fill_hits[l][e];
+      end
+  endtask
+
+  task automatic fill_vreg(input int unsigned regid, input logic [63:0] value);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) vrf_mem[l][regid][e] = value;
+  endtask
+
+  // mode picks the address pattern; the vector is installed in one lane register.
+  task automatic build_addr_vec(input int unsigned regid, input int unsigned mode);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++)
+        vrf_mem[l][regid][e] = {32'h0, elem_va(mode, l * ELEMS + e)};
+  endtask
+
+  task automatic build_data_vec(input int unsigned regid, input bit inverted);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++)
+        vrf_mem[l][regid][e] = inverted ? pat2(l * ELEMS + e) : pat(l * ELEMS + e);
+  endtask
+
+  task automatic cmp_vreg(input int unsigned regid, input bit inverted,
+                          output int unsigned bad, output int unsigned checked);
+    bad     = 0;
+    checked = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        logic [63:0] exp;
+        exp     = inverted ? pat2(l * ELEMS + e) : pat(l * ELEMS + e);
+        checked = checked + 1;
+        if (vrf_mem[l][regid][e] !== exp) begin
+          bad = bad + 1;
+          if (bad < 4)
+            $display("FAIL [env%0d] reg %0d lane %0d elem %0d: got %h expected %h", ENV_ID,
+                     regid, l, e, vrf_mem[l][regid][e], exp);
+        end
+      end
+  endtask
+
+  task automatic cmp_mem(input int unsigned mode, input bit inverted,
+                         output int unsigned bad, output int unsigned checked);
+    logic [63:0] got, exp;
+    bad     = 0;
+    checked = 0;
+    for (int unsigned g = 0; g < VL_ELEMS; g++) begin
+      tb_rd64(elem_pa(mode, g), got);
+      exp     = inverted ? pat2(g) : pat(g);
+      checked = checked + 1;
+      if (got !== exp) begin
+        bad = bad + 1;
+        if (bad < 4)
+          $display("FAIL [env%0d] mem[%h]: got %h expected %h", ENV_ID, elem_pa(mode, g),
+                   got, exp);
+      end
+    end
+  endtask
+
+  // Two properties of the *test data*, checked rather than assumed: the address vector is
+  // a permutation (so "byte-exact for 128 elements" covers 1 KiB exactly) and it is not
+  // monotonic (so the access pattern really is the one the HBLSU cannot express).
+  function automatic bit addrs_distinct(input int unsigned mode);
+    for (int unsigned i = 0; i < VL_ELEMS; i++)
+      for (int unsigned j = i + 1; j < VL_ELEMS; j++)
+        if (elem_va(mode, i) == elem_va(mode, j)) return 1'b0;
+    return 1'b1;
+  endfunction
+
+  function automatic int unsigned descents(input int unsigned mode);
+    int unsigned n;
+    n = 0;
+    for (int unsigned g = 1; g < VL_ELEMS; g++)
+      if (elem_va(mode, g) < elem_va(mode, g - 1)) n = n + 1;
+    return n;
+  endfunction
+
+  // ---------------------------------------------------------------------------
+  // Dispatch, completion and the quiet-window check
+  // ---------------------------------------------------------------------------
+  int unsigned req_gen;         // incarnation tag, echoed by the DUT
+  int unsigned n_gathers;
+  int unsigned n_scatters;
+
+  function automatic logic [31:0] enc_indexed(input logic [6:0] opc, input logic [4:0] vd,
+                                              input logic [4:0] vs1, input logic [4:0] vs2);
+    return {sxrv_pkg::F6_VGATHER, 1'b0, vs2, vs1, sxrv_pkg::F3_VECTOR, vd, opc};
+  endfunction
+
+  task automatic clear_req();
+    disp_req = '0;
+  endtask
+
+  task automatic drive_gather(input int unsigned dst, input int unsigned areg,
+                              input logic [6:0] opc, input logic [3:0] idx);
+    @(negedge clk_i);
+    clear_req();
+    // vs2 (bits 24:20) carries the offset vector, vd the destination.
+    disp_req.instr  = enc_indexed(opc, 5'(dst), 5'd0, 5'(areg));
+    disp_req.op     = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu     = sxrv_pkg::FU_HOLSU;
+    disp_req.pr_src1 = 8'(DECOY);         // a gather must not read vs1
+    disp_req.pr_src2 = 8'(areg);
+    disp_req.pr_dst  = 8'(dst);
+    disp_req.idx     = idx;
+    disp_req.gen     = 4'(req_gen);
+    disp_req.vl      = 64'(VL_ELEMS);
+    disp_valid       = 1'b1;
+  endtask
+
+  task automatic drive_scatter(input int unsigned areg, input int unsigned dreg,
+                               input int unsigned dst_field, input logic [3:0] idx);
+    @(negedge clk_i);
+    clear_req();
+    // An S-type vector store puts the data register in bits 24:20 (vs3) and the offset
+    // vector in bits 19:15 (vs2); bits 11:7 are unused for a store.
+    disp_req.instr  = enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(dst_field), 5'(areg), 5'(dreg));
+    disp_req.op     = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu     = sxrv_pkg::FU_HOLSU;
+    disp_req.pr_src1 = 8'(areg);
+    disp_req.pr_src2 = 8'(dreg);
+    disp_req.pr_dst  = 8'(dst_field);      // a store allocates no destination: ignored
+    disp_req.idx     = idx;
+    disp_req.gen     = 4'(req_gen);
+    disp_req.vl      = 64'(VL_ELEMS);
+    disp_valid       = 1'b1;
+  endtask
+
+  task automatic drive_raw(input logic [31:0] instr, input int unsigned pr1,
+                           input int unsigned pr2, input int unsigned prd,
+                           input logic [3:0] idx);
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr   = instr;
+    disp_req.op      = sxrv_pkg::sxrv_decode(instr).op;
+    disp_req.fu      = sxrv_pkg::FU_HOLSU;
+    disp_req.pr_src1 = 8'(pr1);
+    disp_req.pr_src2 = 8'(pr2);
+    disp_req.pr_dst  = 8'(prd);
+    disp_req.idx     = idx;
+    disp_req.gen     = 4'(req_gen);
+    disp_req.vl      = 64'(VL_ELEMS);
+    disp_valid       = 1'b1;
+  endtask
+
+  task automatic wait_accept(output bit ok);
+    int unsigned n;
+    ok = 1'b0;
+    for (n = 0; n < BUDGET; n = n + 1) begin
+      if (disp_ready) begin
+        ok = 1'b1;
+        break;
+      end
+      @(negedge clk_i);
+    end
+    if (!ok) $display("FAIL [env%0d] dispatch was never accepted", ENV_ID);
+    @(negedge clk_i);                      // the handshake happened at this posedge
+    disp_valid = 1'b0;
+  endtask
+
+  task automatic wait_done(input logic [3:0] exp_idx, output bit ok);
+    int unsigned n;
+    ok = 1'b0;
+    for (n = 0; n < BUDGET; n = n + 1) begin
+      if (done_valid) begin
+        done_snap = done;
+        ok        = (done.idx == exp_idx) && (done.gen == 4'(req_gen));
+        if (!ok)
+          $display("FAIL [env%0d] completion mismatch: idx=%0d gen=%0d fault=%0b", ENV_ID,
+                   done.idx, done.gen, done.fault);
+        break;
+      end
+      @(negedge clk_i);
+    end
+    if (n == BUDGET) $display("FAIL [env%0d] no completion within %0d cycles", ENV_ID, BUDGET);
+  endtask
+
+  task automatic expect_quiet(input int unsigned ncycles, output bit quiet);
+    quiet = 1'b1;
+    repeat (ncycles) begin
+      @(negedge clk_i);
+      if (done_valid) quiet = 1'b0;
+    end
+  endtask
+
+  // One operation end to end: dispatch, accept, completion, then prove the unit stays
+  // quiet (exactly one completion per dispatch).
+  task automatic run_op(input logic [31:0] instr, input int unsigned pr1, input int unsigned pr2,
+                        input int unsigned prd, input bit is_store, input logic [3:0] idx,
+                        output bit ok);
+    bit acc, quiet;
+    @(negedge clk_i);
+    drive_raw(instr, pr1, pr2, prd, idx);
+    wait_accept(acc);
+    wait_done(idx, ok);
+    ok = ok && acc;
+    expect_quiet(3, quiet);
+    ok = ok && quiet;
+    if (is_store) n_scatters = n_scatters + 1;
+    else          n_gathers  = n_gathers + 1;
+    req_gen = req_gen + 1;
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // AXI monitor: the shape of every transaction, and the per-lane outstanding count
+  // ---------------------------------------------------------------------------
+  int unsigned mon_ar_cnt, mon_aw_cnt, mon_r_cnt, mon_w_cnt, mon_b_cnt;
+  int unsigned mon_ar_bad, mon_aw_bad, mon_r_bad, mon_w_bad, mon_b_bad;
+  int unsigned mon_owes_r [LANES];
+  int unsigned mon_owes_b [LANES];
+  int unsigned mon_max_out [LANES];
+
+  always @(negedge clk_i) begin
+    if (!rst_ni) begin
+      mon_ar_cnt <= 0;
+      mon_aw_cnt <= 0;
+      mon_r_cnt  <= 0;
+      mon_w_cnt  <= 0;
+      mon_b_cnt  <= 0;
+      mon_ar_bad <= 0;
+      mon_aw_bad <= 0;
+      mon_r_bad  <= 0;
+      mon_w_bad  <= 0;
+      mon_b_bad  <= 0;
+      for (int unsigned l = 0; l < LANES; l++) begin
+        mon_owes_r[l]  <= 0;
+        mon_owes_b[l]  <= 0;
+        mon_max_out[l] <= 0;
+      end
+    end else begin
+      if (arvalid && arready) begin
+        mon_ar_cnt <= mon_ar_cnt + 1;
+        if ((arlen != 8'd0) || (arsize != 3'd3) || (arburst != 2'b01)) mon_ar_bad <= mon_ar_bad + 1;
+        mon_owes_r[arid[LANE_W-1:0]] <= mon_owes_r[arid[LANE_W-1:0]] + 1;
+        if ((mon_owes_r[arid[LANE_W-1:0]] + 1) > mon_max_out[arid[LANE_W-1:0]])
+          mon_max_out[arid[LANE_W-1:0]] <= mon_owes_r[arid[LANE_W-1:0]] + 1;
+        if ((mon_owes_r[arid[LANE_W-1:0]] + 1) > OUTSTANDING) mon_ar_bad <= mon_ar_bad + 1;
+      end
+      if (rvalid && rready) begin
+        mon_r_cnt <= mon_r_cnt + 1;
+        if (mon_owes_r[rid[LANE_W-1:0]] == 0) begin
+          mon_r_bad <= mon_r_bad + 1;
+        end else begin
+          mon_owes_r[rid[LANE_W-1:0]] <= mon_owes_r[rid[LANE_W-1:0]] - 1;
+          if (rlast !== 1'b1) mon_r_bad <= mon_r_bad + 1;
+        end
+      end
+      if (awvalid && awready) begin
+        mon_aw_cnt <= mon_aw_cnt + 1;
+        if ((awlen != 8'd0) || (awsize != 3'd3) || (awburst != 2'b01)) mon_aw_bad <= mon_aw_bad + 1;
+        mon_owes_b[awid[LANE_W-1:0]] <= mon_owes_b[awid[LANE_W-1:0]] + 1;
+      end
+      if (wvalid && wready) begin
+        mon_w_cnt <= mon_w_cnt + 1;
+        if ((wstrb != {{(AXI_DATA_W/8-8){1'b0}}, 8'hFF}) || (wlast !== 1'b1))
+          mon_w_bad <= mon_w_bad + 1;
+      end
+      if (bvalid && bready) begin
+        mon_b_cnt <= mon_b_cnt + 1;
+        if (mon_owes_b[bid[LANE_W-1:0]] == 0) mon_b_bad <= mon_b_bad + 1;
+        else mon_owes_b[bid[LANE_W-1:0]] <= mon_owes_b[bid[LANE_W-1:0]] - 1;
+      end
+    end
+  end
+
+  function automatic int unsigned max_outstanding();
+    int unsigned m;
+    m = 0;
+    for (int unsigned l = 0; l < LANES; l++) if (mon_max_out[l] > m) m = mon_max_out[l];
+    return m;
+  endfunction
+
+  // ---------------------------------------------------------------------------
+  // Setup
+  // ---------------------------------------------------------------------------
+  task automatic init();
+    fill_ready = '1;
+    disp_valid = 1'b0;
+    flush      = 1'b0;
+    ptw_stall  = 1'b0;
+    req_gen    = 0;
+    n_gathers  = 0;
+    n_scatters = 0;
+    done_snap  = '0;
+    clear_req();
+    for (int unsigned i = 0; i < PT_N; i++) begin
+      pt_valid[i] = 1'b0;
+      pt_vpn[i]   = '0;
+      pt_ppn[i]   = '0;
+      pt_fault[i] = 1'b0;
+    end
+    // Eight translated pages, plus one that the walker refuses. The mapping is not the
+    // identity: a unit that skipped translation would read the alias region instead.
+    for (int unsigned i = 0; i < 8; i++) begin
+      pt_valid[i]  = 1'b1;
+      pt_vpn[i]    = VPN_BASE + 52'(i);
+      pt_ppn[i]    = PPN_BASE + 44'(i);
+      pt_fault[i]  = 1'b0;
+    end
+    pt_valid[8] = 1'b1;
+    pt_vpn[8]   = VPN_FAULT;
+    pt_ppn[8]   = '0;
+    pt_fault[8] = 1'b1;
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Environment 0: bypass mode, gather and scatter byte-exact, no walker in the way
+  // ---------------------------------------------------------------------------
+  task automatic run_bypass();
+    bit ok, quiet;
+    int unsigned bad, checked, dups, total;
+    logic [63:0] decoy_before;
+    int unsigned ar_base, aw_base;
+
+    init();
+
+    check("the gather address vector is a permutation of 128 distinct slots",
+          addrs_distinct(0) && addrs_distinct(1));
+    // 36 of the 127 steps go backwards; a unit-stride unit cannot express this at all.
+    check("the gather address vector is non-monotonic (the case the HBLSU cannot express)",
+          descents(0) > 32);
+
+    // ---- a gather of 128 non-monotonic addresses
+    build_addr_vec(AREG_G, 0);
+    for (int unsigned g = 0; g < VL_ELEMS; g++) tb_wr64(elem_pa(0, g), pat(g));
+    fill_vreg(DST_G, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    ar_base = mon_ar_cnt;
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_G), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_G,
+           1'b0, 4'd0, ok);
+    check("gather of 128 scattered elements completes once (idx and gen echoed, no fault)",
+          ok && !done_snap.fault);
+    cmp_vreg(DST_G, 1'b0, bad, checked);
+    check("gather result is byte-exact for all 128 elements", (bad == 0) && (checked == VL_ELEMS));
+    hit_stats(dups, total);
+    check("gather filled every element exactly once", (dups == 0) && (total == VL_ELEMS));
+
+    // The same gather dispatched from the RVV indexed-load opcode instead of the OP-V
+    // form: both are gathers, and sxrv_decode maps them to different ops.
+    fill_vreg(DST_2, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    run_op(enc_indexed(sxrv_pkg::OPC_LOAD_FP, 5'(DST_2), 5'd0, 5'(AREG_G)), DECOY, AREG_G,
+           DST_2, 1'b0, 4'd1, ok);
+    cmp_vreg(DST_2, 1'b0, bad, checked);
+    check("a gather from the 0x07 opcode form matches the OP-V form byte for byte",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+
+    // ---- a scatter of 128 descending addresses
+    build_addr_vec(AREG_S, 1);
+    build_data_vec(DREG_S, 1'b0);
+    for (int unsigned g = 0; g < VL_ELEMS; g++)
+      tb_wr64(elem_pa(1, g), 64'hCCCC_CCCC_CCCC_CCCC);
+    fill_vreg(DECOY, DECOY_PAT);
+    decoy_before = vrf_mem[0][DECOY][0];
+    aw_base = mon_aw_cnt;
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_S), 5'(DREG_S)), AREG_S,
+           DREG_S, DECOY, 1'b1, 4'd2, ok);
+    check("scatter of 128 descending elements completes once", ok && !done_snap.fault);
+    cmp_mem(1, 1'b0, bad, checked);
+    check("scatter is byte-exact in memory: element g lands at its own address",
+          (bad == 0) && (checked == VL_ELEMS));
+    check("a scatter writes no vector register (pr_dst is ignored)",
+          (vrf_mem[0][DECOY][0] === decoy_before) &&
+          (vrf_mem[LANES-1][DECOY][ELEMS-1] === DECOY_PAT));
+
+    // ---- read back what the scatter wrote
+    fill_vreg(DST_3, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_3), 5'd0, 5'(AREG_S)), DECOY, AREG_S, DST_3,
+           1'b0, 4'd3, ok);
+    cmp_vreg(DST_3, 1'b0, bad, checked);
+    check("gather of the region the scatter wrote returns the same bytes (round trip)",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+
+    // ---- the AXI shape the unit promised
+    check("every AR is a one-beat, 8-byte, INCR transaction",
+          (mon_ar_bad == 0) && (mon_ar_cnt - ar_base == VL_ELEMS + VL_ELEMS + VL_ELEMS));
+    check("every R beat closes an open transaction and carries RLAST", mon_r_bad == 0);
+    check("every W beat is a byte-lane-0 transfer with WLAST",
+          (mon_w_bad == 0) && (mon_w_cnt - aw_base == VL_ELEMS));
+    check("every B closes an AW whose beats were accepted", mon_b_bad == 0);
+    check("one AXI transaction per element, for every operation",
+          (mon_ar_cnt == n_gathers * VL_ELEMS) && (mon_aw_cnt == n_scatters * VL_ELEMS));
+    // sxrv_axi_ram accepts one transaction at a time, so the per-lane counter can never
+    // climb past one here; what this check can and does prove is that the bound is never
+    // exceeded and that the credit gate does not lose an element (the transaction counts
+    // above are exact).
+    check("per-lane outstanding never exceeds the bound of 4",
+          max_outstanding() <= OUTSTANDING);
+    check("bypass mode never asks for a page walk", ptw_requests == 0);
+
+    // ---- one lane's fill port held off: nothing may be lost or duplicated
+    fill_vreg(DST_G, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    @(negedge clk_i);
+    fill_ready[2] = 1'b0;
+    drive_gather(DST_G, AREG_G, sxrv_pkg::OPC_OP_V, 4'd4);
+    begin : bp
+      bit acc;
+      wait_accept(acc);
+      fork
+        begin
+          repeat (40) @(negedge clk_i);
+          fill_ready[2] = 1'b1;
+        end
+        begin
+          wait_done(4'd4, ok);
+        end
+      join
+      fill_ready = '1;
+      req_gen    = req_gen + 1;
+      n_gathers  = n_gathers + 1;
+      expect_quiet(3, quiet);
+      cmp_vreg(DST_G, 1'b0, bad, checked);
+      hit_stats(dups, total);
+      check("back-pressure on one lane's fill port loses and duplicates nothing",
+            acc && ok && !done_snap.fault && (bad == 0) && (dups == 0) && (total == VL_ELEMS));
+    end
+
+    // ---- flush in the middle of a gather
+    @(negedge clk_i);
+    drive_gather(DST_2, AREG_G, sxrv_pkg::OPC_OP_V, 4'd5);
+    begin : fl
+      bit acc, idle;
+      wait_accept(acc);
+      repeat (6) @(negedge clk_i);
+      flush = 1'b1;
+      @(negedge clk_i);
+      flush = 1'b0;
+      req_gen = req_gen + 1;
+      expect_quiet(120, quiet);
+      idle = disp_ready;
+      check("flush during a gather produces no completion", quiet && acc);
+      check("flush leaves the unit idle (disp_ready high)", idle);
+    end
+    fill_vreg(DST_2, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_2), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_2,
+           1'b0, 4'd6, ok);
+    cmp_vreg(DST_2, 1'b0, bad, checked);
+    check("the next gather after a flush completes byte-exact", ok && (bad == 0) &&
+          (checked == VL_ELEMS));
+
+    // ---- a dispatch that is not an indexed access faults instead of hanging
+    run_op(INSTR_PLAIN_VST, AREG_G, DREG_S, DST_G, 1'b1, 4'd7, ok);
+    check("a unit-stride store word dispatched here completes with fault=1",
+          ok && done_snap.fault);
+    check("that fault carries the instruction word in tval",
+          done_snap.tval == {32'h0, INSTR_PLAIN_VST});
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Environment 1: the vTLB, the merge, the hit path, a walker fault and the flush
+  // ---------------------------------------------------------------------------
+  task automatic run_tlb();
+    bit ok, quiet;
+    int unsigned bad, checked, dups, total;
+    int unsigned n0, i;
+    bit all_one_page, all_mapped;
+
+    init();
+
+    for (int unsigned w = 0; w < 16; w++) tb_wr64(ALIAS + 32'(8 * w), 64'hEEEE_EEEE_EEEE_EEEE);
+
+    // ---- 128 elements inside one 4 KiB page: exactly one page walk
+    build_addr_vec(AREG_G, 2);
+    for (int unsigned g = 0; g < VL_ELEMS; g++) tb_wr64(elem_pa(2, g), pat(g));
+    fill_vreg(DST_G, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    n0 = ptw_requests;
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_G), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_G,
+           1'b0, 4'd0, ok);
+    check("translated gather of 128 elements completes once", ok && !done_snap.fault);
+    check($sformatf("128 elements of one page merge into exactly ONE page-table request (saw %0d)",
+                    ptw_requests - n0), (ptw_requests - n0) == 1);
+    all_one_page = 1'b1;
+    for (i = n0; i < ptw_requests; i++) if (ptw_log[i] != VPN_BASE) all_one_page = 1'b0;
+    check("that single request named the page of the elements", all_one_page);
+    cmp_vreg(DST_G, 1'b0, bad, checked);
+    check("the walk's PPN is applied: the data came from the translated page",
+          (bad == 0) && (checked == VL_ELEMS));
+    begin : alias_chk
+      logic [63:0] got;
+      bit intact;
+      intact = 1'b1;
+      for (int unsigned w = 0; w < 16; w++) begin
+        tb_rd64(ALIAS + 32'(8 * w), got);
+        if (got !== 64'hEEEE_EEEE_EEEE_EEEE) intact = 1'b0;
+      end
+      check("the address the walk replaced still holds poison (translation, not aliasing)",
+            intact);
+    end
+
+    // ---- a warm vTLB must not re-request the walk
+    fill_vreg(DST_2, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    n0 = ptw_requests;
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_2), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_2,
+           1'b0, 4'd1, ok);
+    cmp_vreg(DST_2, 1'b0, bad, checked);
+    check("a vTLB hit re-requests no walk and returns the same data",
+          ok && (ptw_requests == n0) && (bad == 0) && (checked == VL_ELEMS));
+
+    // ---- eight pages, 16 elements each: one walk per page. The translations are dropped
+    // first so that the count below is the eight pages and nothing from the tests above.
+    @(negedge clk_i);
+    flush = 1'b1;
+    @(negedge clk_i);
+    flush = 1'b0;
+    build_addr_vec(AREG_S, 3);
+    build_data_vec(DREG_S, 1'b1);                       // write pat2 over the preloaded pat
+    for (int unsigned g = 0; g < VL_ELEMS; g++) tb_wr64(elem_pa(3, g), pat(g));
+    n0 = ptw_requests;
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_S), 5'(DREG_S)), AREG_S,
+           DREG_S, DECOY, 1'b1, 4'd2, ok);
+    check("translated scatter of 128 elements completes once", ok && !done_snap.fault);
+    check($sformatf("128 elements over eight pages issue exactly eight page-table requests (saw %0d)",
+                    ptw_requests - n0), (ptw_requests - n0) == 8);
+    all_mapped = 1'b1;
+    for (int unsigned page = 0; page < 8; page++) begin
+      automatic int unsigned hits_for_page = 0;
+      for (i = n0; i < ptw_requests; i++)
+        if (ptw_log[i] == (VPN_BASE + 52'(page))) hits_for_page = hits_for_page + 1;
+      if (hits_for_page != 1) all_mapped = 1'b0;
+    end
+    check("every one of the eight pages was requested exactly once", all_mapped);
+    cmp_mem(3, 1'b1, bad, checked);
+    check("translated scatter wrote the physical pages byte-exact",
+          (bad == 0) && (checked == VL_ELEMS));
+    begin : alias_post
+      logic [63:0] got;
+      bit intact;
+      intact = 1'b1;
+      for (int unsigned w = 0; w < 16; w++) begin
+        tb_rd64(ALIAS + 32'(8 * w), got);
+        if (got !== 64'hEEEE_EEEE_EEEE_EEEE) intact = 1'b0;
+      end
+      check("the untranslated alias is still poison after a translated scatter", intact);
+    end
+
+    // ---- a walker fault aborts the operation with the faulting virtual address in tval
+    build_addr_vec(AREG_G, 4);
+    n0 = ptw_requests;
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_3), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_3,
+           1'b0, 4'd3, ok);
+    check("a walker fault completes the operation with fault=1", ok && done_snap.fault);
+    check("the fault reports the faulting virtual byte address in tval",
+          done_snap.tval == {32'h0, elem_va(4, 0)});
+    check($sformatf("a faulting page issues exactly one request, not one per element (saw %0d)",
+                    ptw_requests - n0), (ptw_requests - n0) == 1);
+    expect_quiet(40, quiet);
+    check("no second completion follows the fault", quiet);
+    // The eight-page scatter overwrote the first 128 bytes of page 0, so the preload the
+    // next gather compares against has to be restored first.
+    for (int unsigned g = 0; g < VL_ELEMS; g++) tb_wr64(elem_pa(2, g), pat(g));
+    build_addr_vec(AREG_G, 2);
+    fill_vreg(DST_3, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_3), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_3,
+           1'b0, 4'd4, ok);
+    cmp_vreg(DST_3, 1'b0, bad, checked);
+    check("the unit is usable after a translation fault", ok && !done_snap.fault &&
+          (bad == 0) && (checked == VL_ELEMS));
+
+    // ---- flush drops the translations, and a stalled walker still gets its one request
+    @(negedge clk_i);
+    flush = 1'b1;
+    @(negedge clk_i);
+    flush = 1'b0;
+    fill_vreg(DST_G, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    n0 = ptw_requests;
+    fork
+      begin : stall
+        wait (ptw_req_valid);
+        ptw_stall = 1'b1;
+        repeat (6) @(negedge clk_i);
+        ptw_stall = 1'b0;
+      end
+      begin : gather
+        wait_done_after_dispatch(DST_G, AREG_G, 4'd5, ok);
+      end
+    join
+    cmp_vreg(DST_G, 1'b0, bad, checked);
+    check($sformatf("flush invalidated the vTLB, so the next access walks again (saw %0d)",
+                    ptw_requests - n0), (ptw_requests - n0) == 1);
+    check("a stalled walker holds the request and loses no page",
+          (ptw_bad_req == 0) && (ptw_requests - n0) == 1);
+    check("the gather completes byte-exact against a stalled walker",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+    check("never more than one page walk is outstanding", ptw_multi == 0);
+    check("every page-table request was answered", ptw_requests == ptw_responses);
+  endtask
+
+  // Dispatch + wait, split out because the stall test forks around it.
+  task automatic wait_done_after_dispatch(input int unsigned dst, input int unsigned areg,
+                                          input logic [3:0] idx, output bit ok);
+    bit acc;
+    drive_gather(dst, areg, sxrv_pkg::OPC_OP_V, idx);
+    wait_accept(acc);
+    wait_done(idx, ok);
+    ok      = ok && acc;
+    req_gen = req_gen + 1;
+    n_gathers = n_gathers + 1;
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Environment 2: the perms field of a vTLB entry, which only matters if a walk can
+  // grant less than everything
+  // ---------------------------------------------------------------------------
+  task automatic run_perms();
+    bit ok;
+    int unsigned bad, checked;
+    int unsigned n0;
+
+    init();
+
+    build_addr_vec(AREG_G, 2);
+    for (int unsigned g = 0; g < VL_ELEMS; g++) tb_wr64(elem_pa(2, g), pat(g));
+    fill_vreg(DST_G, 64'h0BAD_0BAD_0000_0000);
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_G), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_G,
+           1'b0, 4'd0, ok);
+    check("a read-only translation still serves a gather", ok && !done_snap.fault);
+
+    // Same page, opposite direction: the entry is already resident and its perms say no.
+    build_data_vec(DREG_S, 1'b1);
+    n0 = ptw_requests;
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_G), 5'(DREG_S)), AREG_G,
+           DREG_S, DECOY, 1'b1, 4'd1, ok);
+    check("a scatter to a read-only translation raises a protection fault",
+          ok && done_snap.fault);
+    check("the protection fault reports the denied element's virtual address",
+          done_snap.tval == {32'h0, elem_va(2, 0)});
+    check("a denied hit asks for no page walk", ptw_requests == n0);
+    cmp_mem(2, 1'b0, bad, checked);
+    check("a denied scatter writes nothing",
+          (bad == 0) && (checked == VL_ELEMS));
+    fill_vreg(DST_2, 64'h0BAD_0BAD_0000_0000);
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_2), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_2,
+           1'b0, 4'd2, ok);
+    cmp_vreg(DST_2, 1'b0, bad, checked);
+    check("the unit is usable after a protection fault",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+  endtask
+
+endmodule
+
+// ---------------------------------------------------------------------------
+// Testbench top: three environments, one shared reset, one summary line.
+// ---------------------------------------------------------------------------
+module tb_sxrv_holsu;
+
+  logic clk   = 1'b0;
+  logic rst_n = 1'b0;
+
+  int unsigned checks;
+  int unsigned errors;
+
+  // No timescale is declared anywhere in this file set: the unit and the memory model are
+  // deliberately unit-free, and declaring one only in the testbench makes the tool report
+  // a timescale mismatch per RTL module.
+  always #5 clk = ~clk;
+
+  tb_holsu_env #(
+      .ENV_ID    (0),
+      .BYPASS    (1'b1),
+      .LATENCY   (4),
+      .WALK_LAT  (12),
+      .WALK_PERMS(3'b011),
+      .MEM_BYTES (65536)
+  ) i_env_bypass (
+      .clk_i (clk),
+      .rst_ni(rst_n)
+  );
+
+  tb_holsu_env #(
+      .ENV_ID    (1),
+      .BYPASS    (1'b0),
+      .LATENCY   (28),
+      .WALK_LAT  (12),
+      .WALK_PERMS(3'b011),
+      .MEM_BYTES (131072)
+  ) i_env_tlb (
+      .clk_i (clk),
+      .rst_ni(rst_n)
+  );
+
+  tb_holsu_env #(
+      .ENV_ID    (2),
+      .BYPASS    (1'b0),
+      .LATENCY   (4),
+      .WALK_LAT  (8),
+      .WALK_PERMS(3'b001),
+      .MEM_BYTES (131072)
+  ) i_env_perms (
+      .clk_i (clk),
+      .rst_ni(rst_n)
+  );
+
+  initial begin
+    rst_n = 1'b0;
+    repeat (10) @(negedge clk);
+    rst_n = 1'b1;
+    repeat (2) @(negedge clk);
+
+    // Three independent environments, three parameterisations, one directed sequence each.
+    fork
+      i_env_bypass.run_bypass();
+      i_env_tlb.run_tlb();
+      i_env_perms.run_perms();
+    join
+
+    checks = i_env_bypass.checks + i_env_tlb.checks + i_env_perms.checks;
+    errors = i_env_bypass.errors + i_env_tlb.errors + i_env_perms.errors;
+    $display("checks=%0d errors=%0d", checks, errors);
+    if (errors != 0) $fatal(1, "HOLSU verification failed");
+    $finish;
+  end
+
+endmodule
