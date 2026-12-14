@@ -609,3 +609,70 @@ re-derived by hand instead of taken from the logic that owns it.
 The next increment is the CSR file plus `vsetvl`, because it is the shortest path to the thing this
 project has not done yet: run a standard RVV binary produced by a standard toolchain, and compare it
 against Spike instruction by instruction.
+
+## 15.11 The vector CSR file, and `vsetvl` writing `rd`
+
+The configuration instructions were the last thing standing between this core and a
+toolchain-generated RVV binary: `vsetvli`/`vsetivli`/`vsetvl` decoded, retired in order and
+changed nothing, so `vl` never left whatever a testbench preloaded. That is now a real,
+small piece of architectural state.
+
+### What the file holds, and the two copies
+
+`sxrv_vcsr` holds `vtype`, `vl`, `vstart` and `vlenb`. Two copies of the first two:
+
+* **spec**, advanced at *accept*, is what the next instruction reads. Waiting for retirement
+  would hand every vector instruction the `vl` of the instruction *before* the `vsetvl`, which
+  is the classic way a vector loop runs the wrong number of elements.
+* **arch**, written at *retirement*, is what a kill restores. `vstart` is zero and read-only —
+  there is no precise restart yet — and `vlenb` is the constant VLEN/8.
+
+The retirable value travels *in the instruction's queue entry*, so retirement commits what
+that instruction computed rather than the newest speculative value. That distinction is the
+one non-obvious rule in the module, and it is not decorative: with two `vsetvl`s in flight and
+the second one blocked, committing `spec` writes the younger instruction's `vl` into the
+architectural state while the younger instruction is still in the queue. `tb_sxrv_sequencer`
+T16 constructs exactly that — A = 40, a held load, B = 7 — and expects `arch = 40` while
+`spec = 7`. Replacing the commit ports with `csr_vl`/`csr_vtype` fails two checks, one of them
+the kill that follows.
+
+### The arithmetic, and the one choice the ISA leaves open
+
+`vl` follows the spec's rules with one documented liberty:
+
+| AVL | `vl` | Note |
+| --- | --- | --- |
+| `AVL <= vlmax` | `AVL` | exact |
+| `AVL > vlmax` | `vlmax` | the ISA permits any value in `(AVL/2, vlmax]`; taking `vlmax` maximises the elements per strip-mine iteration |
+| `rs1 = x0` | `vlmax` | `x0` is not a register read, it is "the maximum" |
+| unsupported SEW or LMUL | `vill = 1`, `vl = 0` | a datapath that does not implement SEW = 32 must not claim the field exists |
+
+`vtype` is resolved by the hardware, never trusted from software: `vtypei` is masked to the
+eight defined bits and `vill` is computed from what this machine can do (SEW = 64, LMUL = 1).
+`vtype[63] = vill` is the ISA's position for an XLEN-wide register, and `vill` forces `vl = 0`
+— which now bites, because the HBLSU and HOLSU both obey `vl` (§15.9, §15.10). An unsupported
+configuration therefore issues no transactions and writes no elements, instead of quietly
+running at SEW = 64 with half the intended count.
+
+### A defect found while wiring it
+
+The decode's last statement was `d.wb = (d.op == OP_DMA_WAIT) && (d.rd != 5'd0)`. Setting
+`d.wb` in the configuration-instruction branch had no effect: the post-processing line
+overwrote it, `result_valid_o` never asserted for a `vsetvl`, and `rd` silently kept its old
+value while `vl` was committed correctly. The check that caught it was the one that measures
+the *result port*, not the CSR — the two halves of the instruction are independent, and only
+one of them was broken.
+
+### The one place the core does not use it yet
+
+`sxrv_core` drives the sequencer's `vl_valid_i` from a parameter, `VL_FROM_PORT`, defaulting to
+the side band: the core's `vl_i`/`vtype_i` boundary ports are the Phase 1 bring-up shape, and
+its testbenches set `vl` per program rather than issuing `vsetvli`. With the parameter at
+`1'b0` the core runs on the CSR file, which is the wiring a standard binary needs. Flipping the
+default is a one-line change and belongs with the CVA6 overlay reading `vl` back from the
+sequencer instead of keeping its own shadow copy (the 4-entry cache of `overlay/patches/0002`);
+until then the honest statement is that the CSR works at the sequencer boundary and the core
+boundary still offers the side band.
+
+`make check` after this work: **398 checks** (sequencer 113, peripherals 22, lane 28, HBLSU 141,
+HOLSU 77, core 17), 14 modules lint clean.

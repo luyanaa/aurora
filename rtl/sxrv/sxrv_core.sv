@@ -38,7 +38,14 @@ module sxrv_core #(
     parameter int unsigned AXI_DATA_W = 512,
     parameter int unsigned AXI_ID_W   = 4,
     parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
-    parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU
+    parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU,
+    // Where a vector operation's vl comes from. The Phase 1 bring-up shape is the side band:
+    // the core takes vl_i/vtype_i from its boundary, which is what the CVA6 overlay supplies
+    // and what the core testbench drives per program. Set this to 1'b0 to run the core on the
+    // sequencer's own vector CSR file instead - that is the wiring a standard RVV binary needs,
+    // because a vsetvli updates the CSR and nothing else, and it becomes the default as soon as
+    // the overlay reads vl back from the sequencer rather than keeping its own copy.
+    parameter bit          VL_FROM_PORT = 1'b1
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -166,7 +173,7 @@ module sxrv_core #(
       .issue_rs_valid_i(1'b1),
       .vl_i           (vl_i),
       .vtype_i        (vtype_i),
-      .vl_valid_i     (1'b1),
+      .vl_valid_i     (VL_FROM_PORT),
       .kill_valid_i   (kill_valid_i),
       .kill_id_i      (kill_id_i),
       .flush_i        (flush_i),

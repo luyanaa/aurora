@@ -155,6 +155,65 @@ module sxrv_sequencer #(
   end
 
   // ---------------------------------------------------------------------------
+  // Vector configuration: vtype / vl
+  //
+  // The CSR file owns the state; this module owns the arithmetic and the timing. A
+  // configuration instruction is resolved combinationally at accept - so the very next
+  // instruction to enter the queue reads the vl it established - and the value it computed
+  // travels with its entry, which is what retirement commits. Committing the *speculative*
+  // value instead would be wrong as soon as two vsetvls are in flight.
+  //
+  // The side-band (vl_i, vtype_i, vl_valid_i) is the CVA6 overlay's early copy of the same
+  // two registers, and it wins when it is asserted: that is a forwarding path, not a second
+  // source of truth. When it is not asserted the CSR file is the source, which is the case
+  // for every test that does not model the overlay.
+  // ---------------------------------------------------------------------------
+  sxrv_pkg::vset_kind_e vset_kind;
+  logic [63:0]          vset_vtypei;
+  logic [63:0]          vset_avl;
+  logic [63:0]          vset_vtype_next;
+  logic [63:0]          vset_vl_next;
+  logic [63:0]          csr_vl;
+  logic [63:0]          csr_vtype;
+  logic [63:0]          csr_vl_arch;
+  logic [63:0]          csr_vtype_arch;
+  logic [63:0]          csr_vstart;
+  logic [63:0]          csr_vlenb;
+  logic [63:0]          vl_src;
+  logic [63:0]          vtype_src;
+
+  assign vset_kind       = sxrv_pkg::sxrv_vset_kind(issue_instr_i);
+  assign vset_vtypei     = sxrv_pkg::sxrv_vset_vtypei(issue_instr_i, issue_rs2_i);
+  assign vset_avl        = sxrv_pkg::sxrv_vset_avl(issue_instr_i, issue_rs1_i);
+  assign vset_vtype_next = sxrv_pkg::sxrv_vtype_resolve(vset_vtypei);
+  assign vset_vl_next    = sxrv_pkg::sxrv_vset_vl(vset_vtype_next, vset_avl);
+
+  // The overlay's copy when it drives one, the file's own speculative value otherwise.
+  assign vl_src    = vl_valid_i ? vl_i    : csr_vl;
+  assign vtype_src = vl_valid_i ? vtype_i : csr_vtype;
+
+  sxrv_vcsr #(
+      .VL_ELEMS (sxrv_pkg::VL_ELEMS),
+      .VLEN_BITS(sxrv_pkg::VLEN_BITS)
+  ) i_vcsr (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .flush_i       (flush_all),
+      .set_valid_i   (accept_fire && (vset_kind != sxrv_pkg::VSET_NONE)),
+      .set_vtype_i   (vset_vtype_next),
+      .set_vl_i      (vset_vl_next),
+      .commit_valid_i(retire_fire && retire_entry.is_vsetvl),
+      .commit_vtype_i(retire_entry.vtype),
+      .commit_vl_i   (retire_entry.vl),
+      .vtype_spec_o  (csr_vtype),
+      .vl_spec_o     (csr_vl),
+      .vtype_arch_o  (csr_vtype_arch),
+      .vl_arch_o     (csr_vl_arch),
+      .vstart_o      (csr_vstart),
+      .vlenb_o       (csr_vlenb)
+  );
+
+  // ---------------------------------------------------------------------------
   // Rename: three read ports (vs1, vs2, vd) and one allocate port.
   // ---------------------------------------------------------------------------
   assign lookup_arch[0] = dec.vs1;
@@ -242,20 +301,27 @@ module sxrv_sequencer #(
     // second case is the one that used to be missing: a short vadd could dispatch while the
     // load that owns the tail of its destination was still in flight, and the merge then
     // read a register that had not been written yet. vta is bit 6 of vtype (vma is 7).
-    entry_in.reads_vd     = sxrv_pkg::sxrv_reads_vd(issue_instr_i, vtype_i[6], dec);
+    entry_in.reads_vd     = sxrv_pkg::sxrv_reads_vd(issue_instr_i, vtype_src[6], dec);
     // vsetvl retires here too: it has no unit to dispatch to, and until the vector CSR file
     // exists the only honest behaviour is to accept it, retire it in order and leave vl/vtype
     // alone. That lets a standard RVV binary run up to the point where it truly needs a CSR,
     // instead of dying at the first vsetvli with an illegal instruction.
-    entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V) ||
-                            (dec.op == sxrv_pkg::OP_VSETVL);
+    entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V) || (dec.op == sxrv_pkg::OP_VSETVL);
+    entry_in.is_vsetvl    = (dec.op == sxrv_pkg::OP_VSETVL);
     entry_in.is_dmawait   = (dec.op == sxrv_pkg::OP_DMA_WAIT);
     entry_in.dma_tag      = dec.dma_tag;
     entry_in.rs1          = issue_rs1_i;
     entry_in.rs2          = issue_rs2_i;
-    entry_in.vl           = vl_i;
-    entry_in.vtype        = vtype_i;
+    entry_in.vl           = vl_src;
+    entry_in.vtype        = vtype_src;
     entry_in.seq          = seq_cnt;
+    // A configuration instruction carries the state it *establishes*, not the state it read:
+    // that is what retirement commits, and what a younger instruction in the same queue must
+    // be able to see in its own entry.
+    if (dec.op == sxrv_pkg::OP_VSETVL) begin
+      entry_in.vtype = vset_vtype_next;
+      entry_in.vl    = vset_vl_next;
+    end
   end
 
   // ---------------------------------------------------------------------------
@@ -343,7 +409,8 @@ module sxrv_sequencer #(
   // Interface signals not consumed in v0 (kept explicit so a lint run tracks them)
   // ---------------------------------------------------------------------------
   logic unused_ok;
-  assign unused_ok = &{1'b0, issue_rs_valid_i, vl_valid_i, kill_id_i[0]};
+  assign unused_ok = &{1'b0, issue_rs_valid_i, kill_id_i[0],
+                       csr_vtype_arch, csr_vl_arch, csr_vstart, csr_vlenb};
 
 endmodule
 

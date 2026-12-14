@@ -17,11 +17,13 @@ PYTHON    ?= python3
 BUILD := build
 
 PKG  := rtl/sxrv/sxrv_pkg.sv
-SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv
+SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
+        rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
         rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv
 EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv
-CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_sequencer.sv \
+CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
+        rtl/sxrv/sxrv_sequencer.sv \
         rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
@@ -49,7 +51,7 @@ SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 all: check
 
 lint:
-	@for top in sxrv_rat sxrv_viq sxrv_sequencer; do \
+	@for top in sxrv_rat sxrv_viq sxrv_vcsr sxrv_sequencer; do \
 	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top $(SEQ) || exit 1; \
 	done
 	@for top in sxrv_l2tlb sxrv_macrofusion sxrv_vtype_cache sxrv_store_gate; do \

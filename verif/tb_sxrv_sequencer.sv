@@ -188,6 +188,10 @@ module tb_sxrv_sequencer;
       fault_id_seen <= 8'(fault_id);
     end
   end
+  logic [4:0]  last_rd;
+  logic [63:0] last_data;
+  logic        last_we;
+  logic [63:0] dis_vl;
   logic [7:0]  arch_v1;
   logic [7:0]  arch_v2;
   logic [7:0]  arch_v3;
@@ -208,6 +212,13 @@ module tb_sxrv_sequencer;
       end
       if (perf_dual != 0) saw_dual <= 1'b1;
       if (barrier) saw_barrier <= 1'b1;
+      if (result_valid && result_ready) begin
+        last_rd   <= result_rd;
+        last_data <= result_data;
+        last_we   <= result_we;
+      end
+      for (int unsigned p = 0; p < DISP_PORTS; p++)
+        if (disp_fire[p]) dis_vl <= disp_req[p].vl;
       if (result_valid && result_ready && result_id == 8'd71) saw_result_71 <= 1'b1;
     end
   end
@@ -245,6 +256,17 @@ module tb_sxrv_sequencer;
       @(posedge clk);
       n++;
     end
+  endtask
+
+  // Same handshake, with the scalar operands a configuration instruction consumes (AVL in
+  // rs1, and for vsetvl the vtype in rs2).
+  task automatic issue_rs(input logic [31:0] instr, input logic [ID_W-1:0] id,
+                          input logic [63:0] rs1, input logic [63:0] rs2);
+    issue_rs1 = rs1;
+    issue_rs2 = rs2;
+    issue(instr, id);
+    issue_rs1 = '0;
+    issue_rs2 = '0;
   endtask
 
   task automatic issue(input logic [31:0] instr, input logic [ID_W-1:0] id);
@@ -308,6 +330,27 @@ module tb_sxrv_sequencer;
     return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 2'b00, tag, sxrv_pkg::C1_DMA_WAIT, rd,
             sxrv_pkg::OPC_CUSTOM1};
   endfunction
+  // The three configuration instructions. vtypei in vsetvli occupies bits [30:20] and in
+  // vsetivli bits [29:20], one bit per vtype bit starting at vtype[0]; vsetvl takes its vtype
+  // from a scalar register and its AVL from rs1.
+  function automatic logic [31:0] enc_vsetvli(input logic [4:0] rd, input logic [4:0] rs1,
+                                              input logic [10:0] vtypei);
+    return {1'b0, vtypei, rs1, sxrv_pkg::F3_CFG, rd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vsetivli(input logic [4:0] rd, input logic [4:0] uimm,
+                                               input logic [9:0] vtypei);
+    return {2'b11, vtypei, uimm, sxrv_pkg::F3_CFG, rd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vsetvl(input logic [4:0] rd, input logic [4:0] rs1,
+                                             input logic [4:0] rs2);
+    return {7'b1000000, rs2, rs1, sxrv_pkg::F3_CFG, rd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // vtypei for SEW = 64, LMUL = 1, either tail/mask policy left at zero.
+  localparam logic [10:0] VTYPEI_E64M1 = 11'b000_0_0_011_000;
+
   // fence.v: custom-0, funct3 = 111; no operands.
   // vmmacc.k32: custom-1 funct3 = 000 with k in [19:15]. Phase 2 has no MXU, so this is the
   // faulting operation the retirement tests use.
@@ -413,15 +456,23 @@ module tb_sxrv_sequencer;
       // vsetvli x1, x2, e64, m1, tu, mu  = 0x018170d7 (assembler-verified)
       // vsetivli x1, 4, e64, m1, tu, mu  = 0xc18270d7
       // vsetvl x1, x2, x3                = 0x803170d7
-      check("T0 vsetvli -> OP_VSETVL, no vector write",
+      // A configuration instruction writes no vector register and *does* write its scalar rd
+      // (with vl): that second half used to be asserted as "wb = 0", which was the correct
+      // contract while the CSR file did not exist.
+      check("T0 vsetvli -> OP_VSETVL, no vector write, rd written",
             sxrv_decode(32'h018170d7).valid && (sxrv_decode(32'h018170d7).op == OP_VSETVL) &&
-            !sxrv_decode(32'h018170d7).writes_vreg && !sxrv_decode(32'h018170d7).wb);
-      check("T0 vsetivli -> OP_VSETVL, no vector write",
+            !sxrv_decode(32'h018170d7).writes_vreg && sxrv_decode(32'h018170d7).wb &&
+            sxrv_decode(32'h018170d7).is_vsetvl && (sxrv_decode(32'h018170d7).rd == 5'd1));
+      check("T0 vsetivli -> OP_VSETVL, no vector write, rd written",
             sxrv_decode(32'hc18270d7).valid && (sxrv_decode(32'hc18270d7).op == OP_VSETVL) &&
-            !sxrv_decode(32'hc18270d7).writes_vreg);
-      check("T0 vsetvl -> OP_VSETVL, no vector write",
+            !sxrv_decode(32'hc18270d7).writes_vreg && sxrv_decode(32'hc18270d7).wb);
+      check("T0 vsetvl -> OP_VSETVL, no vector write, rd written",
             sxrv_decode(32'h803170d7).valid && (sxrv_decode(32'h803170d7).op == OP_VSETVL) &&
-            !sxrv_decode(32'h803170d7).writes_vreg);
+            !sxrv_decode(32'h803170d7).writes_vreg && sxrv_decode(32'h803170d7).wb);
+      // ... and writing x0 is not a write. rd is bits [11:7], so vsetvli x0 is 0x01817057.
+      check("T0 vsetvli x0 has no scalar writeback",
+            sxrv_decode(32'h01817057).is_vsetvl && !sxrv_decode(32'h01817057).wb &&
+            (sxrv_decode(32'h01817057).rd == 5'd0));
       // 1011 in bits [31:30] is not a configuration instruction and is not RVV at all.
       check("T0 funct3 = 111 with bits [31:30] = 10 is not decoded",
             !sxrv_decode(32'hA03170d7).valid);
@@ -737,6 +788,89 @@ module tb_sxrv_sequencer;
     wait_cycles(40);
     check("T15 the sequencer accepts and commits work after a recovery",
           (dut.i_rat.arch[3] != arch_v3) && (dut.i_rat.spec[3] == dut.i_rat.arch[3]) && empty);
+
+    // ---------------------------------------------- T16 M1: vsetvli / vsetivli / vsetvl
+    // The configuration instructions used to retire as no-ops: vl never left the value a
+    // testbench preloaded, so no standard RVV binary could run. What this checks is not the
+    // arithmetic in isolation (that is a function in the package) but the three things a
+    // pipeline has to get right: rd receives vl, the *next* instruction reads the new vl, and
+    // a kill restores the committed configuration rather than the speculative one.
+    vl_valid = 1'b0;                       // the CSR file is the source from here on
+    issue_rs(enc_vsetvli(5'd5, 5'd6, VTYPEI_E64M1), 8'd200, 64'd40, 64'd0);
+    wait_cycles(10);
+    check("T16 vsetvli sets vl from its AVL", dut.i_vcsr.vl_spec_o == 64'd40);
+    check("T16 vsetvli resolves vtype to SEW = 64, LMUL = 1",
+          dut.i_vcsr.vtype_spec_o == 64'h18);
+    check("T16 vsetvli retires with vl in rd",
+          last_we && (last_rd == 5'd5) && (last_data == 64'd40));
+    check("T16 the architectural copy committed", dut.i_vcsr.vl_arch_o == 64'd40);
+
+    issue(INSTR_VALU[1], 8'd201);
+    wait_cycles(40);
+    check("T16 the next vector operation is dispatched with the new vl", dis_vl == 64'd40);
+
+    // rs1 = x0 is not a register read: it asks for the maximum.
+    issue_rs(enc_vsetvli(5'd5, 5'd0, VTYPEI_E64M1), 8'd202, 64'h0, 64'd0);
+    wait_cycles(10);
+    check("T16 vsetvli with rs1 = x0 asks for vlmax", dut.i_vcsr.vl_spec_o == 64'(VL_ELEMS));
+
+    // vsetivli carries a five-bit unsigned immediate instead.
+    issue(enc_vsetivli(5'd5, 5'd7, VTYPEI_E64M1[9:0]), 8'd203);
+    wait_cycles(10);
+    check("T16 vsetivli takes its AVL from the immediate", dut.i_vcsr.vl_spec_o == 64'd7);
+
+    // vsetvl takes vtype from a scalar register and AVL from rs1.
+    issue_rs(enc_vsetvl(5'd5, 5'd6, 5'd7), 8'd204, 64'd100, 64'h18);
+    wait_cycles(10);
+    check("T16 vsetvl takes both operands from registers",
+          (dut.i_vcsr.vl_spec_o == 64'd100) && (dut.i_vcsr.vtype_spec_o == 64'h18));
+
+    // SEW = 32 is a legal RVV configuration this datapath cannot honour. The answer is vill,
+    // not a silent SEW = 64 with half the elements.
+    issue(enc_vsetvli(5'd5, 5'd0, 11'b000_0_0_010_000), 8'd205);
+    wait_cycles(10);
+    check("T16 an unsupported SEW sets vill and forces vl = 0",
+          dut.i_vcsr.vtype_spec_o[63] && (dut.i_vcsr.vl_spec_o == 64'd0));
+    issue(INSTR_VALU[2], 8'd206);
+    wait_cycles(40);
+    check("T16 vill reaches the datapath as vl = 0", dis_vl == 64'd0);
+
+    // A committed configuration is what a kill restores; the speculative one is dropped.
+    issue_rs(enc_vsetvli(5'd5, 5'd6, VTYPEI_E64M1), 8'd207, 64'd40, 64'd0);
+    wait_cycles(10);
+    check("T16 a committed configuration is the architectural one",
+          (dut.i_vcsr.vl_arch_o == 64'd40) && (dut.i_vcsr.vtype_arch_o == 64'h18));
+    // Two configuration instructions in flight with different vl: A = 40, then B = 7 behind a
+    // load that cannot complete. Retirement must commit what A computed, not the newest
+    // speculative value - the mistake is invisible until two vsetvls overlap, which is
+    // exactly what a strip-mining loop does.
+    fu_hold[0] = 1'b1;                     // hold the VFU: nothing retires yet
+    issue(INSTR_VALU[3], 8'd208);
+    fu_hold[3] = 1'b1;                     // hold the HBLSU: keeps B away from the head
+    issue_rs(enc_vsetvli(5'd5, 5'd6, VTYPEI_E64M1), 8'd209, 64'd40, 64'd0);   // A: vl = 40
+    issue(INSTR_VLD[2], 8'd210);           // cannot complete
+    issue_rs(enc_vsetvli(5'd5, 5'd6, VTYPEI_E64M1), 8'd211, 64'd7, 64'd0);    // B: vl = 7
+    wait_cycles(4);
+    check("T16 the newest configuration is the speculative one",
+          (dut.i_vcsr.vl_spec_o == 64'd7) && (dut.i_vcsr.vl_arch_o == 64'd40));
+    fu_hold[0] = 1'b0;                     // the VALU completes, A retires, B still cannot
+    // Long enough that A has certainly retired and short enough that B (behind the held load)
+    // cannot have reached the head: an 8-cycle window was measured to be marginal, and a check
+    // whose timing decides its verdict is not a check.
+    wait_cycles(20);
+    check("T16 retirement commits its own configuration, not the newest",
+          (dut.i_vcsr.vl_arch_o == 64'd40) && (dut.i_vcsr.vl_spec_o == 64'd7));
+    flush = 1'b1;
+    wait_cycles(1);
+    flush = 1'b0;
+    wait_cycles(3);
+    check("T16 a kill restores the committed configuration",
+          (dut.i_vcsr.vl_spec_o == 64'd40) && (dut.i_vcsr.vtype_spec_o == 64'h18));
+    fu_hold[3] = 1'b0;
+    wait_cycles(30);
+    check("T16 the queue drained after the configuration sequence", empty);
+    check("T16 vlenb is VLEN/8 and vstart is zero",
+          (dut.csr_vlenb == 64'(sxrv_pkg::VLEN_BITS / 8)) && (dut.csr_vstart == 64'h0));
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (cycles=%0d)", checks, errors, cycle);

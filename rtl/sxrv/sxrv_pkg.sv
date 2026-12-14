@@ -139,11 +139,12 @@
 // ===========================================================================
 // Retirement of the configuration instructions
 // ===========================================================================
-// vsetvli/vsetivli/vsetvl write no vector register, produce no result and touch no
-// unit; the vector CSR file that would hold vl/vtype is future work, so they decode to
-// OP_VSETVL and must retire as a no-op (rd is *not* written: see d.wb below).
-// The one hook they need is outside this file: the sequencer must include OP_VSETVL in
-// entry_in.is_fence, which is the VIQ's only completion path that does not wait for a
+// vsetvli/vsetivli/vsetvl write no vector register and touch no unit: they decode to
+// OP_VSETVL, retire in the queue and *do* write rd, with the computed vl as the scalar
+// result (d.wb = 1). The architectural state they update - vtype, vl, vstart, vlenb - lives
+// in sxrv_vcsr, not here; this file only supplies the arithmetic (sxrv_vset_* below) and the
+// decode. The one hook they need is outside this file: the sequencer must include OP_VSETVL
+// in entry_in.is_fence, which is the VIQ's only completion path that does not wait for a
 // done_i from a unit. Until that line lands, an OP_VSETVL entry is dispatched to FU_VFU
 // like any other op and faults there.
 
@@ -368,6 +369,7 @@ package sxrv_pkg;
     logic [4:0]  rd;           // scalar destination (writeback ops only)
     logic        wb;           // writes a scalar GPR through the CV-X-IF result port
     logic        writes_vreg;  // allocates a physical vector register
+    logic        is_vsetvl;    // a configuration instruction: updates vtype/vl, writes rd
     logic [2:0]  dma_tag;      // dma.wait(tag)
   } decoded_t;
 
@@ -398,6 +400,10 @@ package sxrv_pkg;
     // register happened to hold.
     logic        reads_vd;
     logic        is_fence;
+    // A configuration instruction, which is a fence-class entry (no unit) that additionally
+    // writes the scalar rd with its own vl, and whose vtype/vl fields are the values it
+    // commits rather than the ones it read.
+    logic        is_vsetvl;
     logic        is_dmawait;
     logic [2:0]  dma_tag;
     logic [63:0] rs1;
@@ -607,16 +613,24 @@ package sxrv_pkg;
             //   vsetvl    bits [31:25] = 1000000          (vtype = rs2, avl = rs1)
             // Nothing else in funct3 = 111 is an RVV instruction.
             if (instr[31] == 1'b0) begin
-              d.valid = 1'b1;
-              d.op    = OP_VSETVL;
+              d.valid    = 1'b1;
+              d.op       = OP_VSETVL;
+              d.is_vsetvl = 1'b1;
+              d.wb       = 1'b1;
             end else if (instr[31:30] == 2'b11) begin
-              d.valid = 1'b1;
-              d.op    = OP_VSETVL;
+              d.valid    = 1'b1;
+              d.op       = OP_VSETVL;
+              d.is_vsetvl = 1'b1;
+              d.wb       = 1'b1;
             end else if (instr[31:25] == 7'b1000000) begin
-              d.valid = 1'b1;
-              d.op    = OP_VSETVL;
+              d.valid    = 1'b1;
+              d.op       = OP_VSETVL;
+              d.is_vsetvl = 1'b1;
+              d.wb       = 1'b1;
             end
-            // No unit: see the retirement note in the header. writes_vreg stays 0.
+            // No unit: see the retirement note in the header. writes_vreg stays 0, so no
+            // vector register is renamed; wb = 1 means the *scalar* rd is written with vl
+            // when the instruction retires.
           end else begin
             // Arithmetic: the seven formats. Every funct6 in them is a well-formed RVV
             // 1.0 encoding and the VFU is the unit that knows which ones it can execute,
@@ -718,7 +732,9 @@ package sxrv_pkg;
       // writes the new vl to rd, but there is no vector CSR file yet, so it must not
       // claim a writeback: a bogus vl would be worse than an untouched register, and
       // the retry path is the vtype cache, not this decoder.
-      d.wb = (d.op == OP_DMA_WAIT) && (d.rd != 5'd0);
+      // The scalar result port has two producers: dma.wait's status and a configuration
+      // instruction's vl. Writing x0 is not a write, which is what the rd test is for.
+      d.wb = ((d.op == OP_DMA_WAIT) || d.is_vsetvl) && (d.rd != 5'd0);
       if (!d.valid) d.op = OP_NONE;
       return d;
     end
@@ -780,6 +796,95 @@ package sxrv_pkg;
   //
   // The third argument lets a caller that has already decoded the instruction hand the
   // result in; it is optional so that sxrv_reads_vd(instr, vta) also works standalone.
+  // ---------------------------------------------------------------------------
+  // Vector configuration arithmetic
+  // ---------------------------------------------------------------------------
+  // Three rules, and the third is a choice that has to be stated because the ISA leaves it
+  // open:
+  //   1. vtype carries vill in the top bit of the XLEN-wide register (bit 63 here) and
+  //      nothing above bit 7 otherwise. A vtype this datapath cannot honour - any SEW other
+  //      than 64, any LMUL other than 1 - sets vill, and vill forces vl = 0. The register
+  //      file, the lanes and both LSUs are 64-bit single-register structures; claiming
+  //      SEW = 32 support would mean the field exists and the datapath does not.
+  //   2. AVL <= vlmax sets vl = AVL; AVL above 2*vlmax sets vl = vlmax. Both are exact.
+  //   3. vlmax < AVL <= 2*vlmax: the ISA permits any value in (AVL/2, vlmax], and this
+  //      implementation takes vlmax. That maximises the elements moved per strip-mine
+  //      iteration, which is the direction a long-vector machine wants, and it is what a
+  //      caller that passes an enormous AVL (rs1 = x0, i.e. AVL = all ones) is asking for.
+  localparam logic [2:0]  VSEW_64   = 3'b011;
+  localparam logic [2:0]  VLMUL_1   = 3'b000;
+  localparam logic [63:0] VTYPE_VILL = 64'h8000_0000_0000_0000;
+  localparam logic [63:0] VTYPE_MASK = 64'h0000_0000_0000_00FF;   // vma, vta, vsew, vlmul
+
+  typedef enum logic [1:0] {
+    VSET_NONE = 2'd0,
+    VSET_VLI  = 2'd1,   // vsetvli:  bit 31 = 0
+    VSET_IVLI = 2'd2,   // vsetivli: bits [31:30] = 11
+    VSET_VL   = 2'd3    // vsetvl:   bits [31:25] = 1000000
+  } vset_kind_e;
+
+  function automatic vset_kind_e sxrv_vset_kind(input logic [31:0] instr);
+    begin
+      if ((instr[6:0] != OPC_OP_V) || (instr[14:12] != F3_CFG)) return VSET_NONE;
+      if (instr[31] == 1'b0) return VSET_VLI;
+      if (instr[31:30] == 2'b11) return VSET_IVLI;
+      if (instr[31:25] == 7'b1000000) return VSET_VL;
+      return VSET_NONE;
+    end
+  endfunction
+
+  // The vtype a configuration instruction asks for, before the datapath has its say.
+  // vsetvl takes it from a scalar register, which is why the value is an argument.
+  function automatic logic [63:0] sxrv_vset_vtypei(input logic [31:0] instr,
+                                                   input logic [63:0] rs2);
+    begin
+      unique case (sxrv_vset_kind(instr))
+        VSET_VLI:  return 64'(instr[30:20]);
+        VSET_IVLI: return 64'(instr[29:20]);
+        VSET_VL:   return rs2 & VTYPE_MASK;
+        default:   return 64'h0;
+      endcase
+    end
+  endfunction
+
+  // AVL. rs1 = x0 is not a register read: it encodes "the maximum", which is what a
+  // strip-mining loop writes when it wants the whole register. vsetivli carries a 5-bit
+  // unsigned immediate instead of a register.
+  function automatic logic [63:0] sxrv_vset_avl(input logic [31:0] instr,
+                                                input logic [63:0] rs1);
+    begin
+      unique case (sxrv_vset_kind(instr))
+        VSET_VLI:  return (instr[19:15] == 5'd0) ? 64'hFFFF_FFFF_FFFF_FFFF : rs1;
+        VSET_IVLI: return {59'h0, instr[19:15]};
+        VSET_VL:   return (instr[19:15] == 5'd0) ? 64'hFFFF_FFFF_FFFF_FFFF : rs1;
+        default:   return 64'h0;
+      endcase
+    end
+  endfunction
+
+  // The architectural vtype: the fields kept, vill computed, never trusted from software.
+  function automatic logic [63:0] sxrv_vtype_resolve(input logic [63:0] vtypei);
+    logic [63:0] t;
+    begin
+      t = vtypei & VTYPE_MASK;
+      if (!((t[5:3] == VSEW_64) && (t[2:0] == VLMUL_1))) t = t | VTYPE_VILL;
+      return t;
+    end
+  endfunction
+
+  function automatic logic [63:0] sxrv_vset_vl(input logic [63:0] vtype,
+                                               input logic [63:0] avl);
+    begin
+      if (vtype[63]) return 64'h0;                 // vill: no element is legal
+      if (avl >= 64'(VL_ELEMS)) return 64'(VL_ELEMS);
+      return avl;
+    end
+  endfunction
+
+  function automatic logic sxrv_vtype_vill(input logic [63:0] vtype);
+    return vtype[63];
+  endfunction
+
   function automatic logic sxrv_reads_vd(input logic [31:0] instr,
                                          input logic vta,
                                          input decoded_t dec = '0);

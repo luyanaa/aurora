@@ -251,7 +251,10 @@ module sxrv_viq #(
   // ---------------------------------------------------------------------------
   assign retire_valid_o = (count != '0) && ent[head].valid && completed[head];
   assign retire_entry_o = ent[head];
-  assign retire_data_o  = result_data[head];
+  // The scalar result of a configuration instruction is the vl it computed, which travels in
+  // the entry; a unit's writeback is the other source. Selecting on the entry means neither
+  // path needs a field the other does not use.
+  assign retire_data_o  = ent[head].is_vsetvl ? ent[head].vl : result_data[head];
   assign retire_fault_o = result_fault[head];
   assign retire_tval_o  = result_tval[head];
 
