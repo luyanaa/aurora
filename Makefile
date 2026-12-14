@@ -181,7 +181,13 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint sim area anchors overlay gen-check
+check: lint sim area anchors overlay gen-check tc-encodings
+
+# The decode table's encodings come from the RISC-V assembler, not from this repository:
+# verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips
+# cleanly when no RISC-V assembler is installed, so `make check` still works without one.
+tc-encodings:
+	@./scripts/check_toolchain_encodings.sh
 
 clean:
 	rm -rf $(BUILD)

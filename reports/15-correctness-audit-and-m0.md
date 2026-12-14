@@ -721,3 +721,50 @@ VFU path, which does merge its tail, is the one T4 of the core testbench covers.
 
 `make check` after this work: **405 checks** (sequencer 120, peripherals 22, lane 28, HBLSU 141,
 HOLSU 77, core 17).
+
+## 15.13 Encodings from the toolchain, not from this repository
+
+Every decode check in the suite used an encoder written *here*, which means it could only ever
+prove that the decoder agrees with whoever wrote both. That is the failure mode §15.3 was about:
+a private encoding space that was self-consistent and wrong.
+
+The suite now carries a second table whose source of truth is outside the repository. clang 19
+ships a RISC-V assembler with vector support, so `verif/toolchain/rvv_encodings.S` holds thirteen
+real instructions and `scripts/check_toolchain_encodings.sh` (target `make tc-encodings`, part of
+`make check`, skipped cleanly where no RISC-V assembler exists) assembles the file, extracts the
+words from `.text`, and fails if any of them is missing from the decode table in
+`tb_sxrv_sequencer`.
+
+What it pins, all thirteen passing on the first run:
+
+| Instruction | Expected |
+| --- | --- |
+| `vsetvli t0, a0, e64, m1, ta, ma` | `OP_VSETVL`, writes rd, `vtypei = 0xD8`, resolves without `vill` |
+| `vsetivli t0, 4, ...` | `OP_VSETVL`, AVL from the immediate |
+| `vsetvl t0, a0, a1` | `OP_VSETVL` |
+| `vle64.v v1, (a1)` | `OP_VLD` on the HBLSU, `vd = v1`, `rs1 = a1` |
+| `vle64.v v1, (a1), v0.t` | not decoded — masked, no mask datapath |
+| `vle32.v v2, (a1)` | not decoded — SEW = 32 |
+| `vadd.vv v2, v1, v1` | `OP_VALU`, `LOP_ADD` |
+| `vfmacc.vv v2, v1, v3` | `OP_VALU`, `LOP_FFMA` |
+| `vredsum.vs v6, v1, v0` | legal, `LOP_NONE` — faults at the unit |
+| `vse64.v v2, (a2)` | `OP_VST`, no destination |
+| `vluxei64.v v4, (a3), v1` | `OP_VGATHER` on the HOLSU |
+| `vsuxei64.v v4, (a3), v1` | `OP_VSCATTER` on the HOLSU |
+| `vlse64.v v5, (a1), a4` | not decoded — no stride |
+
+Two things this changed in my own understanding. The assembler rejects
+`vsetvli t0, a0, e64, m1` without an explicit tail/mask policy, so the shorter form that most RVV
+examples still show is no longer what a current toolchain emits — and the default it implies when
+written out (`ta, ma`) is exactly the tail-agnostic case §15.12 relies on. And `vredsum.vs` is
+worth keeping in the table precisely because it produces `LOP_NONE`: it is the "legal, no
+datapath, faults precisely" class, and a decoder that rejected it would be wrong in the other
+direction.
+
+This is not the Spike comparison. It establishes that our decode agrees with a real assembler
+instruction by instruction, which is the half of a differential run that can be done without
+installing anything; the execution comparison still needs Spike, which is not on this machine
+(`spike` and `riscv64-*-gcc` are both absent), and that is a separate, network-dependent step.
+
+`make check` after this work: **419 checks** (sequencer 134, peripherals 22, lane 28, HBLSU 141,
+HOLSU 77, core 17).

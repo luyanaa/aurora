@@ -518,6 +518,70 @@ module tb_sxrv_sequencer;
     end
   endtask
 
+  // ---------------------------------------------------------------------------
+  // Encodings from the toolchain, not from this testbench
+  // ---------------------------------------------------------------------------
+  // Every other decode check in this file uses an encoder written here, so it can only prove
+  // that the decoder agrees with the person who wrote both. These words come out of clang's
+  // RISC-V assembler for RV64GCV, which is what the first Spike differential run would compare
+  // against anyway. Regenerate with:
+  //
+  //   clang --target=riscv64-unknown-elf -march=rv64gcv -mabi=lp64d -c t.S -o t.o
+  //   readelf -x .text t.o          # the dump is little-endian; reverse the bytes per word
+  //
+  // clang 19 (Debian 19.1.7) requires the explicit `ta, ma` policy suffix: the two-field
+  // `vsetvli t0, a0, e64, m1` form is rejected by this assembler, which is worth knowing because
+  // the older form is what most RVV examples still show.
+  task automatic decode_toolchain();
+    begin
+      // vsetvli t0, a0, e64, m1, ta, ma
+      check("TC vsetvli (ta, ma) -> OP_VSETVL writing rd",
+            sxrv_decode(32'h0d8572d7).is_vsetvl && sxrv_decode(32'h0d8572d7).wb &&
+            (sxrv_decode(32'h0d8572d7).rd == 5'd5));
+      check("TC that vsetvli carries vtypei = 0xD8 and resolves without vill",
+            (sxrv_vset_vtypei(32'h0d8572d7, 64'h0) == 64'hD8) &&
+            (sxrv_vtype_resolve(64'hD8) == 64'hD8));
+      // vsetivli t0, 4, e64, m1, ta, ma
+      check("TC vsetivli -> OP_VSETVL with a 4-bit immediate AVL",
+            sxrv_decode(32'hcd8272d7).is_vsetvl &&
+            (sxrv_vset_avl(32'hcd8272d7, 64'h0) == 64'd4));
+      // vsetvl t0, a0, a1
+      check("TC vsetvl -> OP_VSETVL", sxrv_decode(32'h80b572d7).is_vsetvl);
+      // vle64.v v1, (a1)
+      check("TC vle64.v -> OP_VLD on the HBLSU, vd = v1, rs1 = a1",
+            sxrv_decode(32'h0205f087).valid && (sxrv_decode(32'h0205f087).op == OP_VLD) &&
+            (sxrv_decode(32'h0205f087).fu == FU_HBLSU) &&
+            sxrv_decode(32'h0205f087).writes_vreg &&
+            (sxrv_decode(32'h0205f087).vd == 5'd1) && (sxrv_decode(32'h0205f087).vs1 == 5'd11));
+      // vle64.v v1, (a1), v0.t   - a masked load, which no unit implements
+      check("TC masked vle64.v is not decoded", !sxrv_decode(32'h0005f087).valid);
+      // vle32.v v2, (a1)        - SEW = 32, which no datapath here has
+      check("TC vle32.v is not decoded", !sxrv_decode(32'h0205e107).valid);
+      // vadd.vv v2, v1, v1
+      check("TC vadd.vv -> OP_VALU and an integer add in the lane",
+            sxrv_decode(32'h02108157).op == OP_VALU && (sxrv_lane_decode(32'h02108157) == LOP_ADD));
+      // vfmacc.vv v2, v1, v3
+      check("TC vfmacc.vv -> OP_VALU and a fused multiply-add",
+            sxrv_decode(32'hb2309157).op == OP_VALU &&
+            (sxrv_lane_decode(32'hb2309157) == LOP_FFMA));
+      // vredsum.vs v6, v1, v0  - legal RVV, no reduction datapath: faults at the unit
+      check("TC vredsum.vs decodes as legal and has no datapath",
+            sxrv_decode(32'h02102357).valid && (sxrv_lane_decode(32'h02102357) == LOP_NONE));
+      // vse64.v v2, (a2)
+      check("TC vse64.v -> OP_VST with the data register in vs3 and no destination",
+            (sxrv_decode(32'h02067127).op == OP_VST) && !sxrv_decode(32'h02067127).writes_vreg);
+      // vluxei64.v v4, (a3), v1
+      check("TC vluxei64.v -> OP_VGATHER on the HOLSU",
+            (sxrv_decode(32'h0616f207).op == OP_VGATHER) &&
+            (sxrv_decode(32'h0616f207).fu == FU_HOLSU));
+      // vsuxei64.v v4, (a3), v1
+      check("TC vsuxei64.v -> OP_VSCATTER on the HOLSU",
+            (sxrv_decode(32'h0616f227).op == OP_VSCATTER));
+      // vlse64.v v5, (a1), a4   - strided, which the HBLSU cannot address yet
+      check("TC vlse64.v is not decoded", !sxrv_decode(32'h0ae5f287).valid);
+    end
+  endtask
+
   logic [31:0] INSTR_VALU [0:7];
   logic [31:0] INSTR_VLD  [0:7];
 
@@ -549,6 +613,7 @@ module tb_sxrv_sequencer;
     // T0 first: the decode table needs no simulation state, so a namespace regression is
     // reported before any queue behaviour can mask it.
     decode_table();
+    decode_toolchain();
 
     // ------------------------------------------------------------------ T2 one op
     issue(INSTR_VALU[0], 8'd1);
