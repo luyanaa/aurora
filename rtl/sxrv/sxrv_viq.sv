@@ -291,7 +291,10 @@ module sxrv_viq #(
         dispatched[head] <= 1'b0;
         completed[head]  <= 1'b0;
         head  <= IDX_W'(head + 1'b1);
-        count <= CNT_W'(count - 1'b1);
+        // count is updated once, from one expression, at the bottom of this block: a
+        // retire and a push in the same cycle used to write it twice, and the second
+        // assignment silently won, so a simultaneous push+retire *incremented* the
+        // occupancy. push_idx is head + count, so the error also mis-addresses the slot.
         if (ent[head].is_fence && barrier_valid && (ent[head].seq == barrier_seq))
           barrier_valid <= 1'b0;
       end
@@ -306,12 +309,23 @@ module sxrv_viq #(
         gen_ctr             <= 4'(gen_ctr + 1'b1);
         dispatched[push_idx]<= 1'b0;
         completed[push_idx] <= 1'b0;
-        count <= CNT_W'(count + 1'b1);
+
         if (push_entry_i.is_fence && !barrier_valid) begin
           barrier_valid <= 1'b1;
           barrier_seq   <= push_entry_i.seq;
         end
       end
+
+      // Occupancy, once and from one expression. A retire and a push can happen in the
+      // same cycle, and two separate nonblocking assignments to count meant the second one
+      // silently won: a simultaneous push+retire incremented the occupancy instead of
+      // leaving it alone. Since push_idx is head + count, the error also mis-addressed
+      // the slot that was being written.
+      case ({push_valid_i && push_ready_o, retire_valid_o && retire_ack_i})
+        2'b10:   count <= CNT_W'(count + 1'b1);
+        2'b01:   count <= CNT_W'(count - 1'b1);
+        default: count <= count;
+      endcase
     end
   end
 
@@ -325,6 +339,21 @@ module sxrv_viq #(
         assert (count != '0) else $error("sxrv_viq: retire without entry");
       if (push_valid_i && push_ready_o)
         assert (count < CNT_W'(DEPTH)) else $error("sxrv_viq: push into full queue");
+      // Occupancy against the entries themselves. This is the assertion the 2026-12
+      // deadlock needed: count is a summary of state that is also stored in ent[].valid,
+      // and the two disagreeing is what made a queue with fourteen live entries report
+      // itself full and never drain.
+      begin : occupancy_check
+        logic [CNT_W-1:0] live;
+        live = '0;
+        for (int unsigned i = 0; i < DEPTH; i++) live = CNT_W'(live + CNT_W'(ent[i].valid));
+        assert (live == count)
+          else $error("sxrv_viq: count=%0d but %0d entries are valid", count, live);
+      end
+      // A slot is never handed to a new instruction while it still holds one.
+      if (push_valid_i && push_ready_o)
+        assert (!ent[IDX_W'((IDX_W'(head) + IDX_W'(count)) % IDX_W'(DEPTH))].valid)
+          else $error("sxrv_viq: push into a slot which is still valid");
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         if (done_valid_i[f] && ent[done_i[f].idx].valid &&
             (ent[done_i[f].idx].gen == done_i[f].gen))

@@ -633,14 +633,16 @@ module tb_sxrv_sequencer;
     // The queue's sequence number is 6 bits, so a plain ">" compares 3 after 61 as older.
     // Ten rounds of eight accepted instructions push the counter past the wrap before the
     // barrier goes in.
-    // One instruction at a time with its own drain: 72 accepts carry the 6-bit sequence
-    // counter past 63 and into its second half, which is what the barrier has to survive.
-    for (int unsigned r = 0; r < 9; r++) begin
-      for (int unsigned i = 0; i < 8; i++) begin
-        issue(INSTR_VALU[i], 8'(i));
-        wait_cycles(20);
-      end
-    end
+    // Sixteen back-to-back issues with no drain between them. This is the configuration
+    // that used to stall forever: every accept now coincides with a retire, which is
+    // exactly the cycle the occupancy counter used to increment instead of holding, so the
+    // queue reported itself full while it was emptying. It also carries the 6-bit sequence
+    // counter past its wrap, which is what the barrier below has to survive.
+    for (int unsigned r = 0; r < 12; r++)
+      for (int unsigned i = 0; i < 8; i++) issue(INSTR_VALU[i], 8'(i));
+    wait_cycles(400);
+    check("T13 sixteen back-to-back issues per round drain completely",
+          empty && (free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS)));
     check("T13 the wrap rounds drained", empty);
     fu_hold[0] = 1'b1;                    // hold the VFU so the fence has to wait
     issue(INSTR_VALU[3], 8'd230);

@@ -348,13 +348,49 @@ completes in 6 cycles with **0 beats**. The 128-element case is byte-identical b
 which is the point: correctness without a performance regression on the path that was already
 right.
 
-### One open item this milestone found rather than fixed
+### The stall T13 found, and what it was
 
-While writing T13, a 16-deep VIQ filled with sixteen `vadd`s over eight registers stalls and
-never drains: `count = 16`, `free = 17`, `barrier = 0`, `seq = 46`. The test now issues each
-instruction with its own drain so that it tests the barrier and not this, but the stall is
-real and is recorded here as the first item of M1: **find it before adding chaining**, because
-chaining changes exactly this eligibility logic.
+A 16-deep VIQ filled with sixteen back-to-back `vadd`s stalled and never drained:
+`count = 16`, `free = 17`, `barrier = 0`, `seq = 46`. The root cause is a two-assignment bug
+in the occupancy counter, exactly where it was suspected:
+
+```
+if (retire) begin ... count <= count - 1; end
+if (push)   begin ... count <= count + 1; end      // wins
+```
+
+A retire and a push in the same cycle are the normal case once the pipeline is full — every
+accept coincides with a retire — and the second nonblocking assignment silently won, so the
+occupancy **incremented** while the queue was emptying. `push_idx = head + count`, so the same
+error also mis-addressed the slot being written. `count` is now updated once per cycle from a
+single expression (`case ({push_fire, retire_fire})`), the flush clear moved with it, and model
+lint confirms one driver. Measured: the pattern that used to hang now drains, and the whole
+testbench fell from 2612 to 1975 cycles because the test no longer needs a drain between
+issues. Sequencer checks: 80 → 81.
+
+### Four things a review of this commit found, recorded for M1
+
+1. **One barrier register is not enough.** Only one `barrier_seq` exists and a new fence is
+   recorded only when `barrier_valid` is 0, so two fences in the queue give one barrier: when
+   the first retires, the second does not become the barrier. Compute the barrier from the
+   oldest un-retired fence in the queue, or keep a fence bitmap.
+2. **Fault recovery is not yet a precise exception.** Rolling back one mapping and freeing
+   `pr_dst` is right for the faulted instruction, but younger instructions in the queue that
+   depend on its uncommitted mapping are not discarded. The full transaction is: block
+   dispatch and commit, drop every younger entry, restore `spec` from `arch`, reclaim the
+   speculative registers, and quiesce the memory units — coordinated with CVA6's exception
+   port.
+3. **Gather/scatter is still an absolute-address gather.** The offset register's value is
+   used as the address; standard RVV indexed accesses are `X[rs1] + V[vs2]`. The encoding and
+   the routing are standard now, the address arithmetic is not. `vlse64.v`/`vsse64.v` decode
+   and route but the HBLSU ignores the stride, and the masked forms have no mask. Until they
+   are implemented, strided and masked memory operations must **reject or trap**, not execute
+   with the wrong semantics.
+4. **`vl` alone is not tail-undisturbed.** Not writing the tail of the freshly allocated
+   physical register is not the same as preserving the tail of the architectural one: the
+   destination is a new register, so the old mapping's tail has to be copied, merged, or
+   handled by group-level copy-on-write. `vl = 0` is the same problem in its purest form — a
+   register with no valid data must not be committed as the architectural register.
 
 ```
 make check   # lint 13 modules / 0 warnings, 351 checks, area, anchors, overlay, generator
