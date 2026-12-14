@@ -13,7 +13,9 @@
 //   * RAW is enforced on architectural indices; WAW/WAR are handled by renaming
 //   * memory operations dispatch in order among themselves, so the LSU sees a
 //     program-ordered stream and may still complete out of order
-//   * fence.v is a barrier: younger entries wait until every older entry has retired
+//   * fence.v is a barrier: younger entries wait until every older entry has retired.
+//     The barrier is a *derived* signal - the oldest live fence in the queue - not a
+//     latched one, so any number of fences can be in flight at once
 //   * dma.wait(tag) waits for one bit in the DMA completion bitmap
 //
 // The O(DEPTH^2) dependency scan is deliberate for a 16-entry queue: 256 5-bit
@@ -60,7 +62,6 @@ module sxrv_viq #(
 
   localparam int unsigned IDX_W = $clog2(DEPTH);
   localparam int unsigned CNT_W = $clog2(DEPTH + 1);
-  localparam int unsigned SEQ_W = 6;
 
   sxrv_pkg::viq_entry_t ent [DEPTH];
   logic                 dispatched [DEPTH];
@@ -71,8 +72,10 @@ module sxrv_viq #(
 
   logic [IDX_W-1:0]     head;
   logic [CNT_W-1:0]     count;
-  logic [SEQ_W-1:0]     barrier_seq;
   logic [3:0]           gen_ctr;
+
+  logic [IDX_W-1:0]     barrier_idx;
+  logic [CNT_W-1:0]     barrier_age;
   logic                 barrier_valid;
 
   logic [IDX_W-1:0]     push_idx;
@@ -102,15 +105,35 @@ module sxrv_viq #(
     end
   end
 
-  // Is a younger than b, in the 6-bit sequence space? True when the forward distance from
-  // b to a is between 1 and HALF-1. Comparisons of wrapped counters cannot use ">", and
-  // with at most DEPTH outstanding entries the distance is bounded well inside HALF.
-  function automatic logic seq_younger(input logic [SEQ_W-1:0] a,
-                                       input logic [SEQ_W-1:0] b);
-    logic [SEQ_W-1:0] d;
-    d = SEQ_W'(a - b);
-    return (d != '0) && (d < SEQ_W'(1 << (SEQ_W - 1)));
-  endfunction
+  // ---------------------------------------------------------------------------
+  // Barrier: the oldest live fence
+  // ---------------------------------------------------------------------------
+  // Latching the fence that happened to arrive when no barrier was live is what the
+  // first version did, and it only tracks one fence: with `vadd, fence.v, vadd,
+  // fence.v, vadd` the second fence was dropped on the floor, so the moment the first
+  // one retired every younger instruction - including those behind the second barrier -
+  // dispatched freely. Deriving the barrier from the queue instead makes any number of
+  // fences correct for free, and it removes the modular sequence comparison: entries
+  // live in a contiguous window [head, head+count), so `age` orders them exactly, while
+  // a 6-bit sequence number needs a "distance is below HALF" argument that the
+  // multi-fence case does not have.
+  //
+  // A fence counts as long as it has not retired, including the cycle it sits at the head
+  // already completed. Excluding the completed-but-not-retired head would open a one-cycle
+  // window in which the entries directly behind it dispatch before the fence leaves, and
+  // "younger work waits until the fence retires" is the contract the fence was added for.
+  always_comb begin
+    barrier_valid = 1'b0;
+    barrier_idx   = '0;
+    barrier_age   = '1;
+    for (int unsigned i = 0; i < DEPTH; i++) begin
+      if (ent[i].valid && ent[i].is_fence && (age[i] < count) && (age[i] < barrier_age)) begin
+        barrier_valid = 1'b1;
+        barrier_idx   = IDX_W'(i);
+        barrier_age   = age[i];
+      end
+    end
+  end
 
   // ---------------------------------------------------------------------------
   // Eligibility
@@ -120,12 +143,10 @@ module sxrv_viq #(
       cand[i] = ent[i].valid && !dispatched[i] && !completed[i] && (age[i] < count);
       // Fences never dispatch to a unit; they complete in the retire path.
       if (ent[i].is_fence) cand[i] = 1'b0;
-      // Barrier: younger entries wait.
-      // Younger than the barrier, in modular arithmetic. A plain ">" breaks at the 6-bit
-      // wrap: entry 3 pushed after entry 61 has seq 3 < 61 and would be treated as older
-      // than the barrier, so it dispatches before the fence retires. The distance from the
-      // barrier is never more than DEPTH (16) while HALF is 32, so the test is exact.
-      if (cand[i] && barrier_valid && seq_younger(ent[i].seq, barrier_seq)) cand[i] = 1'b0;
+      // Barrier: younger entries wait for the oldest live fence. Ages are unique within
+      // the window [head, head+count), so this compares exactly - no wrap, no window
+      // argument, and every fence in the queue is represented, not just the first.
+      if (cand[i] && barrier_valid && (age[i] > barrier_age)) cand[i] = 1'b0;
       // dma.wait(tag)
       if (cand[i] && ent[i].is_dmawait && !dma_done_i[ent[i].dma_tag]) cand[i] = 1'b0;
       // RAW against older, not-yet-completed producers, and in-order memory issue.
@@ -241,8 +262,6 @@ module sxrv_viq #(
     if (!rst_ni) begin
       head          <= '0;
       count         <= '0;
-      barrier_seq   <= '0;
-      barrier_valid <= 1'b0;
       // A constant reset value is required: an async reset that loads an expression
       // becomes an async-load flop ($aldff), which no open standard-cell library has,
       // and which yosys reports as an unmapped cell with unknown area. The generation
@@ -259,7 +278,6 @@ module sxrv_viq #(
     end else if (flush_i) begin
       head          <= '0;
       count         <= '0;
-      barrier_valid <= 1'b0;
       gen_ctr       <= 4'(gen_ctr + 1'b1);
       for (int unsigned i = 0; i < DEPTH; i++) begin
         ent[i].valid  <= 1'b0;
@@ -295,8 +313,6 @@ module sxrv_viq #(
         // retire and a push in the same cycle used to write it twice, and the second
         // assignment silently won, so a simultaneous push+retire *incremented* the
         // occupancy. push_idx is head + count, so the error also mis-addresses the slot.
-        if (ent[head].is_fence && barrier_valid && (ent[head].seq == barrier_seq))
-          barrier_valid <= 1'b0;
       end
 
       // Fence completion: the oldest entry, a fence, with every older entry retired.
@@ -309,11 +325,6 @@ module sxrv_viq #(
         gen_ctr             <= 4'(gen_ctr + 1'b1);
         dispatched[push_idx]<= 1'b0;
         completed[push_idx] <= 1'b0;
-
-        if (push_entry_i.is_fence && !barrier_valid) begin
-          barrier_valid <= 1'b1;
-          barrier_seq   <= push_entry_i.seq;
-        end
       end
 
       // Occupancy, once and from one expression. A retire and a push can happen in the
@@ -350,15 +361,40 @@ module sxrv_viq #(
         assert (live == count)
           else $error("sxrv_viq: count=%0d but %0d entries are valid", count, live);
       end
-      // A slot is never handed to a new instruction while it still holds one.
+      // A slot is never handed to a new instruction while it still holds one. This is
+      // push_idx itself, not a re-derivation: the first version wrote the index as
+      // 4'(head) + 4'(count) reduced modulo 4'(DEPTH), and 4'(16) is zero, so the
+      // assertion divided by zero and fired on the first legitimate wrap (head = 3,
+      // count = 14, where slot 0 really is live). It reported a bug in the queue that
+      // was in the check.
       if (push_valid_i && push_ready_o)
-        assert (!ent[IDX_W'((IDX_W'(head) + IDX_W'(count)) % IDX_W'(DEPTH))].valid)
-          else $error("sxrv_viq: push into a slot which is still valid");
+        assert (!ent[push_idx].valid)
+          else $error("sxrv_viq: push into slot %0d, which is still valid", push_idx);
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         if (done_valid_i[f] && ent[done_i[f].idx].valid &&
             (ent[done_i[f].idx].gen == done_i[f].gen))
           assert (ent[done_i[f].idx].fu == sxrv_pkg::fu_e'(f))
             else $error("sxrv_viq: completion on wrong unit for slot %0d", done_i[f].idx);
+      end
+      // The barrier must name a live fence, and no live fence may sit ahead of it. The
+      // single latched barrier these checks replace could hold a stale sequence number
+      // while a second fence sat in the queue waiting to be recognised.
+      if (barrier_valid)
+        assert (ent[barrier_idx].valid && ent[barrier_idx].is_fence)
+          else $error("sxrv_viq: barrier points at slot %0d, which is not a live fence",
+                      barrier_idx);
+      for (int unsigned i = 0; i < DEPTH; i++) begin
+        if (ent[i].valid && ent[i].is_fence && (age[i] < count))
+          assert (barrier_valid && (barrier_age <= age[i]))
+            else $error("sxrv_viq: fence in slot %0d is not covered by the barrier", i);
+      end
+      // Nothing younger than the barrier is dispatched. This is the property
+      // `vadd, fence.v, vadd, fence.v, vadd` violated: the second fence was never
+      // recorded, so what sat behind it dispatched the cycle the first one retired.
+      for (int unsigned p = 0; p < PORTS; p++) begin
+        if (disp_fire_o[p])
+          assert (!(barrier_valid && (age[sel_idx[p]] > barrier_age)))
+            else $error("sxrv_viq: slot %0d dispatched past a live fence", sel_idx[p]);
       end
     end
   end

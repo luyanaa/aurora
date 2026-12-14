@@ -188,6 +188,9 @@ module tb_sxrv_sequencer;
       fault_id_seen <= 8'(fault_id);
     end
   end
+  logic [7:0]  arch_v1;
+  logic [7:0]  arch_v2;
+  logic [7:0]  arch_v3;
   bit          saw_result_71;
   bit          saw_barrier;
   bit          saw_dual;
@@ -230,6 +233,15 @@ module tb_sxrv_sequencer;
     int unsigned n;
     n = 0;
     while (!empty && (n < max_cycles)) begin
+      @(posedge clk);
+      n++;
+    end
+  endtask
+
+  task automatic wait_dispatch(input logic [ID_W-1:0] id, input int unsigned max_cycles);
+    int unsigned n;
+    n = 0;
+    while ((dispatch_time[id] == 0) && (n < max_cycles)) begin
       @(posedge clk);
       n++;
     end
@@ -325,10 +337,24 @@ module tb_sxrv_sequencer;
       d = sxrv_decode(w);
       check("T0 vle64.v -> OP_VLD on the HBLSU",
             d.valid && (d.op == OP_VLD) && (d.fu == FU_HBLSU) && d.writes_vreg && (d.vd == 5'd1));
+      // Strided and masked memory forms do not decode until the units implement them:
+      // both used to execute as a different instruction with no indication that anything
+      // was missing. The checks below are the contract, not an aspiration.
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_STRIDED,
                              1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
-      check("T0 vlse64.v -> OP_VLD on the HBLSU, stride in rs2",
-            d.valid && (d.op == OP_VLD) && (d.fu == FU_HBLSU) && (d.vs2 == 5'd3));
+      check("T0 vlse64.v (mop = 10) is not decoded while the HBLSU ignores rs2", !d.valid);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_STRIDED,
+                             1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
+      check("T0 vsse64.v (mop = 10) is not decoded", !d.valid);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
+                             1'b0, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
+      check("T0 masked vle64.v (vm = 0) is not decoded", !d.valid);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
+                             1'b0, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
+      check("T0 masked vse64.v (vm = 0) is not decoded", !d.valid);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_INDEXED,
+                             1'b0, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
+      check("T0 masked vluxei64.v (vm = 0) is not decoded", !d.valid);
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_INDEXED,
                              1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
       check("T0 vluxei64.v -> OP_VGATHER on the HOLSU",
@@ -630,9 +656,11 @@ module tb_sxrv_sequencer;
     check("T12 the speculative map was rolled back", dut.i_rat.spec[5] == arch_base);
 
     // ------------------------------------ T13 M0: the barrier across a sequence wrap
-    // The queue's sequence number is 6 bits, so a plain ">" compares 3 after 61 as older.
-    // Ten rounds of eight accepted instructions push the counter past the wrap before the
-    // barrier goes in.
+    // Ten rounds of eight accepted instructions push the 6-bit sequence counter past its
+    // wrap before the barrier goes in. The barrier no longer compares sequence numbers -
+    // it orders by queue age, which is exact inside the live window - so what this test
+    // now pins is that the wrap itself breaks nothing: the counter keeps counting, the
+    // fence raised after it still holds the younger load, and the queue still drains.
     // Sixteen back-to-back issues with no drain between them. This is the configuration
     // that used to stall forever: every accept now coincides with a retire, which is
     // exactly the cycle the occupancy counter used to increment instead of holding, so the
@@ -654,6 +682,61 @@ module tb_sxrv_sequencer;
     wait_cycles(200);
     check("T13 the barrier released and the load dispatched", dispatch_time[232] != 0);
     check("T13 drained after the wrap test", empty);
+
+    // ------------------------------------ T14 M0.1: two fences in flight at once
+    // The queue used to hold one latched barrier: a fence arriving while another one was
+    // live was never recorded. The second barrier therefore disappeared the moment the
+    // first retired, and everything behind it - including an instruction that must wait
+    // for a load started after that barrier - dispatched as if no fence existed.
+    //
+    // The load is the discriminator: it is the only instruction between the two fences,
+    // and the consumer behind the second fence is deliberately in a different unit (VFU)
+    // and touches disjoint registers (v0/v1 against v4/v6), so nothing but the second
+    // barrier can hold it back.
+    issue(INSTR_VALU[4], 8'd240);         // writes v4, reads v4/v5
+    issue(enc_fence(),   8'd241);         // fence A
+    issue(INSTR_VLD[6],  8'd242);         // HBLSU: the only work between the fences
+    issue(enc_fence(),   8'd243);         // fence B
+    issue(INSTR_VALU[0], 8'd244);         // VFU: writes v0, reads v0/v1
+    wait_dispatch(8'd242, 40);
+    check("T14 the load between two fences dispatched", dispatch_time[242] != 0);
+    wait_cycles(2);
+    check("T14 the second fence still holds the consumer behind it", dispatch_time[244] == 0);
+    check("T14 the barrier is still raised after the first fence retired", barrier);
+    wait_cycles(60);
+    check("T14 the consumer dispatched once the second fence retired",
+          (dispatch_time[244] != 0) && (dispatch_time[244] > dispatch_time[242]));
+    check("T14 drained after the two-fence test", empty);
+
+    // ---------------------------------- T15 M0.1: a trap takes the younger window with it
+    // The recovery used to roll back exactly one register - the faulting instruction's - and
+    // leave everything younger in the queue. That is not a recovery: the younger instructions
+    // then retire behind a trap, committing mappings whose dependencies were resolved
+    // against a speculative map that no longer exists. The measurements below are the
+    // architectural ones, not a count of what the sequencer dropped: the committed map of
+    // both registers the younger instructions wrote, the size of the free list, and whether
+    // the queue is quiet at all.
+    arch_v1 = dut.i_rat.arch[1];
+    arch_v2 = dut.i_rat.arch[2];
+    issue(enc_vmmacc(5'd6, 6'd32), 8'd250);     // faults at the null MXU, writes v6
+    issue(INSTR_VALU[1], 8'd251);               // younger: vadd v1, v1, v2
+    issue(INSTR_VLD[2],  8'd252);               // younger: vle64 v2
+    wait_cycles(40);
+    check("T15 the trap retired with its id", saw_fault && (fault_id_seen == 8'd250));
+    check("T15 the younger window was discarded rather than retired", empty);
+    check("T15 a younger write left no architectural mapping behind",
+          (dut.i_rat.arch[1] == arch_v1) && (dut.i_rat.arch[2] == arch_v2));
+    check("T15 the speculative map equals the committed map for both",
+          (dut.i_rat.spec[1] == dut.i_rat.arch[1]) &&
+          (dut.i_rat.spec[2] == dut.i_rat.arch[2]));
+    check("T15 every physical register came back",
+          free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
+    // ... and the sequencer is usable afterwards: a fresh operation commits normally.
+    arch_v3 = dut.i_rat.arch[3];
+    issue(INSTR_VALU[3], 8'd253);
+    wait_cycles(40);
+    check("T15 the sequencer accepts and commits work after a recovery",
+          (dut.i_rat.arch[3] != arch_v3) && (dut.i_rat.spec[3] == dut.i_rat.arch[3]) && empty);
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (cycles=%0d)", checks, errors, cycle);

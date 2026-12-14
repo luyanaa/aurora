@@ -119,7 +119,40 @@ module sxrv_sequencer #(
   sxrv_pkg::viq_entry_t entry_in;
 
   assign dec       = sxrv_pkg::sxrv_decode(issue_instr_i);
-  assign flush_all = flush_i | kill_valid_i;
+
+  // ---------------------------------------------------------------------------
+  // Fault recovery: one transaction, not a per-register patch
+  //
+  // A trapped instruction retires without committing, and everything younger than it is
+  // wrong by construction - a trap must not be followed by a partially executed tail. The
+  // recovery is therefore a whole-queue flush one cycle after the faulting instruction
+  // retires: the queue drops every younger entry, the rename file restores spec <= arch and
+  // rebuilds the free bitmap from the committed map, which returns every register the
+  // discarded instructions had allocated as well as the faulting instruction's own
+  // destination. Issue is held for both cycles, so nothing slips into the gap.
+  //
+  // Rolling back only the faulting instruction's own mapping - which is what the previous
+  // version did - leaves the younger allocations in place: consider vadd v1 (faults),
+  // vadd v1, vmacc v2, v1. After a single-register rollback the architectural map of v1 is
+  // back at its pre-fault value while the queue still holds a dependent instruction that
+  // will read the *speculative* mapping of v1. The dependencies are then consistent with a
+  // map that no longer exists.
+  //
+  // What this does not do yet is quiesce the units: an operation dispatched in the fault
+  // cycle still runs to completion, and its writeback is dropped by the queue's incarnation
+  // tag. CVA6's exception port is what turns that into a full pipeline redirect; until the
+  // interrupt interface is wired (reports/15, M1) this is the sequencer's whole recovery.
+  // ---------------------------------------------------------------------------
+  logic fault_recover_q;
+  logic fault_recover;
+
+  assign fault_recover = retire_fire && retire_fault;
+  assign flush_all     = flush_i | kill_valid_i | fault_recover_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) fault_recover_q <= 1'b0;
+    else         fault_recover_q <= fault_recover;
+  end
 
   // ---------------------------------------------------------------------------
   // Rename: three read ports (vs1, vs2, vd) and one allocate port.
@@ -171,7 +204,10 @@ module sxrv_sequencer #(
   // ---------------------------------------------------------------------------
   // Issue handshake
   // ---------------------------------------------------------------------------
-  assign issue_ready_o  = !flush_all && push_ready && (!dec.writes_vreg || alloc_ok);
+  // fault_recover as well as flush_all: the cycle the fault retires is the last cycle in
+  // which accepting an instruction would be pointless, and the cycle after it is the flush.
+  assign issue_ready_o  = !flush_all && !fault_recover && push_ready &&
+                          (!dec.writes_vreg || alloc_ok);
   // CV-X-IF: accept tells the core the instruction has been taken. Asserting it merely
   // because the instruction decodes would lose it whenever the queue is full or a
   // physical register cannot be allocated, so it is gated by the same readiness that

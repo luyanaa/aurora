@@ -394,6 +394,7 @@ issues. Sequencer checks: 80 → 81.
 
 ```
 make check   # lint 13 modules / 0 warnings, 351 checks, area, anchors, overlay, generator
+#             (the count is 381 after section 15.10)
 ```
 
 ## 15.9 HBLSU `vl` closure, measured
@@ -452,3 +453,159 @@ near the top of the 32-bit space would have fataled; it now uses the `vl`-bounde
 And the fill-count contract asserted `fills == LANES*ELEMS` on the completion of any operation,
 which only worked because the guard skipped stores; it now compares against the accepted `vl`
 and is reset on every accept.
+
+## 15.10 The second M0 pass: barriers, recovery, legality, and the address arithmetic
+
+The four items §15.8 recorded for M1 were not all the same size. Three of them turned out to be
+state-machine work inside modules that already exist (`fence.v`, fault recovery, the HOLSU's
+address), one was a decode decision, and one — the tail merge — is the only item on the list
+that needs a new datapath. This section is what the first four cost and what they now measure.
+
+`make check` is green at **381 checks** (sequencer 96, peripherals 22, lane 28, HBLSU 141,
+HOLSU 77, core 17), 13 modules lint clean, six anchors, four patches, generator drift clean. The
+area ledger still reads 511 integration + 1 182 execution kGE: it is a hand-maintained estimate and
+this pass did not move it, so nothing here claims a measured delta — the adder and the `vl` latch
+add a little to the HOLSU, the retired sequence comparator subtracts a little from the queue, and
+the next ASIC run is what will say by how much.
+
+### A regression this pass found in its own predecessor
+
+`e84a7c7` was verified with `make lint` only. `make sim` was red at that commit, and not for a
+design reason: the occupancy assertion it added computed the push slot as
+`(4'(head) + 4'(count)) % 4'(DEPTH)`, and `4'(16)` is **zero**. The modulo was a divide by zero,
+Verilator answered 0, and the assertion fired the first time the queue legitimately wrapped
+(`head = 3, count = 14`, where slot 0 really is live). The message said "push into a slot which
+is still valid" — a plausible-sounding design bug that did not exist.
+
+The lesson is not "assertions are hard", it is that a check which re-derives an index instead of
+using the one the logic uses can only ever be wrong in a way that looks like a finding. It now
+asserts `!ent[push_idx].valid`, which is the same expression the push uses. Recorded here because
+the previous section reported this commit as closed on the strength of a lint run, and the
+sequencer bench is what would have said otherwise.
+
+### Multi-fence ordering: the barrier is derived, not latched
+
+`fence.v` latched the *first* fence and cleared it on that fence's retirement. A second fence
+arriving while the first was live was never recorded, so the sequence
+
+```
+vadd, fence.v, vadd, fence.v, vadd
+```
+
+lost its second barrier entirely: the cycle the first fence retired, everything younger — including
+what the second fence was meant to hold — dispatched.
+
+The fix removes the latched state instead of extending it. `barrier_valid`/`barrier_age` are now an
+`always_comb` scan for the *oldest live fence* (`ent[i].valid && ent[i].is_fence &&
+age[i] < count`, minimum age wins), and eligibility blocks any entry whose `age` exceeds it. Two
+consequences worth stating:
+
+* Any number of fences in flight is correct with no extra state, and there is no per-fence bookkeeping
+  to get wrong when three of them overlap.
+* The 6-bit modular sequence comparison disappears from the barrier entirely. Entries live in the
+  contiguous window `[head, head+count)`, so queue age orders them exactly; the sequence number
+  needed a "the distance is below HALF" argument that the multi-fence case does not support. `seq`
+  stays in the entry as an observability field and is no longer compared.
+
+Three assertions were added with it: the barrier names a live fence, no live fence is older than the
+barrier, and nothing younger than the barrier is dispatched. `tb_sxrv_sequencer` T14 drives
+`vadd, fence A, load, fence B, vadd`, with the trailing `vadd` in a different unit and on disjoint
+registers so that only the second barrier can hold it. Against the previous RTL the same test
+fails three checks; against the derived barrier it passes, and the check that discriminates is that
+the trailing `vadd` dispatched no earlier than the load's own latency after the load went out.
+
+### Fault recovery is one transaction
+
+`e84a7c7` rolled back one register — the faulting instruction's own — and left every younger entry
+in the queue. Those entries then retired behind a trap, committing mappings whose dependencies had
+been resolved against a speculative map that no longer existed. Concretely, for
+`vadd v1 (faults), vadd v1, vmacc v2, v1`: the architectural map of `v1` returns to its pre-fault
+value while the queue still holds consumers of the discarded mapping.
+
+Recovery is now a whole-queue flush one cycle after the faulting instruction retires
+(`fault_recover_q` folds into `flush_all`), which drops the younger window, restores `spec <= arch`
+and rebuilds the free bitmap from the committed map. Every physical register the discarded
+instructions had allocated comes back, and so does the faulting instruction's own destination. Issue
+is held for the fault cycle and the flush cycle, so nothing slips into the gap.
+
+`tb_sxrv_sequencer` T15 measures the architectural outcome rather than the mechanism: the committed
+map of both registers the younger instructions wrote, the speculative map equalling the committed
+map, the free list being whole, the queue being quiet, and a fresh operation committing normally
+afterwards. Against the previous sequencer exactly one check fails — the committed map of the
+younger write — which is the defect, stated as an architectural fact.
+
+What this still does not do is quiesce the units: an operation dispatched in the fault cycle runs to
+completion and its writeback is dropped by the queue's incarnation tag. CVA6's exception port is
+what turns that into a pipeline redirect, and wiring it is an M1 item, not something to half-build
+here.
+
+### Strided and masked memory: rejected at decode, deliberately
+
+§15.8 item 3 said these must reject or trap. They now reject, and the rule stays the one in the
+`sxrv_pkg` header: an encoding whose *semantics* we do not implement is illegal rather than
+executed as something else.
+
+* `vlse64.v`/`vsse64.v` (`mop = 10`) used to decode to `OP_VLD`/`OP_VST` and the HBLSU never read
+  `rs2`, so a strided load read a unit-stride vector from the base. The stride is not a refinement
+  of the address, it *is* the address; the form stops decoding until the HBLSU's generator consumes
+  `rs2` (M3).
+* Masked forms (`vm = 0`) used to decode, and no unit has a mask operand, so a masked load executed
+  unmasked. `vm = 1` is now part of the load/store decode condition. Arithmetic is unaffected:
+  it still decodes and faults at the unit, which is the pre-existing legal-with-fault path.
+
+The old decode-table check asserted the strided mapping (`vlse64.v -> OP_VLD`). It was replaced, not
+deleted, by five checks: strided load and store are not decoded, masked load, masked store and
+masked indexed gather are not decoded. That is a change of contract, not a weakened test, and the
+report's own claim in §15.4 had already been wrong about which behaviour was implemented.
+
+### HOLSU: `X[rs1] + offset`, and `vl` as a bound
+
+Two standard semantics the unit did not have, both silent when wrong.
+
+The offsets were being used as the element addresses. Standard RVV defines `A_i = X[rs1] +
+V[vs2]_i`, so the register in `vs2` is a vector of byte offsets and the base is a scalar. This is
+correct only for a zero base register — which is what every existing test supplied, so the defect
+was invisible: a compiler that leaves a live pointer in `rs1` gets a gather to a wild address. The
+unit now latches `rs1` at dispatch, forms `va_sel = base_q + idx_sel`, and freezes the *offset* in
+`va_q` so a parked lane cannot add the base twice.
+
+`vl` was reported and ignored; the operation moved the whole register. With block interleaving lane
+`l` owns `[l*ELEMS, (l+1)*ELEMS)`, so the fix is `lane_ecnt(l) = clamp(vl - l*ELEMS, 0, ELEMS)`: a
+lane whose window is entirely above `vl` never leaves `L_N`, the last-element test compares against
+its own count, and `vl = 0` issues nothing at all. Elements above `vl` are never fetched, so they
+are never filled — which is the property the destination's unchanged contents demonstrate.
+
+Measured, in `tb_sxrv_holsu` (63 → **77** checks, one environment per parameterisation):
+
+| Case | Before | Now |
+| --- | --- | --- |
+| gather, `rs1 = 0xE000`, identity offsets | reads address `offset` | 128 elements byte-exact from `0xE000 + offset` |
+| scatter, `rs1 = 0xE800`, identity offsets | writes address `offset` | 128 elements byte-exact at `0xE800 + offset` |
+| gather, `vl = 40`, 4 lanes × 32 | 128 AR, 128 fills | 40 AR, 40 fills, 88 elements untouched |
+| gather, `vl = 0` | 128 AR | 0 AR, 0 fill, completes |
+| scatter, `vl = 40` | 128 W beats, whole register | 40 AW/W, 88 elements keep their preload |
+
+The unit's own fill-count assertion was written as `fills == LANES*ELEMS` and had to become
+`fills == min(vl, LANES*ELEMS)`. Writing that exposed one more instance of the same bug class as the
+VIQ assertion: the first version stored the expected count in `ECNT_W+1` bits, which is 7, and
+`128 mod 128 = 0` — so every full-width gather then "expected 0 fills". The width is now its own
+parameter. Two assertions in two modules, both wrong in the same way: a width or an index
+re-derived by hand instead of taken from the logic that owns it.
+
+### What is still open from the M0.1 list
+
+* **HBLSU tail merge under renaming.** Unchanged and now the largest single item: the destination
+  of a load is a fresh physical register, so not writing the tail is not preserving it. This needs
+  either a copy of the old tail into the new register or group-level copy-on-write, and `vl = 0`
+  needs the same answer in its purest form — a register with no valid data must not be committed.
+* **Vector CSR file and `vsetvl` writeback.** `vsetvli/vsetvl`/`vsetivli` decode, retire in order
+  and write nothing, so `vl`/`vtype` never leave the preload. Until this exists, a toolchain-generated
+  RVV binary cannot get past its first `vsetvli` with a correct `vl`.
+* **CVA6's exception port**, and with it the pipeline redirect that makes fault recovery a
+  architectural trap rather than a sequencer-local transaction.
+* **Stride and mask**, i.e. the two forms that now reject, and the HBLSU's per-element generator and
+  the mask operand that would let them back in.
+
+The next increment is the CSR file plus `vsetvl`, because it is the shortest path to the thing this
+project has not done yet: run a standard RVV binary produced by a standard toolchain, and compare it
+against Spike instruction by instruction.

@@ -115,15 +115,26 @@
 //   * OP-V, funct3 = 111: the three configuration instructions decode; the remainder of
 //     that encoding space (bit 31 = 1 with bits [29:25] != 00000, or bits [31:30] = 10)
 //     is *not* an RVV instruction and stays valid = 0.
-//   * load/store: only width = 111, nf = 000, mew = 0 is decoded. Segment forms
-//     (nf != 0), mew = 1, the other widths, whole-register/mask/fault-only-first lumop
-//     values and mop = 11 (indexed-ordered) stay valid = 0, because neither LSU tests
-//     those fields: they would silently execute as the plain form. Rejecting them at
-//     decode is the only way to guarantee they never execute; when the units learn to
-//     check, they move back to legal-with-fault. Masked (vm = 0) forms *are* accepted,
-//     because masking is a property of the datapath and the encoding is legal either
-//     way - which puts an obligation on the LSUs: they do not implement masking, so they
-//     must fault on vm = 0 before a masked form is ever issued through them.
+//   * load/store: only width = 111, nf = 000, mew = 0, vm = 1 and mop = 00/01 is
+//     decoded. Segment forms (nf != 0), mew = 1, the other widths,
+//     whole-register/mask/fault-only-first lumop values and mop = 11 (indexed-ordered)
+//     stay valid = 0, because neither LSU tests those fields: they would silently execute
+//     as the plain form. Rejecting them at decode is the only way to guarantee they never
+//     execute; when the units learn to check, they move back to legal-with-fault.
+//
+//     Two of those rejections are load-bearing rather than tidiness, and both were
+//     unilateral execution of a correct encoding with the wrong semantics:
+//       - masked forms (vm = 0) used to decode, and no unit has a mask operand, so
+//         vle64.v with vm = 0 executed as the *unmasked* load. Masking is a datapath
+//         property, so this rejection is a decode-level choice made for a specific
+//         reason: the encoding is legal, we do not implement it, and executing the wrong
+//         thing is worse than an illegal instruction. It goes back to legal-with-fault
+//         the moment an LSU can test vm.
+//       - strided forms (mop = 10) used to decode to OP_VLD/OP_VST, and the HBLSU never
+//         looked at rs2: vlse64.v v1,(x2),x3 read a unit-stride vector from x2. The
+//         stride is not an optional refinement of the address, it *is* the address, so
+//         the form stops decoding until the HBLSU's address generator consumes rs2
+//         (M3 in the milestone table of reports/15).
 
 // ===========================================================================
 // Retirement of the configuration instructions
@@ -527,7 +538,10 @@ package sxrv_pkg;
           // width = 111 (64-bit), nf = 000 (one field), mew = 0. Anything else in this
           // major opcode is a different element width, a segment form or the scalar FP
           // load (funct3 = 010/011); none of them is ours.
-          if ((f3 == WIDTH_64) && (instr[31:29] == 3'b000) && (instr[28] == 1'b0)) begin
+          // vm = 1 (bit 25) as well: a masked load has no mask to read, and executing it
+          // unmasked is a wrong answer rather than a missing feature.
+          if ((f3 == WIDTH_64) && (instr[31:29] == 3'b000) && (instr[28] == 1'b0) &&
+              (instr[25] == 1'b1)) begin
             case (instr[27:26])
               MOP_UNIT: begin
                 // lumop = 00000 is the plain element load. Whole-register, mask and
@@ -542,17 +556,14 @@ package sxrv_pkg;
               end
               MOP_INDEXED: begin
                 d.valid       = 1'b1;
-                d.op          = OP_VGATHER;   // indexed-unordered, offsets in vs2
+                d.op          = OP_VGATHER;   // indexed-unordered: base in rs1, offsets in vs2
                 d.fu          = FU_HOLSU;
                 d.writes_vreg = 1'b1;
               end
-              MOP_STRIDED: begin
-                d.valid       = 1'b1;
-                d.op          = OP_VLD;       // stride in rs2
-                d.fu          = FU_HBLSU;
-                d.writes_vreg = 1'b1;
-              end
-              default: ;                      // MOP_ORDERED: not decoded, see header
+              // MOP_STRIDED (mop = 10) is *not* decoded until the HBLSU consumes rs2:
+              // it used to map onto OP_VLD and read a unit-stride vector instead. See
+              // the header note.
+              default: ;                      // MOP_STRIDED and MOP_ORDERED: not decoded
             endcase
           end
         end
@@ -565,7 +576,8 @@ package sxrv_pkg;
         // reports the store forms as readers of vd so the queue enforces the RAW on the
         // data register as well.
         OPC_STORE_FP: begin
-          if ((f3 == WIDTH_64) && (instr[31:29] == 3'b000) && (instr[28] == 1'b0)) begin
+          if ((f3 == WIDTH_64) && (instr[31:29] == 3'b000) && (instr[28] == 1'b0) &&
+              (instr[25] == 1'b1)) begin
             case (instr[27:26])
               MOP_UNIT: begin
                 if (instr[24:20] == LUMOP_NORMAL) begin
@@ -576,15 +588,10 @@ package sxrv_pkg;
               end
               MOP_INDEXED: begin
                 d.valid = 1'b1;
-                d.op    = OP_VSCATTER;        // indexed-unordered, offsets in vs2
+                d.op    = OP_VSCATTER;        // indexed-unordered: base in rs1, offsets in vs2
                 d.fu    = FU_HOLSU;
               end
-              MOP_STRIDED: begin
-                d.valid = 1'b1;
-                d.op    = OP_VST;
-                d.fu    = FU_HBLSU;
-              end
-              default: ;                      // MOP_ORDERED: not decoded, see header
+              default: ;                      // MOP_STRIDED and MOP_ORDERED: not decoded
             endcase
           end
         end

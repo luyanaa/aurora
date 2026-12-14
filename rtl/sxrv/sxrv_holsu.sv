@@ -97,9 +97,20 @@
 // arbitrates neither port against the HBLSU: a core in which both can be live at the same
 // time has to own that arbitration, which is why the ports are passed out unchanged.
 //
-// vl is not consulted: like the HBLSU, the operation covers the whole register and the tail
-// is agnostic (vta = 1, the Phase 1 compiler contract). A shorter vl is reported, not
-// silently obeyed, because obeying it needs the per-element mask Phase 2 has not built.
+// Address semantics. An indexed element address is X[rs1] + offset[i] - the scalar base
+// plus the offset element, both 64 bits, no scaling (the offsets are byte offsets, and
+// with SEW = 64 the index element is already the widest the ISA defines). The base is
+// latched from the dispatch packet, the offset comes from the vector register on the drain
+// port, and va_q freezes the *offset* so that a parked lane re-adds the same base instead
+// of adding it twice. While the encoding was private this unit read the offsets as
+// addresses, which is right only for a zero base register; that is now a bug fix and not
+// a Phase 2 feature.
+//
+// vl is obeyed. Block interleaving gives lane l the element window [l*ELEMS, (l+1)*ELEMS),
+// and vl cuts each window somewhere: lane l issues exactly clamp(vl - l*ELEMS, 0, ELEMS)
+// transactions, so a short operation is a short transaction stream, an element above vl is
+// never fetched and never filled, and vl = 0 issues nothing at all. What is still missing is
+// the mask - vm = 0 does not decode - so an element is either inside vl or not present.
 
 `ifndef SXRV_HOLSU_SV
 `define SXRV_HOLSU_SV
@@ -266,6 +277,14 @@ module sxrv_holsu #(
   logic             op_store_q;
   logic [REG_W-1:0] areg_q;        // register that holds the element addresses
   logic [REG_W-1:0] dreg_q;        // gather destination
+  // Base and length, latched at dispatch. An indexed access is X[rs1] + index, not the
+  // index alone: the register the offsets live in is a *vector*, and RVV defines the
+  // element address as the scalar base plus the offset element. Reading the offsets as
+  // addresses - which this unit did while the encoding was private - is only correct
+  // when rs1 happens to be zero, and a compiler that leaves a live pointer in the base
+  // register gets a silent wild access instead of a gather.
+  logic [63:0]      base_q;
+  logic [63:0]      vl_q;          // elements the operation may touch
   logic             accept;
 
   assign disp_ready_o = !busy_q;
@@ -333,13 +352,19 @@ module sxrv_holsu #(
   // ---------------------------------------------------------------------------
   // Address presented to the translation stage
   // ---------------------------------------------------------------------------
-  logic [LANES-1:0][63:0]      va_sel;
+  logic [LANES-1:0][63:0]      idx_sel;    // the offset element, before the base
+  logic [LANES-1:0][63:0]      va_sel;     // base + offset: the element's virtual address
   logic [LANES-1:0][VPN_W-1:0] va_vpn;
 
+  // The offset sits on the drain port in L_T and in va_q afterwards, so keeping the
+  // *offset* frozen and adding the base on the way out means a parked lane cannot add the
+  // base twice. va_q therefore holds what the state machine froze - an offset - and the
+  // address is one sum in front of the translation stage.
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      va_sel[l] = (lstate[l] == L_T) ? drain_data_i[l] : va_q[l];
-      va_vpn[l] = va_sel[l][63:12];
+      idx_sel[l] = (lstate[l] == L_T) ? drain_data_i[l] : va_q[l];
+      va_sel[l]  = base_q + idx_sel[l];
+      va_vpn[l]  = va_sel[l][63:12];
     end
   end
 
@@ -621,16 +646,33 @@ module sxrv_holsu #(
   // ---------------------------------------------------------------------------
   // Lane control: what the element stream does next
   // ---------------------------------------------------------------------------
+  // How many elements lane l owns: block interleaving gives it elements
+  // [l*ELEMS, (l+1)*ELEMS), and vl cuts that window anywhere. A lane whose whole window
+  // is above vl owns nothing and never leaves L_N, and vl = 0 leaves every lane there -
+  // so an empty operation issues no transaction, fills no element and (with a renamed
+  // destination) writes nothing the architectural state could observe.
+  function automatic logic [ECNT_W-1:0] lane_ecnt(input int unsigned l);
+    logic [63:0] lo;
+    logic [63:0] hi;
+    begin
+      lo = 64'(l) * 64'(ELEMS);
+      hi = lo + 64'(ELEMS);
+      if (vl_q >= hi)       return ECNT_W'(ELEMS);
+      else if (vl_q <= lo)  return '0;
+      else                  return ECNT_W'(vl_q - lo);
+    end
+  endfunction
+
   function automatic bit last_elem(input int unsigned l);
-    return ((elem_q[l] + ECNT_W'(1)) == ECNT_W'(ELEMS));
+    return ((elem_q[l] + ECNT_W'(1)) >= lane_ecnt(l));
   endfunction
 
   always_comb begin
     lstate_n   = lstate;
     wq_push    = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
-      if (!lane_run[l]) begin
-        lstate_n[l] = L_N;        // abort or idle: the element stream stops here
+      if (!lane_run[l] || (lane_ecnt(l) == '0)) begin
+        lstate_n[l] = L_N;        // abort, idle, or nothing of this lane is inside vl
       end else begin
         unique case (lstate[l])
           L_A: lstate_n[l] = L_T;
@@ -763,6 +805,8 @@ module sxrv_holsu #(
     if (!rst_ni) begin
       va_q       <= '0;
       paddr_q    <= '0;
+      base_q     <= '0;
+      vl_q       <= '0;
       elem_q     <= '0;
       ld_out     <= '0;
       g_elem     <= '0;
@@ -794,7 +838,10 @@ module sxrv_holsu #(
       wq_rd      <= '0;
       rl_wr      <= '0;
       rl_rd      <= '0;
-      for (int unsigned l = 0; l < LANES; l++) lstate[l] <= disp_ok ? L_A : L_N;
+      base_q     <= disp_req_i.rs1;
+      vl_q       <= disp_req_i.vl;
+      for (int unsigned l = 0; l < LANES; l++)
+        lstate[l] <= (disp_ok && (disp_req_i.vl > (64'(l) * 64'(ELEMS)))) ? L_A : L_N;
     end else begin
       for (int unsigned l = 0; l < LANES; l++) begin
         // A flush stops the element stream and nothing else: the counters, the beat
@@ -805,7 +852,7 @@ module sxrv_holsu #(
         end else if (lstate[l] != lstate_n[l]) begin
           lstate[l] <= lstate_n[l];
           if (lstate_n[l] == L_W || lstate_n[l] == L_D)
-            va_q[l] <= va_sel[l];        // freeze the address the arbiter did not take
+            va_q[l] <= idx_sel[l];       // freeze the offset the arbiter did not take
           if (lstate_n[l] == L_D)
             paddr_q[l] <= paddr_sel[l];
         end
@@ -1088,6 +1135,13 @@ module sxrv_holsu #(
   logic                         req_owed;       // accepted, not yet completed
   int unsigned                  fills_this_op;
   int unsigned                  fills_now;
+  // The operation now fills as many elements as vl allows, not the whole register, so the
+  // expected count is a property of the dispatch and not a constant. FW is the width of the
+  // *operation's* element count; ECNT_W is the width of a lane's, and one bit more than
+  // ECNT_W is still too narrow - 128 needs eight bits, and the first attempt at this
+  // register held LANES*ELEMS modulo 128, which is zero.
+  localparam int unsigned FW = $clog2(OP_ELEMS + 1);
+  logic [FW-1:0]                exp_fills_q;
 
   always_comb begin
     fills_now = 0;
@@ -1111,14 +1165,16 @@ module sxrv_holsu #(
       fill_seen     <= '0;
       fill_count    <= '0;
       fills_this_op <= 0;
+      exp_fills_q   <= (disp_req_i.vl >= 64'(OP_ELEMS)) ? FW'(OP_ELEMS)
+                                                       : FW'(disp_req_i.vl);
       req_owed      <= 1'b1;
     end else begin
       if (done_valid_o) begin
         if (!req_owed) $fatal(1, "sxrv_holsu: completion without an accepted request");
         req_owed <= 1'b0;
-        if ((fills_this_op != 0) && (fills_this_op != OP_ELEMS))
+        if ((fills_this_op != 0) && (fills_this_op != int'(exp_fills_q)))
           $fatal(1, "sxrv_holsu: gather completed with %0d of %0d fills", fills_this_op,
-                 OP_ELEMS);
+                 int'(exp_fills_q));
         fills_this_op <= 0;
       end
       // A flush withdraws the operation without completing it, so nothing is owed.
@@ -1219,9 +1275,12 @@ module sxrv_holsu #(
       if (disp_req_i.op !== sxrv_pkg::sxrv_decode(disp_req_i.instr).op)
         $fatal(1, "sxrv_holsu: dispatch op %0d does not match the instruction word's %0d",
                disp_req_i.op, sxrv_pkg::sxrv_decode(disp_req_i.instr).op);
-      if (disp_ok && (disp_req_i.vl != 64'(OP_ELEMS)))
-        $display("sxrv_holsu: note: vl=%0d is not the Phase 1 geometry of %0d elements; the unit moves the whole register",
-                 disp_req_i.vl, OP_ELEMS);
+      // vl is obeyed, so a shorter operation is a shorter transaction stream rather than
+      // a note in the log. What is still missing is the mask: vm = 0 does not decode, so
+      // an element is either inside vl or not present at all.
+      if (disp_ok && (disp_req_i.vl > 64'(OP_ELEMS)))
+        $fatal(1, "sxrv_holsu: vl=%0d is longer than the %0d elements of a register",
+               disp_req_i.vl, OP_ELEMS);
     end
     if (accept && !disp_ok)
       $display("sxrv_holsu: faulting dispatch that is not an indexed access (instr=%h)",

@@ -131,6 +131,14 @@ module tb_holsu_env #(
   localparam int unsigned AREG_L   = 8;      // the lane-coverage address vector
   localparam int unsigned DST_L    = 9;
   localparam int unsigned DREG_L   = 10;
+  localparam int unsigned AREG_B   = 11;     // identity offset stream, used with a base
+  localparam int unsigned DST_B    = 12;
+  localparam int unsigned DREG_B   = 13;
+  localparam int unsigned DST_V    = 14;
+  localparam int unsigned DREG_V   = 15;
+  localparam logic [31:0] BASE_G   = 32'h0000_E000;   // 56 KiB, inside the bypass window
+  localparam logic [31:0] BASE_S   = 32'h0000_E800;
+  localparam logic [63:0] UNTOUCHED = 64'h0BAD_0BAD_0000_0000;
   localparam logic [63:0] DECOY_PAT = 64'hDEAD_DEAD_DEAD_0000;
   // A plain unit-stride store word: funct6 = F6_VST, funct3 = 111, opcode 0x27. It decodes
   // to FU_HBLSU's operation, so dispatching it here is the "wrong unit wired" case.
@@ -731,8 +739,17 @@ module tb_holsu_env #(
     return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, 1'b1, vs2, vs1, sxrv_pkg::WIDTH_64, vd, op};
   endfunction
 
+  // Base and length are test knobs rather than arguments on every drive_* task: the two
+  // standard fields they stand for (X[rs1] and vl) are zero and "whole register" in most
+  // of this file, and a knob keeps the call sites readable while making the two cases that
+  // are *not* the default explicit.
+  logic [63:0] drive_base = '0;
+  logic [63:0] drive_vl   = 64'(VL_ELEMS);
+
   task automatic clear_req();
     disp_req = '0;
+    disp_req.rs1 = drive_base;
+    disp_req.vl  = drive_vl;
   endtask
 
   task automatic drive_gather(input int unsigned dst, input int unsigned areg,
@@ -748,7 +765,6 @@ module tb_holsu_env #(
     disp_req.pr_dst  = 8'(dst);
     disp_req.idx     = idx;
     disp_req.gen     = 4'(req_gen);
-    disp_req.vl      = 64'(VL_ELEMS);
     disp_valid       = 1'b1;
   endtask
 
@@ -768,7 +784,6 @@ module tb_holsu_env #(
     disp_req.pr_dst  = 8'(dst_field);      // a store allocates no destination: ignored
     disp_req.idx     = idx;
     disp_req.gen     = 4'(req_gen);
-    disp_req.vl      = 64'(VL_ELEMS);
     disp_valid       = 1'b1;
   endtask
 
@@ -796,7 +811,6 @@ module tb_holsu_env #(
     end
     disp_req.idx     = idx;
     disp_req.gen     = 4'(req_gen);
-    disp_req.vl      = 64'(VL_ELEMS);
     disp_valid       = 1'b1;
   endtask
 
@@ -1156,8 +1170,153 @@ module tb_holsu_env #(
     check("that fault carries the instruction word in tval",
           done_snap.tval == {32'h0, INSTR_PLAIN_VST});
 
-    // ---- the eight byte lanes of the bus, last so that the counts above stay exact
+    // ---- the eight byte lanes of the bus, then the two standard fields that are not
+    //      the identity here: rs1 and vl
     run_lanes();
+    run_base_and_vl();
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // X[rs1] + offset, and vl as an upper bound
+  //
+  // Two standard semantics the unit did not have. The offsets used to be read *as*
+  // addresses, which is correct only when rs1 is zero, and vl was reported and ignored, so
+  // a short operation moved the whole register. Both are silent when they are wrong: a
+  // gather that ignores the base returns real data from the wrong place, and a gather that
+  // ignores vl returns real data for elements the program never asked for.
+  //
+  // The test data is built so neither failure can pass. The offsets are the identity
+  // stream 0, 8, ... 1016, the base is 56 KiB up, and address 0 of the same offsets is
+  // preloaded with a word that is not a pattern, so a base-less unit reads poison. For vl
+  // the destination is preloaded with a marker and elements above vl must still hold it.
+  // ---------------------------------------------------------------------------
+  task automatic run_base_and_vl();
+    bit ok, quiet;
+    int unsigned bad, checked, dups, total;
+    int unsigned ar0, aw0;
+    logic [63:0] got, exp;
+
+    // ---- base + index, gather -------------------------------------------------
+    for (int unsigned g = 0; g < VL_ELEMS; g++) begin
+      tb_wr64(32'(8 * g), 64'hA5A5_A5A5_A5A5_A5A5);
+      tb_wr64(BASE_G + 32'(8 * g), pat(g));
+    end
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++)
+        vrf_mem[l][AREG_B][e] = 64'((l * ELEMS + e) * 8);
+    fill_vreg(DST_B, UNTOUCHED);
+    clear_hits();
+    ar0 = mon_ar_cnt;
+    drive_base = 64'(BASE_G);
+    run_op(enc_indexed(sxrv_pkg::OPC_LOAD_FP, 5'(DST_B), 5'd0, 5'(AREG_B)), DECOY, AREG_B,
+           DST_B, 1'b0, 4'd20, ok);
+    drive_base = '0;
+    cmp_vreg(DST_B, 1'b0, bad, checked);
+    if (bad != 0)
+      $display("  base gather: %0d of %0d elements differ from the pattern at BASE + offset",
+               bad, checked);
+    check("a gather reads X[rs1] + offset, not the offset alone",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+    check("the based gather still issues one transaction per element",
+          (mon_ar_cnt - ar0) == VL_ELEMS);
+
+    // ---- base + index, scatter ------------------------------------------------
+    build_data_vec(DREG_B, 1'b0);
+    for (int unsigned g = 0; g < VL_ELEMS; g++) tb_wr64(BASE_S + 32'(8 * g), 64'hC1C1C1C1C1C1C1C1);
+    aw0 = mon_aw_cnt;
+    drive_base = 64'(BASE_S);
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_B), 5'(DREG_B)), AREG_B,
+           DREG_B, DECOY, 1'b1, 4'd21, ok);
+    drive_base = '0;
+    bad = 0; checked = 0;
+    for (int unsigned g = 0; g < VL_ELEMS; g++) begin
+      tb_rd64(BASE_S + 32'(8 * g), got);
+      exp = pat(g);
+      checked = checked + 1;
+      if (got !== exp) bad = bad + 1;
+    end
+    check("a scatter writes X[rs1] + offset, not the offset alone",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+    check("the based scatter still issues one transaction per element",
+          (mon_aw_cnt - aw0) == VL_ELEMS);
+
+    // ---- vl is an upper bound, gather -----------------------------------------
+    // vl = 40 at four lanes of 32 elements: lane 0 owns all 32, lane 1 owns 8, and lanes 2
+    // and 3 own nothing at all. Forty transactions, forty fills, and 88 elements of the
+    // destination that must still hold the marker.
+    build_addr_vec(AREG_B, 0);
+    fill_vreg(DST_V, UNTOUCHED);
+    clear_hits();
+    ar0 = mon_ar_cnt;
+    drive_vl = 64'd40;
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_V), 5'd0, 5'(AREG_B)), DECOY, AREG_B, DST_V,
+           1'b0, 4'd22, ok);
+    drive_vl = 64'(VL_ELEMS);
+    bad = 0; checked = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        logic [63:0] want;
+        want    = ((l * ELEMS + e) < 40) ? pat(l * ELEMS + e) : UNTOUCHED;
+        checked = checked + 1;
+        if (vrf_mem[l][DST_V][e] !== want) bad = bad + 1;
+      end
+    hit_stats(dups, total);
+    check("vl = 40 fetches exactly 40 elements", (mon_ar_cnt - ar0) == 40);
+    check("vl = 40 fills exactly 40 elements", (total == 40) && (dups == 0));
+    check("elements above vl keep their previous contents", (bad == 0) && (checked == VL_ELEMS));
+    check("the short gather completes once", ok && !done_snap.fault);
+
+    // ---- vl = 0: no transaction, no fill, still completes ----------------------
+    fill_vreg(DST_V, UNTOUCHED);
+    clear_hits();
+    ar0 = mon_ar_cnt;
+    aw0 = mon_aw_cnt;
+    drive_vl = 64'd0;
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_V), 5'd0, 5'(AREG_B)), DECOY, AREG_B, DST_V,
+           1'b0, 4'd23, ok);
+    drive_vl = 64'(VL_ELEMS);
+    hit_stats(dups, total);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++)
+        if (vrf_mem[l][DST_V][e] !== UNTOUCHED) bad = bad + 1;
+    check("vl = 0 issues no transaction and fills nothing",
+          ((mon_ar_cnt - ar0) == 0) && (total == 0));
+    check("vl = 0 writes nothing to the destination", bad == 0);
+    check("vl = 0 still completes once", ok && !done_snap.fault);
+
+    // ---- vl is an upper bound, scatter ---------------------------------------
+    // Only 40 elements are written; the rest of the region keeps its preload, which is the
+    // difference between a short store and a store of the whole register.
+    build_data_vec(DREG_V, 1'b1);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++)
+        vrf_mem[l][AREG_B][e] = 64'((l * ELEMS + e) * 8);
+    for (int unsigned g = 0; g < VL_ELEMS; g++)
+      tb_wr64(BASE_S + 32'(8 * g), 64'hC1C1C1C1C1C1C1C1);
+    aw0 = mon_aw_cnt;
+    drive_vl   = 64'd40;
+    drive_base = 64'(BASE_S);
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_B), 5'(DREG_V)), AREG_B,
+           DREG_V, DECOY, 1'b1, 4'd24, ok);
+    drive_vl   = 64'(VL_ELEMS);
+    drive_base = '0;
+    bad = 0; checked = 0;
+    for (int unsigned g = 0; g < VL_ELEMS; g++) begin
+      tb_rd64(BASE_S + 32'(8 * g), got);
+      exp = (g < 40) ? pat2(g) : 64'hC1C1C1C1C1C1C1C1;
+      checked = checked + 1;
+      if (got !== exp) begin
+        bad = bad + 1;
+        if (bad < 6)
+          $display("  short scatter mem[%h] elem %0d: got %h expected %h", BASE_S + 32'(8 * g),
+                   g, got, exp);
+      end
+    end
+    check("a short scatter issues exactly vl write transactions", (mon_aw_cnt - aw0) == 40);
+    check("a short scatter writes only the elements inside vl",
+          (bad == 0) && (checked == VL_ELEMS));
+    check("the short scatter completes once", ok && !done_snap.fault);
   endtask
 
   // ---------------------------------------------------------------------------
