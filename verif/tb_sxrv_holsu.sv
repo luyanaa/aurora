@@ -16,7 +16,8 @@
 // unit makes are independent and want different models behind them:
 //
 //   env0  BYPASS, 4-cycle memory   gather and scatter byte-exact against sxrv_axi_ram,
-//                                  scattered addresses, back-pressure, flush, AXI shape
+//                                  scattered addresses, back-pressure, flush, AXI shape,
+//                                  the eight byte lanes of the bus in both directions
 //   env1  vTLB, 28-cycle memory,   the merge (one walk for a page, not one per element or
 //         a 12-cycle walker        per lane), the hit path, a walker fault, a stalled
 //                                  walker and the flush of the translations
@@ -33,6 +34,50 @@
 // the drain port is a synchronous read with one cycle of latency, which the model
 // reproduces exactly. Everything is driven and sampled at negedges, so no test action
 // races the clock.
+
+// ---------------------------------------------------------------------------
+// Random back-pressure on the read data channel. The valve holds no data: an AXI slave
+// must keep RDATA stable while RREADY is low, so declining to present a beat is enough to
+// delay it, and once the valve has raised RVALID it keeps it raised until RREADY - the
+// AXI4 handshake rule that a naively gated RVALID breaks. With en_i low it is a wire.
+// ---------------------------------------------------------------------------
+module tb_holsu_r_stall #(
+    parameter int unsigned DATA_W = 512
+) (
+    input  logic              clk_i,
+    input  logic              rst_ni,
+    input  logic              en_i,
+    // slave side: the beat arrives here and stays until it is taken
+    input  logic [DATA_W-1:0] s_rdata_i,
+    input  logic              s_rvalid_i,
+    output logic              s_rready_o,
+    // master side: what the unit under test sees
+    output logic [DATA_W-1:0] m_rdata_o,
+    output logic              m_rvalid_o,
+    input  logic              m_rready_i
+);
+
+  // A closed gate withholds the next beat for HOLD_W cycles, drawn fresh after each beat
+  // that gets through. Deciding per cycle instead would never withhold anything: the model
+  // spends several cycles per beat, so a per-cycle coin toss reopens the gate long before
+  // the next beat arrives, and the back-pressure test would pass by testing nothing.
+  localparam int unsigned HOLD_W = 4;              // holds of 1 .. 2**HOLD_W - 1 cycles
+  logic [HOLD_W-1:0]     hold_q;                   // cycles the gate stays shut
+  logic                  gate_open;
+
+  assign gate_open  = (hold_q == '0);
+  assign m_rdata_o  = s_rdata_i;
+  assign m_rvalid_o = s_rvalid_i && (!en_i || gate_open);
+  assign s_rready_o = m_rready_i && (!en_i || gate_open);
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) hold_q <= '0;
+    else if (!en_i) hold_q <= '0;
+    else if (m_rvalid_o && m_rready_i) hold_q <= HOLD_W'($urandom_range(1, 15));
+    else if (hold_q != '0) hold_q <= hold_q - HOLD_W'(1);
+  end
+
+endmodule
 
 // ---------------------------------------------------------------------------
 // One HOLSU + memory model + lane VRF + page-table walker model.
@@ -83,11 +128,19 @@ module tb_holsu_env #(
   localparam int unsigned DECOY    = 5;
   localparam int unsigned DST_2    = 6;
   localparam int unsigned DST_3    = 7;
+  localparam int unsigned AREG_L   = 8;      // the lane-coverage address vector
+  localparam int unsigned DST_L    = 9;
+  localparam int unsigned DREG_L   = 10;
   localparam logic [63:0] DECOY_PAT = 64'hDEAD_DEAD_DEAD_0000;
   // A plain unit-stride store word: funct6 = F6_VST, funct3 = 111, opcode 0x27. It decodes
   // to FU_HBLSU's operation, so dispatching it here is the "wrong unit wired" case.
-  localparam logic [31:0] INSTR_PLAIN_VST = {sxrv_pkg::F6_VST, 1'b0, 5'd0, 5'd0,
-                                             sxrv_pkg::F3_VECTOR, 5'd0, sxrv_pkg::OPC_STORE_FP};
+  // A plain unit-stride store word: vse64.v v0, (x0) - nf = 0, mew = 0, mop = 00, vm = 1,
+  // sumop = 00000, width = 111. It decodes to the HBLSU's operation, so dispatching it to
+  // this unit is the "wrong unit wired" case.
+  localparam logic [31:0] INSTR_PLAIN_VST = {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1,
+                                             sxrv_pkg::LUMOP_NORMAL, 5'd0,
+                                             sxrv_pkg::WIDTH_64, 5'd0,
+                                             sxrv_pkg::OPC_STORE_FP};
 
   // 37 is coprime with 128, so g*37 mod 128 is a bijection over the elements: the address
   // vector covers 1 KiB exactly, but element g+1 is almost never next to element g. This
@@ -111,6 +164,47 @@ module tb_holsu_env #(
   // "the preload was already there".
   function automatic logic [63:0] pat2(input int unsigned g);
     return ~pat(g);
+  endfunction
+
+  // ---------------------------------------------------------------------------
+  // Byte-lane coverage. One element per byte lane of the 512-bit bus, so the eight
+  // addresses of a lane test differ only in A[5:3]. lane_pat() is distinct per lane *and*
+  // per byte inside the lane, so a payload taken from the wrong lane and a payload whose
+  // bytes were reordered are both mismatches; the neighbour window past each block is
+  // preloaded with a different word, so a model that writes or reads 64 bytes per beat
+  // instead of 8 shows up as poison in the wrong place.
+  // ---------------------------------------------------------------------------
+  localparam logic [31:0] LANE_G_BASE = 32'h0000_C000;      // gather source, 128 B
+  localparam logic [31:0] LANE_S_BASE = 32'h0000_C080;      // scatter target, 128 B
+  localparam int unsigned BUS_LANES   = AXI_DATA_W / 64;    // eight element lanes at 512 b
+  localparam logic [63:0] NEIGHBOUR   = 64'h1111_2222_3333_4444;
+
+  function automatic logic [63:0] lane_pat(input int unsigned k);
+    logic [63:0] p;
+    p = '0;
+    for (int unsigned b = 0; b < 8; b++) p[b*8 +: 8] = 8'(8 * k + b + 1);
+    return p;
+  endfunction
+
+  // The byte lane an address selects, and the WSTRB a master must drive for it. Both are
+  // functions of the address and nothing else, which is the point of the rule.
+  function automatic int unsigned addr_lane(input logic [31:0] addr);
+    return int'((addr >> 3) & 32'(BUS_LANES - 1));
+  endfunction
+
+  function automatic logic [AXI_DATA_W/8-1:0] lane_strb(input int unsigned lane);
+    logic [AXI_DATA_W/8-1:0] s;
+    s = '0;
+    s[8*lane +: 8] = 8'hFF;
+    return s;
+  endfunction
+
+  function automatic logic [AXI_DATA_W-1:0] lane_data(input logic [63:0] data,
+                                                       input int unsigned lane);
+    logic [AXI_DATA_W-1:0] d;
+    d = '0;
+    d[8*lane +: 64] = data;
+    return d;
   endfunction
 
   // mode 0: bypass gather (non-monotonic)      mode 1: bypass scatter (descending)
@@ -169,6 +263,14 @@ module tb_holsu_env #(
   logic                    awvalid, awready, wvalid, wready, wlast, bvalid, bready;
   logic [AXI_DATA_W-1:0]   wdata;
   logic [AXI_DATA_W/8-1:0] wstrb;
+
+  // The R channel is the only one with a random-stall valve in it: the model side and the
+  // DUT side are separate nets, and with the valve disabled it is a wire (en_i low makes
+  // it pass RVALID and RREADY through combinationally, so no test that does not want
+  // back-pressure sees one).
+  logic [AXI_DATA_W-1:0]   ram_rdata;
+  logic                    ram_rvalid, ram_rready;
+  logic                    r_stall_en;
 
   logic              ptw_req_valid;
   logic [VPN_W-1:0]  ptw_req_vpn;
@@ -265,11 +367,11 @@ module tb_holsu_env #(
       .arvalid_i(arvalid),
       .arready_o(arready),
       .rid_o    (rid),
-      .rdata_o  (rdata),
+      .rdata_o  (ram_rdata),
       .rresp_o  (rresp),
       .rlast_o  (rlast),
-      .rvalid_o (rvalid),
-      .rready_i (rready),
+      .rvalid_o (ram_rvalid),
+      .rready_i (ram_rready),
       .awid_i   (awid),
       .awaddr_i (awaddr),
       .awlen_i  (awlen),
@@ -290,6 +392,22 @@ module tb_holsu_env #(
       .tb_addr_i(ram_tb_addr),
       .tb_data_i(ram_tb_data),
       .tb_rdata_o(ram_tb_rdata)
+  );
+
+  // The random backpressure generator on the read data channel. It stores nothing: an AXI
+  // slave must hold RDATA while RREADY is low, so refusing to pass a beat on is enough to
+  // delay it, and it never withdraws RVALID once raised (the AXI4 rule), because the gate
+  // only opens on a cycle where no beat is in flight and stays open until READY.
+  tb_holsu_r_stall #(.DATA_W(AXI_DATA_W)) i_r_stall (
+      .clk_i    (clk_i),
+      .rst_ni   (rst_ni),
+      .en_i     (r_stall_en),
+      .s_rdata_i(ram_rdata),
+      .s_rvalid_i(ram_rvalid),
+      .s_rready_o(ram_rready),
+      .m_rdata_o(rdata),
+      .m_rvalid_o(rvalid),
+      .m_rready_i(rready)
   );
 
   // ---------------------------------------------------------------------------
@@ -499,6 +617,25 @@ module tb_holsu_env #(
         vrf_mem[l][regid][e] = inverted ? pat2(l * ELEMS + e) : pat(l * ELEMS + e);
   endtask
 
+  // The lane-coverage vectors: element g points at one of the eight byte lanes of `base`,
+  // and carries the pattern of the lane it points at. Sixteen elements per lane, so every
+  // lane is exercised many times and an element that lands in the wrong lane cannot be
+  // blamed on a setup mistake.
+  task automatic build_lane_vec(input int unsigned regid, input logic [31:0] base);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++)
+        vrf_mem[l][regid][e] = {32'h0, base + 32'(8 * ((l * ELEMS + e) % BUS_LANES))};
+  endtask
+
+  task automatic build_lane_data_vec(input int unsigned regid, input bit inverted);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        logic [63:0] p;
+        p = lane_pat((l * ELEMS + e) % BUS_LANES);
+        vrf_mem[l][regid][e] = inverted ? ~p : p;
+      end
+  endtask
+
   task automatic cmp_vreg(input int unsigned regid, input bit inverted,
                           output int unsigned bad, output int unsigned checked);
     bad     = 0;
@@ -513,6 +650,28 @@ module tb_holsu_env #(
           if (bad < 4)
             $display("FAIL [env%0d] reg %0d lane %0d elem %0d: got %h expected %h", ENV_ID,
                      regid, l, e, vrf_mem[l][regid][e], exp);
+        end
+      end
+  endtask
+
+  // The lane-coverage comparison: element g must carry the pattern of byte lane
+  // (g % BUS_LANES) of the block, which is only true if the unit read that lane.
+  task automatic cmp_vreg_lane(input int unsigned regid, input bit inverted,
+                               output int unsigned bad, output int unsigned checked);
+    bad     = 0;
+    checked = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        logic [63:0] exp;
+        logic [63:0] p;
+        p       = lane_pat((l * ELEMS + e) % BUS_LANES);
+        exp     = inverted ? ~p : p;
+        checked = checked + 1;
+        if (vrf_mem[l][regid][e] !== exp) begin
+          bad = bad + 1;
+          if (bad < 4)
+            $display("FAIL [env%0d] reg %0d lane %0d elem %0d: got %h expected %h",
+                     ENV_ID, regid, l, e, vrf_mem[l][regid][e], exp);
         end
       end
   endtask
@@ -560,9 +719,16 @@ module tb_holsu_env #(
   int unsigned n_gathers;
   int unsigned n_scatters;
 
+  // Standard indexed load/store, SEW = 64, LMUL = 1, single field, unmasked:
+  // {nf = 000, mew = 0, mop = 01, vm = 1, rs2 = offset vector, rs1 = base, width = 111,
+  //  vd/vs3 = the register in bits [11:7], opcode}. A gather is 0x07 with its destination
+  // in [11:7]; a scatter is 0x27 with its data register in vs3 = [11:7]. Call sites that
+  // still pass OPC_OP_V keep their meaning: it maps onto the standard indexed load.
   function automatic logic [31:0] enc_indexed(input logic [6:0] opc, input logic [4:0] vd,
                                               input logic [4:0] vs1, input logic [4:0] vs2);
-    return {sxrv_pkg::F6_VGATHER, 1'b0, vs2, vs1, sxrv_pkg::F3_VECTOR, vd, opc};
+    logic [6:0] op;
+    op = (opc == sxrv_pkg::OPC_OP_V) ? sxrv_pkg::OPC_LOAD_FP : opc;
+    return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, 1'b1, vs2, vs1, sxrv_pkg::WIDTH_64, vd, op};
   endfunction
 
   task automatic clear_req();
@@ -590,13 +756,15 @@ module tb_holsu_env #(
                                input int unsigned dst_field, input logic [3:0] idx);
     @(negedge clk_i);
     clear_req();
-    // An S-type vector store puts the data register in bits 24:20 (vs3) and the offset
-    // vector in bits 19:15 (vs2); bits 11:7 are unused for a store.
-    disp_req.instr  = enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(dst_field), 5'(areg), 5'(dreg));
+    // Standard indexed store: the offset vector is vs2 (bits 24:20) and the data register
+    // is vs3, the word's [11:7] field, which no store assigns to a destination. The
+    // renamed mapping of that field arrives on pr_acc.
+    disp_req.instr  = enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(dreg), 5'd0, 5'(areg));
     disp_req.op     = sxrv_pkg::sxrv_decode(disp_req.instr).op;
     disp_req.fu     = sxrv_pkg::FU_HOLSU;
-    disp_req.pr_src1 = 8'(areg);
-    disp_req.pr_src2 = 8'(dreg);
+    disp_req.pr_src1 = 8'(DECOY);
+    disp_req.pr_src2 = 8'(areg);
+    disp_req.pr_acc  = 8'(dreg);
     disp_req.pr_dst  = 8'(dst_field);      // a store allocates no destination: ignored
     disp_req.idx     = idx;
     disp_req.gen     = 4'(req_gen);
@@ -612,9 +780,20 @@ module tb_holsu_env #(
     disp_req.instr   = instr;
     disp_req.op      = sxrv_pkg::sxrv_decode(instr).op;
     disp_req.fu      = sxrv_pkg::FU_HOLSU;
-    disp_req.pr_src1 = 8'(pr1);
-    disp_req.pr_src2 = 8'(pr2);
-    disp_req.pr_dst  = 8'(prd);
+    // The two call conventions differ because the two operations read different fields: a
+    // gather call passes (ignore, offsets, destination) and a scatter call passes
+    // (offsets, data, ignore). Both read the offsets from vs2, which is pr_src2; the
+    // scatter's data register is vs3 and reaches the unit on pr_acc.
+    disp_req.pr_src1 = 8'(DECOY);
+    if (sxrv_pkg::sxrv_decode(instr).op == sxrv_pkg::OP_VSCATTER) begin
+      disp_req.pr_src2 = 8'(pr1);
+      disp_req.pr_acc  = 8'(pr2);
+      disp_req.pr_dst  = 8'(prd);
+    end else begin
+      disp_req.pr_src2 = 8'(pr2);
+      disp_req.pr_acc  = 8'(DECOY);
+      disp_req.pr_dst  = 8'(prd);
+    end
     disp_req.idx     = idx;
     disp_req.gen     = 4'(req_gen);
     disp_req.vl      = 64'(VL_ELEMS);
@@ -683,10 +862,26 @@ module tb_holsu_env #(
   // AXI monitor: the shape of every transaction, and the per-lane outstanding count
   // ---------------------------------------------------------------------------
   int unsigned mon_ar_cnt, mon_aw_cnt, mon_r_cnt, mon_w_cnt, mon_b_cnt;
-  int unsigned mon_ar_bad, mon_aw_bad, mon_r_bad, mon_w_bad, mon_b_bad;
+  int unsigned mon_ar_bad, mon_aw_bad, mon_r_bad, mon_w_bad, mon_w_data_bad, mon_b_bad;
   int unsigned mon_owes_r [LANES];
   int unsigned mon_owes_b [LANES];
   int unsigned mon_max_out [LANES];
+
+  // Byte-lane evidence, per lane of the bus: how many beats the master strobed in that
+  // lane, the last WSTRB and WDATA it drove there, and how many read addresses selected
+  // it. This is what makes "every lane was exercised" a measurement and not an intent.
+  int unsigned           wlane_cnt  [BUS_LANES];
+  int unsigned           rlane_cnt  [BUS_LANES];
+  logic [AXI_DATA_W-1:0] wlane_data [BUS_LANES];
+  logic [63:0]           wlane_word [BUS_LANES];      // the payload, read back out of its lane
+  logic [AXI_DATA_W/8-1:0] wlane_strb [BUS_LANES];
+  logic [31:0]             aw_addr  [1 << AXI_ID_W];   // the address of each ID's last AW
+
+  // The lane of the beat on the bus, as a signal rather than a function call inside the
+  // index of a nonblocking assignment.
+  logic [2:0] w_beat_lane, r_beat_lane;
+  assign w_beat_lane = 3'(addr_lane(aw_addr[awid]));
+  assign r_beat_lane = 3'(addr_lane(araddr));
 
   always @(negedge clk_i) begin
     if (!rst_ni) begin
@@ -699,16 +894,26 @@ module tb_holsu_env #(
       mon_aw_bad <= 0;
       mon_r_bad  <= 0;
       mon_w_bad  <= 0;
+      mon_w_data_bad <= 0;
       mon_b_bad  <= 0;
       for (int unsigned l = 0; l < LANES; l++) begin
         mon_owes_r[l]  <= 0;
         mon_owes_b[l]  <= 0;
         mon_max_out[l] <= 0;
       end
+      for (int unsigned k = 0; k < BUS_LANES; k++) begin
+        wlane_cnt[k]  <= 0;
+        rlane_cnt[k]  <= 0;
+        wlane_strb[k] <= '0;
+        wlane_data[k] <= '0;
+        wlane_word[k] <= '0;
+      end
+      for (int unsigned i = 0; i < (1 << AXI_ID_W); i++) aw_addr[i] <= '0;
     end else begin
       if (arvalid && arready) begin
         mon_ar_cnt <= mon_ar_cnt + 1;
         if ((arlen != 8'd0) || (arsize != 3'd3) || (arburst != 2'b01)) mon_ar_bad <= mon_ar_bad + 1;
+        rlane_cnt[r_beat_lane] <= rlane_cnt[r_beat_lane] + 1;
         mon_owes_r[arid[LANE_W-1:0]] <= mon_owes_r[arid[LANE_W-1:0]] + 1;
         if ((mon_owes_r[arid[LANE_W-1:0]] + 1) > mon_max_out[arid[LANE_W-1:0]])
           mon_max_out[arid[LANE_W-1:0]] <= mon_owes_r[arid[LANE_W-1:0]] + 1;
@@ -727,11 +932,23 @@ module tb_holsu_env #(
         mon_aw_cnt <= mon_aw_cnt + 1;
         if ((awlen != 8'd0) || (awsize != 3'd3) || (awburst != 2'b01)) mon_aw_bad <= mon_aw_bad + 1;
         mon_owes_b[awid[LANE_W-1:0]] <= mon_owes_b[awid[LANE_W-1:0]] + 1;
+        aw_addr[awid] <= awaddr;
       end
       if (wvalid && wready) begin
+        // The AXI4 narrow-transfer rule, checked against the address the AW announced and
+        // nothing else: the strobes select exactly the eight byte lanes of the element's
+        // address, the payload is inside them, and no data is driven outside them. This
+        // replaces a check that the strobes were the low eight lanes, which is the
+        // convention the unit used to implement.
         mon_w_cnt <= mon_w_cnt + 1;
-        if ((wstrb != {{(AXI_DATA_W/8-8){1'b0}}, 8'hFF}) || (wlast !== 1'b1))
+        if ((wstrb !== lane_strb(int'(w_beat_lane))) || (wlast !== 1'b1))
           mon_w_bad <= mon_w_bad + 1;
+        for (int unsigned b = 0; b < AXI_DATA_W/8; b++)
+          if (!wstrb[b] && (wdata[b*8 +: 8] !== 8'h00)) mon_w_data_bad <= mon_w_data_bad + 1;
+        wlane_cnt[w_beat_lane]  <= wlane_cnt[w_beat_lane] + 1;
+        wlane_strb[w_beat_lane] <= wstrb;
+        wlane_data[w_beat_lane] <= wdata;
+        wlane_word[w_beat_lane] <= wdata[64*w_beat_lane +: 64];
       end
       if (bvalid && bready) begin
         mon_b_cnt <= mon_b_cnt + 1;
@@ -748,6 +965,15 @@ module tb_holsu_env #(
     return m;
   endfunction
 
+  // How many cycles the read-channel valve actually withheld a beat, so a back-pressure
+  // test can fail when it turns out to have tested nothing.
+  int unsigned r_stall_cnt;
+
+  always @(negedge clk_i) begin
+    if (!rst_ni) r_stall_cnt <= 0;
+    else if (r_stall_en && ram_rvalid && !rvalid) r_stall_cnt <= r_stall_cnt + 1;
+  end
+
   // ---------------------------------------------------------------------------
   // Setup
   // ---------------------------------------------------------------------------
@@ -756,6 +982,7 @@ module tb_holsu_env #(
     disp_valid = 1'b0;
     flush      = 1'b0;
     ptw_stall  = 1'b0;
+    r_stall_en = 1'b0;
     req_gen    = 0;
     n_gathers  = 0;
     n_scatters = 0;
@@ -854,7 +1081,10 @@ module tb_holsu_env #(
     check("every AR is a one-beat, 8-byte, INCR transaction",
           (mon_ar_bad == 0) && (mon_ar_cnt - ar_base == VL_ELEMS + VL_ELEMS + VL_ELEMS));
     check("every R beat closes an open transaction and carries RLAST", mon_r_bad == 0);
-    check("every W beat is a byte-lane-0 transfer with WLAST",
+    // The strobe check is not "the low eight lanes" any more: the monitor derives the
+    // lane from the address each AW announced, so this is the AXI4 narrow-transfer rule
+    // over every beat of the run and not one convention asserted twice.
+    check("every W beat strobes the byte lane its address selects, with WLAST",
           (mon_w_bad == 0) && (mon_w_cnt - aw_base == VL_ELEMS));
     check("every B closes an AW whose beats were accepted", mon_b_bad == 0);
     check("one AXI transaction per element, for every operation",
@@ -925,6 +1155,128 @@ module tb_holsu_env #(
           ok && done_snap.fault);
     check("that fault carries the instruction word in tval",
           done_snap.tval == {32'h0, INSTR_PLAIN_VST});
+
+    // ---- the eight byte lanes of the bus, last so that the counts above stay exact
+    run_lanes();
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // The byte lanes of the bus: eight addresses covering byte offsets 0, 8, ... 56 of one
+  // 64-byte bus window, gathered and scattered, then gathered again with random
+  // back-pressure on the read channel. This is the direction that the unit and the memory
+  // model used to agree on and nothing else did: the payload sat in lane 0 with
+  // WSTRB = 8'hFF whatever the address, which is not the AXI4 narrow-transfer rule.
+  //
+  // The evidence is per lane, not aggregate: the returned data of a gather is compared
+  // against the pattern of the lane the element's address selects, the strobes and payload
+  // of every W beat are compared against the address its AW announced, and the array is
+  // read back byte by byte so that the model's decode is checked as well as the unit's.
+  // ---------------------------------------------------------------------------
+  task automatic run_lanes();
+    bit ok;
+    int unsigned bad, checked, dups, total;
+    int unsigned k, stall_before;
+
+    r_stall_en = 1'b0;
+
+    // One element per byte lane, and a different word in the next window of each block so
+    // that a unit or a model which moves a whole 64-byte beat leaves a trail.
+    for (k = 0; k < BUS_LANES; k++) begin
+      tb_wr64(LANE_G_BASE + 32'(8 * k), lane_pat(k));
+      tb_wr64(LANE_S_BASE + 32'(8 * k), 64'h5555_5555_5555_5555);
+      tb_wr64(LANE_G_BASE + 32'(64 + 8 * k), NEIGHBOUR);
+      tb_wr64(LANE_S_BASE + 32'(64 + 8 * k), NEIGHBOUR);
+    end
+
+    // ---- gather: every lane's payload comes back from its own lane
+    build_lane_vec(AREG_L, LANE_G_BASE);
+    fill_vreg(DST_L, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_L), 5'd0, 5'(AREG_L)), DECOY, AREG_L, DST_L,
+           1'b0, 4'd8, ok);
+    cmp_vreg_lane(DST_L, 1'b0, bad, checked);
+    hit_stats(dups, total);
+    check("gather takes its payload from the byte lane the address selects, all eight",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+    check("the eight-lane gather lost and duplicated no element",
+          (dups == 0) && (total == VL_ELEMS));
+    begin : rcov
+      int unsigned seen;
+      seen = 0;
+      for (k = 0; k < BUS_LANES; k++) if (rlane_cnt[k] != 0) seen = seen + 1;
+      check($sformatf("all %0d byte lanes of the bus carried a gather address (saw %0d)",
+                      BUS_LANES, seen), seen == BUS_LANES);
+    end
+
+    // ---- scatter: the strobes select each lane, and only that lane's eight bytes move
+    build_lane_vec(AREG_L, LANE_S_BASE);
+    build_lane_data_vec(DREG_L, 1'b1);
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_L), 5'(DREG_L)), AREG_L,
+           DREG_L, DECOY, 1'b1, 4'd9, ok);
+    check("scatter to the eight byte lanes completes once", ok && !done_snap.fault);
+    check("every W beat strobes exactly the lane its address selected", mon_w_bad == 0);
+    check("no W beat drives data outside its own strobes", mon_w_data_bad == 0);
+    begin : wcov
+      int unsigned seen;
+      seen = 0;
+      for (k = 0; k < BUS_LANES; k++) if (wlane_cnt[k] != 0) seen = seen + 1;
+      check($sformatf("all %0d byte lanes of the bus were strobed (saw %0d)", BUS_LANES, seen),
+            seen == BUS_LANES);
+    end
+    // Per lane: what the master drove, what the model made of it, and what the pattern
+    // said it should be. The table is printed so the evidence is in the log.
+    begin : lane_table
+      bit tbl;
+      tbl = 1'b1;
+      for (k = 0; k < BUS_LANES; k++) begin
+        logic [63:0] got;
+        tb_rd64(LANE_S_BASE + 32'(8 * k), got);
+        $display("lane %0d: addr %h wstrb %h wdata %h -> mem %h, expected %h", k,
+                 LANE_S_BASE + 32'(8 * k), wlane_strb[k], wlane_word[k], got, ~lane_pat(k));
+        if (wlane_strb[k] !== lane_strb(k)) tbl = 1'b0;
+        if (wlane_word[k] !== ~lane_pat(k)) tbl = 1'b0;
+        if (got !== ~lane_pat(k)) tbl = 1'b0;
+      end
+      check("all eight lanes strobe, carry and store exactly their own element", tbl);
+    end
+    begin : nb
+      logic [63:0] got;
+      bit intact;
+      intact = 1'b1;
+      for (k = 0; k < BUS_LANES; k++) begin
+        tb_rd64(LANE_S_BASE + 32'(64 + 8 * k), got);
+        if (got !== NEIGHBOUR) intact = 1'b0;
+      end
+      check("a narrow scatter writes its eight bytes and leaves the next window alone",
+            intact);
+    end
+
+    // ---- read the block back: the round trip is where model and unit have to agree
+    fill_vreg(DST_L, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_L), 5'd0, 5'(AREG_L)), DECOY, AREG_L, DST_L,
+           1'b0, 4'd10, ok);
+    cmp_vreg_lane(DST_L, 1'b1, bad, checked);
+    check("gather returns what the scatter wrote, per lane (the round trip)",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+
+    // ---- the same gather with random back-pressure on the read channel
+    r_stall_en  = 1'b1;
+    stall_before = r_stall_cnt;
+    build_lane_vec(AREG_L, LANE_G_BASE);
+    fill_vreg(DST_L, 64'h0BAD_0BAD_0000_0000);
+    clear_hits();
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_L), 5'd0, 5'(AREG_L)), DECOY, AREG_L, DST_L,
+           1'b0, 4'd11, ok);
+    r_stall_en = 1'b0;
+    cmp_vreg_lane(DST_L, 1'b0, bad, checked);
+    hit_stats(dups, total);
+    check("a gather against random R back-pressure is byte-exact on all eight lanes",
+          ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
+    check("random R back-pressure loses and duplicates no element",
+          (dups == 0) && (total == VL_ELEMS));
+    check($sformatf("the read channel really was stalled (%0d cycles of withheld beat)",
+                    r_stall_cnt - stall_before), (r_stall_cnt - stall_before) > 0);
   endtask
 
   // ---------------------------------------------------------------------------

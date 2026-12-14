@@ -17,7 +17,7 @@ PYTHON    ?= python3
 BUILD := build
 
 PKG  := rtl/sxrv/sxrv_pkg.sv
-SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_sequencer.sv
+SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
         rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv
 EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv

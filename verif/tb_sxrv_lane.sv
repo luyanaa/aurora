@@ -132,12 +132,15 @@ module tb_sxrv_lane;
     end
   endtask
 
-  // Encode an OP-V instruction in the SX-RV Phase 1 sub-map: funct6 selects the operator,
-  // funct3 carries the integer operator, vd/vs1/vs2 the register fields.
+  // Encode a standard RVV 1.0 OP-V arithmetic instruction: funct3 is the *format*
+  // (OPIVV/OPMVV/OPFVV - where the second operand comes from and whether the datapath is
+  // integer or floating), funct6 selects the operation. vadd and vfadd share
+  // funct6 = 000000 and are told apart by funct3, which is why the format is a call
+  // argument and not derived from the mnemonic.
   function automatic logic [31:0] enc(input logic [5:0] f6, input logic [2:0] f3,
                                       input int unsigned vd, input int unsigned vs1,
                                       input int unsigned vs2);
-    // OP-V layout: funct6, vm=1 (unmasked), vs2, vs1, funct3, vd, opcode.
+    // OP-V layout: funct6, vm=1 (unmasked), vs2, vs1, funct3, vd, opcode 0x57.
     enc = {f6, 1'b1, vs2[4:0], vs1[4:0], f3, vd[4:0], 7'(sxrv_pkg::OPC_OP_V)};
   endfunction
 
@@ -199,7 +202,7 @@ module tb_sxrv_lane;
       fill(R_A, i, pat(i));
       fill(R_B, i, 64'(i) + 64'd10);
     end
-    run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
     ok = 1'b1;
     for (int unsigned i = 0; i < ELEMS; i++) begin
       drain_read(R_C, i, got);
@@ -211,21 +214,21 @@ module tb_sxrv_lane;
     check("L2 VADD over 32 elements", ok);
 
     // ------------------------------------------------------------- L3 integer sub/mul
-    run(enc(sxrv_pkg::F6_VSUB, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    run(enc(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
     drain_read(R_C, 5, got);
     // RVV operand order: vd = vs2 - vs1, where vs2 is the register named second.
     check("L3 VSUB element 5", got === ((64'(5) + 64'd10) - pat(5)));
 
-    run(enc(sxrv_pkg::F6_VMUL, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    run(enc(sxrv_pkg::F6_VMUL, sxrv_pkg::F3_OPMVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
     drain_read(R_C, 3, got);
     check("L3 VMUL element 3", got === ((pat(3)) * (64'(3) + 64'd10)));
 
     // ------------------------------------------------------------- L4 logic operators
-    run(enc(sxrv_pkg::F6_VAND, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    run(enc(sxrv_pkg::F6_VAND, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
     drain_read(R_C, 7, got);
     check("L4 VAND element 7", got === (pat(7) & (64'(7) + 64'd10)));
 
-    run(enc(sxrv_pkg::F6_VXOR, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+    run(enc(sxrv_pkg::F6_VXOR, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
     drain_read(R_C, 7, got);
     check("L4 VXOR element 7", got === (pat(7) ^ (64'(7) + 64'd10)));
 
@@ -235,17 +238,17 @@ module tb_sxrv_lane;
     fill(R_B, 0, 64'h4000000000000000);   // 2.0
     fill(R_A, 1, 64'h3FF8000000000000);   // 1.5
     fill(R_B, 1, 64'hC002000000000000);   // -2.25
-    run(enc(sxrv_pkg::F6_VFADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 2);
+    run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 2);
     drain_read(R_C, 0, got);
     check("L5 VFADD 3.0+2.0 = 5.0", got === 64'h4014000000000000);
     drain_read(R_C, 1, got);
     check("L5 VFADD 1.5+(-2.25) = -0.75", got === 64'hBFE8000000000000);
 
-    run(enc(sxrv_pkg::F6_VFMUL, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 2);
+    run(enc(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 2);
     drain_read(R_C, 1, got);
     check("L5 VFMUL 1.5*-2.25 = -3.375", got === 64'hC00B000000000000);
 
-    run(enc(sxrv_pkg::F6_VFSUB, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 2);
+    run(enc(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 2);
     drain_read(R_C, 1, got);
     // vs2 - vs1 = -2.25 - 1.5 = -3.75
     check("L5 VFSUB vs2-vs1 = -3.75", got === 64'hC00E000000000000);
@@ -253,7 +256,7 @@ module tb_sxrv_lane;
     // 0.1 * 3.0 = 0.300000000000000044… (inexact, exercises rounding)
     fill(R_A, 0, 64'h3FB999999999999A);   // 0.1
     fill(R_B, 0, 64'h4008000000000000);   // 3.0
-    run(enc(sxrv_pkg::F6_VFMUL, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+    run(enc(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
     drain_read(R_C, 0, got);
     check("L5 VFMUL 0.1*3.0 rounding", got === 64'h3FD3333333333334);
 
@@ -265,7 +268,7 @@ module tb_sxrv_lane;
     fill(R_A, 1, 64'h3FF8000000000000);   // 1.5
     fill(R_B, 1, 64'hC002000000000000);   // -2.25
     fill(R_D, 1, 64'h3FE0000000000000);   // 0.5
-    run(enc(sxrv_pkg::F6_VFMA, 3'b111, R_D, R_A, R_B), R_A, R_B, R_D, 2);
+    run(enc(sxrv_pkg::F6_VFMA, sxrv_pkg::F3_OPFVV, R_D, R_A, R_B), R_A, R_B, R_D, 2);
     drain_read(R_D, 0, got);
     check("L6 VFMA 3.0*2.0+1.0 = 7.0", got === 64'h401C000000000000);
     drain_read(R_D, 1, got);
@@ -274,7 +277,7 @@ module tb_sxrv_lane;
     // ------------------------------------------------------------------ L7 short vector
     // elems_i = 5: elements 5..31 of the destination must not be touched.
     fill(R_C, 5, 64'hDEAD_BEEF_DEAD_BEEF);
-    run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+    run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 5);
     drain_read(R_C, 4, got);
     check("L7 element 4 written", got === (pat(4) + 64'(4) + 64'd10));
     drain_read(R_C, 5, got);
@@ -293,7 +296,7 @@ module tb_sxrv_lane;
         end
       end
       begin
-        run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+        run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
       end
     join
     drain_read(R_C, 2, got);
@@ -308,7 +311,7 @@ module tb_sxrv_lane;
     begin
       int unsigned stall0;
       stall0 = perf_stall;
-      run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
       $display("    L9 32-element VADD: %0d cycles, %0d stalls, %0d computed",
                last_cycles, perf_stall - stall0, perf_compute);
       check("L9 a conflict-free operation never stalls", perf_stall == stall0);
@@ -322,7 +325,7 @@ module tb_sxrv_lane;
     begin
       int unsigned stall_before;
       stall_before = perf_stall;
-      run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, 9), R_A, 9, R_C, ELEMS);
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, 9), R_A, 9, R_C, ELEMS);
       $display("    L10 aliasing banks: %0d cycles, %0d stalls", last_cycles,
                perf_stall - stall_before);
       drain_read(R_C, 3, got);
@@ -336,7 +339,7 @@ module tb_sxrv_lane;
     // operation. This is the property Phase 1 could not provide.
     for (int unsigned i = 0; i < ELEMS; i++) fill(R_C, i, 64'h1111_0000_0000_0000 + 64'(i));
     vta = 1'b0;
-    run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+    run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 5);
     begin
       bit ok;
       ok = 1'b1;
@@ -356,7 +359,7 @@ module tb_sxrv_lane;
       int unsigned writes_before;
       writes_before = perf_elem;
       vta = 1'b1;
-      run(enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 5);
       vta = 1'b0;
       check("L12 vta=1 writes only the elements below vl", (perf_elem - writes_before) == 32'd5);
       check("L12 vta=1 is shorter than vta=0", last_cycles <= 12);
@@ -367,7 +370,7 @@ module tb_sxrv_lane;
     // ---------------------------------------------------------------- L13 flush
     @(negedge clk);
     start   = 1'b1;
-    instr   = enc(sxrv_pkg::F6_VADD, 3'b111, R_C, R_A, R_B);
+    instr   = enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B);
     pr_src1 = R_A[sxrv_pkg::PR_BITS-1:0];
     pr_src2 = R_B[sxrv_pkg::PR_BITS-1:0];
     pr_dst  = R_C[sxrv_pkg::PR_BITS-1:0];

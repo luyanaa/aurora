@@ -102,6 +102,16 @@ module sxrv_viq #(
     end
   end
 
+  // Is a younger than b, in the 6-bit sequence space? True when the forward distance from
+  // b to a is between 1 and HALF-1. Comparisons of wrapped counters cannot use ">", and
+  // with at most DEPTH outstanding entries the distance is bounded well inside HALF.
+  function automatic logic seq_younger(input logic [SEQ_W-1:0] a,
+                                       input logic [SEQ_W-1:0] b);
+    logic [SEQ_W-1:0] d;
+    d = SEQ_W'(a - b);
+    return (d != '0) && (d < SEQ_W'(1 << (SEQ_W - 1)));
+  endfunction
+
   // ---------------------------------------------------------------------------
   // Eligibility
   // ---------------------------------------------------------------------------
@@ -111,7 +121,11 @@ module sxrv_viq #(
       // Fences never dispatch to a unit; they complete in the retire path.
       if (ent[i].is_fence) cand[i] = 1'b0;
       // Barrier: younger entries wait.
-      if (cand[i] && barrier_valid && (ent[i].seq > barrier_seq)) cand[i] = 1'b0;
+      // Younger than the barrier, in modular arithmetic. A plain ">" breaks at the 6-bit
+      // wrap: entry 3 pushed after entry 61 has seq 3 < 61 and would be treated as older
+      // than the barrier, so it dispatches before the fence retires. The distance from the
+      // barrier is never more than DEPTH (16) while HALF is 32, so the test is exact.
+      if (cand[i] && barrier_valid && seq_younger(ent[i].seq, barrier_seq)) cand[i] = 1'b0;
       // dma.wait(tag)
       if (cand[i] && ent[i].is_dmawait && !dma_done_i[ent[i].dma_tag]) cand[i] = 1'b0;
       // RAW against older, not-yet-completed producers, and in-order memory issue.

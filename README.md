@@ -12,7 +12,7 @@ exists: a calibrated design argument, the quantitative model behind it — vendo
 `generator/engine/`, driven by one JSON design point, and wired into both the RTL header
 and the generated report tables — and a verified hardware scaffold for the issue boundary:
 rename, 16-entry queue, two-port dispatch, sequencer, shared TLB, store-buffer gate and
-frontend hooks, all lint-clean and passing 207 directed checks under Verilator. What does
+frontend hooks, all lint-clean and passing 351 directed checks under Verilator. What does
 not exist: the vector datapath itself, and an elaborated CVA6 overlay (the anchors are
 mapped and machine-checked; the elaboration is a P1 gate).
 
@@ -46,14 +46,14 @@ Three observations drive every decision in the design documents.
 | Path | Contents |
 | --- | --- |
 | `README.md` | This file: project intent, baseline at a glance, conventions. |
-| `reports/` | The design documents — fourteen English reports covering the five parts of the architecture plus the CVA6 integration, the generator, the PPA infrastructure, the dependency regression and the Phase 1 RTL. Start at [`reports/README.md`](reports/README.md). |
+| `reports/` | The design documents — fifteen English reports covering the five parts of the architecture plus the CVA6 integration, the generator, the PPA infrastructure, the dependency regression and the Phase 1 RTL. Start at [`reports/README.md`](reports/README.md). |
 | `reports/00-baseline.md` | The single source of truth for parameters, the decision record, and the open items. |
 | `reports/generated/` | Generated tables, CSV and `summary.json`. Written by `make generator`, never edited by hand. |
 | `reports/figures/` | Figure inventory (assets not yet produced). |
 | `rtl/sxrv/` | The SX-RV hardware. Integration: rename file, 16-entry issue queue, sequencer, dispatcher, shared L2 TLB, store gate, frontend hooks. Execution (Phase 1): banked vector register file, lane with integer ALU and the cvfpu FP64 FMA, vector function unit, unit-stride HBLSU and indexed HOLSU sharing one 512-bit AXI4 master, latency-injectable RAM model, and the core that routes dispatch ports to units. `sxrv_config.svh` is generated. |
 | `rtl/area/` | Area budget, split into a fixed *integration* cost (checked against the 520 kGE planning figure) and a per-lane *execution* cost (checked against a 1 000 kGE ceiling at the default lane count). The CVA6 delta is checked against the 1.05 MGE red line. |
 | `overlay/` | The CVA6 side: the CV-X-IF shim and the machine-checked integration anchors. Nothing here edits `deps/cva6`. |
-| `verif/` | Seven directed testbenches (sequencer, peripherals, lane, HBLSU, HOLSU, core, CV-X-IF shim) plus a function-unit stub; `make sim` runs 207 checks, `make sim-shim` runs 59 more against CVA6's own CV-X-IF typedefs, and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA. |
+| `verif/` | Seven directed testbenches (sequencer, peripherals, lane, HBLSU, HOLSU, core, CV-X-IF shim) plus a function-unit stub; `make sim` runs 351 checks, `make sim-shim` runs 59 more against CVA6's own CV-X-IF typedefs, and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA. |
 | `scripts/` | `check_area.py`, `check_anchors.py`, `apply_overlay.py`. |
 | `ppa/` | Measured area, timing and FPGA fit: two container images (IIC-OSIC-TOOLS, OpenXC7), the ASIC/FPGA/core flows, and the committed results. See [`ppa/README.md`](ppa/README.md). |
 | `regression/` | Runs against the *dependencies*: the pinned CVA6 commit, the open toolchains, the PDKs. Nine stages from `env` to `sim-run`, results in `regression/results/`. See [`regression/README.md`](regression/README.md) and [`reports/12`](reports/12-cva6-regression.md). |
@@ -98,7 +98,7 @@ make check                                # lint + sim + area + anchors
 ```
 
 `make check` runs Verilator lint over every SX-RV module (13 modules, zero warnings),
-executes the six directed testbenches — 207 checks: 1i-2p dispatch, queue depth, rename,
+executes the six directed testbenches — 351 checks: 1i-2p dispatch, queue depth, rename,
 RAW, `fence.v`, `dma.wait`, kill, TLB merge and priority, store-buffer gate, macro-fusion,
 32-element lane sweeps with integer and FP64 arithmetic, byte-exact load/store at 4, 28 and
 110 cycles of injected latency, and eight whole programs through the real AXI path on both

@@ -348,28 +348,60 @@ module tb_sxrv_core;
   );
 
   // ---------------------------------------------------------------------------------
-  // Instruction encoders (provisional Phase 1 map, see sxrv_pkg)
+  // Instruction encoders for the standard map (sxrv_pkg; report 15 section 15.3 has the
+  // field tables)
   // ---------------------------------------------------------------------------------
+  // vle64.v vd, (rs1): nf = 0, mew = 0, mop = 00, vm = 1, lumop = 00000, width = 111.
   function automatic logic [31:0] enc_vld(input logic [4:0] vd, input logic [4:0] rs1);
-    return {6'h00, 1'b1, 5'b0, rs1, 3'b111, vd, 7'b0000111};
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_64, vd, sxrv_pkg::OPC_LOAD_FP};
   endfunction
 
-  function automatic logic [31:0] enc_vst(input logic [4:0] vs2, input logic [4:0] rs1);
-    return {6'h00, 1'b1, vs2, rs1, 3'b111, 5'b0, 7'b0100111};
+  // vse64.v vs3, (rs1). The data register is vs3, bits [11:7]; bits [24:20] are the store
+  // sub-opcode (sumop = 00000) and hold no register at all. The argument keeps its old name
+  // and meaning at the call sites; the unit takes the renamed value from pr_acc, which is
+  // the mapping of that field.
+  function automatic logic [31:0] enc_vst(input logic [4:0] vs3, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_64, vs3, sxrv_pkg::OPC_STORE_FP};
   endfunction
 
+  // OP-V arithmetic, .vv and unmasked. The funct3 argument is ignored: the format follows
+  // from funct6, and the old 3'b111 at the call sites would now mean vsetvli. vfadd and
+  // vfsub share funct6 with vadd and vsub, so a test that needs them has to state OPFVV
+  // itself - the FP test below does. F6_VGATHER emits the standard indexed load.
   function automatic logic [31:0] enc_opv(input logic [5:0] f6, input logic [2:0] f3,
                                            input logic [4:0] vd, input logic [4:0] vs1,
                                            input logic [4:0] vs2);
-    return {f6, 1'b1, vs2, vs1, f3, vd, 7'b1010111};
+    logic [2:0] fmt;
+    if (f6 == sxrv_pkg::F6_VGATHER)
+      return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, 1'b1, vs2, vs1, sxrv_pkg::WIDTH_64, vd,
+              sxrv_pkg::OPC_LOAD_FP};
+    case (f6)
+      sxrv_pkg::F6_VFMACC, sxrv_pkg::F6_VFMUL, sxrv_pkg::F6_VFDIV: fmt = sxrv_pkg::F3_OPFVV;
+      sxrv_pkg::F6_VMUL:                                          fmt = sxrv_pkg::F3_OPMVV;
+      default:                                                    fmt = sxrv_pkg::F3_OPIVV;
+    endcase
+    return {f6, 1'b1, vs2, vs1, fmt, vd, sxrv_pkg::OPC_OP_V};
   endfunction
 
+  // The FP arithmetic the shared funct6 values cannot express through enc_opv: OPFVV with
+  // an explicit funct6.
+  function automatic logic [31:0] enc_opv_fp(input logic [5:0] f6, input logic [4:0] vd,
+                                             input logic [4:0] vs1, input logic [4:0] vs2);
+    return {f6, 1'b1, vs2, vs1, sxrv_pkg::F3_OPFVV, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // vmmacc.k32: custom-1, funct3 = 000, k in [19:15].
   function automatic logic [31:0] enc_mmacc(input logic [4:0] vd, input logic [5:0] k);
-    return {sxrv_pkg::F6_VMMACC, 1'b1, 5'b0, k[4:0], 3'b111, vd, 7'b1010111};
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, k[4:0], sxrv_pkg::C1_VMMACC, vd,
+            sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
+  // fence.v: custom-0, funct3 = 111.
   function automatic logic [31:0] enc_fence();
-    return {sxrv_pkg::F6_FENCE_V, 1'b1, 5'b0, 5'b0, 3'b111, 5'b0, 7'b1010111};
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 5'b0, sxrv_pkg::C0_FENCE_V, 5'b0,
+            sxrv_pkg::OPC_CUSTOM0};
   endfunction
 
   // ---------------------------------------------------------------------------------
@@ -646,7 +678,7 @@ module tb_sxrv_core;
     issue(enc_vld(5'd4, 5'd0), 8'd10, 64'h4000, 64'(VL4));
     issue(enc_vld(5'd5, 5'd0), 8'd11, 64'h5000, 64'(VL4));
     issue(enc_vld(5'd6, 5'd0), 8'd12, 64'h6000, 64'(VL4));
-    issue(enc_opv(sxrv_pkg::F6_VFMA, 3'b111, 5'd6, 5'd4, 5'd5), 8'd13, 64'd0, 64'(VL4));
+    issue(enc_opv(sxrv_pkg::F6_VFMACC, 3'b111, 5'd6, 5'd4, 5'd5), 8'd13, 64'd0, 64'(VL4));
     issue(enc_vst(5'd6, 5'd0), 8'd14, 64'h6000, 64'(VL4));
     wait_idle(20000);
     begin

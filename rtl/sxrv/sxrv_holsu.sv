@@ -15,13 +15,24 @@
 //
 // One element is one transaction. Element i of lane l is vector element l*ELEMS + i, the
 // same block interleaving the HBLSU uses, so gather, compute and scatter compose without a
-// permutation. Each element is one AXI4 transaction: ARLEN = 0, AXSIZE = log2(8) = 3,
-// INCR. The eight payload bytes sit in byte lanes 0..7 of the 512-bit bus with WSTRB =
-// 8'hFF rather than at AXI4's rotated lane for the address. That is not the letter of the
-// narrow-transfer rule, and it is what sxrv_axi_ram decodes (strobe bit b is address + b,
-// read data is presented at lane 0, as its header states); a crossbar or a real slave
-// implementing lane rotation needs the 8-way byte rotate added on both the R and W paths.
-// That is an integration item, not a Phase 2 behaviour.
+// permutation. Each element is one AXI4 transaction: ARLEN = 0, AXSIZE = log2(8) = 3, INCR.
+//
+// The narrow-transfer rule. An eight-byte transfer at address A occupies the eight bus byte
+// lanes that start at A modulo the bus width, because a bus lane is a fixed address offset
+// inside the aligned bus-width window and not a position relative to A. At 512 bits that is
+// byte lane 8*(A[5:3]), so the master drives WSTRB = 8'hFF << (8*A[5:3]) with the payload on
+// those lanes and no other, and the slave returns a read on the same lanes, which the unit
+// extracts. elem_lane() is the entire rule - (A / ELEM_BYTES) mod the number of element
+// lanes in the bus - so it is one expression of the address and stays correct for any
+// AXI_DATA_W that is a power-of-two multiple of the element. A scatter's W beat takes its
+// lane from the address already in the write queue, so the strobes and the payload cannot
+// disagree with the AW that opened the entry. A gather's beat arrives long after its AR, so
+// each lane keeps the bus offset of its outstanding transactions in rl_off[]: one entry per
+// credit in ld_out, pushed by the AR handshake and retired by the beat. What is deliberately
+// not modelled is a transfer that straddles two lanes: the unit $fatals on any address that
+// is not an eight-byte multiple, so its transfers are always aligned and always fit inside
+// one lane, and the "split the first beat of an unaligned burst" half of the rule has no
+// case to describe here.
 //
 // The outstanding bound. OUTSTANDING = 4 elements per lane, so LANES*OUTSTANDING = 16 per
 // unit at four lanes, and the per-lane credit is the only thing that has to hold: one
@@ -76,9 +87,9 @@
 // OP_VGATHER today), and a scatter at OPC_STORE_FP (0x27). sxrv_pkg has no OP_VSCATTER and
 // its op_e has no free encoding, so the direction is read from the instruction word and
 // disp_req_i.op is only cross-checked against sxrv_decode. Register roles follow RVV:
-// a gather reads its addresses from the vs2 field (pr_src2) and writes vd (pr_dst); a
-// scatter reads its addresses from the vs2 field of an S-type store, which is pr_src1, and
-// its data from the vs3 field, which is pr_src2, and allocates no destination at all.
+// standard RVV roles: a gather reads its offsets from the vs2 field (pr_src2) and writes vd
+// (pr_dst); a scatter reads its offsets from the same field and its data from vs3, which is
+// the word's [11:7] field and reaches the unit on pr_acc, allocating no destination at all.
 //
 // VRF ports. The fill port is a write port of the file (request plus per-lane grant); the
 // drain port is a synchronous read port with one cycle of latency, and drain_valid_o is that
@@ -179,9 +190,70 @@ module sxrv_holsu #(
   localparam int unsigned PTR_W      = (OUTSTANDING > 1) ? $clog2(OUTSTANDING) : 1;
   localparam int unsigned TLB_IDX_W  = (TLB_ENTRIES > 1) ? $clog2(TLB_ENTRIES) : 1;
   localparam int unsigned SIZE_LOG   = $clog2(ELEM_BITS / 8);     // AXSIZE of one element
+  localparam int unsigned ELEM_BYTES = ELEM_BITS / 8;             // 8
+  localparam int unsigned BUS_IDX_W  = $clog2(BUS_BYTES);         // byte offset width
+  localparam int unsigned BIT_IDX_W  = $clog2(AXI_DATA_W);        // bit offset width
+  localparam int unsigned NARROW_W   = BUS_IDX_W - SIZE_LOG;      // element lanes in the bus
+  localparam int unsigned WAS_W      = AXI_DATA_W / 8;            // WSTRB width
   localparam int unsigned OP_ELEMS   = LANES * ELEMS;
   localparam logic [2:0]  PERM_R     = 3'b001;
   localparam logic [2:0]  PERM_W     = 3'b010;
+
+  // ---------------------------------------------------------------------------
+  // AXI4 narrow-transfer lane selection
+  //
+  // A bus byte lane is a fixed address offset inside the aligned bus-width window, not a
+  // position measured from the transaction's address, so an element at address a occupies
+  // the lanes that start at (a mod BUS_BYTES). The address is aligned to the element size
+  // (the AXI4 alignment rule, and an assertion below), which makes that offset a whole
+  // number of element lanes and keeps the payload inside one lane. At 512 bits this is
+  // byte lane 8*(a[5:3]); written against the parameters so a different AXI_DATA_W needs
+  // no edit here.
+  // ---------------------------------------------------------------------------
+  // The byte lane index, 0 .. (BUS_BYTES / ELEM_BYTES) - 1: which element lane of the bus.
+  function automatic logic [NARROW_W-1:0] elem_lane(input logic [31:0] addr);
+    return addr[SIZE_LOG +: NARROW_W];
+  endfunction
+
+  // The byte offset of that lane inside the bus, which is where its WSTRB bits are: 0, 8,
+  // ... 56 at 512 bits. A strobe vector has one bit per byte lane, so this is also the bit
+  // index into WSTRB - and it is *not* the bit index into the data bus.
+  function automatic logic [BUS_IDX_W-1:0] elem_lane_byte(input logic [31:0] addr);
+    return BUS_IDX_W'(elem_lane(addr)) * BUS_IDX_W'(ELEM_BYTES);
+  endfunction
+
+  // ... and the bit offset of the same lane in the data bus, which is eight times that and
+  // therefore needs a wider index than a byte offset: 448 does not fit in the six bits a
+  // 64-byte bus needs for a byte. The two are separate functions because confusing them
+  // shifts a payload by a factor of eight, and a narrow return type here silently turns
+  // every lane above lane 0 into lane 0.
+  function automatic logic [BIT_IDX_W-1:0] elem_lane_bit(input logic [31:0] addr);
+    return BIT_IDX_W'(elem_lane_byte(addr)) << SIZE_LOG;
+  endfunction
+
+  // The write strobes of that transfer: the eight element lanes it covers and no others.
+  function automatic logic [WAS_W-1:0] elem_wstrb(input logic [31:0] addr);
+    logic [WAS_W-1:0] strb;
+    strb = '0;
+    strb[elem_lane_byte(addr) +: ELEM_BYTES] = '1;
+    return strb;
+  endfunction
+
+  // The same selection on the write data bus: the payload on the lane of its address, and
+  // zero on the lanes the strobes do not cover.
+  function automatic logic [AXI_DATA_W-1:0] elem_wdata(input logic [ELEM_BITS-1:0] data,
+                                                       input logic [31:0] addr);
+    return AXI_DATA_W'(data) << elem_lane_bit(addr);
+  endfunction
+
+  // ... and on the read data bus: the payload taken from the lane its address selected,
+  // which is the whole of what the master is allowed to read back from a narrow beat.
+  function automatic logic [ELEM_BITS-1:0] elem_rdata(input logic [AXI_DATA_W-1:0] bus,
+                                                      input logic [BIT_IDX_W-1:0] off);
+    logic [AXI_DATA_W-1:0] lane;
+    lane = bus >> off;
+    return lane[ELEM_BITS-1:0];
+  endfunction
 
   // ---------------------------------------------------------------------------
   // Dispatch
@@ -401,12 +473,22 @@ module sxrv_holsu #(
   // R channel: the RID names the lane, and one transaction per element means the beat is
   // the element. Responses on one ID stay ordered, so a lane's beats arrive in element
   // order and g_elem is the only index the unit needs.
+  //
+  // The lane a beat's payload arrives on is a function of the AR address, which is gone
+  // from the bus by then, and a lane may have OUTSTANDING transactions in flight, so the
+  // bus bit offset of each outstanding element is queued per lane: pushed by the AR
+  // handshake and retired by the beat it belongs to, exactly like the write queue on the
+  // scatter side. Depth OUTSTANDING because ld_out is the only credit that can fill it.
   // ---------------------------------------------------------------------------
   logic [LANE_W-1:0] rx_lane;
   logic              r_fire;
   logic [LANES-1:0]  r_take;
+  logic [LANES-1:0][OUTSTANDING-1:0][BIT_IDX_W-1:0] rl_off;
+  logic [LANES-1:0][PTR_W-1:0]                      rl_wr, rl_rd;
+  logic [BIT_IDX_W-1:0]                             rx_off;
 
   assign rx_lane = axi_rid_i[LANE_W-1:0];
+  assign rx_off  = rl_off[rx_lane][rl_rd[rx_lane]];
 
   // A beat is accepted only into a free buffer slot, so back-pressure from the VRF holds
   // the channel instead of dropping an element. An aborted operation still consumes its
@@ -513,11 +595,14 @@ module sxrv_holsu #(
   assign axi_awburst_o = 2'b01;                             // INCR
 
   // One beat per transaction, so WLAST is WVALID, and the payload comes from the queue
-  // entry whose AW is already on the bus: no element can be reordered inside a lane.
+  // entry whose AW is already on the bus: no element can be reordered inside a lane. The
+  // strobes and the payload lane both come from that same entry's address, so what the
+  // master strobes and where it puts the bytes cannot drift apart from the address it
+  // announced.
   assign axi_wvalid_o = (wq_state == WQ_W);
   assign axi_wlast_o  = (wq_state == WQ_W);
-  assign axi_wstrb_o  = {{(AXI_DATA_W/8-8){1'b0}}, 8'hFF};
-  assign axi_wdata_o  = AXI_DATA_W'(wq_data[w_lane][wq_rd[w_lane]]);
+  assign axi_wstrb_o  = elem_wstrb(axi_awaddr_o);
+  assign axi_wdata_o  = elem_wdata(wq_data[w_lane][wq_rd[w_lane]], axi_awaddr_o);
 
   assign axi_bready_o = (|st_b_out);
   assign b_lane       = axi_bid_i[LANE_W-1:0];
@@ -625,13 +710,13 @@ module sxrv_holsu #(
         idx_q      <= disp_req_i.idx;
         gen_q      <= disp_req_i.gen;
         op_store_q <= instr_store;
-        // RVV puts a gather's offsets in the vs2 field (pr_src2) and a scatter's in the vs2
-        // field of an S-type store, which the decoder reads as vs1 - so a scatter's
-        // addresses come from pr_src1 and its data from vs3, i.e. pr_src2. A store
-        // allocates no destination, so pr_dst means nothing to a scatter and reading it
-        // here would drain whatever the allocator last handed out.
-        areg_q     <= REG_W'(instr_store ? disp_req_i.pr_src1 : disp_req_i.pr_src2);
-        dreg_q     <= REG_W'(instr_store ? disp_req_i.pr_src2 : disp_req_i.pr_dst);
+        // Standard RVV roles, identical for gather and scatter: the offsets are the vs2
+        // field (pr_src2) and a store's data register is vs3, which is the *destination*
+        // field [11:7] of the word and therefore arrives on pr_acc, not on a source port.
+        // A store allocates no destination, so pr_dst means nothing to a scatter and
+        // reading it here would drain whatever the allocator last handed out.
+        areg_q     <= REG_W'(disp_req_i.pr_src2);
+        dreg_q     <= REG_W'(instr_store ? disp_req_i.pr_acc : disp_req_i.pr_dst);
         if (!disp_ok) begin
           // Not an indexed access this unit can classify: complete at once with the
           // instruction word, like sxrv_vfu, rather than hold the queue behind it.
@@ -688,6 +773,9 @@ module sxrv_holsu #(
       st_b_out   <= '0;
       wq_wr      <= '0;
       wq_rd      <= '0;
+      rl_off     <= '0;
+      rl_wr      <= '0;
+      rl_rd      <= '0;
       for (int unsigned l = 0; l < LANES; l++) lstate[l] <= L_N;
     end else if (accept && !flush_i) begin
       // Every lane starts at element 0 of its own slice, and the state that belongs to the
@@ -704,6 +792,8 @@ module sxrv_holsu #(
       st_b_out   <= '0;
       wq_wr      <= '0;
       wq_rd      <= '0;
+      rl_wr      <= '0;
+      rl_rd      <= '0;
       for (int unsigned l = 0; l < LANES; l++) lstate[l] <= disp_ok ? L_A : L_N;
     end else begin
       for (int unsigned l = 0; l < LANES; l++) begin
@@ -725,17 +815,25 @@ module sxrv_holsu #(
           elem_q[l] <= elem_q[l] + ECNT_W'(1);
 
         // Gather: one credit per element, returned by the beat, and the beat's element
-        // index is the one the stream handed out.
+        // index is the one the stream handed out. The lane offset travels with the credit:
+        // the AR handshake pushes the offset of the address it announced, and the beat
+        // pops the oldest one, which is its own because a lane's beats stay in order.
         ld_out[l] <= ld_out[l] + CNT_W'(ar_take[l]) - CNT_W'(r_take[l]);
+        if (ar_take[l]) begin
+          rl_off[l][rl_wr[l]] <= elem_lane_bit(ar_addr);
+          rl_wr[l]            <= ptr_inc(rl_wr[l]);
+        end
+        if (r_take[l]) rl_rd[l] <= ptr_inc(rl_rd[l]);
         if (r_take[l]) g_elem[l] <= g_elem[l] + ECNT_W'(1);
 
         // The beat buffer refills on the beat and empties on the grant in the same edge.
         // An aborted operation still accepts its beats (discarding them) so that the
-        // slave can close the transaction.
+        // slave can close the transaction. The payload is read from the lane the element's
+        // address selected, not from lane 0: the other lanes belong to other addresses.
         if (r_take[l] && !abort_q) begin
           g_buf_vld[l]  <= 1'b1;
           g_buf_elem[l] <= g_elem[l];
-          g_buf_data[l] <= axi_rdata_i[ELEM_BITS-1:0];
+          g_buf_data[l] <= elem_rdata(axi_rdata_i, rx_off);
         end else if (fill_take[l]) begin
           g_buf_vld[l] <= 1'b0;
         end
@@ -1079,8 +1177,21 @@ module sxrv_holsu #(
         $fatal(1, "sxrv_holsu: AW for lane %0d with an empty write queue", w_lane);
     end
     if (axi_wvalid_o && axi_wready_i) begin
-      if (axi_wstrb_o !== {{(AXI_DATA_W/8-8){1'b0}}, 8'hFF})
-        $fatal(1, "sxrv_holsu: WSTRB is not the low eight byte lanes");
+      // The narrow-transfer rule on the write side, as properties rather than by
+      // recomputing the assignment: one element's worth of strobes, all of them under the
+      // lane of the address this entry announced, the payload inside that lane, and no
+      // data outside a strobe.
+      if ($countones(axi_wstrb_o) != ELEM_BYTES)
+        $fatal(1, "sxrv_holsu: %0d byte strobes on an 8-byte beat", $countones(axi_wstrb_o));
+      if (axi_wstrb_o !== elem_wstrb(axi_awaddr_o))
+        $fatal(1, "sxrv_holsu: WSTRB %h is not the lane of address %h", axi_wstrb_o,
+               axi_awaddr_o);
+      if (elem_rdata(axi_wdata_o, elem_lane_bit(axi_awaddr_o)) !==
+          wq_data[w_lane][wq_rd[w_lane]])
+        $fatal(1, "sxrv_holsu: WDATA does not carry the payload on the strobed lane");
+      for (int unsigned b = 0; b < WAS_W; b++)
+        if (!axi_wstrb_o[b] && (axi_wdata_o[b*8 +: 8] !== 8'h00))
+          $fatal(1, "sxrv_holsu: WDATA byte %0d is driven outside WSTRB", b);
       if (axi_wlast_o !== 1'b1) $fatal(1, "sxrv_holsu: WLAST low on a one-beat burst");
     end
     if (b_fire) begin

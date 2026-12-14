@@ -175,12 +175,19 @@ the dispatch and the retire path, so the element cost of ~5 cycles is an upper b
 Ordered by the layer they lived in. Every one of them was found by running something, not by
 reading.
 
-1. **The operator lives in `funct6`, not `funct3`.** OP-V's `funct3` is `111` for every
-   legal instruction; the operator had to move into `funct6`, and bit 31 of the opcode word
-   is always 1, so every legal `funct6` is ≥ `0x20`. Symptom: an FMA encoded with `funct3=0`
-   was silently not accepted, the testbench's issue loop timed out, and the store that
-   followed read the pre-FMA register. A test that reports a timeout as a failure is worth
-   more than one that hangs.
+1. **The operator lives in `funct6` and the format in `funct3`.** The first version of the
+   private sub-map put the operator in `funct3` and kept `funct6` fixed, so the sequencer's
+   `funct3` check dropped every ALU instruction: an FMA encoded with `funct3 = 0` was silently
+   not accepted, the testbench's issue loop timed out, and the store that followed read the
+   pre-FMA register. A test that reports a timeout as a failure is worth more than one that
+   hangs. The repair at the time *inverted* the encoding (operator in `funct6`, `funct3` fixed
+   at `111`) and justified it with two claims that are false: that `funct3` is `111` for every
+   legal OP-V instruction, and that "bit 31 is always 1, so every legal `funct6` is ≥ `0x20`".
+   Neither holds — `funct3` is the OP-V *format* (OPIVV/OPFVV/OPMVV/OPIVI/OPIVX/OPFVF/OPMVX),
+   and `funct3 = 111` is the vector-configuration encoding, while standard `vadd` is
+   `funct6 = 000000` with bit 31 clear. Report `15` §15.3 replaced the whole namespace: the
+   standard RVV subset in its standard encodings, the configuration instructions retired as a
+   no-op, and every SX operation moved to custom-0/custom-1.
 2. **`issue_accept` must be gated by readiness.** Asserting accept because the instruction
    decoded drops instructions whenever the queue is full or a physical register cannot be
    allocated. Accept now equals `dec.valid && issue_ready`.

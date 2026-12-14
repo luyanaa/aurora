@@ -421,23 +421,37 @@ module tb_sxrv_shim;
   // -----------------------------------------------------------------------------------
   // Helpers
   // -----------------------------------------------------------------------------------
-  // OP-V (0x57), funct3 = 111, operator in funct6.
-  function automatic logic [31:0] opv(input logic [5:0] f6, input logic [4:0] vd,
-                                      input logic [4:0] vs2, input logic [4:0] vs1);
+  // OP-V (0x57) in its standard form: funct3 is the operand format, funct6 the operation.
+  // funct3 = 111 would be vsetvli, which is not what any test here wants.
+  function automatic logic [31:0] opv(input logic [2:0] fmt, input logic [5:0] f6,
+                                      input logic [4:0] vd, input logic [4:0] vs2,
+                                      input logic [4:0] vs1);
     opv        = 32'h0;
     opv[6:0]   = 7'b1010111;
-    opv[14:12] = 3'b111;
+    opv[14:12] = fmt;
     opv[11:7]  = vd;
     opv[24:20] = vs2;
     opv[19:15] = vs1;
     opv[31:26] = f6;
+    opv[25]    = 1'b1;   // vm = 1: unmasked
+  endfunction
+
+  // custom-1 (0x2B) and custom-0 (0x0B) for the SX operations: the major opcode carries the
+  // namespace and funct3 the operation, so no function code is overloaded.
+  function automatic logic [31:0] cust(input logic [6:0] opc, input logic [2:0] f3,
+                                       input logic [4:0] vd, input logic [4:0] rs1);
+    cust        = 32'h0;
+    cust[6:0]   = opc;
+    cust[14:12] = f3;
+    cust[11:7]  = vd;
+    cust[19:15] = rs1;
   endfunction
 
   // dma.wait(tag) reports in a scalar register: the one operation of the Phase 1 map with
   // an x-result, which is what makes it the writeback test.
   function automatic logic [31:0] dma_wait(input logic [4:0] rd, input logic [2:0] tag);
     logic [31:0] w;
-    w        = opv(6'h3F, rd, 5'd0, 5'd0);
+    w        = cust(sxrv_pkg::OPC_CUSTOM1, sxrv_pkg::C1_DMA_WAIT, rd, 5'd0);
     w[17:15] = tag;
     dma_wait = w;
   endfunction
@@ -550,12 +564,16 @@ module tb_sxrv_shim;
   int unsigned     d_base, f_base, x_base;
 
   initial begin
-    instr_vadd    = opv(6'h2A, 5'd3, 5'd2, 5'd1);   // F6_VADD, vd=3, vs2=2, vs1=1
-    instr_add2    = opv(6'h2A, 5'd6, 5'd5, 5'd4);   // a second independent vadd
-    instr_bad     = opv(6'h01, 5'd3, 5'd2, 5'd1);   // OP-V with a funct6 the map rejects
-    instr_vmmacc  = opv(6'h30, 5'd0, 5'd2, 5'd1);   // F6_VMMACC -> FU_MXU
-    instr_dmawait = dma_wait(5'd5, 3'd3);           // rd = 5, tag = 3
-    instr_vsfu    = opv(6'h38, 5'd4, 5'd2, 5'd1);   // F6_VSFU -> FU_SFU
+    instr_vadd    = opv(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 5'd3, 5'd2, 5'd1);
+    instr_add2    = opv(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 5'd6, 5'd5, 5'd4);
+    // A rejection needs a word the decoder cannot route at all. Under the standard map an
+    // unimplemented but well-formed RVV encoding is *accepted* and faults at the unit, so
+    // the only rejection left is an opcode the map does not know: 0x0C is in neither the
+    // RVV set, custom-0 nor custom-1.
+    instr_bad     = cust(7'b0001100, 3'd0, 5'd3, 5'd1);
+    instr_vmmacc  = cust(sxrv_pkg::OPC_CUSTOM1, sxrv_pkg::C1_VMMACC, 5'd0, 5'd2);
+    instr_dmawait = dma_wait(5'd5, 3'd3);                               // rd = 5, tag = 3
+    instr_vsfu    = cust(sxrv_pkg::OPC_CUSTOM0, sxrv_pkg::C0_VSFU, 5'd4, 5'd2);
 
     $display("tb_sxrv_shim: the CV-X-IF shim on CVA6's real packed types");
     $display("  XLEN=%0d X_NUM_RS=%0d X_ID_WIDTH=%0d X_RFR_WIDTH=%0d X_DUALWRITE=%0d",

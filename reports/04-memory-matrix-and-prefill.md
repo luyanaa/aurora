@@ -297,7 +297,7 @@ clearly the better unique code base**:
 | --- | --- | --- | --- |
 | Decoupled vector interface | native **CV-X-IF**; Ara, Ara2 and AraXL attach to it and have taped out | no general decoupled wide-vector interface; internally coupled to old **RVV 0.7.1** | CVA6 extends smoothly to 2 vector issue ports plus a VType Cache; C906 needs its decode and issue stages rewritten |
 | Microarchitecture and area | 6-stage in-order, out-of-order writeback; 1.35 GHz and ~900 kGE at 22 nm (~0.44 mm² at 16 nm) | 5-stage in-order; slightly tighter commercial PPA and scalar IPC | at f_s ≤ 3% the scalar IPC difference is invisible; CVA6 already meets area and frequency |
-| MMU and extensibility | clean SystemVerilog module boundaries, standard Sv39 with Sv48 evolution | Verilog-2001, macro-dense, bound to T-Head private extensions, slowing upstream | SX-RV needs deep LSU/MMU boundary changes plus four OP-V classes; CVA6 costs an order of magnitude less to modify |
+| MMU and extensibility | clean SystemVerilog module boundaries, standard Sv39 with Sv48 evolution | Verilog-2001, macro-dense, bound to T-Head private extensions, slowing upstream | SX-RV needs deep LSU/MMU boundary changes plus four custom-instruction classes (custom-0); CVA6 costs an order of magnitude less to modify |
 | Verification and evolution | native RISCV-DV, Spike and Verilator; community dual-issue CVA6 on the roadmap | depends on custom toolchains; upgrading means switching to a completely different C910 code base | if f_s > 3% is measured, CVA6 can go dual-issue while keeping CV-X-IF |
 
 **Engineering decision:** CVA6 + CV-X-IF as the base, borrowing two C906 microarchitectural

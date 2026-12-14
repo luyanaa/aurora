@@ -6,6 +6,13 @@
 // The 6 x 32 geometry implies six checkpoints, but an in-order retire engine only needs
 // one recovery point: the architectural map at flush. A future out-of-order retire
 // engine can add checkpoints behind this same interface.
+//
+// Allocation is a two-phase affair and the phases live in different modules on purpose.
+// This module proposes (alloc_pr_o, alloc_ok_o) and consumes a free bit only when
+// alloc_valid_i says the instruction was actually accepted and enqueued; the sequencer
+// gates alloc_valid_i with the queue's push_ready and with its own accept_fire, so a
+// stalled upstream cannot burn physical registers. The single-cycle select is a priority
+// encoder over the free bitmap: a linked list would serialise allocate behind return.
 
 `ifndef SXRV_RAT_SV
 `define SXRV_RAT_SV
@@ -35,6 +42,13 @@ module sxrv_rat #(
     // Release the old mapping of a retired instruction.
     input  logic                    free_valid_i,
     input  logic [PR_BITS-1:0]      free_pr_i,
+    // Roll back the speculative map of one register without touching anything else. A
+    // faulted instruction must not commit its mapping, so the map it overwrote has to be
+    // put back: without this, every fault leaves the speculative map pointing at a
+    // register that will never be written.
+    input  logic                    rollback_valid_i,
+    input  logic [AR_BITS-1:0]      rollback_arch_i,
+    input  logic [PR_BITS-1:0]      rollback_pr_i,
     // Source lookups.
     input  logic [AR_BITS-1:0]      lookup_arch_i [3],
     output logic [PR_BITS-1:0]      lookup_pr_o [3],
@@ -114,6 +128,9 @@ module sxrv_rat #(
       free_bm <= free_bm_next;
       if (remap_valid_i && alloc_valid_i) spec[remap_arch_i] <= remap_pr_i;
       if (commit_valid_i) arch[commit_arch_i] <= commit_pr_i;
+      // Last, so it wins over a same-cycle remap: a rollback is about an instruction that
+      // was already accepted and must now be undone.
+      if (rollback_valid_i) spec[rollback_arch_i] <= rollback_pr_i;
     end
   end
 

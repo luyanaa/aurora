@@ -11,10 +11,14 @@
 // the point of the wide path: one address computation per burst, eight elements per
 // beat, and the per-element work is only a lane-local offset.
 //
-// Length. Phase 1 runs VL = LANES * ELEMS, so one operation moves the whole register and
-// req_i.vl is not consulted; the geometry is recovered from base + lane/beat indices. A
-// later phase that allows tail lengths has to mask the last beat's fill and W beats
-// rather than add an address path here.
+// Length. req_i.vl is honoured at block-interleaved granularity: vector element
+// l*ELEMS + i belongs to lane l, element i, so lane l owns the element window
+// [l*ELEMS, (l+1)*ELEMS) and transfers clamp(vl - l*ELEMS, 0, ELEMS) of it. A lane with
+// nothing to move issues no AR and no AW at all, a lane whose vl ends inside a beat bursts
+// only the beats it needs, and that lane's final beat is strobed byte-exactly. A short
+// store therefore cannot write past vl and a short load cannot fill past vl. vl = 0 emits
+// no memory traffic on either channel and still completes, and an element at or past vl is
+// never read from the VRF nor written to it - the tail-undisturbed contract.
 //
 // Two datapaths, one dispatch port. req_ready_o is high only while the unit is idle: an
 // accepted operation is completed before the next one is accepted (Phase 1 contract).
@@ -121,6 +125,46 @@ module sxrv_hblsu #(
   localparam int unsigned ST_PTR_W   = $clog2(ST_FIFO);
 
   // ---------------------------------------------------------------------------
+  // Length: vl, folded into a per-lane element count and a per-lane burst length
+  // ---------------------------------------------------------------------------
+  // vl maps to the lanes by the same block interleaving the address mapping uses, so the
+  // whole contract is two numbers per lane: how many elements it owns and how many beats
+  // of the bus that takes. Both are derived combinationally from op_n_q, which the accept
+  // of an operation sets once, so the datapaths never see a vl-dependent compare against
+  // a moving counter.
+  logic [LANES-1:0][ELEM_W:0]  op_n_q;       // valid elements of this lane
+  logic [LANES-1:0][CNT_W-1:0] op_beats;     // beats this lane bursts (0 .. BEATS)
+  logic [LANES-1:0][SUB_W-1:0] op_last_sub;  // last valid element of the final beat
+
+  // clamp(vl - first, 0, ELEMS). The clamp is what makes vl beyond the register geometry
+  // and vl short of a lane's window both safe, and what keeps LANE_BYTES an upper bound.
+  function automatic logic [ELEM_W:0] vl_lane_elems(input logic [63:0] vl,
+                                                    input logic [63:0] first);
+    logic [63:0] rem;
+    rem = (vl > first) ? (vl - first) : 64'd0;
+    return (rem > 64'(ELEMS)) ? (ELEM_W + 1)'(ELEMS) : (ELEM_W + 1)'(rem);
+  endfunction
+
+  // ceil(n / EPB). EPB is a power of two, so this is an add and a shift, not a divider,
+  // and beats_of(0) is zero - a lane with nothing to move never becomes a burst.
+  function automatic logic [CNT_W-1:0] beats_of(input logic [ELEM_W:0] n);
+    return CNT_W'((int'(n) + (EPB - 1)) >> SUB_W);
+  endfunction
+
+  // Index, inside its beat, of the last element this lane owns. Equal to EPB-1 whenever
+  // the lane's element count is a whole number of beats, which is the full-width case.
+  function automatic logic [SUB_W-1:0] last_sub_of(input logic [ELEM_W:0] n);
+    return (n == '0) ? '0 : SUB_W'((int'(n) - 1) & (EPB - 1));
+  endfunction
+
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      op_beats[l]    = beats_of(op_n_q[l]);
+      op_last_sub[l] = last_sub_of(op_n_q[l]);
+    end
+  end
+
+  // ---------------------------------------------------------------------------
   // Dispatch: one accepted operation at a time
   // ---------------------------------------------------------------------------
   logic             busy_q;
@@ -175,7 +219,9 @@ module sxrv_hblsu #(
     for (int unsigned i = LANES; i > 0; i--) begin
       int unsigned k;
       k = (int'(ld_ar_rr) + int'(i) - 1) % LANES;
-      if (ld_active_q && !ld_ar_done[LANE_W'(k)]) begin
+      // A lane whose slice is past vl has zero beats: it must not issue an address at
+      // all, because AXI has no zero-length burst (arlen = -1 wraps to 255).
+      if (ld_active_q && !ld_ar_done[LANE_W'(k)] && (op_beats[LANE_W'(k)] != '0)) begin
         ld_ar_any = 1'b1;
         ld_ar_gnt = LANE_W'(k);
       end
@@ -186,7 +232,10 @@ module sxrv_hblsu #(
 
   assign axi_arid_o    = AXI_ID_W'(ld_ar_gnt);
   assign axi_araddr_o  = 32'(base_q + (64'(ld_ar_gnt) * 64'(LANE_BYTES)));
-  assign axi_arlen_o   = 8'(BEATS - 1);
+  // One burst per lane, as long as that lane has elements: a slice that ends inside the
+  // lane's window turns into a shorter burst instead of a full one that is then thrown
+  // away, and a slice that ends before the lane starts turns into no burst at all.
+  assign axi_arlen_o   = 8'(op_beats[ld_ar_gnt] - CNT_W'(1));
   assign axi_arsize_o  = 3'(SIZE_LOG);
   assign axi_arburst_o = 2'b01;                                     // INCR
   // Read credit guard: the outstanding counter is what makes OUTSTANDING a real limit
@@ -209,7 +258,7 @@ module sxrv_hblsu #(
   // A beat is accepted only if that lane's burst is open and still short of BEATS
   // beats; the beat buffer holds a whole burst, so a lane never blocks the channel.
   assign axi_rready_o = axi_rvalid_i && ld_active_q && ld_ar_done[rx_lane] &&
-                        (ld_rx_num[rx_lane] < CNT_W'(BEATS));
+                        (ld_rx_num[rx_lane] < op_beats[rx_lane]);
 
   assign r_fire = axi_rvalid_i && axi_rready_o;
 
@@ -223,14 +272,27 @@ module sxrv_hblsu #(
     fill_data_o = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
       // The element stays presented until the VRF grants it, so back-pressure
-      // repeats a write instead of skipping it.
+      // repeats a write instead of skipping it. The last beat of a short lane retires
+      // early, at op_last_sub, so an element at or past vl is never addressed by the
+      // fill port at all: the tail of the destination keeps its previous value.
       ld_fill_en[l]  = ld_active_q && (ld_rx_num[l] != ld_dr_num[l]) &&
-                       (ld_dr_num[l] < CNT_W'(BEATS));
+                       (ld_dr_num[l] < op_beats[l]);
       fill_en_o[l]   = ld_fill_en[l];
       fill_reg_o[l]  = reg_q;
       fill_elem_o[l] = ELEM_W'((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l]));
       fill_data_o[l] = ld_buf[l][ld_slot(ld_dr_num[l])][int'(ld_sub[l])];
     end
+  end
+
+  // Last element of the beat the fill path is retiring. Derived from the drain counter,
+  // which is the same beat here: a beat is filled element by element and only retired
+  // when its last valid element is granted.
+  logic [LANES-1:0][SUB_W-1:0] ld_sub_end;
+
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++)
+      ld_sub_end[l] = (ld_dr_num[l] == (op_beats[l] - CNT_W'(1))) ?
+                      op_last_sub[l] : SUB_W'(EPB - 1);
   end
 
   // ---------------------------------------------------------------------------
@@ -242,6 +304,7 @@ module sxrv_hblsu #(
   logic [LANES-1:0][CNT_W-1:0] st_iss_beat;                   // beat being addressed
   logic [LANES-1:0][SUB_W-1:0] st_iss_sub;                   // element addressed now
   logic [LANES-1:0][SUB_W-1:0] st_cap_sub;                   // element returning now
+  logic [LANES-1:0][CNT_W-1:0] st_cap_beat;                  // its beat
   logic [LANES-1:0]            st_cap_vld;                   // read issued last cycle
   logic [LANES-1:0]            st_dr_en;
   logic [LANES-1:0][CNT_W-1:0] st_cnt;                       // complete beats queued
@@ -275,7 +338,7 @@ module sxrv_hblsu #(
       // been pushed: a push lands one cycle after the last element is addressed, and
       // gating on the push count would address one element past the end of the
       // operation and write it into the fifo slot the W channel is reading.
-      st_dr_en[l] = st_active_q && (st_iss_beat[l] < CNT_W'(BEATS)) &&
+      st_dr_en[l] = st_active_q && (st_iss_beat[l] < op_beats[l]) &&
                     ((st_iss_sub[l] != '0) || (st_cnt[l] < CNT_W'(ST_FIFO)));
       drain_en_o[l]   = st_dr_en[l];
       drain_reg_o[l]  = reg_q;
@@ -291,7 +354,9 @@ module sxrv_hblsu #(
     for (int unsigned i = LANES; i > 0; i--) begin
       int unsigned k;
       k = (int'(w_rr) + int'(i) - 1) % LANES;
-      if (st_active_q && !st_aw_done[LANE_W'(k)]) begin
+      // Same rule as the AR arbiter: a lane with zero beats has no address phase, so it
+      // is not eligible and it also is not owed a B response (see st_lane_done).
+      if (st_active_q && !st_aw_done[LANE_W'(k)] && (op_beats[LANE_W'(k)] != '0)) begin
         w_gnt_any = 1'b1;
         w_gnt     = LANE_W'(k);
       end
@@ -300,7 +365,7 @@ module sxrv_hblsu #(
 
   assign axi_awid_o    = AXI_ID_W'(w_lane);
   assign axi_awaddr_o  = 32'(base_q + (64'(w_lane) * 64'(LANE_BYTES)));
-  assign axi_awlen_o   = 8'(BEATS - 1);
+  assign axi_awlen_o   = 8'(op_beats[w_lane] - CNT_W'(1));
   assign axi_awsize_o  = 3'(SIZE_LOG);
   assign axi_awburst_o = 2'b01;                                     // INCR
   // The grant is locked in w_lane for the whole burst, so the AW of the next lane
@@ -315,9 +380,25 @@ module sxrv_hblsu #(
       axi_wdata_o[k*ELEM_BITS +: ELEM_BITS] = st_buf[w_lane][st_rd_ptr[w_lane]][k];
   end
 
-  assign axi_wstrb_o = {AXI_DATA_W/8{1'b1}};
+  // Byte-exact strobes. Every beat but a short lane's last one carries the whole bus, so
+  // the mask is a constant there and only the final beat of a lane whose element count is
+  // not a multiple of EPB narrows to the elements it owns. That is what stops a short
+  // store from writing past vl: the bytes of the discarded elements are not strobed, so
+  // they are not written even though the beat is on the bus.
+  logic [AXI_DATA_W/8-1:0] wstrb_full, wstrb_last;
+
+  always_comb begin
+    wstrb_full = {AXI_DATA_W/8{1'b1}};
+    wstrb_last = '0;
+    for (int unsigned k = 0; k < EPB; k++)
+      wstrb_last[k*8 +: 8] = (k <= int'(op_last_sub[w_lane])) ? 8'hFF : 8'h00;
+  end
+
+  assign axi_wstrb_o = (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) ?
+                       wstrb_last : wstrb_full;
   assign axi_wvalid_o = (w_state == W_DATA) && (st_cnt[w_lane] != '0);
-  assign axi_wlast_o  = (w_state == W_DATA) && (w_beat == BEAT_W'(BEATS - 1));
+  assign axi_wlast_o  = (w_state == W_DATA) &&
+                        (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1)));
 
   assign aw_fire = axi_awvalid_o && axi_awready_i;
   assign w_fire  = axi_wvalid_o && axi_wready_i;
@@ -335,9 +416,17 @@ module sxrv_hblsu #(
   logic [LANES-1:0]  st_pop;
   logic [OUT_W-1:0]  rd_out_nxt;
 
+  // End of the beat being addressed, and of the beat being captured. They differ by one
+  // cycle of drain latency, so the capture side needs its own beat index (st_cap_beat).
+  logic [LANES-1:0][SUB_W-1:0] st_sub_end, st_cap_end;
+
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      st_push[l] = st_cap_vld[l] && (st_cap_sub[l] == SUB_W'(EPB - 1));
+      st_sub_end[l] = (st_iss_beat[l] == (op_beats[l] - CNT_W'(1))) ?
+                      op_last_sub[l] : SUB_W'(EPB - 1);
+      st_cap_end[l] = (st_cap_beat[l] == (op_beats[l] - CNT_W'(1))) ?
+                      op_last_sub[l] : SUB_W'(EPB - 1);
+      st_push[l] = st_cap_vld[l] && (st_cap_sub[l] == st_cap_end[l]);
       st_pop[l]  = w_fire && (w_lane == LANE_W'(l));
     end
   end
@@ -362,9 +451,12 @@ module sxrv_hblsu #(
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      ld_lane_done[l] = (ld_dr_num[l] == CNT_W'(BEATS));
-      st_lane_done[l] = (st_rd_num[l] == CNT_W'(BEATS)) && (st_cnt[l] == '0) &&
-                        st_b_done[l];
+      // A lane is done when it has retired its own beats. A lane with zero beats is done
+      // immediately, and it owes no B response because it never issued an AW, which is
+      // what lets vl = 0 complete on the cycle after it is accepted.
+      ld_lane_done[l] = (ld_dr_num[l] == op_beats[l]);
+      st_lane_done[l] = (st_rd_num[l] == op_beats[l]) && (st_cnt[l] == '0) &&
+                        ((op_beats[l] == '0) || st_b_done[l]);
     end
   end
 
@@ -381,6 +473,7 @@ module sxrv_hblsu #(
       gen_q        <= '0;
       base_q       <= '0;
       reg_q        <= '0;
+      op_n_q       <= '0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
     end else begin
@@ -395,10 +488,16 @@ module sxrv_hblsu #(
         gen_q       <= req_i.gen;
         base_q      <= req_i.rs1;
         // Register numbers are narrowed to the implemented VRF width. A load writes its
-        // destination (vd, pr_dst); a store reads its data register, which RVV encodes in
-        // the vs2 field (`vse64.v vs3,(rs1)` puts vs3 there), so the store takes
-        // pr_src2 and vs1 stays unused by this unit.
-        reg_q       <= REG_W'((op_is_ld ? req_i.pr_dst : req_i.pr_src2));
+        // destination (vd, pr_dst). A store reads its data register from vs3, which in an
+        // RVV store word is the *destination* field [11:7] - the vs2 field holds the store
+        // sub-opcode (sumop), not a register. The renamed mapping of that field therefore
+        // arrives on pr_acc, and reading pr_src2 here would drain whatever register the
+        // field's bit pattern happens to name.
+        reg_q       <= REG_W'((op_is_ld ? req_i.pr_dst : req_i.pr_acc));
+        // vl becomes the per-lane element count here, once, so every counter below
+        // compares against a register instead of a vl-derived quantity.
+        for (int unsigned l = 0; l < LANES; l++)
+          op_n_q[l] <= vl_lane_elems(req_i.vl, 64'(l) * 64'(ELEMS));
         ld_active_q <= op_is_ld;
         st_active_q <= op_is_st;
         if (!(op_is_ld || op_is_st)) begin
@@ -455,7 +554,10 @@ module sxrv_hblsu #(
       // Fill: advance only on the VRF grant, so a stalled lane repeats the element.
       for (int unsigned l = 0; l < LANES; l++) begin
         if (ld_fill_en[l] && fill_ready_i[l]) begin
-          if (ld_sub[l] == SUB_W'(EPB - 1)) begin
+          // The beat ends at EPB-1 unless it is this lane's last beat and the lane owns
+          // fewer than EPB elements of it, in which case it ends at op_last_sub and the
+          // elements at or past vl are never presented to the VRF at all.
+          if (ld_sub[l] == ld_sub_end[l]) begin
             ld_sub[l]    <= '0;
             ld_dr_num[l] <= ld_dr_num[l] + CNT_W'(1);
           end else begin
@@ -478,6 +580,7 @@ module sxrv_hblsu #(
       st_iss_beat<= '0;
       st_iss_sub <= '0;
       st_cap_sub <= '0;
+      st_cap_beat <= '0;
       st_cap_vld <= '0;
       st_cnt     <= '0;
       st_wr_ptr  <= '0;
@@ -493,6 +596,7 @@ module sxrv_hblsu #(
       st_iss_beat<= '0;
       st_iss_sub <= '0;
       st_cap_sub <= '0;
+      st_cap_beat <= '0;
       st_cap_vld <= '0;
       st_cnt     <= '0;
       st_wr_ptr  <= '0;
@@ -508,6 +612,7 @@ module sxrv_hblsu #(
       for (int unsigned l = 0; l < LANES; l++)
         st_cap_vld[l] <= st_dr_en[l];
       st_cap_sub <= st_iss_sub;
+      st_cap_beat <= st_iss_beat;
       for (int unsigned l = 0; l < LANES; l++) begin
         if (st_cap_vld[l])
           st_buf[l][st_wr_ptr[l]][int'(st_cap_sub[l])] <= drain_data_i[l];
@@ -523,7 +628,7 @@ module sxrv_hblsu #(
       // cycle before that element is captured.
       for (int unsigned l = 0; l < LANES; l++) begin
         if (st_dr_en[l]) begin
-          if (st_iss_sub[l] == SUB_W'(EPB - 1)) begin
+          if (st_iss_sub[l] == st_sub_end[l]) begin
             st_iss_sub[l]  <= '0;
             st_iss_beat[l] <= st_iss_beat[l] + CNT_W'(1);
           end else begin
@@ -549,7 +654,7 @@ module sxrv_hblsu #(
         end
         W_DATA: begin
           if (w_fire) begin
-            if (w_beat == BEAT_W'(BEATS - 1)) w_state <= W_IDLE;
+            if (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) w_state <= W_IDLE;
             else w_beat <= w_beat + BEAT_W'(1);
           end
         end
@@ -565,6 +670,18 @@ module sxrv_hblsu #(
   // Simulation-only contract checks
   // ---------------------------------------------------------------------------
   // synopsys translate_off
+  // Bytes a request may touch and fills a load owes, both from its own vl rather than from
+  // the register geometry: a short operation is allowed to sit where a full-width one would
+  // run off the top of the address space, and it owes no fills past vl.
+  function automatic logic [63:0] op_bytes(input logic [63:0] vl);
+    return (vl > 64'(LANES * ELEMS)) ? 64'(LANES * LANE_BYTES) :
+                                       (vl * 64'(ELEM_BITS / 8));
+  endfunction
+
+  function automatic int unsigned op_fills(input logic [63:0] vl);
+    return (vl > 64'(LANES * ELEMS)) ? int'(LANES * ELEMS) : int'(vl);
+  endfunction
+
   // The lane arbiter builds a one-hot grant by shifting a single bit, and the beat
   // buffers are indexed modulo BEATS: both need powers of two to stay exact.
   initial begin
@@ -582,6 +699,7 @@ module sxrv_hblsu #(
   logic [LANES-1:0][ELEMS-1:0] fill_seen;        // duplicate-fill detector
   logic                        req_owed;         // accepted, not yet completed
   int unsigned                 fills_this_op;
+  int unsigned                 exp_fills_op;     // fills this operation owes (= vl)
   int unsigned                 fills_now;        // fills granted in this cycle
   logic [LANES-1:0]            fill_fire;
 
@@ -600,10 +718,15 @@ module sxrv_hblsu #(
       fill_seen     <= '0;
       req_owed      <= 1'b0;
       fills_this_op <= 0;
+      exp_fills_op  <= 0;
     end else begin
-      if (ld_clr) begin
+      // Reset on every accept, not only on a load: a store that completes must find both
+      // numbers at zero, because a store owes no fills and must not be measured against
+      // the previous load's vl.
+      if (accept) begin
         fill_seen     <= '0;
         fills_this_op <= 0;
+        exp_fills_op  <= op_is_ld ? op_fills(req_i.vl) : 0;
       end
       // A completion and the accept of the next request may land in the same cycle: the
       // unit is idle for that whole cycle, so it is a legal hand-off and not a
@@ -612,12 +735,10 @@ module sxrv_hblsu #(
         $fatal(1, "sxrv_hblsu: accepted a request before the previous one completed");
       if (done_valid_o) begin
         if (!req_owed) $fatal(1, "sxrv_hblsu: completion without an accepted request");
-        if (fills_this_op != 0) begin
-          if (fills_this_op != LANES * ELEMS)
-            $fatal(1, "sxrv_hblsu: load completed with %0d of %0d fills",
-                   fills_this_op, LANES * ELEMS);
-          fills_this_op <= 0;
-        end
+        if (fills_this_op != exp_fills_op)
+          $fatal(1, "sxrv_hblsu: load of vl=%0d completed with %0d fills",
+                 exp_fills_op, fills_this_op);
+        fills_this_op <= 0;
       end
       if (accept) req_owed <= 1'b1;
       else if (done_valid_o) req_owed <= 1'b0;
@@ -643,16 +764,17 @@ module sxrv_hblsu #(
 
   always_ff @(posedge clk_i) begin
     if (r_fire) begin
-      if (!(ld_active_q && ld_ar_done[rx_lane] && (ld_rx_num[rx_lane] < CNT_W'(BEATS))))
+      if (!(ld_active_q && ld_ar_done[rx_lane] &&
+            (ld_rx_num[rx_lane] < op_beats[rx_lane])))
         $fatal(1, "sxrv_hblsu: R beat accepted without a matching AR");
-      if (axi_rlast_i !== (ld_rx_num[rx_lane] == CNT_W'(BEATS - 1)))
+      if (axi_rlast_i !== (ld_rx_num[rx_lane] == (op_beats[rx_lane] - CNT_W'(1))))
         $fatal(1, "sxrv_hblsu: RLAST does not fall on the last beat of the burst");
       if (axi_rresp_i !== 2'b00) $fatal(1, "sxrv_hblsu: read error response");
     end
     if (w_fire) begin
       if (!(st_active_q && st_aw_done[w_lane] && (st_cnt[w_lane] != '0)))
         $fatal(1, "sxrv_hblsu: W beat accepted without a matching AW");
-      if (axi_wlast_o !== (w_beat == BEAT_W'(BEATS - 1)))
+      if (axi_wlast_o !== (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))))
         $fatal(1, "sxrv_hblsu: WLAST does not fall on the last beat of the burst");
     end
     if (b_fire) begin
@@ -662,13 +784,21 @@ module sxrv_hblsu #(
     end
     if (ar_fire) begin
       if ((axi_arsize_o !== 3'(SIZE_LOG)) || (axi_arburst_o !== 2'b01) ||
-          (axi_arlen_o !== 8'(BEATS - 1)))
-        $fatal(1, "sxrv_hblsu: AR payload is not the Phase 1 burst shape");
+          (axi_arlen_o !== 8'(op_beats[ld_ar_gnt] - CNT_W'(1))))
+        $fatal(1, "sxrv_hblsu: AR payload is not this lane's burst shape");
+      if (64'(axi_araddr_o) != (base_q + 64'(ld_ar_gnt) * 64'(LANE_BYTES)))
+        $fatal(1, "sxrv_hblsu: AR address is not base + lane * LANE_BYTES");
+      if (op_beats[ld_ar_gnt] == '0)
+        $fatal(1, "sxrv_hblsu: AR issued for a lane with no elements");
     end
     if (aw_fire) begin
       if ((axi_awsize_o !== 3'(SIZE_LOG)) || (axi_awburst_o !== 2'b01) ||
-          (axi_awlen_o !== 8'(BEATS - 1)))
-        $fatal(1, "sxrv_hblsu: AW payload is not the Phase 1 burst shape");
+          (axi_awlen_o !== 8'(op_beats[w_lane] - CNT_W'(1))))
+        $fatal(1, "sxrv_hblsu: AW payload is not this lane's burst shape");
+      if (64'(axi_awaddr_o) != (base_q + 64'(w_lane) * 64'(LANE_BYTES)))
+        $fatal(1, "sxrv_hblsu: AW address is not base + lane * LANE_BYTES");
+      if (op_beats[w_lane] == '0)
+        $fatal(1, "sxrv_hblsu: AW issued for a lane with no elements");
     end
     if (ar_fire && (64'(axi_araddr_o) % 64'(BUS_BYTES) != 0))
       $fatal(1, "sxrv_hblsu: unaligned burst address");
@@ -681,6 +811,7 @@ module sxrv_hblsu #(
   logic [31:0]   ar_addr_q, aw_addr_q;
   logic [7:0]    ar_len_q, aw_len_q;
   logic [AXI_DATA_W-1:0] w_data_q;
+  logic [AXI_DATA_W/8-1:0] w_strb_q;
   logic          w_last_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -693,6 +824,7 @@ module sxrv_hblsu #(
       ar_len_q  <= '0;
       aw_len_q  <= '0;
       w_data_q  <= '0;
+      w_strb_q  <= '0;
       w_last_q  <= 1'b0;
     end else begin
       ar_wait_q <= axi_arvalid_o && !axi_arready_i;
@@ -708,6 +840,7 @@ module sxrv_hblsu #(
       end
       if (axi_wvalid_o && !axi_wready_i) begin
         w_data_q <= axi_wdata_o;
+        w_strb_q <= axi_wstrb_o;
         w_last_q <= axi_wlast_o;
       end
       if (ar_wait_q) begin
@@ -722,21 +855,23 @@ module sxrv_hblsu #(
       end
       if (w_wait_q) begin
         if (!axi_wvalid_o) $fatal(1, "sxrv_hblsu: WVALID withdrawn before WREADY");
-        if ((axi_wdata_o !== w_data_q) || (axi_wlast_o !== w_last_q))
+        if ((axi_wdata_o !== w_data_q) || (axi_wlast_o !== w_last_q) ||
+            (axi_wstrb_o !== w_strb_q))
           $fatal(1, "sxrv_hblsu: W payload changed while waiting");
       end
       if (accept) begin
-        if (64'(req_i.rs1) + 64'(LANES * LANE_BYTES) > 64'h1_0000_0000)
+        // The footprint is the vl-bounded one, so a vl = 0 operation has none at all.
+        if (64'(req_i.rs1) + op_bytes(req_i.vl) > 64'h1_0000_0000)
           $fatal(1, "sxrv_hblsu: request does not fit the 32-bit AXI address space");
-        if ((op_is_ld || op_is_st) && (req_i.vl != 64'(LANES * ELEMS)))
-          $display("sxrv_hblsu: note: vl=%0d is not the Phase 1 geometry of %0d elements; the unit moves the whole register",
+        if ((op_is_ld || op_is_st) && (req_i.vl > 64'(LANES * ELEMS)))
+          $display("sxrv_hblsu: note: vl=%0d is past the %0d-element register; clamping",
                    req_i.vl, LANES * ELEMS);
         if (op_is_ld && (32'(req_i.pr_dst) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: load destination %0d is outside the %0d-register VRF",
                    req_i.pr_dst, VRF_REGS);
-        if (op_is_st && (32'(req_i.pr_src2) >= 32'(VRF_REGS)))
+        if (op_is_st && (32'(req_i.pr_acc) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: store source %0d is outside the %0d-register VRF",
-                   req_i.pr_src2, VRF_REGS);
+                   req_i.pr_acc, VRF_REGS);
       end
     end
   end

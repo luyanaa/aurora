@@ -1,13 +1,140 @@
 // Copyright 2025 Aurora / SX-RV contributors
 // SPDX-License-Identifier: SHL-2.0
 //
-// SX-RV package: parameters, the provisional custom-opcode map, decode, and the
-// structures exchanged between the CV-X-IF front end and the vector sequencer.
+// SX-RV package: parameters, the instruction encoding map, decode, and the structures
+// exchanged between the CV-X-IF front end and the vector sequencer.
 //
-// The opcode map below is *provisional* (v0) and lives in exactly one place so that
-// freezing it before P1 is a one-file change. Forwarding this map into LLVM's
-// TableGen is a P2 task; until then `v0` is what the assembler macros in
-// docs/reports/09 assume.
+// The map lives in exactly one place (here) so that a change is a one-file change.
+// Forwarding it into LLVM's TableGen is a P2 task.
+//
+// ===========================================================================
+// Instruction encoding map (v1) — three namespaces, no overlap
+// ===========================================================================
+//   1. the standard RVV 1.0 subset that the datapath executes, in the standard
+//      encodings, SEW = 64 / LMUL = 1 only;
+//   2. the standard vector-configuration encodings (OP-V funct3 = 111), decoded and
+//      retired as a no-op until the vector CSR file exists;
+//   3. the SX extensions, moved wholesale into custom-0 (0x0B) and custom-1 (0x2B).
+//
+// The previous revision used OP-V funct3 = 111 as a private space for vadd/vfadd/
+// vfmacc. In RVV 1.0 that is the vector-configuration encoding (vsetvli/vsetivli/
+// vsetvl), so the private map collided with the standard one. Two claims that used to
+// be in this header were wrong and are deleted with the map: that "bit 31 of an OP-V
+// word must be 1" (bit 31 is funct6[5] and is 0 for every funct6 below 0x20; vadd is
+// funct6 = 000000) and that "funct3 is not available to carry the operator" (funct3 is
+// the *format* — OPIVV/OPFVV/OPMVV/OPIVI/OPIVX/OPFVF/OPMVX — which is exactly how
+// vadd.vv, vadd.vx and vadd.vi share funct6 = 000000 and how vadd/vfadd both use
+// funct6 = 000000 while differing in funct3).
+//
+// ---------------------------------------------------------------------------
+// Major opcode 0x07 (LOAD-FP) and 0x27 (STORE-FP): vector load / store
+// ---------------------------------------------------------------------------
+// Field positions, per RVV 1.0 §7.8 (verified against the assembler, not guessed):
+//
+//   [31:29] nf        3 bits, number of fields; 000 = a single field
+//   [28]    mew       1 bit, 0 = SEW, 1 = reserved (wider-than-ELF memory element)
+//   [27:26] mop       2 bits: 00 unit-stride, 01 indexed-unordered,
+//                             10 strided, 11 indexed-ordered
+//   [25]    vm        1 bit: 1 = unmasked, 0 = masked by v0
+//   [24:20] rs2       index or stride register (mop = 01 / 10)
+//           lumop     load sub-opcode  (mop = 00, loads)
+//           sumop     store sub-opcode (mop = 00, stores)
+//   [19:15] rs1       base address (scalar)
+//   [14:12] width     000 = 8-bit, 101 = 16-bit, 110 = 32-bit, 111 = 64-bit
+//   [11:7]  vd / vs3  destination (load) or data register (store)
+//   [6:0]   opcode    0000111 = LOAD-FP, 0100111 = STORE-FP
+//
+// Note that mop is *not* bits [26:25] and vm is *not* bit [26]; the pair sits one
+// position higher than a casual read of the diagram suggests. Evidence: vle64.v v1,(x2)
+// assembles to 0x02017087 (mop = 00, vm = 1) and vluxei64.v v1,(x2),v3 to 0x06317087
+// (mop = 01 in bits [27:26], vm = 1 in bit 25).
+//
+// ---------------------------------------------------------------------------
+// The whole map
+// ---------------------------------------------------------------------------
+// | major          | funct3        | funct6 / other                | instruction  | op_e      | unit  |
+// | 0x07 LOAD-FP   | 111 (width64) | mop=00 nf=0 mew=0 lumop=00000 | vle64.v      | OP_VLD    | HBLSU |
+// | 0x07 LOAD-FP   | 111           | mop=10 (stride in rs2)        | vlse64.v     | OP_VLD    | HBLSU |
+// | 0x07 LOAD-FP   | 111           | mop=01 (index in rs2)         | vluxei64.v   | OP_VGATHER| HOLSU |
+// | 0x27 STORE-FP  | 111           | mop=00 nf=0 mew=0 sumop=00000 | vse64.v      | OP_VST    | HBLSU |
+// | 0x27 STORE-FP  | 111           | mop=10 (stride in rs2)        | vsse64.v     | OP_VST    | HBLSU |
+// | 0x27 STORE-FP  | 111           | mop=01 (index in rs2)         | vsuxei64.v   | OP_VSCATTER| HOLSU|
+// | 0x57 OP-V      | 000 OPIVV     | 000000                        | vadd.vv      | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 000 OPIVV     | 000010                        | vsub.vv      | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 000 OPIVV     | 001001                        | vand.vv      | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 000 OPIVV     | 001010                        | vor.vv       | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 000 OPIVV     | 001011                        | vxor.vv      | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 010 OPMVV     | 100101                        | vmul.vv      | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 001 OPFVV     | 000000                        | vfadd.vv     | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 001 OPFVV     | 000010                        | vfsub.vv     | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 001 OPFVV     | 101100                        | vfmacc.vv    | OP_VALU   | VFU   |
+// | 0x57 OP-V      | 001 OPFVV     | 100000                        | vfdiv.vv     | OP_VALU*  | VFU   |
+// | 0x57 OP-V      | 111           | bit 31 = 0                    | vsetvli      | OP_VSETVL | -     |
+// | 0x57 OP-V      | 111           | bits [31:30] = 11             | vsetivli     | OP_VSETVL | -     |
+// | 0x57 OP-V      | 111           | bits [31:25] = 1000000        | vsetvl       | OP_VSETVL | -     |
+// | 0x0B custom-0  | 000           | 000000 vv / 000001 vf         | vrec         | OP_VREC   | VFU   |
+// | 0x0B custom-0  | 001           |                               | vscan        | OP_VSCAN  | VFU   |
+// | 0x0B custom-0  | 010           |                               | vexpand      | OP_VEXPAND| SFU   |
+// | 0x0B custom-0  | 011           |                               | vbrev        | OP_VBREV  | VFU   |
+// | 0x0B custom-0  | 100           |                               | vsfu         | OP_VSFU   | SFU   |
+// | 0x0B custom-0  | 101           |                               | vld.acc      | OP_VLD_ACC| HBLSU |
+// | 0x0B custom-0  | 110           |                               | vst.acc      | OP_VST_ACC| HBLSU |
+// | 0x0B custom-0  | 111           |                               | fence.v      | OP_FENCE_V| -     |
+// | 0x2B custom-1  | 000           | k in [19:15]                  | vmmacc.k32   | OP_VMMACC | MXU   |
+// | 0x2B custom-1  | 001           |                               | dma.2d       | OP_DMA2D  | DMA   |
+// | 0x2B custom-1  | 010           | tag = inst[17:15]             | dma.wait     | OP_DMA_WAIT|-    |
+// | 0x2B custom-1  | 011           |                               | vrgather.acc | OP_VGATHER| HOLSU |
+//
+//   * vfdiv decodes so that it is *recognised* (a legal RVV instruction, not an
+//     illegal one) and faults at the VFU, which has no divide datapath.
+//   * inside custom-0/custom-1, funct6 is a sub-opcode only where the map needs one
+//     (vrec.vv = 000000, vrec.vf = 000001); everywhere else it is 000000 in the
+//     encodings this project emits, and ignore-on-decode otherwise.
+//   * dma.wait's tag is carved out of the rs1 field (inst[17:15]), so a tag is three
+//     bits and rs1[4:3] are unused.
+//   * vrgather.acc reuses OP_VGATHER because it is the same unit and the same memory
+//     ordering class as an indexed load; decoded_t.writes_vreg tells the two apart
+//     (a gather allocates a vector register, an accumulator gather does not).
+//
+// ---------------------------------------------------------------------------
+// Legal-with-fault versus illegal, and why
+// ---------------------------------------------------------------------------
+// The rule is: a *well-formed RVV 1.0 encoding* that this implementation does not
+// execute decodes as valid and the unit faults (done.fault with the instruction word in
+// tval, which the sequencer turns into a precise trap). An encoding that is not RVV at
+// all, or that we cannot route to a unit that would reject it, is left valid = 0 and
+// CV-X-IF reports it as an illegal instruction.
+//
+// Consequences, all deliberate:
+//   * OP-V, funct3 = OPIVV/OPFVV/OPMVV/OPIVI/OPIVX/OPFVF/OPMVX: valid, op = OP_VALU.
+//     The implemented subset is a (funct3, funct6) pair with vm = 1 and the .vv form;
+//     anything else in those seven formats — the .vx/.vi/.vf forms, the masked forms,
+//     vfdiv, vfmin, vrgather, the reductions — is legal RVV that faults at the VFU
+//     instead of being mis-reported as illegal. sxrv_lane_decode() is the single place
+//     that decides "implemented"; a LOP_NONE answer is what makes the VFU fault.
+//   * OP-V, funct3 = 111: the three configuration instructions decode; the remainder of
+//     that encoding space (bit 31 = 1 with bits [29:25] != 00000, or bits [31:30] = 10)
+//     is *not* an RVV instruction and stays valid = 0.
+//   * load/store: only width = 111, nf = 000, mew = 0 is decoded. Segment forms
+//     (nf != 0), mew = 1, the other widths, whole-register/mask/fault-only-first lumop
+//     values and mop = 11 (indexed-ordered) stay valid = 0, because neither LSU tests
+//     those fields: they would silently execute as the plain form. Rejecting them at
+//     decode is the only way to guarantee they never execute; when the units learn to
+//     check, they move back to legal-with-fault. Masked (vm = 0) forms *are* accepted,
+//     because masking is a property of the datapath and the encoding is legal either
+//     way - which puts an obligation on the LSUs: they do not implement masking, so they
+//     must fault on vm = 0 before a masked form is ever issued through them.
+
+// ===========================================================================
+// Retirement of the configuration instructions
+// ===========================================================================
+// vsetvli/vsetivli/vsetvl write no vector register, produce no result and touch no
+// unit; the vector CSR file that would hold vl/vtype is future work, so they decode to
+// OP_VSETVL and must retire as a no-op (rd is *not* written: see d.wb below).
+// The one hook they need is outside this file: the sequencer must include OP_VSETVL in
+// entry_in.is_fence, which is the VIQ's only completion path that does not wait for a
+// done_i from a unit. Until that line lands, an OP_VSETVL entry is dispatched to FU_VFU
+// like any other op and faults there.
 
 `ifndef SXRV_PKG_SV
 `define SXRV_PKG_SV
@@ -93,72 +220,129 @@ package sxrv_pkg;
   // ---------------------------------------------------------------------------
   // Operations
   // ---------------------------------------------------------------------------
-  typedef enum logic [3:0] {
-    OP_NONE       = 4'd0,
-    OP_VALU       = 4'd1,  // ordinary RVV arithmetic (FMA/ALU/shift/mask)
-    OP_VREC       = 4'd2,  // vrec.vv / vrec.vf
-    OP_VSCAN      = 4'd3,  // vscan.vv
-    OP_VEXPAND    = 4'd4,  // vexpand.vm
-    OP_VBREV      = 4'd5,  // vbrev.v
-    OP_VLD        = 4'd6,  // unit-stride / stride load
-    OP_VST        = 4'd7,
-    OP_VLD_ACC    = 4'd8,  // vld.acc.h/.v, vld.tile
-    OP_VST_ACC    = 4'd9,  // vst.acc.h/.v (transpose + quantise in writeback)
-    OP_VGATHER    = 4'd10, // vrgather.acc
-    OP_VMMACC     = 4'd11, // vmmacc.k32
-    OP_VSFU       = 4'd12, // vsfu.*
-    OP_DMA2D      = 4'd13, // dma.2d.*
-    OP_FENCE_V    = 4'd14, // fence.v
-    OP_DMA_WAIT   = 4'd15  // dma.wait(tag)
+  // Five bits, not four: the map this replaces was full (0-15 all assigned) and the
+  // standard encoding space needs a scatter and a configuration op as well. Values 0-15
+  // keep the numbers they had, so nothing that already quotes an op number (reports,
+  // traces, the generator CSVs) shifts by one; the two new operations take the two values
+  // the wider field freed.
+  typedef enum logic [4:0] {
+    OP_NONE       = 5'd0,
+    OP_VALU       = 5'd1,  // ordinary RVV arithmetic, .vv forms (FMA/ALU/shift/mask)
+    OP_VREC       = 5'd2,  // vrec.vv / vrec.vf            (custom-0, funct3 = 000)
+    OP_VSCAN      = 5'd3,  // vscan                        (custom-0, funct3 = 001)
+    OP_VEXPAND    = 5'd4,  // vexpand                      (custom-0, funct3 = 010)
+    OP_VBREV      = 5'd5,  // vbrev                        (custom-0, funct3 = 011)
+    OP_VLD        = 5'd6,  // unit-stride / strided load   (0x07, mop = 00 / 10)
+    OP_VST        = 5'd7,  // unit-stride / strided store  (0x27, mop = 00 / 10)
+    OP_VLD_ACC    = 5'd8,  // vld.acc                      (custom-0, funct3 = 101)
+    OP_VST_ACC    = 5'd9,  // vst.acc                      (custom-0, funct3 = 110)
+    OP_VGATHER    = 5'd10, // indexed load                 (0x07, mop = 01) and vrgather.acc
+    OP_VMMACC     = 5'd11, // vmmacc.k32                   (custom-1, funct3 = 000)
+    OP_VSFU       = 5'd12, // vsfu.*                       (custom-0, funct3 = 100)
+    OP_DMA2D      = 5'd13, // dma.2d.*                     (custom-1, funct3 = 001)
+    OP_FENCE_V    = 5'd14, // fence.v                      (custom-0, funct3 = 111)
+    OP_DMA_WAIT   = 5'd15, // dma.wait(tag)                (custom-1, funct3 = 010)
+    OP_VSCATTER   = 5'd16, // indexed store                (0x27, mop = 01)
+    OP_VSETVL     = 5'd17  // vsetvli / vsetivli / vsetvl  (0x57, funct3 = 111)
   } op_e;
 
   // ---------------------------------------------------------------------------
-  // Provisional custom-opcode map (v0)
+  // Instruction encoding map
   // ---------------------------------------------------------------------------
-  // Every custom instruction sits in a reserved or standard-vector encoding so that
-  // an unimplemented opcode traps as illegal rather than executing garbage.
-  localparam logic [6:0] OPC_LOAD_FP  = 7'b0000111;
-  localparam logic [6:0] OPC_STORE_FP = 7'b0100111;
-  localparam logic [6:0] OPC_OP_V     = 7'b1010111;
-  localparam logic [6:0] OPC_CUSTOM0  = 7'b0001011;
-  localparam logic [2:0] F3_VECTOR    = 3'b111;
+  // Major opcodes. 0x07/0x27/0x57 are the standard vector ones; 0x0B and 0x2B are
+  // custom-0 and custom-1, the two major opcodes the ISA reserves for exactly this.
+  localparam logic [6:0] OPC_LOAD_FP  = 7'b0000111;   // 0x07
+  localparam logic [6:0] OPC_STORE_FP = 7'b0100111;   // 0x27
+  localparam logic [6:0] OPC_OP_V     = 7'b1010111;   // 0x57
+  localparam logic [6:0] OPC_CUSTOM0  = 7'b0001011;   // 0x0B: SX vector operations
+  localparam logic [6:0] OPC_CUSTOM1  = 7'b0101011;   // 0x2B: matrix and DMA
 
-  // Phase 1 lane sub-encodings. The whole OP-V/funct3=111 space is ours (see the map
-  // above), so the vector ALU and the FP64 FMA get their own funct6 codes here. They are
-  // provisional in exactly the same sense as the map: one file to change before freeze.
-  // Note that bit 31 of an OP-V word is 1 by construction (it is funct6[5]), so every
-  // legal funct6 is >= 6'h20. The integer ALU therefore lives at 6'h25 and the FP64
-  // operators at 6'h26..6'h29; 6'h20..6'h24 and 6'h30/6'h38/6'h3E/6'h3F were already
-  // taken by the provisional map above. An earlier revision placed the ALU at 6'h00,
-  // which cannot be encoded as OP-V at all.
-  // One funct6 per operator. funct3 is *not* available to carry the operator: an OP-V
-  // word must keep funct3 = 111 to stay inside the encoding this project owns, so the
-  // operator has to live in funct6. An earlier revision put it in funct3 and the
-  // sequencer, which checks funct3 = 111, silently dropped every ALU instruction.
-  localparam logic [5:0] F6_VADD       = 6'h2A;   // integer operators, one code each
-  localparam logic [5:0] F6_VSUB       = 6'h2B;
-  localparam logic [5:0] F6_VAND       = 6'h2C;
-  localparam logic [5:0] F6_VOR        = 6'h2D;
-  localparam logic [5:0] F6_VXOR       = 6'h2E;
-  localparam logic [5:0] F6_VMUL       = 6'h2F;
-  localparam logic [5:0] F6_VFADD      = 6'h26;   // vd = vs2 + vs1, IEEE-754 binary64
-  localparam logic [5:0] F6_VFSUB      = 6'h27;
-  localparam logic [5:0] F6_VFMUL      = 6'h28;
-  localparam logic [5:0] F6_VFMA       = 6'h29;   // vd = vs2 * vs1 + vd (fused)
+  // OP-V funct3 is the *format*, not an operator: it says where the second source comes
+  // from (vector, scalar, immediate) and whether the datapath is integer or floating.
+  // funct3 = 111 is the vector-configuration encoding.
+  localparam logic [2:0] F3_OPIVV     = 3'b000;       // vd, vs2, vs1
+  localparam logic [2:0] F3_OPFVV     = 3'b001;       // vd, vs2, vs1 (FP)
+  localparam logic [2:0] F3_OPMVV     = 3'b010;       // multiply group, vd, vs2, vs1
+  localparam logic [2:0] F3_OPIVI     = 3'b011;       // vd, vs2, 5-bit immediate
+  localparam logic [2:0] F3_OPIVX     = 3'b100;       // vd, vs2, scalar x-register
+  localparam logic [2:0] F3_OPFVF     = 3'b101;       // vd, vs2, scalar f-register
+  localparam logic [2:0] F3_OPMVX     = 3'b110;       // multiply group, vd, vs2, x-reg
+  localparam logic [2:0] F3_CFG       = 3'b111;       // vsetvli / vsetivli / vsetvl
 
-  localparam logic [5:0] F6_VLD        = 6'h00;
-  localparam logic [5:0] F6_VLD_ACC    = 6'h01;
-  localparam logic [5:0] F6_VST        = 6'h00;
-  localparam logic [5:0] F6_VST_ACC    = 6'h01;
-  localparam logic [5:0] F6_VREC       = 6'h20;
-  localparam logic [5:0] F6_VSCAN      = 6'h21;
-  localparam logic [5:0] F6_VEXPAND    = 6'h22;
-  localparam logic [5:0] F6_VBREV      = 6'h23;
-  localparam logic [5:0] F6_VGATHER    = 6'h24;
-  localparam logic [5:0] F6_VMMACC     = 6'h30;
-  localparam logic [5:0] F6_VSFU       = 6'h38;
-  localparam logic [5:0] F6_FENCE_V    = 6'h3E;
-  localparam logic [5:0] F6_DMA_WAIT   = 6'h3F;
+  // Load/store width field (bits [14:12] of a vector load/store, *not* funct3).
+  localparam logic [2:0] WIDTH_8      = 3'b000;
+  localparam logic [2:0] WIDTH_16     = 3'b101;
+  localparam logic [2:0] WIDTH_32     = 3'b110;
+  localparam logic [2:0] WIDTH_64     = 3'b111;
+
+  // Load/store mop field, bits [27:26].
+  localparam logic [1:0] MOP_UNIT     = 2'b00;        // unit-stride
+  localparam logic [1:0] MOP_INDEXED  = 2'b01;        // indexed-unordered
+  localparam logic [1:0] MOP_STRIDED  = 2'b10;        // strided
+  localparam logic [1:0] MOP_ORDERED  = 2'b11;        // indexed-ordered (not decoded)
+  localparam logic [4:0] LUMOP_NORMAL = 5'b00000;     // plain element access
+
+  // Legacy spelling, kept because sxrv_holsu.sv (in flight, not modified here) compares
+  // bits [14:12] against this name for the 64-bit width field. Same three bits as the
+  // funct3 of the configuration encoding, different meaning.
+  localparam logic [2:0] F3_VECTOR    = WIDTH_64;
+
+  // funct6 of the standard subset. Note that these are *not* globally unique: vadd and
+  // vfadd are both 000000, vsub and vfsub are both 000010, and only (funct3, funct6)
+  // identifies an operation. That is the whole reason funct3 exists in OP-V.
+  localparam logic [5:0] F6_VADD      = 6'h00;        // OPIVV: vd = vs2 + vs1
+  localparam logic [5:0] F6_VSUB      = 6'h02;        // OPIVV
+  localparam logic [5:0] F6_VAND      = 6'h09;        // OPIVV
+  localparam logic [5:0] F6_VOR       = 6'h0A;        // OPIVV
+  localparam logic [5:0] F6_VXOR      = 6'h0B;        // OPIVV
+  localparam logic [5:0] F6_VMUL      = 6'h25;        // OPMVV: vd = vs2 * vs1 (low)
+  localparam logic [5:0] F6_VFADD     = 6'h00;        // OPFVV: vd = vs2 + vs1, binary64
+  localparam logic [5:0] F6_VFSUB     = 6'h02;        // OPFVV
+  localparam logic [5:0] F6_VFMACC    = 6'h2C;        // OPFVV: vd = vs2 * vs1 + vd, fused
+  localparam logic [5:0] F6_VFMUL     = 6'h24;        // OPFVV: vd = vs2 * vs1
+  localparam logic [5:0] F6_VFDIV     = 6'h20;        // OPFVV: no datapath, faults
+
+  // Sub-opcodes inside the custom spaces. funct6 is only a sub-opcode where the map
+  // needs one; elsewhere the custom forms use 000000.
+  localparam logic [5:0] F6_CUSTOM    = 6'h00;        // the base form in 0x0B / 0x2B
+  localparam logic [5:0] F6_VREC_VV   = 6'h00;        // vrec.vv
+  localparam logic [5:0] F6_VREC_VF   = 6'h01;        // vrec.vf
+
+  localparam logic [2:0] C0_VREC      = 3'd0;         // custom-0 funct3
+  localparam logic [2:0] C0_VSCAN     = 3'd1;
+  localparam logic [2:0] C0_VEXPAND   = 3'd2;
+  localparam logic [2:0] C0_VBREV     = 3'd3;
+  localparam logic [2:0] C0_VSFU      = 3'd4;
+  localparam logic [2:0] C0_VLD_ACC   = 3'd5;
+  localparam logic [2:0] C0_VST_ACC   = 3'd6;
+  localparam logic [2:0] C0_FENCE_V   = 3'd7;
+
+  localparam logic [2:0] C1_VMMACC    = 3'd0;         // custom-1 funct3
+  localparam logic [2:0] C1_DMA2D     = 3'd1;
+  localparam logic [2:0] C1_DMA_WAIT  = 3'd2;
+  localparam logic [2:0] C1_VRGACC    = 3'd3;
+
+  // ---------------------------------------------------------------------------
+  // Names kept only for consumers that are in flight elsewhere
+  // ---------------------------------------------------------------------------
+  // These are *not* funct6 values and must not be used to encode anything new. They
+  // exist because two files that are not part of this change reference them and would
+  // otherwise stop compiling:
+  //   sxrv_holsu.sv        compares bits [31:26] against F6_VGATHER to recognise an
+  //                        indexed access. That comparison is right for the standard
+  //                        encodings with this value: bits [31:26] are {nf, mew, mop},
+  //                        so 000001 is exactly an indexed, single-field, mew = 0
+  //                        access (vm is bit 25 and is not part of the compare). It is
+  //                        replaced by a mop test when the HOLSU is reworked; then this
+  //                        constant goes.
+  //   tb_sxrv_holsu.sv     uses F6_VST for a unit-stride store word;
+  //   tb_sxrv_core.sv      uses F6_VMMACC and F6_FENCE_V as the funct6 of a custom-1 /
+  //                        custom-0 word, where the base form is 000000.
+  localparam logic [5:0] F6_VGATHER   = {3'b000, 1'b0, MOP_INDEXED};  // 6'b000001
+  localparam logic [5:0] F6_VST       = {3'b000, 1'b0, MOP_UNIT};     // 6'b000000
+  localparam logic [5:0] F6_VMMACC    = F6_CUSTOM;
+  localparam logic [5:0] F6_FENCE_V   = F6_CUSTOM;
+  localparam logic [5:0] F6_VFMA      = F6_VFMACC;    // legacy spelling, tb_sxrv_core
 
   // ---------------------------------------------------------------------------
   // Decode result
@@ -268,23 +452,43 @@ package sxrv_pkg;
   } lane_op_e;
 
   function automatic lane_op_e sxrv_lane_decode(input logic [31:0] instr);
+    logic [2:0] f3;
     logic [5:0] f6;
     begin
+      f3 = instr[14:12];
       f6 = instr[31:26];
       sxrv_lane_decode = LOP_NONE;
-      case (f6)
-        F6_VADD:  sxrv_lane_decode = LOP_ADD;
-        F6_VSUB:  sxrv_lane_decode = LOP_SUB;
-        F6_VAND:  sxrv_lane_decode = LOP_AND;
-        F6_VOR:   sxrv_lane_decode = LOP_OR;
-        F6_VXOR:  sxrv_lane_decode = LOP_XOR;
-        F6_VMUL:  sxrv_lane_decode = LOP_MUL;
-        F6_VFADD: sxrv_lane_decode = LOP_FADD;
-        F6_VFSUB: sxrv_lane_decode = LOP_FSUB;
-        F6_VFMUL: sxrv_lane_decode = LOP_FMUL;
-        F6_VFMA:  sxrv_lane_decode = LOP_FFMA;
-        default:  sxrv_lane_decode = LOP_NONE;
-      endcase
+      // Only the unmasked .vv forms of the seven OP-V formats reach a lane. The .vx/.vi/
+      // .vf forms would need a scalar operand the lane is not given, and a masked form
+      // needs a mask; answering LOP_NONE is what makes the VFU (and the lane's own
+      // start check) report a precise fault instead of executing the unmasked form of a
+      // masked instruction. This function, not sxrv_decode, is the single place that
+      // says "the datapath implements this".
+      if ((instr[6:0] == OPC_OP_V) && (instr[25] == 1'b1)) begin
+        case (f3)
+          F3_OPIVV: begin
+            case (f6)
+              F6_VADD: sxrv_lane_decode = LOP_ADD;
+              F6_VSUB: sxrv_lane_decode = LOP_SUB;
+              F6_VAND: sxrv_lane_decode = LOP_AND;
+              F6_VOR:  sxrv_lane_decode = LOP_OR;
+              F6_VXOR: sxrv_lane_decode = LOP_XOR;
+              default: sxrv_lane_decode = LOP_NONE;
+            endcase
+          end
+          F3_OPMVV: sxrv_lane_decode = (f6 == F6_VMUL) ? LOP_MUL : LOP_NONE;
+          F3_OPFVV: begin
+            case (f6)
+              F6_VFADD:  sxrv_lane_decode = LOP_FADD;
+              F6_VFSUB:  sxrv_lane_decode = LOP_FSUB;
+              F6_VFMUL:  sxrv_lane_decode = LOP_FMUL;
+              F6_VFMACC: sxrv_lane_decode = LOP_FFMA;
+              default:   sxrv_lane_decode = LOP_NONE;   // vfdiv and the rest: no datapath
+            endcase
+          end
+          default: sxrv_lane_decode = LOP_NONE;
+        endcase
+      end
     end
   endfunction
 
@@ -295,6 +499,9 @@ package sxrv_pkg;
   // ---------------------------------------------------------------------------
   // Decode
   // ---------------------------------------------------------------------------
+  // Classifies an instruction into (op, unit, side effects). Whether the *datapath*
+  // implements the operation is not decided here: see sxrv_lane_decode and the
+  // "legal-with-fault" rule in the header.
   function automatic decoded_t sxrv_decode(input logic [31:0] instr);
     decoded_t d;
     logic [6:0] opc;
@@ -315,67 +522,195 @@ package sxrv_pkg;
       d.dma_tag  = instr[17:15];
 
       unique case (opc)
+        // ---------------------------------------------------------------- vector load
         OPC_LOAD_FP: begin
-          if (f3 == F3_VECTOR) begin
-            d.valid = 1'b1;
-            d.fu    = FU_HBLSU;
-            if (f6 == F6_VLD_ACC) begin
-              d.op          = OP_VLD_ACC;
-              d.writes_vreg = 1'b0;   // writes an accumulator tile, not the VRF
-            end else begin
-              d.op          = OP_VLD;
-              d.writes_vreg = 1'b1;
-            end
-          end
-        end
-        OPC_STORE_FP: begin
-          if (f3 == F3_VECTOR) begin
-            d.valid = 1'b1;
-            d.fu    = FU_HBLSU;
-            d.op    = (f6 == F6_VST_ACC) ? OP_VST_ACC : OP_VST;
-          end
-        end
-        OPC_OP_V: begin
-          if (f3 == F3_VECTOR) begin
-            d.valid       = 1'b1;
-            d.writes_vreg = 1'b1;
-            d.fu          = FU_VFU;
-            unique case (f6)
-              F6_VADD,
-              F6_VSUB,
-              F6_VAND,
-              F6_VOR,
-              F6_VXOR,
-              F6_VMUL,
-              F6_VFADD,
-              F6_VFSUB,
-              F6_VFMUL,
-              F6_VFMA:     d.op = OP_VALU;
-              F6_VREC:     d.op = OP_VREC;
-              F6_VSCAN:    d.op = OP_VSCAN;
-              F6_VEXPAND:  begin d.op = OP_VEXPAND; d.fu = FU_SFU; end
-              F6_VBREV:    d.op = OP_VBREV;
-              F6_VGATHER:  begin d.op = OP_VGATHER; d.fu = FU_HOLSU; end
-              F6_VMMACC:   begin d.op = OP_VMMACC; d.fu = FU_MXU; d.writes_vreg = 1'b0; end
-              F6_VSFU:     begin d.op = OP_VSFU;   d.fu = FU_SFU; end
-              F6_FENCE_V:  begin d.op = OP_FENCE_V; d.writes_vreg = 1'b0; end
-              F6_DMA_WAIT: begin d.op = OP_DMA_WAIT; d.writes_vreg = 1'b0; d.dma_tag = instr[17:15]; end
-              default:     d.valid = 1'b0;
+          // width = 111 (64-bit), nf = 000 (one field), mew = 0. Anything else in this
+          // major opcode is a different element width, a segment form or the scalar FP
+          // load (funct3 = 010/011); none of them is ours.
+          if ((f3 == WIDTH_64) && (instr[31:29] == 3'b000) && (instr[28] == 1'b0)) begin
+            case (instr[27:26])
+              MOP_UNIT: begin
+                // lumop = 00000 is the plain element load. Whole-register, mask and
+                // fault-only-first forms are legal RVV that the HBLSU does not
+                // implement and would not reject, so they are not decoded.
+                if (instr[24:20] == LUMOP_NORMAL) begin
+                  d.valid       = 1'b1;
+                  d.op          = OP_VLD;
+                  d.fu          = FU_HBLSU;
+                  d.writes_vreg = 1'b1;
+                end
+              end
+              MOP_INDEXED: begin
+                d.valid       = 1'b1;
+                d.op          = OP_VGATHER;   // indexed-unordered, offsets in vs2
+                d.fu          = FU_HOLSU;
+                d.writes_vreg = 1'b1;
+              end
+              MOP_STRIDED: begin
+                d.valid       = 1'b1;
+                d.op          = OP_VLD;       // stride in rs2
+                d.fu          = FU_HBLSU;
+                d.writes_vreg = 1'b1;
+              end
+              default: ;                      // MOP_ORDERED: not decoded, see header
             endcase
           end
         end
-        OPC_CUSTOM0: begin
-          if (f3 == 3'b000) begin
-            d.valid       = 1'b1;
-            d.op          = OP_DMA2D;
-            d.fu          = FU_DMA;
-            d.writes_vreg = 1'b0;
+        // ---------------------------------------------------------------- vector store
+        // Note what bits [11:7] are here: vs3, the register the stored data comes from,
+        // not a destination. Letting it through into d.vd is deliberate, because that is
+        // the field the rest of the pipeline calls vd: with writes_vreg = 0 the renamer
+        // allocates nothing, so the *old* mapping of that architectural register arrives
+        // on disp_req_i.pr_acc, which is the port a store has to read. sxrv_reads_vd
+        // reports the store forms as readers of vd so the queue enforces the RAW on the
+        // data register as well.
+        OPC_STORE_FP: begin
+          if ((f3 == WIDTH_64) && (instr[31:29] == 3'b000) && (instr[28] == 1'b0)) begin
+            case (instr[27:26])
+              MOP_UNIT: begin
+                if (instr[24:20] == LUMOP_NORMAL) begin
+                  d.valid = 1'b1;
+                  d.op    = OP_VST;
+                  d.fu    = FU_HBLSU;
+                end
+              end
+              MOP_INDEXED: begin
+                d.valid = 1'b1;
+                d.op    = OP_VSCATTER;        // indexed-unordered, offsets in vs2
+                d.fu    = FU_HOLSU;
+              end
+              MOP_STRIDED: begin
+                d.valid = 1'b1;
+                d.op    = OP_VST;
+                d.fu    = FU_HBLSU;
+              end
+              default: ;                      // MOP_ORDERED: not decoded, see header
+            endcase
           end
+        end
+        // ---------------------------------------------------------------- OP-V
+        OPC_OP_V: begin
+          if (f3 == F3_CFG) begin
+            // Vector configuration. vtypei occupies bits [30:20] for vsetvli and
+            // [29:20] for vsetivli, positioned so that bit (20+k) carries vtype bit k:
+            // vma = [27], vta = [26], vsew = [25:23], vlmul = [22:20]. The three forms
+            // are told apart by the top bits only, which is all the decode needs:
+            //   vsetvli   bit 31 = 0                      (vtypei in [30:20], avl = rs1)
+            //   vsetivli  bits [31:30] = 11               (vtypei in [29:20], uimm = [19:15])
+            //   vsetvl    bits [31:25] = 1000000          (vtype = rs2, avl = rs1)
+            // Nothing else in funct3 = 111 is an RVV instruction.
+            if (instr[31] == 1'b0) begin
+              d.valid = 1'b1;
+              d.op    = OP_VSETVL;
+            end else if (instr[31:30] == 2'b11) begin
+              d.valid = 1'b1;
+              d.op    = OP_VSETVL;
+            end else if (instr[31:25] == 7'b1000000) begin
+              d.valid = 1'b1;
+              d.op    = OP_VSETVL;
+            end
+            // No unit: see the retirement note in the header. writes_vreg stays 0.
+          end else begin
+            // Arithmetic: the seven formats. Every funct6 in them is a well-formed RVV
+            // 1.0 encoding and the VFU is the unit that knows which ones it can execute,
+            // so this decode stays permissive and the unimplemented ones fault precisely
+            // at the unit instead of being reported as illegal.
+            d.valid       = 1'b1;
+            d.op          = OP_VALU;
+            d.fu          = FU_VFU;
+            d.writes_vreg = 1'b1;
+          end
+        end
+        // ---------------------------------------------------------------- custom-0
+        // SX vector extensions. funct6 is a sub-opcode only where the map needs one:
+        // vrec.vv is 000000 and vrec.vf is 000001, everything else is the base form.
+        OPC_CUSTOM0: begin
+          case (f3)
+            C0_VREC: begin
+              if (f6 == F6_VREC_VV || f6 == F6_VREC_VF) begin
+                d.valid       = 1'b1;
+                d.op          = OP_VREC;
+                d.fu          = FU_VFU;
+                d.writes_vreg = 1'b1;
+              end
+            end
+            C0_VSCAN: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VSCAN;
+              d.fu          = FU_VFU;
+              d.writes_vreg = 1'b1;
+            end
+            C0_VEXPAND: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VEXPAND;
+              d.fu          = FU_SFU;
+              d.writes_vreg = 1'b1;
+            end
+            C0_VBREV: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VBREV;
+              d.fu          = FU_VFU;
+              d.writes_vreg = 1'b1;
+            end
+            C0_VSFU: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VSFU;
+              d.fu          = FU_SFU;
+              d.writes_vreg = 1'b1;
+            end
+            C0_VLD_ACC: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VLD_ACC;
+              d.fu          = FU_HBLSU;
+              d.writes_vreg = 1'b0;   // writes an accumulator tile, not the VRF
+            end
+            C0_VST_ACC: begin
+              d.valid = 1'b1;
+              d.op    = OP_VST_ACC;
+              d.fu    = FU_HBLSU;
+            end
+            default: begin            // C0_FENCE_V
+              d.valid = 1'b1;
+              d.op    = OP_FENCE_V;   // retires in the VIQ, no unit
+            end
+          endcase
+        end
+        // ---------------------------------------------------------------- custom-1
+        // Matrix and DMA.
+        OPC_CUSTOM1: begin
+          case (f3)
+            C1_VMMACC: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VMMACC;
+              d.fu          = FU_MXU;
+              d.writes_vreg = 1'b0;   // accumulates into a tile
+            end
+            C1_DMA2D: begin
+              d.valid = 1'b1;
+              d.op    = OP_DMA2D;
+              d.fu    = FU_DMA;
+            end
+            C1_DMA_WAIT: begin
+              d.valid   = 1'b1;
+              d.op      = OP_DMA_WAIT;   // no unit: the VIQ waits on the DMA bitmap
+              d.dma_tag = instr[17:15];
+            end
+            C1_VRGACC: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VGATHER;   // see the map note on reusing OP_VGATHER
+              d.fu          = FU_HOLSU;
+              d.writes_vreg = 1'b0;
+            end
+            default: ;                      // funct3 = 4..7: not assigned
+          endcase
         end
         default: d.valid = 1'b0;
       endcase
 
-      // Only dma.wait reports status in a scalar register in opcode map v0.
+      // Only dma.wait reports status in a scalar register. vsetvli architecturally
+      // writes the new vl to rd, but there is no vector CSR file yet, so it must not
+      // claim a writeback: a bogus vl would be worse than an untouched register, and
+      // the retry path is the vtype cache, not this decoder.
       d.wb = (d.op == OP_DMA_WAIT) && (d.rd != 5'd0);
       if (!d.valid) d.op = OP_NONE;
       return d;
@@ -385,12 +720,78 @@ package sxrv_pkg;
   // Does this operation touch memory? Used for in-order memory dispatch.
   function automatic logic sxrv_is_mem(input op_e op);
     return (op == OP_VLD) || (op == OP_VST) || (op == OP_VLD_ACC) ||
-           (op == OP_VST_ACC) || (op == OP_VGATHER) || (op == OP_DMA2D);
+           (op == OP_VST_ACC) || (op == OP_VGATHER) || (op == OP_VSCATTER) ||
+           (op == OP_DMA2D);
   endfunction
 
   // Reads two vector source registers?
   function automatic logic sxrv_reads_two(input op_e op);
     return (op == OP_VALU) || (op == OP_VREC) || (op == OP_VSCAN);
+  endfunction
+
+  // ---------------------------------------------------------------------------
+  // Does the operation read the *old* vd?
+  // ---------------------------------------------------------------------------
+  // Two cases, and the queue needs both to enforce the real dependency:
+  //
+  //  1. read-modify-write forms: vfmacc.vv / vfmacc.vf accumulate into vd
+  //     (vd += vs1 * vs2), so the old vd is a third source. Always a RAW on whoever
+  //     produced the old mapping of vd, independent of vl and vtype.
+  //
+  //  2. tail-undisturbed merges: with vta = 0 (vtype bit 6 = 0) the elements at and
+  //     past vl are copied from the old vd into the freshly renamed destination, so
+  //     *every* operation that writes a vector register reads the old vd and must wait
+  //     for its producer. With vta = 1 the tail policy is *agnostic* and nothing needs
+  //     to be merged, so there is no dependency.
+  //
+  //     The polarity is RVV 1.0's, not an invention: vta = 1 is the tail-agnostic
+  //     policy and vta = 0 is tail-undisturbed (vtypei bit 6, which the assembler sets
+  //     for the "ta" modifier: vsetvli e64,m1,tu,ma assembles to 0x098170d7 and
+  //     vsetvli e64,m1,ta,mu to 0x058170d7 — the only difference is bit 26). The tree
+  //     already depends on that polarity in two other places, which is the second
+  //     reason not to invert it here: sxrv_vfu computes walk = vtype[6] ? elems : ELEMS,
+  //     i.e. it walks the whole register, merging the tail, exactly when vtype[6] = 0;
+  //     and the sequencer's comment on the very line that calls this function says
+  //     "under vta = 0, because the lane merges the tail".
+  //
+  //  3. store forms. A store names its *source* in the vs3 field, which is bits [11:7]
+  //     — the same field a load uses for vd. It is a read, so the queue has to treat it
+  //     as one; leaving it out lets a store dispatch before the instruction that
+  //     produces the data it is about to write out. This case exists because the
+  //     standard encoding puts vs3 where the old private map put nothing (that map kept
+  //     the store's data register in the vs2 field, which was the unit's convention, not
+  //     the ISA's).
+  //
+  // Renaming removes the WAR on vd but not this RAW; without the flag a short vadd can
+  // dispatch while the load that owns the tail of its destination is still in flight and
+  // merge a register that has not been written yet.
+  //
+  // vma (vtype bit 7, mask undisturbed) has the same effect for masked operations, but
+  // no masked form is implemented (sxrv_lane_decode rejects vm = 0, so the unit faults
+  // before any merge), which is why it is not an input here. It becomes one when the
+  // masked forms land.
+  //
+  // The third argument lets a caller that has already decoded the instruction hand the
+  // result in; it is optional so that sxrv_reads_vd(instr, vta) also works standalone.
+  function automatic logic sxrv_reads_vd(input logic [31:0] instr,
+                                         input logic vta,
+                                         input decoded_t dec = '0);
+    decoded_t d;
+    begin
+      d = dec;
+      if (!d.valid) d = sxrv_decode(instr);
+      // 1. read-modify-write: vfmacc, identified by its (funct3, funct6) pair so that
+      // the answer does not depend on the mask or on whether the datapath exists.
+      if ((instr[6:0] == OPC_OP_V) &&
+          ((instr[14:12] == F3_OPFVV) || (instr[14:12] == F3_OPFVF)) &&
+          (instr[31:26] == F6_VFMACC))
+        return 1'b1;
+      // 3. store forms read their data register from bits [11:7].
+      if ((d.op == OP_VST) || (d.op == OP_VSCATTER) || (d.op == OP_VST_ACC))
+        return 1'b1;
+      // 2. tail merge into the renamed destination: vta = 0 is tail-undisturbed.
+      return (d.writes_vreg && !vta);
+    end
   endfunction
 
 endpackage

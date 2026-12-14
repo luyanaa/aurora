@@ -130,8 +130,12 @@ RoCC cannot be the main path for a concrete reason: RVV state is architectural
 (`mstatus.VS`, `vtype`, `vl`, `vstart`) and must participate in context switching and signal
 handling. A RoCC instruction encodes two scalar sources and one destination — not enough for
 `vd/vs1/vs2` plus `vtype`. Hwacha could live on RoCC only because it defined its own vector
-registers and instruction format; it is not RVV. Custom extensions belong in the reserved
-OP-V encoding (`funct3 = 111`), sharing the vector register namespace and `vtype`.
+registers and instruction format; it is not RVV. Custom extensions belong in the two
+custom major opcodes the ISA reserves for them (`0x0B` custom-0 for the SX vector
+operators, `0x2B` custom-1 for matrix and DMA), sharing the vector register namespace and
+`vtype`. They do *not* belong in OP-V `funct3 = 111`: that is the vector-configuration
+encoding (`vsetvli`/`vsetivli`/`vsetvl`), and taking it for a private map is what report
+`15` had to undo.
 
 ### Mapping SX capabilities onto RVV
 
@@ -152,11 +156,11 @@ OP-V encoding (`funct3 = 111`), sharing the vector register namespace and `vtype
 
 | Instruction | Semantics | Use | Encoding |
 | --- | --- | --- | --- |
-| `vrec.vv vd, vs1, vs2` | `vd[i] = vs2[i] + vs1[i] × vd[i-1]`, serial per element | first-order linear recurrence, IIR, iterative solvers | OP-V, `funct3 = 111` |
-| `vrec.vf vd, vs2, rs1` | same with a scalar multiplier | scalar-coefficient recurrence | same |
-| `vscan.vv vd, vs1, vs2` | prefix from `vs1` over `vs2`; operator selected by `funct6` | compression, segmentation, sparse format conversion | same |
-| `vexpand.vm vd, vs2` | expand source elements into mask-selected destination positions | SX expand | same |
-| `vbrev.v vd, vs2` | bit-reverse each 64-bit element | FFT reordering | optional, same |
+| `vrec.vv vd, vs1, vs2` | `vd[i] = vs2[i] + vs1[i] × vd[i-1]`, serial per element | first-order linear recurrence, IIR, iterative solvers | custom-0 `0x0B`, `funct3 = 000`, `funct6 = 000000` |
+| `vrec.vf vd, vs2, rs1` | same with a scalar multiplier | scalar-coefficient recurrence | custom-0 `0x0B`, `funct3 = 000`, `funct6 = 000001` |
+| `vscan.vv vd, vs1, vs2` | prefix from `vs1` over `vs2`; operator selected by `funct6` | compression, segmentation, sparse format conversion | custom-0 `0x0B`, `funct3 = 001` |
+| `vexpand.vm vd, vs2` | expand source elements into mask-selected destination positions | SX expand | custom-0 `0x0B`, `funct3 = 010` |
+| `vbrev.v vd, vs2` | bit-reverse each 64-bit element | FFT reordering | custom-0 `0x0B`, `funct3 = 011` |
 
 Each custom instruction must be gated by a CSR, trap as illegal when unimplemented, and have
 an equivalent software sequence. That is SX's own lesson: a dedicated instruction yields a

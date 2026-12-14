@@ -19,11 +19,25 @@
 // its own pipeline rather than at a value that hides it.
 //
 // Bursts. INCR only, and the address advances by the transfer size, so an AXSIZE below
-// the bus width does not break the model. The Phase 1 HBLSU always issues AXSIZE = 6
-// (one 64-byte beat per burst beat); narrower beats advance the address by 1 << AXSIZE
-// and place read data at bus lane 0, which is the useful subset for a test driver. A
-// full narrow-transfer lane-wrap implementation is not needed by any client of this
-// model today.
+// the bus width does not break the model.
+//
+// Narrow transfers, and the rule this model now implements. A bus byte lane is a fixed
+// address offset inside the aligned bus-width window: lane n of a beat is the byte at
+// (beat address AND NOT (BUS_BYTES-1)) + n. That single sentence is the whole AXI4
+// narrow-transfer rule for both directions. A write decodes WSTRB bit n as that byte, so
+// a master must strobe the lanes its address selects - 8'hFF << (8*(A[5:3])) for one
+// eight-byte element at 512 bits - and a read fills the whole window from the array, so
+// the payload is on the lanes the address selected and the lanes beside it carry the
+// neighbouring bytes. It used to decode strobe n as address+n and read the window starting
+// at the beat address, which is a private convention that agrees with a master that does
+// the same thing and with no AXI slave on earth. The Phase 1 HBLSU always issues AXSIZE =
+// 6 with a 64-byte-aligned address, so its beats have window offset 0 and are unaffected.
+//
+// What this model still does not implement: a transfer that is not aligned to its own
+// size. Its payload would straddle the end of one lane and the start of the next, and the
+// bytes past the window boundary belong to the *next* window, so the model refuses such an
+// address with $fatal instead of aliasing it into a plausible-looking wrong byte. Every
+// client of this model is aligned, so the case has no user and gets no code.
 //
 // Preload and inspection port. tb_we_i/tb_addr_i/tb_data_i write one byte of the array
 // on the rising clock edge, decoded exactly like a WSTRB byte and accepted in the same
@@ -113,6 +127,7 @@ module sxrv_axi_ram #(
   logic [ADDR_W-1:0] rd_addr_q, wr_addr_q;
   logic [7:0]        rd_len_q, wr_len_q;
   logic [ADDR_W-1:0] rd_stride, wr_stride;
+  logic [2:0]        wr_size_q;                 // AXSIZE of the write burst in progress
   logic [7:0]        rd_beat, wr_beat;
   logic [LAT_W-1:0]  r_lat, w_lat, b_lat;
 
@@ -126,6 +141,20 @@ module sxrv_axi_ram #(
     return (size >= 3'(SIZE_MAX)) ? ADDR_W'(BUS_BYTES) : (ADDR_W'(1) << size);
   endfunction
 
+  // The bus window a beat addresses: the aligned BUS_BYTES block that contains it. Lane n
+  // of the beat is byte (window + n) of the array, which is the address a WSTRB bit names
+  // and the address a read beat's lane n carries. For a beat that is aligned to the bus
+  // width - every beat the HBLSU issues - the window is the beat address itself.
+  function automatic logic [ADDR_W-1:0] bus_window(input logic [ADDR_W-1:0] a);
+    return mask_addr(a) & ~ADDR_W'(BUS_BYTES - 1);
+  endfunction
+
+  // A transfer whose address is not a multiple of its own size would straddle two lanes,
+  // and the model does not implement that; see the header.
+  function automatic bit size_aligned(input logic [ADDR_W-1:0] a, input logic [2:0] size);
+    return ((64'(a) % (64'(1) << 64'(size))) == 0);
+  endfunction
+
   // ---------------------------------------------------------------------------
   // Read path
   // ---------------------------------------------------------------------------
@@ -135,7 +164,8 @@ module sxrv_axi_ram #(
   assign rid_o     = rd_id_q;
   assign rresp_o   = 2'b00;                                        // OKAY
 
-  logic [ADDR_W-1:0] rd_beat_addr;
+  logic [ADDR_W-1:0] rd_beat_addr, wr_beat_addr;
+  logic [ADDR_W-1:0] wr_beat_off;        // the beat's byte-lane offset in its window
   logic [ADDR_W-1:0] rd_byte_addr [BUS_BYTES];
   logic [ADDR_W-1:0] wr_byte_addr [BUS_BYTES];
 
@@ -147,16 +177,23 @@ module sxrv_axi_ram #(
   // read tb_rdata_o in the same time step.
   assign tb_rdata_o = mem[tb_byte_addr];
 
+  // Both beat addresses in one place, so the byte addresses below are derived from
+  // signals this block also drives rather than from another always_comb that a reordering
+  // of the file could put after it.
   always_comb begin
     rd_beat_addr = mask_addr(rd_addr_q + ADDR_W'(rd_beat) * rd_stride);
+    wr_beat_addr = mask_addr(wr_addr_q + ADDR_W'(wr_beat) * wr_stride);
     for (int unsigned b = 0; b < BUS_BYTES; b++) begin
-      rd_byte_addr[b] = mask_addr(rd_beat_addr + ADDR_W'(b));
-      wr_byte_addr[b] = mask_addr(wr_beat_addr + ADDR_W'(b));
+      rd_byte_addr[b] = mask_addr(bus_window(rd_beat_addr) + ADDR_W'(b));
+      wr_byte_addr[b] = mask_addr(bus_window(wr_beat_addr) + ADDR_W'(b));
     end
   end
 
   // Byte-assembled so the model needs no wide-memory inference and every byte stays
-  // individually addressable.
+  // individually addressable. The whole window is driven, so a narrow transfer's payload
+  // lands on the lanes its address selected and the lanes beside it carry the neighbouring
+  // bytes: AXI4 leaves those unspecified and a master must not read them, and filling them
+  // keeps a wrong-lane read in the unit visible instead of silently zero.
   always_comb begin
     rdata_o = '0;
     for (int unsigned b = 0; b < BUS_BYTES; b++)
@@ -172,9 +209,7 @@ module sxrv_axi_ram #(
   assign bid_o     = wr_id_q;
   assign bresp_o   = 2'b00;                                        // OKAY
 
-  logic [ADDR_W-1:0] wr_beat_addr;
-  always_comb
-    wr_beat_addr = mask_addr(wr_addr_q + ADDR_W'(wr_beat) * wr_stride);
+  always_comb wr_beat_off = ADDR_W'(wr_beat_addr & ADDR_W'(BUS_BYTES - 1));
 
   // ---------------------------------------------------------------------------
   // Sequential model
@@ -220,6 +255,7 @@ module sxrv_axi_ram #(
       wr_addr_q <= '0;
       wr_len_q  <= '0;
       wr_stride <= ADDR_W'(BUS_BYTES);
+      wr_size_q <= 3'(SIZE_MAX);
       wr_beat   <= '0;
       w_lat     <= '0;
       b_lat     <= '0;
@@ -231,6 +267,7 @@ module sxrv_axi_ram #(
             wr_addr_q <= awaddr_i;
             wr_len_q  <= awlen_i;
             wr_stride <= burst_stride(awsize_i);
+            wr_size_q <= awsize_i;
             wr_beat   <= '0;
             w_lat     <= LAT_W'(LATENCY - 1);
             wr_state  <= WR_WAIT;
@@ -342,6 +379,9 @@ module sxrv_axi_ram #(
         $fatal(1, "sxrv_axi_ram: ARSIZE %0d is wider than the %0d-byte bus", arsize_i,
                BUS_BYTES);
       if (arburst_i != 2'b01) $fatal(1, "sxrv_axi_ram: only INCR bursts are supported");
+      if (!size_aligned(araddr_i, arsize_i))
+        $fatal(1, "sxrv_axi_ram: read of %0d bytes at unaligned address %h is not modelled",
+               (1 << arsize_i), araddr_i);
       if (mask_addr(araddr_i) != araddr_i)
         $display("sxrv_axi_ram: note: read address %h wraps inside MEM_BYTES", araddr_i);
     end
@@ -350,6 +390,9 @@ module sxrv_axi_ram #(
         $fatal(1, "sxrv_axi_ram: AWSIZE %0d is wider than the %0d-byte bus", awsize_i,
                BUS_BYTES);
       if (awburst_i != 2'b01) $fatal(1, "sxrv_axi_ram: only INCR bursts are supported");
+      if (!size_aligned(awaddr_i, awsize_i))
+        $fatal(1, "sxrv_axi_ram: write of %0d bytes at unaligned address %h is not modelled",
+               (1 << awsize_i), awaddr_i);
       if (mask_addr(awaddr_i) != awaddr_i)
         $display("sxrv_axi_ram: note: write address %h wraps inside MEM_BYTES", awaddr_i);
     end
@@ -358,6 +401,18 @@ module sxrv_axi_ram #(
       $fatal(1, "sxrv_axi_ram: read beat without an accepted AR");
     if (wready_o && (wr_state != WR_WAIT))
       $fatal(1, "sxrv_axi_ram: write beat accepted without an accepted AW");
+    // The narrow-transfer rule from the slave's side. Lane b of the bus is byte
+    // (window + b) of the array, so the bytes this transfer may write are
+    // (address mod BUS_BYTES) up to (1 << AXSIZE) above it, and a strobe outside that
+    // window is a byte the AW never addressed. With the alignment rule this is exactly the
+    // narrow-transfer rule, so a master that strobes lane 0 above lane 0 fails here instead
+    // of quietly writing the wrong bytes.
+    if (wvalid_i && wready_o)
+      for (int unsigned b = 0; b < BUS_BYTES; b++)
+        if (wstrb_i[b] && ((b < int'(wr_beat_off)) ||
+                           (b >= (int'(wr_beat_off) + (1 << wr_size_q)))))
+          $fatal(1, "sxrv_axi_ram: WSTRB byte %0d is outside the transfer window of %h", b,
+                 wr_beat_addr);
   end
   // synopsys translate_on
 

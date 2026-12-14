@@ -222,7 +222,9 @@ the split is by access pattern rather than by direction — decision 2 of report
 argument of report `03` chapter 6, and the MMU consequence in report `09` section 3.
 
 What it is: `ARLEN = 0`, `AXSIZE = 3`, `INCR` — one AXI4 transaction per element — with the
-payload in byte lanes 0..7 and `WSTRB = 8'hFF`. Per lane, `OUTSTANDING = 4` credits: one
+payload on the byte lanes AXI4 selects for the element's address: `WSTRB = 8'hFF << (8*A[5:3])`
+on the write path and the same lane read back on the gather path. Per lane, `OUTSTANDING = 4`
+credits: one
 element in the address stage, one in the gather beat buffer, up to four in the gather counter
 or the scatter write queue. Sixteen per unit at four lanes.
 
@@ -269,14 +271,20 @@ produces a different answer, so the check cannot pass by accident. Core checks: 
 
 ### Eight things the unit proved the reports had wrong
 
-1. **`sxrv_pkg` cannot encode a scatter.** There is no `F6_VSCATTER` and no `OP_VSCATTER`; the
-   direction is only expressible in the major opcode (gather at `0x57`, scatter at `0x27`). The
-   unit therefore classifies from the instruction word and only *cross-checks* `disp_req_i.op`,
-   which is a workaround inside a unit that should have had an encoding.
-2. **`op_e` is full.** Sixteen operations, `4'd0`–`4'd15`, all assigned. Adding `OP_VSCATTER`
-   widens `op_e` to five bits and every struct that carries one — `disp_req_t`, `done_t`, the
-   VIQ entry — which is a queue-and-timing change, not an enum edit. Report `13` scheduled this
-   as a one-line item; it is not.
+1. **`sxrv_pkg` could not encode a scatter.** There was no `F6_VSCATTER` and no
+   `OP_VSCATTER`; the direction was only expressible in the major opcode (gather at `0x57`,
+   scatter at `0x27`). The unit therefore classified from the instruction word and only
+   *cross-checked* `disp_req_i.op`, which was a workaround inside a unit that should have had
+   an encoding. **Closed** by the v1 map (report `15` §15.3): a scatter is
+   `vsuxei64.v` — `0x27`, `mop = 01` — and decodes to `OP_VSCATTER`, and `sxrv_is_mem`
+   includes it so the in-order memory rule covers it.
+2. **`op_e` was full.** Sixteen operations, `4'd0`–`4'd15`, all assigned, so adding
+   `OP_VSCATTER` widened `op_e` to five bits (`5'd16`) together with `OP_VSETVL` (`5'd17`).
+   Note what that did *not* need: `done_t` carries no op code at all (index, data, fault,
+   tval, generation), so the completion protocol is untouched, and values `0`–`15` kept their
+   numbers so that nothing already quoting an op number shifted. Every structure that does
+   carry an op (`decoded_t`, `viq_entry_t`, `disp_req_t`) picks the wider enum up through
+   `op_e` alone.
 3. **Reports `03` and `04` claim 8–16 addresses per cycle.** The unit issues **one element per
    cycle per unit**, chosen from the lanes by arbitration. Eight per cycle is a Phase 3 target
    that needs eight AXI channels or a wider transaction, not a parameter.
@@ -287,9 +295,12 @@ produces a different answer, so the check cannot pass by accident. Core checks: 
    `ptw_req_vpn_o` and expects a pulse-plus-ack handshake; `sxrv_l2tlb` port 2 takes
    `{vpn, 12'b0}` with `is_2m = 0`. The glue is ~20 lines and it is not written, so `BYPASS = 0`
    cannot be turned on against the real TLB yet.
-6. **The AXI narrow-transfer lane rotation is not implemented.** Payload at lane 0 with
-   `WSTRB = 8'hFF` is what `sxrv_axi_ram` decodes; a crossbar or a real slave that implements
-   the narrow-transfer rule wants an 8-way byte rotate on both R and W. Integration item.
+6. **The AXI narrow-transfer lane rotation was not implemented.** It is now, on both sides:
+   the unit rotates from a function of the address, and `sxrv_axi_ram` decodes a strobe bit as
+   an address inside the aligned bus window instead of an offset from the beat address. The
+   lane the payload sits on is selected by `A[5:3]`, and the gather extracts the same lane. What
+   is still unmodelled is a transfer that straddles two lanes, which an unaligned address would
+   need; both sides refuse that case rather than approximate it.
 7. **The outstanding depth is unverified, not verified.** `OUTSTANDING = 4` per lane is
    parameterised and reasoned about, but `sxrv_axi_ram` accepts one `AR` at a time, so the test
    never sees more than one transaction in flight. The depth is a design claim with a testbench
@@ -339,7 +350,8 @@ exactly like a broken patch; report `13` records that as a defect for this reaso
   `fault_valid`/`fault_id`/`fault_tval` inputs; the shim side of that channel now exists and is
   proven.
 * **The indexed path's remaining gaps** (§14.11): a scatter has no encoding (`op_e` needs a
-  fifth bit), the L2-TLB port-2 adapter is not written, the narrow-transfer lane rotation is
-  not implemented, and `OUTSTANDING = 4` is a claim no test can refute with a one-deep RAM.
+  fifth bit), the L2-TLB port-2 adapter is not written, and `OUTSTANDING = 4` is a claim no test
+  can refute with a one-deep RAM. The narrow-transfer lane rotation is no longer one of them:
+  both sides implement the AXI4 rule and the testbench checks all eight lanes.
 * **A scatter inside the core** is untestable for the same encoding reason: `T9` is a gather.
 * **SPM, 2D DMA, the shared L2 TLB** are still Phase 2 items this report does not cover.

@@ -264,6 +264,137 @@ module tb_hblsu_env #(
   endtask
 
   // ---------------------------------------------------------------------------
+  // vl -> geometry. Vector element l*ELEMS + i lives in lane l at index i, so vl
+  // decomposes into one element count and one burst length per lane. The directed checks
+  // and the AXI monitor below share this one definition, so a check cannot disagree with
+  // the monitor about the burst a given vl is allowed to produce.
+  // ---------------------------------------------------------------------------
+  function automatic int unsigned vl_lane_elems(input int unsigned vl, input int unsigned l);
+    int unsigned first;
+    first = l * ELEMS;
+    if (vl <= first) return 0;
+    return ((vl - first) > ELEMS) ? ELEMS : (vl - first);
+  endfunction
+
+  function automatic int unsigned vl_lane_beats(input int unsigned vl, input int unsigned l);
+    return (vl_lane_elems(vl, l) + (EPB - 1)) / EPB;
+  endfunction
+
+  function automatic int unsigned vl_op_beats(input int unsigned vl);
+    int unsigned t;
+    t = 0;
+    for (int unsigned l = 0; l < LANES; l++) t = t + vl_lane_beats(vl, l);
+    return t;
+  endfunction
+
+  function automatic int unsigned vl_op_bursts(input int unsigned vl);
+    int unsigned t;
+    t = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      if (vl_lane_beats(vl, l) != 0) t = t + 1;
+    return t;
+  endfunction
+
+  // The strobe a beat may carry: the whole bus, except on a lane's last beat, where only
+  // the elements below vl are legal and the rest of the beat must not be written.
+  function automatic logic [AXI_DATA_W/8-1:0] vl_wstrb(input int unsigned vl,
+                                                       input int unsigned l,
+                                                       input int unsigned beat);
+    logic [AXI_DATA_W/8-1:0] m;
+    int unsigned valid;
+    m = '1;
+    if (beat == (vl_lane_beats(vl, l) - 1)) begin
+      valid = vl_lane_elems(vl, l) - beat * EPB;
+      for (int unsigned k = 0; k < EPB; k++) m[k*8 +: 8] = (k < valid) ? 8'hFF : 8'h00;
+    end
+    return m;
+  endfunction
+
+  // ---------------------------------------------------------------------------
+  // Measurement state: a free-running cycle counter and the numbers of the last run_op,
+  // so every directed case reports what it cost and how much of the bus it used.
+  // ---------------------------------------------------------------------------
+  int unsigned cyc;
+  int unsigned meas_cycles, meas_rbeats, meas_wbeats, meas_rbursts, meas_wbursts;
+  int unsigned meas_bresps;
+  localparam int unsigned REGION_BYTES = VL_ELEMS * 8;
+  logic [7:0] snap [REGION_BYTES];
+
+  always_ff @(posedge clk_i) if (rst_ni) cyc <= cyc + 1;
+
+  // Whole-region snapshot for the "a short store wrote nothing past vl" checks: the bytes
+  // are read through the memory model's inspection port before the store and compared
+  // after it, so those checks compare the entire 1 KiB window rather than assume what used
+  // to be there.
+  task automatic region_snapshot(input logic [63:0] base);
+    logic [7:0] b;
+    for (int unsigned i = 0; i < REGION_BYTES; i++) begin
+      mem_peek_port(base + 64'(i), b);
+      snap[i] = b;
+    end
+  endtask
+
+  // Elements [lo, hi) of the vector must hold first + step*e, where e is the global
+  // element index. The rest of the register is somebody else's business.
+  task automatic compare_vreg_range(input int unsigned vreg, input logic [63:0] first,
+                                    input logic [63:0] step, input int unsigned lo,
+                                    input int unsigned hi, output int unsigned bad,
+                                    output int unsigned checked);
+    logic [63:0] got, exp;
+    bad     = 0;
+    checked = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        int unsigned g;
+        g = l * ELEMS + e;
+        if ((g >= lo) && (g < hi)) begin
+          got = vrf_mem[l][vreg][e];
+          exp = first + 64'(g) * step;
+          checked = checked + 1;
+          if (got !== exp) begin
+            bad = bad + 1;
+            if (bad < 4)
+              $display("FAIL [lat%0d] lane %0d elem %0d: got %h expected %h", LATENCY, l, e,
+                       got, exp);
+          end
+        end
+      end
+  endtask
+
+  // Compares the whole region: the first vl elements against the stored pattern, every
+  // byte at or past vl against the snapshot taken before the operation.
+  task automatic compare_region(input logic [63:0] base, input int unsigned vl,
+                                input logic [63:0] first, input logic [63:0] step,
+                                output int unsigned bad_lo, output int unsigned bad_hi,
+                                output int unsigned checked);
+    logic [7:0]  b;
+    logic [63:0] exp;
+    logic [7:0]  expb;
+    bad_lo  = 0;
+    bad_hi  = 0;
+    checked = 0;
+    for (int unsigned i = 0; i < REGION_BYTES; i++) begin
+      mem_peek_port(base + 64'(i), b);
+      checked = checked + 1;
+      if (i < vl * 8) begin
+        exp  = first + 64'(i / 8) * step;
+        expb = exp[(i % 8) * 8 +: 8];
+        if (b !== expb) begin
+          bad_lo = bad_lo + 1;
+          if (bad_lo < 4)
+            $display("FAIL [lat%0d] region byte %0d: got %02h expected %02h", LATENCY, i, b,
+                     expb);
+        end
+      end else if (b !== snap[i]) begin
+        bad_hi = bad_hi + 1;
+        if (bad_hi < 4)
+          $display("FAIL [lat%0d] region byte %0d past vl: got %02h, before the op %02h",
+                   LATENCY, i, b, snap[i]);
+      end
+    end
+  endtask
+
+  // ---------------------------------------------------------------------------
   // AXI smoke monitor. Everything is observed as the DUT will see it at the next
   // posedge, so a beat is counted exactly once per handshake.
   // ---------------------------------------------------------------------------
@@ -273,6 +404,38 @@ module tb_hblsu_env #(
   int unsigned           wr_owed;
   logic [LANES-1:0]      b_owed;
   logic [7:0]            w_pos;
+  // The burst a lane may issue, and the strobe a beat may carry, both follow from the vl
+  // of the operation in flight, which is captured at its accept. The expected traffic is
+  // accumulated per accepted operation instead of assumed to be LANES * BEATS, so a short
+  // operation is held to its own smaller budget and not excused from the check.
+  int unsigned           axi_vl;
+  int unsigned           w_owner;
+  int unsigned           w_len [LANES];
+  int unsigned           exp_r_beats, exp_w_beats, exp_ar_bursts, exp_aw_bursts;
+  int unsigned           exp_b_resps;
+
+  always @(negedge clk_i) begin
+    if (!rst_ni) begin
+      axi_vl        <= 0;
+      w_owner       <= 0;
+      exp_r_beats   <= 0;
+      exp_w_beats   <= 0;
+      exp_ar_bursts <= 0;
+      exp_aw_bursts <= 0;
+      exp_b_resps   <= 0;
+      for (int unsigned l = 0; l < LANES; l++) w_len[l] <= 0;
+    end else if (req_valid && req_ready) begin
+      axi_vl <= int'(req.vl);
+      if (req.op == sxrv_pkg::OP_VLD) begin
+        exp_ar_bursts <= exp_ar_bursts + vl_op_bursts(int'(req.vl));
+        exp_r_beats   <= exp_r_beats + vl_op_beats(int'(req.vl));
+      end else begin
+        exp_aw_bursts <= exp_aw_bursts + vl_op_bursts(int'(req.vl));
+        exp_w_beats   <= exp_w_beats + vl_op_beats(int'(req.vl));
+        exp_b_resps   <= exp_b_resps + vl_op_bursts(int'(req.vl));
+      end
+    end
+  end
 
   always @(negedge clk_i) begin
     if (!rst_ni) begin
@@ -294,9 +457,15 @@ module tb_hblsu_env #(
       // ---- reads
       if (arvalid && arready) begin
         axi_ar_bursts <= axi_ar_bursts + 1;
-        if ((arlen != 8'(BEATS - 1)) || (arsize != 3'(6)) || (arburst != 2'b01))
+        // The length must be this lane's own beat count, and a lane with no elements must
+        // not appear on the bus at all: there is no zero-length AXI burst.
+        if ((arlen != 8'(vl_lane_beats(axi_vl, int'(arid[$clog2(LANES)-1:0])) - 1)) ||
+            (arsize != 3'(6)) || (arburst != 2'b01))
           axi_ar_bad <= axi_ar_bad + 1;
-        rd_owed[arid[$clog2(LANES)-1:0]] <= rd_owed[arid[$clog2(LANES)-1:0]] + 8'(arlen) + 8'(1);
+        if (vl_lane_beats(axi_vl, int'(arid[$clog2(LANES)-1:0])) == 0)
+          axi_ar_bad <= axi_ar_bad + 1;
+        rd_owed[arid[$clog2(LANES)-1:0]] <=
+            rd_owed[arid[$clog2(LANES)-1:0]] + 8'(arlen) + 8'(1);
       end
       if (rvalid && rready) begin
         axi_r_beats <= axi_r_beats + 1;
@@ -312,11 +481,16 @@ module tb_hblsu_env #(
       // ---- writes
       if (awvalid && awready) begin
         axi_aw_bursts <= axi_aw_bursts + 1;
-        if ((awlen != 8'(BEATS - 1)) || (awsize != 3'(6)) || (awburst != 2'b01))
+        if ((awlen != 8'(vl_lane_beats(axi_vl, int'(awid[$clog2(LANES)-1:0])) - 1)) ||
+            (awsize != 3'(6)) || (awburst != 2'b01))
+          axi_aw_bad <= axi_aw_bad + 1;
+        if (vl_lane_beats(axi_vl, int'(awid[$clog2(LANES)-1:0])) == 0)
           axi_aw_bad <= axi_aw_bad + 1;
         if ((awvalid && awready) && (wvalid && wready)) axi_w_bad <= axi_w_bad + 1;
         wr_owed <= wr_owed + 32'(awlen) + 32'(1);
         b_owed[awid[$clog2(LANES)-1:0]] <= 1'b1;
+        w_owner <= int'(awid[$clog2(LANES)-1:0]);
+        w_len[awid[$clog2(LANES)-1:0]] <= 32'(awlen);
         w_pos   <= '0;
       end
       if (wvalid && wready) begin
@@ -325,8 +499,10 @@ module tb_hblsu_env #(
           axi_w_bad <= axi_w_bad + 1;
         end else begin
           wr_owed <= wr_owed - 32'(1);
-          if (wlast != (w_pos == 8'(BEATS - 1))) axi_w_bad <= axi_w_bad + 1;
-          if (wstrb != '1) axi_w_bad <= axi_w_bad + 1;
+          if (wlast != (32'(w_pos) == w_len[w_owner])) axi_w_bad <= axi_w_bad + 1;
+          // Byte-exact strobes: the whole bus on every beat but this lane's last, where
+          // only the elements below vl may be written.
+          if (wstrb != vl_wstrb(axi_vl, w_owner, 32'(w_pos))) axi_w_bad <= axi_w_bad + 1;
         end
         w_pos <= w_pos + 8'(1);
       end
@@ -346,20 +522,23 @@ module tb_hblsu_env #(
   int unsigned n_loads;
 
   task automatic drive_req(input bit is_store, input logic [63:0] base,
-                           input int unsigned vreg, input int unsigned idx);
+                           input int unsigned vreg, input int unsigned idx,
+                           input int unsigned vl = VL_ELEMS);
     req       = '0;
     req.op    = is_store ? sxrv_pkg::OP_VST : sxrv_pkg::OP_VLD;
     req.fu    = sxrv_pkg::FU_HBLSU;
     req.rs1   = base;
     req.idx   = 4'(idx);
     req.gen   = 4'(req_gen);
-    req.vl    = 64'(VL_ELEMS);
+    req.vl    = 64'(vl);
     req.vtype = 64'h0000_0000_0000_0000;   // e64, whole register
     if (is_store) begin
-      // `vse64.v vs3,(rs1)` encodes vs3 in the vs2 field, so a store's data register is
-      // pr_src2. vs1 is deliberately something else.
-      req.pr_src2 = 8'(vreg);
+      // `vse64.v vs3,(rs1)` encodes vs3 in bits [11:7], the word's *destination* field, and
+      // bits [24:20] carry the store sub-opcode (sumop) rather than a register. The renamed
+      // mapping of vs3 therefore arrives on pr_acc, which is what the unit reads.
+      req.pr_acc  = 8'(vreg);
       req.pr_src1 = 8'(VREG_DECOY);
+      req.pr_src2 = 8'(VREG_DECOY);
     end else begin
       req.pr_dst  = 8'(vreg);             // vld writes vd
     end
@@ -405,11 +584,19 @@ module tb_hblsu_env #(
   // One operation end to end: drive, accept, complete, then prove the unit stays quiet
   // (exactly one completion per dispatch).
   task automatic run_op(input bit is_store, input logic [63:0] base, input int unsigned vreg,
-                        input int unsigned idx, output bit ok);
+                        input int unsigned idx, output bit ok,
+                        input int unsigned vl = VL_ELEMS);
     bit quiet, acc;
+    int unsigned c0, rb0, wb0, ra0, wa0, ba0;
     ok = 1'b0;
+    c0  = cyc;
+    rb0 = axi_r_beats;
+    wb0 = axi_w_beats;
+    ra0 = axi_ar_bursts;
+    wa0 = axi_aw_bursts;
+    ba0 = axi_b_resps;
     @(negedge clk_i);
-    drive_req(is_store, base, vreg, idx);
+    drive_req(is_store, base, vreg, idx, vl);
     wait_accept(acc);
     wait_done(idx, ok);
     ok = ok && acc;
@@ -422,6 +609,18 @@ module tb_hblsu_env #(
     if (is_store) n_stores = n_stores + 1;
     else          n_loads  = n_loads + 1;
     req_gen = req_gen + 1;
+    // Measured, not derived: cycles from the drive to the last quiet cycle, and the bus
+    // traffic the operation actually caused.
+    meas_cycles  = cyc - c0;
+    meas_rbeats  = axi_r_beats - rb0;
+    meas_wbeats  = axi_w_beats - wb0;
+    meas_rbursts = axi_ar_bursts - ra0;
+    meas_wbursts = axi_aw_bursts - wa0;
+    meas_bresps  = axi_b_resps - ba0;
+    $display("MEAS [lat%0d] %s vl=%0d base=%h cycles=%0d", LATENCY,
+             is_store ? "store" : "load ", vl, base, meas_cycles);
+    $display("MEAS [lat%0d]   beats r=%0d w=%0d, bursts r=%0d w=%0d, b=%0d", LATENCY,
+             meas_rbeats, meas_wbeats, meas_rbursts, meas_wbursts, meas_bresps);
   endtask
 
   // ---------------------------------------------------------------------------
@@ -498,13 +697,13 @@ module tb_hblsu_env #(
       end
   endtask
 
-  task automatic check_fill_hits(input string name);
+  task automatic check_fill_hits(input string name, input int unsigned exp_total = VL_ELEMS);
     int unsigned dups, total;
     hit_stats(dups, total);
-    if ((dups != 0) || (total != VL_ELEMS))
-      $display("FAIL [lat%0d] fill histogram: %0d duplicated elements, %0d fills total",
-               LATENCY, dups, total);
-    check(name, (dups == 0) && (total == VL_ELEMS));
+    if ((dups != 0) || (total != exp_total))
+      $display("FAIL [lat%0d] fill histogram: %0d duplicated elements, %0d fills of %0d",
+               LATENCY, dups, total, exp_total);
+    check(name, (dups == 0) && (total == exp_total));
   endtask
 
   // ---------------------------------------------------------------------------
@@ -524,7 +723,7 @@ module tb_hblsu_env #(
     n_loads    = 0;
 
     // The decoy vs1 register holds a pattern no expected value can match, so every store
-    // below also proves the data came from vs2 (pr_src2) and not from vs1.
+    // below also proves the data came from pr_acc and not from either source port.
     fill_vreg(VREG_DECOY, 64'hDEAD_DEAD_DEAD_0000, 64'd1);
 
     // ---- check 1/2: store 128 elements, read them back through the memory, load them
@@ -588,17 +787,28 @@ module tb_hblsu_env #(
     end
 
     // ---- check 5: the AXI shape the unit promised to use.
-    check("AXI AR bursts are INCR, 4 beats, 64 bytes per beat", axi_ar_bad == 0);
+    check("AXI AR bursts are INCR, this lane's beat count, 64 bytes per beat",
+          axi_ar_bad == 0);
     check("AXI R beats only while an AR is open, RLAST on the last beat", axi_r_bad == 0);
-    check("AXI AW bursts are INCR, 4 beats, 64 bytes per beat", axi_aw_bad == 0);
-    check("AXI W beats only while an AW is open, WLAST on beat 4, full strobes",
+    check("AXI AW bursts are INCR, this lane's beat count, 64 bytes per beat",
+          axi_aw_bad == 0);
+    check("AXI W beats only while an AW is open, WLAST on the last beat, exact strobes",
           axi_w_bad == 0);
     check("AXI B only for an AW whose beats have been accepted", axi_b_bad == 0);
+    // The geometry is now vl dependent, so it is checked against the traffic the accepted
+    // operations owe rather than against LANES * BEATS per operation. For every full-width
+    // operation the two are the same number.
+    $display("MEAS [lat%0d] totals: r_beats=%0d/%0d w_beats=%0d/%0d loads=%0d stores=%0d",
+             LATENCY, axi_r_beats, exp_r_beats, axi_w_beats, exp_w_beats, n_loads, n_stores);
     check("AXI beat counts match the lane x beat geometry",
-          (axi_r_beats == n_loads * LANES * BEATS) &&
-          (axi_w_beats == n_stores * LANES * BEATS) &&
-          (axi_ar_bursts == n_loads * LANES) && (axi_aw_bursts == n_stores * LANES) &&
-          (axi_b_resps == n_stores * LANES));
+          (axi_r_beats == exp_r_beats) && (axi_w_beats == exp_w_beats) &&
+          (axi_ar_bursts == exp_ar_bursts) && (axi_aw_bursts == exp_aw_bursts) &&
+          (axi_b_resps == exp_b_resps));
+
+    // ---- the vl-directed cases, at this memory latency too: a short burst has fewer
+    // beats to hide a stall behind, so latency 4 and latency 110 do not ask the same
+    // question of the unit.
+    vl_tail_test();
     run_done = 1'b1;
   endtask
 
@@ -622,9 +832,9 @@ module tb_hblsu_env #(
     end
   end
 
-  // The regression this would have caught: a store that drains pr_src1 instead of
-  // pr_src2 reads the wrong register, and since vs1 is not the producer's destination it
-  // usually drains an unwritten register and writes zeros.
+  // The regression this would have caught: a store that drains a source port instead of
+  // pr_acc reads the wrong register, and since neither source port carries the store's data
+  // register it drains an unwritten register and writes zeros.
   task automatic store_source_test();
     bit          ok, acc;
     int unsigned bad, checked;
@@ -639,7 +849,7 @@ module tb_hblsu_env #(
     req_gen  = req_gen + 1;
     n_stores = n_stores + 1;
     compare_mem(64'(SRC_BASE), 64'h0000_0000_0000_6000, 64'd9, bad, checked);
-    check("a store with vs1 != vs2 drains pr_src2 (vs2) and ignores vs1",
+    check("a store drains pr_acc (vs3) and ignores both source ports",
           ok && acc && (bad == 0) && (checked == 8 * VL_ELEMS));
   endtask
 
@@ -705,6 +915,189 @@ module tb_hblsu_env #(
           ok_load && (bad == 0) && (checked == VL_ELEMS));
     check("a load never touches the write channel, a store never the read channel",
           chan_violations == 0);
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // vl-directed cases. Every one of them is about the boundary between the elements an
+  // operation owns and the rest of the register, which is exactly what the unit used to
+  // ignore: it walked LANES*ELEMS elements whatever vl said.
+  //
+  // Beat arithmetic, for the record (LANES = 4, ELEMS = 32, EPB = 8, BEATS = 4):
+  //   vl = 128 -> every lane owns 32 elements: 16 beats in 4 bursts, per direction.
+  //   vl =  40 -> lane 0 owns 32 (4 beats), lane 1 owns 8 (1 beat), lanes 2 and 3 own
+  //               nothing: 5 beats in 2 bursts, per direction.
+  //   vl =  44 -> lane 1 owns 12 (2 beats, the last one half full): 6 beats in 2 bursts.
+  //   vl =   5 -> lane 0 owns 5 (1 beat): 1 beat in 1 burst.
+  //   vl =   0 -> no burst and no beat on either channel.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned SHORT_BASE = 32'h0000_7000;   // vl = 40 of 128
+  localparam int unsigned MID_BASE   = 32'h0000_9000;   // vl = 44, ends inside a beat
+  localparam int unsigned ZERO_BASE  = 32'h0000_B000;   // vl = 0
+  localparam int unsigned FULL_BASE  = 32'h0000_D000;   // vl = 128, the whole register
+
+  task automatic vl_tail_test();
+    bit ok;
+    int unsigned bad, checked, bad_lo, bad_hi;
+    int unsigned i;
+
+    // ---- short store: vl = 40 of 128. Lane 0 owns elements 0..31 (four complete beats),
+    // lane 1 owns 32..39 (one beat of its four) and lanes 2 and 3 own nothing at all, so
+    // the operation is 5 W beats in 2 AW bursts. The whole 1 KiB window is poisoned and
+    // snapshotted first, so the second check is a real before/after comparison of every
+    // byte at or past vl and not an assumption about what used to be there.
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(SHORT_BASE) + 64'(i), 8'hEE);
+    region_snapshot(64'(SHORT_BASE));
+    fill_vreg(VREG_A, 64'h0000_0000_0000_2000, 64'd3);
+    run_op(1'b1, 64'(SHORT_BASE), VREG_A, 8, ok, 40);
+    check("short store (vl=40) completes once and echoes idx/gen", ok);
+    compare_region(64'(SHORT_BASE), 40, 64'h0000_0000_0000_2000, 64'd3, bad_lo, bad_hi,
+                   checked);
+    check("short store (vl=40) wrote elements 0..39 byte-exact",
+          (bad_lo == 0) && (checked == REGION_BYTES));
+    check("short store (vl=40) left every byte at or past vl untouched", bad_hi == 0);
+    check("short store (vl=40) used 5 W beats in 2 AW bursts and 2 B responses",
+          (meas_wbeats == 5) && (meas_wbursts == 2) && (meas_bresps == 2));
+
+    // ---- short load: the destination is poisoned first, so the tail half of the compare
+    // proves the fill port never addressed an element at or past vl.
+    fill_vreg(VREG_B, 64'hA5A5_A5A5_0000_0000, 64'd1);
+    clear_hits();
+    run_op(1'b0, 64'(SHORT_BASE), VREG_B, 9, ok, 40);
+    check("short load (vl=40) completes once and echoes idx/gen", ok);
+    compare_vreg_range(VREG_B, 64'h0000_0000_0000_2000, 64'd3, 0, 40, bad, checked);
+    check("short load (vl=40) loaded elements 0..39", (bad == 0) && (checked == 40));
+    compare_vreg_range(VREG_B, 64'hA5A5_A5A5_0000_0000, 64'd1, 40, VL_ELEMS, bad, checked);
+    check("short load (vl=40) left the tail 40..127 undisturbed",
+          (bad == 0) && (checked == (VL_ELEMS - 40)));
+    check_fill_hits("short load (vl=40) filled 40 elements, each exactly once", 40);
+    check("short load (vl=40) read 5 R beats in 2 AR bursts",
+          (meas_rbeats == 5) && (meas_rbursts == 2));
+
+    // ---- mid-beat store: vl = 44. Lane 1 owns 12 elements, so its second beat carries
+    // only 4 and must be strobed for 32 of its 64 bytes. This is the case a burst-length
+    // fix alone gets wrong: the burst is right and the strobe is not.
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MID_BASE) + 64'(i), 8'hC3);
+    region_snapshot(64'(MID_BASE));
+    fill_vreg(VREG_A, 64'h0000_0000_0000_3000, 64'd5);
+    run_op(1'b1, 64'(MID_BASE), VREG_A, 10, ok, 44);
+    check("mid-beat store (vl=44) completes once and echoes idx/gen", ok);
+    compare_region(64'(MID_BASE), 44, 64'h0000_0000_0000_3000, 64'd5, bad_lo, bad_hi,
+                   checked);
+    check("mid-beat store (vl=44) wrote elements 0..43 byte-exact", bad_lo == 0);
+    check("mid-beat store (vl=44) strobed only the legal bytes of its last beat",
+          bad_hi == 0);
+    check("mid-beat store (vl=44) used 6 W beats in 2 AW bursts",
+          (meas_wbeats == 6) && (meas_wbursts == 2));
+
+    // ---- mid-beat load: 6 beats, but only 44 of the 48 elements they carry are legal.
+    fill_vreg(VREG_B, 64'h5A5A_5A5A_0000_0000, 64'd1);
+    clear_hits();
+    run_op(1'b0, 64'(MID_BASE), VREG_B, 11, ok, 44);
+    check("mid-beat load (vl=44) completes once and echoes idx/gen", ok);
+    compare_vreg_range(VREG_B, 64'h0000_0000_0000_3000, 64'd5, 0, 44, bad, checked);
+    check("mid-beat load (vl=44) loaded elements 0..43", (bad == 0) && (checked == 44));
+    compare_vreg_range(VREG_B, 64'h5A5A_5A5A_0000_0000, 64'd1, 44, VL_ELEMS, bad, checked);
+    check("mid-beat load (vl=44) left the tail 44..127 undisturbed", bad == 0);
+    check_fill_hits("mid-beat load (vl=44) filled 44 elements, each exactly once", 44);
+    check("mid-beat load (vl=44) read 6 R beats in 2 AR bursts",
+          (meas_rbeats == 6) && (meas_rbursts == 2));
+
+    // ---- vl = 0. RVV requires no memory traffic at all, and the operation still has to
+    // complete: an issue queue stuck behind a zero-length operation is the real bug.
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(ZERO_BASE) + 64'(i), 8'h3C);
+    fill_vreg(VREG_B, 64'h1234_5678_9ABC_DEF0, 64'd1);
+    run_op(1'b0, 64'(ZERO_BASE), VREG_B, 12, ok, 0);
+    check("vl=0 load completes with no AR and no R beat",
+          ok && (meas_rbeats == 0) && (meas_rbursts == 0));
+    compare_vreg(VREG_B, 64'h1234_5678_9ABC_DEF0, 64'd1, bad, checked);
+    check("vl=0 load leaves the destination register untouched", bad == 0);
+
+    region_snapshot(64'(ZERO_BASE));
+    fill_vreg(VREG_A, 64'h0000_0000_0000_5000, 64'd9);
+    run_op(1'b1, 64'(ZERO_BASE), VREG_A, 13, ok, 0);
+    check("vl=0 store completes with no AW, no W, no B",
+          ok && (meas_wbeats == 0) && (meas_wbursts == 0) && (meas_bresps == 0));
+    compare_region(64'(ZERO_BASE), 0, 64'h0, 64'd0, bad_lo, bad_hi, checked);
+    check("vl=0 store leaves memory untouched (1 KiB before/after)",
+          (bad_lo == 0) && (bad_hi == 0));
+
+    // ---- full width, vl = 128: the shape the unit always produced, so this is the
+    // regression half. 16 beats in 4 bursts per direction and 128 fills.
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(FULL_BASE) + 64'(i), 8'h00);
+    fill_vreg(VREG_A, 64'h0000_0000_0000_4000, 64'd7);
+    clear_hits();
+    run_op(1'b1, 64'(FULL_BASE), VREG_A, 14, ok, VL_ELEMS);
+    compare_mem(64'(FULL_BASE), 64'h0000_0000_0000_4000, 64'd7, bad, checked);
+    check("full-width store (vl=128) byte-exact and still 16 W beats in 4 AW bursts",
+          ok && (bad == 0) && (meas_wbeats == 16) && (meas_wbursts == 4));
+    fill_vreg(VREG_B, 64'h0F0F_0F0F_0000_0000, 64'd1);
+    clear_hits();
+    run_op(1'b0, 64'(FULL_BASE), VREG_B, 15, ok, VL_ELEMS);
+    compare_vreg(VREG_B, 64'h0000_0000_0000_4000, 64'd7, bad, checked);
+    check_fill_hits("full-width load (vl=128) filled every element exactly once");
+    check("full-width load (vl=128) matches every element, 16 R beats in 4 AR bursts",
+          ok && (bad == 0) && (checked == VL_ELEMS) && (meas_rbeats == 16) &&
+          (meas_rbursts == 4));
+
+    // The monitor counters were last asserted before any short operation ran, so they are
+    // asserted again here: the burst length, the WLAST position and the strobe of every
+    // short operation above are then covered by a check and not merely counted, and the
+    // accumulated traffic is compared against what every accepted vl owes.
+    check("AXI shape held for every short operation: length, WLAST, strobes, B",
+          (axi_ar_bad == 0) && (axi_aw_bad == 0) && (axi_r_bad == 0) &&
+          (axi_w_bad == 0) && (axi_b_bad == 0));
+    check("AXI traffic matches the vl-derived budget over every operation",
+          (axi_r_beats == exp_r_beats) && (axi_w_beats == exp_w_beats) &&
+          (axi_ar_bursts == exp_ar_bursts) && (axi_aw_bursts == exp_aw_bursts) &&
+          (axi_b_resps == exp_b_resps));
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Address arithmetic across a 4 KiB boundary. The unit computes base + lane*LANE_BYTES
+  // once per burst and never adds a per-element address, so the only way a page boundary
+  // can break it is a carry out of the low address bits or an address that aliases inside
+  // the memory model. With base = 0xEF00 the second lane's window starts exactly at 0xF000
+  // and the fourth ends at 0xF2FF, so a creeping low-bit carry shows up as a data
+  // mismatch. Run on one environment only: it is an address question, not a timing one.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned EDGE_BASE = 32'h0000_EF00;   // lanes at 0xEF00 .. 0xF2FF
+  localparam int unsigned TINY_BASE = 32'h0000_6900;   // vl = 5, one beat
+
+  task automatic vl_edge_test();
+    bit ok;
+    int unsigned bad, checked, bad_lo, bad_hi;
+    int unsigned i;
+
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(EDGE_BASE) + 64'(i), 8'h77);
+    fill_vreg(VREG_A, 64'h0000_0000_0000_6000, 64'd11);
+    run_op(1'b1, 64'(EDGE_BASE), VREG_A, 16, ok, VL_ELEMS);
+    compare_mem(64'(EDGE_BASE), 64'h0000_0000_0000_6000, 64'd11, bad, checked);
+    check("store across a 4 KiB boundary is byte-exact, lane 1 at the boundary",
+          ok && (bad == 0) && (checked == REGION_BYTES));
+
+    fill_vreg(VREG_B, 64'h7777_7777_0000_0000, 64'd1);
+    run_op(1'b0, 64'(EDGE_BASE), VREG_B, 17, ok, VL_ELEMS);
+    compare_vreg(VREG_B, 64'h0000_0000_0000_6000, 64'd11, bad, checked);
+    check("load across a 4 KiB boundary matches every element",
+          ok && (bad == 0) && (checked == VL_ELEMS));
+
+    // The same boundary with a burst that both straddles it and stops inside a lane.
+    fill_vreg(VREG_C, 64'h9C9C_9C9C_0000_0000, 64'd1);
+    clear_hits();
+    run_op(1'b0, 64'(EDGE_BASE), VREG_C, 18, ok, 40);
+    compare_vreg_range(VREG_C, 64'h0000_0000_0000_6000, 64'd11, 0, 40, bad, checked);
+    check("vl=40 load across a 4 KiB boundary matches 0..39 in 5 beats",
+          ok && (bad == 0) && (checked == 40) && (meas_rbeats == 5));
+
+    // vl = 5: one lane, one beat, one burst, the smallest operation that touches memory.
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(TINY_BASE) + 64'(i), 8'h99);
+    region_snapshot(64'(TINY_BASE));
+    fill_vreg(VREG_A, 64'h0000_0000_0000_7000, 64'd13);
+    run_op(1'b1, 64'(TINY_BASE), VREG_A, 19, ok, 5);
+    compare_region(64'(TINY_BASE), 5, 64'h0000_0000_0000_7000, 64'd13, bad_lo, bad_hi,
+                   checked);
+    check("vl=5 store writes exactly 5 elements in one 1-beat burst",
+          ok && (bad_lo == 0) && (bad_hi == 0) && (meas_wbeats == 1) && (meas_wbursts == 1));
   endtask
 
 endmodule
@@ -827,10 +1220,22 @@ module tb_sxrv_hblsu;
     end
   endtask
 
-  // One write burst: AW, `beats` W beats of the same payload, then B.
+  // The byte lanes an address selects on this bus. A bus lane is a fixed address offset
+  // inside the aligned bus-width window, so a master strobes the lanes of its own address
+  // and not lane 0: this is the AXI4 narrow-transfer rule, and a driver that ignores it
+  // writes the wrong bytes into a spec-faithful slave.
+  function automatic int unsigned narrow_lane(input int unsigned addr);
+    return (addr >> 3) & (SW_BYTES / 8 - 1);
+  endfunction
+
+  // One write burst: AW, `beats` W beats, then B. `strb` is the strobe pattern of one
+  // element and is rotated onto the byte lane each beat's address selects, which is the
+  // identity for a burst aligned to the bus width. `beat_step` is added to the payload per
+  // beat so that the beats of a narrow burst carry different data and a read that takes
+  // the wrong lane cannot pass.
   task automatic axi_wr(input int unsigned addr, input logic [2:0] size,
                         input int unsigned beats, input logic [SW_BYTES-1:0] strb,
-                        input logic [511:0] data);
+                        input logic [511:0] data, input logic [511:0] beat_step = '0);
     @(negedge clk);
     s_awid    = 4'd0;
     s_awaddr  = 32'(addr);
@@ -842,8 +1247,11 @@ module tb_sxrv_hblsu;
     @(negedge clk);
     s_awvalid = 1'b0;
     for (int unsigned b = 0; b < beats; b++) begin
-      s_wdata  = data;
-      s_wstrb  = strb;
+      int unsigned stride, beat_addr;
+      stride    = (size >= 3'd6) ? SW_BYTES : (32'(1) << size);
+      beat_addr = addr + b * stride;
+      s_wdata  = data + 512'(b) * beat_step;
+      s_wstrb  = strb << (8 * narrow_lane(beat_addr));
       s_wlast  = (b == beats - 1);
       s_wvalid = 1'b1;
       while (!s_wready) @(negedge clk);
@@ -902,18 +1310,21 @@ module tb_sxrv_hblsu;
         bad = bad + 1;
     smoke_check("read-back after a partial write matches the stored bytes", bad == 0);
 
-    // Narrow burst: AXSIZE 3 is 8 bytes per beat, so two beats must land at +0 and +8,
-    // not at +0 and +64.
-    axi_wr(32'h0000_0100, 3'd3, 2, 64'h0000_0000_0000_00FF, {64{8'h3C}});
+    // Narrow burst: AXSIZE 3 is 8 bytes per beat, so two beats must land at +0 and +8, not
+    // at +0 and +64, and each beat's eight bytes must move on the byte lane its own
+    // address selects - lane 0 for 0x100, lane 1 for 0x108. The payload differs per beat
+    // (0x3C then 0x3D) so that a read which took lane 0 for every beat would answer 0x3C
+    // on the second beat and be caught.
+    axi_wr(32'h0000_0100, 3'd3, 2, 64'h0000_0000_0000_00FF, {64{8'h3C}}, {64{8'h01}});
     axi_rd(32'h0000_0100, 3'd3, 2);
     bad = 0;
-    for (int unsigned i = 0; i < 8; i++) begin
-      if (rd_cap[0][i*8 +: 8] !== 8'h3C) bad = bad + 1;
-      if (rd_cap[1][i*8 +: 8] !== 8'h3C) bad = bad + 1;
-    end
+    for (int unsigned beat = 0; beat < 2; beat++)
+      for (int unsigned i = 0; i < 8; i++)
+        if (rd_cap[beat][(8 * beat + i) * 8 +: 8] !== 8'(8'h3C + beat)) bad = bad + 1;
     smoke_peek(32'h0000_0108, b);
-    if (b !== 8'h3C) bad = bad + 1;
-    smoke_check("a burst narrower than the bus advances by AXSIZE bytes", bad == 0);
+    if (b !== 8'h3D) bad = bad + 1;
+    smoke_check("a narrow burst advances by AXSIZE bytes and rotates its byte lanes",
+                bad == 0);
 
     // Preload port: a byte written through tb_* on a clock edge is what the bus reads
     // back, and what the inspection port reports.
@@ -941,6 +1352,7 @@ module tb_sxrv_hblsu;
     // they run in a handful of cycles each.
     i_env4.dual_channel_test();
     i_env4.store_source_test();
+    i_env4.vl_edge_test();
 
     axi_ram_direct_test();
 

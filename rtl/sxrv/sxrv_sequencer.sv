@@ -127,7 +127,14 @@ module sxrv_sequencer #(
   assign lookup_arch[0] = dec.vs1;
   assign lookup_arch[1] = dec.vs2;
   assign lookup_arch[2] = dec.vd;
-  assign alloc_req      = issue_valid_i && dec.valid && dec.writes_vreg && !flush_all;
+  // A physical register is consumed only when the instruction is *enqueued*. Gating this
+  // with issue_valid alone leaks one register per cycle whenever the VIQ is full and the
+  // upstream keeps issue_valid high - the leak is invisible until the free list empties and
+  // every later instruction stalls in issue_ready. accept_fire is the only event that both
+  // pushes the entry and remaps the architectural name, so it is the only event that may
+  // change the free bitmap.
+  assign alloc_req      = issue_valid_i && dec.valid && dec.writes_vreg && !flush_all &&
+                          push_ready;
 
   sxrv_rat #(
       .ARCH (sxrv_pkg::ARCH_VREGS),
@@ -143,11 +150,19 @@ module sxrv_sequencer #(
       .remap_valid_i (accept_fire && dec.writes_vreg),
       .remap_arch_i  (dec.vd),
       .remap_pr_i    (alloc_pr),
-      .commit_valid_i(retire_fire && retire_entry.writes_vreg),
+      // A faulted instruction retires without committing anything: its mapping never
+      // reaches the architectural map, the register it allocated goes straight back to the
+      // free list, and the map it overwrote is restored. Committing a faulted op would make
+      // the architectural name point at a register no unit will ever write - every later
+      // read of that name then returns whatever the register happened to contain.
+      .commit_valid_i(retire_fire && retire_entry.writes_vreg && !retire_fault),
       .commit_arch_i (retire_entry.vd_arch),
       .commit_pr_i   (retire_entry.pr_dst),
       .free_valid_i  (retire_fire && retire_entry.writes_vreg),
-      .free_pr_i     (retire_entry.pr_old),
+      .free_pr_i     (retire_fault ? retire_entry.pr_dst : retire_entry.pr_old),
+      .rollback_valid_i(retire_fire && retire_entry.writes_vreg && retire_fault),
+      .rollback_arch_i (retire_entry.vd_arch),
+      .rollback_pr_i   (retire_entry.pr_old),
       .lookup_arch_i (lookup_arch),
       .lookup_pr_o   (lookup_pr),
       .free_count_o  (free_pr_o)
@@ -185,10 +200,19 @@ module sxrv_sequencer #(
     entry_in.wb           = dec.wb;
     entry_in.rd           = dec.rd;
     entry_in.writes_vreg  = dec.writes_vreg;
-    // Read-modify-write forms read vd as a third source. Phase 1 has exactly one of them,
-    // the fused multiply-add, and the lane decoder is the single place that decides.
-    entry_in.reads_vd     = (sxrv_pkg::sxrv_lane_decode(issue_instr_i) == sxrv_pkg::LOP_FFMA);
-    entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V);
+    // vd is a source, not just a destination, in two cases: a read-modify-write operation
+    // (the fused multiply-add), and *any* operation writing a vector register under
+    // vta = 0, because the lane merges the tail of the operation from the old vd. The
+    // second case is the one that used to be missing: a short vadd could dispatch while the
+    // load that owns the tail of its destination was still in flight, and the merge then
+    // read a register that had not been written yet. vta is bit 6 of vtype (vma is 7).
+    entry_in.reads_vd     = sxrv_pkg::sxrv_reads_vd(issue_instr_i, vtype_i[6], dec);
+    // vsetvl retires here too: it has no unit to dispatch to, and until the vector CSR file
+    // exists the only honest behaviour is to accept it, retire it in order and leave vl/vtype
+    // alone. That lets a standard RVV binary run up to the point where it truly needs a CSR,
+    // instead of dying at the first vsetvli with an illegal instruction.
+    entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V) ||
+                            (dec.op == sxrv_pkg::OP_VSETVL);
     entry_in.is_dmawait   = (dec.op == sxrv_pkg::OP_DMA_WAIT);
     entry_in.dma_tag      = dec.dma_tag;
     entry_in.rs1          = issue_rs1_i;

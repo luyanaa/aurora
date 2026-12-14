@@ -126,19 +126,44 @@ module tb_sxrv_sequencer;
                          (disp_valid[1] && (disp_req[1].fu == fu_e'(f)));
     assign fu_req[f]   = (disp_valid[0] && (disp_req[0].fu == fu_e'(f))) ? disp_req[0] : disp_req[1];
 
-    sxrv_fu_stub #(
-        .LAT  (LAT),
-        .FU_ID(8'(f))
-    ) i_fu (
-        .clk_i        (clk),
-        .rst_ni       (rst_n),
-        .hold_i       (fu_hold[f]),
-        .valid_i      (fu_valid[f]),
-        .ready_o      (fu_ready[f]),
-        .req_i        (fu_req[f]),
-        .done_valid_o (done_valid[f]),
-        .done_o       (done[f])
-    );
+    if (f == int'(sxrv_pkg::FU_MXU)) begin : gen_mxu
+      // The real null unit, not a stub: Phase 2 has no MXU, so vmmacc must reach a unit
+      // that raises a precise fault. T12 in this testbench is the retirement test that
+      // depends on it, and a stub that completes normally would test nothing.
+      logic null_ready, null_done_valid;
+      sxrv_pkg::done_t null_done;
+      logic [31:0] null_perf;
+
+      assign fu_ready[f] = null_ready && !fu_hold[f];
+
+      sxrv_fu_null i_fu (
+          .clk_i        (clk),
+          .rst_ni       (rst_n),
+          .flush_i      (1'b0),
+          .disp_valid_i (fu_valid[f]),
+          .disp_ready_o (null_ready),
+          .disp_req_i   (fu_req[f]),
+          .done_valid_o (null_done_valid),
+          .done_o       (null_done),
+          .perf_done_o  (null_perf)
+      );
+      assign done_valid[f] = null_done_valid;
+      assign done[f]       = null_done;
+    end else begin : gen_stub
+      sxrv_fu_stub #(
+          .LAT  (LAT),
+          .FU_ID(8'(f))
+      ) i_fu (
+          .clk_i        (clk),
+          .rst_ni       (rst_n),
+          .hold_i       (fu_hold[f]),
+          .valid_i      (fu_valid[f]),
+          .ready_o      (fu_ready[f]),
+          .req_i        (fu_req[f]),
+          .done_valid_o (done_valid[f]),
+          .done_o       (done[f])
+      );
+    end
   end
 
   always_comb begin
@@ -150,6 +175,19 @@ module tb_sxrv_sequencer;
   // Monitors
   // ---------------------------------------------------------------------------
   int unsigned dispatch_time [256];
+  logic [7:0]  leak_base;
+  logic [7:0]  arch_base;
+  bit          saw_fault;
+  logic [7:0] fault_id_seen;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      saw_fault     <= 1'b0;
+      fault_id_seen <= '0;
+    end else if (fault_valid) begin
+      saw_fault     <= 1'b1;
+      fault_id_seen <= 8'(fault_id);
+    end
+  end
   bit          saw_result_71;
   bit          saw_barrier;
   bit          saw_dual;
@@ -198,7 +236,14 @@ module tb_sxrv_sequencer;
   endtask
 
   task automatic issue(input logic [31:0] instr, input logic [ID_W-1:0] id);
-    while (!issue_ready) @(negedge clk);
+    int unsigned guard = 0;
+    while (!issue_ready && (guard < 20000)) begin
+      @(negedge clk);
+      guard++;
+    end
+    if (guard >= 20000)
+      $display("  issue: id=%0d never became ready (count=%0d empty=%0b free=%0d barrier=%0b seq=%0d)",
+               id, count, empty, free_pr, barrier, dut.seq_cnt);
     issue_valid = 1'b1;
     issue_instr = instr;
     issue_id    = id;
@@ -207,26 +252,188 @@ module tb_sxrv_sequencer;
     issue_valid = 1'b0;
   endtask
 
-  // Encoders for the provisional opcode map (v0)
+  // Encoders for the standard map (see sxrv_pkg; report 15 §15.3 for the table).
+  // Generic vector load/store word, so a test can spell out the field it is exercising:
+  // {nf, mew, mop[1:0], vm, rs2/lumop, rs1, width, vd/vs3, opcode}.
+  function automatic logic [31:0] enc_ls(input logic [6:0] opc, input logic [2:0] nf,
+                                         input logic mew, input logic [1:0] mop,
+                                         input logic vm, input logic [4:0] field20,
+                                         input logic [4:0] rs1, input logic [2:0] width,
+                                         input logic [4:0] reg7);
+    return {nf, mew, mop, vm, field20, rs1, width, reg7, opc};
+  endfunction
+  // Generic OP-V word: {funct6, vm, vs2, vs1, funct3, vd, opcode}.
+  function automatic logic [31:0] enc_vfull(input logic [2:0] f3, input logic [5:0] f6,
+                                            input logic vm, input logic [4:0] vd,
+                                            input logic [4:0] vs1, input logic [4:0] vs2);
+    return {f6, vm, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+  // OP-V arithmetic, .vv and unmasked: funct3 = OPIVV is the format, funct6 the
+  // operation. A vadd whose funct3 were 111 would be a vsetvli, which is exactly the
+  // collision this map removes.
   function automatic logic [31:0] enc_opv(input logic [5:0] f6, input logic [4:0] vd,
                                           input logic [4:0] vs1, input logic [4:0] vs2);
-    return {f6, 1'b1, vs2, vs1, 3'b111, vd, 7'b1010111};
+    return enc_vfull(sxrv_pkg::F3_OPIVV, f6, 1'b1, vd, vs1, vs2);
   endfunction
+  // vle64.v vd, (rs1): nf = 0, mew = 0, mop = 00, vm = 1, lumop = 00000, width = 111.
   function automatic logic [31:0] enc_load(input logic [4:0] vd, input logic [4:0] rs1);
-    return {6'h00, 1'b1, 5'b0, rs1, 3'b111, vd, 7'b0000111};
+    return enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1,
+                  sxrv_pkg::LUMOP_NORMAL, rs1, sxrv_pkg::WIDTH_64, vd);
   endfunction
-  function automatic logic [31:0] enc_store(input logic [4:0] vs2, input logic [4:0] rs1);
-    return {6'h00, 1'b1, vs2, rs1, 3'b111, 5'b0, 7'b0100111};
+  // vse64.v vs3, (rs1): the data register is vs3, which is bits [11:7]; bits [24:20] are
+  // the store sub-opcode (sumop), not a register.
+  function automatic logic [31:0] enc_store(input logic [4:0] vs3, input logic [4:0] rs1);
+    return enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1,
+                  sxrv_pkg::LUMOP_NORMAL, rs1, sxrv_pkg::WIDTH_64, vs3);
   endfunction
+  // dma.2d: custom-1, funct3 = 001.
   function automatic logic [31:0] enc_dma(input logic [4:0] rd);
-    return {6'h00, 1'b1, 5'b0, 5'b0, 3'b000, rd, 7'b0001011};
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 5'b0, sxrv_pkg::C1_DMA2D, rd,
+            sxrv_pkg::OPC_CUSTOM1};
   endfunction
+  // dma.wait(tag): custom-1, funct3 = 010, tag in inst[17:15].
   function automatic logic [31:0] enc_dmawait(input logic [2:0] tag, input logic [4:0] rd);
-    return {6'h3F, 1'b1, 5'b0, 2'b00, tag, 3'b111, rd, 7'b1010111};
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 2'b00, tag, sxrv_pkg::C1_DMA_WAIT, rd,
+            sxrv_pkg::OPC_CUSTOM1};
   endfunction
+  // fence.v: custom-0, funct3 = 111; no operands.
+  // vmmacc.k32: custom-1 funct3 = 000 with k in [19:15]. Phase 2 has no MXU, so this is the
+  // faulting operation the retirement tests use.
+  function automatic logic [31:0] enc_vmmacc(input logic [4:0] vd, input logic [5:0] k);
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, k[4:0], sxrv_pkg::C1_VMMACC, vd,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
   function automatic logic [31:0] enc_fence();
-    return {6'h3E, 1'b1, 5'b0, 5'b0, 3'b111, 5'b0, 7'b1010111};
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 5'b0, sxrv_pkg::C0_FENCE_V, 5'b0,
+            sxrv_pkg::OPC_CUSTOM0};
   endfunction
+
+  // ---------------------------------------------------------------------------
+  // Decode table
+  // ---------------------------------------------------------------------------
+  // The decode is a pure function, so the whole map can be checked here without any
+  // simulation state and without the risk of a hang. This is the guard against the
+  // defect class the v1 map exists to fix: an instruction that decodes to an operation
+  // nobody meant it to.
+  task automatic decode_table();
+    decoded_t d;
+    logic [31:0] w;
+    begin
+      // ------------------------------------------------------------ vector memory
+      w = enc_load(5'd1, 5'd2);
+      d = sxrv_decode(w);
+      check("T0 vle64.v -> OP_VLD on the HBLSU",
+            d.valid && (d.op == OP_VLD) && (d.fu == FU_HBLSU) && d.writes_vreg && (d.vd == 5'd1));
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_STRIDED,
+                             1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
+      check("T0 vlse64.v -> OP_VLD on the HBLSU, stride in rs2",
+            d.valid && (d.op == OP_VLD) && (d.fu == FU_HBLSU) && (d.vs2 == 5'd3));
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_INDEXED,
+                             1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
+      check("T0 vluxei64.v -> OP_VGATHER on the HOLSU",
+            d.valid && (d.op == OP_VGATHER) && (d.fu == FU_HOLSU) && (d.vs2 == 5'd3));
+      d = sxrv_decode(enc_store(5'd4, 5'd2));
+      check("T0 vse64.v -> OP_VST on the HBLSU with the data register in vs3",
+            d.valid && (d.op == OP_VST) && (d.fu == FU_HBLSU) && (d.vd == 5'd4) &&
+            !d.writes_vreg);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_INDEXED,
+                             1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
+      check("T0 vsuxei64.v -> OP_VSCATTER on the HOLSU",
+            d.valid && (d.op == OP_VSCATTER) && (d.fu == FU_HOLSU));
+      check("T0 sxrv_is_mem(OP_VSCATTER)", sxrv_is_mem(OP_VSCATTER));
+      // The forms no unit would reject must not decode.
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_ORDERED,
+                             1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
+      check("T0 indexed-ordered load is not decoded", !d.valid);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b001, 1'b0, sxrv_pkg::MOP_UNIT,
+                             1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
+      check("T0 segment load (nf != 0) is not decoded", !d.valid);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b1, sxrv_pkg::MOP_UNIT,
+                             1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
+      check("T0 mew = 1 is not decoded", !d.valid);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
+                             1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_32, 5'd1));
+      check("T0 32-bit width is not decoded", !d.valid);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
+                             1'b1, 5'b01000, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
+      check("T0 whole-register load (lumop != 0) is not decoded", !d.valid);
+
+      // ------------------------------------------------------------ OP-V arithmetic
+      d = sxrv_decode(enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3));
+      check("T0 vadd.vv -> OP_VALU on the VFU", d.valid && (d.op == OP_VALU) && (d.fu == FU_VFU));
+      d = sxrv_decode(enc_vfull(sxrv_pkg::F3_OPMVV, sxrv_pkg::F6_VMUL, 1'b1, 5'd1, 5'd2, 5'd3));
+      check("T0 vmul.vv (OPMVV) -> OP_VALU and LOP_MUL",
+            d.valid && (d.op == OP_VALU) &&
+            (sxrv_lane_decode(enc_vfull(sxrv_pkg::F3_OPMVV, sxrv_pkg::F6_VMUL, 1'b1,
+                                        5'd1, 5'd2, 5'd3)) == LOP_MUL));
+      w = enc_vfull(sxrv_pkg::F3_OPFVV, sxrv_pkg::F6_VFADD, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vfadd.vv and vadd.vv share funct6 and differ in funct3",
+            (sxrv_decode(w).op == OP_VALU) && (sxrv_lane_decode(w) == LOP_FADD) &&
+            (sxrv_lane_decode(enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3)) == LOP_ADD));
+      // legal RVV that the datapath does not implement: valid, unit faults
+      w = enc_vfull(sxrv_pkg::F3_OPFVV, sxrv_pkg::F6_VFDIV, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vfdiv.vv decodes as legal and has no datapath",
+            sxrv_decode(w).valid && (sxrv_decode(w).op == OP_VALU) &&
+            (sxrv_lane_decode(w) == LOP_NONE));
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 1'b0, 5'd1, 5'd2, 5'd3);
+      check("T0 masked vadd decodes as legal and has no datapath",
+            sxrv_decode(w).valid && (sxrv_lane_decode(w) == LOP_NONE));
+      w = enc_vfull(sxrv_pkg::F3_OPIVX, sxrv_pkg::F6_VADD, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vadd.vx decodes as legal and has no datapath",
+            sxrv_decode(w).valid && (sxrv_lane_decode(w) == LOP_NONE));
+
+      // ------------------------------------------------------------ configuration
+      // vsetvli x1, x2, e64, m1, tu, mu  = 0x018170d7 (assembler-verified)
+      // vsetivli x1, 4, e64, m1, tu, mu  = 0xc18270d7
+      // vsetvl x1, x2, x3                = 0x803170d7
+      check("T0 vsetvli -> OP_VSETVL, no vector write",
+            sxrv_decode(32'h018170d7).valid && (sxrv_decode(32'h018170d7).op == OP_VSETVL) &&
+            !sxrv_decode(32'h018170d7).writes_vreg && !sxrv_decode(32'h018170d7).wb);
+      check("T0 vsetivli -> OP_VSETVL, no vector write",
+            sxrv_decode(32'hc18270d7).valid && (sxrv_decode(32'hc18270d7).op == OP_VSETVL) &&
+            !sxrv_decode(32'hc18270d7).writes_vreg);
+      check("T0 vsetvl -> OP_VSETVL, no vector write",
+            sxrv_decode(32'h803170d7).valid && (sxrv_decode(32'h803170d7).op == OP_VSETVL) &&
+            !sxrv_decode(32'h803170d7).writes_vreg);
+      // 1011 in bits [31:30] is not a configuration instruction and is not RVV at all.
+      check("T0 funct3 = 111 with bits [31:30] = 10 is not decoded",
+            !sxrv_decode(32'hA03170d7).valid);
+
+      // ------------------------------------------------------------ custom spaces
+      check("T0 vrec.vv -> OP_VREC",
+            sxrv_decode({sxrv_pkg::F6_VREC_VV, 1'b1, 5'd2, 5'd1, sxrv_pkg::C0_VREC, 5'd0,
+                         sxrv_pkg::OPC_CUSTOM0}).op == OP_VREC);
+      check("T0 vscan -> OP_VSCAN",
+            sxrv_decode({sxrv_pkg::F6_CUSTOM, 1'b1, 5'd2, 5'd1, sxrv_pkg::C0_VSCAN, 5'd0,
+                         sxrv_pkg::OPC_CUSTOM0}).op == OP_VSCAN);
+      d = sxrv_decode({sxrv_pkg::F6_CUSTOM, 1'b0, 5'd0, 2'b00, 3'd5, sxrv_pkg::C1_DMA_WAIT,
+                       5'd7, sxrv_pkg::OPC_CUSTOM1});
+      check("T0 dma.wait(tag = 5) -> OP_DMA_WAIT with the tag decoded",
+            d.valid && (d.op == OP_DMA_WAIT) && (d.dma_tag == 3'd5) && d.wb);
+      check("T0 fence.v -> OP_FENCE_V",
+            sxrv_decode(enc_fence()).valid && (sxrv_decode(enc_fence()).op == OP_FENCE_V));
+      check("T0 dma.2d -> OP_DMA2D on the DMA unit",
+            sxrv_decode(enc_dma(5'd0)).valid && (sxrv_decode(enc_dma(5'd0)).op == OP_DMA2D) &&
+            (sxrv_decode(enc_dma(5'd0)).fu == FU_DMA));
+      d = sxrv_decode({sxrv_pkg::F6_CUSTOM, 1'b0, 5'd0, 5'd0, sxrv_pkg::C1_VRGACC, 5'd0,
+                       sxrv_pkg::OPC_CUSTOM1});
+      check("T0 vrgather.acc -> OP_VGATHER on the HOLSU without a vector write",
+            d.valid && (d.op == OP_VGATHER) && (d.fu == FU_HOLSU) && !d.writes_vreg);
+      check("T0 an all-zero word is not a vector instruction", !sxrv_decode(32'h0).valid);
+
+      // ------------------------------------------------------------ reads_vd
+      w = enc_vfull(sxrv_pkg::F3_OPFVV, sxrv_pkg::F6_VFMACC, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vfmacc reads vd under either tail policy",
+            sxrv_reads_vd(w, 1'b0) && sxrv_reads_vd(w, 1'b1));
+      w = enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3);
+      check("T0 vadd reads vd only when the tail is undisturbed (vta = 0)",
+            sxrv_reads_vd(w, 1'b0) && !sxrv_reads_vd(w, 1'b1));
+      check("T0 a store reads the register in its vs3 field", sxrv_reads_vd(enc_store(5'd4, 5'd2), 1'b0));
+      check("T0 a load does not read vd when the tail is agnostic",
+            !sxrv_reads_vd(enc_load(5'd1, 5'd2), 1'b1));
+    end
+  endtask
 
   logic [31:0] INSTR_VALU [0:7];
   logic [31:0] INSTR_VLD  [0:7];
@@ -256,6 +463,9 @@ module tb_sxrv_sequencer;
     check("T1 empty after reset", empty && (count == 0));
     check("T1 free list holds PHYS-ARCH registers",
           free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
+    // T0 first: the decode table needs no simulation state, so a namespace regression is
+    // reported before any queue behaviour can mask it.
+    decode_table();
 
     // ------------------------------------------------------------------ T2 one op
     issue(INSTR_VALU[0], 8'd1);
@@ -377,6 +587,71 @@ module tb_sxrv_sequencer;
     check("T10 drained", empty);
     check("T10 free list intact at the end",
           free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
+
+    // ------------------------------------------------- T11 M0: no leak under stall
+    // The VIQ is filled with a unit held, so push_ready goes low while issue_valid stays
+    // high for many cycles. Before the fix this burned one physical register per cycle
+    // with nothing enqueued, and the symptom only appeared once the free list emptied.
+    fu_hold = '1;
+    for (int unsigned i = 0; i < 40; i++) begin
+      @(negedge clk);
+      issue_valid = 1'b1;
+      issue_instr = INSTR_VALU[i % 8];
+      issue_id    = 8'(110 + i);
+      if (!issue_ready) begin
+        @(negedge clk);
+        i = 40;   // one cycle of a held request while the queue is full is the whole test
+      end
+    end
+    check("T11 the VIQ is full and the queue refuses", (count == 5'(sxrv_pkg::VIQ_DEPTH)));
+    leak_base = free_pr;
+    repeat (16) @(negedge clk);   // issue_valid stays high on purpose
+    check("T11 a stalled issue_valid consumes no physical register", free_pr == leak_base);
+    check("T11 no entry was accepted while full", (count == 5'(sxrv_pkg::VIQ_DEPTH)));
+    issue_valid = 1'b0;
+    fu_hold = '0;
+    wait_cycles(400);
+    check("T11 the queue drains and every register comes back",
+          empty && (free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS)));
+
+    // ------------------------------------------- T12 M0: a fault must not commit a map
+    // vmmacc has no unit in Phase 2, so it faults. The architectural map of its vd must be
+    // unchanged afterwards, the speculative map must agree with it again, and the register
+    // it allocated must be back in the free list.
+    arch_base = dut.i_rat.arch[5];
+    issue(enc_vmmacc(5'd5, 6'd32), 8'd150);
+    wait_cycles(40);
+    check("T12 the faulting operation retired", empty);
+    check("T12 a fault was raised", saw_fault);
+    check("T12 the fault carries its own transaction id", fault_id_seen == 8'd150);
+    check("T12 the free list is whole again",
+          free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
+    check("T12 the faulted vd did not commit a new mapping", dut.i_rat.arch[5] == arch_base);
+    check("T12 the speculative map was rolled back", dut.i_rat.spec[5] == arch_base);
+
+    // ------------------------------------ T13 M0: the barrier across a sequence wrap
+    // The queue's sequence number is 6 bits, so a plain ">" compares 3 after 61 as older.
+    // Ten rounds of eight accepted instructions push the counter past the wrap before the
+    // barrier goes in.
+    // One instruction at a time with its own drain: 72 accepts carry the 6-bit sequence
+    // counter past 63 and into its second half, which is what the barrier has to survive.
+    for (int unsigned r = 0; r < 9; r++) begin
+      for (int unsigned i = 0; i < 8; i++) begin
+        issue(INSTR_VALU[i], 8'(i));
+        wait_cycles(20);
+      end
+    end
+    check("T13 the wrap rounds drained", empty);
+    fu_hold[0] = 1'b1;                    // hold the VFU so the fence has to wait
+    issue(INSTR_VALU[3], 8'd230);
+    issue(enc_fence(),   8'd231);
+    issue(INSTR_VLD[4],  8'd232);         // a different unit: only the barrier can hold it
+    wait_cycles(6);
+    check("T13 younger load held behind a fence past the wrap", dispatch_time[232] == 0);
+    fu_hold[0] = 1'b0;
+    wait_cycles(200);
+    check("T13 the barrier released and the load dispatched", dispatch_time[232] != 0);
+    check("T13 drained after the wrap test", empty);
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (cycles=%0d)", checks, errors, cycle);

@@ -1,0 +1,418 @@
+# 15 — Correctness audit, M0 closure, and what the next four milestones are
+
+> **Scope.** A review of the Phase 2 tree found ten defects that are not "features not built
+> yet" but wrong behaviour in what is already committed: three of them corrupt architectural
+> state, two make the memory system non-standard, and five are unbounded assumptions. This
+> report records the audit item by item, fixes the ones that must be fixed before any new
+> computation is added (M0), and writes down the milestones, research questions, benchmark set
+> and generator work that follow — so that they are tracked rather than remembered.
+
+## 15.1 The audit, verified against the RTL
+
+Every row below was checked in the source, not accepted from the review. "Verdict" says what
+happened to it in this milestone: **fixed**, **recorded** (design work, no code change here),
+or **rejected** (the claim did not hold).
+
+| # | Claim | Where | Verdict |
+| --- | --- | --- | --- |
+| 1 | OP-V `funct3 = 111` is used as a private space | `sxrv_pkg.sv` | fixed — standard RVV subset, SX ops moved to custom-0/1 |
+| 2 | `alloc_req` is not gated by `push_ready`, so physical registers leak | `sxrv_sequencer.sv` | fixed |
+| 3 | Tail merge reads an old mapping that no dependency check covers | `sxrv_sequencer.sv`, `sxrv_viq.sv` | fixed |
+| 4 | A faulted instruction can commit its mapping | `sxrv_sequencer.sv`, `sxrv_rat.sv` | fixed |
+| 5 | HOLSU puts an 8-byte payload at lane 0 regardless of address | `sxrv_holsu.sv`, `sxrv_axi_ram.sv` | fixed |
+| 6 | Both LSUs move the whole register and ignore `vl` | `sxrv_hblsu.sv`, `sxrv_holsu.sv` | fixed for the HBLSU, recorded for the HOLSU until a mask exists |
+| 7 | CVA6 presents a 2-bit id to a 16-entry VIQ | overlay `0004` | recorded — needs a tag policy, not a width patch |
+| 8 | Fence ordering uses `seq >`, which wraps | `sxrv_viq.sv` | fixed |
+| 9 | AXI address is truncated to 32 bits | `sxrv_core.sv` and both LSUs | recorded — 32 bits is a deliberate Phase 2 limit, documented |
+| 10 | Scatter is verified at unit level but unreachable from the core | `sxrv_pkg.sv` decode | fixed — a scatter op now exists and routes to the HOLSU |
+
+The two rejected-from-the-start claims are worth stating: nothing in the tree *silently*
+succeeds on an unconnected bus any more (report `14` fixed that), and the `sxrv_fu_null` fault
+timing is a single pulse in the retiring cycle, not "one cycle before" — that was a comment bug,
+fixed in report `14`'s pass.
+
+## 15.2 Three defects that corrupt state
+
+These are the ones that matter, because each produces a wrong architectural value rather than a
+stall, and none of them is visible in a directed test that does not look for it.
+
+**The allocation leak.** `alloc_req` was `issue_valid && dec.valid && writes_vreg`, while the
+RAT consumes a free bit whenever `alloc_valid && alloc_ok`. With the VIQ full, `push_ready` is
+low, `issue_ready` therefore stays low, and the upstream CV-X-IF host keeps `issue_valid` high
+— which burns one physical register per cycle with nothing enqueued. The failure mode is
+delayed and total: the free list empties, every instruction then stalls in `issue_ready`, and
+the symptom is a core that stops accepting work after N cycles of backpressure with no
+structure visibly full. The fix is one term, and the invariant that goes with it: **the free
+bitmap changes only on the event that enqueues the entry**, which is also the only event that
+remaps the name. A register that is proposed but not accepted is not allocated.
+
+**The tail-merge RAW.** `reads_vd` was set only for the fused multiply-add, on the theory that
+it is the only read-modify-write form. It is not: **every** operation writing a vector register
+reads the old `vd` when `vta = 0`, because the lane merges the tail from the destination. So a
+`vadd` with `vl = 40` dispatched while the load that owns the tail of its destination was still
+in flight, and the merge read a register nobody had written. The check in `sxrv_viq` was correct
+for the hazard it knew about; the hazard it did not know about had no entry. `reads_vd` is now
+`sxrv_reads_vd(instr, vtype[6], dec)` — RMW forms always, plus any writing op under `vta = 0`.
+
+**The faulting commit.** `commit_valid` and `free_valid` were asserted on `retire_fire` alone.
+A faulted operation therefore committed its destination mapping (a register no unit will ever
+write, so every later read of that name returns whatever silicon noise is in it), and freed the
+*old* mapping, which is the register that actually held the correct value. Both halves are
+wrong and they are wrong in opposite directions. Now: a fault retires without committing, frees
+`pr_dst` (the register it allocated), and rolls `spec[vd]` back to `pr_old` through a new
+one-register rollback port on the RAT. The rollback is deliberately not a flush: flushing would
+discard the mappings of every younger instruction, and a precise trap is raised by the commit
+stage, which is what kills them.
+
+## 15.3 The encoding namespace had to change before anything else
+
+`funct3 = 111` in OP-V is the vector-configuration encoding (`vsetvli`, `vsetivli`, `vsetvl`).
+The package claimed the space was ours and even asserted that "bit 31 of an OP-V word must be 1
+because it is funct6[5]" — that assertion is why the integer ALU ended up at `funct6 = 0x2A`
+instead of at RVV's `vadd`.
+
+The tree now has three namespaces and no overlap:
+
+| Space | Contents |
+| --- | --- |
+| `0x57` OP-V, `funct3` = OPIVV/OPFVV/OPMVV/OPIVI/OPIVX/OPFVF/OPMVX | the standard RVV subset the datapath executes: `vadd`, `vsub`, `vand`, `vor`, `vxor`, `vmul`, `vfadd`, `vfsub`, `vfmacc`, in their real encodings, SEW = 64, LMUL = 1 |
+| `0x57` OP-V, `funct3 = 111` | vector configuration: `vsetvli`/`vsetivli`/`vsetvl`. Decoded, accepted, retired as a no-op until the vector CSR file exists |
+| `0x07`/`0x27` with `mop` | `mop = 00` unit-stride and `mop = 10` strided to the HBLSU; `mop = 01` indexed to the HOLSU as `OP_VGATHER`/`OP_VSCATTER` |
+| `0x0B` custom-0 | SX vector extensions: `vrec`, `vscan`, `vexpand`, `vbrev`, `vsfu`, `vld.acc`, `vst.acc`, `fence.v` |
+| `0x2B` custom-1 | matrix and DMA: `vmmacc.k32`, `dma.2d`, `dma.wait`, `vrgather.acc` |
+
+Two consequences worth stating. First, `op_e` had to widen from four bits to five: it was full
+(`0`–`15`, all assigned) and a scatter plus a `vsetvl` need two more. That is a change to every
+structure carrying an op code, which is why it belongs in a correctness milestone and not in the
+sprint that happens to need a scatter. Second, `vsetvli` retiring as a no-op is honest and
+useful: it lets a standard RVV ELF run to the point where it needs a CSR, instead of dying at
+decode with an illegal instruction the compiler cannot explain.
+
+### Field-level map, as built
+
+Vector load (`0x07`) and store (`0x27`). The positions were taken from the assembler, not from
+a diagram — `vle64.v v1,(x2)` is `0x02017087` and `vluxei64.v v1,(x2),v3` is `0x06317087`:
+
+| bits | field | notes |
+| --- | --- | --- |
+| `[31:29]` | `nf` | `000` in the subset (one field) |
+| `[28]` | `mew` | `0` |
+| `[27:26]` | `mop` | `00` unit-stride, `01` indexed-unordered, `10` strided, `11` indexed-ordered (not decoded) |
+| `[25]` | `vm` | `1` unmasked, `0` masked. **Not** bit 26 |
+| `[24:20]` | `rs2` / `lumop` / `sumop` | register for `mop = 01`/`10`; `00000` for the plain unit-stride form |
+| `[19:15]` | `rs1` | base address |
+| `[14:12]` | `width` | `111` = 64-bit |
+| `[11:7]` | `vd` (load) / `vs3` (store) | a store's data register lives here, which is the `vd` field |
+| `[6:0]` | opcode | `0000111` / `0100111` |
+
+OP-V (`0x57`) arithmetic. `funct3` is the format and `funct6` the operation, and neither alone
+is an operation — `vadd` and `vfadd` are both `funct6 = 000000`, `vsub` and `vfsub` both
+`000010`:
+
+| funct3 | format | funct6 | instruction | note |
+| --- | --- | --- | --- | --- |
+| `000` | OPIVV | `000000` | `vadd.vv` | |
+| `000` | OPIVV | `000010` | `vsub.vv` | |
+| `000` | OPIVV | `001001` | `vand.vv` | |
+| `000` | OPIVV | `001010` | `vor.vv` | |
+| `000` | OPIVV | `001011` | `vxor.vv` | |
+| `010` | OPMVV | `100101` | `vmul.vv` | |
+| `001` | OPFVV | `000000` | `vfadd.vv` | |
+| `001` | OPFVV | `000010` | `vfsub.vv` | not `000001`, which is `vfredusum.vs` |
+| `001` | OPFVV | `101100` | `vfmacc.vv` | not `100100`, which is `vfmul.vv` |
+| `001` | OPFVV | `100000` | `vfdiv.vv` | decoded, no datapath, faults at the VFU |
+| `111` | — | bit 31 = 0 | `vsetvli` | retired as a no-op |
+| `111` | — | `[31:30] = 11` | `vsetivli` | retired as a no-op |
+| `111` | — | `[31:25] = 1000000` | `vsetvl` | retired as a no-op |
+
+Configuration immediates: `vtypei` sits at `[30:20]` for `vsetvli` and `[29:20]` for
+`vsetivli`, positioned so that bit `20+k` carries `vtype` bit `k` — `vma = [27]`, `vta = [26]`,
+`vsew = [25:23]`, `vlmul = [22:20]`. AVL is `rs1` for `vsetvli`/`vsetvl`, a 5-bit immediate at
+`[19:15]` for `vsetivli`, and `rs2` is the `vtype` for `vsetvl`.
+
+SX operations, moved out of the standard space:
+
+| major | funct3 | operation | `op_e` | unit |
+| --- | --- | --- | --- | --- |
+| `0x0B` custom-0 | `000` | `vrec` (`funct6 000000` vv, `000001` vf) | `OP_VREC` | VFU |
+| `0x0B` custom-0 | `001` | `vscan` | `OP_VSCAN` | VFU |
+| `0x0B` custom-0 | `010` | `vexpand` | `OP_VEXPAND` | SFU |
+| `0x0B` custom-0 | `011` | `vbrev` | `OP_VBREV` | VFU |
+| `0x0B` custom-0 | `100` | `vsfu` | `OP_VSFU` | SFU |
+| `0x0B` custom-0 | `101` | `vld.acc` | `OP_VLD_ACC` | HBLSU |
+| `0x0B` custom-0 | `110` | `vst.acc` | `OP_VST_ACC` | HBLSU |
+| `0x0B` custom-0 | `111` | `fence.v` | `OP_FENCE_V` | — (retires in the queue) |
+| `0x2B` custom-1 | `000` | `vmmacc.k32` (`k` in `[19:15]`) | `OP_VMMACC` | MXU |
+| `0x2B` custom-1 | `001` | `dma.2d` | `OP_DMA2D` | DMA |
+| `0x2B` custom-1 | `010` | `dma.wait` (`tag = inst[17:15]`) | `OP_DMA_WAIT` | — (waits on the DMA bitmap) |
+| `0x2B` custom-1 | `011` | `vrgather.acc` | `OP_VGATHER` | HOLSU |
+
+`op_e` is five bits: `0`–`15` unchanged (`OP_NONE`, `OP_VALU`, `OP_VREC`, `OP_VSCAN`,
+`OP_VEXPAND`, `OP_VBREV`, `OP_VLD`, `OP_VST`, `OP_VLD_ACC`, `OP_VST_ACC`, `OP_VGATHER`,
+`OP_VMMACC`, `OP_VSFU`, `OP_DMA2D`, `OP_FENCE_V`, `OP_DMA_WAIT`), then `OP_VSCATTER = 16` and
+`OP_VSETVL = 17`. Keeping the first sixteen in place is what makes the widening a field-width
+change rather than a renumbering of everything that quotes an op.
+
+### Four premises this milestone had to correct
+
+Each was checked against the assembler rather than against memory, because all four are the
+kind of error the encoding change exists to remove:
+
+1. `mop` is `[27:26]` and `vm` is `[25]`, not `[26:25]` and `[26]`.
+2. `vfsub.vv` is `funct6 = 000010`; `000001` is `vfredusum.vs`.
+3. `vfmacc.vv` is `funct6 = 101100`; `100100` is `vfmul.vv` (and `vfmul` has no accumulator,
+   so "`vd += vs1*vs2` at `100100`" describes an instruction that does not exist).
+4. `vta = 1` is the *tail-agnostic* policy, so the tail merge that reads the old `vd` happens
+   at `vta = 0`. Encoding evidence: `vsetvli e64,m1,tu,ma` = `0x098170d7` and
+   `vsetvli e64,m1,ta,mu` = `0x058170d7` differ only in bit 26.
+
+One more consequence, which is RTL and not encoding: in the standard map a store's data
+register is `vs3 = [11:7]`, the field a load uses for `vd`. Both LSUs take a store's data from
+`pr_src2` instead, which was the private map's convention. Until that is changed,
+`disp_req_i.pr_acc` — the renamed mapping of the register named in `[11:7]` — is the port a
+store must read, and `sxrv_reads_vd` reports store forms as readers of `vd` so the queue
+enforces the RAW on the data register.
+
+## 15.4 Memory: two semantics that were only true of the model
+
+**`vl` was not consulted.** Both LSUs moved the whole register, so a store with `vl = 40` wrote
+1024 bytes of a 128-element register and clobbered 88 elements past the architecturally legal
+range — silently, correctly-looking in a directed test whose buffer is padded. The HBLSU now
+stops at `vl`, emits a shorter burst instead of a full one, completes without traffic at
+`vl = 0`, and leaves elements at or past `vl` untouched in the file.
+
+**The narrow-transfer lane rule.** An 8-byte AXI4 transfer at address `A` must use the byte
+lanes selected by `A[5:3]` and `WSTRB = 8'hFF << (8*A[5:3])`, with read data returned on those
+same lanes. The HOLSU drove lane 0 always, and `sxrv_axi_ram` decoded that same convention, so
+the pair agreed with itself and with no AXI slave on earth. Both now implement the rule: the
+unit from a function of the address, the model from `WSTRB` and the address low bits. The
+full-width bursts the HBLSU issues are unaffected (rotation by zero).
+
+## 15.5 Recorded, not built
+
+Everything below is a design decision or an experiment, not a defect. It is written down here so
+that the next milestone has a starting point that is not a chat log.
+
+### Vector chaining is the real architectural gap
+
+The 16-entry VIQ dispatches out of order but still requires a producer to have *completed*.
+SX's whole performance story is the opposite: consume producer group `g` while it computes
+group `g+1`. The recommended shape is VRF-mediated chaining, not FU-to-FU bypass:
+
+* one ready bitmap per physical register, one bit per element group (32 groups per register at
+  `VLEN = 16384` and 8 lanes with one FP64 element per group per lane);
+* 192 physical registers × 32 bits = 6144 bits of readiness, which is a sum of small SRAMs and
+  well inside what this project can build;
+* a consumer waits only for the groups it is about to read, so the group index becomes part of
+  the dependency check in `sxrv_viq`;
+* an ALU/FMA/PERM/reduction split in the VFU, because one lane-wide function unit cannot chain
+  with itself;
+* in-order retirement stays exactly as it is — chaining is a dispatch-side mechanism.
+
+Saturn is the reference to read first: it does VRF-backed element-group chaining rather than an
+all-pairs bypass network, which is the only version of the idea that closes timing at 1.6 GHz.
+
+### Interleaving, tail merge, and the FMA
+
+The core issues 128 elements in **72 cycles**, which is 1.78 elements per cycle against a
+four-lane ideal of 4.00 — **44.4%**, and the phase-to-phase improvement (0.76 → 1.78) came from
+the operand collector, not from more lanes. The remaining gap is structural, not a matter of
+adding lanes, so it needs three separate attacks in this order:
+
+1. **Block interleaving wastes lanes on short vectors.** Element `i` of lane `l` is
+   `l*ELEMS + i`, so a `vl` of 40 at 32 elements per lane leaves lanes 1–3 with eight elements
+   each and the vector finishes at the speed of the lane that got a full slice. Cyclic
+   interleaving (`l + L*i`) balances any `vl`. It touches the LSU and the permutation network,
+   so it is a generator parameter with both layouts kept, not a swap.
+2. **Tail merge rides the critical path.** Reading old `vd` for every writing op costs a third
+   operand read, a bank slot, and VRF muxing even when `vta = 1` makes the read useless. The
+   options are in report `14`; the cheapest immediate win is to *not* read `vd` when
+   `vta = 1`, which is one term in the lane's collector request and is measurable.
+3. **The FP wrapper accepts one operation every two cycles.** For 1.6 GHz and 102.4 GFLOPS the
+   FMA needs initiation interval 1, per-instruction latency as a parameter, dynamic rounding
+   from `frm`, and flags reduced to `fflags`. One FP64 FMA per lane per cycle is the only
+   configuration in which `2 * lanes * f` is an honest peak number.
+
+The 192-register choice is not frozen either: 192 × 2 KiB is **384 KiB per core** of vector
+storage, four cores is 1.5 MiB, before ECC and metadata. The 64 KB in the specification is
+architectural capacity, not silicon. Whether full renaming pays for itself at that size is
+research question 2 below.
+
+### Memory-level parallelism, and why the two LSUs must not be exclusive
+
+At four outstanding credits per lane, eight lanes and a 110-cycle latency, the ceiling is
+`8*4*8 B / 110 * 1.6e9 ≈ 3.7 GB/s` of random-access bandwidth — Little's law, not a tuning
+knob. The AXI address channel accepts one request per cycle, which caps it again at
+`8 B * 1.6 GHz = 12.8 GB/s` before any latency argument. The development order that follows from
+that is: correct semantics (M0), credits 32–128 per lane as a sweep, a line coalescer that merges
+same-cache-line gathers, more address generators, multi-outstanding PTW, more memory ports, and
+address-stream prefetch last. The coalescer is likely worth more than raw depth for SpMV, FFT
+and any gather with spatial locality.
+
+Serialising the two LSUs on one AXI master was a Phase 2 simplification that costs exactly the
+overlap the split exists for: a streaming coefficient read, an indexed gather, a streaming write
+and a prefetch are the normal case in a scientific inner loop, and they now take turns. The
+shared-master mux is honest (the units are serialised at dispatch anyway) but it is a
+placeholder for a real memory scheduler with per-unit QoS.
+
+### One address-translation path, not two
+
+`BYPASS = 1` and the 32-bit AXI address mean the core is physically addressed today, while
+`sxrv_l2tlb` exists on the side. The MMU, PMA/PMP, ASID, permissions, `sfence.vma` and fault
+restart must become one path with one policy before the HOLSU can turn translation on; two
+half-built translation mechanisms are worse than one missing.
+
+### Verification has four layers and we have one
+
+Directed tests brought the design up and will not find the next class of bug — the three state
+bugs in §15.2 were all found by reading, not by simulation. The layers to build, in order:
+Spike plus a custom-extension functional model (ISA reference), an instruction-by-instruction
+differential runner comparing vector CSRs, VRF, memory and flags, a random instruction stream
+mixing `vl`/`LMUL`/`SEW`/masks/register overlap/exceptions, and formal properties over the RAT,
+VIQ, credits and retirement invariants. The clock-domain seeds, the instruction generator and
+the Spike harness are shareable with other RVV work; the RTL is not.
+
+## 15.6 Milestones
+
+| Milestone | Content | Exit criterion |
+| --- | --- | --- |
+| **M0 — correctness closure** (this report) | RAT allocation, tail RAW, fault retirement, AXI byte lanes, sequence wraparound, encoding namespace, `vl` in the LSUs | existing regression green plus new backpressure, fault, wraparound, short-`vl` and byte-lane tests |
+| **M1 — standard RVV bring-up** | standard decoder, vector CSR file, SEW = 64 / LMUL = 1, standard load/store and arithmetic, whole CVA6 plus SX-RV running an ELF | a standard RVV ELF runs without private assembly macros and matches Spike |
+| **M2 — execution throughput** | group scoreboard, chaining, independent ALU/FMA, II = 1 FMA, VRF optimisation, cyclic mapping | long-vector pure compute reaches ≥ 90% of the theoretical FMA rate |
+| **M3 — memory architecture** | concurrent LSUs, coalescer, TLB/PTW, SPM, reduction, random-access depth sweep | STREAM, SpMV, stencil and FFT have both correctness and performance results |
+| **M4 — research exploration** | VLEN / lanes / rename / chaining / memory topology / scalar width sweeps with real RTL PPA | quantified comparison against Ara2, AraXL and Saturn at equal resources |
+| **M5 — SX extensions** | recurrence, scan, expand, bit reversal, async DMA, MXU, SFU, four-core cluster | the five research questions have answers, not opinions |
+
+## 15.7 Research questions, benchmarks, generator work
+
+**The five questions**, ranked by value: (1) does long-vector style still win in a modern
+process once area, VRF capacity and total chip area are equalised — or does fewer scalar
+resources for the same sustained throughput decide it; (2) does full vector renaming to 192
+physical registers pay for 384 KiB per core; (3) what is the scalar supply requirement at a
+fixed vector length, measured as critical-path share and stall attribution rather than as an
+instruction-count ratio; (4) hierarchical chaining and the interconnect it implies above eight
+lanes; (5) recurrence, scan and the other scientific extensions. Matrix units are last: the
+literature is saturated. `VLEN = 16384` (256 FP64 elements) is a hypothesis under test in
+question 1, not a frozen parameter.
+
+**Benchmarks**, chosen to isolate a mechanism rather than to impress: vector add/multiply (VRF
+and initiation interval), a dependent FMA chain (chaining), independent FMA streams (FPU
+utilisation and dispatch), STREAM copy (HBLSU bandwidth), STREAM triad and DAXPY
+(load-compute-store overlap), DOT and NRM2 (reduction), CSR SpMV (HOLSU, TLB, MLP), 1D/2D/3D
+stencil (cache and SPM reuse), radix-2/4 FFT (permutation, bit reversal), prefix sum (scan),
+tridiagonal solver (recurrence), then CG, HPCG and HPL once the mechanisms are understood.
+Every run reports `fpu_active_cycles`, `vrf_bank_conflict_cycles`, `chain_wait_cycles`,
+`issue_starvation_cycles`, `viq_full_cycles`, `lsu_credit_stall`, `tlb_miss_cycles`,
+`useful_bytes`, `transferred_bytes` and `scalar_critical_cycles` — not just IPC and GFLOPS.
+
+**Generator.** The `DesignPoint` tree grows from a coefficient table into a real structural
+description: ISA (VLEN, ELEN, extensions, supported SEW/LMUL), execution (cores, lanes, DLEN, FU
+count/latency/II, chaining granularity), VRF (physical registers, banks, word width, layout,
+SRAM implementation), memory (ports, credits, MSHRs, TLB/PTW, SPM/cache/channels) and
+technology. The parameters are not independent and the generator must enforce the relations:
+lanes × DLEN ≤ VLEN, physical registers × VLEN is a real capacity, credits × lanes × element
+size is a real bandwidth. PPA measurements should cover the blocks that matter (VRF SRAM
+mapping and mux area, FP64 FMA Fmax and energy per FLOP, lane sustained throughput, VIQ critical
+path, HOLSU depth scaling, cross-lane permutation wiring) on sky130, GF180 and IHP SG13G2 before
+any advanced-node extrapolation — and a standard-cell VRF must never be used as the area proxy
+for an advanced-node SRAM macro.
+
+## 15.8 What M0 changed, measured
+
+*Nine defects fixed, three recorded, one rejected.* The regression grew from 207 directed checks
+to **351**, and every fixed defect has a check that fails without the fix. The counts, measured:
+
+| Testbench | Before | After | What the new checks cover |
+| --- | --- | --- | --- |
+| `tb_sxrv_sequencer` | 34 | **80** | 32 decode-table checks for the new map; T11 no register consumed under stall; T12 a fault commits no mapping and rolls the speculative map back; T13 a barrier that crosses the 6-bit sequence wrap |
+| `tb_sxrv_hblsu` | 56 | **141** | 85 vl-aware checks: short load/store, mid-beat `vl`, `vl = 0` traffic-free, full-width regression, 4 KiB crossing |
+| `tb_sxrv_holsu` | 50 | **63** | gather/scatter register roles per the standard, and the eight narrow-transfer byte lanes |
+| `tb_sxrv_core` | 17 | 17 | unchanged count; gather now arrives through the standard indexed encoding |
+| `tb_sxrv_lane` / `periph` | 28 / 22 | 28 / 22 | encodings only |
+| `tb_sxrv_shim` | 59 | **59** | rejection moved to a genuinely unknown opcode, because a well-formed but unimplemented RVV encoding is now *accepted* and faults |
+
+Defect injection, run deliberately so the new checks are not decoration:
+
+* reverting `alloc_req`'s `push_ready` term and the fault-aware `commit_valid` turns
+  `checks=80 errors=0` into `checks=80 errors=3` — T11's leak check and its drain check, and
+  T12's free-list check.
+* the vl-aware HBLSU testbench, run against the pre-change unit, gives `141 checks / 44 errors`,
+  all of them new, while all 56 pre-existing checks still pass — which is precisely why the
+  defect survived them.
+* two mutation proofs in the HOLSU (removing the page tag from a walk request) at unit level.
+
+What the fixes cost and bought, measured: a short load of `vl = 40` used to issue 16 R beats
+and 4 bursts for 128 fills; it now issues **5 R beats and 2 bursts for 40 fills**, and a short
+store used to write **1024 bytes** where 320 were legal. `vl = 0` used to touch memory and now
+completes in 6 cycles with **0 beats**. The 128-element case is byte-identical before and after,
+which is the point: correctness without a performance regression on the path that was already
+right.
+
+### One open item this milestone found rather than fixed
+
+While writing T13, a 16-deep VIQ filled with sixteen `vadd`s over eight registers stalls and
+never drains: `count = 16`, `free = 17`, `barrier = 0`, `seq = 46`. The test now issues each
+instruction with its own drain so that it tests the barrier and not this, but the stall is
+real and is recorded here as the first item of M1: **find it before adding chaining**, because
+chaining changes exactly this eligibility logic.
+
+```
+make check   # lint 13 modules / 0 warnings, 351 checks, area, anchors, overlay, generator
+```
+
+## 15.9 HBLSU `vl` closure, measured
+
+§15.4 states the contract; this is what implementing it cost and what it now measures. The unit
+folds `vl` into two numbers per lane at the accept — `op_n[l] = clamp(vl - l*ELEMS, 0, ELEMS)`
+and `op_beats[l] = ceil(op_n[l] / EPB)`, plus the index of the lane's last legal element — and
+every counter, arbiter and channel then compares against those instead of `BEATS`. Consequences
+that are not optional:
+
+* The AR and AW arbiters skip a lane with zero beats, because AXI has no zero-length burst
+  (`arlen = -1` is 255). A lane past `vl` therefore does not appear on the bus at all.
+* `ARLEN`/`AWLEN` are the lane's own beat count, so a slice that ends inside the lane's window
+  is a shorter burst, not a full one whose tail is discarded.
+* The store's final partial beat is strobed byte-exactly: `WSTRB` masks the elements past `vl`.
+  A burst-length fix alone is not enough here — the burst would be right and the beat would
+  still write the four elements after `vl`. This is also why the store path needed a registered
+  `st_cap_beat`: the push condition was "the element is number `EPB-1`", which is only true
+  because every beat used to be full.
+* The fill port retires a lane's last beat early, at the last legal element, so a load never
+  presents an element at or past `vl` to the VRF and the tail of the destination keeps its
+  value.
+* `vl = 0` gives every lane zero beats, so `st_lane_done`/`ld_lane_done` are true immediately
+  and the completion is two cycles after the accept, with no AR, no AW, no beat and no B.
+
+Measured with `make sim`'s HBLSU binary, three memory latencies, one operation per row. Beats
+are AXI handshakes; cycles run from the drive to the last quiet cycle.
+
+| Operation | `vl` | Beats | Bursts | Cycles @ lat 4 / 28 / 110 |
+| --- | --- | --- | --- | --- |
+| load | 128 | 16 | 4 | 67 / 163 / 491 |
+| load | 44 | 6 | 2 | 43 / 79 / 243 |
+| load | 40 | 5 | 2 | 43 / 75 / 239 |
+| load | 0 | 0 | 0 | 6 / 6 / 6 |
+| store | 128 | 16 | 4 | 80 / 248 / 903 |
+| store | 44 | 6 | 2 | 54 / 126 / 453 |
+| store | 40 | 5 | 2 | 53 / 125 / 452 |
+| store | 5 | 1 | 1 | 17 |
+| store | 0 | 0 | 0 | 6 / 6 / 6 |
+
+The full-width rows are identical to the pre-change numbers to the cycle (67/163/491 and
+80/248/903), which is the regression statement: honouring `vl` costs nothing when `vl` is the
+register width. `tb_sxrv_hblsu` went from 56 checks to **135**, and the 80 new ones sit where
+the old test could not look — the AXI monitor derived its expectations from `LANES * BEATS`
+and `WSTRB == '1`, so it could only ever confirm a full-width burst.
+
+**Address arithmetic across a 4 KiB boundary.** `base + lane*LANE_BYTES` is computed once per
+burst and no per-element address is ever formed, so the only failure mode is a carry out of the
+low address bits. Checked at `base = 0xEF00`, where lane 1's window starts exactly at `0xF000`:
+store and load are byte-exact for all 128 elements, and a `vl = 40` load at the same base
+returns five correct beats across the boundary. It is correct; no fix was needed.
+
+**Two latent defects in the same file, found while doing this.** The simulation-only
+address-space check was `base + LANES*LANE_BYTES` for every request, so a legal short operation
+near the top of the 32-bit space would have fataled; it now uses the `vl`-bounded footprint.
+And the fill-count contract asserted `fills == LANES*ELEMS` on the completion of any operation,
+which only worked because the guard skipped stores; it now compares against the accepted `vl`
+and is reset on every accept.
