@@ -348,6 +348,12 @@ module tb_sxrv_sequencer;
     return {7'b1000000, rs2, rs1, sxrv_pkg::F3_CFG, rd, sxrv_pkg::OPC_OP_V};
   endfunction
 
+  // Standard indexed load: mop = 01, vm = 1, offsets in vs2, base in rs1.
+  function automatic logic [31:0] enc_indexed_ls(input logic [6:0] opc, input logic [4:0] vd,
+                                                 input logic [4:0] rs1, input logic [4:0] vs2);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, 1'b1, vs2, rs1, sxrv_pkg::WIDTH_64, vd, opc};
+  endfunction
+
   // vtypei for SEW = 64, LMUL = 1, either tail/mask policy left at zero.
   localparam logic [10:0] VTYPEI_E64M1 = 11'b000_0_0_011_000;
 
@@ -871,6 +877,32 @@ module tb_sxrv_sequencer;
     check("T16 the queue drained after the configuration sequence", empty);
     check("T16 vlenb is VLEN/8 and vstart is zero",
           (dut.csr_vlenb == 64'(sxrv_pkg::VLEN_BITS / 8)) && (dut.csr_vstart == 64'h0));
+
+    // -------------------------------------------- T17 M0.2: vl = 0 must not rename
+    // A load with vl = 0 moves nothing, so its destination must keep the mapping - and the
+    // contents - it had. Renaming the destination commits a physical register that no unit
+    // ever wrote, which means an empty load could destroy the value of its own destination.
+    // The free-list total is not the evidence here: allocate/commit/free returns to the same
+    // number either way. The committed map is.
+    vl_valid = 1'b0;
+    issue(enc_vsetivli(5'd5, 5'd0, VTYPEI_E64M1[9:0]), 8'd220);
+    wait_cycles(8);
+    check("T17 vl = 0 configured", dut.i_vcsr.vl_spec_o == 64'd0);
+    arch_v1 = dut.i_rat.arch[1];
+    arch_v2 = dut.i_rat.arch[2];
+    issue(INSTR_VLD[1], 8'd221);              // vle64.v v1, (x1), vl = 0
+    wait_cycles(40);
+    check("T17 a vl = 0 load commits no mapping", dut.i_rat.arch[1] == arch_v1);
+    check("T17 a vl = 0 load leaves the speculative map alone",
+          dut.i_rat.spec[1] == arch_v1);
+    check("T17 a vl = 0 load retires in order and drains the queue", empty);
+    check("T17 the free list is whole after an empty load",
+          free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));
+    // ... and the same for a gather, which is the other form that writes only what it fetches.
+    issue(enc_indexed_ls(sxrv_pkg::OPC_LOAD_FP, 5'd2, 5'd0, 5'd3), 8'd222);
+    wait_cycles(40);
+    check("T17 a vl = 0 gather commits no mapping", dut.i_rat.arch[2] == arch_v2);
+    check("T17 the queue is quiet after the empty gather", empty);
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (cycles=%0d)", checks, errors, cycle);

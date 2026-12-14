@@ -676,3 +676,48 @@ boundary still offers the side band.
 
 `make check` after this work: **398 checks** (sequencer 113, peripherals 22, lane 28, HBLSU 141,
 HOLSU 77, core 17), 14 modules lint clean.
+
+## 15.12 `vl = 0` under renaming, and what that says about the tail merge
+
+§15.10 listed the HBLSU tail merge as the largest open item: under renaming the destination of a
+load is a fresh physical register, so *not writing* the tail is not the same as *preserving* it.
+The extreme case is `vl = 0`, where the whole destination should keep its value.
+
+That case is now closed, and it closed at a different boundary than the one the item named. It is
+not the LSU that has to fix it: an operation that moves no element should never have been given a
+physical register in the first place. `eff_writes_vreg` in the sequencer drops the destination
+allocation for a load or gather whose `vl` is zero, so nothing is allocated, nothing is committed,
+nothing is freed, and `arch[vd]` keeps pointing where it did. The entry is still pushed and still
+retires in order, so the memory-ordering rules still see the operation; it simply has no
+destination.
+
+The measurement is the committed map, not the free-list total: allocate → commit → free returns
+the free list to the same number whether the rename happens or not, which is why the first version
+of this check would have passed against the bug. T17 compares `arch[vd]` before and after, for a
+load and for a gather, and reverting `eff_writes_vreg` to `dec.writes_vreg` fails exactly those
+three checks.
+
+### The general case is real, and it is narrower than it looked
+
+For `0 < vl < vlmax` with a tail-undisturbed destination, the tail still has to be copied from the
+old mapping to the new one - through the VRF, since `pr_acc` is a read port and `pr_dst` is the fill
+port and the two regions are disjoint (`[0, vl)` written by the fill, `[vl, vlmax)` by the copy).
+That is a copy engine, and this section does not build it.
+
+What changes the priority is the tail policy the toolchain actually emits. `vsetvli e64, m1` with
+no `tu`/`mu` suffix assembles to **tail-agnostic and mask-agnostic**: `vta = 1`, `vma = 1`. Under
+`vta = 1` the tail of the destination is architecturally *unspecified*, so leaving the fresh
+register's tail untouched is correct, not merely tolerated. Only code that explicitly asks for
+tail-undisturbed (`vsetvli ..., tu`) requires the copy - and that is a smaller population than "any
+short load", which is how the item was stated.
+
+So the ordering changes: the tail copy moves behind the first milestone this project has not yet
+reached - running a toolchain-generated RVV binary and comparing it against Spike - because that
+binary will be `vta = 1` and does not depend on it. When the copy lands it will be for `tu` code,
+and the honest statement until then is that `vta = 0` with a short `vl` is wrong for loads, which is
+recorded here and in §15.10 rather than hidden behind a passing test suite. Nothing in the current
+suite exercises it, because nothing in the current suite has a `vta = 0` load with a short `vl`; the
+VFU path, which does merge its tail, is the one T4 of the core testbench covers.
+
+`make check` after this work: **405 checks** (sequencer 120, peripherals 22, lane 28, HBLSU 141,
+HOLSU 77, core 17).

@@ -225,7 +225,35 @@ module sxrv_sequencer #(
   // every later instruction stalls in issue_ready. accept_fire is the only event that both
   // pushes the entry and remaps the architectural name, so it is the only event that may
   // change the free bitmap.
-  assign alloc_req      = issue_valid_i && dec.valid && dec.writes_vreg && !flush_all &&
+  // ---------------------------------------------------------------------------
+  // A vector operation that moves no element writes no register
+  // ---------------------------------------------------------------------------
+  // vl = 0 is legal RVV and means "nothing", but under renaming the destination is a fresh
+  // physical register: allocating one and committing it makes the architectural name point at
+  // a register that no unit will ever write. The old contents of the destination are then
+  // gone - an empty load would have destroyed the value of its own destination, which is the
+  // purest form of the tail-merge problem (reports/15, sections 15.8 and 15.12).
+  //
+  // The fix at this boundary is to not rename at all: an operation whose destination is a load
+  // and whose vl is zero allocates nothing, commits nothing and frees nothing, so the
+  // architectural map keeps pointing where it did. Its entry is still pushed, so it still
+  // retires in order and the memory ordering rules still see it.
+  //
+  // This covers vl = 0 exactly. The general case - vl > 0 with a tail that has to be preserved
+  // from the old mapping - is a copy of the tail through the VRF, and is not this.
+  logic eff_writes_vreg;
+
+  // Only the load forms need this. Arithmetic merges its own tail out of the old vd (that is
+  // what reads_vd is for), so a vl = 0 add still writes the whole destination correctly; the
+  // loads write only the elements they fetch.
+  always_comb begin
+    eff_writes_vreg = dec.writes_vreg;
+    if (dec.writes_vreg && (vl_src == 64'd0) &&
+        ((dec.op == sxrv_pkg::OP_VLD) || (dec.op == sxrv_pkg::OP_VGATHER)))
+      eff_writes_vreg = 1'b0;
+  end
+
+  assign alloc_req      = issue_valid_i && dec.valid && eff_writes_vreg && !flush_all &&
                           push_ready;
 
   sxrv_rat #(
@@ -239,7 +267,7 @@ module sxrv_sequencer #(
       .alloc_arch_i  (dec.vd),
       .alloc_pr_o    (alloc_pr),
       .alloc_ok_o    (alloc_ok),
-      .remap_valid_i (accept_fire && dec.writes_vreg),
+      .remap_valid_i (accept_fire && eff_writes_vreg),
       .remap_arch_i  (dec.vd),
       .remap_pr_i    (alloc_pr),
       // A faulted instruction retires without committing anything: its mapping never
@@ -266,7 +294,7 @@ module sxrv_sequencer #(
   // fault_recover as well as flush_all: the cycle the fault retires is the last cycle in
   // which accepting an instruction would be pointless, and the cycle after it is the flush.
   assign issue_ready_o  = !flush_all && !fault_recover && push_ready &&
-                          (!dec.writes_vreg || alloc_ok);
+                          (!eff_writes_vreg || alloc_ok);
   // CV-X-IF: accept tells the core the instruction has been taken. Asserting it merely
   // because the instruction decodes would lose it whenever the queue is full or a
   // physical register cannot be allocated, so it is gated by the same readiness that
@@ -291,10 +319,10 @@ module sxrv_sequencer #(
     entry_in.pr_old       = lookup_pr[2];
     entry_in.pr_src1      = lookup_pr[0];
     entry_in.pr_src2      = lookup_pr[1];
-    entry_in.has_pr_dst   = dec.writes_vreg;
+    entry_in.has_pr_dst   = eff_writes_vreg;
     entry_in.wb           = dec.wb;
     entry_in.rd           = dec.rd;
-    entry_in.writes_vreg  = dec.writes_vreg;
+    entry_in.writes_vreg  = eff_writes_vreg;
     // vd is a source, not just a destination, in two cases: a read-modify-write operation
     // (the fused multiply-add), and *any* operation writing a vector register under
     // vta = 0, because the lane merges the tail of the operation from the old vd. The
