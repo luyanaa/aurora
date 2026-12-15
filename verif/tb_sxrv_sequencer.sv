@@ -429,7 +429,15 @@ module tb_sxrv_sequencer;
       check("T0 mew = 1 is not decoded", !d.valid);
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
                              1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_32, 5'd1));
-      check("T0 32-bit width is not decoded", !d.valid);
+      // 32-bit widths used to be rejected here because no datapath had one. The lanes carry SEW 32
+      // now, so the decode accepts the encoding and the *configuration* decides whether it is
+      // legal - which is where RVV puts the constraint. The width the decoder must still reject is
+      // the one no datapath will ever have before it exists: 8 and 16 bits.
+      check("T0 32-bit width decodes to a unit-stride load",
+            d.valid && (d.op == OP_VLD) && (d.fu == FU_HBLSU));
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
+                             1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd2, 3'b101, 5'd1));
+      check("T0 16-bit width is not decoded", !d.valid);
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
                              1'b1, 5'b01000, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
       check("T0 whole-register load (lumop != 0) is not decoded", !d.valid);
@@ -555,8 +563,13 @@ module tb_sxrv_sequencer;
             (sxrv_decode(32'h0205f087).vd == 5'd1) && (sxrv_decode(32'h0205f087).vs1 == 5'd11));
       // vle64.v v1, (a1), v0.t   - a masked load, which no unit implements
       check("TC masked vle64.v is not decoded", !sxrv_decode(32'h0005f087).valid);
-      // vle32.v v2, (a1)        - SEW = 32, which no datapath here has
-      check("TC vle32.v is not decoded", !sxrv_decode(32'h0205e107).valid);
+      // vle32.v v2, (a1)        - SEW = 32, which the lanes now carry. The *word* is legal; whether
+      // it may execute is a property of vtype, not of the encoding.
+      check("TC vle32.v decodes to OP_VLD on the HBLSU",
+            sxrv_decode(32'h0205e107).valid && (sxrv_decode(32'h0205e107).op == OP_VLD) &&
+            (sxrv_decode(32'h0205e107).fu == FU_HBLSU));
+      // vle16.v v2, (a1)        - SEW = 16, which no lane can split a granule into
+      check("TC vle16.v is not decoded", !sxrv_decode(32'h0205d107).valid);
       // vadd.vv v2, v1, v1
       check("TC vadd.vv -> OP_VALU and an integer add in the lane",
             sxrv_decode(32'h02108157).op == OP_VALU && (sxrv_lane_decode(32'h02108157) == LOP_ADD));

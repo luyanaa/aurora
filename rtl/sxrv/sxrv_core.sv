@@ -161,6 +161,7 @@ module sxrv_core #(
   logic [N_LANES-1:0][$clog2(REGS)-1:0]      lane_fill_reg;
   logic [N_LANES-1:0][$clog2(ELEMS)-1:0]    lane_fill_elem;
   logic [N_LANES-1:0][EBITS-1:0]            lane_fill_data;
+  logic [N_LANES-1:0][EBITS/8-1:0]          lane_fill_be;
   logic [N_LANES-1:0]                       lane_fill_ready;
   logic [N_LANES-1:0]                       lane_drain_en;
   logic [N_LANES-1:0][$clog2(REGS)-1:0]      lane_drain_reg;
@@ -279,6 +280,7 @@ module sxrv_core #(
       .fill_reg_i   (lane_fill_reg),
       .fill_elem_i  (lane_fill_elem),
       .fill_data_i  (lane_fill_data),
+      .fill_be_i    (lane_fill_be),
       .fill_ready_o (lane_fill_ready),
       .drain_en_i   (lane_drain_en),
       .drain_reg_i  (lane_drain_reg),
@@ -314,6 +316,7 @@ module sxrv_core #(
   logic [N_LANES-1:0][REG_W-1:0] hb_fill_reg, ho_fill_reg;
   logic [N_LANES-1:0][ELEM_W-1:0] hb_fill_elem, ho_fill_elem;
   logic [N_LANES-1:0][EBITS-1:0] hb_fill_data_d, ho_fill_data_d;
+  logic [N_LANES-1:0][EBITS/8-1:0] hb_fill_be_d, ho_fill_be_d;
   logic [N_LANES-1:0]        hb_drain_en, ho_drain_en;
   // The two memory units' AXI4 masters, merged onto the core's single AXI port below.
   logic [AXI_ID_W-1:0]   holsu_axi_arid,  holsu_axi_awid;
@@ -353,6 +356,8 @@ module sxrv_core #(
   assign lane_fill_reg  = holsu_busy ? ho_fill_reg  : hb_fill_reg;
   assign lane_fill_elem = holsu_busy ? ho_fill_elem : hb_fill_elem;
   assign lane_fill_data = holsu_busy ? ho_fill_data_d : hb_fill_data_d;
+  // The strobes travel with the data: which unit is filling decides both.
+  assign lane_fill_be   = holsu_busy ? ho_fill_be_d : hb_fill_be_d;
   assign lane_drain_en   = holsu_busy ? ho_drain_en   : hb_drain_en;
   assign lane_drain_reg  = holsu_busy ? ho_drain_reg  : hb_drain_reg;
   assign lane_drain_elem = holsu_busy ? ho_drain_elem : hb_drain_elem;
@@ -379,6 +384,7 @@ module sxrv_core #(
       .fill_reg_o   (hb_fill_reg),
       .fill_elem_o  (hb_fill_elem),
       .fill_data_o  (hb_fill_data_d),
+      .fill_be_o    (hb_fill_be_d),
       .fill_ready_i (lane_fill_ready),
       .drain_en_o   (hb_drain_en),
       .drain_reg_o  (hb_drain_reg),
@@ -444,6 +450,7 @@ module sxrv_core #(
       .fill_reg_o    (ho_fill_reg),
       .fill_elem_o   (ho_fill_elem),
       .fill_data_o   (ho_fill_data_d),
+      .fill_be_o     (ho_fill_be_d),
       .fill_ready_i  (lane_fill_ready),
       .drain_en_o    (ho_drain_en),
       .drain_reg_o   (ho_drain_reg),

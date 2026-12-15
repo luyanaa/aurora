@@ -591,13 +591,15 @@ package sxrv_pkg;
       unique case (opc)
         // ---------------------------------------------------------------- vector load
         OPC_LOAD_FP: begin
-          // width = 111 (64-bit), nf = 000 (one field), mew = 0. Anything else in this
-          // major opcode is a different element width, a segment form or the scalar FP
-          // load (funct3 = 010/011); none of them is ours.
+          // width = 111 (64-bit) or 110 (32-bit), nf = 000 (one field), mew = 0. Anything else
+          // in this major opcode is a different element width, a segment form or the scalar FP
+          // load (funct3 = 010/011); none of them is ours. The width in the encoding and the SEW
+          // in vtype have to agree - RVV forbids the mismatch, and the memory unit checks it -
+          // but the decoder accepts both because which one is legal is a property of vtype.
           // vm = 1 (bit 25) as well: a masked load has no mask to read, and executing it
           // unmasked is a wrong answer rather than a missing feature.
-          if ((f3 == WIDTH_64) && (instr[31:29] == 3'b000) && (instr[28] == 1'b0) &&
-              (instr[25] == 1'b1)) begin
+          if (((f3 == WIDTH_64) || (f3 == WIDTH_32)) &&
+              (instr[31:29] == 3'b000) && (instr[28] == 1'b0) && (instr[25] == 1'b1)) begin
             case (instr[27:26])
               MOP_UNIT: begin
                 // lumop = 00000 is the plain element load. Whole-register, mask and
@@ -632,7 +634,8 @@ package sxrv_pkg;
         // reports the store forms as readers of vd so the queue enforces the RAW on the
         // data register as well.
         OPC_STORE_FP: begin
-          if ((f3 == WIDTH_64) && (instr[31:29] == 3'b000) && (instr[28] == 1'b0) &&
+          if (((f3 == WIDTH_64) || (f3 == WIDTH_32)) &&
+              (instr[31:29] == 3'b000) && (instr[28] == 1'b0) &&
               (instr[25] == 1'b1)) begin
             case (instr[27:26])
               MOP_UNIT: begin

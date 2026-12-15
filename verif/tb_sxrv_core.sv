@@ -361,6 +361,20 @@ module tb_sxrv_core;
   // field tables)
   // ---------------------------------------------------------------------------------
   // vle64.v vd, (rs1): nf = 0, mew = 0, mop = 00, vm = 1, lumop = 00000, width = 111.
+  // vle32.v / vse32.v: same shape as the 64-bit forms with the width field set to 32 bits.
+  // The datapath takes the element width from vtype, so the encoding and the configuration have
+  // to agree - which is exactly the illegal pairing RVV forbids and a test should therefore not
+  // get away with by accident.
+  function automatic logic [31:0] enc_vld32(input logic [4:0] vd, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_32, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vst32(input logic [4:0] vs3, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_32, vs3, sxrv_pkg::OPC_STORE_FP};
+  endfunction
+
   function automatic logic [31:0] enc_vld(input logic [4:0] vd, input logic [4:0] rs1);
     return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
             sxrv_pkg::WIDTH_64, vd, sxrv_pkg::OPC_LOAD_FP};
@@ -445,6 +459,18 @@ module tb_sxrv_core;
     end
   endtask
 
+  // Four bytes, for a 32-bit element. peek64 would read the neighbour element as well, which is
+  // exactly what an odd-length SEW-32 test has to be able to tell apart.
+  task automatic pk32(input int unsigned addr, output logic [63:0] data);
+    data = '0;
+    for (int unsigned b = 0; b < 4; b++) begin
+      @(negedge clk);
+      ram_addr = addr + b;
+      @(negedge clk);
+      data[b*8 +: 8] = ram_rdata;
+    end
+  endtask
+
   task automatic poke64_8(input int unsigned addr, input logic [63:0] data);
     for (int unsigned b = 0; b < 8; b++) begin
       @(negedge clk);
@@ -470,7 +496,8 @@ module tb_sxrv_core;
   // ---------------------------------------------------------------------------------
   int unsigned timeouts;
   task automatic issue(input logic [31:0] instr, input logic [7:0] id,
-                       input logic [63:0] rs1, input logic [63:0] vl);
+                       input logic [63:0] rs1, input logic [63:0] vl,
+                       input logic [63:0] vtype = 64'h0);
     begin
       @(negedge clk);
       i_valid = 1'b1;
@@ -479,7 +506,7 @@ module tb_sxrv_core;
       i_rs1   = rs1;
       i_rs2   = '0;
       i_vl    = vl;
-      i_vtype = 64'h0;
+      i_vtype = vtype;
       // accept is gated by readiness, so waiting for it is the whole handshake; the
       // extra cycle keeps two issues from sharing a rising edge in the counter monitors.
       // The transaction completes on a cycle where the request is valid, the coprocessor
@@ -594,6 +621,51 @@ module tb_sxrv_core;
   // Programs
   // ---------------------------------------------------------------------------------
   logic [63:0] got, want;
+
+  // ---------------------------------------------------------------- T10 SEW 32 end to end
+  //
+  // A 32-bit element is half a granule, so this program exercises every place the width reaches:
+  // the lane computes two elements per granule, the loader fills a granule with byte strobes when
+  // `vl` ends on an odd element, and the store writes 4 bytes per element rather than 8.
+  //
+  // A[i] = 0x100 + i and B[i] = 0x200 + i, so C[i] = 0x300 + 2i, all exact in 32-bit integer
+  // arithmetic. The odd-length case is the one that matters: with vl = 5 the fifth element is the
+  // low half of granule 2 and the *sixth* word of C must keep the sentinel it was given.
+  task automatic run_add32(input int unsigned a_addr, input int unsigned b_addr,
+                           input int unsigned c_addr, input logic [63:0] vl,
+                           input int unsigned elems_to_check);
+    logic [63:0] vt32;
+    logic [63:0] pair;
+    int unsigned bad;
+    begin
+      vt32 = 64'h0000_0000_0000_0010;          // vsew = 32, vlmul = 1
+      bad  = 0;
+      for (int unsigned i = 0; i < 8; i++) begin
+        poke64(a_addr + i * 4, 64'h0000_0000_0000_0100 + i);
+        poke64(b_addr + i * 4, 64'h0000_0000_0000_0200 + i);
+        poke64(c_addr + i * 4, 64'hDEAD_BEEF_DEAD_BEEF);
+      end
+      issue(enc_vld32(5'd1, 5'd0), 8'd60, 64'(a_addr), vl, vt32);
+      issue(enc_vld32(5'd2, 5'd0), 8'd61, 64'(b_addr), vl, vt32);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd3, 5'd1, 5'd2), 8'd62, 64'd0, vl, vt32);
+      issue(enc_vst32(5'd3, 5'd0), 8'd63, 64'(c_addr), vl, vt32);
+      wait_idle(2000);
+      // Put the side band back where the rest of the suite expects it. i_vtype is a level signal
+      // the core samples per instruction, so a test that leaves it at SEW 32 configures *later*
+      // tests as well - which is how this one first broke the dual-dispatch test that follows it.
+      @(negedge clk);
+      i_vtype = 64'h0;
+      for (int unsigned i = 0; i < elems_to_check; i++) begin
+        pk32(c_addr + i * 4, pair);
+        if (pair[31:0] !== (32'h0000_0300 + 2 * i)) begin
+          bad++;
+          $display("  T8 C[%0d] = %h, want %h", i, pair[31:0], 32'h0000_0300 + 2 * i);
+        end
+      end
+      check($sformatf("T10 SEW 32: %0d elements of A+B stored as 4-byte words", elems_to_check),
+            bad == 0);
+    end
+  endtask
 
   task automatic run_add(input int unsigned a_addr, input int unsigned b_addr,
                          input int unsigned c_addr, input logic [63:0] vl,
@@ -1019,6 +1091,26 @@ module tb_sxrv_core;
     end
 
     $display("  total: %0d cycles, %0d elements written by the datapaths", cyc, perf_elem);
+    // ------------------------------------------------------------ T10 SEW 32 end to end
+    //
+    // The whole path at 32 bits per element: two loads, an add and a store, with the lane computing
+    // two elements per granule and the two memory units moving four bytes each. The full-length
+    // case first, then the odd one, where the fifth element is the low half of a granule and the
+    // sixth word must keep the sentinel it was given.
+    begin
+      logic [63:0] ward;
+      run_add32(32'h1000, 32'h2000, 32'h3000, 64'd8, 8);
+      // The word past the last element must be untouched, which is what says the store moved
+      // eight 4-byte elements and not eight 8-byte ones.
+      pk32(32'h3000 + 8 * 4, ward);
+      check("T10 the full-length SEW-32 store stopped at element 8",
+            ward[31:0] === 32'hDEAD_BEEF);
+      run_add32(32'h1000, 32'h2000, 32'h3000, 64'd5, 5);
+      pk32(32'h3000 + 5 * 4, ward);
+      check("T10 SEW 32 with vl = 5 leaves element 5 untouched",
+            ward[31:0] === 32'hDEAD_BEEF);
+    end
+
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_core: %0d failure(s)", errors);
     $finish;

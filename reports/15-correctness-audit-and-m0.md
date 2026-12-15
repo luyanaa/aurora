@@ -1392,3 +1392,62 @@ check keeps the half of the old contract that still holds — SEW 8 still sets `
 
 `make check` after this work: **471 checks** (sequencer 137, peripherals 31, lane 41, HBLSU 141,
 HOLSU 77, core 28, differential 10, geometry 6), lint clean, area/anchors/overlay/generator green.
+
+## 15.22 Four-byte elements on the bus: SEW 32 reaches memory
+
+Stage 2b. The lanes learned to split a granule in §15.21; this makes the memory path carry the
+same width, so `vle32.v` / `vse32.v` stop being encodings the decoder refuses and start moving
+bytes.
+
+**Why it is a smaller change than it looks.** A lane's window is a number of *bytes* — 32 elements
+of 8 bytes and 64 elements of 4 bytes are the same 256 bytes — so the address, the burst length,
+the beat count and the buffer layout are all unchanged. What depends on the width is exactly two
+things:
+
+- **the element count**, which decides where `vl` ends: `ceil(elements / 2)` granules per lane and,
+  for every lane, whether its last granule carries one element or two;
+- **the strobes**, both on the bus (`WSTRB`) and into the register file (`fill_be`), because an
+  element past `vl` must keep what it held rather than be written by the neighbour's half.
+
+So the unit keeps counting granules internally and takes the element count as an annotation. That
+is the same split the lane uses, and it is what keeps the change reviewable.
+
+**Two defects, both on the accept edge.** The first: `op_fills` — the number of fills an operation
+owes — was computed from the *registered* width, and it is evaluated on the same edge that sets
+that register, so it answered for the previous operation. A 128-element 64-bit load following a
+SEW-32 sequence therefore arrived with a fill expectation of 128 against a granule count of zero,
+and the unit's own invariant caught it (`load of vl=128 completed with 0 fills`).
+
+The second is the same mistake in the other direction: the per-lane granule count was derived
+combinationally from a latched *element* count in the cycle after the accept, by which time the
+width register had already changed, so a 32-element lane computed 64 granules and truncated them to
+zero in a 6-bit counter. Both are now settled on the accept edge from the width carried by the
+request itself. This is the third time in this milestone that a value computed one cycle away from
+its source has been wrong (§15.5, §15.21) — the pattern is worth naming: **anything derived from a
+register that the same edge is writing is a bug waiting for a second width.**
+
+**The check that caught it, and two contracts that changed.** `T10` in the core testbench runs two
+loads, an add and a store at SEW 32 — eight elements and then five — and reads the result back four
+bytes at a time. The odd-length case is the one that matters: element 5 is the low half of granule
+2, and the word after it must still hold the sentinel the testbench poked.
+
+Two decode checks had asserted that a 32-bit width is *not* decoded (`T0`), and that `vle32.v` is
+illegal (`TC`). Both encoded "no datapath here has one", which is no longer true. They are replaced
+rather than deleted: a 32-bit load must now decode to `OP_VLD` on the HBLSU, and a 16-bit width must
+still be refused — the half of the old contract that stays true.
+
+**What is not done, and is not claimed.** The width in the *encoding* and the SEW in *vtype* have to
+agree, and RVV makes a mismatch illegal. There is no check for that in the RTL yet. I wrote one, and
+withdrew it: it decides on `req_i.vtype`, and the side-band vtype in the testbenches is a *level*
+signal whose value for a given instruction is only defined at issue — a store dispatched after a
+SEW-32 sequence saw the stale value and faulted. That is a testbench-plumbing gap that turns into a
+functional one, and it is the next thing to settle before the check can exist. It is recorded here
+rather than left as an unnoticed absence.
+
+Also still outstanding, unchanged by this round: gather/scatter at SEW 32 faults (the indexed path
+needs `base + index` and the element width together), FP at SEW 32 faults, and the SEW-32 path has
+no Spike differential yet — `T10` compares against an expectation this repository computed, not
+against a second implementation of the ISA.
+
+`make check` after this work: **477 checks** (sequencer 139, peripherals 31, lane 41, HBLSU 141,
+HOLSU 77, core 32, differential 10, geometry 6), lint clean, area/anchors/overlay/generator green.

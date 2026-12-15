@@ -79,6 +79,7 @@ module tb_sxrv_lane;
       .fill_reg_i   (fill_reg),
       .fill_elem_i  (fill_elem),
       .fill_data_i  (fill_data),
+      .fill_be_i    ('1),
       .fill_ready_o (fill_ready),
       .drain_en_i   (drain_en),
       .drain_reg_i  (drain_reg),

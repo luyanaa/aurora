@@ -146,6 +146,9 @@ module sxrv_holsu #(
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0] fill_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    fill_elem_o,
     output logic [LANES-1:0][ELEM_BITS-1:0]        fill_data_o,
+    // Whole granules: this unit refuses SEW 32 until the gather address arithmetic carries the
+    // element width, so a fill is always both halves of a granule.
+    output logic [LANES-1:0][ELEM_BITS/8-1:0]      fill_be_o,
     input  logic [LANES-1:0]                       fill_ready_i,
     // drain path out of the per-lane VRF (address elements, and store data)
     output logic [LANES-1:0]                       drain_en_o,
@@ -553,6 +556,7 @@ module sxrv_holsu #(
     fill_reg_o  = '0;
     fill_elem_o = '0;
     fill_data_o = '0;
+    fill_be_o   = '1;
     for (int unsigned l = 0; l < LANES; l++) begin
       fill_en_o[l]   = g_buf_vld[l];
       fill_reg_o[l]  = dreg_q;

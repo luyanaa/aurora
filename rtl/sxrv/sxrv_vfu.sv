@@ -47,6 +47,7 @@ module sxrv_vfu #(
     input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      fill_reg_i,
     input  logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     fill_elem_i,
     input  logic [N_LANES-1:0][EBITS-1:0]             fill_data_i,
+    input  logic [N_LANES-1:0][EBITS/8-1:0]           fill_be_i,
     output logic [N_LANES-1:0]                        fill_ready_o,
     // ------------------------------------------------------------ store drain (per lane)
     input  logic [N_LANES-1:0]                        drain_en_i,
@@ -199,6 +200,7 @@ module sxrv_vfu #(
         .fill_reg_i    (fill_reg_i[l]),
         .fill_elem_i   (fill_elem_i[l]),
         .fill_data_i   (fill_data_i[l]),
+        .fill_be_i     (fill_be_i[l]),
         .fill_ready_o  (fill_ready_o[l]),
         .drain_en_i    (drain_en_i[l]),
         .drain_reg_i   (drain_reg_i[l]),

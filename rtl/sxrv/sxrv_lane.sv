@@ -84,6 +84,7 @@ module sxrv_lane #(
     input  logic [$clog2(REGS)-1:0]      fill_reg_i,
     input  logic [$clog2(ELEMS)-1:0]     fill_elem_i,
     input  logic [EBITS-1:0]             fill_data_i,
+    input  logic [EBITS/8-1:0]           fill_be_i,      // half-granule fills at SEW 32
     output logic                         fill_ready_o,
     // ---------------------------------------------------------------- store drain
     // Synchronous read: request with drain_en_i, data is on drain_data_o one cycle later.
@@ -296,9 +297,9 @@ module sxrv_lane #(
       .wr1_reg_i   (fill_reg_i),
       .wr1_elem_i  (fill_elem_i),
       .wr1_data_i  (fill_data_i),
-      // A loader fill writes whole elements, and at SEW 32 that is a half-granule write the
-      // HBLSU will drive once it moves 4-byte elements; until then it is always full.
-      .wr1_be_i    ({BE_W{1'b1}}),
+      // A loader fill at SEW 32 writes one element into half a granule, so the strobe comes from
+      // the unit that knows how many elements the operation has.
+      .wr1_be_i    (fill_be_i),
       .wr1_ready_o (fill_ready_o)
   );
 

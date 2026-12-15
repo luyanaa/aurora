@@ -67,6 +67,9 @@ module sxrv_hblsu #(
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0] fill_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    fill_elem_o,
     output logic [LANES-1:0][ELEM_BITS-1:0]        fill_data_o,
+    // Byte strobes for the fill: at SEW 32 the last granule of an odd-length transfer carries one
+    // element and must not overwrite the other half.
+    output logic [LANES-1:0][ELEM_BITS/8-1:0]      fill_be_o,
     input  logic [LANES-1:0]                       fill_ready_i,
     // drain path out of the per-lane VRF (store)
     output logic [LANES-1:0]                        drain_en_o,
@@ -112,6 +115,10 @@ module sxrv_hblsu #(
   localparam int unsigned EPB        = AXI_DATA_W / ELEM_BITS;    // elements per beat
   localparam int unsigned BEATS      = ELEMS / EPB;               // beats per lane burst
   localparam int unsigned LANE_BYTES = ELEMS * (ELEM_BITS / 8);   // lane window
+  // Granule strobes. The full mask is every byte; the low mask is the lower element of a granule
+  // and is what an operation with an odd element count writes in its last granule.
+  localparam logic [ELEM_BITS/8-1:0] BE_FULL = '1;
+  localparam logic [ELEM_BITS/8-1:0] BE_LOW  = {{(ELEM_BITS/16){1'b0}}, {(ELEM_BITS/16){1'b1}}};
   localparam int unsigned REG_W      = $clog2(VRF_REGS);
   localparam int unsigned ELEM_W     = $clog2(ELEMS);
   localparam int unsigned LANE_W     = $clog2(LANES);
@@ -135,17 +142,30 @@ module sxrv_hblsu #(
   // of the bus that takes. Both are derived combinationally from op_n_q, which the accept
   // of an operation sets once, so the datapaths never see a vl-dependent compare against
   // a moving counter.
-  logic [LANES-1:0][ELEM_W:0]  op_n_q;       // valid elements of this lane
-  logic [LANES-1:0][CNT_W-1:0] op_beats;     // beats this lane bursts (0 .. BEATS)
-  logic [LANES-1:0][SUB_W-1:0] op_last_sub;  // last valid element of the final beat
+  // A lane owns op_n_e *elements*, which is op_n_q *granules*: one granule per element at SEW 64,
+  // two elements per granule at SEW 32. Everything below - beats, the index inside a beat, the
+  // buffer layout - keeps counting granules, because a granule is what the bus carries and what
+  // the register file stores; only the strobes and the last-element arithmetic need the element
+  // count. `op_odd` marks a lane whose final granule carries one element rather than two.
+  localparam int unsigned NW = ELEM_W + 2;      // element counter: up to 2*ELEMS
 
-  // clamp(vl - first, 0, ELEMS). The clamp is what makes vl beyond the register geometry
+  logic [LANES-1:0]            op_odd;       // ... and its last granule is half filled
+  logic [LANES-1:0][ELEM_W:0]  op_n_q;       // granules this lane fills
+  logic [LANES-1:0][CNT_W-1:0] op_beats;     // beats this lane bursts (0 .. BEATS)
+  logic [LANES-1:0][SUB_W-1:0] op_last_sub;  // last valid granule of the final beat
+
+  logic                        sew32_q;      // this operation moves 32-bit elements
+  logic [31:0]                 epg;          // elements per granule: 1 or 2
+  logic [31:0]                 cap_e;        // elements per lane: ELEMS or 2*ELEMS
+
+  // clamp(vl - first, 0, cap). The clamp is what makes vl beyond the register geometry
   // and vl short of a lane's window both safe, and what keeps LANE_BYTES an upper bound.
-  function automatic logic [ELEM_W:0] vl_lane_elems(input logic [63:0] vl,
-                                                    input logic [63:0] first);
+  function automatic logic [NW-1:0] vl_lane_elems(input logic [63:0] vl,
+                                                  input logic [63:0] first,
+                                                  input int unsigned cap);
     logic [63:0] rem;
     rem = (vl > first) ? (vl - first) : 64'd0;
-    return (rem > 64'(ELEMS)) ? (ELEM_W + 1)'(ELEMS) : (ELEM_W + 1)'(rem);
+    return (rem > 64'(cap)) ? NW'(cap) : NW'(rem);
   endfunction
 
   // ceil(n / EPB). EPB is a power of two, so this is an add and a shift, not a divider,
@@ -161,6 +181,8 @@ module sxrv_hblsu #(
   endfunction
 
   always_comb begin
+    epg   = sew32_q ? 32'd2 : 32'd1;
+    cap_e = sew32_q ? 32'(2*ELEMS) : 32'(ELEMS);
     for (int unsigned l = 0; l < LANES; l++) begin
       op_beats[l]    = beats_of(op_n_q[l]);
       op_last_sub[l] = last_sub_of(op_n_q[l]);
@@ -184,11 +206,6 @@ module sxrv_hblsu #(
 
   logic             op_is_ld;
   logic             op_is_st;
-  // The unit moves 8-byte elements; a 32-bit element vtype would move the wrong bytes, so it is
-  // refused here until the address arithmetic carries the element width.
-  logic             sew_ok;
-  assign sew_ok   = (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == sxrv_pkg::ELEN_MAX);
-
   assign op_is_ld = (req_i.op == sxrv_pkg::OP_VLD);
   assign op_is_st = (req_i.op == sxrv_pkg::OP_VST);
 
@@ -278,6 +295,7 @@ module sxrv_hblsu #(
     fill_reg_o  = '0;
     fill_elem_o = '0;
     fill_data_o = '0;
+    fill_be_o   = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
       // The element stays presented until the VRF grants it, so back-pressure
       // repeats a write instead of skipping it. The last beat of a short lane retires
@@ -289,6 +307,11 @@ module sxrv_hblsu #(
       fill_reg_o[l]  = reg_q;
       fill_elem_o[l] = ELEM_W'((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l]));
       fill_data_o[l] = ld_buf[l][ld_slot(ld_dr_num[l])][int'(ld_sub[l])];
+      // The last granule of an odd-length transfer carries one element, so its upper half is not
+      // part of the operation and must keep whatever the destination held.
+      fill_be_o[l]   = (op_odd[l] &&
+                        (((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l])) == (int'(op_n_q[l]) - 1)))
+                       ? BE_LOW : BE_FULL;
     end
   end
 
@@ -399,7 +422,13 @@ module sxrv_hblsu #(
     wstrb_full = {AXI_DATA_W/8{1'b1}};
     wstrb_last = '0;
     for (int unsigned k = 0; k < EPB; k++)
-      wstrb_last[k*8 +: 8] = (k <= int'(op_last_sub[w_lane])) ? 8'hFF : 8'h00;
+      // A granule inside the burst is full; the last one is full unless the operation ends on an
+      // odd element, in which case only its lower half is written.
+      wstrb_last[k*8 +: 8] = (k < int'(op_last_sub[w_lane]))
+                             ? BE_FULL
+                             : ((k > int'(op_last_sub[w_lane]))
+                                ? '0
+                                : (op_odd[w_lane] ? BE_LOW : BE_FULL));
   end
 
   assign axi_wstrb_o = (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) ?
@@ -481,7 +510,7 @@ module sxrv_hblsu #(
       gen_q        <= '0;
       base_q       <= '0;
       reg_q        <= '0;
-      op_n_q       <= '0;
+      sew32_q      <= 1'b0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
     end else begin
@@ -490,17 +519,7 @@ module sxrv_hblsu #(
       done_o.data    <= '0;
       done_o.fault   <= 1'b0;
       done_o.tval    <= '0;
-      if (accept && !sew_ok) begin
-        // 32-bit elements are not implemented on this unit: fault precisely on the instruction
-        // word instead of moving eight bytes per four-byte element. The unit stays idle, so the
-        // completion is emitted in the accept cycle and nothing downstream is left waiting.
-        busy_q       <= 1'b0;
-        done_valid_o <= 1'b1;
-        done_o.idx   <= req_i.idx;
-        done_o.gen   <= req_i.gen;
-        done_o.fault <= 1'b1;
-        done_o.tval  <= {32'h0, req_i.instr};
-      end else if (accept) begin
+      if (accept) begin
         busy_q      <= 1'b1;
         idx_q       <= req_i.idx;
         gen_q       <= req_i.gen;
@@ -512,10 +531,24 @@ module sxrv_hblsu #(
         // arrives on pr_acc, and reading pr_src2 here would drain whatever register the
         // field's bit pattern happens to name.
         reg_q       <= REG_W'((op_is_ld ? req_i.pr_dst : req_i.pr_acc));
-        // vl becomes the per-lane element count here, once, so every counter below
-        // compares against a register instead of a vl-derived quantity.
-        for (int unsigned l = 0; l < LANES; l++)
-          op_n_q[l] <= vl_lane_elems(req_i.vl, 64'(l) * 64'(ELEMS));
+        // vl becomes the per-lane element count here, once, so every counter below compares
+        // against a register instead of a vl-derived quantity. The granule count is derived from
+        // it combinationally, because how many granules a lane's elements occupy depends on the
+        // width the operation was issued at - which is settled on this same edge.
+        // Both the element count and the granule count are settled on this edge, from the width
+        // carried by the *request*: deriving one of them next cycle from a register this edge is
+        // still writing gives the two counters different opinions of the operation's width, and a
+        // 128-element load then arrives with a granule count that does not fit its counter.
+        sew32_q <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32);
+        for (int unsigned l = 0; l < LANES; l++) begin
+          automatic logic [NW-1:0] ne;
+          automatic int unsigned   cap;
+          cap = (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) ? 2*ELEMS : ELEMS;
+          ne  = vl_lane_elems(req_i.vl, 64'(l) * 64'(cap), cap);
+          op_n_q[l] <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32)
+                       ? (ELEM_W + 1)'((ne + 1'b1) >> 1) : (ELEM_W + 1)'(ne);
+          op_odd[l] <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) && ne[0];
+        end
         ld_active_q <= op_is_ld;
         st_active_q <= op_is_st;
         if (!(op_is_ld || op_is_st)) begin
@@ -692,12 +725,21 @@ module sxrv_hblsu #(
   // the register geometry: a short operation is allowed to sit where a full-width one would
   // run off the top of the address space, and it owes no fills past vl.
   function automatic logic [63:0] op_bytes(input logic [63:0] vl);
-    return (vl > 64'(LANES * ELEMS)) ? 64'(LANES * LANE_BYTES) :
-                                       (vl * 64'(ELEM_BITS / 8));
+    // The lane window is a number of bytes and it does not change with the width: 32 elements of
+    // 8 bytes and 64 elements of 4 bytes are the same 256 bytes per lane.
+    return (vl > 64'(LANES * cap_e)) ? 64'(LANES * LANE_BYTES) :
+                                       (vl * 64'(32'(ELEM_BITS / 8) / epg));
   endfunction
 
-  function automatic int unsigned op_fills(input logic [63:0] vl);
-    return (vl > 64'(LANES * ELEMS)) ? int'(LANES * ELEMS) : int'(vl);
+  // Fills are per granule: ceil(elements / 2) of them at SEW 32 for the same element count. The
+  // width is an argument rather than the registered `sew32_q`, because the expectation is computed
+  // on the accept cycle - the same edge that sets sew32_q - and reading the register there answers
+  // for the *previous* operation.
+  function automatic int unsigned op_fills(input logic [63:0] vl, input bit sew32);
+    int unsigned e;
+    e = sew32 ? 2 : 1;
+    return (vl > 64'(sew32 ? (LANES * 2*ELEMS) : (LANES * ELEMS))) ? int'(LANES * ELEMS)
+                                                         : int'((vl + 64'(e) - 64'd1) / 64'(e));
   endfunction
 
   // The lane arbiter builds a one-hot grant by shifting a single bit, and the beat
@@ -744,7 +786,8 @@ module sxrv_hblsu #(
       if (accept) begin
         fill_seen     <= '0;
         fills_this_op <= 0;
-        exp_fills_op  <= op_is_ld ? op_fills(req_i.vl) : 0;
+        exp_fills_op  <= op_is_ld ? op_fills(req_i.vl,
+                                              sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) : 0;
       end
       // A completion and the accept of the next request may land in the same cycle: the
       // unit is idle for that whole cycle, so it is a legal hand-off and not a

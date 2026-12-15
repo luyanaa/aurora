@@ -12,7 +12,7 @@ exists: a calibrated design argument, the quantitative model behind it — vendo
 `generator/engine/`, driven by one JSON design point, and wired into both the RTL header
 and the generated report tables — and a verified hardware scaffold for the issue boundary:
 rename, 16-entry queue, two-port dispatch, sequencer, shared TLB, store-buffer gate and
-frontend hooks, all lint-clean and passing 471 checks under Verilator - the last sixteen of which
+frontend hooks, all lint-clean and passing 477 checks under Verilator - the last sixteen of which
 compare a toolchain-built RVV program against Spike's own output, element for element, and exercise
 the register file at three element widths. What does
 not exist: the vector datapath itself, and an elaborated CVA6 overlay (the anchors are
@@ -55,7 +55,7 @@ Three observations drive every decision in the design documents.
 | `rtl/sxrv/` | The SX-RV hardware. Integration: rename file, 16-entry issue queue, sequencer, dispatcher, shared L2 TLB, store gate, frontend hooks. Execution (Phase 1): banked vector register file, lane with integer ALU and the cvfpu FP64 FMA, vector function unit, unit-stride HBLSU and indexed HOLSU sharing one 512-bit AXI4 master, latency-injectable RAM model, and the core that routes dispatch ports to units. `sxrv_config.svh` is generated. |
 | `rtl/area/` | Area budget, split into a fixed *integration* cost (checked against the 520 kGE planning figure) and a per-lane *execution* cost (checked against a 1 000 kGE ceiling at the default lane count). The CVA6 delta is checked against the 1.05 MGE red line. |
 | `overlay/` | The CVA6 side: the CV-X-IF shim and the machine-checked integration anchors. Nothing here edits `deps/cva6`. |
-| `verif/` | Eight directed testbenches (sequencer, peripherals, lane, HBLSU, HOLSU, core, CV-X-IF shim, VRF geometry) plus a function-unit stub and the differential driver; `make sim` runs 455 checks, `make sim-geo` adds 6 at three element widths (1 792 element comparisons), `make sim-diff` adds 10 against Spike's golden array, `make sim-shim` runs 59 more against CVA6's own CV-X-IF typedefs, and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA. |
+| `verif/` | Eight directed testbenches (sequencer, peripherals, lane, HBLSU, HOLSU, core, CV-X-IF shim, VRF geometry) plus a function-unit stub and the differential driver; `make sim` runs 461 checks, `make sim-geo` adds 6 at three element widths (1 792 element comparisons), `make sim-diff` adds 10 against Spike's golden array, `make sim-shim` runs 59 more against CVA6's own CV-X-IF typedefs, and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA. |
 | `scripts/` | `check_area.py`, `check_anchors.py`, `apply_overlay.py`. |
 | `ppa/` | Measured area, timing and FPGA fit: two container images (IIC-OSIC-TOOLS, OpenXC7), the ASIC/FPGA/core flows, and the committed results. See [`ppa/README.md`](ppa/README.md). |
 | `regression/` | Runs against the *dependencies*: the pinned CVA6 commit, the open toolchains, the PDKs. Nine stages from `env` to `sim-run`, results in `regression/results/`. See [`regression/README.md`](regression/README.md) and [`reports/12`](reports/12-cva6-regression.md). |
