@@ -41,13 +41,13 @@ _start:
         li      t2, C_BASE
         li      t3, 0                     # i
         li      t4, N
-        li      t7, 3
+        li      a7, 3                     # 3.0; RISC-V has t0-t6, there is no t7
 fill:
         slli    t5, t3, 3
         add     t6, t0, t5
         sd      t3, 0(t6)                 # A[i] = i
         add     t6, t1, t5
-        sd      t7, 0(t6)                 # B[i] = 3
+        sd      a7, 0(t6)                 # B[i] = 3
         add     t6, t2, t5
         slli    t5, t3, 1
         sd      t5, 0(t6)                 # C[i] = 2i

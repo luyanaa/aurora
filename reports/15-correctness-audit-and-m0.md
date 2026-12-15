@@ -822,3 +822,56 @@ the one to build first:
 The second is a few hundred lines of testbench and it exercises exactly what a differential is for -
 the vector datapath against a reference implementation - without waiting for the scalar core to
 boot. It is the next increment.
+
+## 15.15 The differential driver, and the bug it found on the first run
+
+The toolchain and Spike are installed (§15.14), so the reference side exists. This section is the
+RTL side: `verif/tb_sxrv_diff.sv`, a *vector-trace driver*. It reads the loop body's instruction
+words out of the toolchain's own output, feeds each one to `sxrv_core` with the scalar operand
+values the program would have in `rs1`, executes the loop's control flow in SystemVerilog (there is
+no scalar core in simulation), and then compares the C array against Spike's.
+
+**It does not pass, and the numbers are more useful than a pass would have been.** With `A[i] = i`,
+`B[i] = 3`, `C[i] = 2i`, N = 300 and `vsetvli` giving vl = 256 then 44:
+
+| Observation | Value |
+| --- | --- |
+| loop iterations | 2 (vl = 256, then 44) — the strip-mine is right |
+| AR handshakes | 18 = 3 loads × 6 lane-bursts, matching `vl` per lane |
+| AW handshakes | 6 = 4 lanes + 2 lanes, matching `vl` per lane |
+| load data (R beats) | 0, 8, 16, … = `A[i] = i` — the loads read the right memory |
+| store data (W beats) | 0, 16, 32, 48 per 64-byte beat = `2i`, not `5i` |
+| `perf_compute` | 128 elements in the first iteration |
+| final maps, iteration 1 | `v1 32/32`, `v2 1/1`, `v3 3/3` |
+
+The store is writing the value its data register held **before** the fused multiply-add. The
+register maps explain the shape: allocation is lowest-free, so the loads land on 32, then 1 (freed
+by the previous commit), then 2, and the FMA's destination is 3 — the register the third load freed.
+`v3 3/3` at the end of the iteration is therefore *consistent*: `spec[3] = arch[3] = 3` is the FMA's
+destination, and the store's `pr_acc` points at it. So the rename is doing what it should, and the
+data the store read out of that register is what the FMA was supposed to overwrite.
+
+That narrows it to the compute write path or to the store's read of `pr_acc`, and it is a real
+finding rather than a testbench artefact: the same three-instruction sequence (load, fused
+multiply-add, store) is exercised by directed tests, but never with the *destination register
+recycled back to the store's own read* in the same iteration. Which is exactly the case a
+strip-mined loop produces, and exactly the reason to run a real program instead of more directed
+tests.
+
+Three things are worth stating plainly.
+
+* The driver **runs**: 10 checks, the loop iterates the right number of times, the AR/AW counts
+  match the per-lane `vl` arithmetic, and the loads return the right data. What fails is one check -
+  the array comparison.
+* It is **not** in `make check`. A test that fails is not allowed to be either green or absent, so it
+  lives in the tree as `tb_sxrv_diff.sv` with a status banner and this section, and `make sim-diff`
+  is not wired into the suite until it passes.
+* The next action is a signal-level trace of `pr_dst`, `pr_acc` and the lane's write enable across
+  one iteration. The hypothesis to test first is that the FMA's lane writes `pr_acc` (the accumulator
+  it read) rather than `pr_dst`, which would leave the store reading the pre-FMA value exactly as
+  observed; the alternative is that the store's `pr_acc` is sampled before the FMA commits its
+  mapping, which the map dump above argues against.
+
+One more thing the exercise produced: `verif/toolchain/rvv_triad.S` did not assemble the first time
+because it used `t7`. RISC-V has `t0`–`t6`; `t7` is an ARM/MIPS name. A toolchain catches that in a
+second, and it is the cheapest possible illustration of why the reference side is worth having.

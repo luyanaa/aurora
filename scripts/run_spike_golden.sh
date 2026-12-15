@@ -81,4 +81,34 @@ if [ "$(sed -n 1p "$FIRST")" != "0000000000000000" ] || [ "$(sed -n 300p "$FIRST
   exit 1
 fi
 
-echo "PASS spike golden: 300 words of C written to verif/toolchain/golden/triad_c.hex (C[i] = 5i)"
+# The loop body's instructions, address range [loop, done) from the symbol table, filtered to the
+# vector/config encodings: the scalar bookkeeping between them is executed by the trace driver, not
+# by the RTL, and dumping it here would invite the driver to depend on it.
+LOOP_PC="$("${CROSS}nm" "$ELF" | awk '$3 == "loop" { print $1 }')"
+if [ -z "$LOOP_PC" ]; then
+  echo "FAIL spike golden: label 'loop' is not in the symbol table"
+  exit 1
+fi
+"${CROSS}objdump" -d --start-address=0x"$LOOP_PC" --stop-address=0x"$DONE_PC" "$ELF" \
+  > "$WORK/loop.dis"
+python3 - "$WORK/loop.dis" "$OUTDIR/triad_loop.hex" <<'PY2'
+import re, sys
+words = []
+for line in open(sys.argv[1]):
+    m = re.match(r"^\s*[0-9a-f]+:\s+([0-9a-f]{8})\s", line)
+    if not m:
+        continue
+    w = int(m.group(1), 16)
+    opcode = w & 0x7f
+    funct3 = (w >> 12) & 0x7
+    # OP-V, and the 0x07/0x27 load/store space: the instructions the RTL executes.
+    if opcode == 0x57 or (opcode in (0x07, 0x27) and funct3 == 7):
+        words.append(w)
+with open(sys.argv[2], "w") as f:
+    for w in words:
+        f.write("%08x\n" % w)
+if not words:
+    sys.exit("no vector instructions extracted from the loop body")
+PY2
+
+echo "PASS spike golden: 300 words of C in verif/toolchain/golden/triad_c.hex, $(wc -l < "$OUTDIR/triad_loop.hex") loop instructions in triad_loop.hex"
