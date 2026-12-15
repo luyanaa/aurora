@@ -1329,3 +1329,66 @@ than leaving to be inferred from a green suite:
 `make check` after this work: **453 checks** (sequencer 134, peripherals 22, lane 35, HBLSU 141,
 HOLSU 77, core 28, differential 10, geometry 6), plus 1 792 element comparisons inside the geometry
 walk that the tally counts as two assertions per width rather than one per element.
+
+## 15.21 SEW 32 in the lanes: two elements per granule, measured
+
+Stage 2 of the FP32 work: a 32-bit element is now a real configuration, not a `vill`. The address
+arithmetic of the register file did not change to get there, and that is the design decision this
+section records.
+
+**Granule versus element.** The register file stores 64-bit *granules*; an element is `SEW` bits of
+one. At SEW 64 the two are the same object, which is why every earlier section could conflate them.
+At SEW 32 a granule carries two elements, so:
+
+- a lane's slice is `ELEMS` granules = `2 x ELEMS` elements, and the element index space the
+  sequencer hands down doubles with the width;
+- the lane reads one granule and computes *both* elements in the same cycle, each with its own
+  32-bit ALU (a 64-bit add over the granule would carry out of the low half into the high one);
+- the write is a granule write with byte strobes, so an element past `vl` keeps what it held.
+
+That last point is where the register file needed a new port: `wr0_be_i`/`wr1_be_i`, one bit per
+byte of the granule. A partial granule is exactly what a narrower element produces at an odd `vl`,
+and without strobes the tail of one element would overwrite the head of the next.
+
+**Measured, not asserted.** The 32-granule SEW-32 add in `tb_sxrv_lane` retires 64 elements in 33
+cycles — 0.51 cycles per element, against 1.03 for the 32-element SEW-64 add in the same lane. The
+doubling is the point of the change: the same storage, the same ports, twice the elements.
+
+| Operation | Elements | Cycles | Cycles/element |
+| --- | --- | --- | --- |
+| `vadd.vv` SEW 64 | 32 | 33 | 1.03 |
+| `vadd.vv` SEW 32 | 64 | 33 | 0.51 |
+| FP64 FMA `vfmacc.vv` SEW 64 | 32 | 37 | 1.15 |
+
+**The defect this stage produced, and how it presented.** The completion test in `sxrv_lane`
+compared the next granule index against `walk_q`, which is an *element* count. At SEW 32 that
+comparison is 32 < 64 — true — so the index ran one past the last granule and `EW'(32)` truncated it
+to zero. The lane then re-walked the same 32 granules for ever: 166 981 repetitions of the same
+operation in 40 seconds of simulation before I stopped looking at the log and started looking at the
+trace. The fix is that the bound is `walk_g`, the granule count, and the same stale comparison in
+the "collector did not advance" assertion had to be corrected with it — an assertion that would
+have fired on the last granule of *every* SEW-32 operation, which is worse than not having it.
+
+This is the same class of defect as the VIQ occupancy bug (§15.5) and the FP queue pointer bug
+before it: two counters in different units, and the code assuming they are one.
+
+**What is deliberately still a fault.** Nothing in this repository should silently do the wrong
+thing, so the parts that are not implemented refuse the operation precisely:
+
+| Operation at SEW 32 | Behaviour | Why |
+| --- | --- | --- |
+| integer arithmetic | computes, 2 elements/granule/cycle | this round |
+| `vle32.v` / `vse32.v` | precise fault on the instruction word | the LSUs' address, strobe and burst arithmetic is written for 8-byte elements |
+| gather / scatter | precise fault | same, plus the base+index semantics are still outstanding |
+| FP (`vfmacc.vv` etc.) | precise fault | the macro-cell is binary64; packed binary32 is stage 3 |
+| SEW 8 / SEW 16 | `vill`, so `vl = 0` | the lanes split a granule in two, not in four or eight |
+
+**One check had to change its contract.** `T16` in the sequencer testbench asserted that SEW 32
+"is a legal RVV configuration this datapath cannot honour" and therefore sets `vill`. That was true
+when it was written and is not true now, so it is replaced rather than deleted: the same
+`vsetvli e32,m1,ta,ma` now has to resolve *without* `vill` and return `VLEN/32` as `vlmax`, and a new
+check keeps the half of the old contract that still holds — SEW 8 still sets `vill` and still forces
+`vl = 0`.
+
+`make check` after this work: **471 checks** (sequencer 137, peripherals 31, lane 41, HBLSU 141,
+HOLSU 77, core 28, differential 10, geometry 6), lint clean, area/anchors/overlay/generator green.

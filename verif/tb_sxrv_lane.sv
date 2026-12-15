@@ -29,7 +29,8 @@ module tb_sxrv_lane;
   logic         start = 1'b0;
   logic [31:0]  instr = '0;
   logic [sxrv_pkg::PR_BITS-1:0] pr_src1 = '0, pr_src2 = '0, pr_dst = '0, pr_acc = '0;
-  logic [$clog2(ELEMS+1)-1:0]   elems = '0;
+  logic [$clog2(2*ELEMS+1)-1:0] elems = '0;
+  logic         sew32 = 1'b0;   // vtype says 32-bit elements
   logic         busy, done;
   logic         fill_en = 1'b0;
   logic [sxrv_pkg::PR_BITS-1:0] fill_reg = '0;
@@ -71,6 +72,7 @@ module tb_sxrv_lane;
       .pr_dst_i     (pr_dst),
       .pr_acc_i     (pr_acc),
       .elems_i      (elems),
+      .sew32_i      (sew32),
       .busy_o       (busy),
       .done_o       (done),
       .fill_en_i    (fill_en),
@@ -163,7 +165,7 @@ module tb_sxrv_lane;
       // No renaming here, so vd's previous mapping is the destination register itself:
       // that is what a fused multiply-add reads as its accumulator.
       pr_acc  = d[sxrv_pkg::PR_BITS-1:0];
-      elems   = n[$clog2(ELEMS+1)-1:0];
+      elems   = n[$clog2(2*ELEMS+1)-1:0];
       @(negedge clk);
       start   = 1'b0;
       cyc0    = cyc;
@@ -473,6 +475,82 @@ module tb_sxrv_lane;
 `endif
     end
 
+    // ------------------------------------------- L17 two 32-bit elements per granule
+    //
+    // At SEW 32 a 64-bit granule holds two elements, so the same storage carries twice as many
+    // and the lane computes both in the cycle it reads one granule. The check is that each half
+    // is its own 32-bit add: a 64-bit add over the granule would carry out of the low half into
+    // the high one, which is the defect a packed datapath exists to avoid.
+    begin
+      logic [63:0] got;
+      logic [31:0] a_lo, a_hi, b_lo, b_hi;
+      int unsigned bad;
+      // The low halves sum to 0x1_0000_0000, i.e. 0 in 32 bits; the high halves sum to 5.
+      a_lo = 32'hFFFF_FFFF;  a_hi = 32'h0000_0002;
+      b_lo = 32'h0000_0001;  b_hi = 32'h0000_0003;
+      sew32 = 1'b1;
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        fill(R_A, e, {a_hi, a_lo});
+        fill(R_B, e, {b_hi, b_lo});
+      end
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 2*ELEMS);
+      bad = 0;
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        drain_read(R_C, e, got);
+        if (got[31:0] !== (a_lo + b_lo)) bad++;
+        if (got[63:32] !== (a_hi + b_hi)) bad++;
+      end
+      $display("  L17 64-element SEW-32 VADD: %0d cycles, %0d.%02d per element (32 granules)",
+               last_cycles, last_cycles / 64, ((last_cycles * 100) / 64) % 100);
+      check("L17 SEW 32: 64 elements out of 32 granules, both halves computed", bad == 0);
+      check("L17 the low half wrapped and did not carry into the high half",
+            (32'(a_lo + b_lo) == 32'h0) && (a_hi + b_hi == 32'h5));
+    end
+
+    // --------------------------------------- L18 a granule is written by halves
+    //
+    // Five elements at SEW 32 is two full granules and half of a third. The tail-agnostic policy
+    // says the element past vl is not written at all, so the high half of granule 2 has to keep
+    // what it held; writing the whole granule would overwrite an element the ISA leaves alone.
+    begin
+      logic [63:0] got;
+      logic [63:0] keep;
+      sew32 = 1'b1;
+      keep  = 64'hDEAD_BEEF_AAAA_5555;
+      fill(R_A, 2, 64'h0000_0007_1111_1111);
+      fill(R_B, 2, 64'h0000_0002_2222_2222);
+      fill(R_C, 2, keep);                      // the destination's previous content
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+      drain_read(R_C, 2, got);
+      check("L18 SEW 32: element 4 (low half) is computed",
+            got[31:0] === (32'h1111_1111 + 32'h2222_2222));
+      check("L18 SEW 32: element 5 is past vl and keeps its previous value",
+            got[63:32] === keep[63:32]);
+      sew32 = 1'b0;
+    end
+
+    // ------------------------------------- L19 an FP operation at SEW 32 faults
+    begin
+      sew32 = 1'b1;
+      @(negedge clk);
+      start   = 1'b1;
+      instr   = enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B);
+      pr_src1 = R_A[sxrv_pkg::PR_BITS-1:0];
+      pr_src2 = R_B[sxrv_pkg::PR_BITS-1:0];
+      pr_dst  = R_C[sxrv_pkg::PR_BITS-1:0];
+      pr_acc  = R_C[sxrv_pkg::PR_BITS-1:0];
+      elems   = 4;
+      #1;
+      check("L19 FP at SEW 32 faults: the cell is binary64, packed binary32 is not modelled",
+            lane_fault);
+      @(negedge clk);
+      start = 1'b0;
+      sew32 = 1'b0;
+      #1;
+      check("L19 the same operation at SEW 64 does not fault", !lane_fault);
+      while (!done) @(negedge clk);
+    end
+
     // ---------------------------------------------------------------- L13 flush
     @(negedge clk);
     start   = 1'b1;
@@ -480,7 +558,7 @@ module tb_sxrv_lane;
     pr_src1 = R_A[sxrv_pkg::PR_BITS-1:0];
     pr_src2 = R_B[sxrv_pkg::PR_BITS-1:0];
     pr_dst  = R_C[sxrv_pkg::PR_BITS-1:0];
-    elems   = ELEMS[$clog2(ELEMS+1)-1:0];
+    elems   = ELEMS[$clog2(2*ELEMS+1)-1:0];
     @(negedge clk);
     start = 1'b0;
     @(negedge clk);

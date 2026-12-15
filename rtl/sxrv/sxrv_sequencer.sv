@@ -201,7 +201,10 @@ module sxrv_sequencer #(
   assign vset_vtypei     = sxrv_pkg::sxrv_vset_vtypei(issue_instr_i, issue_rs2_i);
   assign vset_avl        = sxrv_pkg::sxrv_vset_avl(issue_instr_i, issue_rs1_i);
   assign vset_vtype_next = sxrv_pkg::sxrv_vtype_resolve(vset_vtypei);
-  assign vset_vl_next    = sxrv_pkg::sxrv_vset_vl(vset_vtype_next, vset_avl, VL_ELEMS);
+  // The clamp takes the register width in bits, because VLMAX is VLEN/SEW and SEW is part of the
+  // vtype being configured - a 32-bit element doubles the element count in the same registers.
+  assign vset_vl_next    = sxrv_pkg::sxrv_vset_vl(vset_vtype_next, vset_avl,
+                                                  VL_ELEMS * sxrv_pkg::ELEN_BITS);
 
   // The overlay's copy when it drives one, the file's own speculative value otherwise.
   assign vl_src    = vl_valid_i ? vl_i    : csr_vl;

@@ -72,6 +72,11 @@ module sxrv_vcsr #(
 );
 
   localparam logic [63:0] VTYPE_RESET = 64'h0000_0000_0000_0018;   // vsew = 64, vlmul = 1
+  // VLMAX of the configuration currently held, which is not a constant: the same register holds
+  // VLEN/64 elements at SEW 64 and twice as many at SEW 32.
+  function automatic logic [63:0] vlmax_of(input logic [63:0] vtype);
+    return 64'(VLEN_BITS) / 64'(sxrv_pkg::sxrv_vtype_sew(vtype));
+  endfunction
 
   logic [63:0] vtype_spec, vl_spec;
   logic [63:0] vtype_arch, vl_arch;
@@ -80,6 +85,14 @@ module sxrv_vcsr #(
   assign vl_spec_o    = vl_spec;
   assign vtype_arch_o = vtype_arch;
   assign vl_arch_o    = vl_arch;
+  // vlmax of the architectural configuration: the vector CSRs are read by software that has
+  // already configured vtype, so this is the number `vl` is allowed to reach.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [63:0] vlmax_spec, vlmax_arch;
+  /* verilator lint_on UNUSEDSIGNAL */
+  assign vlmax_spec   = vlmax_of(vtype_spec);
+  assign vlmax_arch   = vlmax_of(vtype_arch);
+
   assign vstart_o     = 64'h0;
   assign vlenb_o      = 64'(VLEN_BITS / 8);
 
@@ -118,9 +131,10 @@ module sxrv_vcsr #(
         else $error("sxrv_vcsr: vtype above bit 7 is not zero (%h)", vtype_spec);
       assert (!sxrv_pkg::sxrv_vtype_vill(vtype_spec) || (vl_spec == '0))
         else $error("sxrv_vcsr: vill with a non-zero vl (%0d)", vl_spec);
-      assert (vl_spec <= 64'(VL_ELEMS)) else $error("sxrv_vcsr: vl %0d above vlmax", vl_spec);
+      assert (vl_spec <= vlmax_spec)
+        else $error("sxrv_vcsr: vl %0d above vlmax %0d", vl_spec, vlmax_spec);
       if (commit_valid_i)
-        assert (commit_vl_i <= 64'(VL_ELEMS))
+        assert (commit_vl_i <= vlmax_of(commit_vtype_i))
           else $error("sxrv_vcsr: committing vl %0d above vlmax", commit_vl_i);
       if (set_valid_i)
         assert (set_vtype_i == sxrv_pkg::sxrv_vtype_resolve(set_vtype_i))

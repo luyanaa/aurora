@@ -305,7 +305,13 @@ module sxrv_holsu #(
   assign instr_indexed = (disp_req_i.instr[14:12] == sxrv_pkg::F3_VECTOR) &&
                          (disp_req_i.instr[31:26] == sxrv_pkg::F6_VGATHER);
   assign instr_store   = (instr_opc == sxrv_pkg::OPC_STORE_FP);
-  assign disp_ok       = instr_indexed &&
+  // The unit moves 8-byte elements, so a 32-bit element vtype is a transfer it would get exactly
+  // wrong. It is classified as unsupported here and faults precisely on the instruction word,
+  // the same path an unclassified form takes, rather than moving eight bytes per four-byte
+  // element. The gate comes off when the element width reaches the address arithmetic.
+  logic       sew_ok;
+  assign sew_ok        = (sxrv_pkg::sxrv_vtype_sew(disp_req_i.vtype) == sxrv_pkg::ELEN_MAX);
+  assign disp_ok       = instr_indexed && sew_ok &&
                          ((instr_opc == sxrv_pkg::OPC_LOAD_FP) ||
                           (instr_opc == sxrv_pkg::OPC_STORE_FP) ||
                           (instr_opc == sxrv_pkg::OPC_OP_V));

@@ -332,6 +332,34 @@ module tb_sxrv_periph;
     tlb_rsp_ack[2] = 1'b0;
 
     $display("---------------------------------------------");
+    // ------------------------------------------------------- SEI element width
+    //
+    // The resolver is the gate between "the field exists" and "the datapath implements it", and
+    // VLMAX has to follow the width the instruction asks for: the same registers hold 256
+    // elements at SEW 64 and 512 at SEW 32. These are package functions, so they are checked
+    // here rather than through a core that would need a full program to reach them.
+    begin
+      logic [63:0] vt64, vt32, vt8;
+      vt64 = sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0018);   // e64, m1
+      vt32 = sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0010);   // e32, m1
+      vt8  = sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0000);   // e8,  m1
+      check("P1 SEW 64 resolves without vill",  !sxrv_pkg::sxrv_vtype_vill(vt64));
+      check("P2 SEW 32 resolves without vill",  !sxrv_pkg::sxrv_vtype_vill(vt32));
+      check("P3 SEW 8 still sets vill: the lanes hold 64-bit granules, not bytes",
+            sxrv_pkg::sxrv_vtype_vill(vt8));
+      check("P4 SEW 64 is one element per granule", sxrv_pkg::sxrv_vtype_epg(vt64) == 1);
+      check("P5 SEW 32 is two elements per granule", sxrv_pkg::sxrv_vtype_epg(vt32) == 2);
+      // VLMAX = VLEN/SEW with the same VLEN: the element count doubles, the storage does not.
+      check("P6 VLMAX at SEW 64 is VLEN/64",
+            sxrv_pkg::sxrv_vset_vl(vt64, 64'd100000, 16384) == 64'd256);
+      check("P7 VLMAX at SEW 32 is VLEN/32",
+            sxrv_pkg::sxrv_vset_vl(vt32, 64'd100000, 16384) == 64'd512);
+      check("P8 an AVL below VLMAX is honoured unchanged",
+            sxrv_pkg::sxrv_vset_vl(vt32, 64'd37, 16384) == 64'd37);
+      check("P9 vill forces vl = 0 whatever the AVL is",
+            sxrv_pkg::sxrv_vset_vl(vt8, 64'd1000, 16384) == 64'd0);
+    end
+
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors == 0) $display("PASS tb_sxrv_periph");
     else             $display("FAIL tb_sxrv_periph");

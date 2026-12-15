@@ -70,7 +70,8 @@ module sxrv_lane #(
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_src2_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_dst_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_acc_i,     // vd's value before this operation
-    input  logic [$clog2(ELEMS+1)-1:0]   elems_i,      // elements this lane computes
+    input  logic [$clog2(2*ELEMS+1)-1:0] elems_i,      // elements this lane computes
+    input  logic                         sew32_i,      // vtype says 32-bit elements
     input  logic [2:0]                   frm_i,        // RISC-V rounding mode for FP operations
     input  logic                         vta_i,        // vtype[6]: 1 = tail agnostic
     // The requested rounding mode cannot be honoured by the compiled macro-cell. Raised on the
@@ -98,10 +99,14 @@ module sxrv_lane #(
     output logic [31:0]                  perf_stall_o   // cycles lost to a denied bank read
 );
 
-  localparam int unsigned EW = $clog2(ELEMS);
+  localparam int unsigned EW = $clog2(ELEMS);         // granule index in this lane's slice
   // The FPU's operand width. Not EBITS: see the note at fp_a.
   localparam int unsigned FP_BITS = 64;
-  localparam int unsigned CW = $clog2(ELEMS + 1);
+  // The walk is counted in *elements*, and a granule holds up to two of them at SEW 32, so the
+  // counters are one bit wider than the granule index. Keeping the two apart is what stops an
+  // element count from being used as a granule address.
+  localparam int unsigned CW = $clog2(2*ELEMS + 1);
+  localparam int unsigned BE_W = EBITS / 8;
   localparam int unsigned NP = sxrv_pkg::VRF_RD_PORTS;
 
   localparam int unsigned P_VS1 = sxrv_pkg::RD_PORT_VS1;
@@ -117,6 +122,7 @@ module sxrv_lane #(
   sxrv_pkg::lane_op_e op_q;
   logic [CW-1:0]      walk_q;        // elements to write: computed ones plus the tail
   logic [CW-1:0]      compute_q;     // elements below vl
+  logic               epg2_q;        // 1 = two 32-bit elements per granule (SEW 32)
 
   // -----------------------------------------------------------------------------
   // Collector: the element being gathered
@@ -170,6 +176,8 @@ module sxrv_lane #(
   logic               hold_valid_q;
   logic               hold_en_q;     // the parked element is a computed one, not a copy
   logic [EBITS-1:0]   hold_data_q;
+  logic [BE_W-1:0]    hold_be_q;     // a partial granule stays partial while it is parked
+  logic [BE_W-1:0]    hold_be_d;
   logic [EW-1:0]      hold_elem_q;
 
   logic [31:0]        perf_q, comp_q, stall_q;
@@ -206,7 +214,19 @@ module sxrv_lane #(
   logic [OP_PORTS-1:0] req_q;        // ... and the mask issued last cycle
 
   assign is_fp_op = sxrv_pkg::sxrv_lane_is_fp(op_q);
-  assign dat_en   = 32'(elem_q) < 32'(compute_q);
+  // elem_q indexes the *granule*; compute_q and walk_q count *elements*. At SEW 64 the two are
+  // the same number and epg = 1, so this collapses to the single-element case. At SEW 32 a granule
+  // carries two elements and each is computed, merged or left alone on its own: that is the whole
+  // difference between 32 elements and 64 elements in the same storage.
+  logic [CW-1:0]    walk_g;      // granules to write
+  logic [CW-1:0]    gap_e;       // index of this granule's first element
+  logic             dat_lo, dat_hi;
+
+  assign walk_g = epg2_q ? CW'((walk_q + 1'b1) >> 1) : walk_q;
+  assign gap_e  = epg2_q ? CW'(elem_q) * 2 : CW'(elem_q);
+  assign dat_lo = (gap_e < compute_q);
+  assign dat_hi = epg2_q && ((gap_e + 1'b1) < compute_q);
+  assign dat_en = dat_lo;
   assign fp_q_full = (fp_q_cnt == FPQ_FULL);
   // Arrival: the macro returns results in launch order, so the pulse belongs to the entry at the
   // arrival pointer, which is the oldest one still waiting for data. The write happens later.
@@ -218,7 +238,7 @@ module sxrv_lane #(
   // out in the very cycle element E completes, so its data arrives as E retires instead of a
   // cycle later. Without it every element costs two cycles with the banks perfectly free -
   // the measured difference between 33 and 64 cycles for a 32-element add.
-  assign issue_next = element_done && (elem_next < walk_q);
+  assign issue_next = element_done && ((CW'(elem_next)) < walk_g);
 
   // Requests cover either the operands still missing for this element, or all three for the
   // next one.
@@ -270,11 +290,15 @@ module sxrv_lane #(
       .wr0_reg_i   (pr_dst_i[$clog2(REGS)-1:0]),
       .wr0_elem_i  (wr0_elem),
       .wr0_data_i  (wr0_data),
+      .wr0_be_i    (wr0_be),
       .wr0_ready_o (wr0_ready),
       .wr1_en_i    (fill_en_i),
       .wr1_reg_i   (fill_reg_i),
       .wr1_elem_i  (fill_elem_i),
       .wr1_data_i  (fill_data_i),
+      // A loader fill writes whole elements, and at SEW 32 that is a half-granule write the
+      // HBLSU will drive once it moves 4-byte elements; until then it is always full.
+      .wr1_be_i    ({BE_W{1'b1}}),
       .wr1_ready_o (fill_ready_o)
   );
 
@@ -337,8 +361,12 @@ module sxrv_lane #(
   // start cycle, so this decodes the instruction the lane is being started with instead.
   // Deliberately not qualified by start_i: the VFU has to know this *before* deciding to start
   // the lanes, and a start-qualified signal would close a combinational loop through it.
+  // Two reasons a lane refuses an operation, and both are properties of the cell rather than of
+  // the element: a rounding mode the compiled macro cannot honour, and an FP operation at SEW 32,
+  // which is a packed binary32 op the binary64 cell does not implement. Either way the operation
+  // faults precisely instead of computing something the ISA did not ask for.
   assign fault_o = sxrv_pkg::sxrv_lane_is_fp(sxrv_pkg::sxrv_lane_decode(instr_i)) &&
-                   !sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE);
+                   ((!sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE)) || sew32_i);
 
   // -----------------------------------------------------------------------------
   // Element ALU (integer)
@@ -362,31 +390,59 @@ module sxrv_lane #(
   // element the collector just completed. The control keeps the three mutually exclusive.
   // -----------------------------------------------------------------------------
   logic [EBITS-1:0] el_val;
+  logic [BE_W-1:0]  el_be;
   logic        wr_req;
+  logic [BE_W-1:0]  wr0_be;
 
-  // An element below vl is computed; an element at or past vl keeps the accumulator, which
-  // is the tail merge. A lane with no computed elements is therefore a pure copy.
+  // An element below vl is computed; an element at or past vl keeps the accumulator, which is the
+  // tail merge. A lane with no computed elements is therefore a pure copy.
+  //
+  // At SEW 32 the two halves are independent: the low element can be computed while the high one
+  // is past vl, and the strobe then writes the low half only. That is the case an odd `vl` or a
+  // tail-agnostic walk ends on, and writing the whole granule there would corrupt the element the
+  // ISA says must not be touched.
+  logic [31:0] lo, hi;
+
   always_comb begin
-    el_val = dat_en ? int_alu(op_q, op_vs2, op_vs1) : op_acc;
+    lo = op_acc[31:0];
+    hi = op_acc[63:32];
+    el_val = op_acc;
+    el_be  = {BE_W{1'b1}};
+    if (epg2_q) begin
+      lo = dat_lo ? int_alu(op_q, {32'b0, op_vs2[31:0]}, {32'b0, op_vs1[31:0]})[31:0] : op_acc[31:0];
+      hi = dat_hi ? int_alu(op_q, {32'b0, op_vs2[63:32]}, {32'b0, op_vs1[63:32]})[31:0]
+                  : op_acc[63:32];
+      el_val = {hi, lo};
+      el_be  = dat_hi ? {BE_W{1'b1}} : {{(BE_W/2){1'b0}}, {(BE_W/2){1'b1}}};
+    end else begin
+      el_val = dat_en ? int_alu(op_q, op_vs2, op_vs1) : op_acc;
+      el_be  = {BE_W{1'b1}};
+    end
   end
 
   always_comb begin
     wr_req  = 1'b1;
     wr0_elem= elem_q;
     wr0_data= el_val;
+    wr0_be  = el_be;
     if (hold_valid_q) begin
       wr0_elem = hold_elem_q;
       wr0_data = hold_data_q;
+      wr0_be   = hold_be_q;
     end else if (fp_head_ready) begin
       wr0_elem = fp_q_elem[fp_q_rd];
       wr0_data = fp_q_en[fp_q_rd] ? fp_q_data[fp_q_rd] : fp_q_c[fp_q_rd];
+      // An FP result is a whole binary64 element, so it always fills its granule.
+      wr0_be   = {BE_W{1'b1}};
     end else if (all_here && !is_fp_op) begin
       wr0_elem = elem_q;
       wr0_data = el_val;
+      wr0_be   = el_be;
     end else begin
       wr_req  = 1'b0;
       wr0_elem= '0;
       wr0_data= '0;
+      wr0_be  = '0;
     end
   end
 
@@ -428,6 +484,7 @@ module sxrv_lane #(
     opv_d        = opv_q;
     opd_d        = opd_q;
     hold_valid_d = hold_valid_q;
+    hold_be_d    = hold_be_q;
     hold_en_d    = hold_en_q;
     hold_data_d  = hold_data_q;
     hold_elem_d  = hold_elem_q;
@@ -459,11 +516,12 @@ module sxrv_lane #(
       perf_d = perf_q + 32'd1;
       if (hold_valid_q) begin
         hold_valid_d = 1'b0;
-        if (hold_en_q) comp_d = comp_q + 32'd1;
+        if (hold_en_q) comp_d = comp_q + (epg2_q ? 32'd2 : 32'd1);
       end else if (fp_head_write) begin
         if (fp_q_en[fp_q_rd]) comp_d = comp_q + 32'd1;
       end else if (all_here && !is_fp_op) begin
-        if (dat_en) comp_d = comp_q + 32'd1;
+        // Two elements retired if the granule carried two computed ones.
+        comp_d = comp_q + (dat_lo ? 32'd1 : 32'd0) + (dat_hi ? 32'd1 : 32'd0);
       end
     end
 
@@ -477,10 +535,13 @@ module sxrv_lane #(
         end
     end
 
-    // Element completion: advance the collector, or finish the operation.
+    // Element completion: advance the collector, or finish the operation. The comparison is
+    // against the *granule* count: walking against the element count at SEW 32 lets the granule
+    // index run one past the last granule, and the truncation to EW then wraps it to zero, which
+    // restarts the whole operation and never completes.
     if (element_done) begin
       opv_d = '0;
-      if (elem_next >= walk_q) begin
+      if (elem_next >= walk_g) begin
         collect_d = 1'b0;
       end else begin
         elem_d = EW'(elem_next);
@@ -492,6 +553,7 @@ module sxrv_lane #(
       hold_valid_d = 1'b1;
       hold_en_d    = dat_en;
       hold_data_d  = el_val;
+      hold_be_d    = el_be;
       hold_elem_d  = elem_q;
     end
 
@@ -526,7 +588,9 @@ module sxrv_lane #(
       hold_valid_q <= 1'b0;
       hold_en_q    <= 1'b0;
       hold_data_q  <= '0;
+      hold_be_q    <= '0;
       hold_elem_q  <= '0;
+      epg2_q       <= 1'b0;
       perf_q       <= '0;
       comp_q       <= '0;
       stall_q      <= '0;
@@ -552,9 +616,12 @@ module sxrv_lane #(
 
       if (start_i) begin
         op_q         <= sxrv_pkg::sxrv_lane_decode(instr_i);
-        walk_q       <= vta_i ? CW'(elems_i) : CW'(ELEMS);
+        // An element count and a granule count are different numbers at SEW 32, so the whole
+        // slice is 2*ELEMS elements there and ELEMS granules.
+        walk_q       <= vta_i ? CW'(elems_i) : (sew32_i ? CW'(2*ELEMS) : CW'(ELEMS));
         compute_q    <= CW'(elems_i);
-        collect_q    <= (vta_i ? CW'(elems_i) : CW'(ELEMS)) != '0;
+        epg2_q       <= sew32_i;
+        collect_q    <= (vta_i ? CW'(elems_i) : (sew32_i ? CW'(2*ELEMS) : CW'(ELEMS))) != '0;
         elem_q       <= '0;
         flags_q      <= '0;
         opv_q        <= '0;
@@ -593,6 +660,7 @@ module sxrv_lane #(
         hold_valid_q <= hold_valid_d;
         hold_en_q    <= hold_en_d;
         hold_data_q  <= hold_data_d;
+        hold_be_q    <= hold_be_d;
         hold_elem_q  <= hold_elem_d;
         perf_q       <= perf_d;
         comp_q       <= comp_d;
@@ -653,10 +721,11 @@ module sxrv_lane #(
       // queue lost its data path, not that the port was busy.
       if (hold_valid_q && hold_en_q && !(!is_fp_op))
         $error("sxrv_lane %0d: an FP result parked in the hold register", LANE_ID);
-      // An element must never complete twice: the collector clears its operand map and
-      // advances on the same edge, so a completed element that is still current next cycle
-      // means the advance was lost.
-      if (element_done && (elem_next < walk_q) && (elem_d == elem_q) && !start_i)
+      // A granule must never complete twice: the collector clears its operand map and advances on
+      // the same edge, so a completed granule that is still current next cycle means the advance
+      // was lost. The bound is the granule count, not the element count - the element count is
+      // larger at SEW 32 and using it here would fire on the last granule of every such operation.
+      if (element_done && (elem_next < walk_g) && (elem_d == elem_q) && !start_i)
         $error("sxrv_lane %0d: collector did not advance", LANE_ID);
     end
   end

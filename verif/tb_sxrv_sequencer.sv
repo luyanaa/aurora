@@ -896,13 +896,28 @@ module tb_sxrv_sequencer;
     check("T16 vsetvl takes both operands from registers",
           (dut.i_vcsr.vl_spec_o == 64'd100) && (dut.i_vcsr.vtype_spec_o == 64'h18));
 
-    // SEW = 32 is a legal RVV configuration this datapath cannot honour. The answer is vill,
-    // not a silent SEW = 64 with half the elements.
+    // SEW = 32 is now a configuration this datapath carries, so asking for it must *succeed*
+    // and must double VLMAX: the same 16384-bit registers hold 512 elements instead of 256.
+    // This check replaces the one that asserted vill here, because the contract it encoded -
+    // "SEW 32 is a legal RVV configuration this datapath cannot honour" - is what the lanes
+    // stopped being true about when they learned to split a granule.
     issue(enc_vsetvli(5'd5, 5'd0, 11'b000_0_0_010_000), 8'd205);
     wait_cycles(10);
-    check("T16 an unsupported SEW sets vill and forces vl = 0",
-          dut.i_vcsr.vtype_spec_o[63] && (dut.i_vcsr.vl_spec_o == 64'd0));
+    check("T16 SEW 32 resolves without vill",
+          !dut.i_vcsr.vtype_spec_o[63] && (dut.i_vcsr.vtype_spec_o != 64'h18));
+    check("T16 SEW 32 with rs1 = x0 gives VLEN/32 = 2 x VL_ELEMS",
+          dut.i_vcsr.vl_spec_o == 2 * 64'(VL_ELEMS));
     issue(INSTR_VALU[2], 8'd206);
+    wait_cycles(40);
+    check("T16 the doubled vl reaches the datapath", dis_vl == 2 * 64'(VL_ELEMS));
+
+    // The widths the lanes cannot split - 8 and 16 bits - are still vill, which is the half of
+    // the old contract that stays true and the one that must not be lost.
+    issue(enc_vsetvli(5'd5, 5'd0, 11'b000_0_0_000_000), 8'd207);
+    wait_cycles(10);
+    check("T16 SEW 8 still sets vill and forces vl = 0",
+          dut.i_vcsr.vtype_spec_o[63] && (dut.i_vcsr.vl_spec_o == 64'd0));
+    issue(INSTR_VALU[3], 8'd208);
     wait_cycles(40);
     check("T16 vill reaches the datapath as vl = 0", dis_vl == 64'd0);
 

@@ -62,7 +62,9 @@ module sxrv_vfu #(
     output logic [31:0]             perf_stall_o    // cycles lost to a denied bank read
 );
 
-  localparam int unsigned CW = $clog2(ELEMS + 1);
+  // Element counts are elements, not granules: at SEW 32 a lane holds twice as many elements as
+  // it has granules, so this counter is one bit wider than the granule index.
+  localparam int unsigned CW = $clog2(2*ELEMS + 1);
 
   logic                         busy_q;
   logic [3:0]                   idx_q, gen_q;
@@ -92,14 +94,24 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   // Per-lane element counts, clamped to the vector length
   // ---------------------------------------------------------------------------
+  // Elements per granule at the dispatched vtype's width, and therefore how many elements a lane
+  // covers: 2*ELEMS at SEW 32 in the same storage that holds ELEMS at SEW 64. The element index
+  // space the sequencer hands down is in elements, so this is where the width has to be applied -
+  // a lane boundary computed at 64 bits would leave half the register uncomputed at SEW 32.
+  logic        sew32;
+  logic [31:0] cap_elems;
+
+  assign sew32     = (sxrv_pkg::sxrv_vtype_sew(disp_req_i.vtype) == 32);
+  assign cap_elems = sew32 ? 32'(2*ELEMS) : 32'(ELEMS);
+
   always_comb begin
     for (int unsigned l = 0; l < N_LANES; l++) begin
-      automatic int unsigned base = l * ELEMS;
+      automatic int unsigned base = l * int'(cap_elems);
       automatic int unsigned left = (disp_req_i.vl > 64'(base)) ? int'(disp_req_i.vl) - base : 0;
-      elems[l] = (left > ELEMS) ? CW'(ELEMS) : CW'(left);
+      elems[l] = (left > int'(cap_elems)) ? CW'(cap_elems) : CW'(left);
       // vta (vtype bit 6) is 1 for tail-agnostic operations: the tail need not be merged and
       // a lane with no computed elements is not started at all.
-      walk[l]  = disp_req_i.vtype[6] ? elems[l] : CW'(ELEMS);
+      walk[l]  = disp_req_i.vtype[6] ? elems[l] : CW'(cap_elems);
     end
   end
 
@@ -176,6 +188,7 @@ module sxrv_vfu #(
         .pr_dst_i      (dst_lane),
         .pr_acc_i      (acc_lane),
         .elems_i       (elems[l]),
+        .sew32_i       (sew32),
       .frm_i         (frm_i),
         .vta_i         (vta),
         .fault_o       (lane_fault[l]),

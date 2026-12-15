@@ -76,12 +76,18 @@ module sxrv_vrf #(
     input  logic [$clog2(REGS)-1:0]     wr0_reg_i,
     input  logic [$clog2(ELEMS)-1:0]    wr0_elem_i,
     input  logic [ELEM_BITS-1:0]        wr0_data_i,
+    // Byte enables, one per byte of the granule. A granule is the storage unit; at SEW 32 an
+    // element is half of one, and an element walk that ends in the middle of a granule (an odd
+    // `vl`, or a tail the policy leaves alone) must write one half and not the other. Full
+    // granules pass all ones and cost nothing in the storage.
+    input  logic [ELEM_BITS/8-1:0]      wr0_be_i,
     output logic                        wr0_ready_o,
     // ------------------------------------------------------- write port 1: HBLSU fill
     input  logic                        wr1_en_i,
     input  logic [$clog2(REGS)-1:0]     wr1_reg_i,
     input  logic [$clog2(ELEMS)-1:0]    wr1_elem_i,
     input  logic [ELEM_BITS-1:0]        wr1_data_i,
+    input  logic [ELEM_BITS/8-1:0]      wr1_be_i,
     output logic                        wr1_ready_o
 );
 
@@ -207,9 +213,17 @@ module sxrv_vrf #(
 `endif
   assign wr1_fire = wr1_en_i && wr1_ready_o;
 
+  localparam int unsigned BE_W = ELEM_BITS / 8;
+
+  // Per byte, because a partial granule is exactly what a narrower element produces. Two writes
+  // to one bank in one cycle are still excluded above, so the two loops cannot collide.
   always_ff @(posedge clk_i) begin
-    if (wr1_fire) mem[w1_bank][w1_off][w1_sub * ELEM_BITS +: ELEM_BITS] <= wr1_data_i;
-    if (wr0_fire) mem[w0_bank][w0_off][w0_sub * ELEM_BITS +: ELEM_BITS] <= wr0_data_i;
+    if (wr1_fire)
+      for (int unsigned b = 0; b < BE_W; b++)
+        if (wr1_be_i[b]) mem[w1_bank][w1_off][w1_sub * ELEM_BITS + b * 8 +: 8] <= wr1_data_i[b*8 +: 8];
+    if (wr0_fire)
+      for (int unsigned b = 0; b < BE_W; b++)
+        if (wr0_be_i[b]) mem[w0_bank][w0_off][w0_sub * ELEM_BITS + b * 8 +: 8] <= wr0_data_i[b*8 +: 8];
   end
 
   // -----------------------------------------------------------------------------

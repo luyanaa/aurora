@@ -852,16 +852,18 @@ package sxrv_pkg;
   // Three rules, and the third is a choice that has to be stated because the ISA leaves it
   // open:
   //   1. vtype carries vill in the top bit of the XLEN-wide register (bit 63 here) and
-  //      nothing above bit 7 otherwise. A vtype this datapath cannot honour - any SEW other
-  //      than 64, any LMUL other than 1 - sets vill, and vill forces vl = 0. The register
-  //      file, the lanes and both LSUs are 64-bit single-register structures; claiming
-  //      SEW = 32 support would mean the field exists and the datapath does not.
+  //      nothing above bit 7 otherwise. A vtype this datapath cannot honour - a SEW other
+  //      than 64 or 32, any LMUL other than 1 - sets vill, and vill forces vl = 0. The register
+  //      file stores 64-bit granules and a 32-bit element is half of one, which is why SEW = 32
+  //      costs a granule split rather than a second register file; a SEW the lanes cannot split
+  //      (8 or 16) is vill until they can.
   //   2. AVL <= vlmax sets vl = AVL; AVL above 2*vlmax sets vl = vlmax. Both are exact.
   //   3. vlmax < AVL <= 2*vlmax: the ISA permits any value in (AVL/2, vlmax], and this
   //      implementation takes vlmax. That maximises the elements moved per strip-mine
   //      iteration, which is the direction a long-vector machine wants, and it is what a
   //      caller that passes an enormous AVL (rs1 = x0, i.e. AVL = all ones) is asking for.
   localparam logic [2:0]  VSEW_64   = 3'b011;
+  localparam logic [2:0]  VSEW_32   = 3'b010;
   localparam logic [2:0]  VLMUL_1   = 3'b000;
   localparam logic [63:0] VTYPE_VILL = 64'h8000_0000_0000_0000;
   localparam logic [63:0] VTYPE_MASK = 64'h0000_0000_0000_00FF;   // vma, vta, vsew, vlmul
@@ -917,21 +919,43 @@ package sxrv_pkg;
     logic [63:0] t;
     begin
       t = vtypei & VTYPE_MASK;
-      if (!((t[5:3] == VSEW_64) && (t[2:0] == VLMUL_1))) t = t | VTYPE_VILL;
+      // The two widths the datapath carries. Everything else is vill, and vill forces vl = 0 -
+      // the field existing is not the same as the datapath implementing it.
+      if (!(((t[5:3] == VSEW_64) || (t[5:3] == VSEW_32)) && (t[2:0] == VLMUL_1)))
+        t = t | VTYPE_VILL;
       return t;
     end
   endfunction
 
-  // VLMAX is an argument, not a package constant, because it is a property of the instance: a
-  // core with fewer lanes than the die holds fewer elements, and a VLMAX taken from the package
-  // would advertise elements the lanes cannot address. Anything that clamps `vl` has to say
-  // which machine it is clamping for, and the caller is the only place that knows.
+  // Element width of a resolved vtype, in bits. Only called on a vtype the resolver accepted,
+  // so the default is the wide one: an unresolved or vill vtype never reaches an element walk.
+  function automatic int unsigned sxrv_vtype_sew(input logic [63:0] vtype);
+    return (vtype[5:3] == VSEW_32) ? 32 : ELEN_BITS;
+  endfunction
+
+  // How many elements a 64-bit storage granule holds at this width: 1 at SEW 64, 2 at SEW 32.
+  // The register file's addressing does not change with the width - the granule is the storage
+  // unit and the element is a view of it - so this is the number that turns an element index
+  // into the granule the lane actually reads and writes.
+  function automatic int unsigned sxrv_vtype_epg(input logic [63:0] vtype);
+    return ELEN_BITS / sxrv_vtype_sew(vtype);
+  endfunction
+
+  // VLMAX is a property of the instance, not a package constant: a core with fewer lanes than the
+  // die holds fewer elements, and a VLMAX taken from the package would advertise elements the
+  // lanes cannot address. Anything that clamps `vl` therefore says which machine it clamps for.
+  //
+  // It is also a property of the width the instruction asks for: VLEN is a number of bits, so a
+  // 32-bit element doubles the element count a register holds. The limit is therefore derived
+  // from the register width and the SEW, not stored.
   function automatic logic [63:0] sxrv_vset_vl(input logic [63:0] vtype,
                                                input logic [63:0] avl,
-                                               input int unsigned vlmax = VL_ELEMS);
+                                               input int unsigned vlen_bits = VLEN_BITS);
+    logic [63:0] vlmax;
     begin
       if (vtype[63]) return 64'h0;                 // vill: no element is legal
-      if (avl >= 64'(vlmax)) return 64'(vlmax);
+      vlmax = 64'(vlen_bits) / 64'(sxrv_vtype_sew(vtype));
+      if (avl >= vlmax) return vlmax;
       return avl;
     end
   endfunction

@@ -184,6 +184,11 @@ module sxrv_hblsu #(
 
   logic             op_is_ld;
   logic             op_is_st;
+  // The unit moves 8-byte elements; a 32-bit element vtype would move the wrong bytes, so it is
+  // refused here until the address arithmetic carries the element width.
+  logic             sew_ok;
+  assign sew_ok   = (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == sxrv_pkg::ELEN_MAX);
+
   assign op_is_ld = (req_i.op == sxrv_pkg::OP_VLD);
   assign op_is_st = (req_i.op == sxrv_pkg::OP_VST);
 
@@ -485,7 +490,17 @@ module sxrv_hblsu #(
       done_o.data    <= '0;
       done_o.fault   <= 1'b0;
       done_o.tval    <= '0;
-      if (accept) begin
+      if (accept && !sew_ok) begin
+        // 32-bit elements are not implemented on this unit: fault precisely on the instruction
+        // word instead of moving eight bytes per four-byte element. The unit stays idle, so the
+        // completion is emitted in the accept cycle and nothing downstream is left waiting.
+        busy_q       <= 1'b0;
+        done_valid_o <= 1'b1;
+        done_o.idx   <= req_i.idx;
+        done_o.gen   <= req_i.gen;
+        done_o.fault <= 1'b1;
+        done_o.tval  <= {32'h0, req_i.instr};
+      end else if (accept) begin
         busy_q      <= 1'b1;
         idx_q       <= req_i.idx;
         gen_q       <= req_i.gen;
