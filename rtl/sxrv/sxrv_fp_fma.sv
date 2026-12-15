@@ -188,45 +188,97 @@ module sxrv_fp_fma #(
   );
 
   // ---------------------------------------------------------------------------
-  // Single-entry output buffer / handshake
+  // Output FIFO / handshake
+  //
+  // fpnew is instantiated combinational (PipeRegs = 0), so an accepted operation produces its
+  // result in the same cycle. A single output register then costs three cycles per operation -
+  // accept, buffer full, consume - and that, not the arithmetic, was the limit on this path:
+  // a 32-element FP64 FMA measured 3.03 cycles per element against 1.15 for the behavioural
+  // macro. A small FIFO decouples "result produced" from "result taken", which is all the
+  // pipelining a combinational computation can use.
+  //
+  // It does not make fpnew itself pipelined: a real 1.6 GHz FP64 unit needs PipeRegs > 0 and
+  // a latency of several cycles, which this wrapper's port list already supports (ready_o then
+  // reflects the FIFO's occupancy, and the lane back-pressures on its own queue).
   // ---------------------------------------------------------------------------
-  logic               out_valid_q;
-  logic [WIDTH-1:0]   result_q;
-  fpnew_pkg::status_t status_q;
+  localparam int unsigned FIFO_DEPTH = 4;
+  localparam int unsigned FW         = $clog2(FIFO_DEPTH);
 
-  // Ready only depends on our own buffer state, never on ready_i.
-  assign ready_o  = ~out_valid_q;
+  logic                 out_valid_q;
+  logic [WIDTH-1:0]     result_q;
+  fpnew_pkg::status_t   status_q;
+
+  logic [FIFO_DEPTH-1:0]              fifo_valid_q;
+  logic [FIFO_DEPTH-1:0][WIDTH-1:0]   fifo_data_q;
+  logic [FIFO_DEPTH-1:0][4:0]         fifo_status_q;
+  logic [FW-1:0]                      fifo_wr_q, fifo_rd_q;
+  logic [FW:0]                        fifo_cnt_q;
+  logic                               fifo_full, fifo_empty, fifo_push, fifo_pop;
+
+  assign fifo_full  = (fifo_cnt_q == (FW+1)'(FIFO_DEPTH));
+  assign fifo_empty = (fifo_cnt_q == '0);
+  assign fifo_push  = fpu_out_valid && !fifo_full;
+  assign fifo_pop   = out_valid_q && ready_i;
+
+  // Ready only depends on our own FIFO, never on ready_i: an accepted operation can always be
+  // parked, so the producer never sees a stall that depends on the consumer's timing.
+  assign ready_o      = !fifo_full;
   assign fpu_in_valid = valid_i & ready_o;
-  assign valid_o  = out_valid_q;
-  assign result_o = result_q;
-  assign status_o = {status_q.NV, status_q.DZ, status_q.OF, status_q.UF, status_q.NX};
+
+  // Head of the FIFO drives the consumer port.
+  assign out_valid_q = !fifo_empty;
+  assign valid_o     = out_valid_q;
+  assign result_q    = fifo_data_q[fifo_rd_q];
+  assign status_q    = fifo_status_q[fifo_rd_q];
+  assign result_o    = result_q;
+  assign status_o    = status_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      out_valid_q <= 1'b0;
-      result_q    <= '0;
-      status_q    <= '0;
+      fifo_valid_q  <= '0;
+      fifo_data_q   <= '0;
+      fifo_status_q <= '0;
+      fifo_wr_q     <= '0;
+      fifo_rd_q     <= '0;
+      fifo_cnt_q    <= '0;
     end else if (flush_i) begin
-      out_valid_q <= 1'b0;
-    end else if (fpu_out_valid) begin
-      // FPU_FEATURES/FPU_IMPL have no pipe registers, so the unit is fully
-      // combinational and out_valid_o coincides with an accepted operation.
-      out_valid_q <= 1'b1;
-      result_q    <= fpu_result;
-      status_q    <= fpu_status;
-    end else if (out_valid_q && ready_i) begin
-      out_valid_q <= 1'b0;
+      fifo_valid_q <= '0;
+      fifo_wr_q    <= '0;
+      fifo_rd_q    <= '0;
+      fifo_cnt_q   <= '0;
+    end else begin
+      if (fifo_push) begin
+        fifo_valid_q[fifo_wr_q]  <= 1'b1;
+        fifo_data_q[fifo_wr_q]   <= fpu_result;
+        fifo_status_q[fifo_wr_q] <= {fpu_status.NV, fpu_status.DZ, fpu_status.OF,
+                                     fpu_status.UF, fpu_status.NX};
+        fifo_wr_q <= fifo_wr_q + 1'b1;
+      end
+      if (fifo_pop) begin
+        fifo_valid_q[fifo_rd_q] <= 1'b0;
+        fifo_rd_q <= fifo_rd_q + 1'b1;
+      end
+      // One count, following both events: two independent assignments would add on a cycle
+      // that pushes and pops at once, which is the same mistake the VIQ had.
+      unique case ({fifo_push, fifo_pop})
+        2'b10:   fifo_cnt_q <= fifo_cnt_q + 1'b1;
+        2'b01:   fifo_cnt_q <= fifo_cnt_q - 1'b1;
+        default: fifo_cnt_q <= fifo_cnt_q;
+      endcase
     end
   end
 
   // synopsys translate_off
-  // The unit has no internal pipeline registers, so it can never refuse an
-  // operation the wrapper has accepted.  (fpnew's busy_o means "valid data in
-  // flight", it is high *during* the operation, hence only used for reporting.)
+  // The unit has no internal pipeline registers, so it can never refuse an operation the
+  // wrapper has accepted. (fpnew's busy_o means "valid data in flight", it is high *during*
+  // the operation, hence only used for reporting.)
   always_ff @(posedge clk_i) begin
-    if (rst_ni && fpu_in_valid && !fpu_in_ready) begin
+    if (rst_ni && fpu_in_valid && !fpu_in_ready)
       $error("sxrv_fp_fma: fpnew_top refused an accepted operation (busy=%b)", fpu_busy);
-    end
+    if (rst_ni && !flush_i && fpu_out_valid && !fifo_push)
+      $error("sxrv_fp_fma: result produced with a full FIFO and no acceptance");
+    if (rst_ni && fifo_cnt_q > (FW+1)'(FIFO_DEPTH))
+      $error("sxrv_fp_fma: FIFO count past its depth");
   end
   // synopsys translate_on
 

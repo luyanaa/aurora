@@ -1009,14 +1009,33 @@ rounding mode from `frm`, and exception flags accumulated per instruction. None 
 rate argument; the first would double the binary32 peak, the other two are bookkeeping the FSM has no
 home for yet.
 
-**The correctly-rounded path has a different limit, and it is the wrapper.** `make sim-fpu` runs the
-same three testbenches against `sxrv_fp_fma`, and the same 32-element FMA takes 97 cycles there
-(3.03 per element) instead of 37. The cause is not the lane or the queue: `sxrv_fp_fma` instantiates
-`fpnew` *combinational* (no pipe registers) behind a single-entry output buffer, so the sequence is
-accept, buffer full, consume - one operation every third cycle, whatever the lane can absorb. The
-lane's queue back-pressures the launch instead of assuming a latency, which is why the same RTL gives
-1.15 per element on one macro and 3.03 on the other, and why the two checks are gated on
-`SXRV_USE_CVFPU` with different bounds rather than pretending one number fits both. Bringing that
-path to one operation per cycle means metering the wrapper's output or enabling fpnew's pipe
-registers, and it is the obvious next piece of work on the FP path - with the caveat that a
-combinational FPU is a simulation economy, not a 1.6 GHz design.
+**The correctly-rounded path had a different limit, and it was the wrapper.** `make sim-fpu` runs the
+same testbenches against `sxrv_fp_fma`, and before this work the same 32-element FMA took 97 cycles
+there (3.03 per element) instead of 37. The cause was not the lane or the queue: `sxrv_fp_fma`
+instantiates `fpnew` *combinational* (no pipe registers) behind a **single-entry** output buffer, so
+the sequence was accept, buffer full, consume — one operation every third cycle, whatever the lane
+could absorb.
+
+Fixed by decoupling production from consumption: the wrapper's output is a four-entry FIFO, so an
+accepted operation can always be parked and `ready_o` no longer depends on the consumer's timing.
+That is the only pipelining a combinational computation can use, and it is enough:
+
+| Path | 32-element FP64 FMA, lane | core, 128 elements |
+| --- | --- | --- |
+| behavioural macro, pipelined | 37 cycles (1.15/element) | 44 cycles (2.90/cycle) |
+| `sxrv_fp_fma` with fpnew, decoupled | **35 cycles (1.09/element)** | 42 cycles (3.04/cycle) |
+
+Which is a mildly embarrassing result for the behavioural model and worth stating plainly: the
+*correctly rounded* unit is now the faster of the two, because fpnew is combinational here and
+therefore has no latency to cover, while the behavioural cell was given a three-cycle pipe for
+realism. Both testbenches now assert the same bound — one element per cycle per lane — instead of one
+number per macro, and the bound is a property of the lane, not of which FPU is compiled in.
+
+Two caveats that belong with that number. A combinational FP64 multiply-add is a simulation
+economy, not a 1.6 GHz design: real silicon needs `PipeRegs > 0`, which costs latency (a few cycles)
+but not throughput, and the wrapper's port list already supports it — `ready_o` reflects FIFO
+occupancy and the lane back-pressures on its own queue. And the choice of FPU is not settled: cvfpu
+is here because it is a known-good design with a vector-capable backend, not because its binary64
+FMA is the right final cell; the numbers above say the *wrapper* was the problem, not the
+arithmetic, so a replacement should be judged on power and area at 1.6 GHz rather than on this
+simulation rate.

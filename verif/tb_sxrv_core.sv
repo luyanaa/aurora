@@ -778,18 +778,11 @@ module tb_sxrv_core;
       // four lanes; the limit below is 56, so the check separates the two by a wide margin
       // and does not depend on the drain and dispatch overhead staying the same.
       $display("  T4b 128-element FP64 FMA alone: %0d cycles, %0d.%02d per element, %0d.%02d per cycle", cfma, cfma / 128, (cfma * 100 / 128) % 100, 128 / cfma, (128 * 100 / cfma) % 100);
-`ifdef SXRV_USE_CVFPU
-      // The wrapper, not the lane, is the limit on this path: fpnew is kept combinational behind
-      // a single-entry output buffer, so it accepts one operation every third cycle. Assert that
-      // bound, which still fails if the lane goes back to one result in flight.
-      check("T4b the FP64 FMA rate is bounded by the wrapper's acceptance rate",
-            cfma <= (3 * 32 + 24));
-`else
+      // One element per lane per cycle on either macro: see L14 in the lane testbench.
       check("T4b a 128-element FP64 FMA issues one element per lane per cycle",
             cfma <= 56);
       check("T4b better than two elements per cycle across the four lanes",
             (cfma * 2) < 128);
-`endif
     end
 
     // -------------------------------------------------------- T5 reserved unit faults
