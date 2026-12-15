@@ -1197,3 +1197,135 @@ mixed-precision program.
 for a second element width is the difference between a parameterised design and two designs sharing
 a file, and the branches of a half-finished SEW path tend to be exactly the ones nobody re-reads.
 The ordering above is what the next round should follow.
+
+## 15.20 Element width as a parameter: stage 1 of the FP32 work
+
+§15.19 listed three stages and said stage 1 was the one with no behaviour change. This is that
+stage, and the useful thing it produced is a test that can tell a parameterised datapath from one
+that merely looks parameterised, which no other check in the repository can.
+
+**The problem with "it is 64 everywhere".** At the baseline width, a datapath that derives its
+element address from `WORD_BITS/ELEM_BITS` and a datapath with `64` written into the same place
+execute identical programs. Every one of the 447 checks passed before this round with literals
+scattered through the lane, and they would all still pass with an `ELEM_BITS` parameter that
+nothing honours. Parameterising without a check that exercises a *second* width buys a claim, not a
+property.
+
+### What is now a parameter, and where it comes from
+
+The generator emits the geometry in bits and the architectural maximum, because the element count
+of a register is a view of a bit capacity rather than an independent number:
+
+```
+`define SXRV_CFG_VRF_REG_BITS       2048     // bits per architectural vector register, per lane
+`define SXRV_CFG_ELEN               64       // widest element the datapath carries (vsew)
+`define SXRV_CFG_VL_ELEMS           256      // 64-bit elements per architectural vector register
+`define SXRV_CFG_ELEMS_PER_LANE     32       // elements a lane holds at ELEN=64
+```
+
+`sxrv_pkg` turns that into `ELEN_BITS`, `ELEN_BYTES`, `ELEN_MAX` (64) and a function
+`sxrv_elems_at(bits) = VRF_REG_BITS / bits`, and the width then flows down as an ordinary
+parameter: `sxrv_lane.EBITS`, `sxrv_vrf.ELEM_BITS`, `sxrv_hblsu.ELEM_BITS`,
+`sxrv_holsu.ELEM_BITS`, `sxrv_vfu.EBITS`, and one `EBITS` local in `sxrv_core` for the fill and
+drain paths. Both LSUs already *computed* everything from `ELEM_BITS` — elements per beat, the lane
+window, `AXSIZE`, `WSTRB` and the burst length — but did so from a `localparam` set to 64, which is
+a constant that cannot be overridden, not a parameter.
+
+The FP path is deliberately **not** following `EBITS`. The macro-cell is binary64 (`fmt_i` tied
+low), so its operands are `FP_BITS = 64` whatever the integer element width is; a narrower element
+would have to be unpacked before it reached the cell, and that is stage 3's job. Naming the two
+widths differently keeps the packed case from silently reinterpreting a binary64 operand pair as two
+binary32 values.
+
+### The invariant, and the module that can actually check it
+
+A lane's slice is `VLEN / N_LANES` bits and the file's storage is `ELEMS × ELEM_BITS` bits, so the
+two must agree. The check lives in `sxrv_core` and not in `sxrv_vrf` for a concrete reason: the
+simulation runs four lanes where the die has eight, so a lane holds 4096 bits in simulation and
+2048 on the die. The *capacity* is what is invariant; the element count is not, and putting the
+check anywhere that cannot see `N_LANES` would either be wrong in simulation or force the file to
+assume the die's lane count. The file keeps what it can decide alone — the word divides the element,
+the element count divides the elements per word, the hash's per-register word count divides the
+bank count, the width is within `ELEN_MAX` — and the core keeps the cross-module one.
+
+### The check that would have failed
+
+`verif/tb_sxrv_vrf_geometry.sv` instantiates the real register file at three widths with the same
+2048-bit capacity: 64 bits (32 elements per register), 32 bits (64) and 16 bits (128). Each
+configuration does two things:
+
+1. **Injectivity of the address rule**, computed in the testbench from the documented equations
+   rather than read out of the RTL: `(bank, word_in_bank, sub)` must be distinct for every
+   (register, element) pair. This is a check on the algebra, so it fails for a different reason than
+   the round trip does.
+2. **A full round trip**: write every element of every register with a value that is a function of
+   (register, element), read every element back through the single read port and compare. Aliasing,
+   an element index one bit too narrow, and a sub-word write that misses its half all show up as a
+   named element.
+
+Result at three widths: 256, 512 and 1024 elements, every one written and read back, 0 errors.
+
+**Defect injection, which is the part that says the test works.** Changing one line in
+`sxrv_vrf` — `sub = elem % EPW` to `sub = elem % 2`, exactly the 64-bit assumption a leftover
+constant would leave — gives:
+
+| Configuration | Elements | Mismatches under the injected defect |
+| --- | --- | --- |
+| 64-bit | 256 | 0 |
+| 32-bit | 512 | 256 |
+| 16-bit | 1024 | 768 |
+
+The 64-bit configuration is untouched, which is why the defect would have survived every other check
+in the suite. The two narrower ones fail on half the elements: the aliasing is invisible at the
+width the design currently runs at and total at any other.
+
+### The invariant I got wrong first, and the defect it exposed
+
+The first version of the core check asserted `ELEMS x EBITS == VLEN_BITS / N_LANES` for every
+instance. It fired immediately, on the four-lane core in `tb_sxrv_core`, which is built as
+`N_LANES = 4, ELEMS = 32`: a 2048-bit slice under four lanes, where the package's 16384-bit VLEN
+divided by four is 4096. The testbench is not wrong - it deliberately runs a 128-element machine to
+keep programs short - so the invariant was mine, not the design's.
+
+Chasing it turned up something that *is* a defect. `sxrv_sequencer` passed
+`sxrv_pkg::VL_ELEMS` (256) and `sxrv_pkg::VLEN_BITS` straight into the vector CSRs, so the
+four-lane core advertised `VLMAX = 256` while holding 128 elements. Nothing failed, because the
+directed programs in that testbench drive `vl` through the CV-X-IF side band and never exceed 128.
+A `vsetvli a0, x0` on that core would have returned 256, the sequencer would have dispatched a
+256-element operation, and lanes 0-3 would have covered elements 0-127 with the rest simply never
+issued: silent truncation, in the same family as the VLEN/lane-array disagreement recorded in
+§15.15.
+
+The fix is that VLMAX is now a property of the instance:
+
+- `sxrv_sequencer` takes `VL_ELEMS` as a parameter and passes it to `sxrv_vcsr` (and
+  `VL_ELEMS x ELEN` as the register width in bits, so `vlenb` follows the same number).
+- `sxrv_pkg::sxrv_vset_vl` takes the limit as an argument with the die's value as its default, so
+  the clamp and the CSR cannot disagree.
+- `sxrv_core` passes `N_LANES * ELEMS` and checks at elaboration that an instance claiming the
+  die's lane count really has the die's slice, and that any slice is a whole number of 128-bit
+  words.
+
+The four-lane core now reports `VLMAX = 128`, which is the truth, and the eight-lane core still
+reports 256 - the differential run prints `vlmax=256` and compares 300 elements against Spike
+unchanged. This is the second time in this milestone that making a geometry explicit has caught a
+constant that had been describing the die to a machine that was not the die.
+
+### What stage 1 does *not* make true
+
+Stage 1 is a change of shape, not of function, and the difference is worth stating plainly rather
+than leaving to be inferred from a green suite:
+
+- `vtype` still accepts only `vsew = 011` and `vlmul = 000`; an SEW-32 program still gets `vill`
+  and `vl = 0`. Nothing in this round makes a narrower element reachable from software.
+- `vl` arithmetic, `VLMAX` and every downstream `elems` computation still assume `VL_ELEMS` at 64
+  bits, which is stage 2.
+- The FP macro-cell is binary64 only, and the behavioural model still models `RNE` alone.
+- The same three widths are exercised on the register file alone. The lane, both LSUs and the core
+  are parameterised but only *elaborated* at 64 bits, so their stage-2 work is untested by this
+  check by construction — the point of the order is that stage 2 now has a file whose geometry
+  provably moves with the width, instead of one that has to be taken on trust.
+
+`make check` after this work: **453 checks** (sequencer 134, peripherals 22, lane 35, HBLSU 141,
+HOLSU 77, core 28, differential 10, geometry 6), plus 1 792 element comparisons inside the geometry
+walk that the tally counts as two assertions per width rather than one per element.

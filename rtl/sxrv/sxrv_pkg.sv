@@ -168,6 +168,33 @@ package sxrv_pkg;
   parameter int unsigned VLEN_BITS   = `SXRV_CFG_VLEN_BITS;
   parameter int unsigned VL_ELEMS    = `SXRV_CFG_VL_ELEMS;
   parameter int unsigned ELEMS_PER_LANE = `SXRV_CFG_ELEMS_PER_LANE;
+
+  // ---------------------------------------------------------------------------
+  // Element width
+  // ---------------------------------------------------------------------------
+  // One number, ELEN, and everything that moves an element is sized from it: the register
+  // file, the lane datapath, both load/store units and the burst geometry. The register is
+  // a fixed number of *bits* per lane (VRF_REG_BITS), so the element count of a register is
+  // a view of that capacity at the current width rather than an independent number:
+  //
+  //   elems_per_lane(64) = 2048 / 64 = 32      elems_per_lane(32) = 2048 / 32 = 64
+  //
+  // That relation is the reason this section exists. Stage 2 of the FP32 work makes SEW a
+  // runtime field of vtype, and a datapath that treated 32 elements per lane as a constant
+  // would write a packed element pair into one element slot and corrupt every subsequent
+  // access. Keeping the count derived means the second width cannot be added without the
+  // geometry moving with it.
+  parameter int unsigned ELEN_BITS   = `SXRV_CFG_ELEN;         // widest element, bits
+  parameter int unsigned ELEN_BYTES  = ELEN_BITS / 8;
+  parameter int unsigned VRF_REG_BITS = `SXRV_CFG_VRF_REG_BITS; // per register, per lane
+  parameter int unsigned ELEN_MAX    = 64;   // ELEN_BITS is the architectural maximum
+
+  // How many elements of `bits` a lane's register slice holds. Integer division is exact for
+  // the widths the ISA allows (8/16/32/64 divide 2048), and the VRF refuses to elaborate
+  // otherwise rather than silently truncating an element.
+  function automatic int unsigned sxrv_elems_at(input int unsigned bits);
+    return VRF_REG_BITS / bits;
+  endfunction
   parameter int unsigned VIQ_DEPTH   = `SXRV_CFG_VIQ_DEPTH;   // chaining/issue window
   parameter int unsigned DISP_PORTS  = `SXRV_CFG_DISP_PORTS;  // vector issue ports (1i-2p)
   parameter int unsigned SCALAR_ISSUE_WIDTH = `SXRV_CFG_SCALAR_ISSUE_WIDTH;  // CVA6 stays 1
@@ -895,11 +922,16 @@ package sxrv_pkg;
     end
   endfunction
 
+  // VLMAX is an argument, not a package constant, because it is a property of the instance: a
+  // core with fewer lanes than the die holds fewer elements, and a VLMAX taken from the package
+  // would advertise elements the lanes cannot address. Anything that clamps `vl` has to say
+  // which machine it is clamping for, and the caller is the only place that knows.
   function automatic logic [63:0] sxrv_vset_vl(input logic [63:0] vtype,
-                                               input logic [63:0] avl);
+                                               input logic [63:0] avl,
+                                               input int unsigned vlmax = VL_ELEMS);
     begin
       if (vtype[63]) return 64'h0;                 // vill: no element is legal
-      if (avl >= 64'(VL_ELEMS)) return 64'(VL_ELEMS);
+      if (avl >= 64'(vlmax)) return 64'(vlmax);
       return avl;
     end
   endfunction

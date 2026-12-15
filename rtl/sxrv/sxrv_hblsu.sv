@@ -47,6 +47,10 @@ module sxrv_hblsu #(
     parameter int unsigned ELEMS       = sxrv_pkg::ELEMS_PER_LANE,
     parameter int unsigned VRF_REGS    = sxrv_pkg::VRF_REGS,
     parameter int unsigned AXI_DATA_W  = 512,
+    // Width of one element on the bus and in the register file. Every geometric quantity below
+    // (elements per beat, bytes per lane window, transfer size, write strobes) is derived from
+    // it, so a second element width changes this one number and nothing else here.
+    parameter int unsigned ELEM_BITS   = sxrv_pkg::ELEN_BITS,
     parameter int unsigned AXI_ID_W    = 4,
     parameter int unsigned OUTSTANDING = 8
 ) (
@@ -62,13 +66,13 @@ module sxrv_hblsu #(
     output logic [LANES-1:0]                       fill_en_o,
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0] fill_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    fill_elem_o,
-    output logic [LANES-1:0][63:0]                 fill_data_o,
+    output logic [LANES-1:0][ELEM_BITS-1:0]        fill_data_o,
     input  logic [LANES-1:0]                       fill_ready_i,
     // drain path out of the per-lane VRF (store)
     output logic [LANES-1:0]                        drain_en_o,
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0]  drain_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]     drain_elem_o,
-    input  logic [LANES-1:0][63:0]                  drain_data_i,
+    input  logic [LANES-1:0][ELEM_BITS-1:0]         drain_data_i,
     // AXI4 master: one 512-bit data bus, separate read and write channels
     output logic [AXI_ID_W-1:0]   axi_arid_o,
     output logic [31:0]           axi_araddr_o,
@@ -104,7 +108,6 @@ module sxrv_hblsu #(
   // ---------------------------------------------------------------------------
   // Geometry
   // ---------------------------------------------------------------------------
-  localparam int unsigned ELEM_BITS  = 64;
   localparam int unsigned BUS_BYTES  = AXI_DATA_W / 8;            // bytes per beat
   localparam int unsigned EPB        = AXI_DATA_W / ELEM_BITS;    // elements per beat
   localparam int unsigned BEATS      = ELEMS / EPB;               // beats per lane burst

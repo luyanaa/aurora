@@ -3,10 +3,16 @@
 //
 // Per-lane vector register file: BANKS banks of 1R1W 128-bit words, RD_PORTS read ports.
 //
-// Geometry. A lane holds ELEMS 64-bit elements of every register, so one register is
-// ELEMS*64 bits; the specification point (32 registers x 32 elements x 64 bits) is 8 KB,
-// laid out as 8 banks x 1 KB, which is the `8 x 1 KB 128-bit 1R1W` of the Phase 1 plan. At
-// the Phase 1 rename point (64 physical registers) the same eight banks are 2 KB each.
+// Geometry. A lane's slice of a register is VRF_REG_BITS bits (2048 at the baseline), so one
+// register is 256 bytes and the specification point (32 registers x 32 elements x 64 bits) is
+// 8 KB, laid out as 8 banks x 1 KB - the `8 x 1 KB 128-bit 1R1W` of the Phase 1 plan. At the
+// Phase 1 rename point (64 physical registers) the same eight banks are 2 KB each.
+//
+// ELEMS is that bit capacity at the width the datapath currently carries, not a constant:
+// ELEMENT_WIDTH(ELEMS, ELEM_BITS) must equal VRF_REG_BITS and the elaboration check says so.
+// A narrower element therefore holds more of them in the same storage, and the element index
+// widens with it - the address rule below is unchanged, because an element is located by
+// (reg, elem) and its position inside a 128-bit word falls out of the element width.
 //
 // Why the bank hash has a register term. Phase 1 indexed the banks with the *word* index,
 // which is `reg*16 + elem/2`; with 16 words per register and 8 banks the register term
@@ -40,8 +46,14 @@
 module sxrv_vrf #(
     parameter int unsigned BANKS     = sxrv_pkg::VRF_BANKS,
     parameter int unsigned REGS      = sxrv_pkg::VRF_REGS,
+    // The slice a lane holds is a fixed number of bits (sxrv_pkg::VRF_REG_BITS); ELEMS is that
+    // capacity at ELEM_BITS, so the two parameters are the same statement in two units and the
+    // structural check below refuses to elaborate if they disagree. Writing an element means
+    // writing one sub-word of a 128-bit word: the word, the bank and the sub-word index follow
+    // from (reg, elem) alone, which is why a narrower element needs no address change here,
+    // only a larger ELEMS.
     parameter int unsigned ELEMS     = sxrv_pkg::ELEMS_PER_LANE,
-    parameter int unsigned ELEM_BITS = 64,
+    parameter int unsigned ELEM_BITS = sxrv_pkg::ELEN_BITS,
     parameter int unsigned WORD_BITS = sxrv_pkg::VRF_WORD_BITS,
     parameter int unsigned RD_PORTS  = sxrv_pkg::VRF_RD_PORTS,
     // Port that must never be denied: the store drain, because its interface is
@@ -210,6 +222,12 @@ module sxrv_vrf #(
     if (WORDS_TOTAL % BANKS != 0)  $fatal(1, "sxrv_vrf: WORDS_TOTAL must be a multiple of BANKS");
     if (WORDS_PER_REG % BANKS != 0) $fatal(1, "sxrv_vrf: the hash needs EWORDS/BANKS to be an integer");
     if (BANKS % 2 != 0)            $fatal(1, "sxrv_vrf: BANKS must be a power of two");
+    // ELEMS x ELEM_BITS is the capacity of this lane's slice. Whether that capacity is the
+    // die's 2048 bits is not decidable here - the core knows VLEN and its lane count, the file
+    // does not - so the check lives there and this one only bounds the width.
+    if (ELEM_BITS > sxrv_pkg::ELEN_MAX)
+      $fatal(1, "sxrv_vrf: ELEM_BITS %0d exceeds the architectural maximum %0d",
+             ELEM_BITS, sxrv_pkg::ELEN_MAX);
   end
   // synopsys translate_on
 

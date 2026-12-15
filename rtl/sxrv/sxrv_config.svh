@@ -18,8 +18,10 @@
 `define SXRV_CFG_CORES              4        // SX-RV vector cores on the die
 `define SXRV_CFG_LANES              8        // lanes per core
 `define SXRV_CFG_VLEN_BITS          16384    // one architectural vector register
+`define SXRV_CFG_VRF_REG_BITS       2048     // bits per architectural vector register, per lane
+`define SXRV_CFG_ELEN               64       // widest element the datapath carries (vsew)
 `define SXRV_CFG_VL_ELEMS           256      // 64-bit elements per architectural vector register
-`define SXRV_CFG_ELEMS_PER_LANE     32       // elements a lane holds; one pass of the VFU
+`define SXRV_CFG_ELEMS_PER_LANE     32       // elements a lane holds at ELEN=64; one pass of the VFU
 `define SXRV_CFG_FREQ_MHZ           1408     // derated target clock
 `define SXRV_CFG_VIQ_DEPTH          16       // vector issue queue entries
 `define SXRV_CFG_DISP_PORTS         2        // vector issue ports (1i-2p)

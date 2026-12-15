@@ -120,6 +120,10 @@ module sxrv_holsu #(
     parameter int unsigned ELEMS       = sxrv_pkg::ELEMS_PER_LANE,
     parameter int unsigned VRF_REGS    = sxrv_pkg::VRF_REGS,
     parameter int unsigned AXI_DATA_W  = 512,
+    // Width of one element, and therefore of the byte lane a narrow transfer selects, the
+    // AXSIZE field and the width of the fill/drain path. The gather address arithmetic is
+    // independent of it.
+    parameter int unsigned ELEM_BITS   = sxrv_pkg::ELEN_BITS,
     parameter int unsigned AXI_ID_W    = 4,
     parameter int unsigned OUTSTANDING = 4,
     parameter bit          BYPASS      = 1'b1,
@@ -141,14 +145,14 @@ module sxrv_holsu #(
     output logic [LANES-1:0]                       fill_en_o,
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0] fill_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    fill_elem_o,
-    output logic [LANES-1:0][63:0]                 fill_data_o,
+    output logic [LANES-1:0][ELEM_BITS-1:0]        fill_data_o,
     input  logic [LANES-1:0]                       fill_ready_i,
     // drain path out of the per-lane VRF (address elements, and store data)
     output logic [LANES-1:0]                       drain_en_o,
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0] drain_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    drain_elem_o,
     output logic [LANES-1:0]                       drain_valid_o,
-    input  logic [LANES-1:0][63:0]                 drain_data_i,
+    input  logic [LANES-1:0][ELEM_BITS-1:0]        drain_data_i,
     // page-table walker: one request, one response, driven by whoever owns the PTW
     output logic                  ptw_req_valid_o,
     output logic [VPN_W-1:0]      ptw_req_vpn_o,
@@ -191,7 +195,6 @@ module sxrv_holsu #(
   // ---------------------------------------------------------------------------
   // Geometry
   // ---------------------------------------------------------------------------
-  localparam int unsigned ELEM_BITS  = 64;
   localparam int unsigned BUS_BYTES  = AXI_DATA_W / 8;
   localparam int unsigned REG_W      = $clog2(VRF_REGS);
   localparam int unsigned ELEM_W     = $clog2(ELEMS);

@@ -32,7 +32,12 @@ module sxrv_sequencer #(
     // alias two live values into one slot. The tag width stays PR_BITS so the queue
     // entries, the completion protocol and the CV-X-IF ids do not change when the
     // storage grows in Phase 2 - only this number does.
-    parameter int unsigned PHYS        = sxrv_pkg::VRF_PHYS_SIM
+    parameter int unsigned PHYS        = sxrv_pkg::VRF_PHYS_SIM,
+    // The architectural vector length of *this* instance, in elements. Defaults to the die's,
+    // but the core passes N_LANES x ELEMS so a narrow instantiation cannot advertise a VLMAX
+    // wider than the lanes can address - the vector CSRs and the `vsetvl` clamp both read it
+    // from here rather than from the package.
+    parameter int unsigned VL_ELEMS    = sxrv_pkg::VL_ELEMS
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -196,15 +201,17 @@ module sxrv_sequencer #(
   assign vset_vtypei     = sxrv_pkg::sxrv_vset_vtypei(issue_instr_i, issue_rs2_i);
   assign vset_avl        = sxrv_pkg::sxrv_vset_avl(issue_instr_i, issue_rs1_i);
   assign vset_vtype_next = sxrv_pkg::sxrv_vtype_resolve(vset_vtypei);
-  assign vset_vl_next    = sxrv_pkg::sxrv_vset_vl(vset_vtype_next, vset_avl);
+  assign vset_vl_next    = sxrv_pkg::sxrv_vset_vl(vset_vtype_next, vset_avl, VL_ELEMS);
 
   // The overlay's copy when it drives one, the file's own speculative value otherwise.
   assign vl_src    = vl_valid_i ? vl_i    : csr_vl;
   assign vtype_src = vl_valid_i ? vtype_i : csr_vtype;
 
   sxrv_vcsr #(
-      .VL_ELEMS (sxrv_pkg::VL_ELEMS),
-      .VLEN_BITS(sxrv_pkg::VLEN_BITS)
+      .VL_ELEMS (VL_ELEMS),
+      // vlenb is the register width in bytes, so it follows the element count for the same
+      // reason: VL_ELEMS x ELEN is what the lanes hold.
+      .VLEN_BITS(VL_ELEMS * sxrv_pkg::ELEN_BITS)
   ) i_vcsr (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),

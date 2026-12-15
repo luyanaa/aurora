@@ -42,8 +42,13 @@ def _macros(dp: DesignPoint) -> list[tuple[str, int, str]]:
         ("CORES", dp.cores, "SX-RV vector cores on the die"),
         ("LANES", dp.lanes, "lanes per core"),
         ("VLEN_BITS", dp.vlen_bits, "one architectural vector register"),
+        # The register is a fixed number of *bits*; how many elements that is depends on the
+        # element width, so both views are emitted and the RTL derives one from the other.
+        ("VRF_REG_BITS", dp.vlen_bits // dp.lanes,
+         "bits per architectural vector register, per lane"),
+        ("ELEN", 64, "widest element the datapath carries (vsew)"),
         ("VL_ELEMS", vl_elems, "64-bit elements per architectural vector register"),
-        ("ELEMS_PER_LANE", per_lane, "elements a lane holds; one pass of the VFU"),
+        ("ELEMS_PER_LANE", per_lane, "elements a lane holds at ELEN=64; one pass of the VFU"),
         ("FREQ_MHZ", int(round(m.freq_ghz * 1000)), "derated target clock"),
         ("VIQ_DEPTH", dp.viq_depth, "vector issue queue entries"),
         ("DISP_PORTS", dp.vec_ports, "vector issue ports (1i-2p)"),

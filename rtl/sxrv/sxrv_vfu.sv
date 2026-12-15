@@ -29,7 +29,8 @@
 module sxrv_vfu #(
     parameter int unsigned N_LANES = sxrv_pkg::SIM_LANES,
     parameter int unsigned REGS    = sxrv_pkg::VRF_REGS,
-    parameter int unsigned ELEMS   = sxrv_pkg::ELEMS_PER_LANE
+    parameter int unsigned ELEMS   = sxrv_pkg::ELEMS_PER_LANE,
+    parameter int unsigned EBITS   = sxrv_pkg::ELEN_BITS
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -45,14 +46,14 @@ module sxrv_vfu #(
     input  logic [N_LANES-1:0]                        fill_en_i,
     input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      fill_reg_i,
     input  logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     fill_elem_i,
-    input  logic [N_LANES-1:0][63:0]                  fill_data_i,
+    input  logic [N_LANES-1:0][EBITS-1:0]             fill_data_i,
     output logic [N_LANES-1:0]                        fill_ready_o,
     // ------------------------------------------------------------ store drain (per lane)
     input  logic [N_LANES-1:0]                        drain_en_i,
     input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      drain_reg_i,
     input  logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     drain_elem_i,
     output logic [N_LANES-1:0]                        drain_valid_o,
-    output logic [N_LANES-1:0][63:0]                  drain_data_o,
+    output logic [N_LANES-1:0][EBITS-1:0]             drain_data_o,
     // ------------------------------------------------------------ status
     output logic                    busy_o,
     output logic [31:0]             perf_done_o,    // operations completed

@@ -2,6 +2,7 @@
 #
 #   make lint      strict lint of every SX-RV module
 #   make sim       run the directed testbenches (sequencer, peripherals, lane, HBLSU, core)
+#   make sim-geo   the register file at three element widths (64 / 32 / 16 bits)
 #   make sim-fpu   the lane and core testbenches against the real cvfpu FMA
 #   make sim-shim  the CV-X-IF shim against CVA6's own packed typedefs
 #   make area      check the CVA6 / SX-RV area budget
@@ -44,7 +45,7 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
               -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET $(INC_DIRS)
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
-.PHONY: all lint sim sim-diff sim-fpu sim-shim deps-fpu area anchors overlay generator gen-test gen-check check clean \
+.PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay generator gen-test gen-check check clean \
         tc-encodings spike-golden \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare
@@ -91,6 +92,16 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core \
 	  -o sim_core $(CORE) verif/tb_sxrv_core.sv
 	./$(BUILD)/obj_core/sim_core
+
+# The element-width geometry: the register file at 64, 32 and 16 bit elements, with the same
+# 2048-bit capacity per register in all three. Nothing else in the suite can distinguish a
+# datapath that follows the element width from one that has 64 baked in, because the two agree
+# at 64 - this is the only check that looks at a second width.
+sim-geo:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_geometry --Mdir $(BUILD)/obj_geo \
+	  -o sim_geo $(PKG) rtl/sxrv/sxrv_vrf.sv verif/tb_sxrv_vrf_geometry.sv
+	./$(BUILD)/obj_geo/sim_geo
 
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs
@@ -193,7 +204,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint sim sim-diff area anchors overlay gen-check tc-encodings
+check: lint sim sim-geo sim-diff area anchors overlay gen-check tc-encodings
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

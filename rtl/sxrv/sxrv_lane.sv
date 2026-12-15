@@ -49,6 +49,10 @@ module sxrv_lane #(
     parameter int unsigned LANE_ID    = 0,
     parameter int unsigned REGS       = sxrv_pkg::VRF_REGS,
     parameter int unsigned ELEMS      = sxrv_pkg::ELEMS_PER_LANE,
+    // Width of one element on the datapath, and hence the width of every operand, result
+    // and parked value below. ELEMS and EBITS are the same slice of storage in two units,
+    // so ELEMS*EBITS is sxrv_pkg::VRF_REG_BITS and neither may be moved alone.
+    parameter int unsigned EBITS      = sxrv_pkg::ELEN_BITS,
     // FP results in flight. The pipe launches one element per cycle, so this has to cover the
     // macro-cell's latency *plus* the cycle a returned result waits before the write port takes
     // it - an entry occupies its slot for latency + 2 cycles. Eight covers the behavioural cell
@@ -78,7 +82,7 @@ module sxrv_lane #(
     input  logic                         fill_en_i,
     input  logic [$clog2(REGS)-1:0]      fill_reg_i,
     input  logic [$clog2(ELEMS)-1:0]     fill_elem_i,
-    input  logic [63:0]                  fill_data_i,
+    input  logic [EBITS-1:0]             fill_data_i,
     output logic                         fill_ready_o,
     // ---------------------------------------------------------------- store drain
     // Synchronous read: request with drain_en_i, data is on drain_data_o one cycle later.
@@ -86,7 +90,7 @@ module sxrv_lane #(
     input  logic [$clog2(REGS)-1:0]      drain_reg_i,
     input  logic [$clog2(ELEMS)-1:0]     drain_elem_i,
     output logic                         drain_valid_o,
-    output logic [63:0]                  drain_data_o,
+    output logic [EBITS-1:0]             drain_data_o,
     // ---------------------------------------------------------------- status
     output logic [4:0]                   flags_o,       // flags of the last finished operation
     output logic [31:0]                  perf_elem_o,   // elements written, tail copies included
@@ -95,6 +99,8 @@ module sxrv_lane #(
 );
 
   localparam int unsigned EW = $clog2(ELEMS);
+  // The FPU's operand width. Not EBITS: see the note at fp_a.
+  localparam int unsigned FP_BITS = 64;
   localparam int unsigned CW = $clog2(ELEMS + 1);
   localparam int unsigned NP = sxrv_pkg::VRF_RD_PORTS;
 
@@ -118,7 +124,7 @@ module sxrv_lane #(
   logic               collect_q;     // an element is being collected
   logic [EW-1:0]      elem_q;        // which one
   logic [OP_PORTS-1:0] opv_q;        // operands already captured
-  logic [OP_PORTS-1:0][63:0] opd_q;  // and their values
+  logic [OP_PORTS-1:0][EBITS-1:0] opd_q;  // and their values
 
   // -----------------------------------------------------------------------------
   // FP results in flight: a FIFO that holds the result, not just its label
@@ -140,8 +146,8 @@ module sxrv_lane #(
   logic [FPQ-1:0]         fp_q_rdy;     // the macro has returned this entry's result
   logic [FPQ-1:0][EW-1:0] fp_q_elem;
   logic [FPQ-1:0]         fp_q_en;
-  logic [FPQ-1:0][63:0]   fp_q_c;
-  logic [FPQ-1:0][63:0]   fp_q_data;
+  logic [FPQ-1:0][EBITS-1:0] fp_q_c;
+  logic [FPQ-1:0][EBITS-1:0] fp_q_data;
   logic [FPQ-1:0][4:0]    fp_q_flags;   // {NV, DZ, OF, UF, NX} of that element's result
   // Three pointers, because results arrive in order but are written when the port allows:
   // wr = next launch slot, ret = next entry waiting for its result, rd = oldest entry not yet
@@ -163,7 +169,7 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   logic               hold_valid_q;
   logic               hold_en_q;     // the parked element is a computed one, not a copy
-  logic [63:0]        hold_data_q;
+  logic [EBITS-1:0]   hold_data_q;
   logic [EW-1:0]      hold_elem_q;
 
   logic [31:0]        perf_q, comp_q, stall_q;
@@ -178,11 +184,11 @@ module sxrv_lane #(
   logic [NP-1:0][$clog2(REGS)-1:0]      rd_reg;
   logic [NP-1:0][EW-1:0]                rd_elem;
   logic [NP-1:0]                        rd_gnt, rd_valid;
-  logic [NP-1:0][63:0]                  rd_data;
+  logic [NP-1:0][EBITS-1:0]             rd_data;
 
   logic          wr0_en, wr1_en;
   logic          wr0_ready, wr1_ready;
-  logic [63:0]   wr0_data;
+  logic [EBITS-1:0] wr0_data;
   logic [EW-1:0] wr0_elem;
 
   // -----------------------------------------------------------------------------
@@ -246,10 +252,11 @@ module sxrv_lane #(
   assign rd_elem[P_ACC] = req_elem;
 
   sxrv_vrf #(
-      .BANKS    (sxrv_pkg::VRF_BANKS),
-      .REGS     (REGS),
-      .ELEMS    (ELEMS),
-      .RD_PORTS (NP)
+      .BANKS     (sxrv_pkg::VRF_BANKS),
+      .REGS      (REGS),
+      .ELEMS     (ELEMS),
+      .ELEM_BITS (EBITS),
+      .RD_PORTS  (NP)
   ) i_vrf (
       .clk_i       (clk_i),
       .rst_ni      (rst_ni),
@@ -278,7 +285,7 @@ module sxrv_lane #(
   // Operand select: what arrived this cycle, else what was captured earlier. The two can
   // mix freely, which is what lets a partially served element finish without a full retry.
   // -----------------------------------------------------------------------------
-  logic [63:0] op_vs1, op_vs2, op_acc;
+  logic [EBITS-1:0] op_vs1, op_vs2, op_acc;
   assign op_vs1 = (rd_valid[P_VS1] && req_q[0]) ? rd_data[P_VS1] : opd_q[0];
   assign op_vs2 = (rd_valid[P_VS2] && req_q[1]) ? rd_data[P_VS2] : opd_q[1];
   assign op_acc = (rd_valid[P_ACC] && req_q[2]) ? rd_data[P_ACC] : opd_q[2];
@@ -288,7 +295,10 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   logic        fp_valid, fp_ready, fp_valid_o;
   logic [1:0]  fp_op;
-  logic [63:0] fp_a, fp_b, fp_c, fp_result;
+  // The macro-cell's operands are binary64 by construction (`fmt_i` is tied low), so they
+  // are FP_BITS wide rather than EBITS wide: the *element* width is a parameter of this lane,
+  // the FPU's operand width is a property of the macro-cell until it takes a packed format.
+  logic [FP_BITS-1:0] fp_a, fp_b, fp_c, fp_result;
   logic [4:0]  fp_status;
 
   assign fp_op = (op_q == sxrv_pkg::LOP_FSUB) ? 2'b01 :
@@ -333,9 +343,9 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   // Element ALU (integer)
   // -----------------------------------------------------------------------------
-  function automatic logic [63:0] int_alu(input sxrv_pkg::lane_op_e op,
-                                          input logic [63:0] a,
-                                          input logic [63:0] b);
+  function automatic logic [EBITS-1:0] int_alu(input sxrv_pkg::lane_op_e op,
+                                               input logic [EBITS-1:0] a,
+                                               input logic [EBITS-1:0] b);
     unique case (op)
       sxrv_pkg::LOP_ADD: int_alu = a + b;
       sxrv_pkg::LOP_SUB: int_alu = a - b;
@@ -351,7 +361,7 @@ module sxrv_lane #(
   // Write arbitration: the hold register first, then a returning FP result, then the
   // element the collector just completed. The control keeps the three mutually exclusive.
   // -----------------------------------------------------------------------------
-  logic [63:0] el_val;
+  logic [EBITS-1:0] el_val;
   logic        wr_req;
 
   // An element below vl is computed; an element at or past vl keeps the accumulator, which
@@ -405,9 +415,9 @@ module sxrv_lane #(
   logic [FPQ_W:0]     fp_q_cnt_d;
   logic               fp_q_push, fp_q_pop;
   logic [OP_PORTS-1:0] opv_d;
-  logic [OP_PORTS-1:0][63:0] opd_d;
+  logic [OP_PORTS-1:0][EBITS-1:0] opd_d;
   logic               hold_valid_d, hold_en_d;
-  logic [63:0]        hold_data_d;
+  logic [EBITS-1:0]   hold_data_d;
   logic [EW-1:0]      hold_elem_d;
   logic [31:0]        perf_d, comp_d, stall_d;
   logic               busy_d, done_d;
@@ -608,6 +618,14 @@ module sxrv_lane #(
       $fatal(1, "sxrv_lane %0d: FPQ_DEPTH must be a power of two", LANE_ID);
     if (FPQ < 2)
       $fatal(1, "sxrv_lane %0d: FPQ_DEPTH must hold at least two results", LANE_ID);
+    // An element has to fit in a word, and the FP path is binary64 whatever the element width
+    // is, so a lane narrower than 64 bits would have to unpack the FP operands itself.
+    if ((sxrv_pkg::VRF_WORD_BITS % EBITS) != 0)
+      $fatal(1, "sxrv_lane %0d: EBITS %0d does not divide the %0d-bit word", LANE_ID, EBITS,
+             sxrv_pkg::VRF_WORD_BITS);
+    if (EBITS > sxrv_pkg::ELEN_MAX)
+      $fatal(1, "sxrv_lane %0d: EBITS %0d exceeds ELEN_MAX %0d", LANE_ID, EBITS,
+             sxrv_pkg::ELEN_MAX);
   end
 
   // synopsys translate_off

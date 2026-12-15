@@ -136,6 +136,11 @@ module sxrv_core #(
   logic [31:0] perf_fence_stall;
   logic        vfu_busy;
 
+  // One name for the element width here too: every fill and drain path in this file carries
+  // elements, and the lanes, both load/store units and the VFU all size themselves from the
+  // same package constant.
+  localparam int unsigned EBITS = sxrv_pkg::ELEN_BITS;
+
   localparam int unsigned CW = $clog2(ELEMS + 1);
   localparam int unsigned REG_W  = $clog2(REGS);
   localparam int unsigned ELEM_W = $clog2(ELEMS);
@@ -155,12 +160,12 @@ module sxrv_core #(
   logic [N_LANES-1:0]                       lane_fill_en;
   logic [N_LANES-1:0][$clog2(REGS)-1:0]      lane_fill_reg;
   logic [N_LANES-1:0][$clog2(ELEMS)-1:0]    lane_fill_elem;
-  logic [N_LANES-1:0][63:0]                 lane_fill_data;
+  logic [N_LANES-1:0][EBITS-1:0]            lane_fill_data;
   logic [N_LANES-1:0]                       lane_fill_ready;
   logic [N_LANES-1:0]                       lane_drain_en;
   logic [N_LANES-1:0][$clog2(REGS)-1:0]      lane_drain_reg;
   logic [N_LANES-1:0][$clog2(ELEMS)-1:0]    lane_drain_elem;
-  logic [N_LANES-1:0][63:0]                 lane_drain_data;
+  logic [N_LANES-1:0][EBITS-1:0]            lane_drain_data;
   logic [N_LANES-1:0]                       lane_drain_valid;
 
   logic [31:0] vfu_done, vfu_elems, vfu_compute, vfu_stall;
@@ -171,7 +176,11 @@ module sxrv_core #(
   // ---------------------------------------------------------------------------
   sxrv_sequencer #(
       .DISP_PORTS (DISP_PORTS),
-      .NUM_FU     (NUM_FU)
+      .NUM_FU     (NUM_FU),
+      // The architectural vector length of this instance, not of the die: VLMAX has to be what
+      // the lanes can hold, or `vsetvl` returns an element count the tail of which no lane
+      // addresses and the operation silently truncates.
+      .VL_ELEMS   (N_LANES * ELEMS)
   ) i_seq (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
@@ -254,7 +263,8 @@ module sxrv_core #(
   sxrv_vfu #(
       .N_LANES (N_LANES),
       .REGS    (REGS),
-      .ELEMS   (ELEMS)
+      .ELEMS   (ELEMS),
+      .EBITS   (EBITS)
   ) i_vfu (
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
@@ -303,7 +313,7 @@ module sxrv_core #(
   logic [N_LANES-1:0]        hb_fill_en,  ho_fill_en;
   logic [N_LANES-1:0][REG_W-1:0] hb_fill_reg, ho_fill_reg;
   logic [N_LANES-1:0][ELEM_W-1:0] hb_fill_elem, ho_fill_elem;
-  logic [N_LANES-1:0][63:0]   hb_fill_data_d, ho_fill_data_d;
+  logic [N_LANES-1:0][EBITS-1:0] hb_fill_data_d, ho_fill_data_d;
   logic [N_LANES-1:0]        hb_drain_en, ho_drain_en;
   // The two memory units' AXI4 masters, merged onto the core's single AXI port below.
   logic [AXI_ID_W-1:0]   holsu_axi_arid,  holsu_axi_awid;
@@ -355,7 +365,8 @@ module sxrv_core #(
       .ELEMS       (ELEMS),
       .VRF_REGS    (REGS),
       .AXI_DATA_W  (AXI_DATA_W),
-      .AXI_ID_W    (AXI_ID_W)
+      .AXI_ID_W    (AXI_ID_W),
+      .ELEM_BITS   (EBITS)
   ) i_hblsu (
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
@@ -418,6 +429,7 @@ module sxrv_core #(
       .VRF_REGS   (REGS),
       .AXI_DATA_W (AXI_DATA_W),
       .AXI_ID_W   (AXI_ID_W),
+      .ELEM_BITS  (EBITS),
       .BYPASS     (1'b1)
   ) i_holsu (
       .clk_i         (clk_i),
@@ -535,6 +547,24 @@ module sxrv_core #(
   assign perf_elem_o        = vfu_elems;
   assign perf_compute_o     = vfu_compute;
   assign perf_stall_o       = vfu_stall;
+
+  // VLEN is a property of the instance, not a package constant: N_LANES x ELEMS x EBITS is what
+  // this core actually holds, and the sequencer's VLMAX is taken from the same product. The
+  // package's VLEN_BITS describes the die, so the check below only binds an instance that claims
+  // the die's lane count - which is the configuration the header was generated for. A narrower
+  // instance is legal (the testbenches run one), it simply is a smaller machine, and saying so
+  // here is what stops the two descriptions from drifting apart again.
+  // synopsys translate_off
+  initial begin
+    if ((N_LANES == sxrv_pkg::LANES) &&
+        (64'(ELEMS) * 64'(EBITS) != 64'(sxrv_pkg::VRF_REG_BITS)))
+      $fatal(1, "sxrv_core: %0d lanes x %0d elements x %0d bits is not the die's %0d-bit slice",
+             N_LANES, ELEMS, EBITS, sxrv_pkg::VRF_REG_BITS);
+    if ((64'(ELEMS) * 64'(EBITS)) % 64'(sxrv_pkg::VRF_WORD_BITS) != 0)
+      $fatal(1, "sxrv_core: a %0d-bit slice is not a whole number of %0d-bit words",
+             ELEMS * EBITS, sxrv_pkg::VRF_WORD_BITS);
+  end
+  // synopsys translate_on
 
   // The VFU's busy output is a status line only: the queue knows the operation is in
   // flight because the slot is not completed yet, so nothing in the datapath consumes it.
