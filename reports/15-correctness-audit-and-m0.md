@@ -768,8 +768,8 @@ instruction by instruction, which is the half of a differential run that can be 
 installing anything; the execution comparison still needs Spike, which is not on this machine
 (`spike` and `riscv64-*-gcc` are both absent), and that is a separate, network-dependent step.
 
-`make check` after this work: **441 checks** (sequencer 134, peripherals 22, lane 33, HBLSU 141,
-HOLSU 77, core 24, differential 10).
+`make check` after this work: **447 checks** (sequencer 134, peripherals 22, lane 35, HBLSU 141,
+HOLSU 77, core 28, differential 10).
 
 ## 15.14 The reference toolchain, installed and used
 
@@ -1088,3 +1088,60 @@ test that passes on that path says nothing about `NX`, and any flag-dependent ch
 on `SXRV_USE_CVFPU` until the model grows a proper rounding-and-flags implementation. That is the
 next piece of work on this path, together with the dynamic rounding mode (`frm`), which is still
 wired to RNE at the macro-cell.
+
+## 15.18 Rounding mode: a side band, and a fault where the macro cannot honour it
+
+`frm` was hardwired to RNE at the macro-cell. RVV takes the rounding mode for vector FP operations
+from the scalar `frm` CSR, which the integrated machine owns, so the mode arrives the same way `vl`
+and `vtype` do: as a side band, not as state the vector unit caches. The path is now
+core `frm_i` → VFU → lane → macro-cell, three bits wide, and `sxrv_pkg` carries the five encodings
+(`FRM_RNE`, `RTZ`, `RDN`, `RUP`, `RMM`) so nothing in the RTL spells them out as literals.
+
+The interesting part is the macro-cell capability. `sxrv_fp_fma` passes the mode straight to
+`fpnew`, which implements all five. The behavioural cell computes in host double precision, which
+rounds to nearest and nothing else — so it cannot honour the request, and the honest answer is a
+fault, not a silent RNE result. `sxrv_pkg` therefore publishes one bit:
+
+```systemverilog
+`ifdef SXRV_USE_CVFPU
+  parameter bit FP_MACRO_ROUNDING = 1'b1;
+`else
+  parameter bit FP_MACRO_ROUNDING = 1'b0;
+`endif
+```
+
+and the lane raises `fault_o` when an FP operation asks for a mode the compiled macro does not
+implement. The VFU samples that on the dispatch cycle, *does not start the lanes* (starting them
+would make them write results for an instruction that is about to fault), and turns it into the same
+precise fault path as an undecodable opcode, with the instruction word in `tval`.
+
+One design detail worth recording: the lane's `fault_o` must not be qualified by `start_i`. The VFU
+has to know before it decides to start the lanes, and a start-qualified signal closes a combinational
+loop through the start generation. The first version had that qualification, and the VFU's
+"completion while a lane is still busy" assertion caught it on the first run.
+
+Measured:
+
+| Check | Behavioural cell | cvfpu |
+| --- | --- | --- |
+| `L16`, 1.0 − 2⁻⁶⁰ under RDN | faults (mode not modelled) | 0.9999999999999999, one ulp below 1.0 |
+| `L16`, same under RNE | no fault | 1.0 |
+| `T4d`, `frm = RUP` at the core boundary | precise fault, `tval` = instruction, id correct | no fault, result as requested |
+| `T4d`, `frm` restored to RNE | clean, no new fault | clean |
+
+That pairing is the point: the two columns differ, and each says what its macro can do rather than
+what the ISA would like.
+
+**A test-suite defect this exposed.** Inserting `T4c`/`T4d` between `T4` and `T6` broke `T6` and
+`T7`, which had silently depended on `v1` and `v2` still holding the vectors `T2` loaded six tests
+earlier. A fault recovery in between had reclaimed the physical registers behind those architectural
+names, so `T6` read zeros and blamed the `fence.v`. `T6` now reloads its operands. The lesson is
+cheap and general: a directed test that reads architectural state it did not write is a test that
+breaks when the suite grows, and the failure points at whatever ran next rather than at the
+dependency.
+
+Still open on the rounding path: `frm` is not yet connected to anything on the CVA6 side (the
+overlay will drive it from the CSR file), an *illegal* `frm` value (5–7) is treated as "not RNE" and
+therefore faults, which is close enough to the architectural `illegal instruction` for now but not
+identical, and `vxrm` — the vector fixed-point rounding mode — has no consumer yet because the
+fixed-point instructions do not exist.

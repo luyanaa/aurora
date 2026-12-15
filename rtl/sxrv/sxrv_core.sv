@@ -111,6 +111,9 @@ module sxrv_core #(
     output logic                        axi_bready_o,
     // ------------------------------------------------------------- status
     output logic                        busy_o,
+    // Rounding mode for FP vector operations: the scalar `frm` CSR, supplied as a side band by
+    // the CV-X-IF overlay. The vector unit does not own the CSR and must not cache it.
+    input  logic [2:0]                  frm_i,
     // FP exception flags of everything retired, and the clear that software (or the overlay's
     // fflags CSR write) asserts. Sticky until cleared.
     output logic [4:0]                  fflags_o,
@@ -259,6 +262,7 @@ module sxrv_core #(
       .disp_valid_i (unit_valid[int'(sxrv_pkg::FU_VFU)]),
       .disp_ready_o (unit_ready[int'(sxrv_pkg::FU_VFU)]),
       .disp_req_i   (unit_req[int'(sxrv_pkg::FU_VFU)]),
+      .frm_i        (frm_i),
       .done_valid_o (done_valid[int'(sxrv_pkg::FU_VFU)]),
       .done_o       (done[int'(sxrv_pkg::FU_VFU)]),
       .fill_en_i    (lane_fill_en),

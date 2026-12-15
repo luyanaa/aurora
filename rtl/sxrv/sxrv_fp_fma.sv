@@ -57,6 +57,7 @@ module sxrv_fp_fma #(
     output logic                ready_o,
     input  logic [1:0]          op_i,       // 00 add, 01 sub, 10 mul, 11 fused multiply-add
     input  logic                fmt_i,      // 0 = FP64 (a,b,c are doubles), 1 = FP32 in the low 32 bits
+    input  logic [2:0]          rm_i,       // RISC-V frm: 000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM
     input  logic [63:0]         a_i,
     input  logic [63:0]         b_i,
     input  logic [63:0]         c_i,
@@ -116,6 +117,20 @@ module sxrv_fp_fma #(
   fpnew_pkg::fp_format_e  fpu_fmt;
   logic [2:0][WIDTH-1:0]  fpu_operands;
 
+  // The three-bit frm field is the same encoding fpnew uses, but the mapping is written out
+  // rather than cast: an illegal frm must not silently become a legal rounding mode.
+  fpnew_pkg::roundmode_e fpu_rm;
+  always_comb begin : rm_translate
+    unique case (rm_i)
+      3'b000:  fpu_rm = fpnew_pkg::RNE;
+      3'b001:  fpu_rm = fpnew_pkg::RTZ;
+      3'b010:  fpu_rm = fpnew_pkg::RDN;
+      3'b011:  fpu_rm = fpnew_pkg::RUP;
+      3'b100:  fpu_rm = fpnew_pkg::RMM;
+      default: fpu_rm = fpnew_pkg::RNE;   // unreachable: the lane faults on an illegal frm
+    endcase
+  end
+
   always_comb begin : op_translate
     fpu_op      = fpnew_pkg::ADD;
     fpu_op_mod  = 1'b0;
@@ -166,7 +181,7 @@ module sxrv_fp_fma #(
       .clk_i,
       .rst_ni,
       .operands_i    (fpu_operands),
-      .rnd_mode_i    (fpnew_pkg::RNE),
+      .rnd_mode_i    (fpu_rm),
       .op_i          (fpu_op),
       .op_mod_i      (fpu_op_mod),
       .src_fmt_i     (fpu_fmt),
@@ -322,6 +337,7 @@ module sxrv_fp_fma_behav #(
     output logic                ready_o,
     input  logic [1:0]          op_i,       // 00 add, 01 sub, 10 mul, 11 fused multiply-add
     input  logic                fmt_i,      // 0 = FP64 (a,b,c are doubles), 1 = FP32 in the low 32 bits
+    input  logic [2:0]          rm_i,       // RISC-V frm: 000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM
     input  logic [63:0]         a_i,
     input  logic [63:0]         b_i,
     input  logic [63:0]         c_i,

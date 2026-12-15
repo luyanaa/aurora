@@ -31,6 +31,7 @@ module sxrv_fp_macro #(
     output logic        ready_o,
     input  logic [1:0]  op_i,      // 00 add, 01 sub, 10 mul, 11 fused multiply-add
     input  logic        fmt_i,     // 0 = binary64, 1 = binary32 in the low 32 bits
+    input  logic [2:0]  rm_i,      // RISC-V frm; only the cvfpu path can honour it
     input  logic [63:0] a_i,
     input  logic [63:0] b_i,
     input  logic [63:0] c_i,
@@ -52,6 +53,7 @@ module sxrv_fp_macro #(
       .ready_o  (ready_o),
       .op_i     (op_i),
       .fmt_i    (fmt_i),
+      .rm_i     (rm_i),
       .a_i      (a_i),
       .b_i      (b_i),
       .c_i      (c_i),

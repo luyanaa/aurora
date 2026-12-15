@@ -67,7 +67,11 @@ module sxrv_lane #(
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_dst_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_acc_i,     // vd's value before this operation
     input  logic [$clog2(ELEMS+1)-1:0]   elems_i,      // elements this lane computes
+    input  logic [2:0]                   frm_i,        // RISC-V rounding mode for FP operations
     input  logic                         vta_i,        // vtype[6]: 1 = tail agnostic
+    // The requested rounding mode cannot be honoured by the compiled macro-cell. Raised on the
+    // start cycle so the VFU turns it into a precise fault instead of a silently rounded result.
+    output logic                         fault_o,
     output logic                         busy_o,
     output logic                         done_o,       // one pulse, one operation
     // ---------------------------------------------------------------- loader fill
@@ -304,6 +308,7 @@ module sxrv_lane #(
       .ready_o  (fp_ready),
       .op_i     (fp_op),
       .fmt_i    (1'b0),     // the Phase 1/2 lane is binary64; binary32 is a Phase 3 widening
+      .rm_i     (frm_i),
       .a_i      (fp_a),
       .b_i      (fp_b),
       .c_i      (fp_c),
@@ -317,6 +322,13 @@ module sxrv_lane #(
   // result. This is the change that makes II = 1 possible; the old form waited for the previous
   // result to come back, which cost one cycle per element no matter how good the macro was.
   assign fp_valid = all_here && is_fp_op && fp_ready && !fp_q_full;
+
+  // Rounding mode support. `is_fp_op` reads the registered op and is therefore stale on the
+  // start cycle, so this decodes the instruction the lane is being started with instead.
+  // Deliberately not qualified by start_i: the VFU has to know this *before* deciding to start
+  // the lanes, and a start-qualified signal would close a combinational loop through it.
+  assign fault_o = sxrv_pkg::sxrv_lane_is_fp(sxrv_pkg::sxrv_lane_decode(instr_i)) &&
+                   !sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE);
 
   // -----------------------------------------------------------------------------
   // Element ALU (integer)

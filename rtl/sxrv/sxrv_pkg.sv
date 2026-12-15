@@ -181,6 +181,26 @@ package sxrv_pkg;
   parameter int unsigned NUM_FU      = `SXRV_CFG_NUM_FU;
 
   // ---------------------------------------------------------------------------
+  // Rounding and FP macro-cell capability
+  // ---------------------------------------------------------------------------
+  // RISC-V `frm` encoding, the same three bits as the scalar CSR field.
+  localparam logic [2:0] FRM_RNE = 3'b000;   // round to nearest, ties to even
+  localparam logic [2:0] FRM_RTZ = 3'b001;   // toward zero
+  localparam logic [2:0] FRM_RDN = 3'b010;   // down (toward -inf)
+  localparam logic [2:0] FRM_RUP = 3'b011;   // up (toward +inf)
+  localparam logic [2:0] FRM_RMM = 3'b100;   // nearest, ties to max magnitude
+
+  // Which macro-cell is compiled in decides whether a rounding mode other than RNE can be
+  // honoured. The correctly rounded wrapper passes `frm` to fpnew; the behavioural cell,
+  // which computes in host double precision, models RNE and nothing else - and a lane that
+  // cannot honour the requested mode must fault rather than round the wrong way in silence.
+`ifdef SXRV_USE_CVFPU
+  parameter bit FP_MACRO_ROUNDING = 1'b1;
+`else
+  parameter bit FP_MACRO_ROUNDING = 1'b0;
+`endif
+
+  // ---------------------------------------------------------------------------
   // Phase 1 execution geometry
   // ---------------------------------------------------------------------------
   // The die carries LANES (8) lanes per core; RTL simulation defaults to four of them

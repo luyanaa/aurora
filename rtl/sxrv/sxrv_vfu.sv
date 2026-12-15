@@ -38,6 +38,7 @@ module sxrv_vfu #(
     input  logic                    disp_valid_i,
     output logic                    disp_ready_o,
     input  sxrv_pkg::disp_req_t     disp_req_i,
+    input  logic [2:0]              frm_i,          // rounding mode from the scalar CSR side band
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
     // ------------------------------------------------------------ loader fill (per lane)
@@ -77,6 +78,9 @@ module sxrv_vfu #(
   logic [31:0]                  perf_q;
   logic [N_LANES-1:0]           lane_busy;
   logic [N_LANES-1:0][4:0]      lane_flags;
+  logic [N_LANES-1:0]           lane_fault;
+  logic                         rm_fault;    // the macro cannot honour the requested rounding
+  logic                         rm_fault_q;
   logic [4:0]                   flags_all;      // OR over the lanes that ran this operation
   logic [N_LANES-1:0][31:0]     lane_elems;
   logic [N_LANES-1:0][31:0]     lane_comp;
@@ -117,10 +121,15 @@ module sxrv_vfu #(
   logic op_supported;
   assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
                         (sxrv_pkg::sxrv_lane_decode(disp_req_i.instr) != sxrv_pkg::LOP_NONE);
+  // A rounding mode the macro-cell does not model is a property of the operation, not of the
+  // datapath, so it is sampled once on the start cycle and reported as a precise fault.
+  assign rm_fault = |lane_fault;
 
   always_comb begin
     start = '0;
-    if (disp_valid_i && disp_ready_o && op_supported) begin
+    // A rounding mode the macro cannot honour stops the operation here: starting the lanes
+    // would make them write results for an instruction that is about to fault.
+    if (disp_valid_i && disp_ready_o && op_supported && !rm_fault) begin
       for (int unsigned l = 0; l < N_LANES; l++)
         // A lane with nothing to walk must not be started: with vta = 1 and no computed
         // elements there is neither a result nor a tail to merge.
@@ -166,7 +175,9 @@ module sxrv_vfu #(
         .pr_dst_i      (dst_lane),
         .pr_acc_i      (acc_lane),
         .elems_i       (elems[l]),
+      .frm_i         (frm_i),
         .vta_i         (vta),
+        .fault_o       (lane_fault[l]),
         .flags_o       (lane_flags[l]),
         .busy_o        (lane_busy[l]),
         .done_o        (lane_done[l]),
@@ -190,7 +201,7 @@ module sxrv_vfu #(
   // Completion: every active lane done, or an immediate fault for an unsupported op
   // ---------------------------------------------------------------------------
   always_comb begin
-    fault_now = busy_q && !op_supported_q;
+    fault_now = busy_q && (!op_supported_q || rm_fault_q);
     done_now  = busy_q && (fault_now || (&(lane_done_q | ~lane_active_q)));
   end
 
@@ -237,9 +248,10 @@ module sxrv_vfu #(
           dst_q          <= disp_req_i.pr_dst;
           acc_q          <= disp_req_i.pr_acc;
           op_supported_q <= op_supported;
+          rm_fault_q     <= rm_fault;
           lane_done_q    <= '0;
           for (int unsigned l = 0; l < N_LANES; l++)
-            lane_active_q[l] <= op_supported && (walk[l] != '0);
+            lane_active_q[l] <= op_supported && !rm_fault && (walk[l] != '0);
         end else begin
           for (int unsigned l = 0; l < N_LANES; l++)
             if (lane_done[l]) lane_done_q[l] <= 1'b1;

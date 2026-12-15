@@ -43,6 +43,8 @@ module tb_sxrv_lane;
   logic [63:0]  drain_data;
   logic [31:0]  perf_elem, perf_compute, perf_stall;
   logic [4:0]   op_flags;
+  logic [2:0]   frm = 3'b000;   // rounding mode, as the scalar frm CSR would supply it
+  logic         lane_fault;     // the macro cannot honour frm
   logic         vta = 1'b0;
   int unsigned  cyc;
   int unsigned  last_cycles;
@@ -82,6 +84,8 @@ module tb_sxrv_lane;
       .drain_valid_o(drain_valid),
       .drain_data_o (drain_data),
       .vta_i         (vta),
+      .frm_i         (frm),
+      .fault_o       (lane_fault),
       .flags_o       (op_flags),
       .perf_elem_o   (perf_elem),
       .perf_compute_o(perf_compute),
@@ -424,6 +428,49 @@ module tb_sxrv_lane;
       fill(R_B, 0, 64'h4008000000000000);   // 3.0
       run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
       check("L15 an exact add raises nothing", op_flags == 5'b0);
+    end
+
+    // -------------------------------------------------- L16 rounding mode (frm)
+    // 1.0 - 2^-60 sits between 1.0 and its predecessor, so the mode decides the answer:
+    // RDN gives 0.9999999999999999 (one ulp below 1.0), RNE gives 1.0. A macro-cell that can
+    // only round to nearest must fault on the request instead of quietly rounding RNE.
+    begin
+      logic [63:0] rdn, rne;
+      fill(R_A, 0, 64'h3C30000000000000);   // 2^-60, the subtrahend
+      fill(R_B, 0, 64'h3FF0000000000000);   // 1.0
+      // The lane computes vs2 - vs1, so B - A is 1.0 - 2^-60.
+`ifdef SXRV_USE_CVFPU
+      frm = sxrv_pkg::FRM_RDN;
+      check("L16 the requested mode is honoured, not faulted", !lane_fault);
+      run(enc(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      drain_read(R_C, 0, rdn);
+      frm = sxrv_pkg::FRM_RNE;
+      run(enc(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      drain_read(R_C, 0, rne);
+      check("L16 round-down gives the predecessor of 1.0", rdn === 64'h3FEFFFFFFFFFFFFF);
+      check("L16 round-to-nearest gives 1.0", rne === 64'h3FF0000000000000);
+      check("L16 the two modes really differ", rdn !== rne);
+`else
+      // The behavioural cell models RNE only: anything else has to fault at the start cycle,
+      // which is what stops a program from getting silently mis-rounded results.
+      frm = sxrv_pkg::FRM_RUP;
+      @(negedge clk);
+      start   = 1'b1;
+      instr   = enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B);
+      pr_src1 = R_A[sxrv_pkg::PR_BITS-1:0];
+      pr_src2 = R_B[sxrv_pkg::PR_BITS-1:0];
+      pr_dst  = R_C[sxrv_pkg::PR_BITS-1:0];
+      pr_acc  = R_C[sxrv_pkg::PR_BITS-1:0];
+      elems   = 1;
+      #1;
+      check("L16 an unsupported rounding mode faults on the start cycle", lane_fault);
+      @(negedge clk);
+      start = 1'b0;
+      frm   = sxrv_pkg::FRM_RNE;
+      #1;
+      check("L16 round-to-nearest does not fault", !lane_fault);
+      while (!done) @(negedge clk);
+`endif
     end
 
     // ---------------------------------------------------------------- L13 flush

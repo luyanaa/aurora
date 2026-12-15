@@ -103,6 +103,7 @@ module tb_sxrv_core;
   logic              awvalid, awready, wvalid, wready, wlast, bvalid, bready;
   logic [AXI_W-1:0]  wdata;
   logic [AXI_W/8-1:0] wstrb;
+  logic [2:0]        frm = 3'b000;    // rounding mode side band, as the overlay will drive it
   logic [4:0]        fflags;          // sticky FP flags out of the sequencer
   logic              fflags_clear;    // software's fflags write, pulsed by T4c
 
@@ -165,6 +166,7 @@ module tb_sxrv_core;
       .axi_bvalid_i    (bvalid),
       .axi_bready_o    (bready),
       .busy_o          (busy),
+      .frm_i           (frm),
       .fflags_o        (fflags),
       .fflags_clear_i  (fflags_clear),
       .empty_o         (empty),
@@ -299,6 +301,7 @@ module tb_sxrv_core;
       .axi_bvalid_i    (bvalid8),
       .axi_bready_o    (bready8),
       .busy_o          (),
+      .frm_i           (3'b000),
       .fflags_o        (),
       .fflags_clear_i  (1'b0),
       .empty_o         (),
@@ -833,6 +836,32 @@ module tb_sxrv_core;
       check("T4c clearing resets the accumulator", fflags == 5'b0);
     end
 
+    // ------------------------------------------------ T4d rounding mode reach and faults
+    // The mode travels core -> VFU -> lane -> macro. With the behavioural cell only RNE is
+    // modelled, so any other mode must become a precise fault with the instruction as tval -
+    // a silently mis-rounded result is the failure mode this check exists to prevent.
+    begin
+      int unsigned after_mode;
+      fault_base = fault_cnt;
+      frm = sxrv_pkg::FRM_RUP;
+      issue(enc_opv_fp(sxrv_pkg::F6_VFADD, 5'd12, 5'd9, 5'd10), 8'd29, 64'd0, 64'(2));
+      wait_idle(20000);
+`ifdef SXRV_USE_CVFPU
+      check("T4d a supported mode does not fault", fault_cnt == fault_base);
+`else
+      check("T4d an unsupported mode faults at the core boundary", fault_cnt > fault_base);
+      check("T4d the fault carries the instruction word",
+            last_fault_tval[31:0] === enc_opv_fp(sxrv_pkg::F6_VFADD, 5'd12, 5'd9, 5'd10));
+      check("T4d the fault is attributed to its own id", last_fault_id == 8'd29);
+`endif
+      after_mode = fault_cnt;
+      frm = sxrv_pkg::FRM_RNE;
+      issue(enc_opv_fp(sxrv_pkg::F6_VFADD, 5'd12, 5'd9, 5'd10), 8'd30, 64'd0, 64'(2));
+      wait_idle(20000);
+      check("T4d round-to-nearest runs cleanly after the mode is restored",
+            fault_cnt == after_mode);
+    end
+
     // -------------------------------------------------------- T5 reserved unit faults
     fault_base = fault_cnt;
     issue(enc_mmacc(5'd8, 6'd32), 8'd30, 64'd0, 64'(VL4));
@@ -842,6 +871,13 @@ module tb_sxrv_core;
     check("T5 fault not attributed to the wrong id", last_fault_id == 8'd30);
 
     // ------------------------------------------------------------- T6 fence.v barrier
+    // Reload the operands instead of inheriting them from T2. This test used to depend on v1
+    // and v2 still holding T2's vectors six tests later, which made it fail the moment another
+    // test was inserted between them - a fault recovery in between had reclaimed the physical
+    // registers behind those two architectural names, so T6 read zeros and blamed the fence.
+    issue(enc_vld(5'd1, 5'd0), 8'd37, 64'h1000, 64'(VL4));
+    issue(enc_vld(5'd2, 5'd0), 8'd38, 64'h2000, 64'(VL4));
+    wait_idle(20000);
     issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd9, 5'd1, 5'd2), 8'd40, 64'd0, 64'(VL4));
     issue(enc_fence(), 8'd41, 64'd0, 64'(VL4));
     issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd10, 5'd9, 5'd1), 8'd42, 64'd0, 64'(VL4));
