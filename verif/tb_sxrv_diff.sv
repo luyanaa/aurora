@@ -223,6 +223,12 @@ module tb_sxrv_diff;
   // Memory access for the preload and the comparison: one byte at a time through the RAM's
   // inspection port, so nothing here can race the DUT.
   // ---------------------------------------------------------------------------
+  // IEEE-754 binary64 bit pattern of a real. The vector datapath is FP64; feeding it integer
+  // bit patterns is a type error the hardware cannot report.
+  function automatic logic [63:0] dbl(input real value);
+    return $realtobits(value);
+  endfunction
+
   task automatic wr64(input logic [31:0] addr, input logic [63:0] data);
     for (int unsigned k = 0; k < 8; k++) begin
       @(negedge clk);
@@ -364,10 +370,14 @@ module tb_sxrv_diff;
     repeat (4) @(posedge clk);
 
     // ---- the program's data, exactly as its fill loop would leave it -------------------
+    // FP64 bit patterns, not integers. Writing 64'(i) here is the mistake that made the first
+    // run of this driver look like a rename bug: 0x3 is a denormal, so vfmacc's product
+    // underflowed to zero and the array came back as 2i instead of 5i. The datapath was right
+    // and the test data was wrong, which is worth remembering before trusting a new bench.
     for (int unsigned i = 0; i < N; i++) begin
-      wr64(A_BASE + 32'(8 * i), 64'(i));        // A[i] = i
-      wr64(B_BASE + 32'(8 * i), 64'd3);         // B[i] = 3
-      wr64(C_BASE + 32'(8 * i), 64'(2 * i));    // C[i] = 2i
+      wr64(A_BASE + 32'(8 * i), dbl(real'(i)));       // A[i] = i
+      wr64(B_BASE + 32'(8 * i), dbl(3.0));            // B[i] = 3
+      wr64(C_BASE + 32'(8 * i), dbl(2.0 * real'(i))); // C[i] = 2i
     end
 
     // ---- the loop body really is the toolchain's ---------------------------------------

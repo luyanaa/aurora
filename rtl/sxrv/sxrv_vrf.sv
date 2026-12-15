@@ -182,6 +182,17 @@ module sxrv_vrf #(
 
   logic wr0_fire, wr1_fire;
   assign wr0_fire = wr0_en_i && wr0_ready_o;
+
+`ifdef SXRV_TRACE
+  // Element 0 of every register write: enough to answer "did the producer actually
+  // overwrite this register, and with what", without printing 256 elements per instruction.
+  always_ff @(posedge clk_i) begin
+    if (wr0_fire && (wr0_elem_i == '0))
+      $display("TRACE %0t vrf  wr reg=%0d data=%h", $time, wr0_reg_i, wr0_data_i);
+    if (wr1_en_i && wr1_ready_o && (wr1_elem_i == '0))
+      $display("TRACE %0t vrf  fl reg=%0d data=%h", $time, wr1_reg_i, wr1_data_i);
+  end
+`endif
   assign wr1_fire = wr1_en_i && wr1_ready_o;
 
   always_ff @(posedge clk_i) begin

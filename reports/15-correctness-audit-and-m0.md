@@ -262,7 +262,7 @@ placeholder for a real memory scheduler with per-unit QoS.
 restart must become one path with one policy before the HOLSU can turn translation on; two
 half-built translation mechanisms are worse than one missing.
 
-### Verification has four layers and we have one
+### Verification has four layers and we had one when this was written
 
 Directed tests brought the design up and will not find the next class of bug — the three state
 bugs in §15.2 were all found by reading, not by simulation. The layers to build, in order:
@@ -270,7 +270,9 @@ Spike plus a custom-extension functional model (ISA reference), an instruction-b
 differential runner comparing vector CSRs, VRF, memory and flags, a random instruction stream
 mixing `vl`/`LMUL`/`SEW`/masks/register overlap/exceptions, and formal properties over the RAT,
 VIQ, credits and retirement invariants. The clock-domain seeds, the instruction generator and
-the Spike harness are shareable with other RVV work; the RTL is not.
+the Spike harness are shareable with other RVV work; the RTL is not. (§15.15 later delivered the
+first two at the vector back-end level: Spike runs the program, the RTL runs the same words, and the
+arrays are compared byte for byte.)
 
 ## 15.6 Milestones
 
@@ -766,8 +768,8 @@ instruction by instruction, which is the half of a differential run that can be 
 installing anything; the execution comparison still needs Spike, which is not on this machine
 (`spike` and `riscv64-*-gcc` are both absent), and that is a separate, network-dependent step.
 
-`make check` after this work: **419 checks** (sequencer 134, peripherals 22, lane 28, HBLSU 141,
-HOLSU 77, core 17).
+`make check` after this work: **429 checks** (sequencer 134, peripherals 22, lane 28, HBLSU 141,
+HOLSU 77, core 17, differential 10).
 
 ## 15.14 The reference toolchain, installed and used
 
@@ -794,18 +796,19 @@ It also confirms the policy-suffix finding from the other direction: GNU as reje
   instruction, about 1 600 of them.
 
 **The first program that is not a directed test.** `verif/toolchain/rvv_triad.S` is a strip-mined
-STREAM triad — `C[i] = A[i]*B[i] + C[i]` with `A[i] = i`, `B[i] = 3`, `C[i] = 2i`, so the answer is
-`5i` and is exact in IEEE-754. N = 300 is deliberately not a multiple of either vlmax (Spike's
-VLEN is 128 bits, two elements; SX-RV's is 16384, 256), so the last iteration is partial and the
-result must not depend on VLEN. `scripts/run_spike_golden.sh` (target `make spike-golden`) builds
-it, advances Spike's console to the `done` label from the symbol table, dumps C, and refuses to
-write the golden file unless C[0] and C[299] are 5i. The file it produces,
-`verif/toolchain/golden/triad_c.hex`, is the reference the RTL run has to reproduce byte for byte;
-nothing in this repository computes it.
+STREAM triad — `C[i] = A[i]*B[i] + C[i]` with `A[i] = i`, `B[i] = 3`, `C[i] = 2i` as binary64, so the
+answer is `5i` and is exact in IEEE-754. N = 300 is deliberately not a multiple of either vlmax
+(Spike's VLEN is 128 bits, two elements; SX-RV's is 16384, 256), so the last iteration is partial and
+the result must not depend on VLEN. `scripts/run_spike_golden.sh` (target `make spike-golden`) builds
+it, advances Spike's console to the `done` label from the symbol table, dumps C one word at a time,
+and refuses to write the golden file unless three elements match computed binary64 patterns. The two
+files it produces — `verif/toolchain/golden/triad_c.hex` (300 words) and `triad_loop.hex` (the six
+vector instructions of the loop body) — are committed, so the differential run itself needs neither
+the toolchain nor Spike. Nothing in this repository computes them.
 
-The script skips cleanly when the toolchain or Spike is absent, and neither `make spike-golden` nor
-its output is part of `make check`: a check that silently skips is not a check, and a fifteen-minute
-simulator build does not belong in a loop that runs every few minutes.
+`make spike-golden` regenerates them and skips cleanly when the toolchain or Spike is absent; it is
+not part of `make check`, because a check that silently skips is not a check. The *consumer* is: the
+goldens are in the tree, so `make sim-diff` runs in `check` like any other testbench (§15.15).
 
 **What is still missing for the differential, and it is the RTL side, not the reference side.** The
 RTL has no scalar core in simulation: `sxrv_core` is the vector back-end behind the CV-X-IF
@@ -823,55 +826,122 @@ The second is a few hundred lines of testbench and it exercises exactly what a d
 the vector datapath against a reference implementation - without waiting for the scalar core to
 boot. It is the next increment.
 
-## 15.15 The differential driver, and the bug it found on the first run
+## 15.15 The differential driver: a real program, and two defects it found
 
 The toolchain and Spike are installed (§15.14), so the reference side exists. This section is the
 RTL side: `verif/tb_sxrv_diff.sv`, a *vector-trace driver*. It reads the loop body's instruction
 words out of the toolchain's own output, feeds each one to `sxrv_core` with the scalar operand
 values the program would have in `rs1`, executes the loop's control flow in SystemVerilog (there is
-no scalar core in simulation), and then compares the C array against Spike's.
+no scalar core in simulation), and compares the C array against Spike's.
 
-**It does not pass, and the numbers are more useful than a pass would have been.** With `A[i] = i`,
-`B[i] = 3`, `C[i] = 2i`, N = 300 and `vsetvli` giving vl = 256 then 44:
+It passes. `vl = 256` then `44`, two iterations, 12 AR and 4 AW in the first, and all 300 elements of
+`C` byte-identical to Spike's. That is the first time in this project that a program produced by a
+real toolchain, using the standard RVV encodings, has run to completion on the RTL and agreed with an
+independent ISA implementation. The path there found two defects, both of which are worth more than
+the pass.
 
-| Observation | Value |
+### The first run failed, and the bug was in the testbench
+
+The first run wrote `2i` into `C` instead of `5i`, i.e. the accumulator's value rather than the sum.
+The obvious reading - the store read the wrong physical register, or read it too early - was wrong,
+and the trace said so in about ten lines:
+
+| Trace observation | Value |
 | --- | --- |
-| loop iterations | 2 (vl = 256, then 44) — the strip-mine is right |
-| AR handshakes | 18 = 3 loads × 6 lane-bursts, matching `vl` per lane |
-| AW handshakes | 6 = 4 lanes + 2 lanes, matching `vl` per lane |
-| load data (R beats) | 0, 8, 16, … = `A[i] = i` — the loads read the right memory |
-| store data (W beats) | 0, 16, 32, 48 per 64-byte beat = `2i`, not `5i` |
-| `perf_compute` | 128 elements in the first iteration |
-| final maps, iteration 1 | `v1 32/32`, `v2 1/1`, `v3 3/3` |
+| FMA dispatch | `pr_dst = 3`, `vs1 = 32` (A), `vs2 = 1` (B), `pr_acc = 2` (C) - all as renamed |
+| store dispatch | `pr_acc = 3` - the store reads the FMA's destination, one instruction later |
+| FMA writes | register 3, element 0 of each lane: `0, 64, 128, 192` |
+| expected `5i` | `0, 320, 640, 960` |
+| accumulator `2i` | `0, 64, 128, 192` - an exact match |
 
-The store is writing the value its data register held **before** the fused multiply-add. The
-register maps explain the shape: allocation is lowest-free, so the loads land on 32, then 1 (freed
-by the previous commit), then 2, and the FMA's destination is 3 — the register the third load freed.
-`v3 3/3` at the end of the iteration is therefore *consistent*: `spec[3] = arch[3] = 3` is the FMA's
-destination, and the store's `pr_acc` points at it. So the rename is doing what it should, and the
-data the store read out of that register is what the FMA was supposed to overwrite.
+So the rename, the ordering and the write port were all correct, and the value written was exactly
+`c`. The reason is that the driver filled the arrays with **integer** bit patterns: `A[i] = i` as
+`64'(i)`, not as a binary64. To an FP64 datapath `0x3` is not 3.0, it is a denormal of about
+4e-323, so `a * b` underflows to zero and a correctly implemented `vfmacc` returns `c`.
 
-That narrows it to the compute write path or to the store's read of `pr_acc`, and it is a real
-finding rather than a testbench artefact: the same three-instruction sequence (load, fused
-multiply-add, store) is exercised by directed tests, but never with the *destination register
-recycled back to the store's own read* in the same iteration. Which is exactly the case a
-strip-mined loop produces, and exactly the reason to run a real program instead of more directed
-tests.
+The hardware was right and the bench was wrong. `verif/toolchain/rvv_triad.S` had the same mistake
+in its fill loop, so both sides would have agreed on the wrong answer - which is the more
+interesting failure: a differential test only tells you the two implementations agree, never that
+either is computing what the source says. The fix is `$realtobits` in the driver and `fcvt.d.l` in
+the program; the arrays are now binary64 on both sides.
 
-Three things are worth stating plainly.
+### Defect 1: VLEN and the lane array disagreed
 
-* The driver **runs**: 10 checks, the loop iterates the right number of times, the AR/AW counts
-  match the per-lane `vl` arithmetic, and the loads return the right data. What fails is one check -
-  the array comparison.
-* It is **not** in `make check`. A test that fails is not allowed to be either green or absent, so it
-  lives in the tree as `tb_sxrv_diff.sv` with a status banner and this section, and `make sim-diff`
-  is not wired into the suite until it passes.
-* The next action is a signal-level trace of `pr_dst`, `pr_acc` and the lane's write enable across
-  one iteration. The hypothesis to test first is that the FMA's lane writes `pr_acc` (the accumulator
-  it read) rather than `pr_dst`, which would leave the store reading the pre-FMA value exactly as
-  observed; the alternative is that the store's `pr_acc` is sampled before the FMA commits its
-  mapping, which the map dump above argues against.
+With the data fixed, the driver still could not pass, for a reason that had nothing to do with
+arithmetic:
 
-One more thing the exercise produced: `verif/toolchain/rvv_triad.S` did not assemble the first time
-because it used `t7`. RISC-V has `t0`–`t6`; `t7` is an ARM/MIPS name. A toolchain catches that in a
-second, and it is the cheapest possible illustration of why the reference side is worth having.
+```
+sxrv_hblsu: note: vl=256 is past the 128-element register; clamping
+```
+
+`vsetvli` answered `vlmax = 256` because VLEN is 16384 bits, while a vector register in the
+four-lane simulation held `4 × 32 = 128` elements. Half of every vector was being dropped, and the
+only sign of it was a note from the load unit. A program would have run to completion with a
+silently wrong half.
+
+The parameter that caused it was the one place where the lane count and VLEN were allowed to be
+independent: `sxrv_core`'s `ELEMS` defaulted to the generated `ELEMS_PER_LANE` (32, correct for the
+eight-lane design point) while the simulation instantiates four lanes. The core now derives it:
+
+```
+parameter int unsigned ELEMS = sxrv_pkg::VL_ELEMS / N_LANES,
+```
+
+so eight lanes give 32 elements per lane and four lanes give 64, and `VL_ELEMS × 64` bits of storage
+per register is an invariant rather than a coincidence. This is the general form of the
+generator-parameter complaint in report 14 §9: `VLEN`, `LANES` and `ELEMS` are not independent, and
+the fix belongs in the derivation, not in a validator that complains after the fact.
+
+### Defect 2: the golden-file pipeline failed silently
+
+Regenerating the reference found three plumbing faults in a row, each of which produced an empty
+file rather than an error:
+
+* The linker script put the `LOAD` segment at `0x7fff_f000` while the symbols were at
+  `0x8000_0000`, because `--section-start=.text` moves the section and not the segment; Spike
+  refused to load the payload. `-Ttext-segment=0x8000_0000` moves both.
+* The program never set `mstatus.FS` or `mstatus.VS`, so Spike trapped the first `fcvt.d.l` as an
+  illegal instruction, ran off into a trap loop at `epc = 0`, and `until pc` never fired. Real
+  hardware and Spike both require the state to be enabled; our program had never run anywhere that
+  checked.
+* Spike's interactive `mem <addr>` prints a single 64-bit word and takes no length, so the
+  `mem <base> <bytes>` the script used was rejected, the dump came out empty, and the
+  `grep | head` pipeline failed under `set -o pipefail` - which is how an empty golden file
+  reached the tree twice without a single error message.
+
+The dump is now one generated `mem` command per element, and the sanity check compares against
+computed binary64 patterns instead of the literal `00000000000005dc` that was there before.
+
+### What the run measures, and what it deliberately does not
+
+| Quantity | Value |
+| --- | --- |
+| iterations | 2 (`vl = 256`, then `44`) |
+| AR / AW handshakes | 12 / 4, then +3 / +1 |
+| beats per load (vl = 256) | 4 - 2048 bytes over a 512-bit bus |
+| elements compared | 300, byte for byte, no tolerance |
+| store bytes per element | 8 (a `vl = 44` store moves 352 bytes, not 2048) |
+
+One inefficiency is visible in the second iteration and is not a bug: `vl = 44` runs entirely on
+lane 0, because the element partition is block interleaved and lane 0 owns elements 0-63. Three of
+four lanes idle for the last iteration of every strip-mined loop. Cyclic interleaving (§4.1 of the
+roadmap, report 09 §4.1) is the fix, and it now has a measured instance rather than an argument.
+
+Two things this driver does not do, stated so they are not mistaken for coverage: there is no scalar
+core in the loop (its control flow is executed by the testbench, so a scalar/vector interaction bug
+cannot appear), and the addresses are physical, so the MMU path is bypassed exactly as everywhere
+else in M1.
+
+The trace used to find all of this is permanent and compiled in only on demand: `-DSXRV_TRACE` prints
+dispatch pointers from the VIQ, register writes from the VRF and a per-cycle control view from lane
+0. It cost one `ifdef` per module and earned its keep on the first bug.
+
+### Against M1's exit criterion
+
+M1 (§15.6) asks for "a standard RVV ELF runs without private assembly macros and matches Spike".
+What passed here is the *matches Spike* half, and it is measured on the vector back-end alone: the
+instruction words are the toolchain's, the encodings are standard, and the array agrees to the bit.
+The other half needs two things this run deliberately stubs out - the CV-X-IF overlay driving the
+sequencer from CVA6's real issue stage instead of a testbench, and a machine-mode software stack
+with an address-translation policy. Layer 1 of §15.5 (ISA reference) and half of layer 2
+(instruction differential) are now real; layers 3 and 4 are not.

@@ -8,8 +8,11 @@
 #
 #   for i in [0, N):  C[i] = A[i] * B[i] + C[i]
 #
-# with A[i] = i, B[i] = 3, C[i] = 2i, so the answer is 5i - exactly representable in IEEE-754,
-# which means the comparison between Spike and the RTL is exact and does not need a tolerance.
+# with A[i] = i, B[i] = 3, C[i] = 2i as IEEE-754 binary64, so the answer is 5i - exactly
+# representable, which means the comparison between Spike and the RTL is exact and does not need
+# a tolerance. The fill loop converts integers with fcvt.d.l rather than storing the integers: a
+# 64-bit pattern of 3 is not 3.0 to a floating-point datapath, it is a denormal, and vfmacc then
+# underflows the product to zero. The first version of this file made exactly that mistake.
 #
 # Three properties are deliberate:
 #
@@ -36,21 +39,30 @@
         .section .text.start, "ax"
         .globl _start
 _start:
+        # mstatus.FS and mstatus.VS must be non-zero before any FP or vector instruction:
+        # architectural state that is off traps. Spike enforces it; a machine that quietly
+        # ignored it would hide the omission until the first real hart ran the binary.
+        li      t0, (3 << 13) | (3 << 9)
+        csrs    mstatus, t0
         li      t0, A_BASE
         li      t1, B_BASE
         li      t2, C_BASE
         li      t3, 0                     # i
         li      t4, N
-        li      a7, 3                     # 3.0; RISC-V has t0-t6, there is no t7
+        li      a7, 3
+        fcvt.d.l fs1, a7                  # 3.0
 fill:
-        slli    t5, t3, 3
+        slli    t5, t3, 3                 # byte offset
+        fcvt.d.l fs0, t3                  # (double)i
         add     t6, t0, t5
-        sd      t3, 0(t6)                 # A[i] = i
+        fsd     fs0, 0(t6)                # A[i] = i
         add     t6, t1, t5
-        sd      a7, 0(t6)                 # B[i] = 3
+        fsd     fs1, 0(t6)                # B[i] = 3
+        slli    t5, t3, 1                 # 2i
+        fcvt.d.l fs0, t5                  # (double)(2i)
+        slli    t5, t3, 3
         add     t6, t2, t5
-        slli    t5, t3, 1
-        sd      t5, 0(t6)                 # C[i] = 2i
+        fsd     fs0, 0(t6)                # C[i] = 2i
         addi    t3, t3, 1
         blt     t3, t4, fill
 

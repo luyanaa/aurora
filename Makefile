@@ -44,7 +44,7 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
               -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET $(INC_DIRS)
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
-.PHONY: all lint sim sim-fpu sim-shim deps-fpu area anchors overlay generator gen-test gen-check check clean \
+.PHONY: all lint sim sim-diff sim-fpu sim-shim deps-fpu area anchors overlay generator gen-test gen-check check clean \
         tc-encodings spike-golden \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare
@@ -91,6 +91,17 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core \
 	  -o sim_core $(CORE) verif/tb_sxrv_core.sv
 	./$(BUILD)/obj_core/sim_core
+
+# The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
+# and compared byte for byte against what Spike computed. The goldens are committed, so this needs
+# neither the toolchain nor Spike to run; regenerating them does (`make spike-golden`).
+sim-diff:
+	@test -f verif/toolchain/golden/triad_c.hex || \
+	  { echo "missing goldens: run 'make spike-golden'"; exit 2; }
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_diff --Mdir $(BUILD)/obj_diff \
+	  -o sim_diff $(CORE) verif/tb_sxrv_diff.sv
+	./$(BUILD)/obj_diff/sim_diff
 
 # Same two execution testbenches, this time against the real cvfpu FMA instead of the
 # behavioural macro-cell. Slow to build (the FPU is ~40 s of Verilator), so not in `check`.
@@ -182,7 +193,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint sim area anchors overlay gen-check tc-encodings
+check: lint sim sim-diff area anchors overlay gen-check tc-encodings
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

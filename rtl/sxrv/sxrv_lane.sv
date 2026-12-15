@@ -322,6 +322,16 @@ module sxrv_lane #(
 
   assign wr0_en = wr_req && wr0_ready;
 
+`ifdef SXRV_TRACE
+  // Per-cycle control view for lane 0. The useful signal is the pair (req, all_here): an
+  // operation that launches with fewer operands than it needs shows up as a launch while
+  // req is narrower than the instruction format.
+  always_ff @(posedge clk_i) begin
+    if ((LANE_ID == 0) && (busy_o || start_i))
+      $display("TRACE %0t L0 elem=%0d req=%b reqq=%b rdy=%b all=%0b ld=%0b d=%0b wen=%0b a=%h b=%h c=%h res=%h fen=%0b welem=%0d wdat=%h", $time, elem_q, req, req_q, rd_valid[OP_PORTS-1:0], all_here, fp_valid, fp_done, wr0_en, fp_a, fp_b, fp_c, fp_result, fp_en_q, wr0_elem, wr0_data);
+  end
+`endif
+
   // The element is consumed in the cycle it completes: by its write for an integer op, by
   // the launch for an FP op. Nothing else may consume a completed element.
   assign element_done = all_here && ((!is_fp_op && wr0_en) || (is_fp_op && fp_valid));

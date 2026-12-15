@@ -37,7 +37,7 @@ fi
 
 ELF="$WORK/rvv_triad.elf"
 "${CROSS}gcc" -march=rv64gcv -mabi=lp64d -nostdlib -nostartfiles -Wl,--no-warn-rwx-segments \
-  -Wl,--section-start=.text=0x80000000 -Wl,-e,_start -o "$ELF" "$SRC"
+  -Wl,-Ttext-segment=0x80000000 -Wl,-e,_start -o "$ELF" "$SRC"
 
 # Spike's interactive console advances to a numeric PC and dumps memory; the label comes from the
 # symbol table so the script does not hardcode an address that moves when the program changes.
@@ -50,18 +50,21 @@ fi
 C_BASE=$((0x80030000))
 C_BYTES=$((300 * 8))
 CMDS="$WORK/spike.cmds"
-cat > "$CMDS" <<EOF
-until pc 0 0x$DONE_PC
-mem $C_BASE $C_BYTES
-quit
-EOF
+# One `mem <addr>` per element. Spike's interactive `mem` prints a single 64-bit word and takes no
+# count, so the dump is a generated command list rather than a range request. It is slow-looking but
+# deterministic, and 300 commands is nothing.
+{
+  echo "until pc 0 0x$DONE_PC"
+  for ((i = 0; i < C_BYTES / 8; i++)); do printf 'mem 0x%x\n' "$((C_BASE + 8 * i))"; done
+  echo quit
+} > "$CMDS"
 
 "$SPIKE" $SPIKEFLAGS -d --debug-cmd="$CMDS" "$ELF" > "$WORK/spike.log" 2>&1 || true
 
-# Spike's mem dump is "0xADDR: 0xWORD 0xWORD ..." (or bare words, depending on version): take every
-# 16-hex-digit token in order and stop at C_BYTES worth.
+# Each answer is a bare 16-hex-digit word on its own line. Anchor the match: an unanchored
+# pattern would also pick up addresses and warning text.
 mkdir -p "$OUTDIR"
-grep -oE '0x[0-9a-fA-F]{16}' "$WORK/spike.log" | sed 's/^0x//' | tr 'A-F' 'a-f' \
+grep -E '^0x[0-9a-f]{16}$' "$WORK/spike.log" | sed 's/^0x//' | tr 'A-F' 'a-f' \
   | head -n "$((C_BYTES / 8))" > "$OUTDIR/triad_c.hex"
 
 GOT=$(wc -l < "$OUTDIR/triad_c.hex")
@@ -72,14 +75,24 @@ if [ "$GOT" -ne "$((C_BYTES / 8))" ]; then
   exit 1
 fi
 
-# The array is C[i] = 5i; check the first and last word here so a broken run fails loudly instead
-# of producing a golden file that happens to be plausible.
-FIRST="$OUTDIR/triad_c.hex"
-if [ "$(sed -n 1p "$FIRST")" != "0000000000000000" ] || [ "$(sed -n 300p "$FIRST")" != "00000000000005dc" ]; then
-  echo "FAIL spike golden: C[0] or C[299] is not 5i"
-  sed -n '1p;300p' "$FIRST"
-  exit 1
-fi
+# The array is C[i] = 5i as binary64; check the first and last word here so a broken run fails
+# loudly instead of producing a golden file that happens to be plausible. The expected patterns are
+# computed rather than written out: an integer bit pattern here would be the same mistake that made
+# the first RTL differential run look like a rename bug.
+python3 - "$OUTDIR/triad_c.hex" <<'PY1'
+import struct, sys
+lines = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+def d(x):
+    return struct.pack('>d', x).hex()
+bad = []
+for i, v in ((0, 0.0), (1, 5.0), (299, 5.0 * 299)):
+    if lines[i] != d(v):
+        bad.append((i, lines[i], d(v)))
+if bad:
+    for i, got, want in bad:
+        print("FAIL spike golden: C[%d] = %s, expected %s" % (i, got, want))
+    sys.exit(1)
+PY1
 
 # The loop body's instructions, address range [loop, done) from the symbol table, filtered to the
 # vector/config encodings: the scalar bookkeeping between them is executed by the trace driver, not

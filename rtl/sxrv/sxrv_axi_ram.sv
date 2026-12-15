@@ -62,6 +62,7 @@ module sxrv_axi_ram #(
     parameter int unsigned ID_W      = 4,
     parameter int unsigned LATENCY   = 4,
     parameter int unsigned MEM_BYTES = 262144,
+    parameter logic [31:0] BASE_ADDR = 32'h8000_0000,
     parameter int unsigned ADDR_W    = 32
 ) (
     input  logic                clk_i,
@@ -382,8 +383,12 @@ module sxrv_axi_ram #(
       if (!size_aligned(araddr_i, arsize_i))
         $fatal(1, "sxrv_axi_ram: read of %0d bytes at unaligned address %h is not modelled",
                (1 << arsize_i), araddr_i);
-      if (mask_addr(araddr_i) != araddr_i)
-        $display("sxrv_axi_ram: note: read address %h wraps inside MEM_BYTES", araddr_i);
+      // A note only when the address is outside the modelled window: an address inside it
+      // is not aliasing anything, and printing for every absolute address made a 256 KB
+      // model at 0x8000_0000 look like it was wrapping on every single beat.
+      if ((araddr_i < BASE_ADDR) || (araddr_i >= (BASE_ADDR + MEM_BYTES)))
+        $display("sxrv_axi_ram: note: read address %h is outside [%h, +%0d)",
+                 araddr_i, BASE_ADDR, MEM_BYTES);
     end
     if (awready_o && awvalid_i) begin
       if (awsize_i > 3'(SIZE_MAX))
@@ -393,8 +398,9 @@ module sxrv_axi_ram #(
       if (!size_aligned(awaddr_i, awsize_i))
         $fatal(1, "sxrv_axi_ram: write of %0d bytes at unaligned address %h is not modelled",
                (1 << awsize_i), awaddr_i);
-      if (mask_addr(awaddr_i) != awaddr_i)
-        $display("sxrv_axi_ram: note: write address %h wraps inside MEM_BYTES", awaddr_i);
+      if ((awaddr_i < BASE_ADDR) || (awaddr_i >= (BASE_ADDR + MEM_BYTES)))
+        $display("sxrv_axi_ram: note: write address %h is outside [%h, +%0d)",
+                 awaddr_i, BASE_ADDR, MEM_BYTES);
     end
     // A beat may only appear on the bus while its own burst is open.
     if (rvalid_o && (rd_state != RD_DATA))

@@ -246,6 +246,24 @@ module sxrv_viq #(
 
   assign dual_dispatch_o = disp_fire_o[0] && disp_fire_o[1];
 
+`ifdef SXRV_TRACE
+  // Dispatch trace, compiled in only with -DSXRV_TRACE. A hanging or misordered vector
+  // operation is almost always a pointer question - which physical register was read and
+  // which was written - and printing the six pointers beats inferring them from data.
+  always_ff @(posedge clk_i) begin
+    for (int unsigned p = 0; p < PORTS; p++) begin
+      if (disp_fire_o[p])
+        $display("TRACE %0t disp p%0d op=%0d dst=%0d s1=%0d s2=%0d acc=%0d vl=%0d",
+                 $time, p, disp_req_o[p].op, disp_req_o[p].pr_dst, disp_req_o[p].pr_src1,
+                 disp_req_o[p].pr_src2, disp_req_o[p].pr_acc, disp_req_o[p].vl);
+    end
+    if (retire_valid_o && retire_ack_i)
+      $display("TRACE %0t ret  op=%0d dst=%0d acc=%0d fault=%0b data=%h",
+               $time, retire_entry_o.op, retire_entry_o.pr_dst, retire_entry_o.pr_old,
+               retire_fault_o, retire_data_o);
+  end
+`endif
+
   // ---------------------------------------------------------------------------
   // Retire
   // ---------------------------------------------------------------------------

@@ -34,7 +34,12 @@
 module sxrv_core #(
     parameter int unsigned N_LANES    = sxrv_pkg::SIM_LANES,
     parameter int unsigned REGS       = sxrv_pkg::VRF_REGS,
-    parameter int unsigned ELEMS      = sxrv_pkg::ELEMS_PER_LANE,
+    // Elements per lane, not a free parameter: VLEN and the lane array have to agree, or a
+    // vsetvli answering vlmax = 256 elements meets a register that stores 128 and loses the
+    // difference silently. Eight lanes give the design point's 32 elements; the four-lane
+    // simulation needs 64. The generated ELEMS_PER_LANE is the eight-lane number, which is
+    // why this is derived here rather than inherited.
+    parameter int unsigned ELEMS      = sxrv_pkg::VL_ELEMS / N_LANES,
     parameter int unsigned AXI_DATA_W = 512,
     parameter int unsigned AXI_ID_W   = 4,
     parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
