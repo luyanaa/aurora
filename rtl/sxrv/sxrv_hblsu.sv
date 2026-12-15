@@ -100,6 +100,10 @@ module sxrv_hblsu #(
 ) (
     input  logic clk_i,
     input  logic rst_ni,
+    // Kill: the sequencer's one recovery/redirect signal. See the quiesce note below the
+    // declaration of kill_q - a load cannot be recalled once its bursts are on the bus, so the
+    // kill stops the writes and lets the bus finish.
+    input  logic flush_i,
     // dispatch from the sequencer: one operation at a time, ready when idle
     input  logic                 req_valid_i,
     output logic                 req_ready_o,
@@ -416,6 +420,52 @@ module sxrv_hblsu #(
   end
 
   // ---------------------------------------------------------------------------
+  // Kill: quiesce, not reset
+  //
+  // A load whose bursts the slave has accepted cannot be recalled - the beats are already on
+  // their way, and a master that stops accepting them leaves the slave holding a beat nobody will
+  // take, which is a deadlock rather than a rollback (verif/tb_sxrv_hblsu_ar.sv exists because
+  // that shape is easy to write). So the kill does the two things that are actually possible:
+  // it stops announcing new addresses and stops writing to the register file at once, and it
+  // keeps absorbing the beats of the bursts already accepted. When the last of them has closed,
+  // the operation retires with a completion the queue drops by its incarnation tag.
+  //
+  // A store is not killed here. Its AW may already be on the bus, and a store that has announced
+  // an address has to finish its W beats or break the protocol; making a store undoable needs the
+  // write phase to wait until the store is the oldest operation, which is a commit gate this unit
+  // does not have yet (reports/15, section 15.30 item 2). Until then a killed store completes.
+  // ---------------------------------------------------------------------------
+  logic kill_q;
+  logic ld_kill_done;
+
+  // A presented address is not withdrawable: AXI requires ARVALID to stay high until ARREADY, so the
+  // kill stops *new* announcements and lets the locked one complete. `ar_stop` therefore has no say
+  // over a payload that is already on the wire, and the quiesce is only finished when nothing is
+  // locked, nothing is outstanding and no beat is arriving.
+  logic ar_stop;
+
+  assign ar_stop      = flush_i || kill_q;
+  assign ld_kill_done = kill_q && (rd_out == '0) && !axi_rvalid_i && !ar_lock_q;
+
+  // One owner for the pair. kill_q is the quiesce in progress and is cleared when the bus is quiet;
+  // killed_q is the record that this operation was killed, and it survives to the completion cycle
+  // so that the invariant checker can tell a dropped destination from a half-written one.
+  logic killed_q;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      kill_q   <= 1'b0;
+      killed_q <= 1'b0;
+    end else if (accept) begin
+      kill_q   <= 1'b0;
+      killed_q <= 1'b0;
+    end else begin
+      if (ld_kill_done)      kill_q <= 1'b0;
+      else if (flush_i && busy_q) kill_q <= 1'b1;
+      if (flush_i && busy_q) killed_q <= 1'b1;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
   // AR payload lock
   //
   // The arbiter is combinational over the run scan, and since the scan lets a lane announce a second
@@ -451,7 +501,8 @@ module sxrv_hblsu #(
   // Read credit guard: the outstanding counter is what makes OUTSTANDING a real limit rather than a
   // comment, so raising the parameter later does not need a new arbiter. A locked address is past the
   // gate already - it was offered when the credit was available.
-  assign axi_arvalid_o = ld_active_q && (ar_lock_q || (ld_ar_any && (rd_out < OUT_W'(OUTSTANDING))));
+  assign axi_arvalid_o = ld_active_q &&
+                         (ar_lock_q || (!ar_stop && ld_ar_any && (rd_out < OUT_W'(OUTSTANDING))));
 
   assign ar_fire = axi_arvalid_o && axi_arready_i;
 
@@ -502,7 +553,13 @@ module sxrv_hblsu #(
       ld_gi[l]      = (ELEM_W + 1)'(gi);
       // A beat is available as soon as it has been received; the granule stays presented until the
       // register file grants it, so back-pressure repeats a write rather than skipping it.
-      ld_fill_en[l] = ld_active_q && ld_run_vld[l] && (ld_rx_num[l] > ld_dr_num[l]);
+      //
+      // ar_stop is the kill, and it gates the fill in the cycle the kill *arrives* as well as after
+      // it: a grant computed from state that the same edge is discarding would already have been
+      // written. The core closes the port for the same cycle, and a unit that relies on that alone
+      // is a unit that writes a granule whenever it is used without the core in between.
+      ld_fill_en[l] = ld_active_q && !ar_stop && ld_run_vld[l] &&
+                      (ld_rx_num[l] > ld_dr_num[l]);
       // The element predicate of this granule. At SEW 64 the granule is one element, at SEW 32 it
       // carries two and each half is decided on its own.
       if (!masked_q) begin
@@ -655,7 +712,7 @@ module sxrv_hblsu #(
       cp_dr_en[l]     = ld_active_q && ld_lane_done[l] && cp_vld[l] && cp_read[l];
       cp_dr_reg[l]    = acc_q;
       cp_dr_elem[l]   = cp_g[l];
-      cp_fill_en[l]   = ld_active_q && ld_lane_done[l] && cp_vld[l] &&
+      cp_fill_en[l]   = ld_active_q && !ar_stop && ld_lane_done[l] && cp_vld[l] &&
                         (cp_read[l] ? cp_phase_q[l] : 1'b1);
       cp_fill_reg[l]  = reg_q;
       cp_fill_elem[l] = cp_g[l];
@@ -909,7 +966,7 @@ module sxrv_hblsu #(
   logic [LANES-1:0] st_lane_done;
   logic        ld_finish, st_finish, op_finish, cp_finish;
 
-  assign ld_clr = accept && op_is_ld;
+  assign ld_clr = (accept && op_is_ld) || ld_kill_done;
   assign st_clr = accept && op_is_st;
 
   always_comb begin
@@ -1035,11 +1092,29 @@ module sxrv_hblsu #(
           done_o.idx   <= req_i.idx;
           done_o.gen   <= req_i.gen;
         end
+      end else if (mk_active_q && flush_i) begin
+        // Killed during the mask phase: nothing has been transferred and no address has been
+        // announced, so the operation can simply be dropped rather than quiesced.
+        mk_active_q   <= 1'b0;
+        busy_q        <= 1'b0;
+        ld_active_q   <= 1'b0;
+        st_active_q   <= 1'b0;
+        done_valid_o  <= 1'b1;
+        done_o.idx    <= idx_q;
+        done_o.gen    <= gen_q;
       end else if (mk_done) begin
         // The mask is in: the transfer this unit was accepted for starts now.
         mk_active_q <= 1'b0;
         ld_active_q <= op_ld_q;
         st_active_q <= !op_ld_q;
+      end else if (ld_kill_done) begin
+        // The last accepted burst has closed: the operation retires without having written a
+        // granule. The queue drops this completion by its incarnation tag.
+        busy_q       <= 1'b0;
+        ld_active_q  <= 1'b0;
+        done_valid_o <= 1'b1;
+        done_o.idx   <= idx_q;
+        done_o.gen   <= gen_q;
       end else if (op_finish) begin
         busy_q       <= 1'b0;
         ld_active_q  <= 1'b0;
@@ -1372,7 +1447,9 @@ module sxrv_hblsu #(
         // A faulting operation owes no destination: the fault branch above never started a transfer,
         // so its written bitmap is empty by construction and asserting it here would be asserting
         // that a refused operation did the work anyway.
-        if (!done_o.fault && op_ld_q && ld_touch) begin
+        // A killed load is the third case that owes no destination: it retires without writing a
+        // granule on purpose, because its destination physical register is being recycled.
+        if (!done_o.fault && !killed_q && op_ld_q && ld_touch) begin
           for (int unsigned l = 0; l < LANES; l++)
             for (int unsigned g = 0; g < ELEMS; g++)
               if (wr_half[l][2*g +: 2] != 2'b11)

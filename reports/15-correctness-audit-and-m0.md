@@ -2184,3 +2184,103 @@ hold shapes. The HBLSU's own count went from 173 to 177: the address-stall test 
 which is the non-vacuity check that the channel really waited. `make drivers` runs 20 modules with one
 driver per signal, and it is in `make check`, because the defect it exists for (§15.31.1) is invisible to
 lint, to elaboration and to every functional test.
+
+## 15.33 One kill, and the four places a write has to stop
+
+§15.30 item 1 named the gap in one sentence: `sxrv_core` handed the *external* flush to the units, so a
+fault the sequencer recovered from internally never reached them. The unit kept executing, and its
+write-backs landed on physical registers the rollback had already recycled. That is a corruption that no
+scoreboard bookkeeping repairs, because the register file cannot take a write back.
+
+The fix is a signal and a rule about where it is applied.
+
+`sxrv_sequencer` now exports `flush_o`, defined as the same expression it already used internally plus the
+retiring fault:
+
+```systemverilog
+assign flush_all = flush_i | kill_valid_i | fault_recover_q;
+assign flush_o   = flush_all | fault_recover;
+```
+
+`fault_recover` is in there for the same reason it gates `issue_ready_o`: the cycle the fault retires is
+already too late to accept an instruction, so it is already too late to let a lane write an element. The
+core takes this one signal, names it `seq_kill`, and gives it to the vector unit, both memory units and the
+reserved-unit nulls. Nothing downstream reconstructs it from `flush_i` any more.
+
+A kill on a register is applied at four points, and each has a different reason:
+
+| Where | What closes | Why there |
+| --- | --- | --- |
+| `sxrv_core`, the lane port mux | `lane_fill_en`, `lane_drain_en` | one gate where every unit's port is muxed, so no unit has to be trusted with its own last-cycle suppression |
+| `sxrv_lane` | `wr0_en` | the compute write port has no mux in front of it |
+| `sxrv_hblsu` | `ar_stop` gates the fill and the announcement | a load cannot be recalled once its bursts are on the bus |
+| `sxrv_sequencer` | dispatch, accept, allocation | already there since §15.10 |
+
+### 15.33.1 Quiesce, not reset: what a killed load owes the bus
+
+The tempting implementation - clear the unit and report done - is a deadlock. A load whose AR the slave
+has already taken has beats on the way, and a master that stops accepting them leaves the slave holding a
+beat nobody will take. §15.32 is a worked example of exactly that shape arriving from the other direction.
+
+So the kill does three things and only three: it stops announcing new addresses (`ar_stop`), it stops
+writing granules to the register file at once - including in the cycle the kill *arrives*, because a grant
+computed from state the same edge is discarding has already been written - and it keeps absorbing the
+beats of the bursts already accepted. When the last of them has closed (`rd_out == 0`, nothing locked,
+no beat arriving) the operation retires with a completion the queue drops by its incarnation tag.
+
+One rule falls out of it that is easy to get wrong: **a presented address is not withdrawable.** The first
+version of this gate dropped `ARVALID` in the kill cycle and the unit's own protocol assertion caught it
+("ARVALID withdrawn before ARREADY"). AXI requires the payload to hold until the handshake, so the kill
+stops *new* announcements and lets a locked one complete. `ar_stop` therefore has no authority over
+`ar_lock_q`; the quiesce waits for it instead.
+
+A store is deliberately not killed. Its AW may already be on the bus, and a store that has announced an
+address has to finish its W beats or break the protocol. Making a store undoable is the write phase
+waiting until the store is the oldest operation - a commit gate this unit does not have, and item 2 of
+§15.30 rather than something this section closed.
+
+### 15.33.2 What the checks can and cannot distinguish
+
+Two of the four gates are covered by an injection, and two are not. Saying which is which matters more
+than the count.
+
+**Covered, by a check that fails without the fix.**
+
+- `kill_test` in the full HBLSU bench (5 checks): a kill armed five busy cycles into a full-register load
+  must still retire exactly once, must have delivered the kill, must leave *every* granule of the
+  destination holding its pre-test value, must leave the unit idle, and must not disturb the next load.
+  The "no granule reached the register file" check failed until the fill was gated by `ar_stop` rather than
+  only by the registered `kill_q` - the kill cycle itself was still writing.
+- `L13` in the lane bench gained two checks: that the lane was actually writing when the kill arrived, and
+  that no element was written in the kill cycle. Removing `!flush_i` from `wr0_en` makes exactly the second
+  check fail, `checks=49 errors=1`, and nothing else in the suite notices - which is the definition of a
+  check worth having.
+
+**Not distinguished, and why.** The fault path cannot produce the window these gates exist for. Retirement
+is in order and a unit that refuses an instruction refuses it at accept, so a faulting instruction retires
+before any younger operation on the same unit has started. What the fault path needs is the *kill*, and
+that is checked directly: the sequencer's `T12` now asserts `flush_cycles > 0`, and the core's `T5b` asserts
+that the recovery raises `seq_kill` and leaves the vector unit idle. The window belongs to the redirect, so
+`T5c` builds it - a full-register add, the vector unit observed busy, then `flush_i` pulsed - and checks
+that the kill is raised, the unit is idle eight cycles later, no result came out, and the queue and free
+list are whole. `T5c` would have passed before this change as well, because an *external* flush was already
+reaching the units; its job is to keep it that way if the wiring is ever rearranged, not to prove the fix.
+
+That is the honest disposition: one of the two sources of the kill was a live defect, the other is guarded
+against regressions, and the four gates are each covered somewhere that would fail if the gate were removed.
+
+### 15.33.3 What is still open on this axis
+
+- **Stores are not precise.** §15.30 item 2 is untouched: a masked store announces the range it would have
+  announced unmasked, and a killed store completes. Both need the same thing - a store buffer with a commit
+  pointer - and that is the next piece of work on this axis rather than a fourth gate.
+- **The epoch is a single bit, not a counter.** One kill is enough while the only effect of a stale consumer
+  is a suppressed write within one cycle. A pipelined FMA with `PipeRegs > 0` will hold work for more than a
+  cycle, and it will need to compare a tag against a counter rather than against a level; the field to carry
+  it is `disp_req_t.gen`, which already exists.
+- **`vma = 0` on a masked load** is still refused rather than implemented (item 3).
+
+`make check` after §15.33: **613 checks** (sequencer 141, peripherals 31, lane 49, mask unit 27, HBLSU
+address-channel 40, HBLSU 182, HOLSU 77, core 43, differential 17, geometry 6). The sequencer, lane, HBLSU
+and core benches each gained; the lane's two and the HBLSU's five are the ones the injections above turn
+red.

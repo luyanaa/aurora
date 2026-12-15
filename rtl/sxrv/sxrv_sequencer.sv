@@ -84,6 +84,11 @@ module sxrv_sequencer #(
     // exports the accumulation rather than a second copy that could disagree with it.
     output logic [4:0]                  fflags_o,
     input  logic                        fflags_clear_i,
+    // The one kill every piece of execution state has to honour, exported rather than
+    // reconstructed downstream: it is flush_i, kill_valid_i *and* the sequencer's own fault
+    // recovery, and a unit that only sees flush_i keeps running through a fault. The core
+    // forwards this to every unit and closes its VRF ports with it in the kill cycle.
+    output logic                        flush_o,
     output logic                        busy_o,
     output logic                        empty_o,
     output logic                        full_o,
@@ -163,6 +168,10 @@ module sxrv_sequencer #(
 
   assign fault_recover = retire_fire && retire_fault;
   assign flush_all     = flush_i | kill_valid_i | fault_recover_q;
+  // fault_recover is included for the same reason it gates issue_ready_o: the cycle the fault
+  // retires is already too late to accept another instruction, so it is already too late to
+  // let a lane keep filling or a memory unit keep draining.
+  assign flush_o       = flush_all | fault_recover;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) fault_recover_q <= 1'b0;

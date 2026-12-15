@@ -458,7 +458,11 @@ module sxrv_lane #(
     end
   end
 
-  assign wr0_en = wr_req && wr0_ready;
+  // The kill closes the compute write port in the cycle it arrives, not only from the next one: the
+  // element presented here was computed from state the flush is discarding, and the register bank
+  // would take it on this edge. The loader's fill port is gated where it is muxed (sxrv_core and
+  // sxrv_hblsu); this is the same rule for the port that has no mux in front of it.
+  assign wr0_en = wr_req && wr0_ready && !flush_i;
 
 `ifdef SXRV_TRACE
   // Per-cycle control view for lane 0. The useful signal is the pair (req, all_here): an

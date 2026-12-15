@@ -157,6 +157,12 @@ module sxrv_core #(
   sxrv_pkg::done_t    done [NUM_FU];
 
   // Unit 0: VFU. Unit 1: HBLSU. Everything else is the reserved slot.
+  // The single kill. The sequencer knows about its own fault recovery and the core does not,
+  // so the sequencer exports it and every unit takes this instead of the external flush: a
+  // unit wired to flush_i alone keeps executing through a fault, and its write-backs land on
+  // physical registers that the recovery has already recycled.
+  logic                                     seq_kill;
+
   logic [N_LANES-1:0]                       lane_fill_en;
   logic [N_LANES-1:0][$clog2(REGS)-1:0]      lane_fill_reg;
   logic [N_LANES-1:0][$clog2(ELEMS)-1:0]    lane_fill_elem;
@@ -208,6 +214,7 @@ module sxrv_core #(
       .fault_valid_o  (fault_valid_o),
       .fault_id_o     (fault_id_o),
       .fault_tval_o   (fault_tval_o),
+      .flush_o        (seq_kill),
       .disp_valid_o   (disp_valid),
       .disp_ready_i   (disp_ready),
       .disp_req_o     (disp_req),
@@ -269,7 +276,7 @@ module sxrv_core #(
   ) i_vfu (
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
-      .flush_i      (flush_i),
+      .flush_i      (seq_kill),
       .disp_valid_i (unit_valid[int'(sxrv_pkg::FU_VFU)]),
       .disp_ready_o (unit_ready[int'(sxrv_pkg::FU_VFU)]),
       .disp_req_i   (unit_req[int'(sxrv_pkg::FU_VFU)]),
@@ -352,13 +359,18 @@ module sxrv_core #(
   assign unit_ready[int'(sxrv_pkg::FU_HOLSU)] = holsu_ready && !hblsu_busy;
 
   // One live source at a time: the unit that is busy owns the lanes' ports.
-  assign lane_fill_en   = holsu_busy ? ho_fill_en   : hb_fill_en;
+  //
+  // The kill closes both ports in the cycle it arrives, and that gate belongs here rather than in
+  // the units: a fill asserted in the kill cycle was computed from state that is being discarded on
+  // the same edge, and the register file would have already written it. One gate at the point where
+  // every port is muxed is why no unit has to be trusted with its own last-cycle suppression.
+  assign lane_fill_en   = (holsu_busy ? ho_fill_en   : hb_fill_en)   & {N_LANES{!seq_kill}};
   assign lane_fill_reg  = holsu_busy ? ho_fill_reg  : hb_fill_reg;
   assign lane_fill_elem = holsu_busy ? ho_fill_elem : hb_fill_elem;
   assign lane_fill_data = holsu_busy ? ho_fill_data_d : hb_fill_data_d;
   // The strobes travel with the data: which unit is filling decides both.
   assign lane_fill_be   = holsu_busy ? ho_fill_be_d : hb_fill_be_d;
-  assign lane_drain_en   = holsu_busy ? ho_drain_en   : hb_drain_en;
+  assign lane_drain_en  = (holsu_busy ? ho_drain_en   : hb_drain_en) & {N_LANES{!seq_kill}};
   assign lane_drain_reg  = holsu_busy ? ho_drain_reg  : hb_drain_reg;
   assign lane_drain_elem = holsu_busy ? ho_drain_elem : hb_drain_elem;
 
@@ -375,6 +387,7 @@ module sxrv_core #(
   ) i_hblsu (
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
+      .flush_i      (seq_kill),
       .req_valid_i  (unit_valid[int'(sxrv_pkg::FU_HBLSU)]),
       .req_ready_o  (hblsu_ready),
       .req_i        (unit_req[int'(sxrv_pkg::FU_HBLSU)]),
@@ -440,7 +453,7 @@ module sxrv_core #(
   ) i_holsu (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
-      .flush_i       (flush_i),
+      .flush_i       (seq_kill),
       .disp_valid_i  (unit_valid[int'(sxrv_pkg::FU_HOLSU)]),
       .disp_ready_o  (holsu_ready),
       .disp_req_i    (unit_req[int'(sxrv_pkg::FU_HOLSU)]),
@@ -538,7 +551,7 @@ module sxrv_core #(
       ) u_null (
           .clk_i        (clk_i),
           .rst_ni       (rst_ni),
-          .flush_i      (flush_i),
+          .flush_i      (seq_kill),
           .disp_valid_i (unit_valid[f]),
           .disp_ready_o (unit_ready[f]),
           .disp_req_i   (unit_req[f]),

@@ -106,6 +106,7 @@ module tb_sxrv_core;
   logic [2:0]        frm = 3'b000;    // rounding mode side band, as the overlay will drive it
   logic [4:0]        fflags;          // sticky FP flags out of the sequencer
   logic              fflags_clear;    // software's fflags write, pulsed by T4c
+  logic              tb_flush;        // the redirect CVA6 would drive: a kill with no fault behind it
 
   sxrv_core #(
       .N_LANES    (L4),
@@ -126,7 +127,7 @@ module tb_sxrv_core;
       .vtype_i         (i_vtype),
       .kill_valid_i    (1'b0),
       .kill_id_i       (8'h0),
-      .flush_i         (1'b0),
+      .flush_i         (tb_flush),
       .result_valid_o  (r_valid),
       .result_ready_i  (r_ready),
       .result_id_o     (r_id),
@@ -608,11 +609,16 @@ module tb_sxrv_core;
   // earlier version cleared a sticky flag from the program, which is a second driver of
   // the same variable and read back as a race under Verilator.
   int unsigned fault_cnt;
+  int unsigned kill_cycles;    // cycles the sequencer's kill was high
+  int unsigned kills0;
+  bit          busy_at_kill;
+  int unsigned settle;
   logic [63:0] last_fault_tval;
   logic [7:0]  last_fault_id;
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       fault_cnt       <= 0;
+      kill_cycles     <= 0;
       last_fault_tval <= '0;
       last_fault_id   <= '0;
     end else if (f_valid) begin
@@ -620,6 +626,7 @@ module tb_sxrv_core;
       last_fault_tval <= f_tval;
       last_fault_id   <= f_id;
     end
+    if (rst_n && dut.seq_kill) kill_cycles <= kill_cycles + 1;
   end
 
   // ---------------------------------------------------------------------------------
@@ -946,6 +953,47 @@ module tb_sxrv_core;
     check("T5 vmmacc raised a precise fault", fault_cnt > fault_base);
     check("T5 fault carries the instruction word", last_fault_tval[31:0] === enc_mmacc(5'd8, 6'd32));
     check("T5 fault not attributed to the wrong id", last_fault_id == 8'd30);
+
+    // ------------------------------------------------- T5b the kill actually kills
+    // The kill has two sources and they need different evidence. A fault cannot overlap a younger
+    // operation on the unit that faults, because retirement is in order and a unit that refuses an
+    // instruction refuses it at accept - so the fault case is checked for the kill being raised and
+    // the recovery completing, not for a fill being suppressed in the window.
+    //
+    // The window belongs to the redirect: a branch misprediction resolves while a vector operation is
+    // mid-sweep, and every element that unit lands after that goes into a physical register the
+    // rollback has already recycled. That is the case T5c builds, and it is the case that decides
+    // whether the kill is a real boundary or a comment.
+    fault_base = fault_cnt;
+    kills0     = kill_cycles;
+    issue(enc_mmacc(5'd9, 6'd32), 8'd31, 64'd0, 64'(VL4));
+    wait_idle(20000);
+    check("T5b a fault raises the kill the units see", kill_cycles > kills0);
+    check("T5b the fault still retires with its own id", last_fault_id == 8'd31);
+    check("T5b the unit is idle after the fault recovery", !dut.i_vfu.busy_o);
+
+    // ------------------------------------------------- T5c a redirect mid-sweep
+    // Start a full-register add, wait until the vector unit is busy, then redirect. A unit wired to
+    // the flush honours it: it is idle a few cycles later, and the operation it was running never
+    // retires as a result. A unit that only sees an external flush at the next dispatch keeps
+    // sweeping for another thirty elements.
+    issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd12, 5'd1, 5'd2), 8'd33, 64'd0, 64'(VL4));
+    busy_at_kill = 1'b0;
+    for (int unsigned n = 0; n < 200; n = n + 1) begin
+      @(negedge clk);
+      if (dut.i_vfu.busy_o) begin busy_at_kill = 1'b1; break; end
+    end
+    kills0 = kill_cycles;
+    tb_flush = 1'b1;
+    @(negedge clk);
+    tb_flush = 1'b0;
+    check("T5c the operation was really in flight when the redirect landed", busy_at_kill);
+    check("T5c the redirect raised the kill", kill_cycles > kills0);
+    for (int unsigned n = 0; n < 8; n = n + 1) @(negedge clk);
+    check("T5c the vector unit is idle eight cycles after the redirect", !dut.i_vfu.busy_o);
+    check("T5c no result came out of a redirected operation", !r_valid);
+    wait_idle(200);
+    check("T5c the sequencer is empty after the redirect", empty && (free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS)));
 
     // ------------------------------------------------------------- T6 fence.v barrier
     // Reload the operands instead of inheriting them from T2. This test used to depend on v1

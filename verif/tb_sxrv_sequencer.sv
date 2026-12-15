@@ -95,6 +95,7 @@ module tb_sxrv_sequencer;
       .result_rd_o       (result_rd),
       .result_we_o       (result_we),
       .fault_valid_o     (fault_valid),
+      .flush_o           (seq_flush),
       .fault_id_o        (fault_id),
       .fault_tval_o      (fault_tval),
       .disp_valid_o      (disp_valid),
@@ -178,15 +179,19 @@ module tb_sxrv_sequencer;
   logic [7:0]  leak_base;
   logic [7:0]  arch_base;
   bit          saw_fault;
+  logic        seq_flush;          // the sequencer's kill, exported for the units
+  int unsigned flush_cycles;
   logic [7:0] fault_id_seen;
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       saw_fault     <= 1'b0;
       fault_id_seen <= '0;
+      flush_cycles  <= 0;
     end else if (fault_valid) begin
       saw_fault     <= 1'b1;
       fault_id_seen <= 8'(fault_id);
     end
+    if (rst_n && seq_flush) flush_cycles <= flush_cycles + 1;
   end
   logic [4:0]  last_rd;
   logic [63:0] last_data;
@@ -803,6 +808,9 @@ module tb_sxrv_sequencer;
     wait_cycles(40);
     check("T12 the faulting operation retired", empty);
     check("T12 a fault was raised", saw_fault);
+    // The recovery is the sequencer's own: the core never sees it as a flush, so a unit that is only
+    // wired to flush_i keeps executing through it. The kill is exported for exactly that reason.
+    check("T12 the fault recovery raises the kill the units see", flush_cycles > 0);
     check("T12 the fault carries its own transaction id", fault_id_seen == 8'd150);
     check("T12 the free list is whole again",
           free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS));

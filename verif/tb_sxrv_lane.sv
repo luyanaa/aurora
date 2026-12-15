@@ -49,8 +49,18 @@ module tb_sxrv_lane;
   logic         vta = 1'b0;
   int unsigned  cyc;
   int unsigned  last_cycles;
+  // Writes granted in the cycle the kill arrives. The register bank cannot undo one, so a lane that
+  // lets the write port fire on that edge has already corrupted a physical register the rollback is
+  // recycling - the one piece of the recovery that no amount of scoreboard bookkeeping repairs.
+  int unsigned  writes_in_kill;
+  bit           saw_wr;
 
   always_ff @(posedge clk) cyc <= cyc + 1;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n)                   writes_in_kill <= 0;
+    else if (flush && dut.wr0_en) writes_in_kill <= writes_in_kill + 1;
+  end
 
   int unsigned checks = 0;
   int unsigned errors = 0;
@@ -604,13 +614,25 @@ module tb_sxrv_lane;
     elems   = ELEMS[$clog2(2*ELEMS+1)-1:0];
     @(negedge clk);
     start = 1'b0;
+    // Kill it while it is writing, not before it starts: a flush that lands before the first element
+    // completes proves nothing about a write port that is closed on the same edge.
+    saw_wr = 1'b0;
+    for (int unsigned n = 0; n < 40; n = n + 1) begin
+      @(negedge clk);
+      if (dut.wr0_en) begin saw_wr = 1'b1; break; end
+    end
     @(negedge clk);
     flush = 1'b1;
     @(negedge clk);
     flush = 1'b0;
     repeat (3) @(posedge clk);
+    check("L13 the lane was writing when the kill arrived", saw_wr);
     check("L13 flush returns the lane to idle", !busy);
     check("L13 no completion after flush", !done);
+    // The write port is the one effect the kill cannot undo, so it is closed on the edge the kill
+    // arrives rather than from the next one. Without this the lane's last computed element lands in
+    // a register the recovery has already handed to somebody else.
+    check("L13 no element was written in the kill cycle", writes_in_kill == 0);
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_lane: %0d failure(s)", errors);

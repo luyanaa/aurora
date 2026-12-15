@@ -86,6 +86,10 @@ module tb_sxrv_hblsu_ar;
   ) i_dut (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
+      // The kill is exercised in the full HBLSU bench (verif/tb_sxrv_hblsu.sv, kill_test), which has
+      // the memory model and the register-file view a quiesce needs. This bench is about the address
+      // channel, so it holds the kill low and says so rather than leaving the port dangling.
+      .flush_i        (1'b0),
       .req_valid_i    (req_valid),
       .req_ready_o    (req_ready),
       .req_i          (req),

@@ -151,6 +151,32 @@ module tb_hblsu_env #(
     end
   end
 
+  // Kill knob: pulse flush_i once, `kill_delay` busy cycles into an operation. It is a monitor
+  // rather than a fork in the test so that the directed tests keep their straight-line shape.
+  logic                    kill;
+  int unsigned             kill_delay;        // 0 = no kill is armed
+  int unsigned             kill_cnt;
+  int unsigned             kill_pulses;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      kill        <= 1'b0;
+      kill_cnt    <= 0;
+      kill_pulses <= 0;
+    end else begin
+      kill <= 1'b0;
+      if (kill_delay != 0) begin
+        if (i_dut.busy_q && ((kill_cnt + 1) >= kill_delay)) begin
+          kill        <= 1'b1;
+          kill_cnt    <= 0;
+          kill_delay  <= 0;
+          kill_pulses <= kill_pulses + 1;
+        end else if (i_dut.busy_q) begin
+          kill_cnt <= kill_cnt + 1;
+        end
+      end
+    end
+  end
+
   logic [AXI_DATA_W-1:0]   rdata;
   logic                    awvalid, awready, wvalid, wready, wlast, bvalid, bready;
   logic [AXI_DATA_W-1:0]   wdata;
@@ -170,6 +196,7 @@ module tb_hblsu_env #(
   ) i_dut (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
+      .flush_i        (kill),
       .req_valid_i    (req_valid),
       .req_ready_o    (req_ready),
       .req_i          (req),
@@ -1284,6 +1311,9 @@ module tb_hblsu_env #(
   endtask
 
   localparam int unsigned MASK_BASE = 32'h0000_F000;
+  // Inside the RAM's decoded region, so a killed transfer reads real memory rather than the
+  // model's out-of-range path: the kill has to work on the ordinary case.
+  localparam int unsigned KILL_BASE = 32'h0000_7000;
 
   // ---------------------------------------------------------------------------
   // Writing the mask register
@@ -1440,6 +1470,50 @@ module tb_hblsu_env #(
   endtask
 
   // ---------------------------------------------------------------------------
+  // Kill: a load whose bursts are already on the bus has to quiesce, not vanish
+  //
+  // The register file is the state a kill cannot undo: a fill asserted in the kill cycle was
+  // computed from state that is being discarded on the same edge. So the test arms a kill a few
+  // busy cycles into a full-register load and then asserts three things - the operation still
+  // retires (one completion, no hang), no granule reached the register file, and the unit is idle
+  // and usable afterwards.
+  // ---------------------------------------------------------------------------
+  task automatic kill_test();
+    bit ok;
+    int unsigned bad;
+    int unsigned pulses0;
+    int unsigned i;
+
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(KILL_BASE) + 64'(i), 8'h3C);
+    fill_vreg(VREG_A, 64'h1234_5678_9ABC_DEF0, 64'd1);
+    clear_hits();
+    pulses0 = kill_pulses;
+    kill_cnt = 0;
+    kill_delay = 5;
+    run_op(1'b0, 64'(KILL_BASE), VREG_A, 8, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b0);
+    kill_delay = 0;
+    check("kill: a killed load still retires exactly one completion", ok);
+    check("kill: the kill was actually delivered", kill_pulses == (pulses0 + 1));
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned g = 0; g < ELEMS; g++)
+        if (vrf_mem[l][VREG_A][g] !== (64'h1234_5678_9ABC_DEF0 + 64'(l * ELEMS + g)))
+          bad = bad + 1;
+    check("kill: no granule of a killed load reached the register file", bad == 0);
+    check("kill: the unit is idle after the kill", !i_dut.busy_q);
+    // A kill that arrives before anything is announced has to leave the unit usable too, so the
+    // next operation is an ordinary one and must produce the ordinary result.
+    fill_vreg(VREG_B, 64'h0, 64'd0);
+    clear_hits();
+    run_op(1'b0, 64'(KILL_BASE), VREG_B, 9, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b0);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned g = 0; g < ELEMS; g++)
+        if (vrf_mem[l][VREG_B][g] !== 64'h3C3C_3C3C_3C3C_3C3C) bad = bad + 1;
+    check("kill: the load after a kill is unaffected", ok && (bad == 0));
+  endtask
+
+  // ---------------------------------------------------------------------------
   // Masked load: memory is touched only for the elements v0 sets, and what it does not fill is ones
   //
   // Three things have to hold at once, and the first version of this test only checked the second:
@@ -1564,7 +1638,7 @@ module tb_hblsu_env #(
     ok = 1'b0;
     for (int unsigned n = 0; n < DONE_BUDGET; n = n + 1) begin
       if (done_valid) begin
-        ok = done.fault && (done.idx == 4'd44) && (done.tval == {32'h0, req.instr});
+        ok = done.fault && (done.idx == 4'(44)) && (done.tval == {32'h0, req.instr});
         break;
       end
       @(negedge clk_i);
@@ -1865,6 +1939,7 @@ module tb_sxrv_hblsu;
     i_env4.masked_store_test();
     i_env4.masked_load_test();
     i_env4.ar_backpressure_test();
+    i_env4.kill_test();
     i_env4.vl_edge_test();
 
     axi_ram_direct_test();
