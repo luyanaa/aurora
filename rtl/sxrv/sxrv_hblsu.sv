@@ -29,6 +29,13 @@
 // ports the store datapath uses. Two cycles per granule, per lane, in parallel; a full-length load
 // and every vta = 1 load copy nothing.
 //
+// Masking. A masked store (vm = 0) gates the write strobes element by element: the beat is still
+// issued, and only the bytes of the elements v0 selects are strobed. The mask is read out of the
+// register file through the drain port before the transfer starts - one granule per lane per cycle,
+// 32 cycles at SEW 64 - and kept as one bit per element, which is what the strobe needs. A masked
+// *load* is still rejected at decode, because skipping an element without a fill needs the fill
+// path to retire an element it did not write, and that is the next step rather than a detail.
+//
 // Two datapaths, one dispatch port. req_ready_o is high only while the unit is idle: an
 // accepted operation is completed before the next one is accepted (Phase 1 contract).
 // Inside the unit the load datapath owns AR/R and the store datapath owns AW/W/B; they
@@ -229,6 +236,15 @@ module sxrv_hblsu #(
   logic             busy_q;
   logic             ld_active_q;
   logic             st_active_q;
+  // Mask phase: the mask granules are read out of the register file before the transfer
+  logic             mk_active_q;
+  logic             masked_q;                 // this operation is masked
+  logic             op_ld_q;                  // ... and it is a load (for the phase hand-off)
+  logic [REG_W-1:0] mask_reg_q;               // physical register v0 maps to
+  logic [LANES-1:0][ELEM_W:0] mk_g_q;         // next mask granule to read
+  logic [LANES-1:0] mk_cap_q;                 // a mask granule arrives this cycle
+  logic [LANES-1:0][2*ELEMS-1:0] mask_q;      // one bit per element
+  logic             mk_done;
   // Tail copy of a tail-undisturbed load (see the header note)
   logic             vta_q;
   logic [REG_W-1:0] acc_q;
@@ -372,6 +388,41 @@ module sxrv_hblsu #(
   end
 
   // ---------------------------------------------------------------------------
+  // Mask phase: read v0 out of the register file, one granule per lane per cycle
+  //
+  // The drain port is free here - a load has not started and a store has not either - so the mask
+  // arrives through the same port the store datapath and the tail copy use, one cycle after each
+  // address. One bit per element is kept, because that is what the write strobe needs: the plain
+  // RVV layout puts the mask bit of element i in bit 0 of element i of v0, so at SEW 32 a granule
+  // carries two of them.
+  // ---------------------------------------------------------------------------
+  logic [LANES-1:0]                   mk_dr_en;
+  logic [LANES-1:0][REG_W-1:0]        mk_dr_reg;
+  logic [LANES-1:0][ELEM_W-1:0]       mk_dr_elem;
+
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++)
+      mk_dr_en[l] = mk_active_q && (mk_g_q[l] < (ELEM_W + 1)'(ELEMS));
+    mk_dr_reg  = {LANES{REG_W'(0)}};
+    mk_dr_elem = '0;
+    for (int unsigned l = 0; l < LANES; l++) begin
+      mk_dr_reg[l]  = mask_reg_q;
+      mk_dr_elem[l] = ELEM_W'(mk_g_q[l]);
+    end
+  end
+
+  logic [LANES-1:0] mk_lane_done;
+
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++)
+      mk_lane_done[l] = (mk_g_q[l] == (ELEM_W + 1)'(ELEMS));
+  end
+
+  // The phase ends one cycle after its last request, because that is when the last mask granule
+  // arrives - hence the mk_cap_q test as well as the counters.
+  assign mk_done = mk_active_q && (&mk_lane_done) && (mk_cap_q == '0);
+
+  // ---------------------------------------------------------------------------
   // Tail copy: granules [written, ELEMS) of each lane, old mapping -> new mapping
   //
   // Two cycles per granule: address the drain in one cycle, write what comes back in the next.
@@ -436,7 +487,11 @@ module sxrv_hblsu #(
     drain_reg_o = '0;
     drain_elem_o= '0;
     for (int unsigned l = 0; l < LANES; l++) begin
-      if (cp_active_q) begin
+      if (mk_active_q) begin
+        drain_en_o[l]  = mk_dr_en[l];
+        drain_reg_o[l] = mk_dr_reg[l];
+        drain_elem_o[l]= mk_dr_elem[l];
+      end else if (cp_active_q) begin
         fill_en_o[l]   = cp_fill_en[l];
         fill_reg_o[l]  = cp_fill_reg[l];
         fill_elem_o[l] = cp_fill_elem[l];
@@ -576,8 +631,28 @@ module sxrv_hblsu #(
                                 : (op_odd[w_lane] ? BE_LOW : BE_FULL));
   end
 
-  assign axi_wstrb_o = (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) ?
-                       wstrb_last : wstrb_full;
+  // The element mask of the beat on the bus: one granule per -- k, and at SEW 32 each granule
+  // carries two elements, so each half of its eight bytes is gated on its own element.
+  logic [AXI_DATA_W/8-1:0] wstrb_m;
+
+  always_comb begin
+    for (int unsigned k = 0; k < EPB; k++) begin
+      automatic int unsigned g = (int'(w_beat) * EPB) + k;
+      if (!masked_q) begin
+        wstrb_m[k*8 +: 8] = 8'hFF;
+      end else if (sew32_q) begin
+        wstrb_m[k*8 +: 8] = {(mask_q[w_lane][2*g + 1] ? 4'hF : 4'h0),
+                             (mask_q[w_lane][2*g + 0] ? 4'hF : 4'h0)};
+      end else begin
+        wstrb_m[k*8 +: 8] = mask_q[w_lane][g] ? 8'hFF : 8'h00;
+      end
+    end
+  end
+
+  // A masked store still issues its beats; it just strobes the bytes v0 selects. That is what
+  // makes masking a strobe question on the write side rather than a datapath question.
+  assign axi_wstrb_o = ((w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) ?
+                        wstrb_last : wstrb_full) & wstrb_m;
   assign axi_wvalid_o = (w_state == W_DATA) && (st_cnt[w_lane] != '0);
   assign axi_wlast_o  = (w_state == W_DATA) &&
                         (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1)));
@@ -663,6 +738,13 @@ module sxrv_hblsu #(
       base_q       <= '0;
       reg_q        <= '0;
       sew32_q      <= 1'b0;
+      mk_active_q  <= 1'b0;
+      masked_q     <= 1'b0;
+      op_ld_q      <= 1'b0;
+      mask_reg_q   <= '0;
+      mk_g_q       <= '0;
+      mk_cap_q     <= '0;
+      mask_q       <= '0;
       vta_q        <= 1'b1;
       acc_q        <= '0;
       cp_needed_q  <= 1'b0;
@@ -730,8 +812,16 @@ module sxrv_hblsu #(
                                      sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32);
           op_odd[l] <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) && ne[0];
         end
-        ld_active_q <= op_is_ld;
-        st_active_q <= op_is_st;
+        // A masked operation reads v0 first, and only then starts its transfer: the mask phase
+        // owns the drain port for as long as it runs.
+        masked_q    <= req_i.uses_mask;
+        mask_reg_q  <= REG_W'(req_i.pr_mask);
+        op_ld_q     <= op_is_ld;
+        mk_g_q      <= '0;
+        mk_cap_q    <= '0;
+        mk_active_q <= req_i.uses_mask && (op_is_ld || op_is_st);
+        ld_active_q <= op_is_ld && !req_i.uses_mask;
+        st_active_q <= op_is_st && !req_i.uses_mask;
         if (!(op_is_ld || op_is_st)) begin
           // Not a unit-stride move: complete at once rather than hold the issue queue
           // behind an operation this unit will never start.
@@ -742,6 +832,11 @@ module sxrv_hblsu #(
           done_o.idx   <= req_i.idx;
           done_o.gen   <= req_i.gen;
         end
+      end else if (mk_done) begin
+        // The mask is in: the transfer this unit was accepted for starts now.
+        mk_active_q <= 1'b0;
+        ld_active_q <= op_ld_q;
+        st_active_q <= !op_ld_q;
       end else if (op_finish) begin
         busy_q       <= 1'b0;
         ld_active_q  <= 1'b0;
@@ -751,6 +846,40 @@ module sxrv_hblsu #(
         done_o.idx   <= idx_q;
         done_o.gen   <= gen_q;
       end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Mask capture: the granule addressed last cycle arrives now
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      mk_cap_q <= '0;
+      mk_g_q   <= '0;
+      mask_q   <= '0;
+    end else if (accept) begin
+      mk_cap_q <= '0;
+      mk_g_q   <= '0;
+      mask_q   <= '0;
+    end else if (mk_active_q) begin
+      for (int unsigned l = 0; l < LANES; l++) begin
+        automatic int signed cg;
+        cg = int'(mk_g_q[l]) - 1;
+        if (mk_cap_q[l] && (cg >= 0) && (cg < int'(ELEMS))) begin
+          // One bit per element, and the width decides where it lands: at SEW 64 the granule *is*
+          // the element, at SEW 32 it carries two and one granule of v0 yields two bits. Writing
+          // both layouts unconditionally corrupts the other one - bit cg of the element vector is
+          // element cg, which at SEW 32 is the *high* half of granule cg/2.
+          if (sew32_q) begin
+            mask_q[l][2*cg]     <= drain_data_i[l][0];
+            mask_q[l][2*cg + 1] <= drain_data_i[l][32];
+          end else begin
+            mask_q[l][cg]       <= drain_data_i[l][0];
+          end
+        end
+        if (mk_dr_en[l]) mk_g_q[l] <= mk_g_q[l] + (ELEM_W + 1)'(1);
+      end
+      mk_cap_q <= mk_dr_en;
     end
   end
 

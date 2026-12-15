@@ -418,6 +418,10 @@ package sxrv_pkg;
     logic        writes_vreg;  // allocates a physical vector register
     logic        is_vsetvl;    // a configuration instruction: updates vtype/vl, writes rd
     logic [2:0]  dma_tag;      // dma.wait(tag)
+    // vm = 0: the operation is masked by v0. The mask is always architectural register 0, so
+    // the field says only *that* there is a mask; which physical register it lives in is the
+    // renamer's answer, carried on pr_mask.
+    logic        uses_mask;
   } decoded_t;
 
   // ---------------------------------------------------------------------------
@@ -446,6 +450,11 @@ package sxrv_pkg;
     // before the load that fills the accumulator retires, and reads whatever the physical
     // register happened to hold.
     logic        reads_vd;
+    // The operation reads v0 as a source (vm = 0). v0 is a vector register like any other, so
+    // the queue has to order it against whoever writes v0 - which is why this is a dependency
+    // and not a datapath detail.
+    logic        uses_mask;
+    logic [PR_BITS-1:0] pr_mask;
     logic        is_fence;
     // A configuration instruction, which is a fence-class entry (no unit) that additionally
     // writes the scalar rd with its own vl, and whose vtype/vl fields are the values it
@@ -487,6 +496,10 @@ package sxrv_pkg;
     // (vfmacc-style read-modify-write). It is not pr_dst: pr_dst is the fresh physical
     // register the result is written to, and reading that one would read garbage.
     logic [PR_BITS-1:0] pr_acc;
+    // The mask operand of a masked operation (vm = 0): the physical register v0 currently maps
+    // to. Meaningful only when uses_mask is set.
+    logic [PR_BITS-1:0] pr_mask;
+    logic        uses_mask;
   } disp_req_t;
 
   // Completion response from a function unit
@@ -596,8 +609,10 @@ package sxrv_pkg;
           // load (funct3 = 010/011); none of them is ours. The width in the encoding and the SEW
           // in vtype have to agree - RVV forbids the mismatch, and the memory unit checks it -
           // but the decoder accepts both because which one is legal is a property of vtype.
-          // vm = 1 (bit 25) as well: a masked load has no mask to read, and executing it
-          // unmasked is a wrong answer rather than a missing feature.
+          // vm = 1 (bit 25) as well: a masked load needs the element skipped without a fill,
+          // which the fill path does not do yet, and executing it unmasked is a wrong answer
+          // rather than a missing feature. A masked *store* is implemented - the write strobes
+          // are gated per element - and is decoded below.
           if (((f3 == WIDTH_64) || (f3 == WIDTH_32)) &&
               (instr[31:29] == 3'b000) && (instr[28] == 1'b0) && (instr[25] == 1'b1)) begin
             case (instr[27:26])
@@ -634,15 +649,17 @@ package sxrv_pkg;
         // reports the store forms as readers of vd so the queue enforces the RAW on the
         // data register as well.
         OPC_STORE_FP: begin
+          // vm (bit 25) may be 0 here: a masked unit-stride store is a real operation, and the
+          // only thing masking changes is which bytes of the beat are strobed.
           if (((f3 == WIDTH_64) || (f3 == WIDTH_32)) &&
-              (instr[31:29] == 3'b000) && (instr[28] == 1'b0) &&
-              (instr[25] == 1'b1)) begin
+              (instr[31:29] == 3'b000) && (instr[28] == 1'b0)) begin
             case (instr[27:26])
               MOP_UNIT: begin
                 if (instr[24:20] == LUMOP_NORMAL) begin
-                  d.valid = 1'b1;
-                  d.op    = OP_VST;
-                  d.fu    = FU_HBLSU;
+                  d.valid     = 1'b1;
+                  d.op        = OP_VST;
+                  d.fu        = FU_HBLSU;
+                  d.uses_mask = !instr[25];
                 end
               end
               MOP_INDEXED: begin

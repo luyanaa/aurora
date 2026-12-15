@@ -1714,3 +1714,65 @@ load with `vta = 0` writes no granule at all.
 `make check` after this work: **504 checks** (sequencer 139, peripherals 31, lane 47, HBLSU 152,
 HOLSU 77, core 35, differential 17, geometry 6). The HBLSU's eleven new checks are the copy in both
 widths, the agnostic case that must not copy, the cycle cost, and `vl = 0`.
+
+## 15.27 Masked stores: the mask as a source operand, and the strobe as the datapath
+
+Masking was rejected at decode from the day the decoder was written, and §15.10 recorded why: the
+units had no mask operand, so `vse64.v` with `vm = 0` used to execute as the *unmasked* store. The
+honest interim contract was "does not decode". This section replaces half of it, for the half where
+masking really is a control question rather than a datapath question.
+
+**A masked store needs no new datapath.** The beat is still issued with the same data; what changes
+is which bytes of it are strobed. `axi_wstrb_o` was already a per-element function of `op_last_sub`
+and `op_odd` (a short lane's last beat is strobed byte-exactly), so masking composes with it: the
+existing strobe is AND-ed with one derived from the mask, element by element. At SEW 64 that is
+eight bytes or none per granule; at SEW 32 it is four bytes per *element*, so a beat is half-strobed,
+which is the case a per-beat mask cannot express and the reason the strobe is built per element.
+
+**A masked store does need the mask as a source operand,** and that is the part that touches the
+front end:
+
+| Layer | Change |
+| --- | --- |
+| decode | the store's `vm` bit is accepted either way; `uses_mask = !instr[25]` |
+| rename | the RAT grows a fourth lookup. v0's architectural index is the constant 0, so it costs one map read and no extra decode |
+| queue | the entry carries `uses_mask` and `pr_mask`, and the dependency scan orders a masked operation against any *older writer of v0* — v0 is a vector register, not a special case |
+| dispatch | the two fields ride the dispatch packet, so the unit reads the mask from the register file like any other operand |
+| HBLSU | a mask phase before the transfer reads v0 through the drain port, one granule per lane per cycle, into one bit per element |
+
+The mask phase is what the drain port makes possible: a load never uses it and a store uses it only
+after the mask is in. Thirty-two cycles at SEW 64 (`ELEMS` granules), one granule per lane per cycle,
+and it does not depend on `vl` — the mask is read whole, because a beat's strobe needs the bits of
+every element it carries and beats are issued in parallel across lanes.
+
+**Measured.** A 128-element `vse64.v` with every other element selected: 16 W beats in 4 AW bursts and
+4 B responses, byte-identical to the unmasked store on the selected elements, with every other byte
+still holding the poison the region was filled with. At SEW 32 with only the low element of each
+granule selected, every beat is half-strobed and the high half of every granule is untouched. An
+all-zero mask writes nothing, still issues its beats, and still completes — an AXI write with a zero
+strobe is legal and the alternative (suppressing the burst) would need the unit to know the mask
+before it decided how many addresses to generate.
+
+**Two contracts that had to change, and why.**
+
+- `T0 masked vse64.v (vm = 0) is not decoded` was correct while nothing could read a mask. It now
+  asserts the opposite, plus the fields that make it true (`OP_VST`, `FU_HBLSU`, `uses_mask`, no
+  destination allocation), and a companion check asserts that the *unmasked* form decodes with
+  `uses_mask = 0`. A check that asserted the old contract while the datapath changed underneath it
+  would have been the same defect the report keeps finding in the other direction.
+- The mask register's granularity had to be handled per width. The first version wrote both layouts
+  into the element-bit vector unconditionally, so at SEW 32 granule `g` of v0 set element `2g` *and*
+  element `g` — and element `g` is the high half of granule `g/2` whenever `g` is small. The
+  half-strobed SEW-32 check caught it (`masked store (e32) ... high element 0 byte 4: 02`, i.e. the
+  high half written when the mask said not to), and the capture is now width-selected.
+
+**What is still not there, and what it would take.** A masked *load* is still rejected at decode, and
+that is a datapath question: an element the mask clears must be retired without a fill, so the fill
+path has to advance on "element consumed" rather than on "fill granted", and the unit's fill-count
+invariant has to learn that some elements below `vl` are never written. With `vma = 0` it also needs
+the masked-off elements copied out of the old mapping, which is the tail copy of §15.26 generalised
+to an arbitrary per-element pattern. Masked arithmetic is the third piece and it is a lane change
+(one bit per element in the operand collector), not a memory one.
+
+`make check` after this work: **512 checks** (sequencer 140, peripherals 31, lane 47, HBLSU 159,
+HOLSU 77, core 35, differential 17, geometry 6).

@@ -163,6 +163,10 @@ module sxrv_viq #(
           // while the load that fills its accumulator is still in flight.
           if (ent[j].writes_vreg && ent[i].reads_vd && (ent[j].vd_arch == ent[i].vd_arch))
             cand[i] = 1'b0;
+          // A masked operation reads v0, which is architectural register 0 - so the dependency is
+          // against any older writer of v0, whatever the operation's own registers are.
+          if (ent[i].uses_mask && ent[j].writes_vreg && (ent[j].vd_arch == '0))
+            cand[i] = 1'b0;
           if (sxrv_pkg::sxrv_is_mem(ent[i].op) && sxrv_pkg::sxrv_is_mem(ent[j].op) &&
               !dispatched[j])
             cand[i] = 1'b0;
@@ -235,6 +239,8 @@ module sxrv_viq #(
       disp_req_o[p].pr_dst        = ent[sel_idx[p]].pr_dst;
       disp_req_o[p].pr_src1       = ent[sel_idx[p]].pr_src1;
       disp_req_o[p].pr_src2       = ent[sel_idx[p]].pr_src2;
+      disp_req_o[p].pr_mask       = ent[sel_idx[p]].pr_mask;
+      disp_req_o[p].uses_mask     = ent[sel_idx[p]].uses_mask;
       disp_req_o[p].rs1           = ent[sel_idx[p]].rs1;
       disp_req_o[p].rs2           = ent[sel_idx[p]].rs2;
       disp_req_o[p].vl            = ent[sel_idx[p]].vl;

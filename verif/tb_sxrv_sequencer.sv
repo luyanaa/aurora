@@ -386,9 +386,15 @@ module tb_sxrv_sequencer;
       d = sxrv_decode(w);
       check("T0 vle64.v -> OP_VLD on the HBLSU",
             d.valid && (d.op == OP_VLD) && (d.fu == FU_HBLSU) && d.writes_vreg && (d.vd == 5'd1));
-      // Strided and masked memory forms do not decode until the units implement them:
+      // Strided forms and the masked *load* do not decode until the units implement them:
       // both used to execute as a different instruction with no indication that anything
       // was missing. The checks below are the contract, not an aspiration.
+      //
+      // A masked *store* is implemented and now decodes: the write strobes are gated element by
+      // element, so vm = 0 is a real operation rather than a missing one. The check that used to
+      // assert the opposite was the correct contract until the datapath existed, and this is the
+      // replacement: the same instruction word must decode, carry the mask flag, and stay a store
+      // with no destination allocation.
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_STRIDED,
                              1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
       check("T0 vlse64.v (mop = 10) is not decoded while the HBLSU ignores rs2", !d.valid);
@@ -400,7 +406,12 @@ module tb_sxrv_sequencer;
       check("T0 masked vle64.v (vm = 0) is not decoded", !d.valid);
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
                              1'b0, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
-      check("T0 masked vse64.v (vm = 0) is not decoded", !d.valid);
+      check("T0 masked vse64.v (vm = 0) decodes as a masked store",
+            d.valid && (d.op == sxrv_pkg::OP_VST) && (d.fu == sxrv_pkg::FU_HBLSU) &&
+            d.uses_mask && !d.writes_vreg);
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
+                             1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
+      check("T0 unmasked vse64.v (vm = 1) decodes with no mask", d.valid && !d.uses_mask);
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_INDEXED,
                              1'b0, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
       check("T0 masked vluxei64.v (vm = 0) is not decoded", !d.valid);

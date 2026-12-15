@@ -50,8 +50,11 @@ module sxrv_rat #(
     input  logic [AR_BITS-1:0]      rollback_arch_i,
     input  logic [PR_BITS-1:0]      rollback_pr_i,
     // Source lookups.
-    input  logic [AR_BITS-1:0]      lookup_arch_i [3],
-    output logic [PR_BITS-1:0]      lookup_pr_o [3],
+    // Four lookups: vs1, vs2, vd (for the accumulator of a read-modify-write) and v0 (the mask
+    // of a masked operation). v0 is a vector register like any other, so it is renamed and read
+    // through the same map rather than special-cased.
+    input  logic [AR_BITS-1:0]      lookup_arch_i [4],
+    output logic [PR_BITS-1:0]      lookup_pr_o [4],
     // Status.
     output logic [7:0]              free_count_o
 );
@@ -92,7 +95,7 @@ module sxrv_rat #(
   assign alloc_pr_o = alloc_pr;
   assign alloc_ok_o = alloc_ok;
 
-  for (genvar a = 0; a < 3; a++) begin : gen_lookup
+  for (genvar a = 0; a < 4; a++) begin : gen_lookup
     assign lookup_pr_o[a] = spec[lookup_arch_i[a]];
   end
 

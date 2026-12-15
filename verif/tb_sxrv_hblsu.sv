@@ -535,7 +535,8 @@ module tb_hblsu_env #(
                            input int unsigned vreg, input int unsigned idx,
                            input int unsigned vl = VL_ELEMS,
                            input bit vta = 1'b1, input int unsigned acc_reg = 0,
-                           input bit sew32 = 1'b0);
+                           input bit sew32 = 1'b0, input bit masked = 1'b0,
+                           input int unsigned mask_reg = 0);
     req       = '0;
     req.op    = is_store ? sxrv_pkg::OP_VST : sxrv_pkg::OP_VLD;
     req.fu    = sxrv_pkg::FU_HBLSU;
@@ -546,13 +547,19 @@ module tb_hblsu_env #(
     // e64, LMUL 1, and the tail policy: bit 6 is vta, 1 = tail-agnostic (the toolchain default,
     // where the tail of the destination is architecturally unspecified) and 0 = tail-undisturbed,
     // where the unit has to copy the tail out of the old mapping.
+    // vm is bit 25 of the instruction word: 0 means "masked by v0".
+    req.uses_mask = masked;
+    req.pr_mask   = 8'(mask_reg);
     // vsew = 010 is SEW 32 (bits [25:23]) and vta is bit 6.
     req.vtype = (vta ? 64'h0000_0000_0000_0040 : 64'h0000_0000_0000_0000) |
                 (sew32 ? 64'h0000_0000_0000_0010 : 64'h0);
     // The unit checks that the width named by the instruction agrees with the SEW in vtype, so a
     // request has to carry a well-formed instruction word rather than zero: funct3 = 111 is the
     // 64-bit form, and rs1/reg carry no meaning to the check but keep the word realistic.
-    req.instr = {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd0,
+    // vm = 1 unmasked, 0 masked by v0. The word has to carry it: the unit reads the decode from
+    // the request, and a testbench that drove a mask without clearing vm would be testing a
+    // configuration the decoder never produces.
+    req.instr = {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, ~masked, sxrv_pkg::LUMOP_NORMAL, 5'd0,
                  sew32 ? sxrv_pkg::WIDTH_32 : sxrv_pkg::WIDTH_64, 5'd0,
                  is_store ? sxrv_pkg::OPC_STORE_FP : sxrv_pkg::OPC_LOAD_FP};
     if (is_store) begin
@@ -613,7 +620,8 @@ module tb_hblsu_env #(
                         input int unsigned idx, output bit ok,
                         input int unsigned vl = VL_ELEMS,
                         input bit vta = 1'b1, input int unsigned acc_reg = 0,
-                        input bit sew32 = 1'b0);
+                        input bit sew32 = 1'b0, input bit masked = 1'b0,
+                        input int unsigned mask_reg = 0);
     bit quiet, acc;
     int unsigned c0, rb0, wb0, ra0, wa0, ba0;
     ok = 1'b0;
@@ -624,7 +632,7 @@ module tb_hblsu_env #(
     wa0 = axi_aw_bursts;
     ba0 = axi_b_resps;
     @(negedge clk_i);
-    drive_req(is_store, base, vreg, idx, vl, vta, acc_reg, sew32);
+    drive_req(is_store, base, vreg, idx, vl, vta, acc_reg, sew32, masked, mask_reg);
     wait_accept(acc);
     wait_done(idx, ok);
     ok = ok && acc;
@@ -1187,6 +1195,93 @@ module tb_hblsu_env #(
     check("tail copy (vl=0) left the whole register alone", bad_agn == 0);
   endtask
 
+  localparam int unsigned MASK_BASE = 32'h0000_F000;
+
+  // ---------------------------------------------------------------------------
+  // Masked store: vm = 0 gates the write strobes element by element
+  //
+  // The mask is a vector register like any other (v0), so the test writes it through the same
+  // register file the unit reads, and the mask phase pulls it out through the drain port before
+  // the transfer starts. What has to be true afterwards is byte-exact: the selected elements hold
+  // the stored value and every other byte still holds the poison.
+  // ---------------------------------------------------------------------------
+  task automatic masked_store_test();
+    bit ok;
+    int unsigned bad;
+    int unsigned i, g, e;
+    logic [7:0]  b;
+    logic [63:0] exp;
+
+    // ---- SEW 64, 128 elements, every other element selected
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'hEE);
+    fill_vreg(VREG_A, 64'h0000_0000_0001_0000, 64'd5);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (e = 0; e < ELEMS; e++)
+        vrf_mem[l][0][e] = ((l * ELEMS + e) % 2 == 0) ? 64'd1 : 64'd0;
+    clear_hits();
+    run_op(1'b1, 64'(MASK_BASE), VREG_A, 30, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
+    check("masked store (e64) completes once and echoes idx/gen", ok);
+    bad = 0;
+    for (i = 0; i < VL_ELEMS; i++) begin
+      exp = (i % 2 == 0) ? (64'h0000_0000_0001_0000 + 64'(i) * 64'd5)
+                         : 64'hEEEE_EEEE_EEEE_EEEE;
+      for (int unsigned k = 0; k < 8; k++) begin
+        mem_peek_port(64'(MASK_BASE) + 64'(i * 8 + k), b);
+        if (b !== exp[k*8 +: 8]) bad = bad + 1;
+      end
+    end
+    check("masked store (e64) wrote the selected elements and nothing else", bad == 0);
+    check("masked store (e64) still issued every beat of the register",
+          (meas_wbeats == 16) && (meas_wbursts == 4) && (meas_bresps == 4));
+
+    // ---- SEW 32, 128 elements, only the low element of each granule selected: each beat's eight
+    // bytes are then half strobed, which is the case a per-beat mask cannot express.
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'hDD);
+    fill_vreg(VREG_A, 64'h0000_0002_0003_0000, 64'd7);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (e = 0; e < ELEMS; e++)
+        vrf_mem[l][0][e] = 64'h0000_0000_0000_0001;   // bit 0 of the low element only
+    clear_hits();
+    run_op(1'b1, 64'(MASK_BASE), VREG_A, 31, ok, VL_ELEMS, 1'b1, 0, 1'b1, 1'b1, 0);
+    check("masked store (e32) completes once", ok);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) begin
+        exp = 64'h0000_0002_0003_0000 + 64'd7 * 64'(l * ELEMS + g);
+        e   = l * 2 * ELEMS + 2 * g;                 // the low element of this granule
+        // Only elements below vl are addressed at all: 128 elements is two of the four lanes,
+        // so the other two keep their poison in both halves.
+        for (int unsigned k = 0; k < 4; k++) begin
+          mem_peek_port(64'(MASK_BASE) + 64'(4 * e + k), b);
+          if (b !== ((e < VL_ELEMS) ? exp[k*8 +: 8] : 8'hDD)) begin
+            bad = bad + 1;
+            if (bad < 4) $display("FAIL e32 low element %0d byte %0d: %02h", e, k, b);
+          end
+        end
+        for (int unsigned k = 4; k < 8; k++) begin
+          mem_peek_port(64'(MASK_BASE) + 64'(4 * e + k), b);
+          if (b !== 8'hDD) begin
+            bad = bad + 1;
+            if (bad < 4) $display("FAIL e32 high element %0d byte %0d: %02h", e, k, b);
+          end
+        end
+      end
+    check("masked store (e32) wrote only the low element of every granule", bad == 0);
+
+    // ---- an all-zero mask writes nothing at all, and the operation still completes
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'hCC);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (e = 0; e < ELEMS; e++) vrf_mem[l][0][e] = 64'd0;
+    run_op(1'b1, 64'(MASK_BASE), VREG_A, 32, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
+    check("masked store with an empty mask completes", ok);
+    bad = 0;
+    for (i = 0; i < REGION_BYTES; i++) begin
+      mem_peek_port(64'(MASK_BASE) + 64'(i), b);
+      if (b !== 8'hCC) bad = bad + 1;
+    end
+    check("masked store with an empty mask wrote nothing", bad == 0);
+  endtask
+
   task automatic vl_edge_test();
     bit ok;
     int unsigned bad, checked, bad_lo, bad_hi;
@@ -1477,6 +1572,7 @@ module tb_sxrv_hblsu;
     i_env4.dual_channel_test();
     i_env4.store_source_test();
     i_env4.tail_copy_test();
+    i_env4.masked_store_test();
     i_env4.vl_edge_test();
 
     axi_ram_direct_test();
