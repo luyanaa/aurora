@@ -93,6 +93,10 @@ module tb_hblsu_env #(
   logic                    awvalid, awready, wvalid, wready, wlast, bvalid, bready;
   logic [AXI_DATA_W-1:0]   wdata;
   logic [AXI_DATA_W/8-1:0] wstrb;
+  // Byte strobe of the fill port, one per lane. Declared with the port's own shape: a
+  // [LANES-1:0][63:0] signal would be connected as a flat 256-bit vector and every lane but 0
+  // would read zero, which is exactly what a strobe-ignoring model hides.
+  logic [LANES-1:0][7:0]   fill_be;
 
   sxrv_hblsu #(
       .LANES      (LANES),
@@ -113,6 +117,7 @@ module tb_hblsu_env #(
       .fill_reg_o     (fill_reg),
       .fill_elem_o    (fill_elem),
       .fill_data_o    (fill_data),
+      .fill_be_o      (fill_be),
       .fill_ready_i   (fill_ready),
       .drain_en_o     (drain_en),
       .drain_reg_o    (drain_reg),
@@ -209,7 +214,12 @@ module tb_hblsu_env #(
   always_ff @(posedge clk_i) begin
     for (int unsigned l = 0; l < LANES; l++) begin
       if (fill_en[l] && fill_ready[l]) begin
-        vrf_mem[l][fill_reg[l]][fill_elem[l]] <= fill_data[l];
+        // The fill port carries a byte strobe, and at SEW 32 a transfer that ends on an odd element
+        // writes half a granule. A model that ignored the strobe would hold the whole written value
+        // and hide exactly the bug the strobe exists to prevent.
+        for (int unsigned k = 0; k < 8; k++)
+          if (fill_be[l][k])
+            vrf_mem[l][fill_reg[l]][fill_elem[l]][k*8 +: 8] <= fill_data[l][k*8 +: 8];
         fill_hits[l][fill_elem[l]]            <= fill_hits[l][fill_elem[l]] + 1;
       end
     end
@@ -523,7 +533,9 @@ module tb_hblsu_env #(
 
   task automatic drive_req(input bit is_store, input logic [63:0] base,
                            input int unsigned vreg, input int unsigned idx,
-                           input int unsigned vl = VL_ELEMS);
+                           input int unsigned vl = VL_ELEMS,
+                           input bit vta = 1'b1, input int unsigned acc_reg = 0,
+                           input bit sew32 = 1'b0);
     req       = '0;
     req.op    = is_store ? sxrv_pkg::OP_VST : sxrv_pkg::OP_VLD;
     req.fu    = sxrv_pkg::FU_HBLSU;
@@ -531,12 +543,17 @@ module tb_hblsu_env #(
     req.idx   = 4'(idx);
     req.gen   = 4'(req_gen);
     req.vl    = 64'(vl);
-    req.vtype = 64'h0000_0000_0000_0000;   // e64, whole register
+    // e64, LMUL 1, and the tail policy: bit 6 is vta, 1 = tail-agnostic (the toolchain default,
+    // where the tail of the destination is architecturally unspecified) and 0 = tail-undisturbed,
+    // where the unit has to copy the tail out of the old mapping.
+    // vsew = 010 is SEW 32 (bits [25:23]) and vta is bit 6.
+    req.vtype = (vta ? 64'h0000_0000_0000_0040 : 64'h0000_0000_0000_0000) |
+                (sew32 ? 64'h0000_0000_0000_0010 : 64'h0);
     // The unit checks that the width named by the instruction agrees with the SEW in vtype, so a
     // request has to carry a well-formed instruction word rather than zero: funct3 = 111 is the
     // 64-bit form, and rs1/reg carry no meaning to the check but keep the word realistic.
     req.instr = {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd0,
-                 sxrv_pkg::WIDTH_64, 5'd0,
+                 sew32 ? sxrv_pkg::WIDTH_32 : sxrv_pkg::WIDTH_64, 5'd0,
                  is_store ? sxrv_pkg::OPC_STORE_FP : sxrv_pkg::OPC_LOAD_FP};
     if (is_store) begin
       // `vse64.v vs3,(rs1)` encodes vs3 in bits [11:7], the word's *destination* field, and
@@ -547,6 +564,9 @@ module tb_hblsu_env #(
       req.pr_src2 = 8'(VREG_DECOY);
     end else begin
       req.pr_dst  = 8'(vreg);             // vld writes vd
+      // The old mapping of vd: what a tail-undisturbed load copies its tail from. The sequencer
+      // only keeps it alive when vta = 0, which is why the unit reads it only then.
+      req.pr_acc  = 8'(acc_reg);
     end
     req_is_store = is_store;
     req_valid    = 1'b1;
@@ -591,7 +611,9 @@ module tb_hblsu_env #(
   // (exactly one completion per dispatch).
   task automatic run_op(input bit is_store, input logic [63:0] base, input int unsigned vreg,
                         input int unsigned idx, output bit ok,
-                        input int unsigned vl = VL_ELEMS);
+                        input int unsigned vl = VL_ELEMS,
+                        input bit vta = 1'b1, input int unsigned acc_reg = 0,
+                        input bit sew32 = 1'b0);
     bit quiet, acc;
     int unsigned c0, rb0, wb0, ra0, wa0, ba0;
     ok = 1'b0;
@@ -602,7 +624,7 @@ module tb_hblsu_env #(
     wa0 = axi_aw_bursts;
     ba0 = axi_b_resps;
     @(negedge clk_i);
-    drive_req(is_store, base, vreg, idx, vl);
+    drive_req(is_store, base, vreg, idx, vl, vta, acc_reg, sew32);
     wait_accept(acc);
     wait_done(idx, ok);
     ok = ok && acc;
@@ -1069,6 +1091,102 @@ module tb_hblsu_env #(
   localparam int unsigned EDGE_BASE = 32'h0000_EF00;   // lanes at 0xEF00 .. 0xF2FF
   localparam int unsigned TINY_BASE = 32'h0000_6900;   // vl = 5, one beat
 
+  localparam int unsigned COPY_BASE = 32'h0000_E000;
+
+  // One 32-bit element into the memory model through the preload port.
+  task automatic mem_poke32(input logic [63:0] addr, input logic [31:0] data);
+    for (int unsigned k = 0; k < 4; k++) mem_poke_port(addr + 64'(k), data[k*8 +: 8]);
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Tail copy: what a tail-undisturbed load does with the part of its destination the transfer
+  // never reached
+  //
+  // Under renaming the destination is a *fresh* physical register, so "the fill port never wrote
+  // past vl" leaves that fresh register holding whatever it held - correct under vta = 1, where the
+  // tail is architected as unspecified, and wrong under vta = 0, where the tail must keep its
+  // previous architectural value. The unit copies it out of the old mapping (pr_acc), and the
+  // checks below compare the copy against a pattern that appears nowhere else, so a copy from the
+  // wrong register or a copy of the wrong granules cannot pass.
+  // ---------------------------------------------------------------------------
+  task automatic tail_copy_test();
+    bit ok;
+    int unsigned c_copy, c_agn;
+    int unsigned bad, checked;
+    int unsigned bad_agn;
+    logic [63:0] got, exp, pat;
+    int unsigned e_lo, e_hi, g;
+
+    // ---- SEW 64, vl = 40: 40 elements transferred, 88 granules copied.
+    for (int unsigned i = 0; i < REGION_BYTES; i++)
+      mem_poke_port(64'(COPY_BASE) + 64'(i), 8'h5C);
+    fill_vreg(VREG_A, 64'h1111_0000_0000_0000, 64'd7);   // the old mapping of vd
+    fill_vreg(VREG_B, 64'h2222_0000_0000_0000, 64'd7);   // the fresh register, poisoned
+    run_op(1'b0, 64'(COPY_BASE), VREG_B, 20, ok, 40, 1'b0, VREG_A);
+    check("tail copy (e64, vl=40) completes once and echoes idx/gen", ok);
+    c_copy = meas_cycles;
+    check("tail copy (e64, vl=40) costs no extra bus traffic",
+          (meas_rbeats == 5) && (meas_rbursts == 2));
+    compare_vreg_range(VREG_B, 64'h5C5C_5C5C_5C5C_5C5C, 64'd0, 0, 40, bad, checked);
+    check("tail copy (e64, vl=40) still loaded elements 0..39",
+          (bad == 0) && (checked == 40));
+    compare_vreg_range(VREG_B, 64'h1111_0000_0000_0000, 64'd7, 40, VL_ELEMS, bad, checked);
+    check("tail copy (e64, vl=40) copied the tail 40..127 from the old mapping",
+          (bad == 0) && (checked == (VL_ELEMS - 40)));
+
+    // ---- the same operation under vta = 1 must copy nothing: the tail keeps the poison.
+    fill_vreg(VREG_B, 64'h2222_0000_0000_0000, 64'd7);
+    run_op(1'b0, 64'(COPY_BASE), VREG_B, 21, ok, 40, 1'b1, VREG_A);
+    check("tail-agnostic (e64, vl=40) completes once", ok);
+    c_agn = meas_cycles;
+    compare_vreg_range(VREG_B, 64'h2222_0000_0000_0000, 64'd7, 40, VL_ELEMS, bad, checked);
+    check("tail-agnostic (e64, vl=40) leaves the tail alone", bad == 0);
+    // The lanes copy in parallel, so the cost is two cycles per granule of the *longest* tail
+    // (28 granules on lane 0, 32 on the other three), not of the whole register.
+    $display("  tail copy: vta=0 %0d cycles, vta=1 %0d cycles, delta %0d", c_copy, c_agn,
+             c_copy - c_agn);
+    check("tail copy costs about two cycles per granule of the longest tail",
+          ((c_copy - c_agn) >= (2 * ELEMS)) && ((c_copy - c_agn) <= (2 * ELEMS + 24)));
+
+    // ---- SEW 32, vl = 41 (odd): granule 20 carries element 40 in its low half and a tail element
+    // in its high half, so the copy has to write that granule's *upper* half and nothing else.
+    for (int unsigned i = 0; i < REGION_BYTES; i++) mem_poke32(64'(COPY_BASE) + 64'(4 * i),
+                                                               32'h0000_1000 + 32'(i));
+    fill_vreg(VREG_A, 64'hAAAA_0000_0000_0000, 64'd3);
+    fill_vreg(VREG_B, 64'hBBBB_0000_0000_0000, 64'd3);
+    run_op(1'b0, 64'(COPY_BASE), VREG_B, 22, ok, 41, 1'b0, VREG_A, 1'b1);
+    check("tail copy (e32, vl=41) completes once", ok);
+    bad = 0;
+    checked = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) begin
+        e_lo = l * 2 * ELEMS + 2 * g;          // first element of this granule
+        e_hi = e_lo + 1;
+        // A copied element is the element of the *old mapping*, i.e. the half of that granule the
+        // copy would have written: the granule holds {high element, low element}.
+        pat        = 64'hAAAA_0000_0000_0000 + 64'd3 * 64'(l * ELEMS + g);
+        exp[31:0]  = (e_lo < 41) ? (32'h0000_1000 + 32'(e_lo)) : pat[31:0];
+        exp[63:32] = (e_hi < 41) ? (32'h0000_1000 + 32'(e_hi)) : pat[63:32];
+        got = vrf_mem[l][VREG_B][g];
+        checked = checked + 1;
+        if (got !== exp) begin
+          bad = bad + 1;
+          if (bad < 4)
+            $display("FAIL lane %0d granule %0d: got %h expected %h", l, g, got, exp);
+        end
+      end
+    check("tail copy (e32, vl=41) filled below vl and copied the half granule and the rest",
+          (bad == 0) && (checked == LANES * ELEMS));
+
+    // ---- vl = 0 never reaches the copy: the sequencer does not allocate a destination, and the
+    // unit must not write one it does not own.
+    fill_vreg(VREG_B, 64'h2222_0000_0000_0000, 64'd7);
+    run_op(1'b0, 64'(COPY_BASE), VREG_B, 23, ok, 0, 1'b0, VREG_A);
+    check("tail copy (vl=0) completes and writes nothing", ok);
+    compare_vreg_range(VREG_B, 64'h2222_0000_0000_0000, 64'd7, 0, VL_ELEMS, bad_agn, checked);
+    check("tail copy (vl=0) left the whole register alone", bad_agn == 0);
+  endtask
+
   task automatic vl_edge_test();
     bit ok;
     int unsigned bad, checked, bad_lo, bad_hi;
@@ -1358,6 +1476,7 @@ module tb_sxrv_hblsu;
     // they run in a handful of cycles each.
     i_env4.dual_channel_test();
     i_env4.store_source_test();
+    i_env4.tail_copy_test();
     i_env4.vl_edge_test();
 
     axi_ram_direct_test();

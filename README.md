@@ -12,7 +12,7 @@ exists: a calibrated design argument, the quantitative model behind it — vendo
 `generator/engine/`, driven by one JSON design point, and wired into both the RTL header
 and the generated report tables — and a verified hardware scaffold for the issue boundary:
 rename, 16-entry queue, two-port dispatch, sequencer, shared TLB, store-buffer gate and
-frontend hooks, all lint-clean and passing 493 checks under Verilator - the last twenty-three of which
+frontend hooks, all lint-clean and passing 504 checks under Verilator - the last twenty-three of which
 compare a toolchain-built RVV program against Spike's own output, element for element, and exercise
 the register file at three element widths, and two of which measure two packed binary32 results per
 lane-cycle against one binary64 result. What does
@@ -101,7 +101,7 @@ make check                                # lint + sim + area + anchors
 ```
 
 `make check` runs Verilator lint over every SX-RV module (14 modules, zero warnings),
-executes the six directed testbenches - 493 checks: 1i-2p coverage, queue depth, rename,
+executes the six directed testbenches - 504 checks: 1i-2p coverage, queue depth, rename,
 RAW, `fence.v`, `dma.wait`, kill, TLB merge and priority, store-buffer gate, macro-fusion,
 32-element lane sweeps with integer and FP64 arithmetic at one element per cycle, a packed FP32
 sweep that retires two correctly rounded binary32 results per lane-cycle, byte-exact

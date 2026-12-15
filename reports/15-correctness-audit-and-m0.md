@@ -1647,3 +1647,70 @@ says why it is not `$shortrealtobits`.
 `make check` after this work: **493 checks** (sequencer 139, peripherals 31, lane 47, HBLSU 141,
 HOLSU 77, core 35, differential 17, geometry 6), `make sim-fpu` 36 + 49 + 33 against the real
 `fpnew`, lint clean, area/anchors/overlay/generator green.
+
+## 15.26 The tail copy: what a tail-undisturbed load owes under renaming
+
+§15.12 recorded the largest remaining correctness item and deferred it: under renaming the
+destination of a load is a *fresh* physical register, so "the fill port never wrote past `vl`" is
+not the same as "the tail kept its value". It argued, correctly, that the toolchain's default
+`vsetvli` is tail-**agnostic** (`vta = 1`), where the tail is architected as unspecified and doing
+nothing is legal. What it left open is the case the ISA still defines: `vta = 0`, tail-undisturbed,
+where the tail must keep its previous architectural value — and at SEW 32, where an odd `vl` ends
+inside a granule, half of one.
+
+This section builds it, and it fits in the unit that already had the ports for it.
+
+**Where the copy belongs.** Not in the sequencer, which cannot read the register file; not in a new
+engine, which would need a second port pair. The HBLSU already owns the store datapath's drain port
+(a synchronous VRF read: address in cycle T, data in T+1) and the load datapath's fill port. A load
+never uses the drain port, so a load *can* copy: read the old mapping, write the new one, two cycles
+per granule, all lanes in parallel.
+
+**What it costs and when it runs.** Only for a load whose `vta` is 0, whose `vl` is neither 0 nor
+the full register, and only for the granules the transfer did not reach — which is why the common
+path is untouched. Measured on `vl = 40` of 128, SEW 64:
+
+| | Cycles | R beats | R bursts |
+| --- | --- | --- | --- |
+| `vta = 1` (agnostic, no copy) | 43 | 5 | 2 |
+| `vta = 0` (tail copied) | 108 | 5 | 2 |
+
+`65` cycles for a 32-granule longest tail: two cycles per granule plus the pipe, and *no* additional
+bus traffic, because the copy reads the register file and not memory. The three lanes with a full
+tail copy in parallel with lane 0's 28 granules, so the cost is set by the longest tail and not by
+the register.
+
+**The half granule, which is the part that is easy to get wrong.** At SEW 32 with an odd `vl`, the
+transfer writes the low element of its last granule and the high element belongs to the tail. A copy
+that started at "granules written" would leave that upper half holding the fresh register's garbage —
+the one place where the tail is not a whole number of granules. So the copy starts one granule
+earlier, writes that granule with the *upper* half strobe, and every later granule whole. The check
+is a SEW-32 load of `vl = 41` compared against a pattern that appears in no other register: element
+40 must come from memory, element 41 from the old mapping, and granules 21–31 from the old mapping
+in full.
+
+**Three things this exposed, in the testbench rather than in the RTL.**
+
+- The HBLSU testbench's register-file model ignored the fill strobe and wrote the whole granule. It
+  had never mattered, because every earlier SEW-32 transfer ended on a full granule in the model's
+  eyes; with a half-granule copy it silently destroyed the loaded element. The model now applies the
+  strobe byte by byte. It also declares the strobe with the port's own shape —
+  `[LANES-1:0][7:0]`, not `[LANES-1:0][63:0]` — because a wider signal is connected as a flat vector
+  and every lane but 0 then reads zero, which is the same class of mistake one level up.
+- The unit's own duplicate-fill detector was per granule: "no element written twice" is the wrong
+  invariant once a granule can legitimately be written in two halves. It is now per half, which is
+  what "no byte written twice" means, and it is what caught the first version of the copy.
+- The fill expectation had to learn the same arithmetic. `exp_fills_op` is now the transfer's
+  granules plus the copy's, both from the same helper the accept path uses, and an odd lane counts
+  its half granule once more. The first version disagreed by exactly one fill on exactly the odd
+  case, which the unit reported as `load completed with 129 fills, 128 expected`.
+
+One more contract line, because it is a real constraint and not an oversight: `vl = 0` never reaches
+the copy. It cannot — the sequencer deallocates the destination for an operation that moves nothing
+(§15.12), so `pr_dst` names a register the operation does not own, and writing it would be worse than
+leaving the tail alone. The unit gates the copy on `vl != 0` and the check confirms that a `vl = 0`
+load with `vta = 0` writes no granule at all.
+
+`make check` after this work: **504 checks** (sequencer 139, peripherals 31, lane 47, HBLSU 152,
+HOLSU 77, core 35, differential 17, geometry 6). The HBLSU's eleven new checks are the copy in both
+widths, the agnostic case that must not copy, the cycle cost, and `vl = 0`.

@@ -18,7 +18,16 @@
 // only the beats it needs, and that lane's final beat is strobed byte-exactly. A short
 // store therefore cannot write past vl and a short load cannot fill past vl. vl = 0 emits
 // no memory traffic on either channel and still completes, and an element at or past vl is
-// never read from the VRF nor written to it - the tail-undisturbed contract.
+// never read from the memory nor written to it by the transfer itself.
+//
+// Tail copy. Under renaming the destination of a load is a *fresh* physical register, so "a load
+// does not write past vl" leaves the tail of that fresh register holding whatever it held. That is
+// correct under the tail-agnostic policy (vta = 1: the tail is architected as unspecified) and
+// wrong under tail-undisturbed (vta = 0: the tail must keep its previous architectural value). The
+// unit therefore copies granules [written, ELEMS) of every lane from the old mapping (pr_acc, which
+// the sequencer keeps alive exactly when vta = 0) into the new one, through the same drain and fill
+// ports the store datapath uses. Two cycles per granule, per lane, in parallel; a full-length load
+// and every vta = 1 load copy nothing.
 //
 // Two datapaths, one dispatch port. req_ready_o is high only while the unit is idle: an
 // accepted operation is completed before the next one is accepted (Phase 1 contract).
@@ -174,6 +183,31 @@ module sxrv_hblsu #(
     return CNT_W'((int'(n) + (EPB - 1)) >> SUB_W);
   endfunction
 
+  // Granules one lane writes for a given vl and width: one element per granule at SEW 64, and
+  // ceil(elements / 2) at SEW 32. The accept path and the fill-expectation check both call this, so
+  // the copy engine cannot disagree with the transfer about where the tail starts.
+  function automatic logic [ELEM_W:0] lane_granules(input logic [63:0] vl, input logic [63:0] first,
+                                                    input bit sew32);
+    automatic int unsigned   cap = sew32 ? 2 * ELEMS : ELEMS;
+    automatic logic [NW-1:0] ne  = vl_lane_elems(vl, first, cap);
+    return sew32 ? (ELEM_W + 1)'((ne + 1'b1) >> 1) : (ELEM_W + 1)'(ne);
+  endfunction
+
+  // Granules of the whole register that a tail copy has to move: every granule no lane's transfer
+  // reached. Zero for a full-length operation, which is why nothing changes on the common path.
+  function automatic int unsigned tail_granules(input logic [63:0] vl, input bit sew32);
+    automatic int unsigned t = 0;
+    for (int unsigned l = 0; l < LANES; l++) begin
+      automatic int unsigned   cap = sew32 ? 2 * ELEMS : ELEMS;
+      automatic logic [NW-1:0] ne  = vl_lane_elems(vl, 64'(l) * 64'(cap), cap);
+      automatic int unsigned   gr  = sew32 ? ((int'(ne) + 1) / 2) : int'(ne);
+      // An odd-length SEW-32 lane also copies the upper half of the granule its transfer half
+      // wrote, so that granule counts once more than the plain "granules left" number.
+      t = t + (ELEMS - gr) + ((sew32 && ne[0]) ? 1 : 0);
+    end
+    return t;
+  endfunction
+
   // Index, inside its beat, of the last element this lane owns. Equal to EPB-1 whenever
   // the lane's element count is a whole number of beats, which is the full-width case.
   function automatic logic [SUB_W-1:0] last_sub_of(input logic [ELEM_W:0] n);
@@ -195,6 +229,14 @@ module sxrv_hblsu #(
   logic             busy_q;
   logic             ld_active_q;
   logic             st_active_q;
+  // Tail copy of a tail-undisturbed load (see the header note)
+  logic             vta_q;
+  logic [REG_W-1:0] acc_q;
+  logic             cp_needed_q;
+  logic             cp_active_q;
+  logic [LANES-1:0][ELEM_W:0] cp_g_q;      // granule this lane is copying
+  logic [LANES-1:0]           cp_phase_q;  // 0 = address the read, 1 = write the data back
+  logic [LANES-1:0]           cp_done;
   logic [3:0]       idx_q;
   logic [3:0]       gen_q;
   logic [63:0]      base_q;
@@ -298,28 +340,122 @@ module sxrv_hblsu #(
   // ---------------------------------------------------------------------------
   // Fill path: one element per lane per cycle straight out of the beat buffer
   // ---------------------------------------------------------------------------
+  // The fill and drain outputs are muxed in one place further down, because three engines share
+  // them: the load transfer, the store transfer, and the tail copy. Each produces its own request
+  // set and exactly one of them is active at a time.
+  logic [LANES-1:0][REG_W-1:0]   ld_fill_reg;
+  logic [LANES-1:0][ELEM_W-1:0]  ld_fill_elem;
+  logic [LANES-1:0][ELEM_BITS-1:0] ld_fill_data;
+  logic [LANES-1:0][ELEM_BITS/8-1:0] ld_fill_be;
+
+  always_comb begin
+    ld_fill_reg  = '0;
+    ld_fill_elem = '0;
+    ld_fill_data = '0;
+    ld_fill_be   = '0;
+    for (int unsigned l = 0; l < LANES; l++) begin
+      // The element stays presented until the VRF grants it, so back-pressure
+      // repeats a write instead of skipping it. The last beat of a short lane retires
+      // early, at op_last_sub, so an element at or past vl is never addressed by the
+      // fill port at all: the tail of the destination keeps its previous value.
+      ld_fill_en[l]   = ld_active_q && (ld_rx_num[l] != ld_dr_num[l]) &&
+                        (ld_dr_num[l] < op_beats[l]);
+      ld_fill_reg[l]  = reg_q;
+      ld_fill_elem[l] = ELEM_W'((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l]));
+      ld_fill_data[l] = ld_buf[l][ld_slot(ld_dr_num[l])][int'(ld_sub[l])];
+      // The last granule of an odd-length transfer carries one element, so its upper half is not
+      // part of the operation and must keep whatever the destination held.
+      ld_fill_be[l]   = (op_odd[l] &&
+                         (((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l])) == (int'(op_n_q[l]) - 1)))
+                        ? BE_LOW : BE_FULL;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Tail copy: granules [written, ELEMS) of each lane, old mapping -> new mapping
+  //
+  // Two cycles per granule: address the drain in one cycle, write what comes back in the next.
+  // The drain request is held for both, which is the VRF's documented contract for reading one
+  // element (the same address stays presented and the data stays valid), so the value cannot be
+  // lost when the fill port is denied for a cycle.
+  //
+  // At SEW 32 the first copied granule of an odd-length transfer is the half one: the transfer
+  // wrote its low element and the high element belongs to the tail, so that granule is written with
+  // the high half only and every later granule with the whole strobe.
+  // ---------------------------------------------------------------------------
+  localparam logic [ELEM_BITS/8-1:0] BE_HIGH = {{(ELEM_BITS/16){1'b1}}, {(ELEM_BITS/16){1'b0}}};
+
+  // A lane is done copying when its granule index reaches ELEMS, i.e. when it never had a tail at
+  // all or has just written the last granule of it.
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++)
+      cp_done[l] = (cp_g_q[l] == (ELEM_W + 1)'(ELEMS));
+  end
+
+  logic [LANES-1:0]                  cp_dr_en;
+  logic [LANES-1:0][REG_W-1:0]       cp_dr_reg;
+  logic [LANES-1:0][ELEM_W-1:0]      cp_dr_elem;
+  logic [LANES-1:0]                  cp_fill_en;
+  logic [LANES-1:0][REG_W-1:0]       cp_fill_reg;
+  logic [LANES-1:0][ELEM_W-1:0]      cp_fill_elem;
+  logic [LANES-1:0][ELEM_BITS-1:0]   cp_fill_data;
+  logic [LANES-1:0][ELEM_BITS/8-1:0] cp_fill_be;
+  logic [LANES-1:0][ELEM_BITS/8-1:0] cp_be_q;    // strobe for the granule being copied
+
+  always_comb begin
+    cp_dr_en     = '0;
+    cp_dr_reg    = '0;
+    cp_dr_elem   = '0;
+    cp_fill_en   = '0;
+    cp_fill_reg  = '0;
+    cp_fill_elem = '0;
+    cp_fill_data = '0;
+    cp_fill_be   = '0;
+    for (int unsigned l = 0; l < LANES; l++) begin
+      cp_dr_en[l]     = cp_active_q && !cp_done[l];
+      cp_dr_reg[l]    = acc_q;
+      cp_dr_elem[l]   = ELEM_W'(cp_g_q[l]);
+      cp_fill_en[l]   = cp_active_q && cp_phase_q[l] && !cp_done[l];
+      cp_fill_reg[l]  = reg_q;
+      cp_fill_elem[l] = ELEM_W'(cp_g_q[l]);
+      cp_fill_data[l] = drain_data_i[l];        // valid one cycle after the addressed granule
+      cp_fill_be[l]   = cp_be_q[l];
+    end
+  end
+
+    // The one place the three engines reach the register file. The copy owns both ports while it
+  // runs; otherwise the load owns the fill port and the store owns the drain port, and the two are
+  // never active together because an operation is either a load or a store.
   always_comb begin
     fill_en_o   = '0;
     fill_reg_o  = '0;
     fill_elem_o = '0;
     fill_data_o = '0;
     fill_be_o   = '0;
+    drain_en_o  = '0;
+    drain_reg_o = '0;
+    drain_elem_o= '0;
     for (int unsigned l = 0; l < LANES; l++) begin
-      // The element stays presented until the VRF grants it, so back-pressure
-      // repeats a write instead of skipping it. The last beat of a short lane retires
-      // early, at op_last_sub, so an element at or past vl is never addressed by the
-      // fill port at all: the tail of the destination keeps its previous value.
-      ld_fill_en[l]  = ld_active_q && (ld_rx_num[l] != ld_dr_num[l]) &&
-                       (ld_dr_num[l] < op_beats[l]);
-      fill_en_o[l]   = ld_fill_en[l];
-      fill_reg_o[l]  = reg_q;
-      fill_elem_o[l] = ELEM_W'((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l]));
-      fill_data_o[l] = ld_buf[l][ld_slot(ld_dr_num[l])][int'(ld_sub[l])];
-      // The last granule of an odd-length transfer carries one element, so its upper half is not
-      // part of the operation and must keep whatever the destination held.
-      fill_be_o[l]   = (op_odd[l] &&
-                        (((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l])) == (int'(op_n_q[l]) - 1)))
-                       ? BE_LOW : BE_FULL;
+      if (cp_active_q) begin
+        fill_en_o[l]   = cp_fill_en[l];
+        fill_reg_o[l]  = cp_fill_reg[l];
+        fill_elem_o[l] = cp_fill_elem[l];
+        fill_data_o[l] = cp_fill_data[l];
+        fill_be_o[l]   = cp_fill_be[l];
+        drain_en_o[l]  = cp_dr_en[l];
+        drain_reg_o[l] = cp_dr_reg[l];
+        drain_elem_o[l]= cp_dr_elem[l];
+      end else if (ld_active_q) begin
+        fill_en_o[l]   = ld_fill_en[l];
+        fill_reg_o[l]  = ld_fill_reg[l];
+        fill_elem_o[l] = ld_fill_elem[l];
+        fill_data_o[l] = ld_fill_data[l];
+        fill_be_o[l]   = ld_fill_be[l];
+      end else if (st_active_q) begin
+        drain_en_o[l]  = st_dr_en[l];
+        drain_reg_o[l] = st_dr_reg[l];
+        drain_elem_o[l]= st_dr_elem[l];
+      end
     end
   end
 
@@ -368,20 +504,21 @@ module sxrv_hblsu #(
   // Drain address side. A new beat may only start if its buffer slot is free; once a
   // beat is under way (st_iss_sub != 0) the remaining EPB-1 elements are issued
   // unconditionally because nothing else can take the slot before the beat is pushed.
+  logic [LANES-1:0][REG_W-1:0]  st_dr_reg;
+  logic [LANES-1:0][ELEM_W-1:0] st_dr_elem;
+
   always_comb begin
-    drain_en_o   = '0;
-    drain_reg_o  = '0;
-    drain_elem_o = '0;
+    st_dr_reg  = '0;
+    st_dr_elem = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
       // The address side counts the beats it has *started*, not the beats that have
       // been pushed: a push lands one cycle after the last element is addressed, and
       // gating on the push count would address one element past the end of the
       // operation and write it into the fifo slot the W channel is reading.
-      st_dr_en[l] = st_active_q && (st_iss_beat[l] < op_beats[l]) &&
-                    ((st_iss_sub[l] != '0) || (st_cnt[l] < CNT_W'(ST_FIFO)));
-      drain_en_o[l]   = st_dr_en[l];
-      drain_reg_o[l]  = reg_q;
-      drain_elem_o[l] = ELEM_W'((int'(st_iss_beat[l]) * EPB) + int'(st_iss_sub[l]));
+      st_dr_en[l]   = st_active_q && (st_iss_beat[l] < op_beats[l]) &&
+                      ((st_iss_sub[l] != '0) || (st_cnt[l] < CNT_W'(ST_FIFO)));
+      st_dr_reg[l]  = reg_q;
+      st_dr_elem[l] = ELEM_W'((int'(st_iss_beat[l]) * EPB) + int'(st_iss_sub[l]));
     end
   end
 
@@ -489,7 +626,7 @@ module sxrv_hblsu #(
   // ---------------------------------------------------------------------------
   logic        ld_clr, st_clr;
   logic [LANES-1:0] ld_lane_done, st_lane_done;
-  logic        ld_finish, st_finish, op_finish;
+  logic        ld_finish, st_finish, op_finish, cp_start, cp_finish;
 
   assign ld_clr = accept && op_is_ld;
   assign st_clr = accept && op_is_st;
@@ -507,7 +644,14 @@ module sxrv_hblsu #(
 
   assign ld_finish = ld_active_q && (&ld_lane_done);
   assign st_finish = st_active_q && (&st_lane_done);
-  assign op_finish = ld_finish || st_finish;
+  // A tail-undisturbed load does not finish when its fills do: it enters the copy phase, which
+  // holds the unit busy until every lane's tail has been moved.
+  // Qualified by !cp_active_q: ld_finish stays true for as long as the copy runs (the load
+  // datapath is finished, not cleared), and a start that did not clear itself would restart the
+  // copy on every cycle and never complete.
+  assign cp_start  = ld_finish && cp_needed_q && !cp_active_q;
+  assign cp_finish = cp_active_q && (&cp_done);
+  assign op_finish = (ld_finish && !cp_needed_q) || st_finish || cp_finish;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -519,6 +663,12 @@ module sxrv_hblsu #(
       base_q       <= '0;
       reg_q        <= '0;
       sew32_q      <= 1'b0;
+      vta_q        <= 1'b1;
+      acc_q        <= '0;
+      cp_needed_q  <= 1'b0;
+      cp_active_q  <= 1'b0;
+      cp_g_q       <= '0;
+      cp_phase_q   <= '0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
     end else begin
@@ -563,13 +713,21 @@ module sxrv_hblsu #(
         // still writing gives the two counters different opinions of the operation's width, and a
         // 128-element load then arrives with a granule count that does not fit its counter.
         sew32_q <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32);
+        // The tail copy needs the old mapping of the destination, which the sequencer only keeps
+        // alive for a tail-undisturbed destination - so pr_acc is valid exactly when vta_q is 0.
+        vta_q   <= !req_i.vtype[6];
+        acc_q   <= REG_W'(req_i.pr_acc);
+        // vl = 0 never reaches the copy: with no element to move the sequencer does not allocate a
+        // destination at all, and pr_dst would name a register this operation does not own.
+        cp_needed_q <= op_is_ld && !req_i.vtype[6] && (req_i.vl != 64'd0) &&
+                       (tail_granules(req_i.vl, sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) != 0);
         for (int unsigned l = 0; l < LANES; l++) begin
-          automatic logic [NW-1:0] ne;
           automatic int unsigned   cap;
+          automatic logic [NW-1:0] ne;
           cap = (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) ? 2*ELEMS : ELEMS;
           ne  = vl_lane_elems(req_i.vl, 64'(l) * 64'(cap), cap);
-          op_n_q[l] <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32)
-                       ? (ELEM_W + 1)'((ne + 1'b1) >> 1) : (ELEM_W + 1)'(ne);
+          op_n_q[l] <= lane_granules(req_i.vl, 64'(l) * 64'(cap),
+                                     sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32);
           op_odd[l] <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) && ne[0];
         end
         ld_active_q <= op_is_ld;
@@ -588,9 +746,44 @@ module sxrv_hblsu #(
         busy_q       <= 1'b0;
         ld_active_q  <= 1'b0;
         st_active_q  <= 1'b0;
+        cp_active_q  <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= idx_q;
         done_o.gen   <= gen_q;
+      end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Tail copy state
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      cp_active_q <= 1'b0;
+      cp_g_q      <= '0;
+      cp_phase_q  <= '0;
+      cp_be_q     <= '0;
+    end else if (cp_start) begin
+      cp_active_q <= 1'b1;
+      cp_phase_q  <= '0;
+      for (int unsigned l = 0; l < LANES; l++) begin
+        // An odd-length SEW-32 lane wrote the low element of granule op_n-1, so the copy starts one
+        // granule earlier and writes that granule's upper half.
+        cp_g_q[l]  <= op_odd[l] ? (op_n_q[l] - (ELEM_W + 1)'(1)) : op_n_q[l];
+        cp_be_q[l] <= op_odd[l] ? BE_HIGH : BE_FULL;
+      end
+    end else if (cp_active_q && cp_finish) begin
+      cp_active_q <= 1'b0;
+    end else if (cp_active_q) begin
+      for (int unsigned l = 0; l < LANES; l++) begin
+        if (cp_fill_en[l] && fill_ready_i[l]) begin
+          // The granule is written: next cycle addresses the following one, whole.
+          cp_phase_q[l] <= 1'b0;
+          cp_g_q[l]     <= cp_g_q[l] + (ELEM_W + 1)'(1);
+          cp_be_q[l]    <= BE_FULL;
+        end else if (cp_phase_q[l] == 1'b0) begin
+          cp_phase_q[l] <= 1'b1;   // the read was addressed; its data arrives next cycle
+        end
       end
     end
   end
@@ -779,7 +972,10 @@ module sxrv_hblsu #(
       $fatal(1, "sxrv_hblsu: one operation does not fit the 32-bit AXI address space");
   end
 
-  logic [LANES-1:0][ELEMS-1:0] fill_seen;        // duplicate-fill detector
+  // Duplicate-fill detector, per *half* granule: a tail copy legitimately writes the upper half of
+  // the half granule an odd-length SEW-32 transfer ended on, so "one write per granule" is the wrong
+  // invariant. "No byte written twice" is the right one.
+  logic [LANES-1:0][ELEMS-1:0][1:0] fill_seen;
   logic                        req_owed;         // accepted, not yet completed
   int unsigned                 fills_this_op;
   int unsigned                 exp_fills_op;     // fills this operation owes (= vl)
@@ -809,8 +1005,16 @@ module sxrv_hblsu #(
       if (accept) begin
         fill_seen     <= '0;
         fills_this_op <= 0;
-        exp_fills_op  <= op_is_ld ? op_fills(req_i.vl,
-                                              sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) : 0;
+        // A tail-undisturbed load owes its fills *plus* one per copied granule, and the two counts
+        // come from the same helper the accept path uses, so a copy that disagrees with the
+        // transfer shows up as a shortfall here instead of as silent architectural damage.
+        exp_fills_op  <= op_is_ld
+                         ? op_fills(req_i.vl, sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) +
+                           ((!req_i.vtype[6] && (req_i.vl != 64'd0))
+                            ? tail_granules(req_i.vl,
+                                            sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32)
+                            : 0)
+                         : 0;
       end
       // A completion and the accept of the next request may land in the same cycle: the
       // unit is idle for that whole cycle, so it is a legal hand-off and not a
@@ -820,8 +1024,8 @@ module sxrv_hblsu #(
       if (done_valid_o) begin
         if (!req_owed) $fatal(1, "sxrv_hblsu: completion without an accepted request");
         if (fills_this_op != exp_fills_op)
-          $fatal(1, "sxrv_hblsu: load of vl=%0d completed with %0d fills",
-                 exp_fills_op, fills_this_op);
+          $fatal(1, "sxrv_hblsu: load completed with %0d fills, %0d expected",
+                 fills_this_op, exp_fills_op);
         fills_this_op <= 0;
       end
       if (accept) req_owed <= 1'b1;
@@ -829,10 +1033,14 @@ module sxrv_hblsu #(
       if (fills_now != 0) fills_this_op <= fills_this_op + fills_now;
       for (int unsigned l = 0; l < LANES; l++) begin
         if (fill_fire[l]) begin
-          if (fill_seen[l][fill_elem_o[l]])
-            $fatal(1, "sxrv_hblsu: fill of lane %0d element %0d repeated", l,
-                   fill_elem_o[l]);
-          fill_seen[l][fill_elem_o[l]] <= 1'b1;
+          for (int unsigned h = 0; h < 2; h++) begin
+            if (fill_be_o[l][h*4]) begin
+              if (fill_seen[l][fill_elem_o[l]][h])
+                $fatal(1, "sxrv_hblsu: fill of lane %0d element %0d half %0d repeated", l,
+                       fill_elem_o[l], h);
+              fill_seen[l][fill_elem_o[l]][h] <= 1'b1;
+            end
+          end
         end
       end
     end
