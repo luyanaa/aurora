@@ -447,6 +447,9 @@ package sxrv_pkg;
     logic [3:0]  idx;
     logic [63:0] data;         // scalar writeback value when wb is set
     logic        fault;        // precise fault detected before commit
+    // {NV, DZ, OF, UF, NX} raised by the elements of this instruction. Sticky in the core's
+    // accumulator until software clears it; a unit that raises none drives zeros.
+    logic [4:0]  flags;
     logic [63:0] tval;
     logic [3:0]  gen;          // must match the slot's incarnation
   } done_t;

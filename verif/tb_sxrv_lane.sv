@@ -42,6 +42,7 @@ module tb_sxrv_lane;
   logic         drain_valid;
   logic [63:0]  drain_data;
   logic [31:0]  perf_elem, perf_compute, perf_stall;
+  logic [4:0]   op_flags;
   logic         vta = 1'b0;
   int unsigned  cyc;
   int unsigned  last_cycles;
@@ -81,6 +82,7 @@ module tb_sxrv_lane;
       .drain_valid_o(drain_valid),
       .drain_data_o (drain_data),
       .vta_i         (vta),
+      .flags_o       (op_flags),
       .perf_elem_o   (perf_elem),
       .perf_compute_o(perf_compute),
       .perf_stall_o  (perf_stall)
@@ -400,6 +402,28 @@ module tb_sxrv_lane;
       check("L14 element 7 is a*b+c", got === f64((1.0 + 0.5 * 7.0) * 2.0 + 0.25 * 7.0));
       $display("  L14 %0d-element FP64 FMA: %0d cycles, %0d.%02d per element", ELEMS,
                last_cycles, last_cycles / ELEMS, (last_cycles % ELEMS) * 100 / ELEMS);
+    end
+
+    // --------------------------------------------------- L15 FP exception flags
+    // The lane accumulates the flags its macro-cell raises into one sticky value per operation,
+    // which is what the core ORs into `fflags` at retire. Only the correctly rounded path models
+    // flags at all - the behavioural cell computes in host `real` and reports none - so on that
+    // path the check is that an exact operation raises nothing rather than that it raises what
+    // it should.
+    begin
+      fill(R_A, 0, 64'h3FB999999999999A);   // 0.1
+      fill(R_B, 0, 64'h3FC999999999999A);   // 0.2
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+`ifdef SXRV_USE_CVFPU
+      // 0.1 + 0.2 is inexact: NX is bit 0.
+      check("L15 an inexact add raises NX", op_flags[0] == 1'b1);
+`else
+      check("L15 the behavioural cell raises no flags", op_flags == 5'b0);
+`endif
+      fill(R_A, 0, 64'h4000000000000000);   // 2.0
+      fill(R_B, 0, 64'h4008000000000000);   // 3.0
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      check("L15 an exact add raises nothing", op_flags == 5'b0);
     end
 
     // ---------------------------------------------------------------- L13 flush

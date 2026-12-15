@@ -74,6 +74,11 @@ module sxrv_sequencer #(
     input  sxrv_pkg::done_t             done_i [NUM_FU],
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_i,
     // ---------------------------------------------------------------- status
+    // FP exception flags accumulated since the last clear, {NV, DZ, OF, UF, NX}, sticky. RVV
+    // keeps these in the scalar `fflags` CSR, which the integrated machine owns: the vector side
+    // exports the accumulation rather than a second copy that could disagree with it.
+    output logic [4:0]                  fflags_o,
+    input  logic                        fflags_clear_i,
     output logic                        busy_o,
     output logic                        empty_o,
     output logic                        full_o,
@@ -109,6 +114,11 @@ module sxrv_sequencer #(
   sxrv_pkg::viq_entry_t retire_entry;
   logic [63:0]          retire_data;
   logic                 retire_fault;
+  logic [4:0]           retire_flags;
+  // Sticky FP exception accumulator. RVV puts these in the scalar `fflags` CSR, which the
+  // integrated machine owns; the vector unit therefore exports the accumulation and lets the
+  // integration decide where it lands, instead of keeping a second copy that can disagree.
+  logic [4:0]           fflags_q;
   logic [63:0]          retire_tval;
   logic                 retire_ack;
   logic                 retire_fire;
@@ -377,6 +387,7 @@ module sxrv_sequencer #(
       .retire_entry_o (retire_entry),
       .retire_data_o  (retire_data),
       .retire_fault_o (retire_fault),
+      .retire_flags_o (retire_flags),
       .retire_tval_o  (retire_tval),
       .empty_o        (viq_empty),
       .full_o         (viq_full),
@@ -401,11 +412,26 @@ module sxrv_sequencer #(
   assign fault_id_o     = retire_entry.id;
   assign fault_tval_o   = retire_tval;
 
+  assign fflags_o       = fflags_q;
+
+`ifdef SXRV_TRACE
+  always_ff @(posedge clk_i)
+    if (retire_fire)
+      $display("TRACE %0t seq retire op=%0d flags=%b acc=%b fault=%0b", $time,
+               retire_entry.op, retire_flags, fflags_q, retire_fault);
+`endif
   assign empty_o        = viq_empty;
   assign full_o         = viq_full;
   assign count_o        = viq_count;
   assign barrier_o      = barrier_int;
   assign busy_o         = !viq_empty;
+
+  // Sticky accumulator: a retiring instruction ORs its flags in, software clears them.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)                 fflags_q <= '0;
+    else if (fflags_clear_i)     fflags_q <= '0;
+    else if (retire_fire && !retire_fault) fflags_q <= fflags_q | retire_flags;
+  end
 
   // ---------------------------------------------------------------------------
   // Sequence counter and performance counters

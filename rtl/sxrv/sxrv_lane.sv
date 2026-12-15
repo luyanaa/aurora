@@ -84,6 +84,7 @@ module sxrv_lane #(
     output logic                         drain_valid_o,
     output logic [63:0]                  drain_data_o,
     // ---------------------------------------------------------------- status
+    output logic [4:0]                   flags_o,       // flags of the last finished operation
     output logic [31:0]                  perf_elem_o,   // elements written, tail copies included
     output logic [31:0]                  perf_compute_o,// elements actually computed
     output logic [31:0]                  perf_stall_o   // cycles lost to a denied bank read
@@ -137,6 +138,7 @@ module sxrv_lane #(
   logic [FPQ-1:0]         fp_q_en;
   logic [FPQ-1:0][63:0]   fp_q_c;
   logic [FPQ-1:0][63:0]   fp_q_data;
+  logic [FPQ-1:0][4:0]    fp_q_flags;   // {NV, DZ, OF, UF, NX} of that element's result
   // Three pointers, because results arrive in order but are written when the port allows:
   // wr = next launch slot, ret = next entry waiting for its result, rd = oldest entry not yet
   // written. A single read pointer would confuse "arrived" with "written" and drop a result
@@ -161,6 +163,11 @@ module sxrv_lane #(
   logic [EW-1:0]      hold_elem_q;
 
   logic [31:0]        perf_q, comp_q, stall_q;
+
+  // FP exception flags of the operation in progress, sticky across its elements, and the copy
+  // that survives the operation for the completion packet. RVV accumulates into the scalar
+  // `fflags` CSR; this lane exposes the accumulation and the core decides where it goes.
+  logic [4:0]         flags_q;
 
   // Register-file ports
   logic [NP-1:0]                        rd_en;
@@ -488,6 +495,8 @@ module sxrv_lane #(
       fp_q_rdy     <= '0;
       fp_q_en      <= '0;
       fp_q_c       <= '0;
+      fp_q_flags   <= '0;
+      flags_q      <= '0;
       fp_q_wr      <= '0;
       fp_q_ret     <= '0;
       fp_q_rd      <= '0;
@@ -525,6 +534,7 @@ module sxrv_lane #(
         compute_q    <= CW'(elems_i);
         collect_q    <= (vta_i ? CW'(elems_i) : CW'(ELEMS)) != '0;
         elem_q       <= '0;
+        flags_q      <= '0;
         opv_q        <= '0;
         req_q        <= '0;
         hold_valid_q <= 1'b0;
@@ -536,6 +546,7 @@ module sxrv_lane #(
         opd_q        <= opd_d;
         req_q        <= req_d;
         fp_q_cnt     <= fp_q_cnt_d;
+        if (fp_done) flags_q <= flags_q | fp_status;
         // Queue write and read pointers move independently: both can happen in one cycle, and
         // the entry written this cycle is never the one read (the count says it is full first).
         if (fp_q_push) begin
@@ -547,9 +558,10 @@ module sxrv_lane #(
           fp_q_wr             <= fp_q_wr + 1'b1;
         end
         if (fp_done) begin
-          fp_q_rdy[fp_q_ret]  <= 1'b1;
-          fp_q_data[fp_q_ret] <= fp_result;
-          fp_q_ret            <= fp_q_ret + 1'b1;
+          fp_q_rdy[fp_q_ret]   <= 1'b1;
+          fp_q_data[fp_q_ret]  <= fp_result;
+          fp_q_flags[fp_q_ret] <= fp_status;
+          fp_q_ret             <= fp_q_ret + 1'b1;
         end
         if (fp_q_pop) begin
           fp_q_valid[fp_q_rd] <= 1'b0;
@@ -568,6 +580,10 @@ module sxrv_lane #(
     end
   end
 
+  // Combinational view of the operation's accumulator, including a result arriving this cycle:
+  // the VFU samples it in the cycle the last lane finishes, which is one cycle before a
+  // registered copy would be valid.
+  assign flags_o        = flags_q | (fp_done ? fp_status : 5'd0);
   assign perf_elem_o    = perf_q;
   assign perf_compute_o = comp_q;
   assign perf_stall_o   = stall_q;

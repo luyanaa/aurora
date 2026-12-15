@@ -111,6 +111,10 @@ module sxrv_core #(
     output logic                        axi_bready_o,
     // ------------------------------------------------------------- status
     output logic                        busy_o,
+    // FP exception flags of everything retired, and the clear that software (or the overlay's
+    // fflags CSR write) asserts. Sticky until cleared.
+    output logic [4:0]                  fflags_o,
+    input  logic                        fflags_clear_i,
     output logic                        empty_o,
     output logic [4:0]                  viq_count_o,
     output logic [7:0]                  free_pr_o,
@@ -199,6 +203,8 @@ module sxrv_core #(
       .done_i         (done),
       .dma_done_i     ('0),
       .busy_o         (busy_o),
+      .fflags_o       (fflags_o),
+      .fflags_clear_i (fflags_clear_i),
       .empty_o        (empty_o),
       .full_o         (viq_full),
       .count_o        (viq_count_o),

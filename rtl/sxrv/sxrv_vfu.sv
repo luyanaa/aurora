@@ -76,6 +76,8 @@ module sxrv_vfu #(
   logic                         done_now;
   logic [31:0]                  perf_q;
   logic [N_LANES-1:0]           lane_busy;
+  logic [N_LANES-1:0][4:0]      lane_flags;
+  logic [4:0]                   flags_all;      // OR over the lanes that ran this operation
   logic [N_LANES-1:0][31:0]     lane_elems;
   logic [N_LANES-1:0][31:0]     lane_comp;
   logic [N_LANES-1:0][31:0]     lane_stall;
@@ -97,6 +99,13 @@ module sxrv_vfu #(
   end
 
   assign vta = disp_req_i.vtype[6];
+
+`ifdef SXRV_TRACE
+  always_ff @(posedge clk_i)
+    if (done_valid_o)
+      $display("TRACE %0t vfu done idx=%0d fault=%0b flags=%b all=%b active=%b", $time,
+               done_o.idx, done_o.fault, done_o.flags, flags_all, lane_active_q);
+`endif
 
   // ---------------------------------------------------------------------------
   // Dispatch: broadcast the operation to every lane on one cycle
@@ -158,6 +167,7 @@ module sxrv_vfu #(
         .pr_acc_i      (acc_lane),
         .elems_i       (elems[l]),
         .vta_i         (vta),
+        .flags_o       (lane_flags[l]),
         .busy_o        (lane_busy[l]),
         .done_o        (lane_done[l]),
         .fill_en_i     (fill_en_i[l]),
@@ -182,6 +192,15 @@ module sxrv_vfu #(
   always_comb begin
     fault_now = busy_q && !op_supported_q;
     done_now  = busy_q && (fault_now || (&(lane_done_q | ~lane_active_q)));
+  end
+
+  // The flags of the operation are the OR over the lanes that ran it. A lane that was not
+  // started keeps its previous operation's accumulator, so it must be excluded explicitly
+  // rather than relied on to be zero.
+  always_comb begin
+    flags_all = '0;
+    for (int unsigned l = 0; l < N_LANES; l++)
+      if (lane_active_q[l]) flags_all = flags_all | lane_flags[l];
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -230,7 +249,11 @@ module sxrv_vfu #(
           done_valid_o  <= 1'b1;
           done_o.idx    <= idx_q;
           done_o.data   <= '0;
-          done_o.fault  <= fault_now;
+          // The lanes are started together and finish at different times, so the flags are the
+          // sticky OR of every lane that ran: a faulted operation reports none, it did not
+          // complete an arithmetic result.
+          done_o.flags  <= fault_now ? 5'd0 : flags_all;
+          done_o.fault   <= fault_now;
           done_o.tval   <= fault_now ? {32'h0, instr_q} : '0;
           done_o.gen    <= gen_q;
           busy_q        <= 1'b0;

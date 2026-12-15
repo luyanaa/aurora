@@ -50,6 +50,7 @@ module sxrv_viq #(
     input  logic                    retire_ack_i,
     output sxrv_pkg::viq_entry_t    retire_entry_o,
     output logic [63:0]             retire_data_o,
+    output logic [4:0]              retire_flags_o,   // FP flags of the retiring instruction
     output logic                    retire_fault_o,
     output logic [63:0]             retire_tval_o,
     // Status
@@ -67,6 +68,7 @@ module sxrv_viq #(
   logic                 dispatched [DEPTH];
   logic                 completed  [DEPTH];
   logic [63:0]          result_data [DEPTH];
+  logic [4:0]           result_flags [DEPTH];
   logic                 result_fault [DEPTH];
   logic [63:0]          result_tval [DEPTH];
 
@@ -273,7 +275,8 @@ module sxrv_viq #(
   // the entry; a unit's writeback is the other source. Selecting on the entry means neither
   // path needs a field the other does not use.
   assign retire_data_o  = ent[head].is_vsetvl ? ent[head].vl : result_data[head];
-  assign retire_fault_o = result_fault[head];
+  assign retire_fault_o   = result_fault[head];
+  assign retire_flags_o   = result_flags[head];
   assign retire_tval_o  = result_tval[head];
 
   // ---------------------------------------------------------------------------
@@ -292,8 +295,9 @@ module sxrv_viq #(
         ent[i].valid   <= 1'b0;
         dispatched[i]  <= 1'b0;
         completed[i]   <= 1'b0;
-        result_data[i] <= '0;
-        result_fault[i]<= 1'b0;
+        result_data[i]  <= '0;
+        result_flags[i] <= '0;
+        result_fault[i] <= 1'b0;
         result_tval[i] <= '0;
       end
     end else if (flush_i) begin
@@ -314,6 +318,7 @@ module sxrv_viq #(
             (ent[done_i[f].idx].gen == done_i[f].gen)) begin
           completed[done_i[f].idx]    <= 1'b1;
           result_data[done_i[f].idx]  <= done_i[f].data;
+          result_flags[done_i[f].idx] <= done_i[f].flags;
           result_fault[done_i[f].idx] <= done_i[f].fault;
           result_tval[done_i[f].idx]  <= done_i[f].tval;
         end

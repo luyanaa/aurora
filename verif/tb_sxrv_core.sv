@@ -103,6 +103,8 @@ module tb_sxrv_core;
   logic              awvalid, awready, wvalid, wready, wlast, bvalid, bready;
   logic [AXI_W-1:0]  wdata;
   logic [AXI_W/8-1:0] wstrb;
+  logic [4:0]        fflags;          // sticky FP flags out of the sequencer
+  logic              fflags_clear;    // software's fflags write, pulsed by T4c
 
   sxrv_core #(
       .N_LANES    (L4),
@@ -163,6 +165,8 @@ module tb_sxrv_core;
       .axi_bvalid_i    (bvalid),
       .axi_bready_o    (bready),
       .busy_o          (busy),
+      .fflags_o        (fflags),
+      .fflags_clear_i  (fflags_clear),
       .empty_o         (empty),
       .viq_count_o     (viq_count),
       .free_pr_o       (free_pr),
@@ -295,6 +299,8 @@ module tb_sxrv_core;
       .axi_bvalid_i    (bvalid8),
       .axi_bready_o    (bready8),
       .busy_o          (),
+      .fflags_o        (),
+      .fflags_clear_i  (1'b0),
       .empty_o         (),
       .viq_count_o     (),
       .free_pr_o       (),
@@ -783,6 +789,48 @@ module tb_sxrv_core;
             cfma <= 56);
       check("T4b better than two elements per cycle across the four lanes",
             (cfma * 2) < 128);
+    end
+
+    // ------------------------------------------ T4c FP flags reach the core boundary
+    // The lane accumulates a sticky flag value per operation, the VFU ORs the lanes, the VIQ
+    // carries it with the completion and the sequencer ORs it into one accumulator at retire.
+    // This checks the whole chain at the interface the overlay will wire to `fflags`.
+    begin
+      logic [4:0] seen;
+      // 0.1 + 0.2 through a store: inexact, so NX must survive all the way out.
+      // Each vector in its own 512-byte-aligned buffer: the HBLSU issues one 64-byte-aligned
+      // burst per lane, so a base like 0x8008 is not a legal operand address.
+      poke64(32'h8000, 64'h3FB999999999999A);   // 0.1
+      poke64(32'h9000, 64'h3FC999999999999A);   // 0.2
+      fflags_clear = 1'b1;
+      @(posedge clk);
+      fflags_clear = 1'b0;
+      @(posedge clk);
+      check("T4c the accumulator is clear after a clear pulse", fflags == 5'b0);
+      issue(enc_vld(5'd9, 5'd0), 8'd26, 64'h8000, 64'(2));
+      issue(enc_vld(5'd10, 5'd0), 8'd27, 64'h9000, 64'(2));
+      // enc_opv_fp, not enc_opv: the latter derives funct3 from funct6 and defaults to the
+      // integer format for VFADD, which encodes an instruction the lane cannot decode. The
+      // first version of this check did exactly that, faulted, and then "passed" the sticky
+      // test on a zero accumulator.
+      fault_base = fault_cnt;
+      issue(enc_opv_fp(sxrv_pkg::F6_VFADD, 5'd11, 5'd9, 5'd10), 8'd28, 64'd0, 64'(2));
+      wait_idle(20000);
+      check("T4c the vector add did not fault", fault_cnt == fault_base);
+      seen = fflags;
+`ifdef SXRV_USE_CVFPU
+      check("T4c an inexact vector add sets NX at the core boundary", seen[0] == 1'b1);
+`else
+      check("T4c the behavioural cell reports no flags", seen == 5'b0);
+`endif
+      // Sticky: the flag survives until software clears it.
+      repeat (3) @(posedge clk);
+      check("T4c the accumulator is sticky", fflags == seen);
+      fflags_clear = 1'b1;
+      @(posedge clk);
+      fflags_clear = 1'b0;
+      @(posedge clk);
+      check("T4c clearing resets the accumulator", fflags == 5'b0);
     end
 
     // -------------------------------------------------------- T5 reserved unit faults

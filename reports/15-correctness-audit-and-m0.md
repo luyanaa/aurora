@@ -768,8 +768,8 @@ instruction by instruction, which is the half of a differential run that can be 
 installing anything; the execution comparison still needs Spike, which is not on this machine
 (`spike` and `riscv64-*-gcc` are both absent), and that is a separate, network-dependent step.
 
-`make check` after this work: **434 checks** (sequencer 134, peripherals 22, lane 31, HBLSU 141,
-HOLSU 77, core 19, differential 10).
+`make check` after this work: **441 checks** (sequencer 134, peripherals 22, lane 33, HBLSU 141,
+HOLSU 77, core 24, differential 10).
 
 ## 15.14 The reference toolchain, installed and used
 
@@ -1039,3 +1039,52 @@ is here because it is a known-good design with a vector-capable backend, not bec
 FMA is the right final cell; the numbers above say the *wrapper* was the problem, not the
 arithmetic, so a replacement should be judged on power and area at 1.6 GHz rather than on this
 simulation rate.
+
+## 15.17 FP exception flags, from the macro-cell to the core boundary
+
+`fp_status` was produced by the macro-cell and thrown away: the lane declared the signal and never
+read it. RVV requires the five IEEE exceptions to accumulate in the scalar `fflags` CSR, and the
+vector unit cannot own that CSR — the integrated machine's scalar core does — so the honest
+arrangement is to accumulate on the vector side and export the value where the integration can wire
+it, rather than keep a second copy of a scalar CSR inside a decoupled engine.
+
+The chain is one field wide at each hop:
+
+| Stage | What it does |
+| --- | --- |
+| macro-cell | returns `{NV, DZ, OF, UF, NX}` for every element |
+| lane | stores the flags with the result in the FP queue, ORs them into a per-operation accumulator, exposes it combinationally (`flags_o`) |
+| VFU | ORs the lanes that ran the operation into `done.flags` (a lane that was not started must be excluded: it still holds the previous operation's value) |
+| VIQ | carries the flags with the rest of the completion, in the slot's own entry |
+| sequencer | ORs them into a sticky accumulator at retire, exported as `fflags_o` with a `fflags_clear_i` for the software write |
+| core | both ports, so the overlay can connect them to CVA6's `fflags` |
+
+The `done_t` packet therefore gained a five-bit `flags` field, and a faulting instruction
+contributes nothing: it produced no result, and flags from a partial operation would be a lie.
+
+Measured on both macros:
+
+| Check | Behavioural cell | cvfpu |
+| --- | --- | --- |
+| `L15`, 0.1 + 0.2 (inexact) | reports no flags (the cell computes in host `real` and models none) | `NX` set |
+| `L15`, 2.0 + 3.0 (exact) | nothing | nothing |
+| `T4c`, end-to-end through loads, a vector add, retire | no flags | `NX` at the core boundary |
+| `T4c`, sticky then cleared | survives 3 cycles, clears on the pulse | same |
+
+Two things this exercise caught, both worth the paragraph. `enc_opv` in the core testbench derives
+`funct3` from `funct6` and defaults to the *integer* format, so `enc_opv(F6_VFADD, ...)` encoded an
+instruction the lane cannot decode: the operation faulted, the accumulator stayed zero, and the
+"sticky" check passed on that zero. A `check("... did not fault")` now precedes the flag assertion,
+because a test that cannot tell "no flags" from "no operation" is worse than no test.
+
+Reading the flags back through a *store* rather than a `vfmv.f.s` is a limitation of the current
+subset, not a choice: there is no vector-to-scalar move yet, so the test observes the accumulator at
+the port instead of having software read it. When the CV-X-IF overlay lands, the natural wiring is
+CVA6's `fflags` CSR write driving `fflags_clear_i` and a read mux taking `fflags_o` — which is
+exactly the two ports this section added.
+
+The behavioural cell not modelling flags is worth stating as a defect rather than a limitation: a
+test that passes on that path says nothing about `NX`, and any flag-dependent check has to be gated
+on `SXRV_USE_CVFPU` until the model grows a proper rounding-and-flags implementation. That is the
+next piece of work on this path, together with the dynamic rounding mode (`frm`), which is still
+wired to RNE at the macro-cell.
