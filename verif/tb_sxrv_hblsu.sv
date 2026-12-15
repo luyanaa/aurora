@@ -532,6 +532,12 @@ module tb_hblsu_env #(
     req.gen   = 4'(req_gen);
     req.vl    = 64'(vl);
     req.vtype = 64'h0000_0000_0000_0000;   // e64, whole register
+    // The unit checks that the width named by the instruction agrees with the SEW in vtype, so a
+    // request has to carry a well-formed instruction word rather than zero: funct3 = 111 is the
+    // 64-bit form, and rs1/reg carry no meaning to the check but keep the word realistic.
+    req.instr = {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd0,
+                 sxrv_pkg::WIDTH_64, 5'd0,
+                 is_store ? sxrv_pkg::OPC_STORE_FP : sxrv_pkg::OPC_LOAD_FP};
     if (is_store) begin
       // `vse64.v vs3,(rs1)` encodes vs3 in bits [11:7], the word's *destination* field, and
       // bits [24:20] carry the store sub-opcode (sumop) rather than a register. The renamed

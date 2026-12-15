@@ -204,6 +204,14 @@ module sxrv_hblsu #(
   assign req_ready_o = !busy_q;
   assign accept      = req_valid_i && req_ready_o;
 
+  // The width field of a vector load/store is funct3: 111 for 64-bit, 110 for 32-bit. vtype's SEW
+  // is the configuration the instruction was issued under - the sequencer captures it into the
+  // queue entry at accept, so this is a per-instruction comparison and not a level comparison
+  // against whatever the last configuration happened to be.
+  logic             width_ok;
+  assign width_ok = (req_i.instr[14:12] == ((sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32)
+                                            ? sxrv_pkg::WIDTH_32 : sxrv_pkg::WIDTH_64));
+
   logic             op_is_ld;
   logic             op_is_st;
   assign op_is_ld = (req_i.op == sxrv_pkg::OP_VLD);
@@ -519,7 +527,22 @@ module sxrv_hblsu #(
       done_o.data    <= '0;
       done_o.fault   <= 1'b0;
       done_o.tval    <= '0;
-      if (accept) begin
+      if (accept && !width_ok) begin
+        // The instruction says how wide its elements are and vtype says what SEW is; RVV requires
+        // them to agree, and a unit that ignored the disagreement would either move half an element
+        // or move two of them as one. Fault on the instruction word instead, in the accept cycle,
+        // so the queue is never held behind an operation this unit will not perform.
+        busy_q       <= 1'b0;
+        done_valid_o <= 1'b1;
+        done_o.idx   <= req_i.idx;
+        done_o.gen   <= req_i.gen;
+        done_o.fault <= 1'b1;
+        done_o.tval  <= {32'h0, req_i.instr};
+        // The operation is accepted and completes in this cycle, and it owes no fills: the same
+        // bookkeeping the datapath path does on its final cycle, so the next operation's
+        // expectation is not compared against this one's.
+        exp_fills_op <= 0;
+      end else if (accept) begin
         busy_q      <= 1'b1;
         idx_q       <= req_i.idx;
         gen_q       <= req_i.gen;

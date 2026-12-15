@@ -1502,3 +1502,44 @@ as a neighbour mismatch rather than being hidden by a 64-bit compare.
 
 `make check` after this work: **484 checks** (sequencer 139, peripherals 31, lane 41, HBLSU 141,
 HOLSU 77, core 32, differential 17, geometry 6), lint clean, area/anchors/overlay/generator green.
+
+## 15.24 The side-band contract, and the legality check it was hiding
+
+§15.22 recorded a check I wrote and withdrew: the encoded element width and the SEW in `vtype` must
+agree, RVV says so, and the check faulted on stores that had done nothing wrong. This section is why,
+and it turned out not to be an RTL bug at all.
+
+**The contract.** `vl_valid_i`, `vl_i` and `vtype_i` are the CV-X-IF side band: the overlay's early
+copy of the configuration an instruction is being issued under. They describe *the transaction in
+front of them*. The sequencer does the right thing with them - `vtype_src = vl_valid_i ? vtype_i :
+csr_vtype`, captured into the queue entry at accept, so every instruction carries the configuration
+it was issued under.
+
+What was wrong was the testbenches. `i_vtype` is a level, and `issue()` left it at the value of the
+last instruction for the rest of the simulation; `sxrv_core` ties `vl_valid_i` high when
+`VL_FROM_PORT` is set, so every later instruction was issued under the previous one's SEW. A SEW-32
+test therefore reconfigured the tests that ran after it, and my legality check - correctly comparing
+each instruction against the vtype it carried - faulted on a store that had been issued under a
+configuration nobody intended.
+
+**The fix is in the drivers**, and it is the contract rather than a workaround: `issue()` and
+`push()` now drop `i_vtype` back to zero once the handshake completes, so the side band is only
+meaningful while valid is high - which is what the port means. The RTL did not have to change.
+
+**The check, reinstated and tested both ways.** `T10` now issues a 64-bit load under an e32
+configuration and a matching 32-bit load, and requires the first to fault with the instruction word
+in `tval` and the second not to fault at all. Both pass, so the check is not merely present: it
+discriminates.
+
+One thing the fault path did need: a fault taken in the accept cycle has to do the completion
+bookkeeping too. It did not, so the *next* operation's fill expectation was compared against the
+faulted one's and the unit's own invariant reported a load that "completed with 0 fills". The fault
+branch now clears the expectation, which is what "accepted and completed without moving anything"
+means.
+
+The lesson is worth keeping next to the other three in this milestone: a signal whose validity is
+defined by a handshake is not a level, and a testbench that pretends otherwise will eventually
+misconfigure a test that has nothing to do with it.
+
+`make check` after this work: **487 checks** (sequencer 139, peripherals 31, lane 41, HBLSU 141,
+HOLSU 77, core 35, differential 17, geometry 6), lint clean, area/anchors/overlay/generator green.

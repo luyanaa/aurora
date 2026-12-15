@@ -521,6 +521,10 @@ module tb_sxrv_core;
         timeouts++;
       end while (!(i_accept && i_ready) && timeouts < 100);
       i_valid = 1'b0;
+      // The CV-X-IF side band describes *this* transaction. Leaving i_vtype at the value just
+      // issued is what configured the following test with SEW 32 and made a store fault on a
+      // mismatch that did not exist; the contract is that it is only read while valid is high.
+      i_vtype = 64'h0;
       @(negedge clk);
       if (verbose_issue)
         $display("  issue id=%0d instr=%h -> accept_total=%0d dispatch_total=%0d viq=%0d",
@@ -551,6 +555,7 @@ module tb_sxrv_core;
         n++;
       end while (!(i_accept && i_ready) && n < 100);
       if (n >= 100) $display("  push id=%0d: not accepted in 100 cycles", id);
+      i_vtype = 64'h0;
     end
   endtask
 
@@ -1109,6 +1114,26 @@ module tb_sxrv_core;
       pk32(32'h3000 + 5 * 4, ward);
       check("T10 SEW 32 with vl = 5 leaves element 5 untouched",
             ward[31:0] === 32'hDEAD_BEEF);
+
+      // The legality check RVV requires and the datapath now enforces: the width named by the
+      // instruction and the SEW in vtype have to agree. A 64-bit load under an e32 configuration
+      // would move eight bytes per four-byte element, so it faults on the instruction word; the
+      // matching 32-bit load runs.
+      begin
+        int unsigned fc0;
+        logic [63:0] vt32_here;
+        vt32_here = 64'h0000_0000_0000_0010;    // vsew = 32, vlmul = 1
+        fc0 = fault_cnt;
+        issue(enc_vld(5'd5, 5'd0), 8'd64, 64'(32'h1000), 64'd8, vt32_here);
+        wait_idle(2000);
+        check("T10 a 64-bit load under SEW 32 faults", fault_cnt > fc0);
+        check("T10 the mismatch fault carries the instruction word",
+              last_fault_tval[31:0] === enc_vld(5'd5, 5'd0));
+        fc0 = fault_cnt;
+        issue(enc_vld32(5'd5, 5'd0), 8'd65, 64'(32'h1000), 64'd8, vt32_here);
+        wait_idle(2000);
+        check("T10 the matching 32-bit load does not fault", fault_cnt == fc0);
+      end
     end
 
     $display("checks=%0d errors=%0d", checks, errors);
