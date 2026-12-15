@@ -166,6 +166,10 @@ module tb_sxrv_lane;
     end
   endtask
 
+  function automatic logic [63:0] f64(input real value);
+    f64 = $realtobits(value);
+  endfunction
+
   function automatic logic [63:0] pat(input int unsigned i);
     pat = 64'h1000_0000_0000_0000 + 64'(i) * 64'd3;
   endfunction
@@ -365,6 +369,33 @@ module tb_sxrv_lane;
       check("L12 vta=1 is shorter than vta=0", last_cycles <= 12);
       drain_read(R_C, 4, got);
       check("L12 vta=1 still computes the head", got === (pat(4) + 64'(4) + 64'd10));
+    end
+
+    // ------------------------------------------------------- L14 FP64 issue rate (II = 1)
+    // The macro-cell is pipelined and the lane keeps four results in flight, so a 32-element
+    // FP64 multiply-add must take one cycle per element, not two. This is the check that
+    // fails when somebody puts the single-outstanding restriction back: the operation then
+    // costs two cycles per element regardless of how fast the macro is.
+    //
+    // Operands are distinct per element, so a result written to the wrong slot shows up in
+    // the last-element check rather than passing on a constant.
+    begin
+      int unsigned i;
+      for (i = 0; i < ELEMS; i++) begin
+        fill(R_A, i, f64(1.0 + 0.5 * i));    // a
+        fill(R_B, i, f64(2.0));              // b
+        fill(R_C, i, f64(0.25 * i));         // c
+      end
+      run(enc(sxrv_pkg::F6_VFMA, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+      check("L14 a 32-element FP64 FMA costs one cycle per element",
+            last_cycles <= (ELEMS + 8));
+      drain_read(R_C, ELEMS - 1, got);
+      check("L14 last element is a*b+c", got === f64((1.0 + 0.5 * (ELEMS - 1)) * 2.0
+                                                    + 0.25 * (ELEMS - 1)));
+      drain_read(R_C, 7, got);
+      check("L14 element 7 is a*b+c", got === f64((1.0 + 0.5 * 7.0) * 2.0 + 0.25 * 7.0));
+      $display("  L14 %0d-element FP64 FMA: %0d cycles, %0d.%02d per element", ELEMS,
+               last_cycles, last_cycles / ELEMS, (last_cycles % ELEMS) * 100 / ELEMS);
     end
 
     // ---------------------------------------------------------------- L13 flush

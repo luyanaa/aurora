@@ -760,6 +760,30 @@ module tb_sxrv_core;
                elem_cyc, elem_cyc / 40, (elem_cyc * 100 / 40) % 100);
     end
 
+    // -------------------------------------- T4b FP64 FMA issue rate at core level
+    // Same shape as L14 in the lane testbench, measured through the sequencer: a 128-element
+    // FP64 multiply-add with every operand already in the register file must run at one
+    // element per cycle per lane, i.e. about 32 cycles for four lanes of 32 elements, plus
+    // the dispatch and drain. It was 2.0+ cycles per element while the lane allowed one FP
+    // result in flight; the number to watch is this one, because it is the peak FP64 rate
+    // the whole PPA story in reports 02-04 is built on.
+    begin
+      int unsigned cfma;
+      cfma = cyc;
+      issue(enc_opv(sxrv_pkg::F6_VFMACC, 3'b111, 5'd6, 5'd4, 5'd5), 8'd25, 64'd0, 64'(VL4));
+      wait_idle(40000);
+      cfma = cyc - cfma;
+      // 32 element-times at one per cycle plus dispatch and drain. The old single-result
+      // lane could not do better than 2 cycles per element, i.e. 32 per lane and 256 for the
+      // four lanes; the limit below is 56, so the check separates the two by a wide margin
+      // and does not depend on the drain and dispatch overhead staying the same.
+      $display("  T4b 128-element FP64 FMA alone: %0d cycles, %0d.%02d per element, %0d.%02d per cycle", cfma, cfma / 128, (cfma * 100 / 128) % 100, 128 / cfma, (128 * 100 / cfma) % 100);
+      check("T4b a 128-element FP64 FMA issues one element per lane per cycle",
+            cfma <= 56);
+      check("T4b better than two elements per cycle across the four lanes",
+            (cfma * 2) < 128);
+    end
+
     // -------------------------------------------------------- T5 reserved unit faults
     fault_base = fault_cnt;
     issue(enc_mmacc(5'd8, 6'd32), 8'd30, 64'd0, 64'(VL4));

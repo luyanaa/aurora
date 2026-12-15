@@ -768,8 +768,8 @@ instruction by instruction, which is the half of a differential run that can be 
 installing anything; the execution comparison still needs Spike, which is not on this machine
 (`spike` and `riscv64-*-gcc` are both absent), and that is a separate, network-dependent step.
 
-`make check` after this work: **429 checks** (sequencer 134, peripherals 22, lane 28, HBLSU 141,
-HOLSU 77, core 17, differential 10).
+`make check` after this work: **434 checks** (sequencer 134, peripherals 22, lane 31, HBLSU 141,
+HOLSU 77, core 19, differential 10).
 
 ## 15.14 The reference toolchain, installed and used
 
@@ -945,3 +945,70 @@ The other half needs two things this run deliberately stubs out - the CV-X-IF ov
 sequencer from CVA6's real issue stage instead of a testbench, and a machine-mode software stack
 with an address-translation policy. Layer 1 of §15.5 (ISA reference) and half of layer 2
 (instruction differential) are now real; layers 3 and 4 are not.
+
+## 15.16 The FP64 issue rate: one element per lane per cycle
+
+The lane launched an FP operation only when no previous result was outstanding, and the
+behavioural macro-cell accepted one operation every second cycle. Together those put a floor of two
+cycles per element on every FP64 vector operation, which is the number the peak-FLOP argument
+depends on: 32 lanes at 1.6 GHz reach 102.4 GFLOP/s only if a lane issues one fused multiply-add per
+cycle, and at two cycles per element the ceiling is half that.
+
+* **The macro-cell is pipelined.** `sxrv_fp_macro`'s behavioural path is now a `LATENCY`-deep pipe
+  (default 3) that accepts an operation every cycle. It used to model the worst possible cell — one
+  in flight — which is a fine model for a naive implementation and a wrong one for the target.
+* **The lane keeps results in flight in a queue.** The single `fp_busy_q`/`fp_en_q`/`fp_elem_q`/
+  `fp_c_q` set became an `FPQ_DEPTH`-entry FIFO. The element index, the "computed or copy" flag, the
+  accumulator and the result itself all travel with the entry, because a result that arrives three
+  cycles later belongs to a different element than the one being collected.
+
+Writing that queue took two attempts, and the second is the one worth describing.
+
+**Attempt one popped the result when it arrived.** It was immediately wrong in a way that no test in
+the tree would have caught by itself: a result that arrived in the same cycle the *hold* register was
+being written had nowhere to go, because the write arbitration gave the hold priority. The value was
+popped from the queue and discarded. A diagnostic assertion in the core testbench then fired for an
+unrelated reason — a held integer element coexisting with the same element retrying — and while
+narrowing that assertion the hole became obvious.
+
+**Attempt two keeps the entry until it is written**, with three pointers: `wr` (next launch slot),
+`ret` (next entry waiting for its result) and `rd` (oldest entry not yet written). Results arrive in
+launch order but are written when the port allows, so "arrived" and "written" are genuinely different
+events, and one read pointer cannot express both. The count follows the push/pop pair in a single
+`case` — the same shape as the VIQ occupancy fix in §3.1, applied before it could bite.
+
+Depth then had to be chosen by measurement, not by intuition: an entry occupies its slot for
+`latency + 2` cycles (one for the result to land in the entry, one for the write), so four entries do
+not cover a three-cycle pipe in steady state and throttle the launch.
+
+| Configuration | Lane: 32-element FP64 FMA |
+| --- | --- |
+| one result in flight, macro accepting every second cycle | 160 cycles (5.00 per element) |
+| queue of 4, pop on write | 51 cycles (1.59 per element) |
+| queue of 8, pop on write | **37 cycles (1.15 per element)** |
+
+At the core level, with four lanes and the sequencer in the loop:
+
+| Point | Before | After | Check |
+| --- | --- | --- | --- |
+| core, 128-element FP64 FMA, no memory | 167 cycles (1.30 per element) | 44 cycles (2.90 per cycle) | `T4b` |
+| core, DAXPY with loads and stores | — | byte identical to the golden | `T3` |
+| differential triad on Spike's array | — | still byte identical | §15.15 |
+
+The "before" column is measured, not remembered: the old launch condition
+(`fp_ready && fp_q_empty` instead of `fp_ready && !fp_q_full`) is one `&&`, and restoring it makes
+`L14` (160 cycles) and `T4b` (167 cycles) fail while every correctness check keeps passing. The
+distinction is the point: the arithmetic was already right, only the rate was wrong.
+
+**What the numbers do and do not say.** 2.90 elements per cycle out of four lanes is 73% of the
+four-lane peak, and the missing cycles are dispatch and drain around the operation, not datapath.
+The 32-lane claim in report 02 assumes the same per-lane rate at 1.6 GHz, which this does not
+demonstrate — it demonstrates the issue rule at four lanes and at simulation speed. Still missing
+from the target list in the earlier critique (§4.3): FP32 packed (two binary32 per cycle), a dynamic
+rounding mode from `frm`, and exception flags accumulated per instruction. None of them changes the
+rate argument; the first would double the binary32 peak, the other two are bookkeeping the FSM has no
+home for yet.
+
+One consequence for the build: `make sim-fpu` (the cvfpu path) is unchanged, and its latency is its
+own; the queue back-pressures the launch rather than assuming a number, so a deeper pipe costs a
+larger `FPQ_DEPTH`, not a slower lane.

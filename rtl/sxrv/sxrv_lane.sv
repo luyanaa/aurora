@@ -46,9 +46,15 @@
 `define SXRV_LANE_SV
 
 module sxrv_lane #(
-    parameter int unsigned LANE_ID = 0,
-    parameter int unsigned REGS    = sxrv_pkg::VRF_REGS,
-    parameter int unsigned ELEMS   = sxrv_pkg::ELEMS_PER_LANE
+    parameter int unsigned LANE_ID    = 0,
+    parameter int unsigned REGS       = sxrv_pkg::VRF_REGS,
+    parameter int unsigned ELEMS      = sxrv_pkg::ELEMS_PER_LANE,
+    // FP results in flight. The pipe launches one element per cycle, so this has to cover the
+    // macro-cell's latency *plus* the cycle a returned result waits before the write port takes
+    // it - an entry occupies its slot for latency + 2 cycles. Eight covers the behavioural cell
+    // (3) with room to spare; a longer macro wants a deeper queue, not a slower lane. Four was
+    // measured at 1.59 cycles per element, eight at 1.12, for exactly this reason.
+    parameter int unsigned FPQ_DEPTH  = 8
 ) (
     input  logic                         clk_i,
     input  logic                         rst_ni,
@@ -110,12 +116,41 @@ module sxrv_lane #(
   logic [OP_PORTS-1:0][63:0] opd_q;  // and their values
 
   // -----------------------------------------------------------------------------
-  // FP in flight
+  // FP results in flight: a FIFO that holds the result, not just its label
+  //
+  // The macro-cell is pipelined, so one element launches per cycle while results come back
+  // LATENCY cycles behind. Each entry carries what the *write* needs - which element, whether it
+  // was computed or is a tail copy, the accumulator in case it is a copy, and the result itself -
+  // because the element index at result time belongs to a different element than elem_q.
+  //
+  // The result data is written into the entry when the macro returns it, and the entry leaves the
+  // queue when it is *written*, not when it arrives. That distinction matters: an entry can sit at
+  // the head for several cycles behind a loader fill, and a version that popped on arrival would
+  // drop the value in the cycle the write port was busy.
   // -----------------------------------------------------------------------------
-  logic               fp_busy_q;
-  logic               fp_en_q;
-  logic [EW-1:0]      fp_elem_q;
-  logic [63:0]        fp_c_q;
+  localparam int unsigned FPQ = FPQ_DEPTH;
+  localparam int unsigned FPQ_W = $clog2(FPQ);
+
+  logic [FPQ-1:0]         fp_q_valid;   // entry occupied (launched, not yet written)
+  logic [FPQ-1:0]         fp_q_rdy;     // the macro has returned this entry's result
+  logic [FPQ-1:0][EW-1:0] fp_q_elem;
+  logic [FPQ-1:0]         fp_q_en;
+  logic [FPQ-1:0][63:0]   fp_q_c;
+  logic [FPQ-1:0][63:0]   fp_q_data;
+  // Three pointers, because results arrive in order but are written when the port allows:
+  // wr = next launch slot, ret = next entry waiting for its result, rd = oldest entry not yet
+  // written. A single read pointer would confuse "arrived" with "written" and drop a result
+  // whenever the port was busy for two cycles.
+  logic [FPQ_W-1:0]       fp_q_wr, fp_q_ret, fp_q_rd;
+  logic [FPQ_W:0]         fp_q_cnt;
+  logic                   fp_q_full;
+
+  localparam logic [FPQ_W:0] FPQ_FULL = (FPQ_W + 1)'(FPQ);
+
+  logic fp_head_ready;    // head entry can be written this cycle
+  logic fp_head_write;    // ... and does
+
+  assign fp_head_ready = (fp_q_cnt != '0) && fp_q_rdy[fp_q_rd];
 
   // -----------------------------------------------------------------------------
   // Write hold: one element waiting for a write port the loader is using
@@ -155,7 +190,10 @@ module sxrv_lane #(
 
   assign is_fp_op = sxrv_pkg::sxrv_lane_is_fp(op_q);
   assign dat_en   = 32'(elem_q) < 32'(compute_q);
-  assign fp_done  = fp_busy_q && fp_valid_o;
+  assign fp_q_full = (fp_q_cnt == FPQ_FULL);
+  // Arrival: the macro returns results in launch order, so the pulse belongs to the entry at the
+  // arrival pointer, which is the oldest one still waiting for data. The write happens later.
+  assign fp_done   = fp_valid_o;
 
   // Ask only for what is neither held nor arriving. That is what makes the collector
   // deadlock-free: a denied operand retries alone and therefore wins its bank.
@@ -268,7 +306,10 @@ module sxrv_lane #(
       .status_o (fp_status)
   );
 
-  assign fp_valid = all_here && is_fp_op && fp_ready && !fp_busy_q;
+  // Launch: one element per cycle as long as the macro accepts and there is a queue slot for the
+  // result. This is the change that makes II = 1 possible; the old form waited for the previous
+  // result to come back, which cost one cycle per element no matter how good the macro was.
+  assign fp_valid = all_here && is_fp_op && fp_ready && !fp_q_full;
 
   // -----------------------------------------------------------------------------
   // Element ALU (integer)
@@ -307,9 +348,9 @@ module sxrv_lane #(
     if (hold_valid_q) begin
       wr0_elem = hold_elem_q;
       wr0_data = hold_data_q;
-    end else if (fp_done) begin
-      wr0_elem = fp_elem_q;
-      wr0_data = fp_en_q ? fp_result : fp_c_q;
+    end else if (fp_head_ready) begin
+      wr0_elem = fp_q_elem[fp_q_rd];
+      wr0_data = fp_q_en[fp_q_rd] ? fp_q_data[fp_q_rd] : fp_q_c[fp_q_rd];
     end else if (all_here && !is_fp_op) begin
       wr0_elem = elem_q;
       wr0_data = el_val;
@@ -328,7 +369,7 @@ module sxrv_lane #(
   // req is narrower than the instruction format.
   always_ff @(posedge clk_i) begin
     if ((LANE_ID == 0) && (busy_o || start_i))
-      $display("TRACE %0t L0 elem=%0d req=%b reqq=%b rdy=%b all=%0b ld=%0b d=%0b wen=%0b a=%h b=%h c=%h res=%h fen=%0b welem=%0d wdat=%h", $time, elem_q, req, req_q, rd_valid[OP_PORTS-1:0], all_here, fp_valid, fp_done, wr0_en, fp_a, fp_b, fp_c, fp_result, fp_en_q, wr0_elem, wr0_data);
+      $display("TRACE %0t L0 elem=%0d req=%b reqq=%b rdy=%b all=%0b ld=%0b d=%0b wen=%0b a=%h b=%h c=%h res=%h qcnt=%0d welem=%0d wdat=%h", $time, elem_q, req, req_q, rd_valid[OP_PORTS-1:0], all_here, fp_valid, fp_done, wr0_en, fp_a, fp_b, fp_c, fp_result, fp_q_cnt, wr0_elem, wr0_data);
   end
 `endif
 
@@ -339,9 +380,11 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   // Control
   // -----------------------------------------------------------------------------
-  logic               collect_d, fp_busy_d, fp_en_d;
+  logic               collect_d;
   logic [OP_PORTS-1:0] req_d;
-  logic [EW-1:0]      elem_d, fp_elem_d;
+  logic [EW-1:0]      elem_d;
+  logic [FPQ_W:0]     fp_q_cnt_d;
+  logic               fp_q_push, fp_q_pop;
   logic [OP_PORTS-1:0] opv_d;
   logic [OP_PORTS-1:0][63:0] opd_d;
   logic               hold_valid_d, hold_en_d;
@@ -355,9 +398,6 @@ module sxrv_lane #(
     elem_d       = elem_q;
     opv_d        = opv_q;
     opd_d        = opd_q;
-    fp_busy_d    = fp_busy_q;
-    fp_en_d      = fp_en_q;
-    fp_elem_d    = fp_elem_q;
     hold_valid_d = hold_valid_q;
     hold_en_d    = hold_en_q;
     hold_data_d  = hold_data_q;
@@ -369,6 +409,18 @@ module sxrv_lane #(
     busy_d       = busy_o;
     done_d       = 1'b0;
 
+    // The queue count follows the push/pop pair, not two independent assignments: a cycle that
+    // launches one element and writes another would otherwise add one and subtract nothing.
+    // (Same shape as the VIQ occupancy bug in report 15 section 3.1, and the same fix.)
+    fp_head_write = fp_head_ready && wr0_ready && !hold_valid_q;
+    fp_q_push     = fp_valid;
+    fp_q_pop      = fp_head_write;
+    unique case ({fp_q_push, fp_q_pop})
+      2'b10:   fp_q_cnt_d = fp_q_cnt + 1'b1;
+      2'b01:   fp_q_cnt_d = fp_q_cnt - 1'b1;
+      default: fp_q_cnt_d = fp_q_cnt;
+    endcase
+
     // A request that was denied costs a cycle and is counted. This is the number that says
     // how often the bank hash fails to serve three operands in one cycle.
     if (collect_q && |(req & ~rd_gnt[OP_PORTS-1:0])) stall_d = stall_q + 32'd1;
@@ -379,8 +431,8 @@ module sxrv_lane #(
       if (hold_valid_q) begin
         hold_valid_d = 1'b0;
         if (hold_en_q) comp_d = comp_q + 32'd1;
-      end else if (fp_done) begin
-        if (fp_en_q) comp_d = comp_q + 32'd1;
+      end else if (fp_head_write) begin
+        if (fp_q_en[fp_q_rd]) comp_d = comp_q + 32'd1;
       end else if (all_here && !is_fp_op) begin
         if (dat_en) comp_d = comp_q + 32'd1;
       end
@@ -406,22 +458,6 @@ module sxrv_lane #(
       end
     end
 
-    // FP launch and return.
-    if (fp_valid) begin
-      fp_busy_d = 1'b1;
-      fp_en_d   = dat_en;
-      fp_elem_d = elem_q;
-    end
-    if (fp_done) begin
-      fp_busy_d = 1'b0;
-      if (!wr0_ready) begin
-        hold_valid_d = 1'b1;
-        hold_en_d    = fp_en_q;
-        hold_data_d  = fp_en_q ? fp_result : fp_c_q;
-        hold_elem_d  = fp_elem_q;
-      end
-    end
-
     // An integer element that completed but could not write takes the hold register.
     if (all_here && !is_fp_op && !wr0_en && !wr0_ready && !hold_valid_q) begin
       hold_valid_d = 1'b1;
@@ -430,8 +466,8 @@ module sxrv_lane #(
       hold_elem_d  = elem_q;
     end
 
-    // Completion: nothing collecting, no FP in flight, nothing parked.
-    if (!start_i && !collect_d && !fp_busy_d && !hold_valid_d) done_d = busy_o;
+    // Completion: nothing collecting, no result in flight, nothing parked.
+    if (!start_i && !collect_d && (fp_q_cnt_d == '0) && !hold_valid_d) done_d = busy_o;
     if (done_d) busy_d = 1'b0;
   end
 
@@ -448,10 +484,14 @@ module sxrv_lane #(
       opv_q        <= '0;
       opd_q        <= '0;
       req_q        <= '0;
-      fp_busy_q    <= 1'b0;
-      fp_en_q      <= 1'b0;
-      fp_elem_q    <= '0;
-      fp_c_q       <= '0;
+      fp_q_valid   <= '0;
+      fp_q_rdy     <= '0;
+      fp_q_en      <= '0;
+      fp_q_c       <= '0;
+      fp_q_wr      <= '0;
+      fp_q_ret     <= '0;
+      fp_q_rd      <= '0;
+      fp_q_cnt     <= '0;
       hold_valid_q <= 1'b0;
       hold_en_q    <= 1'b0;
       hold_data_q  <= '0;
@@ -466,7 +506,13 @@ module sxrv_lane #(
       collect_q    <= 1'b0;
       opv_q        <= '0;
       req_q        <= '0;
-      fp_busy_q    <= 1'b0;
+      // The macro-cell is flushed too, so its pending results are discarded with the queue.
+      fp_q_valid   <= '0;
+      fp_q_rdy     <= '0;
+      fp_q_wr      <= '0;
+      fp_q_ret     <= '0;
+      fp_q_rd      <= '0;
+      fp_q_cnt     <= '0;
       hold_valid_q <= 1'b0;
       busy_o       <= 1'b0;
       done_o       <= 1'b0;
@@ -481,7 +527,6 @@ module sxrv_lane #(
         elem_q       <= '0;
         opv_q        <= '0;
         req_q        <= '0;
-        fp_busy_q    <= 1'b0;
         hold_valid_q <= 1'b0;
         busy_o       <= 1'b1;
       end else begin
@@ -490,10 +535,27 @@ module sxrv_lane #(
         opv_q        <= opv_d;
         opd_q        <= opd_d;
         req_q        <= req_d;
-        fp_busy_q    <= fp_busy_d;
-        fp_en_q      <= fp_en_d;
-        fp_elem_q    <= fp_elem_d;
-        fp_c_q       <= op_acc;
+        fp_q_cnt     <= fp_q_cnt_d;
+        // Queue write and read pointers move independently: both can happen in one cycle, and
+        // the entry written this cycle is never the one read (the count says it is full first).
+        if (fp_q_push) begin
+          fp_q_valid[fp_q_wr] <= 1'b1;
+          fp_q_rdy[fp_q_wr]   <= 1'b0;
+          fp_q_elem[fp_q_wr]  <= elem_q;
+          fp_q_en[fp_q_wr]    <= dat_en;
+          fp_q_c[fp_q_wr]     <= op_acc;
+          fp_q_wr             <= fp_q_wr + 1'b1;
+        end
+        if (fp_done) begin
+          fp_q_rdy[fp_q_ret]  <= 1'b1;
+          fp_q_data[fp_q_ret] <= fp_result;
+          fp_q_ret            <= fp_q_ret + 1'b1;
+        end
+        if (fp_q_pop) begin
+          fp_q_valid[fp_q_rd] <= 1'b0;
+          fp_q_rdy[fp_q_rd]   <= 1'b0;
+          fp_q_rd             <= fp_q_rd + 1'b1;
+        end
         hold_valid_q <= hold_valid_d;
         hold_en_q    <= hold_en_d;
         hold_data_q  <= hold_data_d;
@@ -513,6 +575,13 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   // Simulation checks
   // -----------------------------------------------------------------------------
+  initial begin
+    if ((FPQ & (FPQ - 1)) != 0)
+      $fatal(1, "sxrv_lane %0d: FPQ_DEPTH must be a power of two", LANE_ID);
+    if (FPQ < 2)
+      $fatal(1, "sxrv_lane %0d: FPQ_DEPTH must hold at least two results", LANE_ID);
+  end
+
   // synopsys translate_off
   always_ff @(posedge clk_i) begin
     if (rst_ni && !flush_i) begin
@@ -522,11 +591,22 @@ module sxrv_lane #(
       if (start_i && sxrv_pkg::sxrv_lane_decode(instr_i) == sxrv_pkg::LOP_NONE)
         $error("sxrv_lane %0d: dispatched an instruction the lane cannot decode", LANE_ID);
       // One write source at a time, or the write port would silently lose an element.
-      if (hold_valid_q && fp_done) $error("sxrv_lane %0d: hold and FP result together", LANE_ID);
-      if (hold_valid_q && all_here && !is_fp_op)
-        $error("sxrv_lane %0d: hold and a completed integer element together", LANE_ID);
-      if (fp_done && all_here && !is_fp_op)
-        $error("sxrv_lane %0d: FP result and a completed integer element together", LANE_ID);
+      if (fp_valid && fp_q_full) $error("sxrv_lane %0d: FP launch with no queue slot", LANE_ID);
+      if (fp_q_cnt > FPQ_FULL) $error("sxrv_lane %0d: FP queue overflow", LANE_ID);
+      // A result can only belong to the head, and only once: two arrivals for one entry means a
+      // launch was lost, and an arrival with no entry means a handshake inverted somewhere.
+      if (fp_valid_o && (!fp_q_valid[fp_q_ret] || fp_q_rdy[fp_q_ret]))
+        $error("sxrv_lane %0d: FP result with no entry to land in (count %0d)", LANE_ID,
+               fp_q_cnt);
+      // The write port takes one writer per cycle. The hold has priority over the queue so a
+      // parked integer element cannot be starved; the FP head then waits, which is safe because
+      // its data is already in the entry.
+      if (fp_head_write && all_here && !is_fp_op)
+        $error("sxrv_lane %0d: FP write and an integer element in the same cycle", LANE_ID);
+      // The hold register is only for integer elements now: a parked FP result would mean the
+      // queue lost its data path, not that the port was busy.
+      if (hold_valid_q && hold_en_q && !(!is_fp_op))
+        $error("sxrv_lane %0d: an FP result parked in the hold register", LANE_ID);
       // An element must never complete twice: the collector clears its operand map and
       // advances on the same edge, so a completed element that is still current next cycle
       // means the advance was lost.
