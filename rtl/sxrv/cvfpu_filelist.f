@@ -63,4 +63,9 @@ deps/cva6/core/cvfpu/src/common_cells/src/lzc.sv
 deps/cva6/core/cvfpu/src/common_cells/src/rr_arb_tree.sv
 
 // --- SX-RV wrapper -------------------------------------------------------
+// sxrv_pkg first: the wrapper's behavioural reference module borrows the package's binary32 <->
+// binary64 conversions, and a package has to be declared before the file that names it. A command
+// line that also lists sxrv_pkg (the lane and core targets do, through EXEC/CORE) is harmless:
+// Verilator ignores a file it has already read, and the first occurrence is what counts.
+rtl/sxrv/sxrv_pkg.sv
 rtl/sxrv/sxrv_fp_fma.sv

@@ -1543,3 +1543,107 @@ misconfigure a test that has nothing to do with it.
 
 `make check` after this work: **487 checks** (sequencer 139, peripherals 31, lane 41, HBLSU 141,
 HOLSU 77, core 35, differential 17, geometry 6), lint clean, area/anchors/overlay/generator green.
+
+## 15.25 Stage 3: two binary32 per granule, measured, and two defects it exposed
+
+§15.19 listed stage 3 as "`fpnew` with `EnableVectors`, two binary32 per word per cycle, the flags
+OR-ed across both halves, and a throughput check in the shape of `L14` that fails at the unpacked
+rate". This is that stage, and it came out better than the plan: `fpnew` needed no new operation
+encoding, only a wider feature mask and one correct flag, so the packed path is the same arithmetic
+that already passes the FP64 vectors.
+
+**How `fpnew` expresses packing.** It has no `VEC2` operation. `max_num_lanes(width, cfg, vec)`
+returns `width / min_fp_width(cfg)` when `vec` is asserted, so a 64-bit datapath with `FP32` in
+`FpFmtMask` and `EnableVectors = 1` is **two binary32 lanes**, and `vectorial_op_i` selects them.
+Three consequences fall out of that and all three had to be handled:
+
+| Consequence | Where | What it means |
+| --- | --- | --- |
+| `simd_mask_i` widens from 1 to `NumLanes` = 2 bits | `sxrv_fp_fma.sv` | `EnableSIMDMask` is 0, so `simd_mask_i` is OR-ed with all-ones and never masks; it still has to be the right width |
+| `fpnew_top` forces `is_boxed = 1` when `vectorial_op_i` is high | upstream | packed operands go in **verbatim**; scalar FP32 must still be NaN-boxed, and the wrapper now chooses per format instead of unconditionally |
+| FP64 must not become "one lane of a wide op" | `sxrv_fp_fma.sv` | `vectorial_op_i` is driven from `fmt_i = 2` only, so a binary64 operation is still issued scalar and still uses the whole datapath |
+
+**What the lane had to learn.** The FP result queue held "which granule, computed or copied, the
+accumulator, the result". Three things were missing for a packed format, and each one is a
+correctness item rather than an optimisation:
+
+- a **write strobe per entry** (`fp_q_be`), because at SEW 32 a granule whose high element is past
+  `vl` must write its low half only. This is the FP counterpart of the existing integer `el_be`;
+- an **element count per entry** (`fp_q_hi`), because a packed operation that computes both halves
+  retires *two* elements and `perf_compute` is what the core-level checks compare against;
+- the removal of the fault: `fault_o` used to include `sew32_i` with the comment "the cell is
+  binary64", which was true and is now false.
+
+The macro-cell's format port went from one bit to two: 0 binary64, 1 one binary32 in the low half,
+2 two packed binary32. The lane drives 2 whenever `epg2_q` is set and 0 otherwise, and the cell
+decides; nothing else in the datapath changed.
+
+**Measured.** Same shape of test, same lane, same 32 granules: `L14` is a 32-element FP64 FMA,
+`L20` is the SEW-32 counterpart, which is 64 elements in the same 32 granules.
+
+| Operation | Elements | Granules | Cycles (behavioural) | Cycles (cvfpu) | Cycles/element (cvfpu) |
+| --- | --- | --- | --- | --- | --- |
+| `vfmacc.vv` SEW 64 | 32 | 32 | 37 | 35 | 1.09 |
+| `vfmacc.vv` SEW 32 packed | 64 | 32 | 37 | 35 | **0.54** |
+
+The cycle count is the *same* and the element count doubled, which is the whole claim: two
+correctly rounded binary32 results per lane-cycle. `L20` also checks that the lane counted 64
+computed elements out of 32 granule writes, so a version that computed one half and copied the
+other cannot pass it. Compared with the unpacked rate the bound is strict: 64 elements must finish
+within 40 cycles, and one element per cycle needs at least 64.
+
+At the frozen tile (32 lanes, 1.6 GHz) that is `2 · 2 · L · f` = 204.8 GFLOP/s of binary32 against
+102.4 GFLOP/s of binary64 — the packed path doubles the binary32 roofline without a second FPU, and
+that number is now measured at the lane rather than assumed.
+
+### Two defects, both of the "test agrees with the bug" kind
+
+Neither of these was a packing problem. Both were latent, and both would have shipped.
+
+**The binary32 pattern conversion was wrong, and had never run.** The behavioural macro-cell
+converted a narrow operand with `$bitstoreal({32'h0, bits[31:0]})` and narrowed with
+`{32'h0, $realtobits(v)[31:0]}`. A binary32 pattern is not a truncation of the binary64 pattern of
+the same value: the pattern has to be decoded (sign, 8-bit exponent rebased from 127 to 1023,
+mantissa shifted) and the narrowing has to round. As written, every binary32 operand became a
+double denormal near 1e-315 and every result came back as zero. It had never been exercised because
+`fmt_i` was tied to 0 in the lane and an SEW-32 FP operation faulted before reaching the cell, so
+the branch was dead from the day it was written.
+
+The fix is not a local patch: the conversions now live in `sxrv_pkg` (`sxrv_f32_to_real`,
+`sxrv_real_to_f32`) and both the macro-cell and `sxrv_fp_fma_behav` call them, so there is one
+implementation of a bit-level conversion in the tree instead of two that can drift. The narrowing
+path was already correct and already tested by the FP32 vectors in `tb_sxrv_fp_fma`; only the
+macro-cell's copy was wrong, which is exactly the failure mode duplication produces.
+
+**The testbench's own conversion was also wrong, and it hid the first defect.** `L20`'s expected
+patterns were built with `$shortrealtobits(value)`. On this simulator that function returns the
+*64-bit* double pattern (0x3ff0000000000000 for 1.0), so truncating it to 32 bits gives zero for
+almost every value. `L20` compared the DUT's zero against the helper's zero and passed. `L19` is
+the check that caught it, because `L19` compares against hand-written literals
+(0x3FE00000, 0x40400000) instead of the helper, and it failed while `L20` passed.
+
+The lesson is the one worth keeping: a test that computes its expectation with the same mistake the
+implementation makes is not a test, and the way to notice is to have at least one check per feature
+that spells the expected answer out in literals. `f32()` in the testbench now calls
+`sxrv_pkg::sxrv_real_to_f32`, i.e. the same rounding the hardware must produce, and the docstring
+says why it is not `$shortrealtobits`.
+
+### What is still not there
+
+- **Flags across the two halves.** `status_o` from `fpnew` is one vector per operation, and RVV
+  accumulates `fflags` per instruction too, so an OR across lanes and across the two packed halves
+  is the correct behaviour and is what the flags path already does. There is no separate check that
+  the *high* half raises a flag, because the model cannot raise a flag at all on the behavioural
+  path and the cvfpu path reports them per operation, not per element.
+- **Subnormals in the model.** `sxrv_pkg::sxrv_real_to_f32` rounds binary32 subnormals correctly;
+  the *behavioural* macro-cell still computes in binary64 and narrows once, so a packed fused
+  multiply-add can differ from a true binary32 FMA in the last bit. This is the same divergence
+  the file has documented since stage 1, and the same reason every exact-pattern check here uses
+  exactly representable operands and passes on both macro-cells.
+- **SEW 8 and 16.** The lane is parameterised for 32 and 64. A third and fourth width would be
+  four packed lanes in a 64-bit granule, which `fpnew` cannot express for integer formats at all;
+  that is a separate decision, not a `+define+`.
+
+`make check` after this work: **493 checks** (sequencer 139, peripherals 31, lane 47, HBLSU 141,
+HOLSU 77, core 35, differential 17, geometry 6), `make sim-fpu` 36 + 49 + 33 against the real
+`fpnew`, lint clean, area/anchors/overlay/generator green.

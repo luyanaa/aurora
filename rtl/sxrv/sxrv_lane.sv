@@ -155,6 +155,8 @@ module sxrv_lane #(
   logic [FPQ-1:0]         fp_q_en;
   logic [FPQ-1:0][EBITS-1:0] fp_q_c;
   logic [FPQ-1:0][EBITS-1:0] fp_q_data;
+  logic [FPQ-1:0][BE_W-1:0] fp_q_be;    // which half of the granule the result belongs to
+  logic [FPQ-1:0]         fp_q_hi;      // 1 = this granule computed both of its SEW-32 elements
   logic [FPQ-1:0][4:0]    fp_q_flags;   // {NV, DZ, OF, UF, NX} of that element's result
   // Three pointers, because results arrive in order but are written when the port allows:
   // wr = next launch slot, ret = next entry waiting for its result, rd = oldest entry not yet
@@ -320,11 +322,16 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   logic        fp_valid, fp_ready, fp_valid_o;
   logic [1:0]  fp_op;
-  // The macro-cell's operands are binary64 by construction (`fmt_i` is tied low), so they
-  // are FP_BITS wide rather than EBITS wide: the *element* width is a parameter of this lane,
-  // the FPU's operand width is a property of the macro-cell until it takes a packed format.
+  // The macro-cell's operands are 64 bits whatever this lane's element width is: a binary64
+  // element, or two packed binary32 ones. `fp_fmt` tells it which, and at SEW 32 the answer is
+  // always "packed" - the granule holds two elements and the cell computes both in the cycle the
+  // lane reads one granule. One packed operation therefore retires two elements.
   logic [FP_BITS-1:0] fp_a, fp_b, fp_c, fp_result;
+  logic [1:0]  fp_fmt;
   logic [4:0]  fp_status;
+
+  localparam logic [BE_W-1:0] BE_FULL = '1;
+  localparam logic [BE_W-1:0] BE_LOW  = {{(BE_W/2){1'b0}}, {(BE_W/2){1'b1}}};
 
   assign fp_op = (op_q == sxrv_pkg::LOP_FSUB) ? 2'b01 :
                  (op_q == sxrv_pkg::LOP_FMUL) ? 2'b10 :
@@ -334,6 +341,9 @@ module sxrv_lane #(
   assign fp_a  = op_vs2;     // a * b + c  ==  vs2 * vs1 + vd
   assign fp_b  = op_vs1;
   assign fp_c  = op_acc;
+  // 0 = binary64, 2 = two packed binary32. The granule is one element wide at SEW 64 and two at
+  // SEW 32, and the cell is asked for everything the granule can hold either way.
+  assign fp_fmt = epg2_q ? 2'd2 : 2'd0;
 
   sxrv_fp_macro u_fp (
       .clk_i    (clk_i),
@@ -342,7 +352,7 @@ module sxrv_lane #(
       .valid_i  (fp_valid),
       .ready_o  (fp_ready),
       .op_i     (fp_op),
-      .fmt_i    (1'b0),     // the Phase 1/2 lane is binary64; binary32 is a Phase 3 widening
+      .fmt_i    (fp_fmt),   // 0 binary64, 2 two packed binary32
       .rm_i     (frm_i),
       .a_i      (fp_a),
       .b_i      (fp_b),
@@ -362,12 +372,12 @@ module sxrv_lane #(
   // start cycle, so this decodes the instruction the lane is being started with instead.
   // Deliberately not qualified by start_i: the VFU has to know this *before* deciding to start
   // the lanes, and a start-qualified signal would close a combinational loop through it.
-  // Two reasons a lane refuses an operation, and both are properties of the cell rather than of
-  // the element: a rounding mode the compiled macro cannot honour, and an FP operation at SEW 32,
-  // which is a packed binary32 op the binary64 cell does not implement. Either way the operation
-  // faults precisely instead of computing something the ISA did not ask for.
+  // One reason left for a lane to refuse an operation: a rounding mode the compiled macro cannot
+  // honour. SEW 32 used to fault here as well, because the cell only did binary64; it now takes a
+  // packed binary32 format, so a SEW-32 FP operation is a legal two-element operation and the
+  // operation faults precisely only when the ISA asks for something the cell really cannot do.
   assign fault_o = sxrv_pkg::sxrv_lane_is_fp(sxrv_pkg::sxrv_lane_decode(instr_i)) &&
-                   ((!sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE)) || sew32_i);
+                   (!sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE));
 
   // -----------------------------------------------------------------------------
   // Element ALU (integer)
@@ -433,8 +443,9 @@ module sxrv_lane #(
     end else if (fp_head_ready) begin
       wr0_elem = fp_q_elem[fp_q_rd];
       wr0_data = fp_q_en[fp_q_rd] ? fp_q_data[fp_q_rd] : fp_q_c[fp_q_rd];
-      // An FP result is a whole binary64 element, so it always fills its granule.
-      wr0_be   = {BE_W{1'b1}};
+      // The strobe was decided when the granule was launched: a binary64 element fills its
+      // granule, and at SEW 32 a granule whose high element is past vl writes only the low half.
+      wr0_be   = fp_q_be[fp_q_rd];
     end else if (all_here && !is_fp_op) begin
       wr0_elem = elem_q;
       wr0_data = el_val;
@@ -519,7 +530,7 @@ module sxrv_lane #(
         hold_valid_d = 1'b0;
         if (hold_en_q) comp_d = comp_q + (epg2_q ? 32'd2 : 32'd1);
       end else if (fp_head_write) begin
-        if (fp_q_en[fp_q_rd]) comp_d = comp_q + 32'd1;
+        if (fp_q_en[fp_q_rd]) comp_d = comp_q + (fp_q_hi[fp_q_rd] ? 32'd2 : 32'd1);
       end else if (all_here && !is_fp_op) begin
         // Two elements retired if the granule carried two computed ones.
         comp_d = comp_q + (dat_lo ? 32'd1 : 32'd0) + (dat_hi ? 32'd1 : 32'd0);
@@ -579,6 +590,8 @@ module sxrv_lane #(
       fp_q_valid   <= '0;
       fp_q_rdy     <= '0;
       fp_q_en      <= '0;
+      fp_q_be      <= '0;
+      fp_q_hi      <= '0;
       fp_q_c       <= '0;
       fp_q_flags   <= '0;
       flags_q      <= '0;
@@ -605,6 +618,8 @@ module sxrv_lane #(
       // The macro-cell is flushed too, so its pending results are discarded with the queue.
       fp_q_valid   <= '0;
       fp_q_rdy     <= '0;
+      fp_q_be      <= '0;
+      fp_q_hi      <= '0;
       fp_q_wr      <= '0;
       fp_q_ret     <= '0;
       fp_q_rd      <= '0;
@@ -644,6 +659,10 @@ module sxrv_lane #(
           fp_q_rdy[fp_q_wr]   <= 1'b0;
           fp_q_elem[fp_q_wr]  <= elem_q;
           fp_q_en[fp_q_wr]    <= dat_en;
+          // A granule writes both halves unless its high element is past vl, in which case the
+          // packed result's upper half is arithmetic on data that must not be written.
+          fp_q_be[fp_q_wr]    <= (epg2_q && !dat_hi) ? BE_LOW : BE_FULL;
+          fp_q_hi[fp_q_wr]    <= epg2_q && dat_hi;
           fp_q_c[fp_q_wr]     <= op_acc;
           fp_q_wr             <= fp_q_wr + 1'b1;
         end

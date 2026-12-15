@@ -179,6 +179,14 @@ module tb_sxrv_lane;
     f64 = $realtobits(value);
   endfunction
 
+  // One binary32 pattern from an exactly representable value. Round-to-nearest-even, so the
+  // expected pattern is the same one the hardware must produce. Deliberately not
+  // $shortrealtobits: this simulator returns the full 64-bit double pattern from it, so any check
+  // written against its low 32 bits passes for the wrong reason.
+  function automatic logic [31:0] f32(input real value);
+    f32 = sxrv_pkg::sxrv_real_to_f32(value);
+  endfunction
+
   function automatic logic [63:0] pat(input int unsigned i);
     pat = 64'h1000_0000_0000_0000 + 64'(i) * 64'd3;
   endfunction
@@ -530,26 +538,60 @@ module tb_sxrv_lane;
       sew32 = 1'b0;
     end
 
-    // ------------------------------------- L19 an FP operation at SEW 32 faults
+    // ---------------------------------- L19 packed binary32, and it no longer faults
+    //
+    // This replaces the earlier contract, which was that a SEW-32 FP operation faults because the
+    // macro-cell is binary64 only. The cell now takes a packed format, so a SEW-32 FP operation is
+    // a legal two-element operation: two independent binary32 results come out of one granule, one
+    // per half. The operands here are exactly representable, so the expected patterns do not depend
+    // on which macro-cell is compiled in and the check is unconditional.
     begin
+      logic [63:0] got;
       sew32 = 1'b1;
-      @(negedge clk);
-      start   = 1'b1;
-      instr   = enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B);
-      pr_src1 = R_A[sxrv_pkg::PR_BITS-1:0];
-      pr_src2 = R_B[sxrv_pkg::PR_BITS-1:0];
-      pr_dst  = R_C[sxrv_pkg::PR_BITS-1:0];
-      pr_acc  = R_C[sxrv_pkg::PR_BITS-1:0];
-      elems   = 4;
-      #1;
-      check("L19 FP at SEW 32 faults: the cell is binary64, packed binary32 is not modelled",
-            lane_fault);
-      @(negedge clk);
-      start = 1'b0;
+      fill(R_A, 0, {32'h40200000, 32'h3FC00000});   // high 2.5, low 1.5
+      fill(R_B, 0, {32'h3F000000, 32'h3E800000});   // high 0.5, low 0.25
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 2);
+      check("L19 packed SEW-32 vfadd does not fault", !lane_fault);
+      drain_read(R_C, 0, got);
+      $display("  L19 got = %h", got);
+      check("L19 low element is 1.5 + 0.25 = 1.75", got[31:0] === 32'h3FE0_0000);
+      check("L19 high element is 2.5 + 0.5 = 3.0", got[63:32] === 32'h4040_0000);
       sew32 = 1'b0;
-      #1;
-      check("L19 the same operation at SEW 64 does not fault", !lane_fault);
-      while (!done) @(negedge clk);
+    end
+
+    // --------------------------------------- L20 packed FP32 throughput (two per granule)
+    //
+    // The same shape as L14, but at SEW 32: 64 elements live in 32 granules, so one packed
+    // operation per cycle retires two elements and the operation costs half a cycle per element.
+    // The bound below is what tells a packed datapath from an unpacked one: a lane that computes
+    // one binary32 element per cycle would need at least 64 cycles and fails it.
+    begin
+      logic [63:0] got;
+      logic [31:0] comp0;
+      for (int unsigned i = 0; i < ELEMS; i++) begin
+        fill(R_A, i, {f32(1.0 + 0.5 * i), f32(1.0 + 0.5 * i)});
+        fill(R_B, i, {f32(2.0), f32(2.0)});
+        fill(R_C, i, {f32(0.25 * i), f32(0.25 * i)});
+      end
+      comp0 = perf_compute;
+      sew32 = 1'b1;
+      run(enc(sxrv_pkg::F6_VFMA, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 2*ELEMS);
+      check("L20 a 64-element packed FP32 FMA costs half a cycle per element",
+            last_cycles <= (ELEMS + 8));
+      check("L20 both halves of every granule were computed",
+            (perf_compute - comp0) == 32'(2*ELEMS));
+      drain_read(R_C, 31, got);
+      // Element 63 is the high half of granule 31: a = 1.0 + 0.5*31, b = 2.0, c = 0.25*31.
+      check("L20 last granule low element is a*b+c",
+            got[31:0] === f32((1.0 + 0.5 * 31.0) * 2.0 + 0.25 * 31.0));
+      check("L20 last granule high element is a*b+c",
+            got[63:32] === f32((1.0 + 0.5 * 31.0) * 2.0 + 0.25 * 31.0));
+      drain_read(R_C, 0, got);
+      check("L20 first granule is a*b+c", got[31:0] === f32(2.0) && got[63:32] === f32(2.0));
+      $display("  L20 %0d-element packed FP32 FMA: %0d cycles, %0d.%02d per element",
+               2*ELEMS, last_cycles, last_cycles / (2*ELEMS),
+               ((last_cycles * 100) / (2*ELEMS)) % 100);
+      sew32 = 1'b0;
     end
 
     // ---------------------------------------------------------------- L13 flush

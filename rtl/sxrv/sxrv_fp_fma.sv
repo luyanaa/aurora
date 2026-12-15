@@ -40,6 +40,11 @@
 //   1 : FP32, the value is in the low 32 bits of a_i/b_i/c_i.  The upper 32 bits
 //       are forced to all ones (RISC-V NaN-boxing) so that fpnew's NaN-box check
 //       does not classify the operand as a NaN.
+//   2 : two packed binary32, one per half.  fpnew is elaborated with vectors
+//       enabled, so a 64-bit datapath holds two binary32 lanes; the operation is
+//       issued with vectorial_op_i high, which also *disables* the NaN-box check
+//       (fpnew_top forces is_boxed when vectorial), so the halves go in verbatim.
+//       One such operation retires two elements of a SEW-32 vector.
 //
 // status_o is the fpnew status vector, {NV, DZ, OF, UF, NX} (status_o[0] = NX,
 // status_o[4] = NV).  Rounding is hard-wired to round-to-nearest-even.
@@ -56,7 +61,7 @@ module sxrv_fp_fma #(
     input  logic                valid_i,
     output logic                ready_o,
     input  logic [1:0]          op_i,       // 00 add, 01 sub, 10 mul, 11 fused multiply-add
-    input  logic                fmt_i,      // 0 = FP64 (a,b,c are doubles), 1 = FP32 in the low 32 bits
+    input  logic [1:0]          fmt_i,      // 0 FP64, 1 one FP32 (low half), 2 two packed FP32
     input  logic [2:0]          rm_i,       // RISC-V frm: 000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM
     input  logic [63:0]         a_i,
     input  logic [63:0]         b_i,
@@ -73,7 +78,7 @@ module sxrv_fp_fma #(
   // ---------------------------------------------------------------------------
   localparam fpnew_pkg::fpu_features_t FPU_FEATURES = '{
       Width:         int'(WIDTH), // 64: FP64 needs the full lane width
-      EnableVectors: 1'b0,       // scalar only, no vectorial/SIMD operations
+      EnableVectors: 1'b1,       // two binary32 lanes per 64-bit word, see fmt_i = 2
       EnableNanBox:  1'b1,       // RISC-V NaN-boxing check (handled below)
       FpFmtMask:     5'b11000,   // FP32 and FP64 only (index 0 = FP32, 1 = FP64)
       IntFmtMask:    4'b0000     // no integer formats: CONV is disabled
@@ -106,8 +111,23 @@ module sxrv_fp_fma #(
   //              first addend and operands[2] the second one; op_mod inverts operands[2].
   //   MUL      : operands[0] * operands[1]; the addend is internally forced to +-0.
   //   FMADD    : operands[0] * operands[1] + operands[2].
+  // Elements per 64-bit word: one binary64, or two binary32 once vectors are enabled. fpnew
+  // derives the same number itself (`max_num_lanes = Width / min_fp_width`), and it sizes
+  // simd_mask_i from it, so the two must agree or the port width is wrong.
+  localparam int unsigned NUM_LANES = WIDTH / 32;
+
+  // fmt_i = 2 means "two packed binary32": a vectorial operation, no NaN-boxing.
+  logic is_vectorial;
+  assign is_vectorial = (fmt_i == 2'd2);
+
   function automatic logic [WIDTH-1:0] nan_box(input logic [63:0] value, input logic is_fp32);
     nan_box = is_fp32 ? {32'hFFFF_FFFF, value[31:0]} : value;
+  endfunction
+
+  // Packed operands are passed through untouched: both halves are live elements, and fpnew
+  // skips the NaN-box check entirely when the operation is vectorial.
+  function automatic logic [WIDTH-1:0] opnd(input logic [63:0] value, input logic is_fp32);
+    opnd = (is_vectorial || !is_fp32) ? value : nan_box(value, is_fp32);
   endfunction
 
   localparam logic [63:0] ZERO64 = '0;
@@ -134,26 +154,28 @@ module sxrv_fp_fma #(
   always_comb begin : op_translate
     fpu_op      = fpnew_pkg::ADD;
     fpu_op_mod  = 1'b0;
-    fpu_fmt     = fmt_i ? fpnew_pkg::FP32 : fpnew_pkg::FP64;
+    // fpnew's ADDMUL selects the arithmetic from src_fmt + vectorial_op: FP32 with vectors
+    // enabled is a two-lane packed operation, FP32 without is the scalar NaN-boxed one.
+    fpu_fmt     = (fmt_i == 2'd0) ? fpnew_pkg::FP64 : fpnew_pkg::FP32;
     fpu_operands = '{default: '0};
 
     unique case (op_i)
       2'b00: begin  // a + b : first addend in operands[1], second in operands[2]
         fpu_op      = fpnew_pkg::ADD;
-        fpu_operands = {nan_box(b_i, fmt_i), nan_box(a_i, fmt_i), nan_box(a_i, fmt_i)};
+        fpu_operands = {opnd(b_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0)};
       end
       2'b01: begin  // a - b : ADD with the addend sign inverted (fpnew's SUB encoding)
         fpu_op      = fpnew_pkg::ADD;
         fpu_op_mod  = 1'b1;
-        fpu_operands = {nan_box(b_i, fmt_i), nan_box(a_i, fmt_i), nan_box(a_i, fmt_i)};
+        fpu_operands = {opnd(b_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0)};
       end
       2'b10: begin  // a * b : addend unused, tied to a boxed zero
         fpu_op      = fpnew_pkg::MUL;
-        fpu_operands = {nan_box(ZERO64, fmt_i), nan_box(b_i, fmt_i), nan_box(a_i, fmt_i)};
+        fpu_operands = {opnd(ZERO64, fmt_i != 2'd0), opnd(b_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0)};
       end
       default: begin  // 2'b11: a * b + c
         fpu_op      = fpnew_pkg::FMADD;
-        fpu_operands = {nan_box(c_i, fmt_i), nan_box(b_i, fmt_i), nan_box(a_i, fmt_i)};
+        fpu_operands = {opnd(c_i, fmt_i != 2'd0), opnd(b_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0)};
       end
     endcase
   end
@@ -187,9 +209,9 @@ module sxrv_fp_fma #(
       .src_fmt_i     (fpu_fmt),
       .dst_fmt_i     (fpu_fmt),
       .int_fmt_i     (fpnew_pkg::INT64),  // unused: the CONV group is disabled
-      .vectorial_op_i(1'b0),
+      .vectorial_op_i(is_vectorial),
       .tag_i         (1'b0),
-      .simd_mask_i   (1'b1),              // single lane
+      .simd_mask_i   ({NUM_LANES{1'b1}}), // every lane active, masking is the lane's job
       .in_valid_i    (fpu_in_valid),
       .in_ready_o    (fpu_in_ready),
       .flush_i       (flush_i),
@@ -313,6 +335,7 @@ endmodule
 //
 //   * add/sub/mul are single-rounded IEEE-754 binary64 operations (that part is
 //     exact by construction: `real` is binary64);
+//   * packed FP32 (fmt_i = 2) is two such double-rounded binary32 operations;
 //   * FP32 (fmt_i = 1) is computed in binary64 and then rounded to binary32,
 //     i.e. it is *double rounded*.  For every vector in verif/tb_sxrv_fp_fma.sv
 //     that is provably identical to a true binary32 operation, but binary32 FMA
@@ -336,7 +359,7 @@ module sxrv_fp_fma_behav #(
     input  logic                valid_i,
     output logic                ready_o,
     input  logic [1:0]          op_i,       // 00 add, 01 sub, 10 mul, 11 fused multiply-add
-    input  logic                fmt_i,      // 0 = FP64 (a,b,c are doubles), 1 = FP32 in the low 32 bits
+    input  logic [1:0]          fmt_i,      // 0 FP64, 1 one FP32 (low half), 2 two packed FP32
     input  logic [2:0]          rm_i,       // RISC-V frm: 000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM
     input  logic [63:0]         a_i,
     input  logic [63:0]         b_i,
@@ -354,110 +377,16 @@ module sxrv_fp_fma_behav #(
   end
 
   // ---------------------------------------------------------------------------
-  // binary32 <-> binary64 bit-level conversion helpers.
-  // (Verilator 5.032 has no usable shortreal support, hence the explicit code.)
-  // ---------------------------------------------------------------------------
-  // binary32 -> binary64: always exact.
-  function automatic real f32_to_real(input logic [31:0] f);
-    logic        sign;
-    logic [7:0]  exp32;
-    logic [22:0] man32;
-    logic [63:0] d;
-    logic [63:0] shifted;
-    int          msb;
-
-    sign  = f[31];
-    exp32 = f[30:23];
-    man32 = f[22:0];
-
-    if (exp32 == 8'hFF) begin
-      // infinity (man == 0) or NaN -- the payload keeps its bit position (<<29),
-      // so a signalling NaN stays signalling.
-      d = {sign, 11'h7FF, man32, 29'h0};
-    end else if (exp32 == 8'h0) begin
-      if (man32 == 0) begin
-        d = {sign, 63'h0};  // +-0
-      end else begin
-        // subnormal: value = 1.frac * 2^(msb-149)
-        msb = 0;
-        for (int i = 0; i < 23; i++) if (man32[i]) msb = i;
-        shifted = {41'h0, man32} << (52 - msb);
-        d = {sign, (11'(msb) + 11'd874), shifted[51:0]};
-      end
-    end else begin
-      d = {sign, ({3'b0, exp32} + 11'd896), man32, 29'h0};
-    end
-    return $bitstoreal(d);
-  endfunction
-
-  // binary64 -> binary32 with round-to-nearest-even (no flags modelled).
-  function automatic logic [31:0] real_to_f32(input real r);
-    logic [63:0] b;
-    logic        sign;
-    logic [10:0] exp64;
-    logic [51:0] man64;
-    logic [63:0] sig;       // 53-bit significand, right-aligned in a 64-bit holder
-    logic [63:0] quot;      // significand in units of the result LSB
-    logic [63:0] rem_mask;
-    logic        round_bit;
-    logic        sticky;
-    int          ex;
-    int          res_ex;    // exponent of the result (clamped to the subnormal range)
-    int          sh;        // number of significand bits to drop
-
-    b     = $realtobits(r);
-    sign  = b[63];
-    exp64 = b[62:52];
-    man64 = b[51:0];
-
-    if (exp64 == 11'h7FF) begin
-      // infinity or NaN -> infinity / canonical binary32 quiet NaN (0x7FC00000)
-      return {sign, 8'hFF, (man64 == 52'h0) ? 23'h0 : 23'h400000};
-    end
-    if (exp64 == 11'h0) begin
-      // +-0, or a binary64 subnormal which is far below the binary32 range
-      return {sign, 31'h0};
-    end
-
-    ex     = int'(exp64) - 1023;
-    res_ex = (ex >= -126) ? ex : -126;
-    sig    = {11'h0, 1'b1, man64};
-
-    // Drop 29 bits in the normal range; drop more when the result must be encoded
-    // as a binary32 subnormal (implicit bit moves below the subnormal LSB).
-    sh = 29 + (((ex >= -126)) ? 0 : (-126 - ex));
-    if (sh > 52) return {sign, 31'h0};  // at most half of the smallest subnormal
-
-    quot      = sig >> sh;
-    round_bit = sig[sh-1];
-    rem_mask  = (64'h1 << (sh - 1)) - 64'h1;
-    sticky    = ((sig & rem_mask) != 64'h0);
-    // Round to nearest, ties to even.
-    if (round_bit && (sticky || quot[0])) quot = quot + 64'h1;
-
-    if (quot[24]) begin       // significand carried out of the 24-bit format
-      quot = quot >> 1;
-      res_ex = res_ex + 1;
-    end
-
-    if (quot[23]) begin       // normal result (implicit bit present)
-      if (res_ex > 127) return {sign, 8'hFF, 23'h0};  // overflow to infinity
-      return {sign, 8'(res_ex + 127), quot[22:0]};
-    end
-    // subnormal result: biased exponent 0, fraction in units of 2^-149
-    return {sign, 8'h0, quot[22:0]};
-  endfunction
-
-  // ---------------------------------------------------------------------------
   // Operand decode and arithmetic
   // ---------------------------------------------------------------------------
   function automatic logic [63:0] eval_op(input logic [1:0] op, input logic is_fp32,
                                           input logic [63:0] a, input logic [63:0] b,
                                           input logic [63:0] c);
+    // is_fp32 selects binary32 arithmetic for a single element carried in the low half.
     real ra, rb, rc, ry;
-    ra = is_fp32 ? f32_to_real(a[31:0]) : $bitstoreal(a);
-    rb = is_fp32 ? f32_to_real(b[31:0]) : $bitstoreal(b);
-    rc = is_fp32 ? f32_to_real(c[31:0]) : $bitstoreal(c);
+    ra = is_fp32 ? sxrv_pkg::sxrv_f32_to_real(a[31:0]) : $bitstoreal(a);
+    rb = is_fp32 ? sxrv_pkg::sxrv_f32_to_real(b[31:0]) : $bitstoreal(b);
+    rc = is_fp32 ? sxrv_pkg::sxrv_f32_to_real(c[31:0]) : $bitstoreal(c);
 
     unique case (op)
       2'b00:   ry = ra + rb;
@@ -466,8 +395,24 @@ module sxrv_fp_fma_behav #(
       default: ry = (ra * rb) + rc;  // NOT fused: multiply and add are rounded separately
     endcase
 
-    if (is_fp32) return {32'hFFFF_FFFF, real_to_f32(ry)};
+    if (is_fp32) return {32'hFFFF_FFFF, sxrv_pkg::sxrv_real_to_f32(ry)};
     return $realtobits(ry);
+  endfunction
+
+  // Packed binary32: two independent binary32 operations, one per half, no NaN-boxing.
+  function automatic logic [63:0] eval_packed(input logic [1:0] op,
+                                              input logic [63:0] a, input logic [63:0] b,
+                                              input logic [63:0] c);
+    logic [63:0] lo, hi;
+    lo = eval_op(op, 1'b1, a,                  b,                  c);
+    hi = eval_op(op, 1'b1, {32'h0, a[63:32]}, {32'h0, b[63:32]}, {32'h0, c[63:32]});
+    return {hi[31:0], lo[31:0]};
+  endfunction
+
+  function automatic logic [63:0] eval_any(input logic [1:0] op, input logic [1:0] fmt,
+                                           input logic [63:0] a, input logic [63:0] b,
+                                           input logic [63:0] c);
+    return (fmt == 2'd2) ? eval_packed(op, a, b, c) : eval_op(op, fmt != 2'd0, a, b, c);
   endfunction
 
   logic              out_valid_q;
@@ -486,7 +431,7 @@ module sxrv_fp_fma_behav #(
       out_valid_q <= 1'b0;
     end else if (valid_i && ready_o) begin
       out_valid_q <= 1'b1;
-      result_q    <= eval_op(op_i, fmt_i, a_i, b_i, c_i);
+      result_q    <= eval_any(op_i, fmt_i, a_i, b_i, c_i);
     end else if (out_valid_q && ready_i) begin
       out_valid_q <= 1'b0;
     end

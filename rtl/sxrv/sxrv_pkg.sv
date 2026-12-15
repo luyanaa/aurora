@@ -988,6 +988,109 @@ package sxrv_pkg;
     end
   endfunction
 
+  // ---------------------------------------------------------------------------
+  // binary32 <-> binary64 bit-level conversions for the behavioural FP model.
+  //
+  // They live in the package because two modules need them - the macro-cell's `real` arithmetic
+  // and the FP reference module - and two copies of a bit-level conversion drift apart silently.
+  // Deliberately hand-written: this simulator's shortreal support is not usable ($shortrealtobits
+  // hands back a 64-bit double pattern), so the conversion cannot be a cast.
+  //
+  // The widening is exact for every binary32 value including subnormals; the narrowing rounds to
+  // nearest-even and models no exception flags.
+  // ---------------------------------------------------------------------------
+  // binary32 -> binary64: always exact.
+  function automatic real sxrv_f32_to_real(input logic [31:0] f);
+    logic        sign;
+    logic [7:0]  exp32;
+    logic [22:0] man32;
+    logic [63:0] d;
+    logic [63:0] shifted;
+    int          msb;
+
+    sign  = f[31];
+    exp32 = f[30:23];
+    man32 = f[22:0];
+
+    if (exp32 == 8'hFF) begin
+      // infinity (man == 0) or NaN -- the payload keeps its bit position (<<29),
+      // so a signalling NaN stays signalling.
+      d = {sign, 11'h7FF, man32, 29'h0};
+    end else if (exp32 == 8'h0) begin
+      if (man32 == 0) begin
+        d = {sign, 63'h0};  // +-0
+      end else begin
+        // subnormal: value = 1.frac * 2^(msb-149)
+        msb = 0;
+        for (int i = 0; i < 23; i++) if (man32[i]) msb = i;
+        shifted = {41'h0, man32} << (52 - msb);
+        d = {sign, (11'(msb) + 11'd874), shifted[51:0]};
+      end
+    end else begin
+      d = {sign, ({3'b0, exp32} + 11'd896), man32, 29'h0};
+    end
+    return $bitstoreal(d);
+  endfunction
+
+  // binary64 -> binary32 with round-to-nearest-even (no flags modelled).
+  function automatic logic [31:0] sxrv_real_to_f32(input real r);
+    logic [63:0] b;
+    logic        sign;
+    logic [10:0] exp64;
+    logic [51:0] man64;
+    logic [63:0] sig;       // 53-bit significand, right-aligned in a 64-bit holder
+    logic [63:0] quot;      // significand in units of the result LSB
+    logic [63:0] rem_mask;
+    logic        round_bit;
+    logic        sticky;
+    int          ex;
+    int          res_ex;    // exponent of the result (clamped to the subnormal range)
+    int          sh;        // number of significand bits to drop
+
+    b     = $realtobits(r);
+    sign  = b[63];
+    exp64 = b[62:52];
+    man64 = b[51:0];
+
+    if (exp64 == 11'h7FF) begin
+      // infinity or NaN -> infinity / canonical binary32 quiet NaN (0x7FC00000)
+      return {sign, 8'hFF, (man64 == 52'h0) ? 23'h0 : 23'h400000};
+    end
+    if (exp64 == 11'h0) begin
+      // +-0, or a binary64 subnormal which is far below the binary32 range
+      return {sign, 31'h0};
+    end
+
+    ex     = int'(exp64) - 1023;
+    res_ex = (ex >= -126) ? ex : -126;
+    sig    = {11'h0, 1'b1, man64};
+
+    // Drop 29 bits in the normal range; drop more when the result must be encoded
+    // as a binary32 subnormal (implicit bit moves below the subnormal LSB).
+    sh = 29 + (((ex >= -126)) ? 0 : (-126 - ex));
+    if (sh > 52) return {sign, 31'h0};  // at most half of the smallest subnormal
+
+    quot      = sig >> sh;
+    round_bit = sig[sh-1];
+    rem_mask  = (64'h1 << (sh - 1)) - 64'h1;
+    sticky    = ((sig & rem_mask) != 64'h0);
+    // Round to nearest, ties to even.
+    if (round_bit && (sticky || quot[0])) quot = quot + 64'h1;
+
+    if (quot[24]) begin       // significand carried out of the 24-bit format
+      quot = quot >> 1;
+      res_ex = res_ex + 1;
+    end
+
+    if (quot[23]) begin       // normal result (implicit bit present)
+      if (res_ex > 127) return {sign, 8'hFF, 23'h0};  // overflow to infinity
+      return {sign, 8'(res_ex + 127), quot[22:0]};
+    end
+    // subnormal result: biased exponent 0, fraction in units of 2^-149
+    return {sign, 8'h0, quot[22:0]};
+  endfunction
+
+
 endpackage
 
 `endif

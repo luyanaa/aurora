@@ -30,7 +30,10 @@ module sxrv_fp_macro #(
     input  logic        valid_i,
     output logic        ready_o,
     input  logic [1:0]  op_i,      // 00 add, 01 sub, 10 mul, 11 fused multiply-add
-    input  logic        fmt_i,     // 0 = binary64, 1 = binary32 in the low 32 bits
+    // 0 = binary64, 1 = one binary32 in the low half, 2 = two binary32, one per half. The third
+    // case is what a SEW-32 lane needs: a 64-bit granule carries two elements and the cell is
+    // asked for both at once, which is the whole point of a packed format.
+    input  logic [1:0]  fmt_i,
     input  logic [2:0]  rm_i,      // RISC-V frm; only the cvfpu path can honour it
     input  logic [63:0] a_i,
     input  logic [63:0] b_i,
@@ -73,18 +76,25 @@ module sxrv_fp_macro #(
   // Host double precision. binary32 inputs are widened exactly (every binary32 is a binary64),
   // computed in binary64 and narrowed on the way out, which reproduces the binary32 result of
   // add/sub/mul for finite values but not the flag semantics.
-  function automatic real to_real(input logic fmt, input logic [63:0] bits);
-    if (fmt) return $bitstoreal({32'h0, bits[31:0]});
-    else     return $bitstoreal(bits);
+  // A binary32 pattern is not a truncation of the binary64 pattern of the same value, so the
+  // conversion is decoded bit by bit (sxrv_pkg::sxrv_f32_to_real / sxrv_real_to_f32). Getting this
+  // wrong is silent: a shifting shortcut turns every binary32 operand into a denormal double near
+  // 1e-315 and every result into zero, and a test that only checks "the operation finished" passes
+  // anyway. That is why the packed tests compare exact patterns.
+  function automatic real to_real(input logic [1:0] fmt, input logic [63:0] bits);
+    if (fmt == 2'd0) return $bitstoreal(bits);
+    else             return sxrv_pkg::sxrv_f32_to_real(bits[31:0]);
   endfunction
 
-  function automatic logic [63:0] from_real(input logic fmt, input real value);
-    if (fmt) return {32'h0, $realtobits(value)[31:0]};
-    else     return $realtobits(value);
+  function automatic logic [63:0] from_real(input logic [1:0] fmt, input real value);
+    if (fmt != 2'd0) return {32'h0, sxrv_pkg::sxrv_real_to_f32(value)};
+    else             return $realtobits(value);
   endfunction
 
+  // One binary32 element, in the low half of the word. `fmt` says nothing here: the packer below
+  // decides, and this function always computes one element.
   function automatic logic [63:0] compute(input logic [1:0] op,
-                                          input logic fmt,
+                                          input logic [1:0] fmt,
                                           input logic [63:0] a,
                                           input logic [63:0] b,
                                           input logic [63:0] c);
@@ -95,6 +105,30 @@ module sxrv_fp_macro #(
       default: compute = from_real(fmt,
                                    to_real(fmt, a) * to_real(fmt, b) + to_real(fmt, c));
     endcase
+  endfunction
+
+  // Packed binary32: the two halves are independent binary32 operations, each computed in the
+  // host's double and rounded once to binary32. Same caveat as the scalar FP32 path, and the same
+  // reason this is a *model*: a binary32 add computed in double and rounded once is the same
+  // function as a binary32 add, but a fused multiply-add computed in double and rounded once is
+  // not the same function as a binary32 FMA. The correctly rounded path is cvfpu.
+  function automatic logic [63:0] compute_packed(input logic [1:0] op,
+                                                 input logic [63:0] a,
+                                                 input logic [63:0] b,
+                                                 input logic [63:0] c);
+    logic [63:0] lo, hi;
+    lo = compute(op, 2'd1, a,                  b,                  c);
+    hi = compute(op, 2'd1, {32'h0, a[63:32]}, {32'h0, b[63:32]}, {32'h0, c[63:32]});
+    return {hi[31:0], lo[31:0]};
+  endfunction
+
+  // What the cell actually evaluates: format 2 is two elements, everything else is one.
+  function automatic logic [63:0] eval(input logic [1:0] op,
+                                       input logic [1:0] fmt,
+                                       input logic [63:0] a,
+                                       input logic [63:0] b,
+                                       input logic [63:0] c);
+    return (fmt == 2'd2) ? compute_packed(op, a, b, c) : compute(op, fmt, a, b, c);
   endfunction
 
   // Always ready: the pipe accepts an operation every cycle. The lane protects itself with a
@@ -115,7 +149,7 @@ module sxrv_fp_macro #(
       vld_q <= '0;
     end else begin
       vld_q           <= {vld_q[LATENCY-2:0], valid_i};
-      res_q[0]        <= compute(op_i, fmt_i, a_i, b_i, c_i);
+      res_q[0]        <= eval(op_i, fmt_i, a_i, b_i, c_i);
       for (int unsigned k = 1; k < LATENCY; k++) res_q[k] <= res_q[k-1];
     end
   end
