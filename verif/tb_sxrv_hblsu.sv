@@ -88,7 +88,69 @@ module tb_hblsu_env #(
   logic [7:0]              arlen, awlen;
   logic [2:0]              arsize, awsize;
   logic [1:0]              arburst, awburst, rresp, bresp;
-  logic                    arvalid, arready, rvalid, rready, rlast;
+  // ARREADY as the memory model drives it, and a mask the test can apply on top: a burst address
+  // that waits on the bus is the only way to see whether the unit holds its AR payload stable, and
+  // the memory model alone rarely stalls at the moment that matters.
+  logic                    arvalid, ram_arvalid, ram_arready, arready, rvalid, rready, rlast;
+  logic                    ar_hold;
+  int unsigned             ar_hold_period;   // 0 = never stall
+  int unsigned             ar_hold_cycles;   // ... deassert for this many cycles of each period
+  int unsigned             ar_hold_cnt;
+  // The mask is a slave that is not ready, so it has to withhold the address from the memory model as
+  // well as the ready from the master. Masking the ready alone lies to one side or the other: the
+  // model would latch a burst the unit believes was never taken, stream its beats into a lane with no
+  // run announced, and wait forever for an RREADY that cannot come. A real slave cannot accept an
+  // address it reported ARREADY low for, and neither may this one.
+  assign arready     = ram_arready && !ar_hold;
+  assign ram_arvalid = arvalid && arready;
+
+  // Payload stability, watched on every transfer rather than only where a test remembers to look:
+  // once ARVALID waits on ARREADY the id, address and length cannot change until the handshake.
+  logic                    ar_wait_q;
+  logic [AXI_ID_W-1:0]     ar_wait_id;
+  logic [31:0]             ar_wait_addr;
+  logic [7:0]              ar_wait_len;
+  int unsigned             ar_payload_moves;
+  int unsigned             ar_stall_cycles;   // cycles the address channel actually waited
+  logic                    ar_moves_clr;      // one driver per register: the test clears by pulse
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ar_wait_q           <= 1'b0;
+      ar_wait_id          <= '0;
+      ar_wait_addr        <= '0;
+      ar_wait_len         <= '0;
+      ar_payload_moves    <= 0;
+      ar_stall_cycles     <= 0;
+    end else if (ar_moves_clr) begin
+      ar_payload_moves <= 0;
+      ar_stall_cycles     <= 0;
+    end else if (arvalid && !arready) begin
+      ar_stall_cycles <= ar_stall_cycles + 1;
+      if (ar_wait_q && ((arid !== ar_wait_id) || (araddr !== ar_wait_addr) ||
+                        (arlen !== ar_wait_len)))
+        ar_payload_moves <= ar_payload_moves + 1;
+      ar_wait_q    <= 1'b1;
+      ar_wait_id   <= arid;
+      ar_wait_addr <= araddr;
+      ar_wait_len  <= arlen;
+    end else begin
+      ar_wait_q <= 1'b0;
+    end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ar_hold_cnt <= 0;
+      ar_hold     <= 1'b0;
+    end else if (ar_hold_period == 0) begin
+      ar_hold_cnt <= 0;
+      ar_hold     <= 1'b0;
+    end else begin
+      ar_hold_cnt <= (ar_hold_cnt == ar_hold_period - 1) ? 0 : ar_hold_cnt + 1;
+      ar_hold     <= (ar_hold_cnt >= (ar_hold_period - ar_hold_cycles));
+    end
+  end
+
   logic [AXI_DATA_W-1:0]   rdata;
   logic                    awvalid, awready, wvalid, wready, wlast, bvalid, bready;
   logic [AXI_DATA_W-1:0]   wdata;
@@ -168,8 +230,8 @@ module tb_hblsu_env #(
       .arlen_i  (arlen),
       .arsize_i (arsize),
       .arburst_i(arburst),
-      .arvalid_i(arvalid),
-      .arready_o(arready),
+      .arvalid_i(ram_arvalid),
+      .arready_o(ram_arready),
       .rid_o    (rid),
       .rdata_o  (rdata),
       .rresp_o  (rresp),
@@ -612,8 +674,23 @@ module tb_hblsu_env #(
       end
       @(negedge clk_i);
     end
-    if (!ok && (n == DONE_BUDGET)) $display("FAIL [lat%0d] no completion within budget",
-                                            LATENCY);
+    if (!ok && (n == DONE_BUDGET)) begin
+      $display("FAIL [lat%0d] no completion within budget", LATENCY);
+      $display("  STUCK busy=%0d ld=%0d st=%0d mk=%0d lock=%0d arv=%0d arr=%0d rd_out=%0d",
+               i_dut.busy_q, i_dut.ld_active_q, i_dut.st_active_q, i_dut.mk_active_q,
+               i_dut.ar_lock_q, i_dut.axi_arvalid_o, i_dut.axi_arready_i, i_dut.rd_out);
+      $display("  STUCK runvld=%b run=%b scan=%0d,%0d,%0d,%0d nb=%0d,%0d,%0d,%0d",
+               i_dut.ld_run_vld, i_dut.run_vld, i_dut.ld_scan[0], i_dut.ld_scan[1],
+               i_dut.ld_scan[2], i_dut.ld_scan[3], i_dut.ld_run_nb[0], i_dut.ld_run_nb[1],
+               i_dut.ld_run_nb[2], i_dut.ld_run_nb[3]);
+      $display("  STUCK rx=%0d,%0d,%0d,%0d dr=%0d,%0d,%0d,%0d sub=%0d,%0d,%0d,%0d",
+               i_dut.ld_rx_num[0], i_dut.ld_rx_num[1], i_dut.ld_rx_num[2], i_dut.ld_rx_num[3],
+               i_dut.ld_dr_num[0], i_dut.ld_dr_num[1], i_dut.ld_dr_num[2], i_dut.ld_dr_num[3],
+               i_dut.ld_sub[0], i_dut.ld_sub[1], i_dut.ld_sub[2], i_dut.ld_sub[3]);
+      $display("  STUCK cp_vld=%b wrhalf0=%b fill_en=%b fill_rdy=%b opn=%0d,%0d,%0d,%0d",
+               i_dut.cp_vld, i_dut.wr_half[0], i_dut.fill_en_o, i_dut.fill_ready_i,
+               i_dut.op_n_q[0], i_dut.op_n_q[1], i_dut.op_n_q[2], i_dut.op_n_q[3]);
+    end
   endtask
 
   // One operation end to end: drive, accept, complete, then prove the unit stays quiet
@@ -1318,6 +1395,51 @@ module tb_hblsu_env #(
   endtask
 
   // ---------------------------------------------------------------------------
+  // AR backpressure: a burst address that waits must not change under the master
+  //
+  // Before the run scan, a lane issued exactly one AXI burst per operation, so the set of lanes
+  // waiting for the AR channel could not change while an address was on the bus: `ld_ar_done` was
+  // set by the handshake and by nothing else. With runs, a lane *re-enters* the arbitration when its
+  // previous run has drained, so a combinational arbiter can pick a different lane while ARVALID is
+  // high and ARREADY is low - which changes ARADDR/ARLEN under a pending burst. AXI forbids that,
+  // and it is invisible unless something holds ARREADY low for a cycle.
+  //
+  // This test holds ARREADY low for two cycles of every five and runs a masked load whose lanes
+  // each announce four runs (every other granule selected). The unit's own protocol check compares
+  // the presented address and length against what was presented on the first cycle of the wait.
+  // ---------------------------------------------------------------------------
+  task automatic ar_backpressure_test();
+    bit ok;
+    int unsigned bad;
+    int unsigned i;
+
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'h6B);
+    fill_vreg(VREG_B, 64'h5555_0000_0000_0000, 64'd3);
+    mask_alternate(VL_ELEMS);
+    clear_hits();
+    ar_moves_clr = 1'b1;
+    @(negedge clk_i);
+    ar_moves_clr = 1'b0;
+    ar_hold_period = 5;
+    ar_hold_cycles = 2;
+    run_op(1'b0, 64'(MASK_BASE), VREG_B, 45, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
+    ar_hold_period = 0;
+    ar_hold_cycles = 0;
+    check("AR backpressure: a masked load with stalls on the address channel completes", ok);
+    check("AR backpressure: the address payload holds while ARREADY is low", ar_payload_moves == 0);
+    check("AR backpressure: the address channel really waited", ar_stall_cycles > 0);
+    $display("  NOTE [lat%0d] AR backpressure: %0d cycles waiting on ARREADY, %0d payload moves",
+             LATENCY, ar_stall_cycles, ar_payload_moves);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned g = 0; g < ELEMS; g++)
+        if (vrf_mem[l][VREG_B][g] !== (((l * ELEMS + g) % 2 == 0) ? 64'h6B6B_6B6B_6B6B_6B6B
+                                                                 : 64'hFFFF_FFFF_FFFF_FFFF))
+          bad = bad + 1;
+    check("AR backpressure: the data is the same as without the stalls", bad == 0);
+  endtask
+
+  // ---------------------------------------------------------------------------
   // Masked load: memory is touched only for the elements v0 sets, and what it does not fill is ones
   //
   // Three things have to hold at once, and the first version of this test only checked the second:
@@ -1742,6 +1864,7 @@ module tb_sxrv_hblsu;
     i_env4.tail_copy_test();
     i_env4.masked_store_test();
     i_env4.masked_load_test();
+    i_env4.ar_backpressure_test();
     i_env4.vl_edge_test();
 
     axi_ram_direct_test();

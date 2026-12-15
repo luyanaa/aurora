@@ -2027,3 +2027,160 @@ vector core from a SystemVerilog testbench that plays the scalar program, so not
 instruction supply, CV-X-IF transaction identity, scalar/vector memory ordering or CSR coherence — which
 are exactly the questions the SX-RV argument rests on. That is the M1.3 item and the largest single
 piece of work left in M1.
+
+## 15.31 Three findings from the review of §15.29, and the check that should have caught one
+
+The review of the mask work named three P0s. Two are structural, one is a claim this report made and
+should not have. The structural ones are closed, and the first of them is closed *with a check*, because
+the tool that should have caught it was silent.
+
+### 15.31.1 Two sequential owners for one register
+
+Five registers in §15.29's HBLSU were assigned from two `always_ff` blocks each: `mk_cnt_q`, `mk_cap_q`,
+`packed_q` (the main control FSM's reset and accept path, and the mask capture), `cp_phase_q` and
+`wr_half` (the FSM, and the completion engine). Both assignments cleared to the same value and the two
+blocks were mutually exclusive by construction, so the simulation could not tell.
+
+**Verilator cannot tell either.** It is the tool this project lints and simulates with, and it does not
+implement a multiple-driver rule: a three-line module with two `always_ff` blocks assigning one
+register passes `--lint-only -Wall` without a word, which was checked before the script was written. Yosys would reject it, but
+it cannot read `sxrv_pkg` — the package uses `function ... return`, which Yosys 0.71's SystemVerilog
+frontend does not parse, so a synthesis gate is not available for free either.
+
+So the check is `scripts/check_drivers.py`, run by `make drivers` inside `make check`: for every module
+it attributes each assignment to its block and fails when a signal has two `always_ff` owners, a flop
+and an `always_comb` assignment, two `always_comb` owners, or a procedural and a continuous driver. It
+knows about block-local declarations (including `for (int unsigned i = ...)`), struct fields
+(`disp_req_o[p].gen` is not the signal `gen`) and assertions (`assert (a <= b)` is not an assignment),
+because without those three rules it reported ten false positives across the tree.
+
+On the §15.29 code it reported exactly the five real ones. After the fix it reports none, across all
+twenty modules — and it is worth saying that this is the *first* time the tree has been checked for this
+at all: the same script found no other instance, which is a statement about 8k lines of RTL written
+under a lint that cannot see the defect.
+
+The fix is the one the review asked for: the mask phase owns its own four registers, the completion
+engine owns `cp_phase_q`, the written-bitmap block owns `wr_half`, and the control FSM no longer touches
+any of them, reset included. The rule is written next to the declarations so the next person does not
+have to infer it from the check.
+
+### 15.31.2 The AR payload, under a dynamic arbiter
+
+The run scan made the AR arbiter's eligible set dynamic: a lane announces its second run as soon as its
+first has drained, where before `ld_ar_done` froze the set until the handshake. AXI forbids changing
+ARADDR/ARLEN/ARID while ARVALID is high and ARREADY is low, and the payload was combinational from the
+arbiter.
+
+**Not reproduced, and locked anyway.** `verif/tb_sxrv_hblsu_ar.sv` is a focused testbench — four lanes,
+a slave that parks addresses and streams one burst at a time, so an address genuinely waits — that
+sweeps the per-beat delay over five points and checks four things per pass: the payload does not move
+while an address waits, exactly the beats the runs owe are read, the operation completes, and the data
+is the masked data. **20 checks, and the payload never moved.** The reason is visible in a cycle trace:
+the burst that blocks the address channel is also the burst whose completion could change the arbiter's
+mind, so the two events cannot overlap in a slave of that shape. That is an argument about this slave,
+not about the design — a slave that accepts addresses while streaming, or two that do, would remove it.
+
+So the payload is latched (`ar_lock_q` with lane, address and length) until the handshake completes,
+and while locked no other lane can be preferred. The cost is three registers plus a mux; the property
+is now structural rather than incidental, and the testbench stays as the regression that would catch a
+change which made the hazard real.
+
+### 15.31.3 Beat precision is not element precision, and the report said otherwise
+
+§15.29.2 argued that reading the 64 bytes of a beat under a mask is precise enough because a beat cannot
+straddle a page. That is true for the case it addressed — a 4 KiB page mapping — and it is not true in
+general. The honest version, and the one that now appears in the unit's header:
+
+| Case | Beat-granular masked access |
+| --- | --- |
+| page-granular mapping and protection | sufficient: a 64-byte beat cannot straddle a page |
+| PMP/PMA with sub-beat granularity | **not** sufficient: a denied 8-byte element inside a permitted beat |
+| MMIO with read side effects | **not** sufficient: a byte the operation does not want is still read |
+| base address not beat-aligned | not supported at all: the burst requires bus-width alignment, which is stricter than RVV's element alignment |
+| AXI SLVERR/DECERR | not converted to an architectural fault; the simulation treats it as fatal |
+| precise `vstart` restart | not implemented |
+
+So the current unit is the **fast path**: a wide, mask-aware, beat-granular burst engine for ordinary
+cacheable memory, with a documented list of cases it does not serve. The strict path — element-exact
+addresses, per-element permission checks, sub-beat splitting, and the fault conversion — is a second
+engine that can share the address generation and the access checks with the HOLSU rather than being a
+third LSU. That is the shape the review proposed and it is now the plan rather than a footnote.
+
+### 15.31.4 The mask unit's geometry, stated
+
+`MASK_WORDS` used truncating division, and the "every mask bit fits in lane 0" property is a constraint
+rather than a fact. One register's mask is VLEN/SEW bits; one lane's slice holds `64·ELEMS` of them, so
+the property holds exactly while
+
+```
+LANES <= SEW
+```
+
+which at ELEN 64 and the narrowest width this datapath carries (SEW 32) is `LANES <= 32`: satisfied by
+every configuration the generator emits today, and *not* by a 32-lane SEW-16 design, which would need the
+re-slice to walk lanes. The unit now says so in an elaboration check with the reason in the message, and
+`MASK_WORDS` rounds up so a geometry whose bit count is not a multiple of 64 cannot silently lose the
+tail of a mask.
+
+What is still missing from a complete mask subsystem is the producer: no implemented instruction writes
+a mask (`vmseq`, `vmslt`, `vmand.mm`, `vlm.v` are all absent), so the layout is exercised only by
+testbenches, and a compare will need the re-slice in reverse plus a cross-lane write. Masked arithmetic,
+masked gather/scatter and a Spike mask differential are the rest of it.
+
+## 15.32 The deadlock that was in the testbench: a slave may not accept what it reports not-ready
+
+The AR stall added in §15.31.2 was wired into the full HBLSU testbench as well as the focused one, and
+the full run then hung: `ar_lock_q` high, `axi_arvalid_o` high, `axi_arready_i` low, `rd_out` zero, lane 0
+of the load already drained, and three lanes with a run announced by the scanner but never taken. The
+failure-only dump that prints on the "no completion within budget" path is what made the state readable;
+it stays in the testbench for that reason.
+
+The unit was correct. The stall knob was not: it computed
+
+```systemverilog
+assign arready = ram_arready && !ar_hold;
+```
+
+and left the memory model plugged straight into `arvalid`, so on every held cycle the model saw
+`arvalid_i` high, went to `RD_DATA`, and latched a burst the unit had been told was not taken. The model
+then began streaming beats for a lane whose run had never been registered, `axi_rready_o` stayed low —
+it is gated on `ld_run_vld[rx_lane]` and on the beat count of that run — the model could not reach its
+last beat, so it never returned to `RD_IDLE`, so `ARREADY` never came back. A deadlock made of one
+mislabeled ready.
+
+This is not an exotic mistake; it is the shape of AXI credit coupling. A beat can be accepted only in a
+place that was reserved for it, and here the reservation is the announced run. A slave that invents a
+burst creates a beat with nowhere to go, and the master is under no obligation to make room.
+
+The fix keeps the two views of acceptance identical by construction:
+
+```systemverilog
+assign arready     = ram_arready && !ar_hold;   // what the master sees
+assign ram_arvalid = arvalid && arready;        // what the model is allowed to act on
+```
+
+The mask now withholds the address from the model instead of lying to the master, so the model's notion
+of "accepted" cannot diverge from the unit's.
+
+Two checks came out of the incident, both cheaper than the one they replace:
+
+1. **A payload monitor on every transfer**, not only inside the AR-stall test: while `ARVALID` waits on
+   `ARREADY`, `ARID`/`ARADDR`/`ARLEN` are compared against their previous cycle and any change is counted.
+   Reading it only where a test remembers to look would have missed the arbiter re-entry this was written
+   for.
+2. **A non-vacuity check on the stall itself**: the test now fails if the address channel never actually
+   waited (`ar_stall_cycles == 0`), and prints how many cycles it waited. A backpressure test that passes
+   because no backpressure occurred is the failure mode this whole round is about.
+
+The full HBLSU testbench is 176 checks with this in place, and the AR stall now completes rather than
+aborting the run. What the earlier diagnosis could not separate — a defect in the address lock versus a
+defect in the observer of the address lock — the state dump separates: `ar_lock_q` was holding the
+*right* address, and the model was holding a burst nobody had asked for.
+
+`make check` after §15.31 and §15.32: **597 checks** (sequencer 140, peripherals 31, lane 47, mask unit
+27, HBLSU address-channel 40, HBLSU 177, HOLSU 77, core 35, differential 17, geometry 6). The
+`tb_sxrv_hblsu_ar` bench is new and contributes 40 — four checks at each of ten beat-delay points, two
+hold shapes. The HBLSU's own count went from 173 to 177: the address-stall test contributes four, one of
+which is the non-vacuity check that the channel really waited. `make drivers` runs 20 modules with one
+driver per signal, and it is in `make check`, because the defect it exists for (§15.31.1) is invisible to
+lint, to elaboration and to every functional test.

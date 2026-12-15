@@ -5,6 +5,7 @@
 #   make sim-geo   the register file at three element widths (64 / 32 / 16 bits)
 #   make sim-fpu   the lane and core testbenches against the real cvfpu FMA
 #   make sim-shim  the CV-X-IF shim against CVA6's own packed typedefs
+#   make drivers   one driver per signal, which Verilator does not check for you
 #   make area      check the CVA6 / SX-RV area budget
 #   make anchors   verify the CVA6 integration anchors still exist
 #   make generator regenerate the RTL header and reports/generated/*
@@ -48,7 +49,7 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
               -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET $(INC_DIRS)
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
-.PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay generator gen-test gen-check check clean \
+.PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare
@@ -89,6 +90,9 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mask_unit --Mdir $(BUILD)/obj_mask \
 	  -o sim_mask $(MSK) verif/tb_sxrv_mask_unit.sv
 	./$(BUILD)/obj_mask/sim_mask
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu_ar --Mdir $(BUILD)/obj_ar \
+	  -o sim_ar $(MSK) rtl/sxrv/sxrv_hblsu.sv verif/tb_sxrv_hblsu_ar.sv
+	./$(BUILD)/obj_ar/sim_ar
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu --Mdir $(BUILD)/obj_hblsu \
 	  -o sim_hblsu $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_hblsu.sv
@@ -169,6 +173,11 @@ sim-shim:
 area:
 	$(PYTHON) scripts/check_area.py
 
+# One driver per signal. Verilator accepts two always_ff blocks assigning the same register without a
+# word - it is not a rule it implements - so this is checked here rather than trusted.
+drivers:
+	@$(PYTHON) scripts/check_drivers.py
+
 anchors:
 	$(PYTHON) scripts/check_anchors.py
 
@@ -214,7 +223,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint sim sim-geo sim-diff area anchors overlay gen-check tc-encodings
+check: lint drivers sim sim-geo sim-diff area anchors overlay gen-check tc-encodings
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

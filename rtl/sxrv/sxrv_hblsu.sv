@@ -39,12 +39,30 @@
 // masked store (vm = 0) gates the write strobes element by element: the beat is still issued, and
 // only the bytes of the elements v0 selects are strobed. A masked *load* does not touch memory for
 // the elements v0 clears: its bursts are the runs of consecutive beats that hold at least one
-// selected granule, so a masked-off element is never the reason for an access (a beat is 64 bytes
-// and cannot straddle a page, so a granule sharing a beat with a selected one cannot fault on its
-// own account either). Inside a fetched beat the elements v0 clears are written with all ones, which
-// is the agnostic value, and the run scan is what keeps a sparse mask from spending bus traffic on
-// the gaps: with v0 all ones the scan degenerates to the single burst per lane that an unmasked load
-// has always issued.
+// selected granule. Inside a fetched beat the elements v0 clears are written with all ones, which is
+// the agnostic value, and the run scan is what keeps a sparse mask from spending bus traffic on the
+// gaps: with v0 all ones the scan degenerates to the single burst per lane that an unmasked load has
+// always issued.
+//
+// What this unit is, and is not. It is a *fast path*: wide, mask-aware, and precise at the granule
+// for ordinary cacheable memory. Granule precision is not element precision, and the difference is
+// real in five places, which is why they are listed here rather than discovered later:
+//
+//   * page-granular mapping and protection - sufficient, because a 64-byte beat cannot straddle a
+//     4 KiB page;
+//   * PMP/PMA with sub-beat granularity - not sufficient: a denied 8-byte element inside a permitted
+//     beat is still fetched;
+//   * MMIO with read side effects - not sufficient: a byte the operation does not want is still read;
+//   * a base address that is not bus-width aligned - not supported at all. The burst address is
+//     required to be 64-byte aligned, which is stricter than RVV's element alignment, and an
+//     unaligned base trips a check rather than being handled;
+//   * AXI SLVERR/DECERR - not converted to an architectural fault, and `vstart` restart is not
+//     implemented either.
+//
+// The strict path that serves those cases is a second engine, sharing address generation and access
+// checks with the HOLSU rather than becoming a third LSU. Until it exists, a caller that needs
+// element-exact access must not use this unit - and the sequencer does not yet know how to make that
+// distinction, which is the open item reports/15 section 15.31.3 records.
 //
 // Two datapaths, one dispatch port. req_ready_o is high only while the unit is idle: an
 // accepted operation is completed before the next one is accepted (Phase 1 contract).
@@ -248,6 +266,11 @@ module sxrv_hblsu #(
   logic [MK_W-1:0]  mk_cnt_q;                 // next packed word (a granule of lane 0) to read
   logic [MK_W-1:0]  mk_word_q;                // ... and the one whose data is arriving now
   logic             mk_cap_q;                 // a packed word arrives this cycle
+  // Ownership, since the software check cannot read intent: every register below is written by
+  // exactly one always_ff. The mask phase owns mk_cnt_q/mk_word_q/mk_cap_q/packed_q (reset, accept
+  // and its own capture), the completion engine owns cp_phase_q, and the written bitmap owns
+  // wr_half. The main control FSM deliberately does not touch them - a second assignment of the
+  // same value on reset is still a second driver, and Verilator does not report it.
   logic [MASK_BITS-1:0] packed_q;             // the mask bits, positionally
   logic             mk_done;
   logic [LANES-1:0][2*ELEMS-1:0] mask_el;     // per-element predicate, from sxrv_mask_unit
@@ -392,20 +415,43 @@ module sxrv_hblsu #(
     end
   end
 
-  assign ld_ar_gnt_one = LANES'(1) << ld_ar_gnt;
+  // ---------------------------------------------------------------------------
+  // AR payload lock
+  //
+  // The arbiter is combinational over the run scan, and since the scan lets a lane announce a second
+  // run as soon as its first has drained, the set of lanes waiting for the address channel is no
+  // longer frozen by the handshake the way `ld_ar_done` used to freeze it. AXI requires the payload to
+  // hold while ARVALID is high and ARREADY is low, so once an address is offered it is latched here
+  // and no other lane can be preferred until it is taken.
+  //
+  // Whether the arbiter *could* have moved it is a separate question from whether it must be allowed
+  // to: the focused testbench (verif/tb_sxrv_hblsu_ar.sv) holds ARREADY low across five beat-delay
+  // sweep points and never sees the payload move, because the burst that blocks the address channel is
+  // also the one whose completion could change the arbiter's mind. That is an argument about this
+  // slave's shape, not about the design, so the lock is here rather than in a comment.
+  // ---------------------------------------------------------------------------
+  logic                    ar_lock_q;
+  logic [LANE_W-1:0]       ar_h_lane_q;
+  logic [31:0]             ar_h_addr_q;
+  logic [7:0]              ar_h_len_q;
+  logic [LANE_W-1:0]       ld_ar_eff;      // the lane that owns the presented address
 
-  // The burst is the run: its address is the lane window plus the run's first beat, and its length
-  // is the run's beat count. With an unmasked operation the run covers the lane's whole slice, so
-  // this is the same single burst per lane it has always been.
-  assign axi_arid_o    = AXI_ID_W'(ld_ar_gnt);
-  assign axi_araddr_o  = 32'(base_q + (64'(ld_ar_gnt) * 64'(LANE_BYTES)) +
-                             (64'(run_b0[ld_ar_gnt]) * 64'(EPB) * 64'(GRAN_BYTES)));
-  assign axi_arlen_o   = 8'(run_nb[ld_ar_gnt] - CNT_W'(1));
+  assign ld_ar_eff = ar_lock_q ? ar_h_lane_q : ld_ar_gnt;
+
+  assign ld_ar_gnt_one = LANES'(1) << ld_ar_eff;
+
+  assign axi_arid_o    = AXI_ID_W'(ld_ar_eff);
+  assign axi_araddr_o  = ar_lock_q
+                         ? ar_h_addr_q
+                         : 32'(base_q + (64'(ld_ar_gnt) * 64'(LANE_BYTES)) +
+                               (64'(run_b0[ld_ar_gnt]) * 64'(EPB) * 64'(GRAN_BYTES)));
+  assign axi_arlen_o   = ar_lock_q ? ar_h_len_q : 8'(run_nb[ld_ar_gnt] - CNT_W'(1));
   assign axi_arsize_o  = 3'(SIZE_LOG);
   assign axi_arburst_o = 2'b01;                                     // INCR
-  // Read credit guard: the outstanding counter is what makes OUTSTANDING a real limit
-  // rather than a comment, so raising the parameter later does not need a new arbiter.
-  assign axi_arvalid_o = ld_active_q && ld_ar_any && (rd_out < OUT_W'(OUTSTANDING));
+  // Read credit guard: the outstanding counter is what makes OUTSTANDING a real limit rather than a
+  // comment, so raising the parameter later does not need a new arbiter. A locked address is past the
+  // gate already - it was offered when the credit was available.
+  assign axi_arvalid_o = ld_active_q && (ar_lock_q || (ld_ar_any && (rd_out < OUT_W'(OUTSTANDING))));
 
   assign ar_fire = axi_arvalid_o && axi_arready_i;
 
@@ -903,15 +949,10 @@ module sxrv_hblsu #(
       masked_q     <= 1'b0;
       op_ld_q      <= 1'b0;
       mask_reg_q   <= '0;
-      mk_cnt_q     <= '0;
-      mk_cap_q     <= 1'b0;
-      packed_q     <= '0;
       vma_q        <= 1'b1;
       ta_q         <= 1'b0;
       tu_q         <= 1'b0;
       acc_q        <= '0;
-      wr_half      <= '0;
-      cp_phase_q   <= '0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
     end else begin
@@ -967,8 +1008,6 @@ module sxrv_hblsu #(
         tu_q    <= !req_i.vtype[6] && (req_i.vl != 64'd0);
         vma_q   <= req_i.vtype[7];
         acc_q   <= REG_W'(req_i.pr_acc);
-        wr_half <= '0;
-        cp_phase_q <= '0;
         for (int unsigned l = 0; l < LANES; l++) begin
           automatic int unsigned   cap;
           automatic logic [NW-1:0] ne;
@@ -983,9 +1022,6 @@ module sxrv_hblsu #(
         masked_q    <= req_i.uses_mask;
         mask_reg_q  <= REG_W'(req_i.pr_mask);
         op_ld_q     <= op_is_ld;
-        mk_cnt_q    <= '0;
-        mk_cap_q    <= 1'b0;
-        packed_q    <= '0;
         mk_active_q <= req_i.uses_mask && (op_is_ld || op_is_st);
         ld_active_q <= op_is_ld && !req_i.uses_mask;
         st_active_q <= op_is_st && !req_i.uses_mask;
@@ -1085,6 +1121,10 @@ module sxrv_hblsu #(
       ld_dr_num  <= '0;
       ld_sub     <= '0;
       rd_out     <= '0;
+      ar_lock_q  <= 1'b0;
+      ar_h_lane_q <= '0;
+      ar_h_addr_q <= '0;
+      ar_h_len_q <= '0;
     end else if (ld_clr) begin
       ld_ar_rr   <= '0;
       ld_run_vld <= '0;
@@ -1095,17 +1135,30 @@ module sxrv_hblsu #(
       ld_dr_num  <= '0;
       ld_sub     <= '0;
       rd_out     <= '0;
+      ar_lock_q  <= 1'b0;
+      ar_h_lane_q <= '0;
+      ar_h_addr_q <= '0;
+      ar_h_len_q <= '0;
     end else if (ld_active_q) begin
+      // AR lock: latch the presented payload for as long as the slave does not take it.
+      if (ar_lock_q) begin
+        if (axi_arready_i) ar_lock_q <= 1'b0;
+      end else if (axi_arvalid_o && !axi_arready_i) begin
+        ar_lock_q  <= 1'b1;
+        ar_h_lane_q <= ld_ar_gnt;
+        ar_h_addr_q <= axi_araddr_o;
+        ar_h_len_q <= axi_arlen_o;
+      end
       // AR: announce one run, rotating the base so lane 0 is not always first.
       if (ar_fire) begin
-        ld_run_vld[ld_ar_gnt] <= 1'b1;
-        ld_run_b0[ld_ar_gnt]  <= run_b0[ld_ar_gnt];
-        ld_run_nb[ld_ar_gnt]  <= run_nb[ld_ar_gnt];
-        ld_scan[ld_ar_gnt]    <= CNT_W'(int'(run_b0[ld_ar_gnt]) + int'(run_nb[ld_ar_gnt]));
-        ld_rx_num[ld_ar_gnt]  <= '0;
-        ld_dr_num[ld_ar_gnt]  <= '0;
-        ld_sub[ld_ar_gnt]     <= '0;
-        ld_ar_rr              <= LANE_W'((int'(ld_ar_gnt) + 1) % LANES);
+        ld_run_vld[ld_ar_eff] <= 1'b1;
+        ld_run_b0[ld_ar_eff]  <= run_b0[ld_ar_eff];
+        ld_run_nb[ld_ar_eff]  <= run_nb[ld_ar_eff];
+        ld_scan[ld_ar_eff]    <= CNT_W'(int'(run_b0[ld_ar_eff]) + int'(run_nb[ld_ar_eff]));
+        ld_rx_num[ld_ar_eff]  <= '0;
+        ld_dr_num[ld_ar_eff]  <= '0;
+        ld_sub[ld_ar_eff]     <= '0;
+        ld_ar_rr              <= LANE_W'((int'(ld_ar_eff) + 1) % LANES);
       end
       // R: accumulate the beat where the run says it lives, then the fill path retires it granule by
       // granule.
@@ -1376,21 +1429,21 @@ module sxrv_hblsu #(
     end
     if (ar_fire) begin
       if ((axi_arsize_o !== 3'(SIZE_LOG)) || (axi_arburst_o !== 2'b01) ||
-          (axi_arlen_o !== 8'(run_nb[ld_ar_gnt] - CNT_W'(1))))
+          (axi_arlen_o !== 8'(run_nb[ld_ar_eff] - CNT_W'(1))))
         $fatal(1, "sxrv_hblsu: AR payload is not the announced run's shape");
-      if (64'(axi_araddr_o) != (base_q + 64'(ld_ar_gnt) * 64'(LANE_BYTES) +
-                               64'(run_b0[ld_ar_gnt]) * 64'(EPB) * 64'(GRAN_BYTES)))
+      if (64'(axi_araddr_o) != (base_q + 64'(ld_ar_eff) * 64'(LANE_BYTES) +
+                               64'(run_b0[ld_ar_eff]) * 64'(EPB) * 64'(GRAN_BYTES)))
         $fatal(1, "sxrv_hblsu: AR address is not the announced run's address");
       // The property the masked load exists for: every beat a burst touches holds at least one
       // granule the mask selects, so an element v0 clears is never the reason for an access. A mask
       // that selects nothing anywhere reaches here with no run at all, and then no AR is issued.
       for (int unsigned b = 0; b < BEATS; b++) begin
-        automatic int unsigned lo = int'(run_b0[ld_ar_gnt]);
-        if ((b >= lo) && (b < lo + int'(run_nb[ld_ar_gnt])) && !beat_sel[ld_ar_gnt][b])
+        automatic int unsigned lo = int'(run_b0[ld_ar_eff]);
+        if ((b >= lo) && (b < lo + int'(run_nb[ld_ar_eff])) && !beat_sel[ld_ar_eff][b])
           $fatal(1, "sxrv_hblsu: AR covers beat %0d of lane %0d, which the mask clears",
-                 b, ld_ar_gnt);
+                 b, ld_ar_eff);
       end
-      if (masked_q && (beat_sel[ld_ar_gnt] == '0))
+      if (masked_q && (beat_sel[ld_ar_eff] == '0))
         $fatal(1, "sxrv_hblsu: masked AR for a lane with nothing selected");
     end
     if (aw_fire) begin

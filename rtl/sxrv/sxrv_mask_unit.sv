@@ -52,8 +52,11 @@ module sxrv_mask_unit #(
     output logic [LANES-1:0][ELEMS-1:0]   gran_o
 );
 
-  localparam int unsigned MASK_BITS  = LANES * 2 * ELEMS;   // one bit per element at the narrowest
-  localparam int unsigned MASK_WORDS = MASK_BITS / 64;
+  // One bit per element at the narrowest width the datapath carries (SEW = ELEN/2), rounded up to
+  // whole granules: a geometry whose bit count is not a multiple of 64 must not silently lose the
+  // tail of the mask.
+  localparam int unsigned MASK_BITS  = LANES * 2 * ELEMS;
+  localparam int unsigned MASK_WORDS = (MASK_BITS + 63) / 64;
 
   // One bit per element, so the mask of a whole vector is a few granules of one lane's slice. The
   // count is a property of the width, not of vl: the unit is read out for vl elements, but the
@@ -61,6 +64,20 @@ module sxrv_mask_unit #(
   function automatic int unsigned words(input bit sew32);
     return sew32 ? MASK_WORDS : (MASK_WORDS / 2);
   endfunction
+
+  // The layout's one geometry requirement, checked rather than assumed. A register's mask is
+  // VLEN/SEW bits and a lane's slice holds 64*ELEMS of them, so "every mask bit lives in lane 0"
+  // holds exactly while LANES <= SEW. At ELEN 64 and the narrowest width this datapath carries
+  // (SEW 32) that is LANES <= 32, which every configuration in the generator satisfies today and a
+  // 32-lane SEW-16 design would not: it would need the re-slice to walk lanes, which is why the
+  // constraint is stated here instead of being discovered later.
+  initial begin
+    if (LANES > 32)
+      $fatal(1, "sxrv_mask_unit: %0d lanes need more mask bits than one lane's slice holds (LANES <= SEW, SEW >= 32)", LANES);
+    if ((LANES * 2 * ELEMS) > (64 * ELEMS))
+      $fatal(1, "sxrv_mask_unit: %0d mask bits do not fit one lane's %0d-bit slice",
+             LANES * 2 * ELEMS, 64 * ELEMS);
+  end
 
   always_comb begin
     automatic int unsigned ecur = sew32_i ? (2 * ELEMS) : ELEMS;
