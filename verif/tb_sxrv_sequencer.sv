@@ -401,9 +401,14 @@ module tb_sxrv_sequencer;
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_STRIDED,
                              1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
       check("T0 vsse64.v (mop = 10) is not decoded", !d.valid);
+      // A masked unit-stride *load* is implemented now: the unit skips the elements v0 clears.
+      // The masked *indexed* form below is not, and must stay undecoded - the HOLSU has no mask
+      // port, so decoding it would execute it unmasked.
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
                              1'b0, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
-      check("T0 masked vle64.v (vm = 0) is not decoded", !d.valid);
+      check("T0 masked vle64.v (vm = 0) decodes as a masked load",
+            d.valid && (d.op == sxrv_pkg::OP_VLD) && (d.fu == sxrv_pkg::FU_HBLSU) &&
+            d.uses_mask && d.writes_vreg);
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
                              1'b0, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
       check("T0 masked vse64.v (vm = 0) decodes as a masked store",
@@ -573,7 +578,10 @@ module tb_sxrv_sequencer;
             sxrv_decode(32'h0205f087).writes_vreg &&
             (sxrv_decode(32'h0205f087).vd == 5'd1) && (sxrv_decode(32'h0205f087).vs1 == 5'd11));
       // vle64.v v1, (a1), v0.t   - a masked load, which no unit implements
-      check("TC masked vle64.v is not decoded", !sxrv_decode(32'h0005f087).valid);
+      // This is the assembler's own encoding of a masked vle64.v; it is a real operation now, and
+      // what the check has to prove is that the decode says so.
+      check("TC masked vle64.v decodes as a masked load",
+            sxrv_decode(32'h0005f087).valid && sxrv_decode(32'h0005f087).uses_mask);
       // vle32.v v2, (a1)        - SEW = 32, which the lanes now carry. The *word* is legal; whether
       // it may execute is a property of vtype, not of the encoding.
       check("TC vle32.v decodes to OP_VLD on the HBLSU",

@@ -33,8 +33,11 @@
 // issued, and only the bytes of the elements v0 selects are strobed. The mask is read out of the
 // register file through the drain port before the transfer starts - one granule per lane per cycle,
 // 32 cycles at SEW 64 - and kept as one bit per element, which is what the strobe needs. A masked
-// *load* is still rejected at decode, because skipping an element without a fill needs the fill
-// path to retire an element it did not write, and that is the next step rather than a detail.
+// *load* skips the elements v0 clears instead: the fill port is not addressed for them, and the beat
+// retires on "element consumed" rather than on "fill granted", so a masked-off element costs a cycle
+// and no register-file write. Mask-undisturbed (vma = 0) is refused at accept - the copy engine knows
+// how to fill a *tail* from the old mapping, not an arbitrary per-element pattern, and a fault is a
+// better answer than an unspecified one.
 //
 // Two datapaths, one dispatch port. req_ready_o is high only while the unit is idle: an
 // accepted operation is completed before the next one is accepted (Phase 1 contract).
@@ -134,6 +137,8 @@ module sxrv_hblsu #(
   // Granule strobes. The full mask is every byte; the low mask is the lower element of a granule
   // and is what an operation with an odd element count writes in its last granule.
   localparam logic [ELEM_BITS/8-1:0] BE_FULL = '1;
+  // Bytes of one element *half*, i.e. of one binary32 when the granule holds two of them.
+  localparam int unsigned HALF_BE = ELEM_BITS / 16;
   localparam logic [ELEM_BITS/8-1:0] BE_LOW  = {{(ELEM_BITS/16){1'b0}}, {(ELEM_BITS/16){1'b1}}};
   localparam int unsigned REG_W      = $clog2(VRF_REGS);
   localparam int unsigned ELEM_W     = $clog2(ELEMS);
@@ -270,10 +275,17 @@ module sxrv_hblsu #(
   assign width_ok = (req_i.instr[14:12] == ((sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32)
                                             ? sxrv_pkg::WIDTH_32 : sxrv_pkg::WIDTH_64));
 
+  // A masked load under vma = 0 would have to leave the masked-off elements holding their previous
+  // architectural value, which needs the copy engine generalised from a tail to a per-element
+  // pattern. Until then the operation faults precisely, in the accept cycle, with its own
+  // instruction word in tval.
+  logic             mask_ok;
+
   logic             op_is_ld;
   logic             op_is_st;
   assign op_is_ld = (req_i.op == sxrv_pkg::OP_VLD);
   assign op_is_st = (req_i.op == sxrv_pkg::OP_VST);
+  assign mask_ok  = !(req_i.uses_mask && op_is_ld && !req_i.vtype[7]);
 
   // ---------------------------------------------------------------------------
   // AXI handshakes, used by both datapaths and by the simulation checks
@@ -295,6 +307,7 @@ module sxrv_hblsu #(
   logic [LANE_W-1:0]        ld_ar_gnt;
   logic                     ld_ar_any;
   logic [LANES-1:0]         ld_fill_en;
+  logic [LANES-1:0]         ld_skip;      // masked off: consume the element, write nothing
 
   function automatic int unsigned ld_slot(input logic [CNT_W-1:0] num);
     return int'(num) % BEATS;
@@ -374,16 +387,35 @@ module sxrv_hblsu #(
       // repeats a write instead of skipping it. The last beat of a short lane retires
       // early, at op_last_sub, so an element at or past vl is never addressed by the
       // fill port at all: the tail of the destination keeps its previous value.
-      ld_fill_en[l]   = ld_active_q && (ld_rx_num[l] != ld_dr_num[l]) &&
+      automatic int unsigned gi = (int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l]);
+      automatic logic        m_lo, m_hi, base_en;
+      base_en         = ld_active_q && (ld_rx_num[l] != ld_dr_num[l]) &&
                         (ld_dr_num[l] < op_beats[l]);
+      // The element mask of the granule being filled. At SEW 64 the granule is one element, at
+      // SEW 32 it carries two and each half is selected on its own.
+      if (!masked_q) begin
+        m_lo = 1'b1;
+        m_hi = 1'b1;
+      end else if (sew32_q) begin
+        m_lo = mask_q[l][2*gi];
+        m_hi = mask_q[l][2*gi + 1];
+      end else begin
+        m_lo = mask_q[l][gi];
+        m_hi = m_lo;
+      end
       ld_fill_reg[l]  = reg_q;
-      ld_fill_elem[l] = ELEM_W'((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l]));
+      ld_fill_elem[l] = ELEM_W'(gi);
       ld_fill_data[l] = ld_buf[l][ld_slot(ld_dr_num[l])][int'(ld_sub[l])];
       // The last granule of an odd-length transfer carries one element, so its upper half is not
-      // part of the operation and must keep whatever the destination held.
-      ld_fill_be[l]   = (op_odd[l] &&
-                         (((int'(ld_dr_num[l]) * EPB) + int'(ld_sub[l])) == (int'(op_n_q[l]) - 1)))
-                        ? BE_LOW : BE_FULL;
+      // part of the operation and must keep whatever the destination held - and that composes with
+      // the mask: a half-selected granule writes only the half it was given.
+      ld_fill_be[l]   = (op_odd[l] && (gi == (int'(op_n_q[l]) - 1))) ? BE_LOW : BE_FULL;
+      ld_fill_be[l]   = ld_fill_be[l] & {(m_hi ? {HALF_BE{1'b1}} : {HALF_BE{1'b0}}),
+                                         (m_lo ? {HALF_BE{1'b1}} : {HALF_BE{1'b0}})};
+      // A masked-off element is *consumed*: no fill is issued, and the counter advances anyway, so
+      // the beat retires instead of stalling on a register-file write that will never happen.
+      ld_fill_en[l]   = base_en && (m_lo || m_hi);
+      ld_skip[l]      = base_en && !(m_lo || m_hi);
     end
   end
 
@@ -759,11 +791,13 @@ module sxrv_hblsu #(
       done_o.data    <= '0;
       done_o.fault   <= 1'b0;
       done_o.tval    <= '0;
-      if (accept && !width_ok) begin
-        // The instruction says how wide its elements are and vtype says what SEW is; RVV requires
-        // them to agree, and a unit that ignored the disagreement would either move half an element
-        // or move two of them as one. Fault on the instruction word instead, in the accept cycle,
-        // so the queue is never held behind an operation this unit will not perform.
+      if (accept && (!width_ok || !mask_ok)) begin
+        // Two reasons to refuse an operation at accept. The instruction says how wide its elements
+        // are and vtype says what SEW is; RVV requires them to agree, and a unit that ignored the
+        // disagreement would either move half an element or move two of them as one. Or the
+        // operation is a masked load under vma = 0, which this unit cannot serve yet. Either way,
+        // fault on the instruction word in the accept cycle, so the queue is never held behind an
+        // operation the unit will not perform.
         busy_q       <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= req_i.idx;
@@ -949,7 +983,7 @@ module sxrv_hblsu #(
       end
       // Fill: advance only on the VRF grant, so a stalled lane repeats the element.
       for (int unsigned l = 0; l < LANES; l++) begin
-        if (ld_fill_en[l] && fill_ready_i[l]) begin
+        if ((ld_fill_en[l] && fill_ready_i[l]) || ld_skip[l]) begin
           // The beat ends at EPB-1 unless it is this lane's last beat and the lane owns
           // fewer than EPB elements of it, in which case it ends at op_last_sub and the
           // elements at or past vl are never presented to the VRF at all.
@@ -1108,6 +1142,7 @@ module sxrv_hblsu #(
   logic                        req_owed;         // accepted, not yet completed
   int unsigned                 fills_this_op;
   int unsigned                 exp_fills_op;     // fills this operation owes (= vl)
+  int unsigned                 tail_fills_q;     // ... of which the tail copy contributes
   int unsigned                 fills_now;        // fills granted in this cycle
   logic [LANES-1:0]            fill_fire;
 
@@ -1127,6 +1162,7 @@ module sxrv_hblsu #(
       req_owed      <= 1'b0;
       fills_this_op <= 0;
       exp_fills_op  <= 0;
+      tail_fills_q  <= 0;
     end else begin
       // Reset on every accept, not only on a load: a store that completes must find both
       // numbers at zero, because a store owes no fills and must not be measured against
@@ -1137,6 +1173,9 @@ module sxrv_hblsu #(
         // A tail-undisturbed load owes its fills *plus* one per copied granule, and the two counts
         // come from the same helper the accept path uses, so a copy that disagrees with the
         // transfer shows up as a shortfall here instead of as silent architectural damage.
+        tail_fills_q  <= (op_is_ld && !req_i.vtype[6] && (req_i.vl != 64'd0))
+                         ? tail_granules(req_i.vl, sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32)
+                         : 0;
         exp_fills_op  <= op_is_ld
                          ? op_fills(req_i.vl, sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) +
                            ((!req_i.vtype[6] && (req_i.vl != 64'd0))
@@ -1152,9 +1191,13 @@ module sxrv_hblsu #(
         $fatal(1, "sxrv_hblsu: accepted a request before the previous one completed");
       if (done_valid_o) begin
         if (!req_owed) $fatal(1, "sxrv_hblsu: completion without an accepted request");
-        if (fills_this_op != exp_fills_op)
-          $fatal(1, "sxrv_hblsu: load completed with %0d fills, %0d expected",
-                 fills_this_op, exp_fills_op);
+        // A masked load's fill count is only knowable once the mask has been read, so it is
+        // computed here, at completion, where mask_q is certainly whole. What it asserts is the
+        // invariant that matters: exactly one fill per selected granule, and none for the rest.
+        if (fills_this_op != ((masked_q && op_ld_q) ? (masked_fills() + tail_fills_q)
+                                                   : exp_fills_op))
+          $fatal(1, "sxrv_hblsu: load completed with %0d fills, %0d expected", fills_this_op,
+                 (masked_q && op_ld_q) ? (masked_fills() + tail_fills_q) : exp_fills_op);
         fills_this_op <= 0;
       end
       if (accept) req_owed <= 1'b1;
@@ -1174,6 +1217,23 @@ module sxrv_hblsu #(
       end
     end
   end
+
+  // Granules a masked load will actually fill: the ones the mask selects, out of the ones the
+  // transfer reaches. An odd-length SEW-32 lane's last granule is only its low element, so it counts
+  // when that element is selected - which is also what its write strobe says.
+  function automatic int unsigned masked_fills();
+    masked_fills = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned g = 0; g < ELEMS; g++)
+        if (g < int'(op_n_q[l])) begin
+          automatic logic sel;
+          if (op_odd[l] && (g == (int'(op_n_q[l]) - 1)))
+            sel = mask_q[l][2*g];
+          else
+            sel = sew32_q ? (mask_q[l][2*g] | mask_q[l][2*g+1]) : mask_q[l][g];
+          if (sel) masked_fills = masked_fills + 1;
+        end
+  endfunction
 
   // The write-side buffer keeps one beat of slack at all times: a beat is only
   // assembled into a slot that holds no beat the W channel may still read.

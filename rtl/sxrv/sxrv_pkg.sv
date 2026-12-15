@@ -609,12 +609,13 @@ package sxrv_pkg;
           // load (funct3 = 010/011); none of them is ours. The width in the encoding and the SEW
           // in vtype have to agree - RVV forbids the mismatch, and the memory unit checks it -
           // but the decoder accepts both because which one is legal is a property of vtype.
-          // vm = 1 (bit 25) as well: a masked load needs the element skipped without a fill,
-          // which the fill path does not do yet, and executing it unmasked is a wrong answer
-          // rather than a missing feature. A masked *store* is implemented - the write strobes
-          // are gated per element - and is decoded below.
+          // vm (bit 25) either way: a masked unit-stride load skips the elements v0 clears, which
+          // the fill path now does. vma = 0 (mask-undisturbed) is the case the unit cannot serve
+          // yet, and it rejects that *precisely* at accept instead of decoding it and computing a
+          // wrong answer - the fault is a property of the vtype the instruction was issued under,
+          // which the decoder does not have.
           if (((f3 == WIDTH_64) || (f3 == WIDTH_32)) &&
-              (instr[31:29] == 3'b000) && (instr[28] == 1'b0) && (instr[25] == 1'b1)) begin
+              (instr[31:29] == 3'b000) && (instr[28] == 1'b0)) begin
             case (instr[27:26])
               MOP_UNIT: begin
                 // lumop = 00000 is the plain element load. Whole-register, mask and
@@ -625,13 +626,19 @@ package sxrv_pkg;
                   d.op          = OP_VLD;
                   d.fu          = FU_HBLSU;
                   d.writes_vreg = 1'b1;
+                  d.uses_mask   = !instr[25];
                 end
               end
+              // An indexed form still requires vm = 1: the HOLSU has no mask port, so decoding a
+              // masked gather here would execute it unmasked - a wrong answer, not a missing
+              // feature. Same for the scatter below.
               MOP_INDEXED: begin
-                d.valid       = 1'b1;
-                d.op          = OP_VGATHER;   // indexed-unordered: base in rs1, offsets in vs2
-                d.fu          = FU_HOLSU;
-                d.writes_vreg = 1'b1;
+                if (instr[25] == 1'b1) begin
+                  d.valid       = 1'b1;
+                  d.op          = OP_VGATHER; // indexed-unordered: base in rs1, offsets in vs2
+                  d.fu          = FU_HOLSU;
+                  d.writes_vreg = 1'b1;
+                end
               end
               // MOP_STRIDED (mop = 10) is *not* decoded until the HBLSU consumes rs2:
               // it used to map onto OP_VLD and read a unit-stride vector instead. See
@@ -663,9 +670,11 @@ package sxrv_pkg;
                 end
               end
               MOP_INDEXED: begin
-                d.valid = 1'b1;
-                d.op    = OP_VSCATTER;        // indexed-unordered: base in rs1, offsets in vs2
-                d.fu    = FU_HOLSU;
+                if (instr[25] == 1'b1) begin
+                  d.valid = 1'b1;
+                  d.op    = OP_VSCATTER;      // indexed-unordered: base in rs1, offsets in vs2
+                  d.fu    = FU_HOLSU;
+                end
               end
               default: ;                      // MOP_STRIDED and MOP_ORDERED: not decoded
             endcase

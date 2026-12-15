@@ -1776,3 +1776,53 @@ to an arbitrary per-element pattern. Masked arithmetic is the third piece and it
 
 `make check` after this work: **512 checks** (sequencer 140, peripherals 31, lane 47, HBLSU 159,
 HOLSU 77, core 35, differential 17, geometry 6).
+
+## 15.28 The masked load: consuming an element the mask clears
+
+§15.27 ended with the reason the load half was harder than the store half: a masked store only has to
+change which bytes it strobes, while a masked load has to *retire an element it does not write*. That
+is one more condition in the fill path, and it is now in.
+
+**The rule.** A granule whose mask bits are all clear is *consumed*: no fill request is issued, and
+the beat's element counter advances anyway. That is the whole change on the datapath side —
+`ld_skip` next to `ld_fill_en`, and the advance condition becomes `(fill_en && ready) || skip`.
+Everything downstream follows: a masked-off element costs one cycle, writes nothing, and cannot stall
+on a register-file grant that will never come.
+
+**The strobes compose.** A granule whose mask selects one element of two writes that half only, which
+is the same byte-strobe machinery the store side now uses, so the fill's existing `BE_LOW` (an
+odd-length SEW-32 transfer's last granule) is AND-ed with the mask rather than replaced by it.
+
+**Three contracts had to move again.** A masked unit-stride load now decodes, so
+`T0 masked vle64.v (vm = 0) is not decoded` and its assembler-encoding twin assert the opposite. The
+masked *indexed* forms stay undecoded and that needed an explicit guard: the decoder's `vm` test had
+been in the common prefix of the load/store major opcodes, and lifting it to admit the unit-stride
+form silently admitted `vluxei64.v`/`vsuxei64.v` too — the HOLSU has no mask port, so those would
+have executed unmasked. The check that caught it was the one asserting they do *not* decode, which is
+the fourth time in this report that a check written for the old contract turned out to be the one
+guarding the new one.
+
+**`vma = 0` is refused, precisely.** Mask-undisturbed would have to leave the cleared elements holding
+their previous architectural value, which is the §15.26 copy generalised from a tail to an arbitrary
+per-element pattern. The unit cannot do that, so it faults in the accept cycle with the instruction
+word in `tval` — the same shape as a SEW mismatch, and a better answer than an unspecified one. The
+check drives a masked load with `vma = 0` and requires `fault` plus `tval`.
+
+**Measured.** A 128-element `vle64.v` with every other element selected: 64 fills for 64 selected
+elements, the other 64 granules still holding the poison, and 16 R beats in 4 bursts — the same bus
+traffic as the unmasked load, because the transfer cannot know the mask before it has read it. At
+SEW 32 with the low element of every granule selected, each fill is a half-granule write and the high
+halves keep their poison. An all-zero mask fills nothing, leaves the destination alone and completes.
+
+The unit's own fill invariant had to move with it: `exp_fills_op` is knowable at accept for an
+unmasked load, but for a masked one only after the mask phase, so the check settles it at completion,
+where the mask is certainly whole, as "one fill per selected granule, plus the copy". That is the
+invariant worth asserting — it catches a fill for a masked-off element *and* a missing one, and it
+does not depend on how the phase and the transfer overlap.
+
+**What is left of masking.** The gather/scatter units (mask port plus per-element address gating), the
+lane (one bit per element through the operand collector, so masked arithmetic), and `vma = 0` on both
+paths, which is the copy engine generalised. None of them is a decode question any more.
+
+`make check` after this work: **523 checks** (sequencer 140, peripherals 31, lane 47, HBLSU 170,
+HOLSU 77, core 35, differential 17, geometry 6).

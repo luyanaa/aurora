@@ -230,6 +230,7 @@ module tb_hblsu_env #(
       drain_data[l] <= drain_en[l] ? vrf_mem[l][drain_reg[l]][drain_elem[l]] : '0;
   end
 
+
   // ---------------------------------------------------------------------------
   // Memory preload / inspection through the model's testbench port: one byte per cycle
   // to seed, one combinational read to check. Nothing here reaches into the instance.
@@ -536,7 +537,7 @@ module tb_hblsu_env #(
                            input int unsigned vl = VL_ELEMS,
                            input bit vta = 1'b1, input int unsigned acc_reg = 0,
                            input bit sew32 = 1'b0, input bit masked = 1'b0,
-                           input int unsigned mask_reg = 0);
+                           input int unsigned mask_reg = 0, input bit vma = 1'b1);
     req       = '0;
     req.op    = is_store ? sxrv_pkg::OP_VST : sxrv_pkg::OP_VLD;
     req.fu    = sxrv_pkg::FU_HBLSU;
@@ -552,6 +553,7 @@ module tb_hblsu_env #(
     req.pr_mask   = 8'(mask_reg);
     // vsew = 010 is SEW 32 (bits [25:23]) and vta is bit 6.
     req.vtype = (vta ? 64'h0000_0000_0000_0040 : 64'h0000_0000_0000_0000) |
+                (vma ? 64'h0000_0000_0000_0080 : 64'h0000_0000_0000_0000) |
                 (sew32 ? 64'h0000_0000_0000_0010 : 64'h0);
     // The unit checks that the width named by the instruction agrees with the SEW in vtype, so a
     // request has to carry a well-formed instruction word rather than zero: funct3 = 111 is the
@@ -621,7 +623,7 @@ module tb_hblsu_env #(
                         input int unsigned vl = VL_ELEMS,
                         input bit vta = 1'b1, input int unsigned acc_reg = 0,
                         input bit sew32 = 1'b0, input bit masked = 1'b0,
-                        input int unsigned mask_reg = 0);
+                        input int unsigned mask_reg = 0, input bit vma = 1'b1);
     bit quiet, acc;
     int unsigned c0, rb0, wb0, ra0, wa0, ba0;
     ok = 1'b0;
@@ -632,7 +634,7 @@ module tb_hblsu_env #(
     wa0 = axi_aw_bursts;
     ba0 = axi_b_resps;
     @(negedge clk_i);
-    drive_req(is_store, base, vreg, idx, vl, vta, acc_reg, sew32, masked, mask_reg);
+    drive_req(is_store, base, vreg, idx, vl, vta, acc_reg, sew32, masked, mask_reg, vma);
     wait_accept(acc);
     wait_done(idx, ok);
     ok = ok && acc;
@@ -1282,6 +1284,113 @@ module tb_hblsu_env #(
     check("masked store with an empty mask wrote nothing", bad == 0);
   endtask
 
+  // ---------------------------------------------------------------------------
+  // Masked load: the elements v0 clears are consumed without a fill
+  //
+  // A skipped element costs a cycle and no register-file write, so the check has to see both: the
+  // selected elements hold the memory's values, every other granule still holds the poison the
+  // destination was filled with, and the bus traffic is the same as the unmasked load's.
+  // ---------------------------------------------------------------------------
+  task automatic masked_load_test();
+    bit ok;
+    int unsigned bad, total;
+    int unsigned i, g;
+    logic [7:0]  b;
+    logic [63:0] exp;
+
+    // ---- SEW 64, 128 elements, every other element selected
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'h3A);
+    fill_vreg(VREG_B, 64'h1BAD_0000_0000_0000, 64'd9);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++)
+        vrf_mem[l][0][g] = ((l * ELEMS + g) % 2 == 0) ? 64'd1 : 64'd0;
+    clear_hits();
+    run_op(1'b0, 64'(MASK_BASE), VREG_B, 40, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
+    check("masked load (e64) completes once and echoes idx/gen", ok);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) begin
+        exp = ((l * ELEMS + g) % 2 == 0) ? 64'h3A3A_3A3A_3A3A_3A3A
+                                        : (64'h1BAD_0000_0000_0000 + 64'd9 * 64'(l * ELEMS + g));
+        if (vrf_mem[l][VREG_B][g] !== exp) begin
+          bad = bad + 1;
+          if (bad < 4)
+            $display("FAIL masked load lane %0d granule %0d: got %h expected %h", l, g,
+                     vrf_mem[l][VREG_B][g], exp);
+        end
+      end
+    check("masked load (e64) wrote the selected elements and left the rest alone", bad == 0);
+    hit_stats(bad, total);
+    check("masked load (e64) filled exactly the 64 selected elements", (total == 64) && (bad == 0));
+    check("masked load (e64) read the whole register off the bus",
+          (meas_rbeats == 16) && (meas_rbursts == 4));
+
+    // ---- SEW 32, 128 elements, only the low element of every granule selected: each filled
+    // granule is half-written, which is the case a whole-granule fill cannot express.
+    for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'h5E);
+    fill_vreg(VREG_B, 64'h2222_0000_0000_0000, 64'd3);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) vrf_mem[l][0][g] = 64'h0000_0000_0000_0001;
+    clear_hits();
+    run_op(1'b0, 64'(MASK_BASE), VREG_B, 41, ok, VL_ELEMS, 1'b1, 0, 1'b1, 1'b1, 0);
+    check("masked load (e32) completes once", ok);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) begin
+        exp = 64'h2222_0000_0000_0000 + 64'd3 * 64'(l * ELEMS + g);
+        // Only elements below vl are touched at all: 128 elements is two of the four lanes, and
+        // the other two keep their poison in both halves. Below vl, the low element is selected
+        // and comes from memory while the high one is masked off and keeps the poison.
+        if (vrf_mem[l][VREG_B][g][31:0] !==
+            (((l * 2 * ELEMS + 2 * g) < VL_ELEMS) ? 32'h5E5E_5E5E : exp[31:0])) begin
+          bad = bad + 1;
+          if (bad < 4)
+            $display("FAIL masked load e32 lane %0d granule %0d low: %h", l, g,
+                     vrf_mem[l][VREG_B][g][31:0]);
+        end
+        if (vrf_mem[l][VREG_B][g][63:32] !== exp[63:32]) begin
+          bad = bad + 1;
+          if (bad < 4)
+            $display("FAIL masked load e32 lane %0d granule %0d high: %h", l, g,
+                     vrf_mem[l][VREG_B][g][63:32]);
+        end
+      end
+    check("masked load (e32) filled only the low half of every granule", bad == 0);
+
+    // ---- an all-zero mask fills nothing at all
+    fill_vreg(VREG_B, 64'h3333_0000_0000_0000, 64'd3);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) vrf_mem[l][0][g] = 64'd0;
+    clear_hits();
+    run_op(1'b0, 64'(MASK_BASE), VREG_B, 42, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
+    check("masked load with an empty mask completes", ok);
+    hit_stats(bad, total);
+    check("masked load with an empty mask filled nothing", total == 0);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++)
+        if (vrf_mem[l][VREG_B][g] !== (64'h3333_0000_0000_0000 + 64'd3 * 64'(l * ELEMS + g)))
+          bad = bad + 1;
+    check("masked load with an empty mask left the destination alone", bad == 0);
+
+    // ---- vma = 0 is refused at accept, precisely, with the instruction word in tval
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) vrf_mem[l][0][g] = 64'd1;
+    @(negedge clk_i);
+    drive_req(1'b0, 64'(MASK_BASE), VREG_B, 43, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0, 1'b0);
+    wait_accept(ok);
+    check("masked load under vma = 0 is accepted then faults", ok);
+    ok = 1'b0;
+    for (int unsigned n = 0; n < DONE_BUDGET; n = n + 1) begin
+      if (done_valid) begin
+        ok = done.fault && (done.idx == 4'd43) && (done.tval == {32'h0, req.instr});
+        break;
+      end
+      @(negedge clk_i);
+    end
+    check("masked load under vma = 0 faults with the instruction word in tval", ok);
+  endtask
+
   task automatic vl_edge_test();
     bit ok;
     int unsigned bad, checked, bad_lo, bad_hi;
@@ -1573,6 +1682,7 @@ module tb_sxrv_hblsu;
     i_env4.store_source_test();
     i_env4.tail_copy_test();
     i_env4.masked_store_test();
+    i_env4.masked_load_test();
     i_env4.vl_edge_test();
 
     axi_ram_direct_test();
