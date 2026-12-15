@@ -1145,3 +1145,55 @@ overlay will drive it from the CSR file), an *illegal* `frm` value (5–7) is tr
 therefore faults, which is close enough to the architectural `illegal instruction` for now but not
 identical, and `vxrm` — the vector fixed-point rounding mode — has no consumer yet because the
 fixed-point instructions do not exist.
+
+## 15.19 What FP32 packed actually costs, and why it is not in this round
+
+The next item on the FP list is two binary32 per cycle per lane, which `fpnew` supports through
+`EnableVectors` and which would double the binary32 peak. It is also the one remaining FP item that
+is not local to the datapath, and the honest thing is to say what it touches before writing it.
+
+**Where we stand.** `vtype` currently accepts exactly one configuration: `vsew = 011` (64-bit) and
+`vlmul = 000` (LMUL 1). Anything else sets `vill`, and `vill` forces `vl = 0`:
+
+```systemverilog
+if (!((t[5:3] == VSEW_64) && (t[2:0] == VLMUL_1))) t = t | VTYPE_VILL;
+```
+
+So an SEW-32 program today gets `vl = 0` and executes nothing. That is a loud failure, not a silent
+one — which is why it has been acceptable to leave it — but it means FP32 is not a `+define+` away.
+
+**What has to change, in dependency order:**
+
+| Layer | Change | Why it is not optional |
+| --- | --- | --- |
+| `vtype` / CSR | accept `vsew = 010`, and `VLMAX = VLEN/32` = 512 elements | `vl` arithmetic and every `elems` computation downstream |
+| VRF element addressing | one 64-bit word holds **two** binary32; element *e* is word *e/2*, half *e%2* | the lane currently does one element per word; packing is the feature |
+| write strobe | a packed store may write 4 of 8 bytes, or 8 without disturbing the upper half | `vl` odd, masks, and tail-undisturbed all land here |
+| LSU | 4-byte element size: byte offsets, beat counts, `WSTRB` patterns, the per-lane burst length | the HBLSU's arithmetic is written for 8-byte elements |
+| lane datapath | two results per word per cycle, `fmt = binary32`, flags OR-ed across both | the actual 2× |
+| decode | which forms are legal at SEW 32 (`vfmacc.vv` yes, `vle64.v` no) | an SEW mismatch must fault, not read the wrong number of bytes |
+
+Five of those six are shared with *any* second element width, not just FP32 — SEW-8/16/32 integer
+support would need the same. That is the real cost: FP32 packed is not an FPU feature, it is the
+element-width parameterisation of the VRF, the LSU and the lane, with an FPU that can consume it.
+
+**The plan, in three landable stages** (each green on its own, none leaving a half-working SEW):
+
+1. **Element width as a parameter, 64-bit only.** `elem_bytes` threaded through VRF addressing, the
+   lane and both LSUs with the value fixed at 8. No behaviour change, and the whole suite has to stay
+   green — which is the point: it proves the parameterisation is complete before anything depends on
+   it.
+2. **SEW-32 integer.** `vtype` accepts 32 bits, VLMAX doubles, LSU handles 4-byte elements and
+   strobes, `vadd.vv`/`vle32.v`/`vse32.v` work. Verified against Spike, which is now installed and
+   already runs the triad.
+3. **FP32 packed.** `fpnew` with `EnableVectors`, two binary32 per word per cycle, the flags OR-ed
+   across both halves, and a throughput check in the shape of `L14` that fails at the unpacked rate.
+
+Stage 2 is the one that has to be right before stage 3 means anything: a packed FP32 lane writing
+into a VRF that indexes 64-bit elements would pass a directed test and produce garbage on any
+mixed-precision program.
+
+**Decision.** Not started this round. Doing it as one coherent change rather than adding an `ifdef`
+for a second element width is the difference between a parameterised design and two designs sharing
+a file, and the branches of a half-finished SEW path tend to be exactly the ones nobody re-reads.
+The ordering above is what the next round should follow.
