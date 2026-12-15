@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Copyright 2025 Aurora / SX-RV contributors
+# SPDX-License-Identifier: SHL-2.0
+#
+# Build verif/toolchain/rvv_triad.S with the RISC-V GNU toolchain, run it in Spike, and write the
+# resulting C array to verif/toolchain/golden/triad_c.hex. That file is the reference the RTL run
+# has to reproduce byte for byte; nothing in this repository computes it.
+#
+# Skips (exit 0 with a note) when the toolchain or Spike is missing, so `make check` stays runnable
+# on a machine without them.
+#
+# Environment overrides: CROSS (default riscv64-unknown-elf-), SPIKE (default spike, and
+# /opt/riscv-spike/bin/spike is looked for first), SPIKEFLAGS.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SRC="$ROOT/verif/toolchain/rvv_triad.S"
+OUTDIR="$ROOT/verif/toolchain/golden"
+WORK="$(mktemp -d)"
+
+CROSS="${CROSS:-riscv64-unknown-elf-}"
+if [ -z "${SPIKE:-}" ]; then
+  if [ -x /opt/riscv-spike/bin/spike ]; then SPIKE=/opt/riscv-spike/bin/spike; else SPIKE=spike; fi
+fi
+SPIKEFLAGS="${SPIKEFLAGS:---isa=rv64gcv}"
+
+for tool in "${CROSS}gcc" "${CROSS}objdump" "${CROSS}nm"; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "SKIP spike golden: '$tool' not found (set CROSS=... for a different toolchain prefix)"
+    exit 0
+  fi
+done
+if ! command -v "$SPIKE" >/dev/null 2>&1; then
+  echo "SKIP spike golden: '$SPIKE' not found (set SPIKE=... or build riscv-isa-sim)"
+  exit 0
+fi
+
+ELF="$WORK/rvv_triad.elf"
+"${CROSS}gcc" -march=rv64gcv -mabi=lp64d -nostdlib -nostartfiles -Wl,--no-warn-rwx-segments \
+  -Wl,--section-start=.text=0x80000000 -Wl,-e,_start -o "$ELF" "$SRC"
+
+# Spike's interactive console advances to a numeric PC and dumps memory; the label comes from the
+# symbol table so the script does not hardcode an address that moves when the program changes.
+DONE_PC="$("${CROSS}nm" "$ELF" | awk '$3 == "done" { print $1 }')"
+if [ -z "$DONE_PC" ]; then
+  echo "FAIL spike golden: label 'done' is not in the symbol table"
+  exit 1
+fi
+
+C_BASE=$((0x80030000))
+C_BYTES=$((300 * 8))
+CMDS="$WORK/spike.cmds"
+cat > "$CMDS" <<EOF
+until pc 0 0x$DONE_PC
+mem $C_BASE $C_BYTES
+quit
+EOF
+
+"$SPIKE" $SPIKEFLAGS -d --debug-cmd="$CMDS" "$ELF" > "$WORK/spike.log" 2>&1 || true
+
+# Spike's mem dump is "0xADDR: 0xWORD 0xWORD ..." (or bare words, depending on version): take every
+# 16-hex-digit token in order and stop at C_BYTES worth.
+mkdir -p "$OUTDIR"
+grep -oE '0x[0-9a-fA-F]{16}' "$WORK/spike.log" | sed 's/^0x//' | tr 'A-F' 'a-f' \
+  | head -n "$((C_BYTES / 8))" > "$OUTDIR/triad_c.hex"
+
+GOT=$(wc -l < "$OUTDIR/triad_c.hex")
+if [ "$GOT" -ne "$((C_BYTES / 8))" ]; then
+  echo "FAIL spike golden: expected $((C_BYTES / 8)) words of C, extracted $GOT"
+  echo "---- spike log (tail) ----"
+  tail -20 "$WORK/spike.log"
+  exit 1
+fi
+
+# The array is C[i] = 5i; check the first and last word here so a broken run fails loudly instead
+# of producing a golden file that happens to be plausible.
+FIRST="$OUTDIR/triad_c.hex"
+if [ "$(sed -n 1p "$FIRST")" != "0000000000000000" ] || [ "$(sed -n 300p "$FIRST")" != "00000000000005dc" ]; then
+  echo "FAIL spike golden: C[0] or C[299] is not 5i"
+  sed -n '1p;300p' "$FIRST"
+  exit 1
+fi
+
+echo "PASS spike golden: 300 words of C written to verif/toolchain/golden/triad_c.hex (C[i] = 5i)"

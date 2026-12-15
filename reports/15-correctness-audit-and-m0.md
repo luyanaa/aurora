@@ -768,3 +768,57 @@ installing anything; the execution comparison still needs Spike, which is not on
 
 `make check` after this work: **419 checks** (sequencer 134, peripherals 22, lane 28, HBLSU 141,
 HOLSU 77, core 17).
+
+## 15.14 The reference toolchain, installed and used
+
+The differential milestone needed two things this machine did not have: a RISC-V toolchain and
+Spike. Both are now installed, and the installation itself produced a finding worth recording.
+
+**GNU toolchain, from Debian trixie.** `gcc-riscv64-unknown-elf` (14.2.0) and
+`binutils-riscv64-unknown-elf` (2.44). It assembles the same thirteen instructions as clang 19, word
+for word — `vsetvli t0, a0, e64, m1, ta, ma` is `0x0d8572d7`, `vle64.v v1, (a1)` is `0x0205f087`,
+`vadd.vv v2, v1, v1` is `0x02108157`, `vse64.v v2, (a2)` is `0x02067127`. Two independent
+implementations agreeing with the table in §15.13 is the strongest statement available that the
+decoder's field map is the ISA's and not ours.
+
+It also confirms the policy-suffix finding from the other direction: GNU as rejects
+`vsetvli t0, a0, e64, m1` exactly as clang does, so the two-field form is now a legacy spelling.
+
+**Spike, from source.** There is no Debian package, so `riscv-isa-sim` is built and installed to
+`/opt/riscv-spike`. Two things cost time and are worth writing down for the next machine:
+
+* A `--depth 1` clone has no submodules, and the build fails immediately on
+  `berkeley-softfloat-3/source/include/softfloat.h`. `git submodule update --init --recursive` is
+  required *before* configuring, not after the first failure looks like a missing package.
+* On two cores the build is roughly half an hour: spike compiles one translation unit per
+  instruction, about 1 600 of them.
+
+**The first program that is not a directed test.** `verif/toolchain/rvv_triad.S` is a strip-mined
+STREAM triad — `C[i] = A[i]*B[i] + C[i]` with `A[i] = i`, `B[i] = 3`, `C[i] = 2i`, so the answer is
+`5i` and is exact in IEEE-754. N = 300 is deliberately not a multiple of either vlmax (Spike's
+VLEN is 128 bits, two elements; SX-RV's is 16384, 256), so the last iteration is partial and the
+result must not depend on VLEN. `scripts/run_spike_golden.sh` (target `make spike-golden`) builds
+it, advances Spike's console to the `done` label from the symbol table, dumps C, and refuses to
+write the golden file unless C[0] and C[299] are 5i. The file it produces,
+`verif/toolchain/golden/triad_c.hex`, is the reference the RTL run has to reproduce byte for byte;
+nothing in this repository computes it.
+
+The script skips cleanly when the toolchain or Spike is absent, and neither `make spike-golden` nor
+its output is part of `make check`: a check that silently skips is not a check, and a fifteen-minute
+simulator build does not belong in a loop that runs every few minutes.
+
+**What is still missing for the differential, and it is the RTL side, not the reference side.** The
+RTL has no scalar core in simulation: `sxrv_core` is the vector back-end behind the CV-X-IF
+boundary, and the strip-mined program's pointer arithmetic, loop and `vsetvli` sequence are scalar
+work that only CVA6 can execute. The comparison therefore needs one of two things, and the second is
+the one to build first:
+
+1. the CVA6 + Aurora SoC simulated together, which is the M1 integration item; or
+2. a vector-trace driver: execute `rvv_triad.elf`'s scalar instructions in the testbench (they are
+   a dozen instructions in a loop), hand each vector instruction to the sequencer with the scalar
+   operands `rs1`/`rs2` and the `vl`/`vtype` the program established, then dump the VRF and memory
+   and compare against `triad_c.hex`.
+
+The second is a few hundred lines of testbench and it exercises exactly what a differential is for -
+the vector datapath against a reference implementation - without waiting for the scalar core to
+boot. It is the next increment.

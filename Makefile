@@ -45,6 +45,7 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
 .PHONY: all lint sim sim-fpu sim-shim deps-fpu area anchors overlay generator gen-test gen-check check clean \
+        tc-encodings spike-golden \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare
 
@@ -188,6 +189,12 @@ check: lint sim area anchors overlay gen-check tc-encodings
 # cleanly when no RISC-V assembler is installed, so `make check` still works without one.
 tc-encodings:
 	@./scripts/check_toolchain_encodings.sh
+
+# The reference result of verif/toolchain/rvv_triad.S, produced by Spike. Not part of `check`:
+# it needs the RISC-V GNU toolchain and a Spike binary, and the upstream build is a fifteen-minute
+# `make -j` on two cores. Skips cleanly when either is missing.
+spike-golden:
+	@./scripts/run_spike_golden.sh
 
 clean:
 	rm -rf $(BUILD)
