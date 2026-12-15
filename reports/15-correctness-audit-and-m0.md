@@ -1009,6 +1009,14 @@ rounding mode from `frm`, and exception flags accumulated per instruction. None 
 rate argument; the first would double the binary32 peak, the other two are bookkeeping the FSM has no
 home for yet.
 
-One consequence for the build: `make sim-fpu` (the cvfpu path) is unchanged, and its latency is its
-own; the queue back-pressures the launch rather than assuming a number, so a deeper pipe costs a
-larger `FPQ_DEPTH`, not a slower lane.
+**The correctly-rounded path has a different limit, and it is the wrapper.** `make sim-fpu` runs the
+same three testbenches against `sxrv_fp_fma`, and the same 32-element FMA takes 97 cycles there
+(3.03 per element) instead of 37. The cause is not the lane or the queue: `sxrv_fp_fma` instantiates
+`fpnew` *combinational* (no pipe registers) behind a single-entry output buffer, so the sequence is
+accept, buffer full, consume - one operation every third cycle, whatever the lane can absorb. The
+lane's queue back-pressures the launch instead of assuming a latency, which is why the same RTL gives
+1.15 per element on one macro and 3.03 on the other, and why the two checks are gated on
+`SXRV_USE_CVFPU` with different bounds rather than pretending one number fits both. Bringing that
+path to one operation per cycle means metering the wrapper's output or enabling fpnew's pipe
+registers, and it is the obvious next piece of work on the FP path - with the caveat that a
+combinational FPU is a simulation economy, not a 1.6 GHz design.
