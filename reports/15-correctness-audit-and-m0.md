@@ -1451,3 +1451,54 @@ against a second implementation of the ISA.
 
 `make check` after this work: **477 checks** (sequencer 139, peripherals 31, lane 41, HBLSU 141,
 HOLSU 77, core 32, differential 10, geometry 6), lint clean, area/anchors/overlay/generator green.
+
+## 15.23 The SEW-32 differential: a toolchain program, agreed with Spike
+
+The last two sections built the width. This one is the check that they were built correctly against
+something other than my own expectations, and it is the first time a four-byte element travels the
+whole way: assembly source → toolchain encoding → decoder → loader → lane → store → memory, with a
+second implementation of the ISA saying what the answer is.
+
+**The program.** `verif/toolchain/rvv_add32.S`, the same shape as the SEW-64 triad and deliberately
+dull:
+
+```
+loop:
+        beqz    a0, done
+        vsetvli t0, a0, e32, m1, ta, ma
+        vle32.v v1, (a1)
+        vle32.v v2, (a2)
+        vadd.vv v3, v1, v2
+        vse32.v v3, (a3)
+        sub     a0, a0, t0
+        slli    t5, t0, 2          # four bytes per element, not eight
+        ...
+```
+
+with `A[i] = i`, `B[i] = 3` as `int32`, so `C[i] = i + 3` exactly. Integers, not binary32: the lane
+has no packed binary32 datapath yet, and a program it cannot execute would test the fault path
+rather than the width. The property under test is the element width.
+
+**The goldens.** `scripts/run_spike_golden32.sh` builds it with the same toolchain, runs it in
+Spike, and dumps 150 words — two elements per word, because Spike's `mem` prints 64 bits. It checks
+`C[0..1]`, `C[2..3]` and `C[298..299]` against `i + 3` before writing the file, so a plausible but
+wrong golden fails here rather than silently agreeing with the RTL.
+
+**The run.** One iteration, because our VLMAX at SEW 32 is 512 and the array is 300 elements. Spike
+runs the same binary at VLEN 128 and therefore strips eight times. Both produce the same 300
+elements, which is the property the differential exists to check: the answer does not depend on how
+wide the machine is. The comparison is per 32-bit element, read out of memory two at a time, so a
+sum written into the wrong half of a granule — the defect a packed datapath actually has — shows up
+as a neighbour mismatch rather than being hidden by a 64-bit compare.
+
+| | SEW 64 (triad) | SEW 32 (add) |
+| --- | --- | --- |
+| Loop instructions from the ELF | 6 | 5 |
+| Elements compared | 300 | 300 (150 words) |
+| Our VLMAX | 256 | 512 |
+| Spike's VLMAX | 2 | 4 |
+| RTL iterations | 2 | 1 |
+| Result | matches Spike | matches Spike |
+
+`make check` after this work: **484 checks** (sequencer 139, peripherals 31, lane 41, HBLSU 141,
+HOLSU 77, core 32, differential 17, geometry 6), lint clean, area/anchors/overlay/generator green.

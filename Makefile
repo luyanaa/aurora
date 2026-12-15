@@ -109,6 +109,8 @@ sim-geo:
 sim-diff:
 	@test -f verif/toolchain/golden/triad_c.hex || \
 	  { echo "missing goldens: run 'make spike-golden'"; exit 2; }
+	@test -f verif/toolchain/golden/add32_c.hex || \
+	  { echo "missing SEW-32 goldens: run 'make spike-golden'"; exit 2; }
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_diff --Mdir $(BUILD)/obj_diff \
 	  -o sim_diff $(CORE) verif/tb_sxrv_diff.sv
@@ -217,6 +219,7 @@ tc-encodings:
 # `make -j` on two cores. Skips cleanly when either is missing.
 spike-golden:
 	@./scripts/run_spike_golden.sh
+	@./scripts/run_spike_golden32.sh
 
 clean:
 	rm -rf $(BUILD)

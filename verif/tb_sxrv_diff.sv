@@ -337,11 +337,18 @@ module tb_sxrv_diff;
   // The golden array
   // ---------------------------------------------------------------------------
   logic [63:0] golden [0:N-1];
+  // The SEW-32 program: five loop instructions and 150 words of answer, two elements each.
+  localparam int unsigned W32_WORDS = N / 2;
+  logic [31:0] loop32 [0:7];
+  logic [63:0] golden32 [0:W32_WORDS-1];
 
   initial begin
     for (int unsigned i = 0; i < LOOP_WORDS; i++) loop_words[i] = 32'h0;
     $readmemh("verif/toolchain/golden/triad_loop.hex", loop_words);
     $readmemh("verif/toolchain/golden/triad_c.hex", golden);
+    for (int unsigned i = 0; i < 8; i++) loop32[i] = 32'h0;
+    $readmemh("verif/toolchain/golden/add32_loop.hex", loop32);
+    $readmemh("verif/toolchain/golden/add32_c.hex", golden32);
   end
 
   // ---------------------------------------------------------------------------
@@ -446,6 +453,81 @@ module tb_sxrv_diff;
       end
     end
     check("every element of C matches Spike byte for byte", bad == 0);
+
+    // ---- the same loop at four bytes per element -----------------------------------------
+    //
+    // Nothing above changed width; this whole section is the width. The program is
+    // rvv_add32.S, the encodings are vle32.v / vse32.v / vadd.vv, and the reference is Spike
+    // running that binary. Two elements share each 64-bit read, so a lane that wrote the right
+    // 32-bit sum into the wrong half shows up here as a neighbour mismatch.
+    begin
+      logic [63:0] unused32;
+      logic [63:0] vl32, avl32, pa, pb, pc;
+      int unsigned n32, bad32, iter32;
+      bit ok32;
+      logic [63:0] word;
+
+      n32 = 0;
+      for (int unsigned i = 0; i < 8; i++)
+        if (loop32[i] != 32'h0) n32++;
+      check("the SEW-32 loop body was read from the toolchain output (5 vector instructions)",
+            n32 == 5);
+      check("  word 0 is vsetvli",      sxrv_decode(loop32[0]).is_vsetvl);
+      check("  word 1 is a 32-bit load",
+            (sxrv_decode(loop32[1]).op == OP_VLD) && (loop32[1][14:12] == 3'b110));
+      check("  word 4 is a 32-bit store",
+            (sxrv_decode(loop32[4]).op == OP_VST) && (loop32[4][14:12] == 3'b110));
+
+      // A[i] = i, B[i] = 3, C[i] = 2i as int32, two elements per 64-bit write.
+      for (int unsigned i = 0; i < N; i = i + 2) begin
+        wr64(A_BASE + 32'(4 * i), {32'(i + 1), 32'(i)});
+        wr64(B_BASE + 32'(4 * i), 64'h0000_0003_0000_0003);
+        wr64(C_BASE + 32'(4 * i), 64'h0000_0000_0000_0000);
+      end
+
+      avl32 = 64'(N);
+      pa = 64'(A_BASE);
+      pb = 64'(B_BASE);
+      pc = 64'(C_BASE);
+      iter32 = 0;
+      while ((avl32 != 0) && (iter32 < 64)) begin
+        issue_word(loop32[0], avl32, '0, unused32, ok32);
+        vl32 = last_result;
+        if (!ok32 || (vl32 == 0)) begin
+          $display("FAIL SEW-32 vsetvli returned vl = %0d", vl32);
+          errors = errors + 1;
+          break;
+        end
+        issue_word(loop32[1], pa, '0, unused32, ok32);
+        if (!ok32) break;
+        issue_word(loop32[2], pb, '0, unused32, ok32);
+        if (!ok32) break;
+        issue_word(loop32[3], '0, '0, unused32, ok32);
+        if (!ok32) break;
+        issue_word(loop32[4], pc, '0, unused32, ok32);
+        if (!ok32) break;
+        avl32 = avl32 - vl32;
+        pa = pa + (vl32 * 4);
+        pb = pb + (vl32 * 4);
+        pc = pc + (vl32 * 4);
+        iter32++;
+      end
+      check("the SEW-32 loop ran to completion (avl reached zero)", avl32 == 0);
+      check("the queue is empty after the last SEW-32 store", empty);
+
+      bad32 = 0;
+      for (int unsigned i = 0; i < W32_WORDS; i++) begin
+        rd64(C_BASE + 32'(8 * i), word);
+        if (word !== golden32[i]) begin
+          bad32 = bad32 + 1;
+          if (bad32 <= 4)
+            $display("FAIL C32[%0d..%0d]: RTL %h, Spike %h", 2 * i, 2 * i + 1, word,
+                     golden32[i]);
+        end
+      end
+      check("every 32-bit element of C matches Spike byte for byte", bad32 == 0);
+      $display("  SEW-32: %0d iterations, %0d AR and %0d AW bursts", iter32, ar_n, aw_n);
+    end
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (iterations=%0d, vlmax=%0d)", checks, errors, iter, VL_ELEMS);
