@@ -1826,3 +1826,204 @@ paths, which is the copy engine generalised. None of them is a decode question a
 
 `make check` after this work: **523 checks** (sequencer 140, peripherals 31, lane 47, HBLSU 170,
 HOLSU 77, core 35, differential 17, geometry 6).
+
+## 15.29 The mask was not a packed bit vector, and neither was the access
+
+§15.28 shipped a masked load that passed every check it had. Two of its premises were wrong, and both
+are the kind that a test which only ever selects element 0 of a granule cannot see.
+
+### 15.29.1 The layout
+
+RVV 1.0 defines the mask as a **packed bit vector**: the predicate of element *i* is bit *i* of `v0`,
+at every SEW and every LMUL, and changing SEW does not move a bit. What §15.28 implemented was the
+layout a datapath produces if it never leaves the datapath — one flag in the low bit of each SEW-wide
+element, read back by walking every granule of every lane:
+
+```systemverilog
+if (sew32_q) begin
+    mask_q[l][2*cg]     <= drain_data_i[l][0];
+    mask_q[l][2*cg + 1] <= drain_data_i[l][32];
+end else begin
+    mask_q[l][cg]       <= drain_data_i[l][0];
+end
+```
+
+The two layouts agree exactly while a lane owns at most 64 elements *and* every element starts a
+granule. At SEW 32 with 64 elements per lane, element *i*'s flag sits at bit 0 of element *i* while the
+architectural bit *i* lives in granule *i*/64 — so the first 64 elements read correctly and the rest do
+not, and a mask produced under one SEW is misread under the other. The checks could not tell: every one
+of them selected element 0 of each granule, which is the one element where the layouts coincide.
+
+**Storage follows the bit vector.** A mask bit is a bit of the register's bit vector, so it lives where
+a byte of that register would: bit *i* is at lane *i*/(64·ELEMS) of that lane's slice. With
+VLEN = 16384 every mask bit — 256 at SEW 64, 512 at SEW 32 — fits inside lane 0. That has two
+consequences worth stating because they are the reason this layout is the right one: storing `v0` with
+a byte store now emits the architectural bytes, and the fetch reads one lane instead of all of them.
+The mask phase fell from 32 cycles (a granule per lane per cycle) to two at SEW 64 and four at SEW 32.
+
+**Distribution has one owner.** `rtl/sxrv/sxrv_mask_unit.sv` turns the packed words into a per-lane
+element predicate and a per-lane granule select; the run scan that the memory units build bursts from
+is `sxrv_pkg::sxrv_mask_run`. HBLSU instantiates the first and calls the second, and HOLSU, the lane's
+ALU/FMA and the permutation unit are meant to consume the same two. It is combinational, so the cost
+is wiring rather than state.
+
+`verif/tb_sxrv_mask_unit.sv` now probes the layout directly — bit *i* selects exactly element *i* of
+lane *i*/ECUR and nothing else, at both widths, across the word boundary, plus the granule fold and
+eight run-scan cases. **27 checks.** This is the test that would have caught §15.28's bug in a second
+rather than in a review.
+
+### 15.29.2 The access
+
+§15.28's masked load issued the *same bursts* as an unmasked one and decided per element whether to
+keep the data. That is correct only while every byte of the range is readable. Under a mask, RVV
+requires that a cleared element not fault, and a burst that covers it is an access: an unmapped page,
+a PMP/PMA-denied range, an MMIO window or a bus-error address under a cleared element would all raise
+an exception the architecture says must not happen.
+
+**The mask decides the burst.** A lane's beats are grouped into runs of consecutive beats that hold at
+least one selected granule, and one AR is issued per run: address = lane window + first beat, length =
+run length. A lane has at most one run in flight, so the beat slot inside a run is `run first beat +
+beat in run` — no ring, no credit loop, because the per-lane beat buffers cover a whole lane window
+anyway. Precision is at the beat, and that is exact for the fault question rather than merely
+convenient: a beat is 64 bytes, so it cannot straddle a 4 KiB page, and a granule sharing a beat with a
+selected one can never be the reason a mapping is consulted.
+
+With `v0` all ones the scan finds one run covering the lane, which is the single burst per lane the
+unit has always issued — so the unmasked path is the masked path with a degenerate mask, not a second
+engine. The four lanes of the testbench issue 16 beats in 4 bursts either way.
+
+| Case (128-element `vle64.v`, latency 4) | Beats | Bursts | Cycles |
+| --- | --- | --- | --- |
+| every other element selected | 16 | 4 | 71 |
+| low half of every granule (SEW 32) | 16 | 4 | 57 |
+| one element selected | 1 | 1 | 47 |
+| empty mask | 0 | 0 | 42 |
+
+The last row is worth reading twice: an empty mask used to move a whole register's worth of bus
+traffic to discover it had nothing to keep.
+
+### 15.29.3 Agnostic is ones, not whatever was in the register
+
+The destination of a load is a fresh physical register. §15.28 left every element it did not write
+holding that register's previous content, and called it agnostic. No policy allows that: tail-agnostic
+permits *the old architectural value* or *all ones*, and mask-agnostic does the same, so stale data
+from an unrelated register is neither. The same argument applies to the masked-off elements inside a
+fetched beat, and to a tail under `vta = 1`.
+
+**The copy engine became a completion engine.** Instead of walking a tail range, it now walks a
+per-lane written bitmap (`2·ELEMS` halves per lane) and writes whatever is missing, choosing the
+granule with a priority encoder so a complete destination costs one cycle to discover and nothing
+more. A missing granule is new-value ones when its policy is agnostic and a copy from the old mapping
+(`pr_acc`) when it is undisturbed; `vta` decides the tail, `vma` decides the masked-off halves, and the
+half the odd-length SEW-32 transfer stopped in is a tail element rather than a masked one. Because the
+walk is driven by the bitmap rather than by a range, it is also exact for a masked load — the granules
+inside a fetched beat come from the transfer, the ones in beats the mask kept off the bus come from
+here.
+
+It also starts per lane, as soon as that lane's own transfer is done, which is why making it *do more*
+made the undisturbed tail cheaper:
+
+| `vle64.v`, vl = 40 | §15.26 | now |
+| --- | --- | --- |
+| tail undisturbed (`vta = 0`) | 108 cycles | 75 cycles |
+| tail agnostic (`vta = 1`) | 43 cycles, tail left stale | 51 cycles, tail = ones |
+| full length (vl = 128), either policy | 67 cycles | 67 cycles |
+
+The 24-cycle difference between the two policies is now exactly the copy's extra read per granule of
+the longest tail, and a full-length load pays nothing at all.
+
+### 15.29.4 What moved, and what the checks had to stop asserting
+
+Four checks encoded the old contract and now encode the new one. None of them was deleted, and each
+reason is stated here as well as in the commit:
+
+- `short load (vl=40) left the tail 40..127 undisturbed` → `wrote ones in the tail`. Asserting that a
+  `vta = 1` tail keeps its poison is asserting stale data, which is the §15.29.3 defect.
+- `mid-beat load (vl=44) left the tail 44..127 undisturbed` → same.
+- `check_fill_hits(..., 40)` → `..., VL_ELEMS`: the fill count is no longer `vl`, because a masked load
+  writes elements it never fetched. The unit's own invariant moved with it: the completion-count check
+  is replaced by "every granule half of the destination is written and no half is written twice",
+  which is stronger — it holds for every mask, both widths and both policies.
+- `tail-agnostic (e64, vl=40) leaves the tail alone` → `writes ones in the tail`, and the cycle
+  relation it asserted (two cycles per granule of the longest tail, *difference* ≈ 64) became one cycle
+  per granule of the difference (≈ 24), because the copy and the fill no longer run in series.
+
+Two defects in the new code were caught by these checks before the review was, and one by the review's
+own logic being right:
+
+- The mask capture was one word behind — `mk_cnt_q` was already incremented when the data arrived — so
+  word 0 was never written and every lane's predicate came from its neighbour's word. Symptom: 8 beats
+  instead of 16.
+- `vta_q` was inverted. The old code carried `vta_q <= !vtype[6]`, i.e. the register meant "undisturbed"
+  under a name that reads as "agnostic", and it was only *assigned*, never read, so nothing had ever
+  noticed. The completion engine read it, and copied the mask register into the destination. It is now
+  two registers, `ta_q` and `tu_q`, with the inversion confined to one line.
+- `vl = 0` must not touch the destination, and the bitmap-driven engine would have written 32 granules
+  of ones into a register the operation does not own. `ld_touch` gates the whole engine on "the
+  operation has an element somewhere".
+
+### 15.29.5 What is still imprecise
+
+The **store** side. A masked store still announces the range it would have announced unmasked and
+strobes zeros inside it, so an inaccessible page under a cleared element would still fault. Making AW
+run-based the way AR now is needs the same beat-selection bitmap and a per-run announcement, and the
+machinery is already there (the W stream is lane-serialised and locked to one burst at a time), but it
+is the store's write path, and the WLAST/strobe/B bookkeeping has to move with it. That is the next
+piece of this work and it is written into the unit's header comment rather than left implicit.
+
+`vma = 0` on a masked load stays refused at accept. The completion engine can now express it — a
+cleared half is a copy from the old mapping instead of ones, and the bitmap already knows which halves
+those are — so this is a policy switch rather than new machinery, but it needs the sequencer to keep
+`pr_acc` alive for a masked load, which today it only does for a tail-undisturbed one.
+
+The mask *writer* does not exist yet. No implemented instruction produces a mask (compares,
+`vmand.mm`, `vlm.v` are all absent), so the layout is currently exercised only by the testbenches. When
+a compare arrives it has to place bit *i* at lane *i*/(64·ELEMS), which is a cross-lane write for a
+vector-wide result and will want the same re-slice in reverse.
+
+`make check` after this work: **553 checks** (sequencer 140, peripherals 31, lane 47, mask unit 27,
+HBLSU 173, HOLSU 77, core 35, differential 17, geometry 6). The mask unit's 27 are new; the HBLSU's
+went from 170 to 173, because three checks became four and one of the four is a bus-traffic assertion
+that only a run scan can satisfy.
+
+## 15.30 What the review listed that this round does not close
+
+The review that produced §15.29 named six items and three of them P0. Two of the three are closed
+above. The rest are recorded here in the order they should be taken, because the difference between a
+roadmap and a claim is worth keeping visible.
+
+**1. `fault recovery` stops at the rename layer (P0, open).** The whole-queue flush of §15.10 restores
+the speculative RAT from the committed one and recycles the speculative physical registers, and
+`sxrv_core` still hands the *external* flush to the VFU and the HOLSU. A fault that arrives while a
+younger FMA is in flight can therefore land its write-back on a physical register that rollback has
+already recycled, and a younger store can have committed memory that no RAT rollback undoes. The fix is
+one execution epoch, counter-based: every unit tags its work with the epoch it was dispatched in and
+drops any write-back or response whose tag is stale; retirement advances the epoch; a store's write
+phase is gated on the store being the oldest operation, which is what makes "a store is not
+speculative" true rather than a hope. That work touches `sxrv_core`, `sxrv_vfu`, `sxrv_holsu` and the
+sequencer's fault path, and it is the next thing to build.
+
+**2. A masked store still announces the range it would have announced unmasked.** §15.29.5. The
+mechanism is the AR run scan applied to AW; the reason it is not in this round is that the W stream,
+WLAST, the byte strobes and the B accounting all key off `op_beats`, so the change is not local to the
+address side.
+
+**3. `vma = 0` on a masked load is refused rather than implemented.** The completion engine can express
+it today; what it needs is a sequencer that keeps `pr_acc` alive for a masked load, which is a property
+of the rename policy, not of the unit.
+
+**4. The vector CSR file is partial.** `vl`, `vtype` (SEW 32/64, LMUL 1) and `vlenb` are implemented;
+`vstart` is fixed at zero, `vxrm` and `vxsat`/`vcsr` are not, and the `vill` behaviour (a vector
+instruction after a `vill` `vsetvl` must trap) is not asserted anywhere. `vsetvli x0, x0, …` (AVL
+unchanged) is also unchecked. Each of those is a differential test away rather than a design question.
+
+**5. A pipelined FMA needs credit, not occupancy.** `sxrv_fp_fma` admits an operation on "the queue is
+not full", which is correct while `PipeRegs = 0` and wrong the moment a real pipeline is registered: an
+operation in the FPU's pipes has not yet reached the queue and is invisible to that test. Admission has
+to become `queued + in flight ≤ depth`.
+
+**6. There is still no full CVA6 + Aurora program.** The differential runs (`make sim-diff`) drive the
+vector core from a SystemVerilog testbench that plays the scalar program, so nothing yet measures scalar
+instruction supply, CV-X-IF transaction identity, scalar/vector memory ordering or CSR coherence — which
+are exactly the questions the SX-RV argument rests on. That is the M1.3 item and the largest single
+piece of work left in M1.

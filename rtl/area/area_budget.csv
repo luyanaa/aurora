@@ -18,7 +18,7 @@ sxrv,vrf_per_lane,196,4,execution,extrapolated,"16 KB of 1R1W storage (118) plus
 sxrv,lane_datapath_per_lane,46,4,execution,extrapolated,"integer ALU, element muxing, read-port FSM and capture registers"
 sxrv,fp_fma_shared,72,1,execution,published,"cvfpu fpnew_top, MERGED FP64/FP32 ADDMUL, one instance per core"
 sxrv,vfu,12,1,execution,extrapolated,"per-lane element split, start masking, done reduction"
-sxrv,hblsu,41,1,execution,extrapolated,"two FSMs, four per-lane beat buffers, byte strobes, AXI4 channel logic"
+sxrv,hblsu,47,1,execution,extrapolated,"two FSMs, four per-lane beat buffers, byte strobes, AXI4 channel logic; plus the run scan (a beat-selection bitmap and a priority scan per lane), the per-lane written bitmap (2xELEMS halves per lane) and the completion engine's priority encoder - the six kGE the mask work added"
 sxrv,holsu,78,1,execution,extrapolated,"per-lane address generation and 4-deep queues, 16-entry fully associative vTLB with the page-tagged walk merge, AXI4 single-beat channels; BYPASS=1 in the Phase 2 core, so the vTLB is not elaborated yet"
 sxrv,fu_null_reserved_x5,2,1,execution,extrapolated,"accept/complete handshake for the five reserved units"
 sxrv,core_router,9,1,execution,extrapolated,"FU-agnostic dispatch-port muxing plus the performance counters"

@@ -970,6 +970,49 @@ package sxrv_pkg;
     return ELEN_BITS / sxrv_vtype_sew(vtype);
   endfunction
 
+  // A run of consecutive selected beats: first beat, and how many beats it covers. The memory units
+  // turn a mask into bursts with it, so one definition of "what the mask allows the bus to touch"
+  // serves both, and a test of the fuselage cannot disagree with the engine.
+  typedef struct packed {
+    logic [7:0] first;
+    logic [7:0] len;      // 0 = nothing selected at or after `from`
+  } sxrv_run_t;
+
+  // First run of set bits at or after `from`, over the first `nbeats` entries of the selection
+  // bitmap. Reads at beat granularity on purpose: a beat is 64 bytes, so it cannot straddle a page,
+  // and reading only the beats that hold a selected granule is what keeps a masked access from
+  // touching memory for the elements it does not fill. `from` is the caller's cursor, so the same
+  // function walks a lane's beats across several runs.
+  function automatic sxrv_run_t sxrv_mask_run(input logic [63:0] sel,
+                                              input logic [7:0]  from,
+                                              input logic [7:0]  nbeats);
+    sxrv_run_t r;
+    logic found, stop;
+    begin
+      r = '{first: 8'd0, len: 8'd0};
+      found = 1'b0;
+      stop  = 1'b0;
+      for (int unsigned b = 0; (b < 64) && !stop; b++) begin
+        if (b >= int'(from)) begin
+          if (!found) begin
+            if ((b < int'(nbeats)) && sel[b]) begin
+              found   = 1'b1;
+              r.first = 8'(b);
+              r.len   = 8'd1;
+            end else if (b >= int'(nbeats)) begin
+              stop = 1'b1;
+            end
+          end else if ((b < int'(nbeats)) && sel[b]) begin
+            r.len = r.len + 8'd1;
+          end else begin
+            stop = 1'b1;
+          end
+        end
+      end
+      return r;
+    end
+  endfunction
+
   // VLMAX is a property of the instance, not a package constant: a core with fewer lanes than the
   // die holds fewer elements, and a VLMAX taken from the package would advertise elements the
   // lanes cannot address. Anything that clamps `vl` therefore says which machine it clamps for.

@@ -1004,10 +1004,14 @@ module tb_hblsu_env #(
     check("short load (vl=40) completes once and echoes idx/gen", ok);
     compare_vreg_range(VREG_B, 64'h0000_0000_0000_2000, 64'd3, 0, 40, bad, checked);
     check("short load (vl=40) loaded elements 0..39", (bad == 0) && (checked == 40));
-    compare_vreg_range(VREG_B, 64'hA5A5_A5A5_0000_0000, 64'd1, 40, VL_ELEMS, bad, checked);
-    check("short load (vl=40) left the tail 40..127 undisturbed",
+    // vl = 40 with vta = 1: the tail is agnostic, and agnostic here is all ones (see the
+    // masked_load_test note). What must not happen is the tail keeping the poison, which is what
+    // the first version of this check asserted: that is stale data from a fresh physical register,
+    // and it is neither of the two values the ISA permits.
+    compare_vreg_range(VREG_B, 64'hFFFF_FFFF_FFFF_FFFF, 64'd0, 40, VL_ELEMS, bad, checked);
+    check("short load (vl=40) wrote ones in the tail 40..127",
           (bad == 0) && (checked == (VL_ELEMS - 40)));
-    check_fill_hits("short load (vl=40) filled 40 elements, each exactly once", 40);
+    check_fill_hits("short load (vl=40) completed every element, each exactly once", VL_ELEMS);
     check("short load (vl=40) read 5 R beats in 2 AR bursts",
           (meas_rbeats == 5) && (meas_rbursts == 2));
 
@@ -1034,9 +1038,9 @@ module tb_hblsu_env #(
     check("mid-beat load (vl=44) completes once and echoes idx/gen", ok);
     compare_vreg_range(VREG_B, 64'h0000_0000_0000_3000, 64'd5, 0, 44, bad, checked);
     check("mid-beat load (vl=44) loaded elements 0..43", (bad == 0) && (checked == 44));
-    compare_vreg_range(VREG_B, 64'h5A5A_5A5A_0000_0000, 64'd1, 44, VL_ELEMS, bad, checked);
-    check("mid-beat load (vl=44) left the tail 44..127 undisturbed", bad == 0);
-    check_fill_hits("mid-beat load (vl=44) filled 44 elements, each exactly once", 44);
+    compare_vreg_range(VREG_B, 64'hFFFF_FFFF_FFFF_FFFF, 64'd0, 44, VL_ELEMS, bad, checked);
+    check("mid-beat load (vl=44) wrote ones in the tail 44..127", bad == 0);
+    check_fill_hits("mid-beat load (vl=44) completed every element, each exactly once", VL_ELEMS);
     check("mid-beat load (vl=44) read 6 R beats in 2 AR bursts",
           (meas_rbeats == 6) && (meas_rbursts == 2));
 
@@ -1144,22 +1148,27 @@ module tb_hblsu_env #(
     check("tail copy (e64, vl=40) copied the tail 40..127 from the old mapping",
           (bad == 0) && (checked == (VL_ELEMS - 40)));
 
-    // ---- the same operation under vta = 1 must copy nothing: the tail keeps the poison.
+    // ---- the same operation under vta = 1 must still complete the destination, with ones. The old
+    // version of this check asserted the opposite - that the tail "keeps the poison" - which is what
+    // a fresh physical register happens to hold and is neither of the two values RVV permits.
     fill_vreg(VREG_B, 64'h2222_0000_0000_0000, 64'd7);
     run_op(1'b0, 64'(COPY_BASE), VREG_B, 21, ok, 40, 1'b1, VREG_A);
     check("tail-agnostic (e64, vl=40) completes once", ok);
     c_agn = meas_cycles;
-    compare_vreg_range(VREG_B, 64'h2222_0000_0000_0000, 64'd7, 40, VL_ELEMS, bad, checked);
-    check("tail-agnostic (e64, vl=40) leaves the tail alone", bad == 0);
-    // The lanes copy in parallel, so the cost is two cycles per granule of the *longest* tail
-    // (28 granules on lane 0, 32 on the other three), not of the whole register.
-    $display("  tail copy: vta=0 %0d cycles, vta=1 %0d cycles, delta %0d", c_copy, c_agn,
+    compare_vreg_range(VREG_B, 64'hFFFF_FFFF_FFFF_FFFF, 64'd0, 40, VL_ELEMS, bad, checked);
+    check("tail-agnostic (e64, vl=40) writes ones in the tail", bad == 0);
+    // The lanes fill in parallel, so the cost is one cycle per granule of the *longest* tail (28
+    // granules on lane 0, 32 on the other three) for agnostic and two for undisturbed - and both
+    // overlap the transfer of the lanes that still have one, so the difference is the copy's extra
+    // read, not a serial phase.
+    $display("  tail completion: vta=0 %0d cycles, vta=1 %0d cycles, delta %0d", c_copy, c_agn,
              c_copy - c_agn);
-    check("tail copy costs about two cycles per granule of the longest tail",
-          ((c_copy - c_agn) >= (2 * ELEMS)) && ((c_copy - c_agn) <= (2 * ELEMS + 24)));
+    check("an undisturbed tail costs one read per granule more than an agnostic one",
+          ((c_copy - c_agn) >= (ELEMS - 8)) && ((c_copy - c_agn) <= (ELEMS + 24)));
 
     // ---- SEW 32, vl = 41 (odd): granule 20 carries element 40 in its low half and a tail element
-    // in its high half, so the copy has to write that granule's *upper* half and nothing else.
+    // in its high half, so the completion engine has to write that granule's *upper* half and
+    // nothing else.
     for (int unsigned i = 0; i < REGION_BYTES; i++) mem_poke32(64'(COPY_BASE) + 64'(4 * i),
                                                                32'h0000_1000 + 32'(i));
     fill_vreg(VREG_A, 64'hAAAA_0000_0000_0000, 64'd3);
@@ -1200,6 +1209,35 @@ module tb_hblsu_env #(
   localparam int unsigned MASK_BASE = 32'h0000_F000;
 
   // ---------------------------------------------------------------------------
+  // Writing the mask register
+  //
+  // The architectural mask is a packed bit vector: bit i of v0 is the predicate of element i, at
+  // every SEW and every LMUL. Positionally that bit is granule i/64 of lane 0's slice, so this
+  // writes bits - which is the point. The masked load/store checks in the first version of this
+  // file wrote one flag into the *low bit of element i*, which is the layout an implementation
+  // produces if it never leaves the datapath, and the two agree only while a lane owns at most 64
+  // elements. Every check below would have passed with the wrong layout as long as the mask selected
+  // element 0 of each granule, so the mask is written here through the layout, not around it.
+  // ---------------------------------------------------------------------------
+  task automatic mask_zero();
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned g = 0; g < ELEMS; g++) vrf_mem[l][0][g] = 64'd0;
+  endtask
+
+  task automatic mask_bit(input int unsigned e, input logic v);
+    vrf_mem[0][0][e / 64][e % 64] = v;
+  endtask
+
+  // Every other element, in the bits the mask actually uses. `n` is a number of elements, so the
+  // same call selects elements 0,2,4,... at any width - which is what makes an SEW-32 run of the
+  // same mask select the low element of every granule while an SEW-64 run selects every other
+  // granule.
+  task automatic mask_alternate(input int unsigned n);
+    mask_zero();
+    for (int unsigned e = 0; e < n; e++) mask_bit(e, ((e % 2) == 0));
+  endtask
+
+  // ---------------------------------------------------------------------------
   // Masked store: vm = 0 gates the write strobes element by element
   //
   // The mask is a vector register like any other (v0), so the test writes it through the same
@@ -1217,9 +1255,7 @@ module tb_hblsu_env #(
     // ---- SEW 64, 128 elements, every other element selected
     for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'hEE);
     fill_vreg(VREG_A, 64'h0000_0000_0001_0000, 64'd5);
-    for (int unsigned l = 0; l < LANES; l++)
-      for (e = 0; e < ELEMS; e++)
-        vrf_mem[l][0][e] = ((l * ELEMS + e) % 2 == 0) ? 64'd1 : 64'd0;
+    mask_alternate(VL_ELEMS);
     clear_hits();
     run_op(1'b1, 64'(MASK_BASE), VREG_A, 30, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
     check("masked store (e64) completes once and echoes idx/gen", ok);
@@ -1240,9 +1276,7 @@ module tb_hblsu_env #(
     // bytes are then half strobed, which is the case a per-beat mask cannot express.
     for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'hDD);
     fill_vreg(VREG_A, 64'h0000_0002_0003_0000, 64'd7);
-    for (int unsigned l = 0; l < LANES; l++)
-      for (e = 0; e < ELEMS; e++)
-        vrf_mem[l][0][e] = 64'h0000_0000_0000_0001;   // bit 0 of the low element only
+    mask_alternate(2 * VL_ELEMS);      // even elements: the low half of every granule at SEW 32
     clear_hits();
     run_op(1'b1, 64'(MASK_BASE), VREG_A, 31, ok, VL_ELEMS, 1'b1, 0, 1'b1, 1'b1, 0);
     check("masked store (e32) completes once", ok);
@@ -1272,8 +1306,7 @@ module tb_hblsu_env #(
 
     // ---- an all-zero mask writes nothing at all, and the operation still completes
     for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'hCC);
-    for (int unsigned l = 0; l < LANES; l++)
-      for (e = 0; e < ELEMS; e++) vrf_mem[l][0][e] = 64'd0;
+    mask_zero();
     run_op(1'b1, 64'(MASK_BASE), VREG_A, 32, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
     check("masked store with an empty mask completes", ok);
     bad = 0;
@@ -1285,11 +1318,19 @@ module tb_hblsu_env #(
   endtask
 
   // ---------------------------------------------------------------------------
-  // Masked load: the elements v0 clears are consumed without a fill
+  // Masked load: memory is touched only for the elements v0 sets, and what it does not fill is ones
   //
-  // A skipped element costs a cycle and no register-file write, so the check has to see both: the
-  // selected elements hold the memory's values, every other granule still holds the poison the
-  // destination was filled with, and the bus traffic is the same as the unmasked load's.
+  // Three things have to hold at once, and the first version of this test only checked the second:
+  //
+  //   * bus. A burst covers a beat only when that beat holds a selected granule, so an element v0
+  //     clears is never the reason for an access - the case that matters for a page, a PMP/PMA
+  //     region or an MMIO window under a cleared element. With every other element selected every
+  //     beat still holds one, so the traffic is the unmasked traffic; an empty mask issues no
+  //     address at all.
+  //   * register file. A selected granule holds the memory's value.
+  //   * policy. A granule the transfer does not fill is *not* left holding whatever the fresh
+  //     physical register held: under vma = 1 it is all ones. That is the agnostic value, and it is
+  //     the only one RVV allows that does not need the old mapping.
   // ---------------------------------------------------------------------------
   task automatic masked_load_test();
     bit ok;
@@ -1301,17 +1342,14 @@ module tb_hblsu_env #(
     // ---- SEW 64, 128 elements, every other element selected
     for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'h3A);
     fill_vreg(VREG_B, 64'h1BAD_0000_0000_0000, 64'd9);
-    for (int unsigned l = 0; l < LANES; l++)
-      for (g = 0; g < ELEMS; g++)
-        vrf_mem[l][0][g] = ((l * ELEMS + g) % 2 == 0) ? 64'd1 : 64'd0;
+    mask_alternate(VL_ELEMS);
     clear_hits();
     run_op(1'b0, 64'(MASK_BASE), VREG_B, 40, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
     check("masked load (e64) completes once and echoes idx/gen", ok);
     bad = 0;
     for (int unsigned l = 0; l < LANES; l++)
       for (g = 0; g < ELEMS; g++) begin
-        exp = ((l * ELEMS + g) % 2 == 0) ? 64'h3A3A_3A3A_3A3A_3A3A
-                                        : (64'h1BAD_0000_0000_0000 + 64'd9 * 64'(l * ELEMS + g));
+        exp = ((l * ELEMS + g) % 2 == 0) ? 64'h3A3A_3A3A_3A3A_3A3A : 64'hFFFF_FFFF_FFFF_FFFF;
         if (vrf_mem[l][VREG_B][g] !== exp) begin
           bad = bad + 1;
           if (bad < 4)
@@ -1319,71 +1357,92 @@ module tb_hblsu_env #(
                      vrf_mem[l][VREG_B][g], exp);
         end
       end
-    check("masked load (e64) wrote the selected elements and left the rest alone", bad == 0);
+    check("masked load (e64) filled the selected elements and wrote ones elsewhere", bad == 0);
     hit_stats(bad, total);
-    check("masked load (e64) filled exactly the 64 selected elements", (total == 64) && (bad == 0));
-    check("masked load (e64) read the whole register off the bus",
+    check("masked load (e64) writes every granule exactly once", (total == VL_ELEMS) && (bad == 0));
+    // Every beat of the register holds a selected granule when every other element is, so masking
+    // costs no traffic here - the point of the run scan is that it costs traffic only where the mask
+    // is actually sparse.
+    check("masked load (e64) reads the beats it needs and no more",
           (meas_rbeats == 16) && (meas_rbursts == 4));
 
     // ---- SEW 32, 128 elements, only the low element of every granule selected: each filled
-    // granule is half-written, which is the case a whole-granule fill cannot express.
+    // granule is half memory and half ones.
     for (i = 0; i < REGION_BYTES; i++) mem_poke_port(64'(MASK_BASE) + 64'(i), 8'h5E);
     fill_vreg(VREG_B, 64'h2222_0000_0000_0000, 64'd3);
-    for (int unsigned l = 0; l < LANES; l++)
-      for (g = 0; g < ELEMS; g++) vrf_mem[l][0][g] = 64'h0000_0000_0000_0001;
+    mask_alternate(2 * VL_ELEMS);
     clear_hits();
     run_op(1'b0, 64'(MASK_BASE), VREG_B, 41, ok, VL_ELEMS, 1'b1, 0, 1'b1, 1'b1, 0);
     check("masked load (e32) completes once", ok);
     bad = 0;
     for (int unsigned l = 0; l < LANES; l++)
       for (g = 0; g < ELEMS; g++) begin
-        exp = 64'h2222_0000_0000_0000 + 64'd3 * 64'(l * ELEMS + g);
-        // Only elements below vl are touched at all: 128 elements is two of the four lanes, and
-        // the other two keep their poison in both halves. Below vl, the low element is selected
-        // and comes from memory while the high one is masked off and keeps the poison.
-        if (vrf_mem[l][VREG_B][g][31:0] !==
-            (((l * 2 * ELEMS + 2 * g) < VL_ELEMS) ? 32'h5E5E_5E5E : exp[31:0])) begin
+        automatic int unsigned e_lo = l * 2 * ELEMS + 2 * g;
+        // The low half is always selected; the high half never is, so it is agnostic - and agnostic
+        // is ones, not the poison the fresh register happened to hold. Lanes past vl hold nothing
+        // selected at all, so they are ones throughout.
+        exp[31:0]  = (e_lo < VL_ELEMS) ? 32'h5E5E_5E5E : 32'hFFFF_FFFF;
+        exp[63:32] = 32'hFFFF_FFFF;
+        if (vrf_mem[l][VREG_B][g] !== exp) begin
           bad = bad + 1;
           if (bad < 4)
-            $display("FAIL masked load e32 lane %0d granule %0d low: %h", l, g,
-                     vrf_mem[l][VREG_B][g][31:0]);
-        end
-        if (vrf_mem[l][VREG_B][g][63:32] !== exp[63:32]) begin
-          bad = bad + 1;
-          if (bad < 4)
-            $display("FAIL masked load e32 lane %0d granule %0d high: %h", l, g,
-                     vrf_mem[l][VREG_B][g][63:32]);
+            $display("FAIL masked load e32 lane %0d granule %0d: got %h expected %h", l, g,
+                     vrf_mem[l][VREG_B][g], exp);
         end
       end
-    check("masked load (e32) filled only the low half of every granule", bad == 0);
+    check("masked load (e32) half-fills each granule and writes ones in the other half", bad == 0);
 
-    // ---- an all-zero mask fills nothing at all
+    // ---- an all-zero mask issues no address at all and leaves a complete register of ones
     fill_vreg(VREG_B, 64'h3333_0000_0000_0000, 64'd3);
-    for (int unsigned l = 0; l < LANES; l++)
-      for (g = 0; g < ELEMS; g++) vrf_mem[l][0][g] = 64'd0;
+    mask_zero();
     clear_hits();
     run_op(1'b0, 64'(MASK_BASE), VREG_B, 42, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
     check("masked load with an empty mask completes", ok);
-    hit_stats(bad, total);
-    check("masked load with an empty mask filled nothing", total == 0);
+    check("masked load with an empty mask touches no memory",
+          (meas_rbeats == 0) && (meas_rbursts == 0));
     bad = 0;
     for (int unsigned l = 0; l < LANES; l++)
       for (g = 0; g < ELEMS; g++)
-        if (vrf_mem[l][VREG_B][g] !== (64'h3333_0000_0000_0000 + 64'd3 * 64'(l * ELEMS + g)))
+        if (vrf_mem[l][VREG_B][g] !== 64'hFFFF_FFFF_FFFF_FFFF) bad = bad + 1;
+    check("masked load with an empty mask leaves a register of ones", bad == 0);
+
+    // ---- a mask that clears a whole beat, but not the register: the burst skips it. Lane 0's beats
+    // 0..3 cover granules 0..31, so selecting only element 64 (lane 2, beat 0) must fetch one beat.
+    fill_vreg(VREG_B, 64'h4444_0000_0000_0000, 64'd3);
+    mask_zero();
+    mask_bit(64, 1'b1);
+    clear_hits();
+    run_op(1'b0, 64'(MASK_BASE), VREG_B, 43, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
+    check("sparse mask load completes once", ok);
+    check("sparse mask load fetches one beat of one lane",
+          (meas_rbeats == 1) && (meas_rbursts == 1));
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) begin
+        // Selecting element 64 (lane 2, granule 0) fetches lane 2's first beat, because a beat is
+        // the granularity of an access - but only granule 0 of that beat is *selected*, so the other
+        // seven are written with ones. The bus fetches eight granules to get one, which is what a
+        // 64-byte beat means; the mask still decides what the register file keeps.
+        exp = ((l == 2) && (g == 0)) ? 64'h5E5E_5E5E_5E5E_5E5E : 64'hFFFF_FFFF_FFFF_FFFF;
+        if (vrf_mem[l][VREG_B][g] !== exp) begin
           bad = bad + 1;
-    check("masked load with an empty mask left the destination alone", bad == 0);
+          if (bad < 4)
+            $display("FAIL sparse mask lane %0d granule %0d: got %h expected %h", l, g,
+                     vrf_mem[l][VREG_B][g], exp);
+        end
+      end
+    check("sparse mask load fills only the beat the mask selects", bad == 0);
 
     // ---- vma = 0 is refused at accept, precisely, with the instruction word in tval
-    for (int unsigned l = 0; l < LANES; l++)
-      for (g = 0; g < ELEMS; g++) vrf_mem[l][0][g] = 64'd1;
+    mask_alternate(VL_ELEMS);
     @(negedge clk_i);
-    drive_req(1'b0, 64'(MASK_BASE), VREG_B, 43, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0, 1'b0);
+    drive_req(1'b0, 64'(MASK_BASE), VREG_B, 44, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0, 1'b0);
     wait_accept(ok);
     check("masked load under vma = 0 is accepted then faults", ok);
     ok = 1'b0;
     for (int unsigned n = 0; n < DONE_BUDGET; n = n + 1) begin
       if (done_valid) begin
-        ok = done.fault && (done.idx == 4'd43) && (done.tval == {32'h0, req.instr});
+        ok = done.fault && (done.idx == 4'd44) && (done.tval == {32'h0, req.instr});
         break;
       end
       @(negedge clk_i);

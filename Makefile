@@ -23,9 +23,12 @@ SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
         rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv
 EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv
+# The mask register's layout, shared by every consumer of a predicate.
+MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
+        rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
         rtl/sxrv/sxrv_core.sv
@@ -64,8 +67,10 @@ lint:
 	done
 	@for top in sxrv_hblsu sxrv_holsu; do \
 	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top \
-	    $(PKG) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv || exit 1; \
+	    $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv || exit 1; \
 	done
+	@echo "lint sxrv_mask_unit"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mask_unit \
+	  $(MSK) || exit 1
 	@echo "lint sxrv_axi_ram"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_axi_ram \
 	  $(PKG) rtl/sxrv/sxrv_axi_ram.sv || exit 1
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
@@ -81,8 +86,11 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_lane --Mdir $(BUILD)/obj_lane \
 	  -o sim_lane $(EXEC) verif/tb_sxrv_lane.sv
 	./$(BUILD)/obj_lane/sim_lane
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mask_unit --Mdir $(BUILD)/obj_mask \
+	  -o sim_mask $(MSK) verif/tb_sxrv_mask_unit.sv
+	./$(BUILD)/obj_mask/sim_mask
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu --Mdir $(BUILD)/obj_hblsu \
-	  -o sim_hblsu $(PKG) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
+	  -o sim_hblsu $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_hblsu.sv
 	./$(BUILD)/obj_hblsu/sim_hblsu
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_holsu --Mdir $(BUILD)/obj_holsu \
