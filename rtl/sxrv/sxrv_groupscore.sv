@@ -37,13 +37,13 @@
 // e / ELEMS_PER_LANE, so "written in order" is a per-lane statement, and one global frontier would
 // be wrong the moment the lanes run at different rates.
 //
-// A word-wide fill is two granules in one cycle, and they are two calls to the advance rule rather
-// than one with a count. The frontier has to move by two only when both granules are really there,
-// and "really there" is the byte strobes: at SEW 64 a masked-off element of an undisturbed masked
-// load leaves its granule alone, while its neighbour in the same word is written. A count of two
-// would claim a present granule that nothing wrote, and the consumer that starts on it reads the
-// previous lifetime of the register. The two calls see each other's result, which is the same
-// property that makes two writes to one register in one cycle unambiguous.
+// A fill is a whole bus beat - eight granules at SEW 64 - in one cycle, and it is eight calls to the
+// advance rule rather than one with a count. The frontier has to move past the window only when
+// every granule of it is really there, and "really there" is the byte strobes: at SEW 64 a
+// masked-off element of an undisturbed masked load leaves its granule alone, while its neighbour is
+// written. A count would claim present granules that nothing wrote, and the consumer that starts on
+// one reads the previous lifetime of the register. The calls see each other's result, which is the
+// same property that makes several writes to one register in one cycle unambiguous.
 
 `ifndef SXRV_GROUPSCORE_SV
 `define SXRV_GROUPSCORE_SV
@@ -53,6 +53,8 @@ module sxrv_groupscore #(
     parameter int unsigned ARCH    = sxrv_pkg::ARCH_VREGS,
     parameter int unsigned ELEMS   = 64,
     parameter int unsigned PR_BITS = sxrv_pkg::PR_BITS,
+    // Granules one memory-port write carries, i.e. the width of the fill window.
+    parameter int unsigned FILL_GRANS = sxrv_pkg::VRF_FILL_GRANS,
     // One query per register-file read port the lane exposes: vs1, vs2, accumulator, drain.
     parameter int unsigned NQ      = 4
 ) (
@@ -77,20 +79,18 @@ module sxrv_groupscore #(
     input  logic                        finish_i,
     input  logic                        writes_vreg_i,
     input  logic [PR_BITS-1:0]          pr_dst_i,
-    // The two write ports of the lane's register file, in element order.
+    // The datapath's write port, one granule, in element order.
     input  logic                        wr0_valid_i,
     input  logic [PR_BITS-1:0]          wr0_pr_i,
     input  logic [$clog2(ELEMS)-1:0]    wr0_elem_i,
-    input  logic                        wr1_valid_i,
+    // The memory port: a whole bus beat, FILL_GRANS granules from a window-aligned base, and one
+    // valid bit per granule rather than a count. Whether a granule of the window is *present* is
+    // decided by its byte strobes inside the register file - at SEW 64 a masked-off element leaves
+    // its granule alone - so each granule answers the frontier question separately, in order, and
+    // the frontier advances past a hole only when nothing of the window past it was written.
+    input  logic [FILL_GRANS-1:0]       wr1_valid_i,
     input  logic [PR_BITS-1:0]          wr1_pr_i,
     input  logic [$clog2(ELEMS)-1:0]    wr1_elem_i,
-    // The second granule of a word-wide fill, and the reason it is a third port rather than a
-    // count: the register file's fill port writes a whole word, but whether each granule of
-    // that word is *present* is decided by its byte strobes - at SEW 64 a masked-off element
-    // leaves its granule alone - so the two granules answer the frontier question separately.
-    input  logic                        wr2_valid_i,
-    input  logic [PR_BITS-1:0]          wr2_pr_i,
-    input  logic [$clog2(ELEMS)-1:0]    wr2_elem_i,
     // Readiness queries, one per read port.
     input  logic [NQ-1:0][PR_BITS-1:0]          q_pr_i,
     input  logic [NQ-1:0][$clog2(ELEMS)-1:0]    q_elem_i,
@@ -158,8 +158,9 @@ module sxrv_groupscore #(
             (fill_start_i && (PW'(fill_start_pr_i) == PW'(p)))) nxt = '0;
         else                                       nxt = front[p];
         nxt = step(nxt,     wr0_valid_i, PW'(wr0_pr_i), wr0_elem_i, PW'(p));
-        nxt = step(nxt,     wr1_valid_i, PW'(wr1_pr_i), wr1_elem_i, PW'(p));
-        nxt = step(nxt,     wr2_valid_i, PW'(wr2_pr_i), wr2_elem_i, PW'(p));
+        for (int unsigned g = 0; g < FILL_GRANS; g++)
+          nxt = step(nxt, wr1_valid_i[g], PW'(wr1_pr_i),
+                     EW'(int'(wr1_elem_i) + g), PW'(p));
         if (finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p))) nxt = CW_FULL;
         front[p] <= nxt;
       end

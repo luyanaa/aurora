@@ -76,9 +76,9 @@ module tb_hblsu_env #(
   logic [LANES-1:0]                     fill_en;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  fill_reg;
   logic [LANES-1:0][$clog2(ELEMS)-1:0]  fill_elem;
-  // The fill port is a whole word wide: two granules per transfer, so a beat of eight granules takes
-  // four grants rather than eight.
-  logic [LANES-1:0][127:0]              fill_data;
+  // The fill port is a whole bus beat wide: eight granules per transfer, one grant per beat. It was
+  // a word, four grants per beat, until reports/15 section 15.50 measured what that cost.
+  logic [LANES-1:0][511:0]              fill_data;
   logic [LANES-1:0]                     fill_ready;
   logic [LANES-1:0]                     drain_en;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  drain_reg;
@@ -197,7 +197,7 @@ module tb_hblsu_env #(
   // Byte strobe of the fill port, one per lane. Declared with the port's own shape: a
   // [LANES-1:0][63:0] signal would be connected as a flat 256-bit vector and every lane but 0
   // would read zero, which is exactly what a strobe-ignoring model hides.
-  logic [LANES-1:0][15:0]  fill_be;
+  logic [LANES-1:0][63:0]  fill_be;
 
   sxrv_hblsu #(
       .LANES      (LANES),
@@ -320,14 +320,14 @@ module tb_hblsu_env #(
   always_ff @(posedge clk_i) begin
     for (int unsigned l = 0; l < LANES; l++) begin
       if (fill_en[l] && fill_ready[l]) begin
-        // The fill port carries a word and a byte strobe per byte of it, and at SEW 32 a transfer
+        // The fill port carries a beat and a byte strobe per byte of it, and at SEW 32 a transfer
         // that ends on an odd element writes half a granule. A model that ignored the strobe would
         // hold the whole written value and hide exactly the bug the strobe exists to prevent.
         //
         // The histogram counts granules that were actually strobed, which is what "each element was
-        // written exactly once" means now that one grant can carry two of them. A granule of a word
+        // written exactly once" means now that one grant can carry eight of them. A granule of a beat
         // the transfer does not own is strobed off and is not counted.
-        for (int unsigned g = 0; g < 2; g++) begin
+        for (int unsigned g = 0; g < 8; g++) begin
           automatic bit hit = 1'b0;
           for (int unsigned k = 0; k < 8; k++)
             if (fill_be[l][g*8 + k]) begin
@@ -737,10 +737,9 @@ module tb_hblsu_env #(
                i_dut.ld_run_vld, i_dut.run_vld, i_dut.ld_scan[0], i_dut.ld_scan[1],
                i_dut.ld_scan[2], i_dut.ld_scan[3], i_dut.ld_run_nb[0], i_dut.ld_run_nb[1],
                i_dut.ld_run_nb[2], i_dut.ld_run_nb[3]);
-      $display("  STUCK rx=%0d,%0d,%0d,%0d dr=%0d,%0d,%0d,%0d sub=%0d,%0d,%0d,%0d",
+      $display("  STUCK rx=%0d,%0d,%0d,%0d dr=%0d,%0d,%0d,%0d",
                i_dut.ld_rx_num[0], i_dut.ld_rx_num[1], i_dut.ld_rx_num[2], i_dut.ld_rx_num[3],
-               i_dut.ld_dr_num[0], i_dut.ld_dr_num[1], i_dut.ld_dr_num[2], i_dut.ld_dr_num[3],
-               i_dut.ld_sub[0], i_dut.ld_sub[1], i_dut.ld_sub[2], i_dut.ld_sub[3]);
+               i_dut.ld_dr_num[0], i_dut.ld_dr_num[1], i_dut.ld_dr_num[2], i_dut.ld_dr_num[3]);
       $display("  STUCK cp_vld=%b wrhalf0=%b fill_en=%b fill_rdy=%b opn=%0d,%0d,%0d,%0d",
                i_dut.cp_vld, i_dut.wr_half[0], i_dut.fill_en_o, i_dut.fill_ready_i,
                i_dut.op_n_q[0], i_dut.op_n_q[1], i_dut.op_n_q[2], i_dut.op_n_q[3]);

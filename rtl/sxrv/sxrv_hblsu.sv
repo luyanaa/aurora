@@ -126,11 +126,15 @@ module sxrv_hblsu #(
     output logic [LANES-1:0]                       fill_en_o,
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0] fill_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    fill_elem_o,
-    output logic [LANES-1:0][WORD_BITS-1:0]        fill_data_o,
-    // Byte strobes for the fill, per byte of the word: at SEW 32 the last granule of an odd-length
+    // One whole bus beat per lane per cycle, addressed by its first granule. Reports/15 section 15.50
+    // measured the alternative: a word-wide port absorbed a beat over four cycles while the bus
+    // delivered one per cycle, and the fourth of the operation's latency that cost was the last
+    // lane's backlog after the bus had gone quiet.
+    output logic [LANES-1:0][EPB*ELEM_BITS-1:0]    fill_data_o,
+    // Byte strobes for the fill, per byte of the beat: at SEW 32 the last granule of an odd-length
     // transfer carries one element and must not overwrite the other half, and at SEW 64 a masked-off
-    // granule is strobed off while its neighbour in the same word is written.
-    output logic [LANES-1:0][WORD_BITS/8-1:0]      fill_be_o,
+    // granule is strobed off while its neighbour is written.
+    output logic [LANES-1:0][EPB*ELEM_BITS/8-1:0]  fill_be_o,
     input  logic [LANES-1:0]                       fill_ready_i,
     // drain path out of the per-lane VRF (store)
     output logic [LANES-1:0]                        drain_en_o,
@@ -180,7 +184,6 @@ module sxrv_hblsu #(
   localparam int unsigned EPB        = AXI_DATA_W / ELEM_BITS;    // elements per beat
   localparam int unsigned GPW        = WORD_BITS / ELEM_BITS;     // granules per fill word (2)
   localparam int unsigned G_BE       = ELEM_BITS / 8;             // bytes in a granule
-  localparam int unsigned W_BE       = WORD_BITS / 8;             // bytes in a word
   localparam int unsigned BEATS      = ELEMS / EPB;               // beats per lane burst
   localparam int unsigned LANE_BYTES = ELEMS * (ELEM_BITS / 8);   // lane window
   // Granule strobes. The full mask is every byte; the low mask is the lower element of a granule
@@ -357,7 +360,6 @@ module sxrv_hblsu #(
   logic [LANES-1:0][CNT_W-1:0]  ld_scan;                     // next beat to scan for a run
   logic [LANES-1:0][CNT_W-1:0] ld_rx_num;                    // beats of the run received
   logic [LANES-1:0][CNT_W-1:0] ld_dr_num;                    // beats of the run drained
-  logic [LANES-1:0][SUB_W-1:0] ld_sub;                       // element in drain beat
   logic [ELEM_BITS-1:0]     ld_buf [LANES][BEATS][EPB];
   logic [OUT_W-1:0]         rd_out;                          // bursts not yet closed
 
@@ -577,31 +579,39 @@ module sxrv_hblsu #(
   assign r_fire = axi_rvalid_i && axi_rready_o;
 
   // ---------------------------------------------------------------------------
-  // Fill path: one granule per lane per cycle straight out of the beat buffer
+  // Fill path: one whole beat per lane per cycle straight out of the beat buffer
   // ---------------------------------------------------------------------------
   // The fill and drain outputs are muxed in one place further down, because three engines share
   // them: the load transfer, the store transfer, and the completion engine. Each produces its own
   // request set, and the mux picks per lane.
-  logic [LANES-1:0][REG_W-1:0]   ld_fill_reg;
-  logic [LANES-1:0][ELEM_W-1:0]  ld_fill_elem;
-  logic [LANES-1:0][WORD_BITS-1:0] ld_fill_data;
-  logic [LANES-1:0][W_BE-1:0]    ld_fill_be;
+  //
+  // A beat is eight granules and the port takes all of them at once. That is a *rate* statement and
+  // it is the one reports/15 section 15.50 measured: the bus delivers a beat per cycle, so a port
+  // that takes a word per cycle absorbs a beat over four, and since the arbiter gives one lane the
+  // whole burst before the next lane's turn, the operation's last lane was still draining when the
+  // bus had finished. The granules of a beat land in four consecutive banks of the register file
+  // under its hash, so the array stays one write per bank per cycle.
+  localparam int unsigned FILL_BITS = EPB * ELEM_BITS;
+  localparam int unsigned FILL_BE_W = FILL_BITS / 8;
 
-  // Beat index inside the lane of the word the fill path is retiring, and the granule itself. Both
-  // are pure functions of the run cursor, so they are computed once for the fill and once for the
-  // advance below, which is the same expression in one place.
+  logic [LANES-1:0][REG_W-1:0]    ld_fill_reg;
+  logic [LANES-1:0][ELEM_W-1:0]   ld_fill_elem;
+  logic [LANES-1:0][FILL_BITS-1:0] ld_fill_data;
+  logic [LANES-1:0][FILL_BE_W-1:0] ld_fill_be;
+
+  // Beat index inside the lane of the beat the fill path is retiring, and which of its granules the
+  // operation really owns. Only the operation's own last beat can be short, and it can be short by
+  // one granule - the odd-length SEW-32 transfer that ends in the middle of one. A granule past that
+  // is tail, the completion engine owns it, and its strobes are zero so the port writes nothing.
   logic [LANES-1:0][CNT_W-1:0] ld_beat_ix;
-  logic [LANES-1:0][ELEM_W:0]  ld_gi;
-  // Last granule of the beat the fill path is retiring. Only the operation's own last beat can be
-  // short, and it can be short by one granule - the odd-length SEW-32 transfer that ends in the
-  // middle of a word.
-  logic [LANES-1:0][SUB_W-1:0] ld_sub_end;
+  logic [LANES-1:0][EPB-1:0]   ld_gran_live;
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
       ld_beat_ix[l] = CNT_W'(int'(ld_run_b0[l]) + int'(ld_dr_num[l]));
-      ld_sub_end[l] = (ld_beat_ix[l] == (op_beats[l] - CNT_W'(1))) ?
-                      op_last_sub[l] : SUB_W'(EPB - 1);
+      for (int unsigned k = 0; k < EPB; k++)
+        ld_gran_live[l][k] = (ld_beat_ix[l] != (op_beats[l] - CNT_W'(1))) ||
+                             (k <= int'(op_last_sub[l]));
     end
   end
 
@@ -612,33 +622,27 @@ module sxrv_hblsu #(
     ld_fill_be   = '0;
     ld_fill_en   = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
-      automatic int unsigned gi = (int'(ld_run_b0[l]) * EPB) + (int'(ld_dr_num[l]) * EPB) +
-                                  int'(ld_sub[l]);
-      ld_gi[l] = (ELEM_W + 1)'(gi);
-      // A beat is available as soon as it has been received; the word stays presented until the
-      // register file grants it, so back-pressure repeats a write rather than skipping it.
+      automatic int unsigned gi = (int'(ld_run_b0[l]) + int'(ld_dr_num[l])) * EPB;
+      // A beat is available as soon as it has been received; it stays presented until the register
+      // file grants it, so back-pressure repeats a write rather than skipping it.
       //
       // ar_stop is the kill, and it gates the fill in the cycle the kill *arrives* as well as after
       // it: a grant computed from state that the same edge is discarding would already have been
       // written. The core closes the port for the same cycle, and a unit that relies on that alone
-      // is a unit that writes a granule whenever it is used without the core in between.
+      // is a unit that writes a beat whenever it is used without the core in between.
       ld_fill_en[l] = ld_active_q && !ar_stop && ld_run_vld[l] &&
                       (ld_rx_num[l] > ld_dr_num[l]);
       ld_fill_reg[l]  = reg_q;
-      // The word's first granule. Word-aligned by construction: ld_sub walks 0, 2, 4, 6.
+      // The beat's first granule: beat-aligned by construction, and a beat is a fill window.
       ld_fill_elem[l] = ELEM_W'(gi);
-      // The two granules of the word. Each decides its own strobes and its own value, because each
-      // has its own mask bit and its own tail question: a word is two independent elements whose
-      // only relationship is that they travel on one port.
-      for (int unsigned g = 0; g < GPW; g++) begin
-        automatic int unsigned gg = gi + g;
-        automatic logic        live;
+      // Every granule of the beat decides its own strobes and its own value, because each has its
+      // own mask bit and its own tail question: a beat is eight independent elements whose only
+      // relationship is that they travel on one port.
+      for (int unsigned k = 0; k < EPB; k++) begin
+        automatic int unsigned gg = gi + k;
         automatic logic        m_lo, m_hi, tail_hi, w_lo, w_hi;
         automatic logic [ELEM_BITS-1:0] gran, dat;
         automatic logic [G_BE-1:0]      be;
-        // A granule beyond the beat's last is not part of this transfer at all; it is tail, and the
-        // completion engine owns it. Its strobes are zero, so the port writes nothing for it.
-        live = (int'(ld_sub[l]) + g) <= int'(ld_sub_end[l]);
         // The element predicate of this granule. At SEW 64 the granule is one element, at SEW 32 it
         // carries two and each half is decided on its own.
         if (!masked_q) begin
@@ -654,7 +658,7 @@ module sxrv_hblsu #(
         // The last granule of an odd-length SEW-32 transfer carries one element; its upper half is
         // the tail, so the *tail* policy decides it rather than the mask.
         tail_hi = sew32_q && op_odd[l] && (gg == (int'(op_n_q[l]) - 1));
-        gran    = ld_buf[l][int'(ld_beat_ix[l])][int'(ld_sub[l]) + g];
+        gran    = ld_buf[l][int'(ld_beat_ix[l])][k];
         // A half is written when its element is selected, or when it is agnostic and gets all ones;
         // only a masked-undisturbed half is left alone, and the accept cycle refuses that case.
         w_lo = m_lo || vma_q;
@@ -669,8 +673,8 @@ module sxrv_hblsu #(
           dat = {(m_hi && !tail_hi) ? gran[ELEM_BITS-1:ELEM_BITS/2] : {ELEM_BITS/2{1'b1}},
                  m_lo ? gran[ELEM_BITS/2-1:0] : {ELEM_BITS/2{1'b1}}};
         end
-        ld_fill_data[l][g*ELEM_BITS +: ELEM_BITS] = live ? dat : '0;
-        ld_fill_be[l][g*G_BE +: G_BE]             = live ? be  : '0;
+        ld_fill_data[l][k*ELEM_BITS +: ELEM_BITS] = ld_gran_live[l][k] ? dat : '0;
+        ld_fill_be[l][k*G_BE +: G_BE]             = ld_gran_live[l][k] ? be  : '0;
       end
     end
   end
@@ -779,8 +783,8 @@ module sxrv_hblsu #(
   logic [LANES-1:0]                  cp_fill_en;
   logic [LANES-1:0][REG_W-1:0]       cp_fill_reg;
   logic [LANES-1:0][ELEM_W-1:0]      cp_fill_elem;
-  logic [LANES-1:0][WORD_BITS-1:0]   cp_fill_data;
-  logic [LANES-1:0][W_BE-1:0]        cp_fill_be;
+  logic [LANES-1:0][FILL_BITS-1:0]   cp_fill_data;
+  logic [LANES-1:0][FILL_BE_W-1:0]   cp_fill_be;
   logic [LANES-1:0][ELEM_BITS-1:0]   cp_dat;         // the granule, before it is placed in its half
   logic [LANES-1:0][G_BE-1:0]        cp_be;
 
@@ -823,16 +827,20 @@ module sxrv_hblsu #(
                                               : {(ELEM_BITS/16){1'b1}}),
                    (wr_half[l][2*cp_g[l]]     ? {(ELEM_BITS/16){1'b0}}
                                               : {(ELEM_BITS/16){1'b1}})};
-      // Word base, and the granule in its own half of the word.
-      cp_fill_elem[l] = ELEM_W'({cp_g[l][ELEM_W-1:1], 1'b0});
-      // An odd granule is the *upper* half of its word; the bit is the granule's own index bit 0.
-      if (cp_g[l][0]) begin
-        cp_fill_data[l] = {cp_dat[l], {(WORD_BITS-ELEM_BITS){1'b0}}};
-        cp_fill_be[l]   = {cp_be[l], {(W_BE-G_BE){1'b0}}};
-      end else begin
-        cp_fill_data[l] = {{(WORD_BITS-ELEM_BITS){1'b0}}, cp_dat[l]};
-        cp_fill_be[l]   = {{(W_BE-G_BE){1'b0}}, cp_be[l]};
-      end
+      // Window base, and the granule at its own offset inside it. The engine walks one granule per
+      // cycle through a port that carries a beat, which wastes seven eighths of the width and is
+      // still the right trade: a filled granule costs one cycle either way, and finding the next
+      // *pair* or *windowful* of missing granules would put a second priority encoder in front of a
+      // walk that only happens on the tail. What the wide port does buy here is the tail itself:
+      // reports/15 section 15.50 measured 58 cycles of it for a short load, one per granule.
+      cp_fill_elem[l] = ELEM_W'((int'(cp_g[l]) / EPB) * EPB);
+      cp_fill_data[l] = '0;
+      cp_fill_be[l]   = '0;
+      for (int unsigned k = 0; k < EPB; k++)
+        if (int'(cp_g[l]) % EPB == int'(k)) begin
+          cp_fill_data[l][k*ELEM_BITS +: ELEM_BITS] = cp_dat[l];
+          cp_fill_be[l][k*G_BE +: G_BE]             = cp_be[l];
+        end
     end
   end
 
@@ -1338,7 +1346,6 @@ module sxrv_hblsu #(
       ld_scan    <= '0;
       ld_rx_num  <= '0;
       ld_dr_num  <= '0;
-      ld_sub     <= '0;
       rd_out     <= '0;
       ar_lock_q  <= 1'b0;
       ar_h_lane_q <= '0;
@@ -1352,7 +1359,6 @@ module sxrv_hblsu #(
       ld_scan    <= '0;
       ld_rx_num  <= '0;
       ld_dr_num  <= '0;
-      ld_sub     <= '0;
       rd_out     <= '0;
       ar_lock_q  <= 1'b0;
       ar_h_lane_q <= '0;
@@ -1376,7 +1382,6 @@ module sxrv_hblsu #(
         ld_scan[ld_ar_eff]    <= CNT_W'(int'(run_b0[ld_ar_eff]) + int'(run_nb[ld_ar_eff]));
         ld_rx_num[ld_ar_eff]  <= '0;
         ld_dr_num[ld_ar_eff]  <= '0;
-        ld_sub[ld_ar_eff]     <= '0;
         ld_ar_rr              <= LANE_W'((int'(ld_ar_eff) + 1) % LANES);
       end
       // R: accumulate the beat where the run says it lives, then the fill path retires it a word at a
@@ -1394,16 +1399,13 @@ module sxrv_hblsu #(
       // the beat ends when that word already contains the beat's last granule. The last word of a
       // short beat can have one granule past the end, and it is written with zero strobes for that
       // half rather than skipped, because skipping it would leave the cursor with nothing to present.
+      // One granted fill retires a whole beat, so the cursor steps by one and the sub-word walk
+      // that a word-wide port needed is gone with it.
       for (int unsigned l = 0; l < LANES; l++) begin
         if (ld_fill_en[l] && fill_ready_i[l]) begin
-          if ((int'(ld_sub[l]) + (GPW - 1)) >= int'(ld_sub_end[l])) begin
-            ld_sub[l]    <= '0;
-            ld_dr_num[l] <= ld_dr_num[l] + CNT_W'(1);
-            // The run ends when its last beat is drained, which frees the lane for the next one.
-            if ((ld_dr_num[l] + CNT_W'(1)) == ld_run_nb[l]) ld_run_vld[l] <= 1'b0;
-          end else begin
-            ld_sub[l] <= SUB_W'(int'(ld_sub[l]) + GPW);
-          end
+          ld_dr_num[l] <= ld_dr_num[l] + CNT_W'(1);
+          // The run ends when its last beat is drained, which frees the lane for the next one.
+          if ((ld_dr_num[l] + CNT_W'(1)) == ld_run_nb[l]) ld_run_vld[l] <= 1'b0;
         end
       end
       rd_out <= rd_out_nxt;
@@ -1418,11 +1420,17 @@ module sxrv_hblsu #(
       wr_half <= '0;
     end else begin
       // The byte's own position decides both questions, which is what makes one rule serve the
-      // transfer's two-granule fill and the completion engine's single-granule one: byte b of the
-      // word belongs to granule b/G_BE, and inside that granule to half b%(G_BE)/(ELEM_BITS/16).
+      // transfer's beat-wide fill and the completion engine's single-granule one: byte b of the
+      // window belongs to granule b/G_BE, and inside that granule to half b%(G_BE)/(ELEM_BITS/16).
+      //
+      // The loop is over the *window*, not over a word. It was over a word when the port was a
+      // word, and leaving it there marks the first two granules of every beat and nothing else -
+      // which the completion engine then reads back as "still missing", writes, marks nothing again,
+      // and loops on for ever. It is the first thing a wider port can get wrong, so the bound is the
+      // port's own width rather than a constant that happens to match it.
       for (int unsigned l = 0; l < LANES; l++)
         if (fill_en_o[l] && fill_ready_i[l])
-          for (int unsigned b = 0; b < W_BE; b++)
+          for (int unsigned b = 0; b < FILL_BE_W; b++)
             if (fill_be_o[l][b])
               wr_half[l][2*(int'(fill_elem_o[l]) + int'(b / G_BE)) +
                            int'((b % G_BE) / (ELEM_BITS/16))] <= 1'b1;

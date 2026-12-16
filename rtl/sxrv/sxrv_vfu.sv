@@ -51,8 +51,8 @@ module sxrv_vfu #(
     input  logic [N_LANES-1:0]                        fill_en_i,
     input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      fill_reg_i,
     input  logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     fill_elem_i,
-    input  logic [N_LANES-1:0][sxrv_pkg::VRF_WORD_BITS-1:0]    fill_data_i,
-    input  logic [N_LANES-1:0][sxrv_pkg::VRF_WORD_BITS/8-1:0]  fill_be_i,
+    input  logic [N_LANES-1:0][sxrv_pkg::VRF_FILL_GRANS*sxrv_pkg::ELEN_BITS-1:0]      fill_data_i,
+    input  logic [N_LANES-1:0][sxrv_pkg::VRF_FILL_GRANS*sxrv_pkg::ELEN_BITS/8-1:0]    fill_be_i,
     output logic [N_LANES-1:0]                        fill_ready_o,
     // ------------------------------------------------------------ store drain (per lane)
     input  logic [N_LANES-1:0]                        drain_en_i,

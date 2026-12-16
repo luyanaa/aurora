@@ -58,6 +58,8 @@ module sxrv_lane #(
     // the elaboration check at the bottom of the module refuses anything else rather than
     // silently writing one granule of a wider word.
     parameter int unsigned WORD_BITS  = sxrv_pkg::VRF_WORD_BITS,
+    // Granules one loader fill carries: a whole bus beat. See sxrv_pkg::VRF_FILL_GRANS.
+    parameter int unsigned FILL_GRANS = sxrv_pkg::VRF_FILL_GRANS,
     // FP results in flight. The pipe launches one element per cycle, so this has to cover the
     // macro-cell's latency *plus* the cycle a returned result waits before the write port takes
     // it - an entry occupies its slot for latency + 2 cycles. Eight covers the behavioural cell
@@ -94,12 +96,12 @@ module sxrv_lane #(
     input  logic                         fill_en_i,
     input  logic [$clog2(REGS)-1:0]      fill_reg_i,
     input  logic [$clog2(ELEMS)-1:0]     fill_elem_i,
-    // A fill carries a whole word, i.e. two granules, and `fill_elem_i` is the first of them:
-    // it is word-aligned, which the register file checks. The byte strobes are per byte of the
-    // word, so one granule of a word can be written and the other left alone - the completion
-    // engine's tail copy needs exactly that, and a masked-off element of a load needs it too.
-    input  logic [WORD_BITS-1:0]         fill_data_i,
-    input  logic [WORD_BITS/8-1:0]       fill_be_i,
+    // A fill carries a whole bus beat, FILL_GRANS granules, and `fill_elem_i` is the first of them:
+    // it is window-aligned, which the register file checks. The byte strobes are per byte of the
+    // window, so any subset of its granules and half-granules can be written - the completion
+    // engine's tail writes one granule, and a masked-off element of a load writes none.
+    input  logic [FILL_GRANS*EBITS-1:0]      fill_data_i,
+    input  logic [FILL_GRANS*EBITS/8-1:0]    fill_be_i,
     output logic                         fill_ready_o,
     // ---------------------------------------------------------------- store drain
     // Synchronous read: request with drain_en_i, data is on drain_data_o one cycle later.
@@ -304,11 +306,22 @@ module sxrv_lane #(
   logic        unused_grp;
   assign unused_grp = ^grp_started;
 
+  // Which granules of the fill window are really written, from the byte strobes. At SEW 64 the
+  // granule is the element, so this is the element predicate; at SEW 32 it is the OR of a granule's
+  // two element halves, which is the same question one level up.
+  logic [FILL_GRANS-1:0] fill_gran_vld;
+  always_comb begin
+    for (int unsigned g = 0; g < FILL_GRANS; g++)
+      fill_gran_vld[g] = fill_en_i && fill_ready_o &&
+                         (|fill_be_i[g*(EBITS/8) +: (EBITS/8)]);
+  end
+
   sxrv_groupscore #(
       .PHYS    (sxrv_pkg::VRF_PHYS_SIM),
       .ARCH    (sxrv_pkg::ARCH_VREGS),
       .ELEMS   (ELEMS),
       .PR_BITS (sxrv_pkg::PR_BITS),
+      .FILL_GRANS (FILL_GRANS),
       .NQ      (4)
   ) i_grp (
       .clk_i         (clk_i),
@@ -324,12 +337,11 @@ module sxrv_lane #(
       .wr0_elem_i    ($clog2(ELEMS)'(wr0_elem)),
       // A fill writes a word; each of its two granules is its own frontier question, because
       // its byte strobes decide whether that granule was written at all.
-      .wr1_valid_i   (fill_en_i && fill_ready_o && (|fill_be_i[0 +: BE_W])),
+      // One valid bit per granule of the window: a granule is present when any byte of it is
+      // strobed, and the frontier advances only over the granules the fill really wrote.
+      .wr1_valid_i   (fill_gran_vld),
       .wr1_pr_i      (sxrv_pkg::PR_BITS'(fill_reg_i)),
       .wr1_elem_i    (fill_elem_i),
-      .wr2_valid_i   (fill_en_i && fill_ready_o && (|fill_be_i[BE_W +: BE_W])),
-      .wr2_pr_i      (sxrv_pkg::PR_BITS'(fill_reg_i)),
-      .wr2_elem_i    ($clog2(ELEMS)'(int'(fill_elem_i) + 1)),
       .q_pr_i        ({sxrv_pkg::PR_BITS'(drain_reg_i), pr_acc_i, pr_src2_i, pr_src1_i}),
       .q_elem_i      ({drain_elem_i, req_elem, req_elem, req_elem}),
       .q_ready_o     (src_ready),
@@ -366,7 +378,8 @@ module sxrv_lane #(
       .REGS      (REGS),
       .ELEMS     (ELEMS),
       .ELEM_BITS (EBITS),
-      .RD_PORTS  (NP)
+      .RD_PORTS  (NP),
+      .FILL_GRANS(FILL_GRANS)
   ) i_vrf (
       .clk_i       (clk_i),
       .rst_ni      (rst_ni),
@@ -388,7 +401,8 @@ module sxrv_lane #(
       .wr1_elem_i  (fill_elem_i),
       .wr1_data_i  (fill_data_i),
       // A loader fill at SEW 32 writes one element into half a granule, so the strobe comes from
-      // the unit that knows how many elements the operation has.
+      // the unit that knows how many elements the operation has - and a window is a beat, so the
+      // strobes are per byte of a beat and not of a word.
       .wr1_be_i    (fill_be_i),
       .wr1_ready_o (fill_ready_o)
   );

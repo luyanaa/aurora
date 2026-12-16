@@ -4082,3 +4082,75 @@ the stream kernel the aggregate port time is 256 cycles and the aggregate bus ti
 load's tail with the next load's bus time recovers the same ~230 cycles the wider port does, but it
 multiplies the per-lane beat buffers by the number of contexts (2 KB per lane each) and it does nothing for
 the short vector, whose 58 cycles are the tail copy and would still be there.
+
+### 15.51 The memory port is a beat wide, and the load is 38 cycles
+
+#### 15.51.1 The change
+
+§15.50.6 named the next change and this is it: the register file's fill port went from one 128-bit
+word - two granules - to one bus beat, **eight granules, 512 bits, with a byte strobe per byte of the
+window**. It is one statement in three places:
+
+* `sxrv_vrf`: write port 1 takes `FILL_GRANS` granules from a window-aligned base. The four words of
+  a window land in four consecutive banks under the hash `bank = (reg + word) mod BANKS`, so the
+  array stays one write per bank per cycle; what grew is the input muxing into each bank, the write
+  decoder fan-out, and the collision test against the datapath's own write port, which is now a
+  four-way comparison rather than a one.
+* `sxrv_groupscore`: the readiness frontier is advanced once per granule of the window instead of
+  twice, from one valid bit per granule taken from the byte strobes. A windowful of calls to the same
+  rule, in order, is what keeps a partially written window from advancing the frontier past a hole.
+* `sxrv_hblsu`: a granted fill retires a whole beat, so the sub-word walk (`ld_sub`, `ld_sub_end`,
+  and the two-granule payload) is gone. The granules the operation does not own inside its last beat
+  are strobed off rather than skipped, which is the same rule as before one level up.
+
+The gather unit and the completion engine still present one granule per cycle; the backend places it
+at its own offset inside the window and rounds the address down to the window base, so the port's
+contract is one width for everybody.
+
+#### 15.51.2 What it measures
+
+| kernel | cycles before | after | change |
+| --- | --- | --- | --- |
+| smoke | 567 | 567 | — |
+| stream | 1 662 | **1 564** | −5.9% |
+| dual | 2 486 | **2 388** | −3.9% |
+
+and the load itself:
+
+| per load | before | after |
+| --- | --- | --- |
+| occupancy | 62.0 | **38.0** |
+| head / beat / fill / quiet | 1 / 32 / 28 / 1 | 1 / 32 / **4** / 1 |
+
+The tail fell from 28 cycles to 4, which is what the arithmetic said it should: the last lane's
+eight beats now drain in the eight cycles they arrive in, and four cycles are the last beat's own
+port time plus the two control cycles the load has always had. The bus is unchanged at one beat per
+cycle - it was already saturated - so **the load is now 34 cycles of the 38 doing work**.
+
+#### 15.51.3 The prediction that was wrong
+
+§15.50.6 predicted the short load's tail copy would fall from 58 to 8 with the same change. It did
+not: `copy` is 61 cycles per load, *one more* than before, and the smoke kernel is cycle-identical at
+567.
+
+The reason is that widening the port did not widen the *engine*. The completion engine still walks
+one granule per cycle and presents it in a window whose other seven granules are strobed off, so a
+tail of 64 granules costs 64 grants no matter how wide the port is. §15.50.6 read the measurement
+"one cycle per granule per lane" and assumed the granule was the port's unit; it is the engine's.
+
+So the short-vector case needs a different change - find a whole windowful of missing granules per
+cycle, which is legal for an all-agnostic tail because every granule of it is written with ones, and
+needs a per-granule decision where the old mapping has to be copied - and that is now an item of its
+own rather than a consequence of this one.
+
+#### 15.51.4 What is left, in order
+
+| item | measured now | what it would take |
+| --- | --- | --- |
+| the store drain | **56 cycles per store** of 103, the largest single bucket in the kernel | the same widening on the read side, plus a `ST_FIFO` that scales with the burst |
+| the short-vector tail copy | **61 cycles per load** at `vl` = 8 | a windowful walk in the completion engine |
+| the load's own concurrency | 38 cycles per load, 34 of them useful | two operations in flight; worth ~4 cycles per load now, not 28 |
+
+The store is now the largest object in the kernel: 412 of the stream kernel's 1 564 cycles are
+store occupancy at 103 cycles each, and 56 of those 103 are the drain port. That is where the next
+change goes, and it is the same change as this one on the other side of the register file.

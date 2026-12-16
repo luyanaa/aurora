@@ -265,6 +265,13 @@ package sxrv_pkg;
   // point (PHYS 64) it is the same eight banks at 2 KB each.
   parameter int unsigned VRF_BANKS      = 8;
   parameter int unsigned VRF_WORD_BITS  = 128;
+  // Granules one write of the memory port carries: a whole bus beat, eight elements at SEW 64, four
+  // 128-bit words. This is the number reports/15 section 15.50 measured the port against - the bus
+  // delivers a beat per cycle and a lane absorbed it over four - and it is a *width* rather than a
+  // burst length on purpose: the four words of a beat land in four consecutive banks under the hash
+  // `bank = (reg + word) mod BANKS`, so the array stays one write per bank per cycle and the cost is
+  // the input muxing, not a second port on the storage.
+  parameter int unsigned VRF_FILL_GRANS = 8;
   parameter int unsigned VRF_REGS       = 64;   // physical vector registers per lane
   parameter int unsigned VRF_PHYS_SIM   = 64;   // RAT allocation point in Phase 1
   // Read ports per lane: three datapath operands (vs1, vs2 and the vd accumulator that the

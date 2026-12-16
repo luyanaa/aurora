@@ -77,6 +77,9 @@ module sxrv_vrf #(
     parameter int unsigned ELEM_BITS = sxrv_pkg::ELEN_BITS,
     parameter int unsigned WORD_BITS = sxrv_pkg::VRF_WORD_BITS,
     parameter int unsigned RD_PORTS  = sxrv_pkg::VRF_RD_PORTS,
+    // Granules the fill port writes in one cycle: a whole bus beat. Four 128-bit words, which the
+    // hash places in four consecutive banks, so the storage stays one write per bank per cycle.
+    parameter int unsigned FILL_GRANS = sxrv_pkg::VRF_FILL_GRANS,
     // Port that must never be denied: the store drain, because its interface is
     // "request now, data next cycle" with no retry. Giving it the highest priority moves
     // the cost of a drain onto the datapath, which is what "a store costs register-file
@@ -104,18 +107,22 @@ module sxrv_vrf #(
     // granules pass all ones and cost nothing in the storage.
     input  logic [ELEM_BITS/8-1:0]      wr0_be_i,
     output logic                        wr0_ready_o,
-    // ------------------------------------------------------- write port 1: HBLSU fill
-    // Word-wide: see the note above. The element addressed selects the word; the bytes land
-    // where the strobe puts them.
+    // ------------------------------------------------------- write port 1: the memory port
+    // Beat-wide: FILL_GRANS granules = FILL_WORDS words = FILL_GRANS*ELEM_BITS bits, addressed by
+    // the *first* granule of the window, which must be window-aligned. The byte strobes say which of
+    // those granules and which half-granules are really written, which is what lets the completion
+    // engine, the masked transfer and the loader share one port.
     input  logic                        wr1_en_i,
     input  logic [$clog2(REGS)-1:0]     wr1_reg_i,
     input  logic [$clog2(ELEMS)-1:0]    wr1_elem_i,
-    input  logic [WORD_BITS-1:0]        wr1_data_i,
-    input  logic [WORD_BITS/8-1:0]      wr1_be_i,
+    input  logic [FILL_GRANS*ELEM_BITS-1:0] wr1_data_i,
+    input  logic [FILL_GRANS*ELEM_BITS/8-1:0] wr1_be_i,
     output logic                        wr1_ready_o
 );
 
   localparam int unsigned EPW           = WORD_BITS / ELEM_BITS;     // elements per word
+  localparam int unsigned FILL_WORDS    = FILL_GRANS / EPW;          // words per fill window
+  localparam int unsigned FILL_WORDS_W  = (FILL_WORDS > 1) ? $clog2(FILL_WORDS) : 1;
   localparam int unsigned WORDS_PER_REG = ELEMS / EPW;               // 128-bit words per register
   localparam int unsigned WORDS_TOTAL   = REGS * WORDS_PER_REG;      // words in a lane
   localparam int unsigned WORDS_BANK    = WORDS_TOTAL / BANKS;       // words per bank
@@ -207,21 +214,37 @@ module sxrv_vrf #(
   end
 
   // -----------------------------------------------------------------------------
-  // Write ports: one write per bank per cycle, port 1 (fill) wins a collision.
+  // Write ports: one write per bank per cycle, the memory port wins a collision.
   // -----------------------------------------------------------------------------
-  logic [BANK_BITS-1:0] w0_bank, w1_bank;
-  logic [OFF_BITS-1:0]  w0_off,  w1_off;
-  logic [EPW_W-1:0]     w0_sub,  w1_sub;
+  logic [BANK_BITS-1:0] w0_bank;
+  logic [OFF_BITS-1:0]  w0_off;
+  logic [EPW_W-1:0]     w0_sub;
+  // The window the memory port writes: FILL_WORDS consecutive words, each its own bank and its own
+  // word inside that bank. Consecutive words are consecutive banks under the hash, so these are
+  // distinct by construction - which is what the structural check at the bottom asserts, because a
+  // parameter change that made two of them collide would silently write one and drop the other.
+  logic [BANK_BITS-1:0] w1_bank [FILL_WORDS];
+  logic [OFF_BITS-1:0]  w1_off  [FILL_WORDS];
+  logic [EPW_W-1:0]     w1_sub  [FILL_WORDS];
 
   always_comb decode_addr(wr0_reg_i, wr0_elem_i, w0_bank, w0_off, w0_sub);
-  always_comb decode_addr(wr1_reg_i, wr1_elem_i, w1_bank, w1_off, w1_sub);
+  for (genvar fw = 0; fw < FILL_WORDS; fw++) begin : gen_w1_addr
+    always_comb decode_addr(wr1_reg_i, $clog2(ELEMS)'(int'(wr1_elem_i) + fw * EPW),
+                            w1_bank[fw], w1_off[fw], w1_sub[fw]);
+  end
 
   // Fixed priority, not mutual exclusion, for the same reason as the read side: the
   // readiness of a port must be a function of the *other* ports only, or wr0_en would
   // reach wr0_ready through the other port's arbitration and Verilator would report an
   // UNOPTFLAT loop (in silicon, a combinational path back to its own input).
+  logic w1_hits_w0;
+  always_comb begin
+    w1_hits_w0 = 1'b0;
+    for (int unsigned fw = 0; fw < FILL_WORDS; fw++)
+      if (w1_bank[fw] == w0_bank) w1_hits_w0 = 1'b1;
+  end
   assign wr1_ready_o = 1'b1;
-  assign wr0_ready_o = !(wr1_en_i && (w0_bank == w1_bank));
+  assign wr0_ready_o = !(wr1_en_i && w1_hits_w0);
 
   logic wr0_fire, wr1_fire;
   assign wr0_fire = wr0_en_i && wr0_ready_o;
@@ -233,7 +256,8 @@ module sxrv_vrf #(
     if (wr0_fire && (wr0_elem_i == '0))
       $display("TRACE %0t vrf  wr reg=%0d data=%h", $time, wr0_reg_i, wr0_data_i);
     if (wr1_en_i && wr1_ready_o && (wr1_elem_i == '0))
-      $display("TRACE %0t vrf  fl reg=%0d data=%h", $time, wr1_reg_i, wr1_data_i);
+      $display("TRACE %0t vrf  fl reg=%0d data=%h", $time, wr1_reg_i,
+               wr1_data_i[WORD_BITS-1:0]);
   end
 `endif
   assign wr1_fire = wr1_en_i && wr1_ready_o;
@@ -242,15 +266,17 @@ module sxrv_vrf #(
   localparam int unsigned W_BE_W = WORD_BITS / 8;
 
   // Per byte, because a partial granule is exactly what a narrower element produces. Two writes
-  // to one bank in one cycle are still excluded above, so the two loops cannot collide.
+  // to one bank in one cycle are still excluded above, so the loops cannot collide.
   //
-  // The fill port writes the whole word: byte b of wr1_be_i is byte b of the word, so a caller
-  // strobes the granules it owns and leaves the rest. Only wr0 has a sub-word offset, because
-  // only wr0 writes one granule by address rather than a word by position.
+  // The memory port writes the whole window: byte b of wr1_be_i is byte b of the window, so a caller
+  // strobes the granules it owns and leaves the rest. Only wr0 has a sub-word offset, because only
+  // wr0 writes one granule by address rather than a window by position.
   always_ff @(posedge clk_i) begin
     if (wr1_fire)
-      for (int unsigned b = 0; b < W_BE_W; b++)
-        if (wr1_be_i[b]) mem[w1_bank][w1_off][b * 8 +: 8] <= wr1_data_i[b*8 +: 8];
+      for (int unsigned fw = 0; fw < FILL_WORDS; fw++)
+        for (int unsigned b = 0; b < W_BE_W; b++)
+          if (wr1_be_i[fw*W_BE_W + b])
+            mem[w1_bank[fw]][w1_off[fw]][b * 8 +: 8] <= wr1_data_i[fw*WORD_BITS + b*8 +: 8];
     if (wr0_fire)
       for (int unsigned b = 0; b < BE_W; b++)
         if (wr0_be_i[b]) mem[w0_bank][w0_off][w0_sub * ELEM_BITS + b * 8 +: 8] <= wr0_data_i[b*8 +: 8];
@@ -266,6 +292,11 @@ module sxrv_vrf #(
     if (WORDS_TOTAL % BANKS != 0)  $fatal(1, "sxrv_vrf: WORDS_TOTAL must be a multiple of BANKS");
     if (WORDS_PER_REG % BANKS != 0) $fatal(1, "sxrv_vrf: the hash needs EWORDS/BANKS to be an integer");
     if (BANKS % 2 != 0)            $fatal(1, "sxrv_vrf: BANKS must be a power of two");
+    if (FILL_GRANS % EPW != 0)     $fatal(1, "sxrv_vrf: FILL_GRANS must be a multiple of EPW");
+    if (ELEMS % FILL_GRANS != 0)   $fatal(1, "sxrv_vrf: ELEMS must be a multiple of FILL_GRANS");
+    // The window's words must land in distinct banks or the port silently drops writes; consecutive
+    // words are consecutive banks, so this is exactly "the window fits inside the bank count".
+    if (FILL_WORDS > BANKS)        $fatal(1, "sxrv_vrf: the fill window is wider than the banks");
     // ELEMS x ELEM_BITS is the capacity of this lane's slice. Whether that capacity is the
     // die's 2048 bits is not decidable here - the core knows VLEN and its lane count, the file
     // does not - so the check lives there and this one only bounds the width.
@@ -274,12 +305,14 @@ module sxrv_vrf #(
              ELEM_BITS, sxrv_pkg::ELEN_MAX);
   end
 
-  // A wide write lands at the bottom of its word, so an address that points at the upper
-  // granule would write the wrong half of the word with no strobe able to say so. This is the
-  // one new way the word-wide port can be wrong, and it is caught rather than documented.
+  // A wide write lands at the bottom of its window, so an address inside the window would write the
+  // wrong granules with no strobe able to say so. This is the one new way the port can be wrong, and
+  // it is caught rather than documented.
   always_ff @(posedge clk_i) begin
-    if (rst_ni && wr1_en_i && wr1_ready_o && (w1_sub != '0))
-      $fatal(1, "sxrv_vrf: fill of reg %0d elem %0d is not word-aligned", wr1_reg_i, wr1_elem_i);
+    if (rst_ni && wr1_en_i && wr1_ready_o &&
+        ((32'(wr1_elem_i) % 32'(FILL_GRANS) != 0) || (w1_sub[0] != '0)))
+      $fatal(1, "sxrv_vrf: fill of reg %0d elem %0d is not window-aligned (%0d granules)",
+             wr1_reg_i, wr1_elem_i, FILL_GRANS);
   end
   // synopsys translate_on
 
