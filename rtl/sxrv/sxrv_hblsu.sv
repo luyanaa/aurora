@@ -310,17 +310,18 @@ module sxrv_hblsu #(
   assign width_ok = (req_i.instr[14:12] == ((sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32)
                                             ? sxrv_pkg::WIDTH_32 : sxrv_pkg::WIDTH_64));
 
-  // A masked load under vma = 0 would have to leave the masked-off elements holding their previous
-  // architectural value, which needs the copy engine generalised from a tail to a per-element
-  // pattern. Until then the operation faults precisely, in the accept cycle, with its own
-  // instruction word in tval.
-  logic             mask_ok;
+  // A masked load under vma = 0 leaves the masked-off elements holding their previous architectural
+  // value. The completion engine already copies granules out of the old mapping for an undisturbed
+  // tail, and a masked-off element is the same operation at a different place, so the two policies
+  // share one rule: a half the transfer did not write is filled from the old mapping when its
+  // policy says undisturbed, and with ones when it says agnostic. mask_ok therefore no longer
+  // exists - vma = 0 is served rather than refused - and only the width agreement can refuse an
+  // operation at accept.
 
   logic             op_is_ld;
   logic             op_is_st;
   assign op_is_ld = (req_i.op == sxrv_pkg::OP_VLD);
   assign op_is_st = (req_i.op == sxrv_pkg::OP_VST);
-  assign mask_ok  = !(req_i.uses_mask && op_is_ld && !req_i.vtype[7]);
 
   // ---------------------------------------------------------------------------
   // AXI handshakes, used by both datapaths and by the simulation checks
@@ -676,6 +677,7 @@ module sxrv_hblsu #(
   logic [LANES-1:0]                  cp_vld;        // a granule is still missing on this lane
   logic [LANES-1:0][ELEM_W-1:0]      cp_g;          // ... and this is the lowest one
   logic [LANES-1:0]                  cp_need_old_lo, cp_need_old_hi;
+  logic [LANES-1:0]                  cp_lo_below, cp_hi_below;   // the half is inside the operation
   logic [LANES-1:0]                  cp_read;       // the granule needs the old mapping read out
 
   always_comb begin
@@ -695,10 +697,20 @@ module sxrv_hblsu #(
       // Compared one bit wider than a granule index, because a full lane has ELEMS granules and
       // ELEMS itself does not fit in ELEM_W bits - truncated it would read as zero and every granule
       // of a full-length lane would look like a tail.
-      cp_need_old_lo[l] = tu_q && ((ELEM_W + 1)'(cp_g[l]) >= op_n_q[l]);
-      cp_need_old_hi[l] = tu_q && (((ELEM_W + 1)'(cp_g[l]) >= op_n_q[l]) ||
-                                   (op_odd[l] &&
-                                    (((ELEM_W + 1)'(cp_g[l]) + (ELEM_W+1)'(1)) == op_n_q[l])));
+      // Two policies, one rule. A half at or past the operation's own count is the *tail* and is
+      // governed by vta; a half below it that the mask cleared is governed by vma. Either way the
+      // undisturbed choice copies the old mapping and the agnostic choice writes ones, so the
+      // difference between "tail undisturbed" and "mask undisturbed" is which bit of vtype answers
+      // the question - not which engine does the work.
+      //
+      // Measured against op_n_q, the per-lane granule count, and not against a lane's slice: a lane
+      // past vl has op_n = 0 and every granule of it is tail.
+      cp_lo_below[l]    = ((ELEM_W + 1)'(cp_g[l]) < op_n_q[l]);
+      cp_hi_below[l]    = cp_lo_below[l] &&
+                          !(op_odd[l] &&
+                            (((ELEM_W + 1)'(cp_g[l]) + (ELEM_W+1)'(1)) == op_n_q[l]));
+      cp_need_old_lo[l] = cp_lo_below[l] ? !vma_q : tu_q;
+      cp_need_old_hi[l] = cp_hi_below[l] ? !vma_q : tu_q;
       cp_read[l] = (cp_need_old_lo[l] && !wr_half[l][2*cp_g[l]]) ||
                    (cp_need_old_hi[l] && !wr_half[l][2*cp_g[l] + 1]);
       cp_vld[l]  = cp_vld[l] && ld_touch;
@@ -1042,7 +1054,7 @@ module sxrv_hblsu #(
       done_o.data    <= '0;
       done_o.fault   <= 1'b0;
       done_o.tval    <= '0;
-      if (accept && (!width_ok || !mask_ok)) begin
+      if (accept && !width_ok) begin
         // Two reasons to refuse an operation at accept. The instruction says how wide its elements
         // are and vtype says what SEW is; RVV requires them to agree, and a unit that ignored the
         // disagreement would either move half an element or move two of them as one. Or the

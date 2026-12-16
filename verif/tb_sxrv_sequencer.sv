@@ -553,6 +553,12 @@ module tb_sxrv_sequencer;
       check("T0 a store reads the register in its vs3 field", sxrv_reads_vd(enc_store(5'd4, 5'd2), 1'b0));
       check("T0 a load does not read vd when the tail is agnostic",
             !sxrv_reads_vd(enc_load(5'd1, 5'd2), 1'b1));
+      // A masked load under vma = 0 copies the cleared elements out of the old destination, so it is a
+      // reader of vd even when the tail is agnostic - the dependency a rename-free queue has to keep.
+      w = enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'd0, 1'b0, sxrv_pkg::MOP_UNIT, 1'b0, 5'd0, 5'd2,
+                 sxrv_pkg::WIDTH_64, 5'd1);
+      check("T0 a masked load under vma = 0 reads vd", sxrv_reads_vd(w, 1'b1, '0, 1'b0));
+      check("T0 a masked load under vma = 1 does not read vd", !sxrv_reads_vd(w, 1'b1, '0, 1'b1));
     end
   endtask
 

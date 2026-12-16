@@ -1046,7 +1046,8 @@ package sxrv_pkg;
 
   function automatic logic sxrv_reads_vd(input logic [31:0] instr,
                                          input logic vta,
-                                         input decoded_t dec = '0);
+                                         input decoded_t dec = '0,
+                                         input logic vma = 1'b1);
     decoded_t d;
     begin
       d = dec;
@@ -1060,7 +1061,11 @@ package sxrv_pkg;
       // 3. store forms read their data register from bits [11:7].
       if ((d.op == OP_VST) || (d.op == OP_VSCATTER) || (d.op == OP_VST_ACC))
         return 1'b1;
-      // 2. tail merge into the renamed destination: vta = 0 is tail-undisturbed.
+      // 2a. mask-undisturbed: a masked load under vma = 0 copies the elements the mask clears out of
+      // the old destination, so it reads vd for the same reason a tail merge does. It is the same
+      // register lifetime and the same dependency; only which bit of vtype asks for it differs.
+      if ((d.op == OP_VLD) && d.uses_mask && !vma) return 1'b1;
+      // 2b. tail merge into the renamed destination: vta = 0 is tail-undisturbed.
       return (d.writes_vreg && !vta);
     end
   endfunction

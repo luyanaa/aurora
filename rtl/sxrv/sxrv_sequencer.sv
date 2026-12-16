@@ -378,7 +378,7 @@ module sxrv_sequencer #(
     // second case is the one that used to be missing: a short vadd could dispatch while the
     // load that owns the tail of its destination was still in flight, and the merge then
     // read a register that had not been written yet. vta is bit 6 of vtype (vma is 7).
-    entry_in.reads_vd     = sxrv_pkg::sxrv_reads_vd(issue_instr_i, vtype_src[6], dec);
+    entry_in.reads_vd     = sxrv_pkg::sxrv_reads_vd(issue_instr_i, vtype_src[6], dec, vtype_src[7]);
     // vsetvl retires here too: it has no unit to dispatch to, and until the vector CSR file
     // exists the only honest behaviour is to accept it, retire it in order and leave vl/vtype
     // alone. That lets a standard RVV binary run up to the point where it truly needs a CSR,

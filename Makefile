@@ -18,6 +18,14 @@ PYTHON    ?= python3
 
 BUILD := build
 
+# Where the C++ compiler puts its temporaries. Verilator's generated code is large enough that /tmp as a
+# tmpfs - 6 GB on this machine - runs out while linking tb_sxrv_core, and the failure looks like a compiler
+# bug ("error writing to /tmp/cc....s: No space left on device") rather than like a full disk. Keeping the
+# temporaries inside build/ makes the build depend on the workspace's disk, which is the one that has to
+# have room anyway. Override TMPDIR on the command line to put them elsewhere.
+TMPDIR ?= $(CURDIR)/$(BUILD)/tmp
+export TMPDIR
+
 PKG  := rtl/sxrv/sxrv_pkg.sv
 SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv
@@ -77,7 +85,7 @@ lint:
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
 
 sim:
-	@mkdir -p $(BUILD)
+	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_sequencer --Mdir $(BUILD)/obj_seq \
 	  -o sim_seq $(SEQ) verif/sxrv_fu_stub.sv verif/tb_sxrv_sequencer.sv
 	./$(BUILD)/obj_seq/sim_seq

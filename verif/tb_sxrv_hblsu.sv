@@ -1729,21 +1729,46 @@ module tb_hblsu_env #(
       end
     check("sparse mask load fills only the beat the mask selects", bad == 0);
 
-    // ---- vma = 0 is refused at accept, precisely, with the instruction word in tval
+    // ---- vma = 0: the masked-off elements keep what the destination held, and the selected ones
+    // get memory. Paired with vta = 1 so the two policies cannot be confused for each other: the
+    // tail is agnostic (ones) while the cleared elements inside the operation are undisturbed.
+    fill_vreg(VREG_B, 64'h1234_5678_9ABC_DEF0, 64'd7);
     mask_alternate(VL_ELEMS);
-    @(negedge clk_i);
-    drive_req(1'b0, 64'(MASK_BASE), VREG_B, 44, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0, 1'b0);
-    wait_accept(ok);
-    check("masked load under vma = 0 is accepted then faults", ok);
-    ok = 1'b0;
-    for (int unsigned n = 0; n < DONE_BUDGET; n = n + 1) begin
-      if (done_valid) begin
-        ok = done.fault && (done.idx == 4'(44)) && (done.tval == {32'h0, req.instr});
-        break;
+    clear_hits();
+    // acc_reg = VREG_B: this bench has no renaming, so the old mapping of the destination is the
+    // destination itself. Passing 0 would have the copy engine read v0 and the test would then be
+    // checking the wrong register - which is exactly how the first version of this test failed.
+    run_op(1'b0, 64'(MASK_BASE), VREG_B, 44, ok, VL_ELEMS, 1'b1, VREG_B, 1'b0, 1'b1, 0, 1'b0);
+    check("masked load under vma = 0 completes", ok);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) begin
+        // Element (l*ELEMS + g) is selected when it is even, which is the mask this test writes.
+        exp = ((l * ELEMS + g) % 2 == 0) ? 64'h5E5E_5E5E_5E5E_5E5E
+                                         : (64'h1234_5678_9ABC_DEF0 + 64'(l * ELEMS + g) * 64'd7);
+        if (vrf_mem[l][VREG_B][g] !== exp) begin
+          bad = bad + 1;
+          if (bad < 4)
+            $display("FAIL vma=0 lane %0d elem %0d: got %h expected %h",
+                     l, g, vrf_mem[l][VREG_B][g], exp);
+        end
       end
-      @(negedge clk_i);
-    end
-    check("masked load under vma = 0 faults with the instruction word in tval", ok);
+    check("masked load under vma = 0 keeps the cleared elements undisturbed", bad == 0);
+    // The control: the same mask with vma = 1 must write ones where the cleared elements were, or
+    // the check above would pass for a unit that ignored vma altogether.
+    fill_vreg(VREG_B, 64'h1234_5678_9ABC_DEF0, 64'd7);
+    mask_alternate(VL_ELEMS);
+    clear_hits();
+    run_op(1'b0, 64'(MASK_BASE), VREG_B, 45, ok, VL_ELEMS, 1'b1, VREG_B, 1'b0, 1'b1, 0, 1'b1);
+    check("masked load under vma = 1 completes", ok);
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (g = 0; g < ELEMS; g++) begin
+        exp = ((l * ELEMS + g) % 2 == 0) ? 64'h5E5E_5E5E_5E5E_5E5E
+                                         : 64'hFFFF_FFFF_FFFF_FFFF;
+        if (vrf_mem[l][VREG_B][g] !== exp) bad = bad + 1;
+      end
+    check("masked load under vma = 1 writes ones where vma = 0 kept the old value", bad == 0);
   endtask
 
   task automatic vl_edge_test();

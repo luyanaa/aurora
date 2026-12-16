@@ -2372,3 +2372,75 @@ credit (item 5), and the full CVA6 + Aurora program (item 6).
 address-channel 40, HBLSU 192, HOLSU 77, core 43, differential 17, geometry 6). The sequencer gained three
 at the granting end of the store commit, the HBLSU ten at the latching end, and the injection above turns
 six of the ten red while the other 186 stay green.
+
+## 15.35 Mask-undisturbed is the same engine as tail-undisturbed at a different place
+
+§15.30 item 3 recorded that a masked load under `vma = 0` was *refused* rather than implemented: the unit
+faulted at accept, precisely, with the instruction word in `tval`. That is defensible for a prototype and
+wrong for a processor that claims to run RVV, because mask-undisturbed is what a compiler emits whenever it
+merges a masked result into a live accumulator - a reduction, a masked select, a conditional update.
+
+The refusal was also unnecessary. The completion engine already knew how to write a granule from the old
+mapping: it has done that for a tail-undisturbed destination since §15.26. The only thing missing was the
+answer to "which half is this?" - and that question has two parts, not one:
+
+```systemverilog
+cp_lo_below[l]    = ((ELEM_W + 1)'(cp_g[l]) < op_n_q[l]);
+cp_hi_below[l]    = cp_lo_below[l] && !(op_odd[l] && (gi + 1 == op_n_q[l]));
+cp_need_old_lo[l] = cp_lo_below[l] ? !vma_q : tu_q;
+cp_need_old_hi[l] = cp_hi_below[l] ? !vma_q : tu_q;
+```
+
+*Inside* the operation's own count, a half the mask cleared is governed by `vma`. *At or past* it, the half
+is the tail and is governed by `vta`. Both policies say the same thing when they say undisturbed - copy the
+old mapping - and the same thing when they say agnostic - write ones. So the completion engine did not grow
+a second path; it grew a selector. `mask_ok` is gone, and only the width agreement can refuse an operation
+at accept.
+
+The one structural consequence is a dependency the queue has to keep. A masked load under `vma = 0` reads
+vd, exactly as a tail-undisturbed operation does, so `sxrv_reads_vd` gained the case:
+
+```systemverilog
+if ((d.op == OP_VLD) && d.uses_mask && !vma) return 1'b1;
+```
+
+Without it the copy engine can read a physical register whose producer has not written it yet - the same
+class of bug §15.10 fixed for the tail merge, arriving through the other vta/vma combination, and the reason
+the two policies are one function rather than two.
+
+### 15.35.1 What the checks now assert, and the control that keeps them honest
+
+The old two checks asserted the refusal. They are replaced by four:
+
+- masked load under `vma = 0` completes;
+- **and every cleared element still holds the value the destination had**, element by element, against a
+  destination pre-filled with a distinctive pattern (`0x1234_5678_9ABC_DEF0 + 7·i` so a copy from the wrong
+  register cannot match by luck);
+- the same operation with `vma = 1` completes;
+- **and writes ones where `vma = 0` kept the old value.**
+
+The last one is the control, and it earned its place immediately: the first version of this test passed
+`acc_reg = 0` instead of the destination's own index, so the copy engine read v0 and the check compared
+against the wrong register. The `vma = 1` leg is what made that visible, because it does not read the old
+mapping at all and therefore disagreed with the `vma = 0` leg. A single-leg test would have looked like a
+passing implementation of a feature that was reading a register it does not own.
+
+The bench is 194 checks; the sequencer's `T0` group gained the two `reads_vd` assertions, at 146.
+
+### 15.35.2 What is still refused, and what that costs
+
+Nothing in the masked-load path is refused any more. What remains on this axis is *masked arithmetic*: the
+lane decoder has no masked form, so `vadd.vv` with `vm = 0` is still not executed - and by the same
+construction it would need `vma = 0` to read the old destination through the lane's operand collector, which
+is the piece §15.30 item 5 (a physical FMA pipeline with operand credit) will touch anyway. Masked
+gather/scatter waits for the HOLSU's mask port, and the mask producers (`vmseq`, `vmslt`, `vmand.mm`,
+`vlm.v`) are still absent, so every mask in this report is written by a testbench.
+
+`make check` after §15.34 and §15.35: **630 checks** (sequencer 146, peripherals 31, lane 49, mask unit 27,
+HBLSU address-channel 40, HBLSU 194, HOLSU 77, core 43, differential 17, geometry 6). The sequencer gained
+two more on `reads_vd` and the HBLSU two net (two refusal checks replaced by four semantic ones).
+
+One infrastructure note, because it cost two failed runs: the C++ compiler's temporaries are now placed in
+`build/tmp` rather than `/tmp`. Verilator's generated code for `tb_sxrv_core` is large enough to fill a 6 GB
+tmpfs, and the failure arrives as "error writing to /tmp/cc....s: No space left on device" - which reads as a
+compiler bug and is a full disk.
