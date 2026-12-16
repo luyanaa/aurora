@@ -363,7 +363,67 @@ module tb_sxrv_soc;
   int unsigned faults_seen;
   int unsigned disp_events;
   int unsigned dual_seen;
+  // ---------------------------------------------------------------------------
+  // Where the cycles go, per operation class
+  //
+  // A kernel's cycle count says nothing about which unit to fix next: a chain of four operations
+  // costs the sum of its links, and the sum is dominated by whichever link is longest. These four
+  // counters turn the total into a diagnosis - an operation's latency from dispatch to completion,
+  // and the cycles a ready operation spent waiting for the memory unit to become free. The second is
+  // the number to watch when the question is "would two memory operations in flight help?".
+  // ---------------------------------------------------------------------------
+  localparam int unsigned CLS_MEM_LD = 0;   // a load: OP_VLD, OP_VGATHER
+  localparam int unsigned CLS_MEM_ST = 1;   // a store: OP_VST, OP_VSCATTER
+  localparam int unsigned CLS_COMP   = 2;   // everything the VFU executes
+  localparam int unsigned CLS_OTHER  = 3;
+
+  int unsigned cls_disp [4];
+  int unsigned cls_done [4];
+  int unsigned cls_cyc  [4];
+  int unsigned cls_wait [4];   // cycles a ready operation waited for its unit
+  int unsigned disp_cycle [256];   // dispatch timestamp, by queue index
+  int unsigned cls_of_idx [256];   // operation class, by queue index
+
+  function automatic int unsigned op_class(input sxrv_pkg::op_e op);
+    case (op)
+      sxrv_pkg::OP_VLD, sxrv_pkg::OP_VLD_ACC, sxrv_pkg::OP_VGATHER: op_class = CLS_MEM_LD;
+      sxrv_pkg::OP_VST, sxrv_pkg::OP_VST_ACC, sxrv_pkg::OP_VSCATTER: op_class = CLS_MEM_ST;
+      sxrv_pkg::OP_VALU, sxrv_pkg::OP_VREC, sxrv_pkg::OP_VSCAN, sxrv_pkg::OP_VEXPAND,
+      sxrv_pkg::OP_VBREV, sxrv_pkg::OP_VSFU, sxrv_pkg::OP_VMMACC:         op_class = CLS_COMP;
+      default:                                                           op_class = CLS_OTHER;
+    endcase
+  endfunction
   string       prog_hex, data_hex;
+
+  // Per-cycle increments, summed once: two dispatch ports and eight completion channels can name
+  // the same class in the same cycle, and indexing an accumulator array twice on the left of a
+  // non-blocking assignment is not something to lean on.
+  int unsigned d_disp [4];
+  int unsigned d_done [4];
+  int unsigned d_cyc  [4];
+  int unsigned d_wait [4];
+
+  always_comb begin
+    for (int unsigned c = 0; c < 4; c++) begin
+      d_disp[c] = 0;
+      d_done[c] = 0;
+      d_cyc[c]  = 0;
+      d_wait[c] = 0;
+    end
+    for (int unsigned p = 0; p < sxrv_pkg::DISP_PORTS; p++) begin
+      if (vec_disp_valid[p] && !vec_disp_ready[p])
+        d_wait[op_class(vec_disp_req[p].op)] = d_wait[op_class(vec_disp_req[p].op)] + 1;
+      if (vec_disp_fire[p])
+        d_disp[op_class(vec_disp_req[p].op)] = d_disp[op_class(vec_disp_req[p].op)] + 1;
+    end
+    for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
+      if (vec_done_valid[f]) begin
+        d_done[cls_of_idx[vec_done[f].idx]] = d_done[cls_of_idx[vec_done[f].idx]] + 1;
+        d_cyc[cls_of_idx[vec_done[f].idx]]  = d_cyc[cls_of_idx[vec_done[f].idx]] +
+                                              (int'(cycles) - int'(disp_cycle[vec_done[f].idx]));
+      end
+    end
+  end
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -371,6 +431,12 @@ module tb_sxrv_soc;
       faults_seen   <= 0;
       disp_events   <= 0;
       dual_seen     <= 0;
+      for (int unsigned c = 0; c < 4; c++) begin
+        cls_disp[c] <= 0;
+        cls_done[c] <= 0;
+        cls_cyc[c]  <= 0;
+        cls_wait[c] <= 0;
+      end
     end else begin
       cycles <= cycles + 1;
       if (vec_fault_valid) begin
@@ -380,6 +446,57 @@ module tb_sxrv_soc;
       if (vec_disp_fire[0]) disp_events <= disp_events + 1;
       if (vec_disp_fire[1]) disp_events <= disp_events + 1;
       if (&vec_disp_fire) dual_seen <= dual_seen + 1;
+
+      // A dispatch names an operation, and a completion names it back by queue index and
+      // generation. The CV-X-IF id is the scalar side's and is reused; the index is not, so the
+      // timestamp is kept by index and the class per index for the totals below.
+      for (int unsigned p = 0; p < sxrv_pkg::DISP_PORTS; p++) begin
+        if (vec_disp_fire[p]) begin
+          disp_cycle[vec_disp_req[p].idx] <= cycles;
+          cls_of_idx[vec_disp_req[p].idx] <= op_class(vec_disp_req[p].op);
+        end
+      end
+      for (int unsigned c = 0; c < 4; c++) begin
+        cls_disp[c] <= cls_disp[c] + d_disp[c];
+        cls_done[c] <= cls_done[c] + d_done[c];
+        cls_cyc[c]  <= cls_cyc[c]  + d_cyc[c];
+        cls_wait[c] <= cls_wait[c] + d_wait[c];
+      end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // The vector port's occupancy, in beats and in register-file cycles
+  //
+  // Beats are what the bus carries; fill and drain cycles are what the register file can absorb,
+  // and the ratio between them is the whole story of this unit's bandwidth. A 512-bit beat is eight
+  // binary64 elements, and an element occupies exactly one cycle of one lane's fill port, so the
+  // ratio is eight - unless the element-to-lane map spreads a beat over several lanes. Counting both
+  // is what turns "the memory path is slow" into "the port is eight cycles per beat".
+  // ---------------------------------------------------------------------------
+  int unsigned port_r_beats, port_w_beats, port_fill_cycles, port_drain_cycles;
+  logic [sxrv_pkg::SIM_LANES-1:0] port_fill_en, port_drain_en;
+
+  always_comb begin
+    port_fill_en  = '0;
+    port_drain_en = '0;
+    for (int unsigned l = 0; l < sxrv_pkg::SIM_LANES; l++) begin
+      port_fill_en[l]  = i_vec.i_hblsu.ld_fill_en[l];
+      port_drain_en[l] = i_vec.i_hblsu.st_dr_en[l];
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      port_r_beats     <= 0;
+      port_w_beats     <= 0;
+      port_fill_cycles <= 0;
+      port_drain_cycles<= 0;
+    end else begin
+      if (vec_rvalid && vec_rready)  port_r_beats <= port_r_beats + 1;
+      if (vec_wvalid && vec_wready)  port_w_beats <= port_w_beats + 1;
+      if (|port_fill_en)             port_fill_cycles <= port_fill_cycles + 1;
+      if (|port_drain_en)            port_drain_cycles <= port_drain_cycles + 1;
     end
   end
 
@@ -745,6 +862,23 @@ module tb_sxrv_soc;
              vec_count, vec_free_pr, vec_empty, vec_perf_elem, vec_perf_stall);
     $display("commits=%0d last_pc=%016h invalid_acks=%0d", retire_count, last_retire_pc,
              commit_invalid_acks);
+    // Where the cycles went. Latency is per completed operation of that class, and "blocked" is the
+    // number of cycles in which a ready operation of that class was presented to a unit that could
+    // not take it - the number that says whether a unit is the critical resource or merely busy.
+    for (int unsigned c = 0; c < 4; c++) begin
+      if (cls_disp[c] != 0)
+        $display("class=%-6s ops=%0d completed=%0d latency_total=%0d mean=%0d.%02d blocked=%0d",
+                 (c == CLS_MEM_LD) ? "load" : (c == CLS_MEM_ST) ? "store" :
+                 (c == CLS_COMP)   ? "compute" : "other",
+                 cls_disp[c], cls_done[c], cls_cyc[c],
+                 (cls_done[c] != 0) ? cls_cyc[c] / cls_done[c] : 0,
+                 (cls_done[c] != 0) ? ((cls_cyc[c] * 100) / cls_done[c]) % 100 : 0,
+                 cls_wait[c]);
+    end
+    $display("port: r_beats=%0d w_beats=%0d fill_cycles=%0d drain_cycles=%0d ratio=%0d.%02d",
+             port_r_beats, port_w_beats, port_fill_cycles, port_drain_cycles,
+             (port_r_beats != 0) ? port_fill_cycles / port_r_beats : 0,
+             (port_r_beats != 0) ? ((port_fill_cycles * 100) / port_r_beats) % 100 : 0);
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_soc: %0d error(s)", errors);
     $display("PASS tb_sxrv_soc");

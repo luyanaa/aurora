@@ -3178,3 +3178,88 @@ cycle count comes from letting two memory operations be in flight, not from shor
 4. **Masked operations are also still on the completion rule.** A masked fill leaves holes in a way the
    frontier refuses to cross — correct, and slow. Chaining a masked producer needs the table to know
    which elements the mask selected, which is the same structure the mask unit already computes.
+
+## 15.42 Where the memory path's cycles go, and why "two operations in flight" is not the next change
+
+§15.41.7 named two memory operations in flight as the next wall. That was a hypothesis with one number
+behind it — 0.229 elements per cycle against a four-lane peak — and this section tests it before
+building it. The answer is that the hypothesis is wrong, and the measurement is cheap enough that there
+is no excuse for having written it down as a plan.
+
+### 15.42.1 Four counters, so the claim can be checked
+
+Two blocks were added to `verif/tb_sxrv_soc.sv`, both permanent because both answer a question that will
+be asked again:
+
+* **per-class accounting.** Every dispatch records its queue index and class (load, store, compute); every
+  completion adds `now − dispatch` to its class's total. A second counter adds a cycle for every cycle in
+  which a *ready* operation of that class was presented to a unit that could not take it
+  (`disp_valid && !disp_ready`). The first is the latency of a chain's links; the second is the number
+  that says whether a unit is the critical resource or merely busy.
+* **the vector port's occupancy**, in beats and in register-file cycles: R and W handshakes, and cycles
+  in which any lane's fill or drain port is active. Their ratio is the conversion factor between what the
+  bus carries and what the register file can absorb, and it is the number this section is about.
+
+### 15.42.2 The measured kernel
+
+Sixteen strips of 64 binary64 elements, `C = A + B`, 4468 cycles (§15.41.6):
+
+| Class | Ops | Mean dispatch→done | Total | Cycles a ready op was blocked |
+| --- | --- | --- | --- | --- |
+| load | 32 | 68.00 | 2176 | **1056** |
+| store | 16 | 71.00 | 1136 | 0 |
+| compute | 16 | 105.50 | 1688 | 0 |
+
+The load's mean is 68 cycles because the *chain* is inside it — a load's latency as this counter sees it
+starts at the dispatch and ends when the last granule is in the register file, and for the add's sake
+some of that is unavoidable. The useful number is the ratio the port counter reports:
+
+```
+port: r_beats=256 w_beats=128 fill_cycles=2048 drain_cycles=1024 ratio=8.00
+```
+
+256 R beats is 32 loads × 8 beats, and 2048 fill cycles is exactly 8 per beat. The same ratio holds in
+the smoke kernel (2 beats, 16 cycles). So:
+
+* **one 512-bit beat costs eight cycles of one lane's fill port**, because a beat is 64 bytes, an
+  element is 8 bytes, and the lane's fill port takes one element per cycle;
+* **and only one lane works at a time**, because the element-to-lane map is block-interleaved: lane 0
+  owns elements 0–15, so a 64-byte beat — eight consecutive elements — lies inside a single lane's
+  window. The next beat belongs to the next lane. The four lanes' ports are never busy together.
+
+Arithmetic follows the measurement exactly. 32 loads × 8 beats × 8 cycles = 2048 fill cycles, 16 stores ×
+64 = 1024 drain cycles, and their sum is 3072 of the kernel's 4468 cycles — **68.8% of the kernel is
+one 64-bit port moving one granule per cycle.**
+
+### 15.42.3 What that does to the plan
+
+* **Two operations in flight is bounded by the blocked count.** 1056 cycles of ready loads waiting for a
+  busy unit, 23.6% of the kernel, is the ceiling for that change — and the ceiling is not reachable in
+  full, because the second operation still needs the same port for every beat it moves.
+* **`dual = 0` is a symptom, not a cause.** The second dispatch port has nothing independent to take
+  because the loop is a chain, but even a perfect scheduler could not overlap two memory operations
+  beyond their *latency*, because both are limited by the same 8-cycles-per-beat port.
+* **The next change has to widen the element-to-lane geometry.** Halving or quartering the cycles per
+  beat multiplies the whole kernel, not a 24% slice of it.
+
+### 15.42.4 The three ways to widen it, and what each touches
+
+| Option | Cycles per beat | What it touches | Risk |
+| --- | --- | --- | --- |
+| Granule-interleaved lane map (element `e` in lane `e mod N_LANES`) | 2 at 4 lanes | the element-to-lane geometry everywhere: the VRF bank addressing, the mask unit's "every bit in lane 0" assumption, the HBLSU's window and byte-enable logic, the tail copies, and every bench that hard-codes a lane's slice | highest — it is an architectural change, and the design notes already name it as the SX-traditional layout (§4.1 of the notes: SX interleaves) |
+| Wide fill/drain port (2 granules, 128 bit) | 4 | the lane's register-file port, the HBLSU's fill sequencer (a whole beat's worth in one request), the lane's drain path, the VRF's write-port arbitration | medium — local to two modules, but the VRF port is where the area is |
+| Both | 1 | all of the above | the sum of the two |
+
+The recommendation is the **second first**, for a reason that is about evidence rather than elegance: the
+128-bit port is a change inside `sxrv_vrf`, `sxrv_lane` and the HBLSU's fill sequencer, and the ratio
+counter above measures its effect directly (8.00 → 4.00, then 2.00 if the port goes to four granules).
+The cyclic map's benefit is the *same ratio* reached from the other side, but with a diff-test and a
+mask-geometry consequence in every bench, so it belongs behind a generator parameter as the notes
+already propose — both layouts, one switch — rather than as an emergency rewrite of the datapath.
+
+### 15.42.5 What is not claimed
+
+Nothing in this section changed any RTL. The kernel is still 4468 cycles and 0.229 elements per cycle, and
+the two counters that say so are now part of `make soc-stream` and `make soc-sim` output rather than a
+one-off probe. The next commit is either the 128-bit port with a ratio of 4.00 to prove it, or an
+explanation of why the port cannot be widened at the area it costs.
