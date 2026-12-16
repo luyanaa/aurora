@@ -65,6 +65,12 @@ module sxrv_lane #(
     input  logic                         flush_i,
     // ---------------------------------------------------------------- dispatch
     input  logic                         start_i,      // one pulse per operation
+    // Whether this operation produces a vector register. A store does not, and its start must not
+    // restart the readiness frontier of whatever happens to be in pr_dst_i.
+    input  logic                         writes_vreg_i,
+    // A memory unit has been dispatched to fill a register: see sxrv_groupscore's fill_start_i.
+    input  logic                         fill_start_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] fill_start_pr_i,
     input  logic [31:0]                  instr_i,      // the vector instruction, decoded here
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_src1_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_src2_i,
@@ -93,6 +99,10 @@ module sxrv_lane #(
     input  logic [$clog2(ELEMS)-1:0]     drain_elem_i,
     output logic                         drain_valid_o,
     output logic [EBITS-1:0]             drain_data_o,
+    // Combinational, from the same address: the element the drain is asking for has been written by
+    // its producer. The drain read has no other back-pressure - it owns its port - so this is what a
+    // store uses to avoid reading a granule that is still being filled.
+    output logic                         drain_ready_o,
     // ---------------------------------------------------------------- status
     output logic [4:0]                   flags_o,       // flags of the last finished operation
     output logic [31:0]                  perf_elem_o,   // elements written, tail copies included
@@ -257,20 +267,76 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   // Register file
   // -----------------------------------------------------------------------------
-  assign rd_en[P_DRN]   = drain_en_i;
+  // -----------------------------------------------------------------------------
+  // Element readiness
+  //
+  // The collector's requests and the drain's are gated by whether the element they address has
+  // been written by its producer. A denied read is not an error: the request mask `req` is
+  // unchanged, no data arrives, the operand stays missing, and the collector asks again next cycle -
+  // the same retry path a denied bank read takes. That is what makes chaining work without adding a
+  // stall state to the element walk.
+  //
+  // The query element is req_elem for the three operand ports because that is the granule rd_elem
+  // addresses, and the drain's own address for the fourth.
+  // -----------------------------------------------------------------------------
+  logic [3:0]  src_ready;
+  // The per-register "written to at least its first element" vector. Nothing consumes it yet - the
+  // queue gates chaining on `dispatched`, and the lanes gate it per element - so it is folded into
+  // the lane's unused-signal sink rather than left as an open port (which is what PINCONNECTEMPTY
+  // complains about, and rightly: an unconnected output is a signal nobody is listening to).
+  logic [sxrv_pkg::VRF_PHYS_SIM-1:0] grp_started;
+  logic        unused_grp;
+  assign unused_grp = ^grp_started;
+
+  sxrv_groupscore #(
+      .PHYS    (sxrv_pkg::VRF_PHYS_SIM),
+      .ARCH    (sxrv_pkg::ARCH_VREGS),
+      .ELEMS   (ELEMS),
+      .PR_BITS (sxrv_pkg::PR_BITS),
+      .NQ      (4)
+  ) i_grp (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .start_i       (start_i),
+      .fill_start_i  (fill_start_i),
+      .fill_start_pr_i(fill_start_pr_i),
+      .finish_i      (done_o),
+      .writes_vreg_i (writes_vreg_i),
+      .pr_dst_i      (pr_dst_i),
+      .wr0_valid_i   (wr0_en),
+      .wr0_pr_i      (pr_dst_i),
+      .wr0_elem_i    ($clog2(ELEMS)'(wr0_elem)),
+      .wr1_valid_i   (fill_en_i && fill_ready_o),
+      .wr1_pr_i      (sxrv_pkg::PR_BITS'(fill_reg_i)),
+      .wr1_elem_i    (fill_elem_i),
+      .q_pr_i        ({sxrv_pkg::PR_BITS'(drain_reg_i), pr_acc_i, pr_src2_i, pr_src1_i}),
+      .q_elem_i      ({drain_elem_i, req_elem, req_elem, req_elem}),
+      .q_ready_o     (src_ready),
+      .started_o     (grp_started)
+  );
+
+  assign drain_ready_o = src_ready[3];
+  // No bypasses: a port the instruction does not read never asks, because `req` is masked by the
+  // decoded operand set, and a port it does read must be answered by the frontier. The alternative -
+  // "the destination is never a source, so let it through" - is wrong in exactly the case that
+  // matters: pr_acc is the *old* mapping of vd, which is somebody else's destination.
+  logic [OP_PORTS-1:0] src_ok;
+  assign src_ok = src_ready[OP_PORTS-1:0];
+
+  assign rd_en[P_DRN]   = drain_en_i && drain_ready_o;
   assign rd_reg[P_DRN]  = $clog2(REGS)'(drain_reg_i);
   assign rd_elem[P_DRN] = drain_elem_i;
 
   logic [EW-1:0] req_elem;
   assign req_elem = issue_next ? EW'(elem_next) : elem_q;
 
-  assign rd_en[P_VS1]   = req[0];
+  assign rd_en[P_VS1]   = req[0] && src_ok[0];
   assign rd_reg[P_VS1]  = $clog2(REGS)'(pr_src1_i);
   assign rd_elem[P_VS1] = req_elem;
-  assign rd_en[P_VS2]   = req[1];
+  assign rd_en[P_VS2]   = req[1] && src_ok[1];
   assign rd_reg[P_VS2]  = $clog2(REGS)'(pr_src2_i);
   assign rd_elem[P_VS2] = req_elem;
-  assign rd_en[P_ACC]   = req[2];
+  assign rd_en[P_ACC]   = req[2] && src_ok[2];
   assign rd_reg[P_ACC]  = $clog2(REGS)'(pr_acc_i);
   assign rd_elem[P_ACC] = req_elem;
 
@@ -397,6 +463,26 @@ module sxrv_lane #(
   endfunction
 
   // -----------------------------------------------------------------------------
+  // The accumulator is never the destination
+  //
+  // A read-modify-write operation reads the *old* mapping of vd and writes a fresh physical register;
+  // the renamer looks the sources up before it allocates the destination, so the two are different
+  // registers by construction. The readiness table depends on that: it clears the destination at the
+  // dispatch, so an accumulator that *was* the destination would be waiting for a write the operation
+  // cannot make until it has read it - a deadlock, not a slow path. Asserted rather than assumed,
+  // because the property is invisible in the instruction encoding and a bench that has no renamer
+  // will state it wrongly the first time it is written.
+  // -----------------------------------------------------------------------------
+  // synopsys translate_off
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && start_i && writes_vreg_i)
+      assert (pr_acc_i != pr_dst_i)
+        else $error("sxrv_lane: accumulator and destination are the same physical register %0d",
+                    pr_dst_i);
+  end
+  // synopsys translate_on
+
+  // -----------------------------------------------------------------------------
   // Write arbitration: the hold register first, then a returning FP result, then the
   // element the collector just completed. The control keeps the three mutually exclusive.
   // -----------------------------------------------------------------------------
@@ -408,10 +494,15 @@ module sxrv_lane #(
   // An element below vl is computed; an element at or past vl keeps the accumulator, which is the
   // tail merge. A lane with no computed elements is therefore a pure copy.
   //
-  // At SEW 32 the two halves are independent: the low element can be computed while the high one
-  // is past vl, and the strobe then writes the low half only. That is the case an odd `vl` or a
-  // tail-agnostic walk ends on, and writing the whole granule there would corrupt the element the
-  // ISA says must not be touched.
+  // At SEW 32 the two halves are independent: the low element can be computed while the high one is
+  // past vl, so the granule is assembled from the computed low half and the accumulator's high half.
+  // The strobe stays *full*, and that is the correction a bench without a renamer could not see: the
+  // earlier version strobed the low half only and left the high half to whatever the destination
+  // already held, which was the old value for exactly as long as the destination and the accumulator
+  // were the same register. A renamed destination is a fresh register - zero, or another operation's
+  // leftovers - so the partial strobe turned every SEW-32 tail into a hole. Writing the assembled
+  // granule is what the ISA asks for either way: the tail element below vl is the accumulator's, and
+  // the one above vl may keep its old value, which is what the copy supplies.
   logic [31:0] lo, hi;
 
   always_comb begin
@@ -424,7 +515,6 @@ module sxrv_lane #(
       hi = dat_hi ? int_alu(op_q, {32'b0, op_vs2[63:32]}, {32'b0, op_vs1[63:32]})[31:0]
                   : op_acc[63:32];
       el_val = {hi, lo};
-      el_be  = dat_hi ? {BE_W{1'b1}} : {{(BE_W/2){1'b0}}, {(BE_W/2){1'b1}}};
     end else begin
       el_val = dat_en ? int_alu(op_q, op_vs2, op_vs1) : op_acc;
       el_be  = {BE_W{1'b1}};

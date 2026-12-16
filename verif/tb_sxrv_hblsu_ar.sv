@@ -109,6 +109,7 @@ module tb_sxrv_hblsu_ar;
       .drain_reg_o    (drain_reg),
       .drain_elem_o   (drain_elem),
       .drain_data_i   (drain_data),
+      .drain_ready_i  ({LANES{1'b1}}),
       .axi_arid_o     (arid),
       .axi_araddr_o   (araddr),
       .axi_arlen_o    (arlen),

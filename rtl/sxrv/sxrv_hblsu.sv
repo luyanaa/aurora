@@ -132,6 +132,10 @@ module sxrv_hblsu #(
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0]  drain_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]     drain_elem_o,
     input  logic [LANES-1:0][ELEM_BITS-1:0]         drain_data_i,
+    // The element the drain addresses has been written by its producer. A store that reads a granule
+    // its producer has not filled yet would write the old contents of a freshly allocated register
+    // to memory, and the drain port has no other back-pressure to say so.
+    input  logic [LANES-1:0]                        drain_ready_i,
     // AXI4 master: one 512-bit data bus, separate read and write channels
     output logic [AXI_ID_W-1:0]   axi_arid_o,
     output logic [31:0]           axi_araddr_o,
@@ -866,7 +870,8 @@ module sxrv_hblsu #(
       // Nothing is drained before the commit: draining would fill the W fifo with data the operation
       // is not yet allowed to write, and the fifo is smaller than a lane's slice for a reason.
       st_dr_en[l]   = st_active_q && st_go_q && (st_iss_beat[l] < op_beats[l]) &&
-                      ((st_iss_sub[l] != '0) || (st_cnt[l] < CNT_W'(ST_FIFO)));
+                      ((st_iss_sub[l] != '0) || (st_cnt[l] < CNT_W'(ST_FIFO))) &&
+                      drain_ready_i[l];
       st_dr_reg[l]  = reg_q;
       st_dr_elem[l] = ELEM_W'((int'(st_iss_beat[l]) * EPB) + int'(st_iss_sub[l]));
     end

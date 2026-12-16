@@ -3012,3 +3012,169 @@ Opened, in order:
 2. **overlap between strips**: chaining and HBLSU concurrency, which is the whole 0.19-to-4 gap;
 3. `vstart`, `frm` and `fflags` across the boundary, unchanged from §15.38.5;
 4. the STREAM *triad* form, which needs the scalar broadcast that the `.vf` forms would provide.
+
+## 15.41 Element-group chaining, and the three defects the regression found in it
+
+§15.40.3 ended with a number and a diagnosis: 1024 elements in 5516 cycles, 0.19 elements per cycle
+against a four-lane peak, because each strip is strictly load, load, add, store, and every one of the
+four waits for the previous one's last beat. The queue's dependency rule was the cause. It released a
+consumer when its producer *completed*, which is correct and costs a whole operation of latency per
+link in a chain. This section replaces that rule with element-group readiness and reports what the
+replacement broke before it worked.
+
+### 15.41.1 The table, and why it is a frontier and not a bitmap
+
+The design notes describe a bitmap per physical register, one bit per element group, and 192
+registers × 32 groups would be 6144 bits per lane. What is implemented is a counter per register: the
+number of elements at the *front* of the register that its producer has written. Two observations make
+that equivalent here, and one of them is a property of this datapath rather than a convenience:
+
+* every writer writes the elements of a register in increasing order — the lane computes them in order
+  and writes them in order, the loader fills them in order;
+* a consumer reads them in increasing order too, because it walks its own element index forward.
+
+So "which elements are present" is never a set here, it is a prefix, and a prefix is a number. The
+saving is 6 bits instead of 64 per register, and a query is a comparison rather than a bitmap read and
+a priority encoder.
+
+`sxrv_groupscore` is instantiated once per lane, because the writes are per lane: element `e` of a
+register lives in lane `e / ELEMS_PER_LANE`, so "written in order" is a per-lane statement and one
+global frontier would be wrong the moment the lanes run at different rates. Four rules, each
+load-bearing, each with a check in `verif/tb_sxrv_groupscore.sv`:
+
+| Rule | Why it is there |
+| --- | --- |
+| A write advances the frontier only when it lands exactly on it | An out-of-order write — a tail copy above a hole a masked load left — must not let a consumer cross the hole |
+| A write at element 0 restarts the frontier at one | The table clears itself when a register is reused, without a broadcast from the renamer |
+| **A dispatch clears the register it owns** | See §15.41.2. This is the rule the first version was missing |
+| A finished operation saturates its destination | A short operation never writes the elements above its `vl`; a consumer walking further must not wait forever |
+
+The lanes gate three operand reads and the drain read on their own query, so a denied read is not an
+error: `rd_en` is masked, no data arrives, the operand stays missing, and the collector asks again next
+cycle — the same retry a denied bank read already took. That is what makes chaining work without adding
+a stall state to the element walk.
+
+### 15.41.2 The first defect: the frontier has to be cleared by the dispatch, from both sides
+
+The first version had no dispatch clear. It relied on the two neighbouring rules — "architectural
+registers start whole" and "a write at element 0 restarts" — and both are true, and together they are
+not enough. `tb_sxrv_core` T3 (`Z = X*Y + Z` over 128 elements) failed with `c00b000000000000` where
+`c003000000000000` was expected at element 0, which is exactly `1.5 × -2.25 + 0`: the FMA had
+accumulated a zero instead of `Z[0]`.
+
+The trace says why. The three loads and the FMA are four allocations, and by the time T3 runs the
+renamer has handed out the low physical indices too — `disp p0 op=1 dst=35 s1=1 s2=2 acc=3`, with the
+Z load dispatched in the same cycle as `dst=3`. Register 3 is below `ARCH_VREGS`, so the table called it
+whole, the FMA's accumulator read was granted at once, and it read the register's *previous* lifetime.
+Two separate holes, in fact:
+
+* a register below `ARCH_VREGS` can be both "reset contents" for its identity mapping and "a fresh
+  destination" for a later operation, and only the dispatch knows which;
+* a register that has finished an operation is saturated by rule four and stays saturated when it is
+  recycled, so the hole is not limited to low indices at all.
+
+The fix is a `start_i` port on the table, driven by the *dispatch* of the operation that owns the
+register, and it has to have two sources:
+
+* the compute side: the VFU's dispatch pulse, already broadcast to every lane;
+* the memory side: a load or gather takes ownership of its destination at the backend, and no lane sees
+  that dispatch at all. `sxrv_backend` now broadcasts `(valid, pr_dst)` for a memory dispatch that
+  writes a register, and `sxrv_groupscore` clears on it. Without this the window between a load's
+  dispatch and its first fill — the first element of every chained consumer of a load — reads the
+  previous lifetime.
+
+### 15.41.3 The second defect: a store may not be dispatched before it is the head
+
+With chaining in place `tb_sxrv_core` T10 (the SEW-32 program) stopped passing, and the failure was not
+a wrong number but a hang: `wait_idle: timed out after 2000 cycles`, with four entries in the queue and
+`free_pr = 29`. Instrumenting the memory unit's dispatch handshake showed a store holding the unit for
+the rest of the run with `st_go_q = 0`, `st_done = 0000`, `w_state = W_IDLE` — accepted and unable to
+drain.
+
+The store's data path needs the commit, and the commit is the queue head's (`commit_valid_o` is
+asserted for `ent[head]`). A store that is dispatched while an older load is still queued therefore
+holds the only unit that load needs, and the head can never advance to the store: a cycle of the queue
+against the unit, entered by a rule that only looked correct while consumers waited for their producers
+to finish. The rule now is that a store is dispatched only when it is the oldest entry
+(`age[i] == 0`), which costs nothing — a store may not drain before its commit in any case, so there is
+no overlap to lose — and the SEW-32 program completes.
+
+It is worth stating what this says about the chaining rule as a whole. "Dispatch the consumer when its
+producer is dispatched" is safe only if every unit can make progress on an operation it has accepted
+without waiting for an event that depends on an older operation. The HBLSU's store path cannot, because
+its commit is ordered; the VFU and the load path can. The queue therefore carries the exception
+explicitly instead of relying on the ordering the old rule happened to give it.
+
+### 15.41.4 The third defect: a half-granule strobe is not a tail copy
+
+The lane bench's stimulus then had to change, because it drove `pr_acc = pr_dst` — "no renaming here,
+so vd's previous mapping is the destination register itself" — which the machine never does and which
+the new clear makes a deadlock by construction. `verif/tb_sxrv_lane.sv` now carries a miniature renamer:
+32 architectural names, a pool of 32 physical destinations, fills and drains routed through the map.
+The lane asserts the property the replacement depends on:
+
+```
+assert (pr_acc_i != pr_dst_i)   // on every start with writes_vreg_i
+```
+
+That change alone turned L18 red — the SEW-32 check that writes five elements into a granule whose high
+half is past `vl` — and the failure was a real RTL defect rather than a bench artefact. The granule was
+assembled as `{accumulator_high, computed_low}` and written with a *low-half* strobe, leaving the high
+half to whatever the destination already held. That is the same value as the accumulator for exactly as
+long as the destination and the accumulator are the same register; a renamed destination is a fresh
+register holding zero or another operation's leftovers, so every SEW-32 tail was a hole. The strobe is
+now full: writing the assembled granule is what the ISA asks for either way, since the element below
+`vl` is the accumulator's and the element above it may keep its old value, which the copy supplies. L18
+now reads `deadbeef33333333` — the computed low half and the accumulator's high half — and the check
+that says so is unchanged.
+
+### 15.41.5 Two contracts superseded, and what replaced them
+
+Neither is a weakened check; both are checks whose statement had become wrong.
+
+| Where | Was | Is |
+| --- | --- | --- |
+| `tb_sxrv_sequencer` T6 | "the consumer waited for the load to complete" — the consumer's dispatch at least `LAT_HBLSU` after the producer's | two properties: the consumer goes after the producer and *before* it completes, and the consumer's source is the producer's destination. A chained consumer that never chains is a regression, and the old check would have called it a pass |
+| `tb_sxrv_lane` register stimulus | accumulator = destination | a miniature renamer (§15.41.4), plus the assertion above |
+
+### 15.41.6 What it measures
+
+`make check` is 640 checks in `make sim`, 6 in the register-file geometry and 17 against Spike — 663 in
+total, 0 errors, with `tb_sxrv_groupscore` new (22 checks) and the lane bench at 49. `make soc-sim` is
+unchanged at 567 cycles and 21 checks: the twelve-instruction smoke program has no chain in it longer
+than a store's dependency, and the sequencer's dispatch count moved from 5 to 6 because a store is now
+dispatched at the head rather than earlier.
+
+The loop kernel is the measurement that matters:
+
+| | §15.40 (completed-only release) | now (element-group chaining) |
+| --- | --- | --- |
+| cycles | 5516 | **4468** |
+| elements | 1024 | 1024 |
+| elements/cycle | 0.186 | **0.229** |
+| dispatch events (dual) | 64 (0) | 64 (0) |
+| `free_pr` at quiescence | 32 | 32 |
+| `perf_stall_o` (bank denials, summed) | 512 | 536 |
+
+19.0% fewer cycles for the same kernel, and the honest reading of it is that chaining removed the
+*latency* per link and not the *serialisation*: `dual = 0` is unchanged, because the four operations of
+a strip are still a chain and the HBLSU still accepts one operation at a time. A strip's load B cannot
+start while load A drains, and the store cannot start before the add's last element. Chaining is now a
+property of the machine rather than a design note, but it is not yet the property that pays: the next
+cycle count comes from letting two memory operations be in flight, not from shortening this chain.
+
+### 15.41.7 What this opens
+
+1. **Two memory operations in flight.** The HBLSU's `req_ready_o = !busy_q` is the next wall, and the
+   group table already answers the question that blocked it: a second load may fill a different register
+   while the first is draining, and a consumer of either is released per group. This is the change that
+   should turn 0.229 into something that is not dominated by one unit.
+2. **`dual` is still zero in the loop.** With two serialising memory operations, the second dispatch
+   port has nothing independent to take. Any measurement of the 1i-2p design on a real kernel needs this
+   fixed first.
+3. **The gather path is still on the completion rule** (`chainable[j]` requires `ent[i].fu != FU_HOLSU`),
+   because the HOLSU reads its index register through the drain port, which the table does not gate.
+   Wiring the drain's readiness through the index walk is what removes the exception.
+4. **Masked operations are also still on the completion rule.** A masked fill leaves holes in a way the
+   frontier refuses to cross — correct, and slow. Chaining a masked producer needs the table to know
+   which elements the mask selected, which is the same structure the mask unit already computes.

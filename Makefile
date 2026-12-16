@@ -80,6 +80,8 @@ lint:
 	done
 	@echo "lint sxrv_mask_unit"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mask_unit \
 	  $(MSK) || exit 1
+	@echo "lint sxrv_groupscore"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_groupscore \
+	  $(PKG) rtl/sxrv/sxrv_groupscore.sv || exit 1
 	@echo "lint sxrv_axi_ram"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_axi_ram \
 	  $(PKG) rtl/sxrv/sxrv_axi_ram.sv || exit 1
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
@@ -95,6 +97,9 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_lane --Mdir $(BUILD)/obj_lane \
 	  -o sim_lane $(EXEC) verif/tb_sxrv_lane.sv
 	./$(BUILD)/obj_lane/sim_lane
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_groupscore --Mdir $(BUILD)/obj_gsc \
+	  -o sim_gsc $(PKG) rtl/sxrv/sxrv_groupscore.sv verif/tb_sxrv_groupscore.sv
+	./$(BUILD)/obj_gsc/sim_gsc
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mask_unit --Mdir $(BUILD)/obj_mask \
 	  -o sim_mask $(MSK) verif/tb_sxrv_mask_unit.sv
 	./$(BUILD)/obj_mask/sim_mask

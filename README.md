@@ -13,15 +13,20 @@ exists: a calibrated design argument, the quantitative model behind it — vendo
 and the generated report tables — and a verified hardware scaffold for the issue boundary:
 rename, 16-entry queue, two-port dispatch, sequencer, shared TLB, store-buffer gate and
 frontend hooks, a unit-stride memory path whose masking is exact at the granule, all lint-clean and
-passing 635 checks under Verilator - twenty-seven of which probe the mask register's layout bit by
+passing 663 checks under Verilator - twenty-two of which pin the element-readiness
+frontier that makes chaining possible, twenty-seven of which probe the mask register's layout bit by
 bit, seventeen of which compare a toolchain-built RVV program against Spike's own output element for
 element, six of which exercise the register file at three element widths, and two of which measure two
-packed binary32 results per lane-cycle against one binary64 result. What does
-not exist: the vector datapath itself, and an elaborated CVA6 overlay (the anchors are
-mapped and machine-checked; the elaboration is a P1 gate).
+packed binary32 results per lane-cycle against one binary64 result. The vector datapath exists and
+runs: four lanes with a banked register file, a pipelined cvfpu FMA, unit-stride and indexed memory
+units, and element-group chaining, all reached from a program built by the RISC-V toolchain and
+executed on the patched CVA6. What does not exist: the matrix, special-function and 2-D DMA units
+(reserved slots that fault), the permutation unit, two memory operations in flight, a cluster, and any
+silicon.
 
 ```
-Status        pre-P0 — architecture frozen, SX-RV RTL scaffold verified in simulation
+Status        M1 closed (standard RVV on the patched CVA6); M2 under way (element chaining done,
+              memory concurrency next)
 Baseline      docs + RTL, revision 1
 ISA           RVV 1.0 + four custom opcode classes (custom-0/custom-1)
 Default tile  8 lane × 4 cores, VLEN = 16384 (256 × 64-bit), 1.6 GHz
@@ -59,7 +64,7 @@ Three observations drive every decision in the design documents.
 | `rtl/sxrv/` | The SX-RV hardware. Integration: rename file, 16-entry issue queue, sequencer, dispatcher, shared L2 TLB, store gate, frontend hooks. Execution (Phase 1): banked vector register file, lane with integer ALU and the cvfpu FP64 / packed-FP32 FMA, vector function unit, unit-stride HBLSU and indexed HOLSU sharing one 512-bit AXI4 master, latency-injectable RAM model, and the core that routes dispatch ports to units. `sxrv_config.svh` is generated. |
 | `rtl/area/` | Area budget, split into a fixed *integration* cost (checked against the 520 kGE planning figure) and a per-lane *execution* cost (checked against a 1 000 kGE ceiling at the default lane count). The CVA6 delta is checked against the 1.05 MGE red line. |
 | `overlay/` | The CVA6 side: the CV-X-IF shim and the machine-checked integration anchors. Nothing here edits `deps/cva6`. |
-| `verif/` | Eleven directed testbenches (sequencer, peripherals, lane, mask unit, HBLSU, HBLSU address-channel stalls, HOLSU, core, CV-X-IF shim, VRF geometry, and the SoC) plus a function-unit stub, a two-master AXI memory model and the differential driver; `make sim` runs 617 checks, `make sim-geo` adds 6 at three element widths (1 792 element comparisons), `make sim-diff` adds 17 against Spike's golden arrays (SEW 64 and SEW 32), `make sim-shim` runs 63 more against CVA6's own CV-X-IF typedefs, `make soc-sim` runs a toolchain-built RV64GCV program on the patched CVA6 with the vector backend attached (21 checks, see [`reports/15`](reports/15-correctness-audit-and-m0.md) §15.38 and the two defects that its rebuild found in §15.39), and `make soc-stream` runs the first *loop* on the same binary - sixteen strip-mined passes of 64 binary64 elements, `C = A + B`, 1024 elements checked against an expectation the testbench computes, `free_pr` still whole after 48 allocations (7 checks, 0.19 elements/cycle, §15.40), and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA, including a second `sxrv_fp_fma` instance with `PIPE_REGS = 2` that checks the admission credit under a 40-cycle burst. |
+| `verif/` | Twelve directed testbenches (sequencer, peripherals, lane, element-readiness frontier, mask unit, HBLSU, HBLSU address-channel stalls, HOLSU, core, CV-X-IF shim, VRF geometry, and the SoC) plus a function-unit stub, a two-master AXI memory model and the differential driver; `make sim` runs 640 checks, `make sim-geo` adds 6 at three element widths (1 792 element comparisons), `make sim-diff` adds 17 against Spike's golden arrays (SEW 64 and SEW 32), `make sim-shim` runs 63 more against CVA6's own CV-X-IF typedefs, `make soc-sim` runs a toolchain-built RV64GCV program on the patched CVA6 with the vector backend attached (21 checks, see [`reports/15`](reports/15-correctness-audit-and-m0.md) §15.38 and the two defects that its rebuild found in §15.39), and `make soc-stream` runs the first *loop* on the same binary - sixteen strip-mined passes of 64 binary64 elements, `C = A + B`, 1024 elements checked against an expectation the testbench computes, `free_pr` still whole after 48 allocations (7 checks, 0.23 elements/cycle after element-group chaining, §15.40 and §15.41), and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA, including a second `sxrv_fp_fma` instance with `PIPE_REGS = 2` that checks the admission credit under a 40-cycle burst. |
 | `soc/` | The SoC target: `sxrv_c64a6`, an RV64GC AXI4 profile with `CvxifEn = 1` (`config/target/` is where CVA6's own filelist looks for a target), the target's Verilator waivers, and nothing else. Installed into the CVA6 tree by `scripts/install_soc_target.py`. |
 | `scripts/` | `check_area.py`, `check_anchors.py`, `apply_overlay.py`, `check_drivers.py`, `install_soc_target.py`, `build_soc_prog.sh`, the Spike golden runners. |
 | `ppa/` | Measured area, timing and FPGA fit: two container images (IIC-OSIC-TOOLS, OpenXC7), the ASIC/FPGA/core flows, and the committed results. See [`ppa/README.md`](ppa/README.md). |

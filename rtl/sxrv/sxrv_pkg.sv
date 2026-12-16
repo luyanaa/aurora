@@ -505,6 +505,10 @@ package sxrv_pkg;
     // to. Meaningful only when uses_mask is set.
     logic [PR_BITS-1:0] pr_mask;
     logic        uses_mask;
+    // The operation produces a register. A unit needs this for one thing: a store's pr_dst is not a
+    // destination, and a start that treated it as one would restart the readiness frontier of an
+    // unrelated register.
+    logic        writes_vreg;
   } disp_req_t;
 
   // Completion response from a function unit

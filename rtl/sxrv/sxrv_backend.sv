@@ -117,6 +117,8 @@ module sxrv_backend #(
   logic [N_LANES-1:0][ELEM_W-1:0]           lane_drain_elem;
   logic [N_LANES-1:0][EBITS-1:0]            lane_drain_data;
   logic [N_LANES-1:0]                       lane_drain_valid;
+  logic [N_LANES-1:0]                       lane_drain_ready;
+  logic [N_LANES-1:0]                       lane_drain_ready_vfu;
 
   logic [31:0] vfu_done, vfu_elems, vfu_compute, vfu_stall;
   logic        vfu_busy;
@@ -157,6 +159,26 @@ module sxrv_backend #(
     end
   end
 
+  // A memory unit taking an operation that writes a vector register is the same event, for the
+  // readiness table, as a compute unit being dispatched: the register it owns stops being readable
+  // at once and becomes readable again element by element as the fills arrive. Without this the
+  // table has no way to know that a load owns the register - the load is dispatched here, not in a
+  // lane - and a chained consumer reads the register's previous lifetime.
+  logic               mem_start;
+  logic [sxrv_pkg::PR_BITS-1:0] mem_start_pr;
+
+  always_comb begin
+    mem_start    = 1'b0;
+    mem_start_pr = '0;
+    for (int unsigned f = 0; f < NUM_FU; f++) begin
+      if (((f == int'(sxrv_pkg::FU_HBLSU)) || (f == int'(sxrv_pkg::FU_HOLSU))) &&
+          unit_valid[f] && unit_ready[f] && unit_req[f].writes_vreg) begin
+        mem_start    = 1'b1;
+        mem_start_pr = unit_req[f].pr_dst;
+      end
+    end
+  end
+
   // ---------------------------------------------------------------------------
   // FU_VFU: the lane array
   // ---------------------------------------------------------------------------
@@ -172,6 +194,8 @@ module sxrv_backend #(
       .disp_valid_i (unit_valid[int'(sxrv_pkg::FU_VFU)]),
       .disp_ready_o (unit_ready[int'(sxrv_pkg::FU_VFU)]),
       .disp_req_i   (unit_req[int'(sxrv_pkg::FU_VFU)]),
+      .fill_start_i (mem_start),
+      .fill_start_pr_i(mem_start_pr),
       .frm_i        (frm_i),
       .done_valid_o (done_valid_o[int'(sxrv_pkg::FU_VFU)]),
       .done_o       (done_o[int'(sxrv_pkg::FU_VFU)]),
@@ -186,6 +210,7 @@ module sxrv_backend #(
       .drain_elem_i (lane_drain_elem),
       .drain_valid_o(lane_drain_valid),
       .drain_data_o (lane_drain_data),
+      .drain_ready_o(lane_drain_ready_vfu),
       .busy_o       (vfu_busy),
       .perf_done_o  (vfu_done),
       .perf_elems_o (vfu_elems),
@@ -266,6 +291,10 @@ module sxrv_backend #(
   assign lane_drain_en  = (holsu_busy ? ho_drain_en   : hb_drain_en) & {N_LANES{!kill}};
   assign lane_drain_reg  = holsu_busy ? ho_drain_reg  : hb_drain_reg;
   assign lane_drain_elem = holsu_busy ? ho_drain_elem : hb_drain_elem;
+  // Readiness of the element the drain addresses, from the lane that owns the granule. It travels
+  // with the address it belongs to, so it is not muxed separately: the unit that owns the port is
+  // the unit whose request the lanes answered.
+  assign lane_drain_ready = lane_drain_ready_vfu;
 
   // ---------------------------------------------------------------------------
   // FU_HBLSU: unit-stride load and store
@@ -299,6 +328,7 @@ module sxrv_backend #(
       .drain_reg_o  (hb_drain_reg),
       .drain_elem_o (hb_drain_elem),
       .drain_data_i (lane_drain_data),   // one cycle after drain_en_o, per the VRF contract
+      .drain_ready_i(lane_drain_ready),
       .axi_arid_o   (hb_axi_arid),
       .axi_araddr_o (hb_axi_araddr),
       .axi_arlen_o  (hb_axi_arlen),
@@ -369,6 +399,7 @@ module sxrv_backend #(
       .drain_elem_o  (ho_drain_elem),
       .drain_valid_o (holsu_drain_valid),
       .drain_data_i  (lane_drain_data),
+      .drain_ready_i (lane_drain_ready),
       .ptw_req_valid_o(holsu_ptw_req_valid),
       .ptw_req_vpn_o  (holsu_ptw_req_vpn),
       .ptw_req_ready_i(1'b0),

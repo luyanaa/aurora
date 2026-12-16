@@ -76,6 +76,9 @@ module tb_sxrv_lane;
       .rst_ni       (rst_n),
       .flush_i      (flush),
       .start_i      (start),
+      .writes_vreg_i(1'b1),
+      .fill_start_i (1'b0),
+      .fill_start_pr_i('0),
       .instr_i      (instr),
       .pr_src1_i    (pr_src1),
       .pr_src2_i    (pr_src2),
@@ -123,7 +126,7 @@ module tb_sxrv_lane;
     begin
       @(negedge clk);
       fill_en   = 1'b1;
-      fill_reg  = reg_idx[sxrv_pkg::PR_BITS-1:0];
+      fill_reg  = cur_pr(reg_idx);
       fill_elem = elem[$clog2(ELEMS)-1:0];
       fill_data = data;
       @(posedge clk);
@@ -141,7 +144,7 @@ module tb_sxrv_lane;
     begin
       @(negedge clk);
       drain_en   = 1'b1;
-      drain_reg  = reg_idx[sxrv_pkg::PR_BITS-1:0];
+      drain_reg  = cur_pr(reg_idx);
       drain_elem = elem[$clog2(ELEMS)-1:0];
       @(negedge clk);
       drain_en   = 1'b0;
@@ -170,18 +173,20 @@ module tb_sxrv_lane;
       @(negedge clk);
       start   = 1'b1;
       instr   = ins;
-      pr_src1 = s1[sxrv_pkg::PR_BITS-1:0];
-      pr_src2 = s2[sxrv_pkg::PR_BITS-1:0];
-      pr_dst  = d[sxrv_pkg::PR_BITS-1:0];
-      // No renaming here, so vd's previous mapping is the destination register itself:
-      // that is what a fused multiply-add reads as its accumulator.
-      pr_acc  = d[sxrv_pkg::PR_BITS-1:0];
+      pr_src1 = cur_pr(s1);
+      pr_src2 = cur_pr(s2);
+      // The accumulator is where vd lives *before* this operation, and the destination is a fresh
+      // physical register from the pool - see the miniature renamer above.
+      pr_acc  = cur_pr(d);
+      pr_dst  = next_pr[sxrv_pkg::PR_BITS-1:0];
+      next_pr = (next_pr + 1 >= REGS) ? PR_POOL_LO : next_pr + 1;
       elems   = n[$clog2(2*ELEMS+1)-1:0];
       @(negedge clk);
       start   = 1'b0;
       cyc0    = cyc;
       while (!done) @(negedge clk);
       last_cycles = cyc - cyc0;
+      vmap[d % 32] = pr_dst;
     end
   endtask
 
@@ -207,6 +212,34 @@ module tb_sxrv_lane;
   localparam int unsigned R_C = 3;
   localparam int unsigned R_D = 4;
 
+  // ---------------------------------------------------------------------------
+  // A miniature renamer
+  //
+  // The bench used to pass the destination as its own accumulator - "no renaming here, so vd's
+  // previous mapping is the destination register itself" - and that was true of the bench and false
+  // of the machine: every write gets a fresh physical register, and the accumulator is the mapping
+  // the destination had *before* the allocation. It stopped being a harmless simplification when the
+  // readiness table began clearing the destination at the dispatch: with both the same register, the
+  // accumulator read waits for a write the operation cannot make until it has read it.
+  //
+  // The architectural indices the tests are written in stay as they are; what changes is that a
+  // destination lands in the physical pool 32..63 and the map remembers where each architectural
+  // register currently lives. Fills and drains go through the map for the same reason.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned PR_POOL_LO = 32;
+  localparam int unsigned PR_POOL_N  = REGS - PR_POOL_LO;
+  logic [sxrv_pkg::PR_BITS-1:0] vmap [32];
+  int unsigned next_pr;
+
+  task automatic ren_reset;
+    for (int unsigned a = 0; a < 32; a++) vmap[a] = a[sxrv_pkg::PR_BITS-1:0];
+    next_pr = PR_POOL_LO;
+  endtask
+
+  function automatic logic [sxrv_pkg::PR_BITS-1:0] cur_pr(input int unsigned arch);
+    cur_pr = vmap[arch % 32];
+  endfunction
+
   logic [63:0] got;
   logic        ok;
 
@@ -215,6 +248,7 @@ module tb_sxrv_lane;
   // ---------------------------------------------------------------------------------
   initial begin
     $display("sxrv_lane directed testbench");
+    ren_reset();
 `ifdef SXRV_USE_CVFPU
     $display("FP macro-cell: cvfpu (correctly rounded, fused)");
 `else
@@ -478,10 +512,11 @@ module tb_sxrv_lane;
       @(negedge clk);
       start   = 1'b1;
       instr   = enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B);
-      pr_src1 = R_A[sxrv_pkg::PR_BITS-1:0];
-      pr_src2 = R_B[sxrv_pkg::PR_BITS-1:0];
-      pr_dst  = R_C[sxrv_pkg::PR_BITS-1:0];
-      pr_acc  = R_C[sxrv_pkg::PR_BITS-1:0];
+      pr_src1 = cur_pr(R_A);
+      pr_src2 = cur_pr(R_B);
+      pr_acc  = cur_pr(R_C);
+      pr_dst  = next_pr[sxrv_pkg::PR_BITS-1:0];
+      next_pr = (next_pr + 1 >= REGS) ? PR_POOL_LO : next_pr + 1;
       elems   = 1;
       #1;
       check("L16 an unsupported rounding mode faults on the start cycle", lane_fault);
@@ -541,6 +576,7 @@ module tb_sxrv_lane;
       fill(R_C, 2, keep);                      // the destination's previous content
       run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 5);
       drain_read(R_C, 2, got);
+      $display("  L18 granule 2 = %h, the tail kept %h", got, keep);
       check("L18 SEW 32: element 4 (low half) is computed",
             got[31:0] === (32'h1111_1111 + 32'h2222_2222));
       check("L18 SEW 32: element 5 is past vl and keeps its previous value",

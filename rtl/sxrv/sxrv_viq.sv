@@ -92,6 +92,9 @@ module sxrv_viq #(
   logic [CNT_W-1:0]     age [DEPTH];
   logic                 cand [DEPTH];
   logic                 cand1 [DEPTH];
+  // Per older entry, for the consumer being considered: this consumer may follow that producer
+  // element by element instead of waiting for it to complete.
+  logic                 chainable [DEPTH];
   logic                 sel_valid [PORTS];
   logic [IDX_W-1:0]     sel_idx [PORTS];
   logic [CNT_W-1:0]     sel_age [PORTS];
@@ -161,17 +164,49 @@ module sxrv_viq #(
       if (cand[i] && barrier_valid && (age[i] > barrier_age)) cand[i] = 1'b0;
       // dma.wait(tag)
       if (cand[i] && ent[i].is_dmawait && !dma_done_i[ent[i].dma_tag]) cand[i] = 1'b0;
-      // RAW against older, not-yet-completed producers, and in-order memory issue.
+      // A store only moves data once the queue has committed it, and the commit is the *head's*
+      // (`commit_valid_o`). Dispatching a store that is not the oldest entry therefore hands the
+      // memory unit an operation that cannot drain, and an older load queued behind it cannot use
+      // the same unit - a deadlock the T10 SEW-32 program of tb_sxrv_core reached in one run. The
+      // rule costs nothing: a store has no dispatch-to-drain overlap to lose, because it is not
+      // allowed to drain early in the first place.
+      if (cand[i] && sxrv_pkg::sxrv_is_store(ent[i].op) && (age[i] != '0)) cand[i] = 1'b0;
+      // RAW against producers, by physical register, and in-order memory issue.
+      //
+      // Two changes from the first version, and together they are what chaining is. It compares
+      // physical registers - j's destination against i's source - instead of architectural indices,
+      // because renaming has already said which write this read is about; and it stops blocking once
+      // the producer has been *dispatched* rather than waiting for it to complete. The consumer then
+      // starts, reads the elements its producer has already written, and stalls on the ones it has
+      // not (sxrv_groupscore in each lane, gating the register-file read enables).
+      //
+      // The exceptions are the cases where per-element readiness cannot answer the question:
+      //   * different vl: the consumer would walk past the producer's last element and wait forever;
+      //   * a mask on either side: a masked fill leaves holes, and the frontier refuses to cross
+      //     one, which is right but not quick - the mask path keeps the completion rule;
+      //   * an immediate fault: the producer will never write anything.
       for (int unsigned j = 0; j < DEPTH; j++) begin
+        // Assigned on every path: a variable of a combinational block that is only written inside a
+        // condition infers a latch, and Verilator says so.
+        chainable[j] = 1'b0;
         if ((i != j) && ent[j].valid && !completed[j] && (age[j] < age[i]) && (age[i] < count)) begin
-          if (ent[j].writes_vreg &&
-              ((ent[j].vd_arch == ent[i].vs1_arch) || (ent[j].vd_arch == ent[i].vs2_arch)))
+          // A producer may be chained past only when the consumer can follow it element by
+          // element: same vl, no mask on either side, and a producer that will actually write
+          // something. See the block comment above for why each of the three is required; the
+          // fourth term is the indexed-access exception, whose index register is read through the
+          // lane's drain port, which the group scoreboard does not gate on the HOLSU side yet.
+          chainable[j] = dispatched[j] && (ent[j].vl == ent[i].vl) &&
+                         !ent[j].uses_mask && !ent[i].uses_mask && !ent[j].fault_imm &&
+                         (ent[i].fu != sxrv_pkg::FU_HOLSU);
+          if (ent[j].writes_vreg && !chainable[j] &&
+              ((ent[j].pr_dst == ent[i].pr_src1) || (ent[j].pr_dst == ent[i].pr_src2)))
             cand[i] = 1'b0;
           // A read-modify-write operation also consumes the register vd names, so it
           // depends on the producer of the *old* mapping. Renaming removed the WAR hazard
           // on vd; it did not remove this RAW, and leaving it out lets an FMA dispatch
           // while the load that fills its accumulator is still in flight.
-          if (ent[j].writes_vreg && ent[i].reads_vd && (ent[j].vd_arch == ent[i].vd_arch))
+          if (ent[j].writes_vreg && ent[i].reads_vd && !chainable[j] &&
+              (ent[j].pr_dst == ent[i].pr_old))
             cand[i] = 1'b0;
           // A masked operation reads v0, which is architectural register 0 - so the dependency is
           // against any older writer of v0, whatever the operation's own registers are.
@@ -259,6 +294,7 @@ module sxrv_viq #(
       disp_req_o[p].rd            = ent[sel_idx[p]].rd;
       disp_req_o[p].gen           = ent[sel_idx[p]].gen;
       disp_req_o[p].pr_acc        = ent[sel_idx[p]].pr_old;
+      disp_req_o[p].writes_vreg   = ent[sel_idx[p]].writes_vreg;
     end
   end
 

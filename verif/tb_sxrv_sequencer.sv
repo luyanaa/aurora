@@ -220,6 +220,12 @@ module tb_sxrv_sequencer;
   bit          saw_result_71;
   bit          saw_barrier;
   bit          saw_dual;
+  // The dispatch packet's rename fields, kept by id: chaining is a statement about which physical
+  // register a consumer reads and which one a producer wrote, so the bench has to be able to say
+  // that they are the same register - not merely that the two instructions are adjacent.
+  logic [sxrv_pkg::PR_BITS-1:0] disp_dst [256];
+  logic [sxrv_pkg::PR_BITS-1:0] disp_src1 [256];
+  logic [sxrv_pkg::PR_BITS-1:0] disp_src2 [256];
 
   always @(posedge clk) begin
     cycle <= cycle + 1;
@@ -230,7 +236,12 @@ module tb_sxrv_sequencer;
       saw_dual      <= 1'b0;
     end else begin
       for (int unsigned p = 0; p < DISP_PORTS; p++) begin
-        if (disp_fire[p]) dispatch_time[disp_req[p].id] <= cycle;
+        if (disp_fire[p]) begin
+          dispatch_time[disp_req[p].id] <= cycle;
+          disp_dst[disp_req[p].id]      <= disp_req[p].pr_dst;
+          disp_src1[disp_req[p].id]     <= disp_req[p].pr_src1;
+          disp_src2[disp_req[p].id]     <= disp_req[p].pr_src2;
+        end
       end
       if (perf_dual != 0) saw_dual <= 1'b1;
       if (barrier) saw_barrier <= 1'b1;
@@ -733,9 +744,24 @@ module tb_sxrv_sequencer;
     check("T6 consumer not dispatched beside the producer",
           (dispatch_time[51] == 0) || (dispatch_time[51] > dispatch_time[50]));
     wait_cycles(40);
-    check("T6 consumer waited for the load to complete",
+    // The check that stood here was "the consumer waited for the load to complete", measured as the
+    // consumer's dispatch being at least the load's latency after the load's. It encoded the rule
+    // chaining replaces: a consumer waited for its producer to *finish*. The contract now is that a
+    // consumer may follow a producer that has been *dispatched*, with its operand reads gated per
+    // element by the lane's readiness table - so the assertion becomes the two properties that are
+    // still true and that matter: it must not go before the producer at all, and it must go before
+    // the producer finishes, because if it did not there would be no chaining to test.
+    check("T6 chaining: the consumer goes after the producer but before it completes",
           (dispatch_time[50] != 0) && (dispatch_time[51] != 0) &&
-          ((dispatch_time[51] - dispatch_time[50]) >= LAT_HBLSU));
+          ((dispatch_time[51] - dispatch_time[50]) >= 1) &&
+          ((dispatch_time[51] - dispatch_time[50]) < LAT_HBLSU));
+    // ... and the two are a chain, not an overlap: the consumer reads the producer's destination.
+    // Physical register 0 is a legal allocation - the low indices become free once every
+    // architectural register has been renamed at least once - so the arrival of the two
+    // packets is checked on their dispatch times, not on a non-zero destination.
+    check("T6 chaining: the consumer's source is the producer's destination",
+          (dispatch_time[50] != 0) && (dispatch_time[51] != 0) &&
+          ((disp_src1[51] == disp_dst[50]) || (disp_src2[51] == disp_dst[50])));
     check("T6 drained", empty);
 
     // ------------------------------------------------------------------ T7 fence

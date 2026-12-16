@@ -161,6 +161,11 @@ module sxrv_holsu #(
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    drain_elem_o,
     output logic [LANES-1:0]                       drain_valid_o,
     input  logic [LANES-1:0][ELEM_BITS-1:0]        drain_data_i,
+    // Readiness of the element the drain addresses, from sxrv_groupscore. Accepted and not yet
+    // consumed: an indexed operation reads its index register through this port, and the queue
+    // therefore does not chain into a HOLSU consumer yet (see the chainable term in sxrv_viq). The
+    // port exists so the wiring does not have to change when it does.
+    input  logic [LANES-1:0]                       drain_ready_i,
     // page-table walker: one request, one response, driven by whoever owns the PTW
     output logic                  ptw_req_valid_o,
     output logic [VPN_W-1:0]      ptw_req_vpn_o,

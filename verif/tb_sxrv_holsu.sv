@@ -323,6 +323,7 @@ module tb_holsu_env #(
       .drain_elem_o   (drain_elem),
       .drain_valid_o  (drain_valid),
       .drain_data_i   (drain_data),
+      .drain_ready_i  ({LANES{1'b1}}),
       .ptw_req_valid_o(ptw_req_valid),
       .ptw_req_vpn_o  (ptw_req_vpn),
       .ptw_req_ready_i(ptw_req_ready),

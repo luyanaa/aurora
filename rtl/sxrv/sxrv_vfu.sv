@@ -39,6 +39,11 @@ module sxrv_vfu #(
     input  logic                    disp_valid_i,
     output logic                    disp_ready_o,
     input  sxrv_pkg::disp_req_t     disp_req_i,
+    // A load or gather was dispatched to a memory unit, which owns this register now. Broadcast to
+    // the lanes because the readiness table of every lane has to stop reporting the register as
+    // whole - the fill that will make it readable again arrives later, element by element.
+    input  logic                    fill_start_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] fill_start_pr_i,
     input  logic [2:0]              frm_i,          // rounding mode from the scalar CSR side band
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
@@ -55,6 +60,10 @@ module sxrv_vfu #(
     input  logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     drain_elem_i,
     output logic [N_LANES-1:0]                        drain_valid_o,
     output logic [N_LANES-1:0][EBITS-1:0]             drain_data_o,
+    // The element the drain is asking for has been written. Passed out because the unit that reads
+    // through the drain - the loader's store path - must not advance its element counter on a read
+    // the register file did not serve.
+    output logic [N_LANES-1:0]                        drain_ready_o,
     // ------------------------------------------------------------ status
     output logic                    busy_o,
     output logic [31:0]             perf_done_o,    // operations completed
@@ -90,6 +99,7 @@ module sxrv_vfu #(
   logic [N_LANES-1:0][31:0]     lane_comp;
   logic [N_LANES-1:0][31:0]     lane_stall;
   logic                         vta;
+  logic                         writes_vreg_q;   // the operation produces a register
   logic [N_LANES-1:0][CW-1:0]   walk;
 
   // ---------------------------------------------------------------------------
@@ -207,6 +217,10 @@ module sxrv_vfu #(
         .drain_elem_i  (drain_elem_i[l]),
         .drain_valid_o (drain_valid_o[l]),
         .drain_data_o  (drain_data_o[l]),
+        .drain_ready_o (drain_ready_o[l]),
+        .writes_vreg_i (writes_vreg_q),
+        .fill_start_i  (fill_start_i),
+        .fill_start_pr_i(fill_start_pr_i),
         .perf_elem_o   (lane_elems[l]),
         .perf_compute_o(lane_comp[l]),
         .perf_stall_o  (lane_stall[l])
@@ -238,6 +252,7 @@ module sxrv_vfu #(
       instr_q        <= '0;
       src1_q         <= '0;
       src2_q         <= '0;
+      writes_vreg_q  <= 1'b0;
       dst_q          <= '0;
       op_supported_q <= 1'b0;
       lane_active_q  <= '0;
@@ -263,6 +278,7 @@ module sxrv_vfu #(
           src2_q         <= disp_req_i.pr_src2;
           dst_q          <= disp_req_i.pr_dst;
           acc_q          <= disp_req_i.pr_acc;
+          writes_vreg_q  <= disp_req_i.writes_vreg;
           op_supported_q <= op_supported;
           rm_fault_q     <= rm_fault;
           lane_done_q    <= '0;
