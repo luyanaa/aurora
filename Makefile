@@ -58,7 +58,7 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
-        tc-encodings spike-golden soc-build soc-stream soc-prog-stream soc-stale-check \
+        tc-encodings spike-golden soc-build soc-stream soc-dual soc-prog-stream soc-prog-dual soc-stale-check \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -300,6 +300,9 @@ soc-prog:
 soc-prog-stream:
 	@./scripts/build_soc_prog.sh soc_stream
 
+soc-prog-dual:
+	@./scripts/build_soc_prog.sh soc_dual
+
 # The build and the run are separate targets because the same binary runs both kernels: one
 # instruction stream of twelve instructions, and one loop of sixteen strips. Rebuilding between
 # them would cost five minutes per run and, worse, would hide which of the two changed.
@@ -330,11 +333,18 @@ soc-sim: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_smoke.hex \
 	  +data=verif/toolchain/golden/soc_smoke_data.hex +kernel=smoke
 
-# The first loop: 16 strips of 64 binary64 elements, C = A + B, with the pointers advanced by the
-# *active* length vsetvli returned. 48 allocations against a free list of 32, so a rename leak
-# cannot survive it - which is the reason it exists.
+# The first loop: four strips of 256 binary64 elements at VLMAX, C = A + B, with the pointers
+# advanced by the *active* length vsetvli returned. Twelve allocations against a free list of 32, so a
+# rename leak shows up within the first few strips - which is the reason the loop exists at all. The
+# strip length is VLMAX because anything shorter never leaves lane 0 (reports/15 section 15.43).
 soc-stream: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_stream.hex +kernel=stream
+
+# The same shape with two independent output streams: C = A + B and D = A - B. One chain cannot
+# exercise the second dispatch port - a store may not overtake the compute it depends on - and this
+# kernel puts a ready compute and a ready store in reach of the two ports at once.
+soc-dual: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_dual.hex +kernel=dual
 
 # The reference result of verif/toolchain/rvv_triad.S, produced by Spike. Not part of `check`:
 # it needs the RISC-V GNU toolchain and a Spike binary, and the upstream build is a fifteen-minute

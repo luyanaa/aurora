@@ -96,6 +96,7 @@ module tb_sxrv_soc;
   localparam logic [63:0] SA_ADDR = 64'h0000_0000_8000_2000;
   localparam logic [63:0] SB_ADDR = 64'h0000_0000_8000_4000;
   localparam logic [63:0] SC_ADDR = 64'h0000_0000_8000_6000;
+  localparam logic [63:0] SD_ADDR = 64'h0000_0000_8000_A000;
   localparam int unsigned SN_ELEM = 1024;   // NSTRIP * VL in the program
   localparam int unsigned SVL     = 64;     // elements per strip, the value it sets vl to
 
@@ -660,7 +661,7 @@ module tb_sxrv_soc;
   // questions: smoke has a single result address to poll and eight elements to compare, while the
   // loop has no completion signal other than its own trap and 1024 elements to compare, and the
   // failures worth printing are a count, a first index and which strips went wrong.
-  task automatic run_stream_kernel();
+  task automatic run_stream_kernel(input bit dual);
     int unsigned   bad, first_bad;
     logic [63:0]   exp;
     logic [15:0]   bad_strips;
@@ -696,6 +697,29 @@ module tb_sxrv_soc;
     end
     chk($sformatf("all %0d elements of C are A + B (%0d wrong, first at %0d, strips %04h)",
                   SN_ELEM, bad, first_bad, bad_strips), bad == 0);
+
+    // The second output stream, when the kernel has one. D = A - B = i - 2i = -i, exact in binary64
+    // for every element here, and distinct per element for the same reason C is.
+    if (dual) begin
+      bad = 0;
+      first_bad = 0;
+      bad_strips = '0;
+      for (int unsigned e = 0; e < SN_ELEM; e++) begin
+        peek_addr = SD_ADDR + 64'(e) * 64'd8;
+        #1;
+        // i - 2i, not -1.0 * i: 0 - 0 is +0 in round-to-nearest, and -1.0 * 0 is -0.
+        exp = $realtobits(real'(e) - 2.0 * real'(e));
+        if (peek_data !== exp) begin
+          if (bad == 0) first_bad = e;
+          bad_strips[e / SVL] = 1'b1;
+          bad++;
+          if (bad <= 4)
+            $display("  D[%0d] = %016h, expected %016h (A - B)", e, peek_data, exp);
+        end
+      end
+      chk($sformatf("all %0d elements of D are A - B (%0d wrong, first at %0d, strips %04h)",
+                    SN_ELEM, bad, first_bad, bad_strips), bad == 0);
+    end
 
     // A short dump of the boundaries as well as the interior: the first strip and the last are
     // where a strip-mine gets its pointer arithmetic wrong, and the interior is where a
@@ -765,9 +789,9 @@ module tb_sxrv_soc;
       data_hex = (kernel_name == "smoke") ? "verif/toolchain/golden/soc_smoke_data.hex" : "";
     void'($value$plusargs("max_cycles=%d", max_cycles));
     trace_en = $test$plusargs("trace");
-    if ((kernel_name != "smoke") && (kernel_name != "stream")) begin
+    if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream)", kernel_name);
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual)", kernel_name);
     end
 
     // Reset, preload, then release. Both images go in while the core is held in reset, so that no
@@ -776,14 +800,19 @@ module tb_sxrv_soc;
     repeat (8) @(negedge clk);
     preload(prog_hex, PROG_BASE);
     if (data_hex.len() != 0) preload(data_hex, DATA_ADDR);
-    if (kernel_name == "stream") fill_stream_inputs();
+    if ((kernel_name == "stream") || (kernel_name == "dual")) fill_stream_inputs();
     repeat (4) @(negedge clk);
     rst_n = 1'b1;
 
     if (kernel_name == "stream") begin
       // The loop kernel announces itself by reaching its own trap: there is no single result
       // element to poll, and polling one would race the analogue of eleven strips.
-      run_stream_kernel();
+      run_stream_kernel(1'b0);
+    end else if (kernel_name == "dual") begin
+      // The same shape with a second output stream: C = A + B and D = A - B. What it adds is the
+      // one thing soc_stream cannot show - a ready compute and a ready store in the same cycle,
+      // which is the overlap the second dispatch port exists for.
+      run_stream_kernel(1'b1);
     end else begin
 
     // Wait for the vector result array. The counter, not the clock, bounds the run: a Verilator

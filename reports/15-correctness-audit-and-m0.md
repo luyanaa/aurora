@@ -3344,3 +3344,99 @@ where the ceiling for halving it is 26% of the kernel. The rest:
 
 The next commit measures the 128-bit port against the 2.84 baseline, and the one after that has to find
 a workload whose second dispatch port has something to do.
+
+## 15.44 A second output stream, and a rule I removed on evidence that was not evidence
+
+The 1i-2p issue model — one scalar issue, two decoupled vector issue ports, a 16-entry queue — is the
+structural claim this design rests on, and until now the only evidence for it was one cycle of same-cycle
+dual dispatch in the twelve-instruction smoke program. §15.43 left `dual = 0` in the loop and named two
+causes: a chain has nothing independent to dispatch, and a rule holds every store until it is the head.
+This section builds a kernel that has something independent — and keeps the rule, after an attempt to
+remove it failed in a way worth writing down.
+
+### 15.44.1 The rule I removed, and the stale binary that said I could
+
+The store rule of §15.41.3 waits until the store is the head because a store cannot drain before its
+commit and would otherwise hold the only memory unit an older load needs. Since the group-scoreboard fix
+of §15.41.2 removed the deadlock that motivated it, I removed the rule, rebuilt `tb_sxrv_core`, saw
+43 checks and 0 errors, and wrote a paragraph here explaining why the rule had been redundant.
+
+It was not. A `make check` run later in the same session failed the same four SEW-32 checks, and a
+**clean rebuild** — `rm -rf build/obj_core` first — reproduces the failure exactly: a `wait_idle` timeout,
+four checks red. The run that passed had been linked from a stale binary, because the rebuild that
+preceded it had failed and the log I inspected did not contain the failure: I grepped for `%Error` in a
+stream that had been filtered already, and a Verilator build that dies in the C++ stage leaves the
+previous binary in place.
+
+Two things are worth more than the paragraph I deleted:
+
+* **The rule is load-bearing and the reason is not fully known.** The argument I gave for removing it —
+  "the memory-operation rule plus the unit handshake cannot close a cycle" — is not refuted by the
+  failure, it is *unexplained* by it: the failing program's store reaches the unit, the unit is then
+  busy and cannot take an older load... which is the deadlock the rule exists to prevent, so the
+  memory-operation rule is evidently not preventing that ordering. Finding out which ordering escapes it
+  is open work, and until it is understood the rule stays with this note attached.
+* **A rebuild that is not verified is not a rebuild.** The Makefile already refuses to *run* a binary
+  older than its sources for exactly this reason (§15.40.4). The same discipline applies to reading a
+  build log: the check is not "no error in what I grepped" but "the binary is newer than the sources it
+  claims to be built from", which `make soc-stale-check` does for the SoC and nothing does for the unit
+  benches.
+
+### 15.44.2 A kernel with two output streams
+
+`soc_dual.S` computes both `C = A + B` and `D = A - B` from the same two loads, four strips of 256
+elements at VLMAX, and the testbench compares both arrays element by element (`kernel=dual`,
+`make soc-dual`), so the second stream is verified data rather than a second store that nobody checks.
+
+```
+kernel=dual cycles=2778 accepts=28 dispatches=24 dual=0 faults=0
+class=   load ops=8 completed=8 latency_total=760  mean=95.00  blocked=372
+class=  store ops=8 completed=8 latency_total=1000 mean=125.00 blocked=0
+class=compute ops=8 completed=8 latency_total=818  mean=102.25 blocked=526
+port: r_beats=256 w_beats=256 fill_cycles=728 drain_cycles=512 ratio=2.84
+checks=8 errors=0
+```
+
+2048 element-outputs in 2778 cycles is **0.74 elements per cycle**, against 0.548 for the single-stream
+kernel: 35% more per element from the same machine, and the reason is the one §15.43 gave — the two
+output streams overlap, so a strip stops being four dependent links.
+
+### 15.44.3 Why `dual` is still zero, and what that says about the 1i-2p claim
+
+`dual` counts cycles in which both dispatch ports fire. Both ports cannot name the same unit, so a
+pairing needs a *memory* operation and a *compute* operation eligible in the same cycle. In this kernel
+neither side is ever eligible at the same time, and the counters show it precisely: the stores' blocked
+count is **0**, so no store is being refused by a busy memory unit. The stores are simply not *offered*.
+
+The mechanism is the two ordering rules, and it is worth stating because it constrains the architecture
+rather than this kernel:
+
+* a store may only be dispatched when it is the head of the queue (§15.44.1), which is to say after
+  every older operation has **retired** — so a store can never be the pairing partner of a compute that
+  is still running;
+* a memory operation may not be dispatched past an older undispatched memory operation, so the *next*
+  strip's loads wait behind the current strip's stores.
+
+The only pair left is a load and a compute — and the loads are behind the stores, which are behind the
+whole strip. The second dispatch port therefore cannot fire in a loop of this shape, and no amount of
+kernel rearrangement will change that: the pairing it needs is forbidden by the ordering, not by the
+scheduling.
+
+What that means for the claim: **1i-2p as implemented pays nothing on a memory-bound loop, and the
+reason is that the memory side is strictly in order.** Making it pay is a memory-ordering project, not a
+dispatch project — a store buffer with load-vs-store address checks, so that a younger load may be
+dispatched past an older store that cannot retire yet (the same shape as CVA6's own store buffer, and
+the same shape §15.40.2 said was missing for a different reason). Until that exists, `dual > 0` in a loop
+is unreachable and should not be claimed.
+
+### 15.44.4 What this makes the next item
+
+The 128-bit fill/drain port (§15.43.3) is still the largest single number on the board: 728 fill and 512
+drain cycles of 2778. It is also the only item whose effect the harness can attribute to one module. The
+memory-ordering project above is bigger and its first milestone is a measured one — a younger load
+dispatched past an older store with no address overlap, and a check that a load *with* overlap still
+waits — but it should not start before the port, because a disambiguating store buffer feeding a port
+that is already the bottleneck buys a queue and no bandwidth.
+
+Order, with the number that decides each: wide port (728 + 512 → about half), then the store buffer with
+disambiguation (`dual > 0` in `make soc-dual`), then re-measure both kernels.

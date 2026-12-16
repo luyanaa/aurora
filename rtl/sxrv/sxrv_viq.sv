@@ -170,6 +170,12 @@ module sxrv_viq #(
       // the same unit - a deadlock the T10 SEW-32 program of tb_sxrv_core reached in one run. The
       // rule costs nothing: a store has no dispatch-to-drain overlap to lose, because it is not
       // allowed to drain early in the first place.
+      // The rule was removed once, on the argument that the group scoreboard's fix (§15.41.2) had
+      // made it redundant, and put back in the same session: a *clean* rebuild of tb_sxrv_core
+      // fails T10 again - four checks and a `wait_idle` timeout - and the run that appeared to pass
+      // it had been linked from a stale binary, because the rebuild's failure was not in the part of
+      // the log that was checked. The rule stays until a run that rebuilt from scratch says
+      // otherwise; reports/15 §15.44.1 records the mistake rather than the intention.
       if (cand[i] && sxrv_pkg::sxrv_is_store(ent[i].op) && (age[i] != '0)) cand[i] = 1'b0;
       // RAW against producers, by physical register, and in-order memory issue.
       //
