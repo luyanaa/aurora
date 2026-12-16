@@ -3263,3 +3263,84 @@ Nothing in this section changed any RTL. The kernel is still 4468 cycles and 0.2
 the two counters that say so are now part of `make soc-stream` and `make soc-sim` output rather than a
 one-off probe. The next commit is either the 128-bit port with a ratio of 4.00 to prove it, or an
 explanation of why the port cannot be widened at the area it costs.
+
+## 15.43 The lanes were idle, and the kernel was the reason
+
+§15.42 measured a ratio of 8.00 fill cycles per beat and concluded that the *port* was the next
+change. The measurement was right and the conclusion was wrong, and the correction is worth more than
+the original: a full-length strip in the same kernel takes **1870 cycles instead of 4468**.
+
+### 15.43.1 The evidence that was already in the trace
+
+The AR trace of the loop carried one line per load:
+
+```
+[329] vec AR addr=0000000080002000 len=7
+```
+
+One burst of eight beats for a 64-element load, at the base address of the strip, and only one such
+burst per load — not four bursts of two beats, one per lane. Add the geometry: this build has four
+lanes and `ELEMS_PER_LANE = 64`, so lane 0's slice of a register is elements 0–63, and a 64-element
+strip *is* lane 0. Lanes 1–3 have `op_n = 0` for every operation in that kernel — no beats, no fills,
+no work. §15.42's own numbers said so and I read them as a port property: `fill_cycles / r_beats = 8`
+is one lane's port cost per beat, and with four lanes working it would be 2.
+
+The port is 64 bits wide and always was. What was missing was a strip long enough to reach four of them.
+
+### 15.43.2 The change, and what it moves
+
+`soc_stream.S` now uses `VL = 256`, which is VLMAX at SEW 64 / LMUL 1, and four strips instead of
+sixteen. Nothing in the RTL changed, and every check still compares all 1024 elements against an
+expectation the testbench computes — the strip length is stimulus, not coverage.
+
+| | §15.42 (16 strips of 64) | now (4 strips of 256) |
+| --- | --- | --- |
+| cycles | 4468 | **1870** |
+| elements/cycle | 0.229 | **0.548** |
+| accepts / dispatches | 80 / 64 | 20 / 16 |
+| load ops (mean dispatch→done) | 32 (68.0) | 8 (95.0) |
+| store ops (mean) | 16 (71.0) | 4 (125.0) |
+| compute ops (mean) | 16 (105.5) | 4 (132.5) |
+| R / W beats | 256 / 128 | 256 / 128 |
+| fill cycles | 2048 | **728** |
+| drain cycles | 1024 | **256** |
+| fill cycles per R beat | 8.00 | **2.84** |
+
+The beats are the same 256 — the data volume did not change. What changed is that four lanes' fill
+ports now work at once, so 2048 port cycles became 728, and the drain's 1024 became 256. The 2.84 is
+the measured cost of a beat across four lanes, and it is close to the 2.00 that the arithmetic asks for:
+the remainder is the last beat of each lane's window arriving when the other lanes have already
+drained, plus the run scheduler's one-burst-at-a-time AR discipline.
+
+Per-operation latencies *rose* (68 → 95 for a load), which is the expected consequence and not a
+regression: an operation is now four times the work.
+
+### 15.43.3 What this says about §15.42
+
+* The measurement stands, and its arithmetic — `fill_cycles / r_beats` — is the number that identified
+  the problem. Its *interpretation* did not: block interleaving does put a 64-byte beat inside one
+  lane's window, but four beats of four different lanes are independent, so the ports overlap whenever
+  the operation reaches them.
+* The 128-bit port is therefore a **second-order** change: it would take 2.84 to about 1.4, which is
+  worth having, but it is no longer the difference between 0.23 and 0.55 elements per cycle.
+* The first-order item was a **test-geometry** defect, and it is the kind that a unit bench cannot find:
+  every operation was correct, every check passed, and three quarters of the machine never ran.
+
+### 15.43.4 What is left, measured
+
+1870 cycles for 1024 elements is still 0.548 of a 4-elements-per-cycle peak. Of those cycles, 984
+(53%) are still fill and drain port cycles, so the port is *now* the honest next item — at ratio 2.84,
+where the ceiling for halving it is 26% of the kernel. The rest:
+
+* **`dual = 0` still.** Four strips of four dependent operations each; the second dispatch port has
+  nothing independent to take, and this kernel cannot say otherwise.
+* **A store's mean latency of 125 cycles** against a 16-cycle drain: it waits for the commit, which
+  waits for the add to finish, which waits for the loads. Chaining removed the completion wait, not the
+  ordered commit — and a store may not start its drain before it, by design.
+* **The strip length is now a compiler decision with a measured boundary.** At `VL < ELEMS_PER_LANE`
+  the operation does not reach the second lane; the vectoriser and the STREAM driver should strip-mine
+  at VLMAX unless the trip count is shorter, which is exactly the opposite of the SX convention of
+  short vectors for short loops.
+
+The next commit measures the 128-bit port against the 2.84 baseline, and the one after that has to find
+a workload whose second dispatch port has something to do.

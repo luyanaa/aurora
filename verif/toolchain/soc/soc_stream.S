@@ -12,10 +12,13 @@
 #     advances by the vector length instead of the active length, produces the first strip
 #     correctly and everything after it wrong.
 #   * the lifetime of a physical register across an unknown number of iterations. Each strip
-#     allocates three (v1, v2, v3) and gives them back when it retires. Sixteen strips is 48
+#     allocates three (v1, v2, v3) and gives them back when it retires. Four strips is 12
 #     allocations against a free list of 32, so a register that is not returned, or returned
-#     twice, ends the run - which is what report 15 section 15.39 found in the twelve-instruction
-#     program and could not have found without a loop.
+#     twice, still ends the run within a few strips - which is what report 15 section 15.39 found
+#     in the twelve-instruction program and could not have found without a loop.
+#   * the lane geometry. VL is VLMAX here on purpose: with ELEMS_PER_LANE = 64 and a strip of 64
+#     elements the whole operation fits in lane 0's slice and three quarters of the machine never
+#     runs. reports/15 section 15.43 measured that as 4468 cycles; the full-length strip is 1870.
 #
 # The kernel is STREAM's "add": C[i] = A[i] + B[i] over 1024 binary64 elements. It is not the
 # Triad form (a[i] = b[i] + scalar*c[i]) because that needs a scalar broadcast into a vector
@@ -47,8 +50,8 @@
 .equ SCRATCH,    0x80009000
 .equ DONE_MAGIC, 0x600D1EAF
 
-.equ VL,         64                  # elements per strip; VLMAX at SEW64/LMUL1 is 256
-.equ NSTRIP,     16                  # 16 * 64 = 1024 elements
+.equ VL,         256                 # elements per strip: VLMAX at SEW64/LMUL1, so every lane works
+.equ NSTRIP,     4                   # 4 * 256 = 1024 elements
 
 .equ FAIL_SCALAR, 1
 .equ FAIL_VSET,   2
