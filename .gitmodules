@@ -1,3 +1,15 @@
 [submodule "deps/cva6"]
 	path = deps/cva6
 	url = https://github.com/openhwfoundation/cva6
+[submodule "deps/flex-sfu"]
+	path = deps/flex-sfu
+	url = https://github.com/huawei-csl/flex-sfu
+[submodule "deps/fudian"]
+	path = deps/fudian
+	url = https://github.com/OpenXiangShan/fudian
+[submodule "deps/vortex"]
+	path = deps/vortex
+	url = https://github.com/vortexgpgpu/vortex
+[submodule "deps/coralnpu"]
+	path = deps/coralnpu
+	url = https://github.com/google-coral/coralnpu

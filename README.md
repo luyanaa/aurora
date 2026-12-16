@@ -26,7 +26,9 @@ Baseline      docs + RTL, revision 1
 ISA           RVV 1.0 + four custom opcode classes (custom-0/custom-1)
 Default tile  8 lane × 4 cores, VLEN = 16384 (256 × 64-bit), 1.6 GHz
 Issue model   1 scalar issue + 2 decoupled vector issue ports, 16-entry VIQ
-Dependencies  deps/cva6 (git submodule, openhwfoundation/cva6), Verilator, Python 3.10+
+Dependencies  deps/ (git submodules: cva6 in use; flex-sfu, fudian, coralnpu, vortex as
+              pinned references for SFU, FP div/sqrt, Zvt matrix and multi-core, see deps/README.md),
+              Verilator, Python 3.10+
 ```
 
 ## Why this shape
@@ -63,8 +65,8 @@ Three observations drive every decision in the design documents.
 | `ppa/` | Measured area, timing and FPGA fit: two container images (IIC-OSIC-TOOLS, OpenXC7), the ASIC/FPGA/core flows, and the committed results. See [`ppa/README.md`](ppa/README.md). |
 | `regression/` | Runs against the *dependencies*: the pinned CVA6 commit, the open toolchains, the PDKs. Nine stages from `env` to `sim-run`, results in `regression/results/`. See [`regression/README.md`](regression/README.md) and [`reports/12`](reports/12-cva6-regression.md). |
 | `generator/` | The analyzer and config generator: vendored quantitative model (`engine/`), `DesignPoint`, six studies, emitters, drift check. See [`generator/README.md`](generator/README.md). |
-| `deps/cva6` | CVA6 scalar-core dependency, pinned as a submodule. |
-| `.gitmodules` | Submodule definition for `deps/cva6`. |
+| `deps/` | Pinned upstream submodules and [`deps/README.md`](deps/README.md): `cva6` in use, the rest read-only references for the SFU, the FP divider, the Zvt matrix extension and the multi-core cluster. |
+| `.gitmodules` | Submodule definitions for `deps/`. |
 
 ## Baseline at a glance
 
