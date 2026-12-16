@@ -85,6 +85,7 @@ module tb_sxrv_sequencer;
       .issue_rs1_i       (issue_rs1),
       .issue_rs2_i       (issue_rs2),
       .issue_rs_valid_i  (issue_rs_valid),
+      .hold_i            (1'b0),
       .vl_i              (vl),
       .vtype_i           (vtype),
       .vl_valid_i        (vl_valid),

@@ -50,6 +50,10 @@ module sxrv_sequencer #(
     input  logic [63:0]                 issue_rs1_i,
     input  logic [63:0]                 issue_rs2_i,
     input  logic                        issue_rs_valid_i,
+    // Hold: the CV-X-IF responder still has a result of its own to deliver, so an accept this
+    // cycle would either be dropped or collide with it. One result per transaction and one
+    // outstanding transaction at a time is the protocol; this is the sequencer's side of it.
+    input  logic                        hold_i,
     // Vector state sideband, captured with the instruction.
     input  logic [63:0]                 vl_i,
     input  logic [63:0]                 vtype_i,
@@ -338,7 +342,7 @@ module sxrv_sequencer #(
   // ---------------------------------------------------------------------------
   // fault_recover as well as flush_all: the cycle the fault retires is the last cycle in
   // which accepting an instruction would be pointless, and the cycle after it is the flush.
-  assign issue_ready_o  = !flush_all && !fault_recover && push_ready &&
+  assign issue_ready_o  = !flush_all && !fault_recover && push_ready && !hold_i &&
                           (!eff_writes_vreg || alloc_ok);
   // CV-X-IF: accept tells the core the instruction has been taken. Asserting it merely
   // because the instruction decodes would lose it whenever the queue is full or a

@@ -40,7 +40,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
-        rtl/sxrv/sxrv_core.sv
+        rtl/sxrv/sxrv_backend.sv rtl/sxrv/sxrv_core.sv
 
 # The cvfpu sources of the pinned CVA6 dependency supply the correctly rounded FP64/FP32
 # FMA. They live in a nested submodule, so `make deps-fpu` initialises it once; without it
@@ -60,7 +60,7 @@ SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
-        regress-cva6 regress-cva6-prepare
+        regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
 
@@ -238,6 +238,70 @@ check: lint drivers sim sim-geo sim-diff area anchors overlay gen-check tc-encod
 # cleanly when no RISC-V assembler is installed, so `make check` still works without one.
 tc-encodings:
 	@./scripts/check_toolchain_encodings.sh
+
+# ---------------------------------------------------------------------------------------
+# The SoC: CVA6 with the overlay applied, our RV64 target, the SX-RV backend, one memory.
+#
+# Three steps, deliberately separate, because they fail for different reasons and a single
+# target would hide which one broke:
+#
+#   soc-target  materialise build/cva6/tree (pristine pinned copy + 4 patches) and install
+#               soc/sxrv_c64a6 into its config/target/, where ${TARGET_CFG} looks for it
+#   soc-elab    lint-only elaboration of the whole SoC: the patched core, the vector backend,
+#               the two-master memory and verif/tb_sxrv_soc.sv, all in one compile
+#   soc-sim     build and run the same thing on the image built by soc-prog
+#
+# None of these are part of `check`: the CVA6 sources are a submodule plus a prepared tree, so a
+# machine without them must still be able to run the unit suite.
+CVA6_TREE ?= build/cva6/tree
+
+soc-target:
+	@test -d $(CVA6_TREE)/.git || { echo "missing $(CVA6_TREE): run 'make regress-cva6-prepare'"; exit 2; }
+	@for p in overlay/patches/*.patch; do \
+	  if git -C $(CVA6_TREE) apply --reverse --check "$$PWD/$$p" >/dev/null 2>&1; then \
+	    echo "already applied $$p"; \
+	  else \
+	    git -C $(CVA6_TREE) apply -p1 "$$PWD/$$p" && echo "applied $$p"; \
+	  fi; \
+	done
+	@python3 scripts/install_soc_target.py --tree $(CVA6_TREE)
+
+# The file list is CVA6's own, plus the SX-RV sources it cannot know about. TARGET_CFG is what
+# core/Flist.cva6 reads to find config/target/<cfg>/rtl_cfg_pkg.sv, so it has to be exported
+# rather than passed as an argument.
+# sxrv_pkg.sv goes first, before CVA6's own file list: core/cva6.sv references it in its port
+# declaration, and Verilator wants a package declared before the file that uses it (PKGNODECL).
+SOC_PKG  := rtl/sxrv/sxrv_pkg.sv
+SOC_SRCS := $(filter-out $(SOC_PKG),$(wildcard rtl/sxrv/*.sv)) overlay/sxrv_cvxif_shim.sv \
+            verif/sxrv_soc_mem.sv verif/tb_sxrv_soc.sv
+
+soc-elab: soc-target
+	@CVA6_REPO_DIR=$(CURDIR)/$(CVA6_TREE) TARGET_CFG=sxrv_c64a6 \
+	  HPDCACHE_DIR=$(CURDIR)/$(CVA6_TREE)/core/cache_subsystem/hpdcache \
+	  $(VERILATOR) --lint-only --timing -DSXRV_CVXIF \
+	  -Wall -Werror-IMPLICIT -Wno-fatal -Wno-UNUSEDSIGNAL -Wno-DECLFILENAME \
+	  -Wno-UNOPTFLAT -Wno-BLKANDNBLK -Wno-ASSIGNDLY -Wno-PINCONNECTEMPTY -Wno-style \
+	  +incdir+rtl/sxrv +incdir+$(CVA6_TREE)/core/include \
+	  $(SOC_PKG) $(CVA6_TREE)/verilator_config.vlt soc/sxrv_c64a6/verilator.vlt \
+	  -f $(CVA6_TREE)/config/target/sxrv_c64a6/Flist.cva6 \
+	  $(SOC_SRCS) \
+	  --top-module tb_sxrv_soc && echo "elaborated tb_sxrv_soc"
+
+soc-prog:
+	@./scripts/build_soc_prog.sh soc_smoke
+
+soc-sim: soc-target
+	@mkdir -p $(BUILD) $(TMPDIR)
+	CVA6_REPO_DIR=$(CURDIR)/$(CVA6_TREE) TARGET_CFG=sxrv_c64a6 \
+	  HPDCACHE_DIR=$(CURDIR)/$(CVA6_TREE)/core/cache_subsystem/hpdcache \
+	  $(VERILATOR) --binary --timing --assert -j 0 -Wno-fatal -DSXRV_CVXIF \
+	  +incdir+rtl/sxrv +incdir+$(CVA6_TREE)/core/include \
+	  --Mdir $(BUILD)/obj_soc -o sim_soc --top-module tb_sxrv_soc \
+	  $(SOC_PKG) $(CVA6_TREE)/verilator_config.vlt soc/sxrv_c64a6/verilator.vlt \
+	  -f $(CVA6_TREE)/config/target/sxrv_c64a6/Flist.cva6 \
+	  $(SOC_SRCS)
+	./$(BUILD)/obj_soc/sim_soc +prog=verif/toolchain/golden/soc_smoke.hex \
+	  +data=verif/toolchain/golden/soc_smoke_data.hex
 
 # The reference result of verif/toolchain/rvv_triad.S, produced by Spike. Not part of `check`:
 # it needs the RISC-V GNU toolchain and a Spike binary, and the upstream build is a fifteen-minute

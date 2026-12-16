@@ -1,0 +1,139 @@
+# Copyright 2025 Aurora / SX-RV contributors
+# SPDX-License-Identifier: SHL-2.0
+#
+# soc_smoke.S - the first program that is expected to run on CVA6 + Aurora.
+#
+# Until this file, every SX-RV testbench drove the vector core directly: the instruction stream
+# came from a SystemVerilog task, so the scalar core never fetched, decoded or issued anything.
+# This program is fetched by CVA6 from 0x8000_0000, so it exercises what the unit testbenches
+# cannot: the fetch path through the I$, the decode of OP-V into CV-X-IF, the rs1/rs2 side band
+# crossing into the coprocessor, the store-commit grant coming back from the commit stage, and a
+# vector result becoming visible to a scalar load.
+#
+# Shape of the check. Stage 1 is scalar only and proves the memory, the fetch path and the
+# load/store unit work at all - if it fails, nothing about the vector unit is being measured.
+# Stage 2 is the vector part: A and B are preloaded into memory by the testbench's back door (not
+# by the scalar core), vle64 reads them, vadd.vv adds them, vse64 stores C, and scalar loads read
+# C back.
+#
+# Why the operands come from the back door and not from scalar stores. The data cache is
+# write-back and the vector unit is a separate bus master, so a scalar store is not visible to a
+# vector load until the line is evicted. Writing A and B from the testbench's preload port is not
+# a convenience: it is the only way to hand the vector unit an input in a machine without
+# coherency. The direction that does work - vector store, then the first scalar load of that line
+# - is what the read-back of C measures. reports/15 section 15.38 records the limitation.
+#
+# Why .option norvc. The image is loaded as 64-bit words, so every instruction is 4 bytes and a
+# word always holds two of them. A compressed instruction stream would make the word-to-address
+# mapping depend on the linker's alignment choices.
+#
+# Endpoints. 0x8000_1000 is the done flag (the magic word the testbench polls), 0x8000_1008 is
+# the failure code, 0x8000_2000 is the data area. They are constants here and in
+# verif/tb_sxrv_soc.sv; the duplication is deliberate, because a program that has to be told
+# where its own done flag is has one more thing to get wrong.
+
+.option norvc
+.section .text
+.globl _start
+
+.equ DONE_ADDR,  0x80001000
+.equ FAIL_ADDR,  0x80001008
+.equ DATA_ADDR,  0x80002000
+.equ DONE_MAGIC, 0x600D1EAF
+
+.equ FAIL_SCALAR, 1
+.equ FAIL_VSET,   2
+.equ FAIL_VLOAD,  3
+.equ FAIL_VRESULT, 4
+
+_start:
+    # ------------------------------------------------------------------ stage 1: scalar
+    li      t0, DATA_ADDR + 0x1000
+    li      t1, 0x000000000000ABCD
+    sd      t1, 0(t0)
+    ld      t2, 0(t0)
+    bne     t1, t2, fail_scalar
+
+    li      t1, 0x1122334455667788
+    sd      t1, 8(t0)
+    ld      t2, 8(t0)
+    bne     t1, t2, fail_scalar
+
+    # A dependent chain through memory: store, load, add, store, load. This is the shortest
+    # sequence that touches the store buffer, the D$ and a load that hits a store still in it.
+    ld      t3, 0(t0)
+    add     t3, t3, t1
+    sd      t3, 16(t0)
+    ld      t4, 16(t0)
+    bne     t3, t4, fail_scalar
+
+    # ------------------------------------------------------------------ stage 2: vector
+    # vsetvli has two effects in one instruction: it writes the vector CSR file inside the
+    # sequencer and returns vl in a scalar register. A zero in t5 means the CV-X-IF path is dead
+    # even if the instruction was accepted somewhere.
+    li      t0, 8
+    vsetvli t5, t0, e64, m1, ta, ma
+    beqz    t5, fail_vset
+    li      t6, 8
+    bne     t5, t6, fail_vset
+
+    # A = 1.0 ... at DATA_ADDR, B = 2.0 ... at DATA_ADDR+0x400, both preloaded by the testbench.
+    # VL is 8, so only the first eight elements are touched, and a wrong VL shows up as a wrong
+    # element count rather than as a silent overrun.
+    li      t0, DATA_ADDR
+    li      t1, DATA_ADDR + 0x400
+    li      t2, DATA_ADDR + 0x800
+    vle64.v v1, (t0)
+    vle64.v v2, (t1)
+    vadd.vv v3, v1, v2
+    vse64.v v3, (t2)
+    # A second result, deliberately dependent on the first: C2 = C + B = A + 2B = 5. It is the
+    # check that the queue keeps a producer-consumer pair in order without the scalar core
+    # serialising them - v3 is consumed by a vector instruction that was never committed by CVA6
+    # in between.
+    vadd.vv v4, v3, v2
+    li      t3, DATA_ADDR + 0x200
+    vse64.v v4, (t3)
+
+    # The vector stores above are asynchronous with respect to the scalar core: the store-commit
+    # grant orders them against exceptions, not against this load. Reading back immediately is
+    # therefore a check that the SoC's ordering is good enough for a program that stores and then
+    # reads a *different* line, which is what the addresses are chosen to be.
+    ld      t4, 0(t2)
+    li      t5, 3
+    bne     t4, t5, fail_vresult
+    ld      t4, 0x38(t2)
+    bne     t4, t5, fail_vresult
+
+    # ------------------------------------------------------------------ done
+    li      t0, DONE_ADDR
+    li      t1, DONE_MAGIC
+    sd      t1, 0(t0)
+    # The data cache is write-back and the testbench reads memory through a back door, so the
+    # flag is invisible until the line is written out. fence.i flushes the D$ in this core
+    # (DcacheFlushOnFenceI = 1 in soc/sxrv_c64a6), and it retires only after the flush is
+    # acknowledged - which makes it the end-of-program barrier, not a delay.
+    fence.i
+1:  j       1b
+
+fail_scalar:
+    li      a0, FAIL_SCALAR
+    j       fail
+fail_vset:
+    li      a0, FAIL_VSET
+    j       fail
+fail_vload:
+    li      a0, FAIL_VLOAD
+    j       fail
+fail_vresult:
+    li      a0, FAIL_VRESULT
+fail:
+    li      t0, FAIL_ADDR
+    sd      a0, 0(t0)
+    # Signal done as well, so that the testbench reports "the program reported a failure code"
+    # rather than timing out with no indication of which stage it reached.
+    li      t0, DONE_ADDR
+    li      t1, DONE_MAGIC
+    sd      t1, 0(t0)
+    fence.i
+2:  j       2b

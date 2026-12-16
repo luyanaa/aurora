@@ -824,6 +824,17 @@ package sxrv_pkg;
     end
   endfunction
 
+  // Does this instruction report into a scalar x-register, i.e. does it need a CV-X-IF result?
+  //
+  // One definition, two users, and they must agree. The sequencer uses it to decide whether to
+  // send a result at all; the CV-X-IF shim (overlay/sxrv_cvxif_shim.sv) uses it to decide whether
+  // to acknowledge the transaction immediately with we = 0. If the two disagree, CVA6 either
+  // waits for a result that never comes - the scoreboard marks an entry valid only at writeback,
+  // so the ROB head stalls forever - or receives two results for one transaction.
+  function automatic logic sxrv_writes_scalar(input logic [31:0] instr);
+    return sxrv_decode(instr).wb;
+  endfunction
+
   // Does this operation touch memory? Used for in-order memory dispatch.
   function automatic logic sxrv_is_mem(input op_e op);
     return (op == OP_VLD) || (op == OP_VST) || (op == OP_VLD_ACC) ||

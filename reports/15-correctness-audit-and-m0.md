@@ -2549,3 +2549,173 @@ overrun branch is unproven until the pipeline exists.
 All six items of §15.30 are now closed except the one that is not a defect but an integration milestone:
 item 6, the full CVA6 + Aurora program (M1.3). `make check` is **635 checks** on the sources after §15.37, and
 `make sim-fpu` is 40 in the FPU bench, 51 in the lane and 41 in the core, all passing.
+
+## 15.38 The SoC: CVA6 fetches, decodes and issues, and the vector unit answers
+
+Everything before this section drove the vector core from a testbench task. The instruction stream was
+SystemVerilog, so the scalar core never fetched, decoded or issued anything: `CV-X-IF` was a port list, not
+an interface. M1.3 is the milestone that removes that exemption, and it is now closed: a program built by
+`riscv64-unknown-elf-gcc` with `-march=rv64gcv` runs on the patched CVA6 with the SX-RV sequencer inside it,
+drives the HBLSU and the lanes, and stores correct results into memory that the testbench then checks.
+
+    make soc-target    # built/cva6/tree + the four overlay patches + soc/sxrv_c64a6 into config/target/
+    make soc-elab      # lint-only elaboration of the whole SoC in one compile
+    make soc-prog      # assemble verif/toolchain/soc/soc_smoke.S into the two hex images
+    make soc-sim       # build and run: PASS tb_sxrv_soc, checks=20 errors=0
+
+### 15.38.1 What the SoC is
+
+Five pieces, each of which was already verified on its own and none of which had been connected to the
+others:
+
+| Piece | What it is | Where it came from |
+| --- | --- | --- |
+| Scalar core | CVA6 at the pinned commit, `SXRV_CVXIF` on, RV64GC, 16 KB I$, 32 KB D$, Sv39, 8-entry PMP, 64-bit AXI4 | `deps/cva6` plus `overlay/patches/0001..0004` |
+| Target | `soc/sxrv_c64a6`, a copy of `profile_perf64_axi` with `CvxifEn = 1` | this repository, installed into the tree by `scripts/install_soc_target.py` |
+| Sequencer | `sxrv_sequencer`, instantiated by the shim *inside* `core/cva6.sv` | patch 0004 |
+| Backend | `rtl/sxrv/sxrv_backend.sv`: port router, VFU, HBLSU, HOLSU, reserved nulls, AXI4 master | new file, extracted from `sxrv_core` |
+| Memory | `verif/sxrv_soc_mem.sv`: one array, two AXI ports, 64-bit for the core and 512-bit for the vector unit | new file |
+
+`sxrv_backend` exists because the sequencer has two possible owners. In a standalone build `sxrv_core` owns
+it; in a CVA6 build the shim owns it, and the units are still the SoC's. Extracting the backend is what lets
+both builds run the *same* unit RTL instead of a testbench model of it, and `make check` staying at 635
+checks across the extraction is the evidence that the move changed nothing.
+
+The two AXI ports are deliberately different widths. The scalar port is whatever the core is configured
+for (64 bits here); the vector port keeps the die's 512 bits, because the HBLSU's beat geometry is
+parameterised in *elements per beat* and at 64 bits a beat is one element, which collapses its sub-beat
+indices to zero width - the elaboration says so out loud (`SUB_W = $clog2(EPB)` with `EPB = 1`). Adapting
+the port instead of configuring it would put a bridge between the unit under test and its memory.
+
+### 15.38.2 Four defects that only a real core could find
+
+Each of these was invisible to the unit testbenches and each was found by the first SoC run, in the order
+they appeared. They are the argument for the milestone, not an embarrassment about it.
+
+**1. A non-writing coprocessor operation never becomes committable.** CVA6's scoreboard sets `sbe.valid`
+at *writeback*, not at issue (`core/scoreboard.sv`, the `wt_valid_i` branch). The sequencer produces a
+CV-X-IF result only for the operations that write a scalar register - the `vset*` family and `dma.wait` -
+and retires everything else inside the VIQ with no x-result. So the first `vle64` was accepted, queued and
+executed, and the head of the ROB waited forever for a result that was never coming. Patch 0003's
+original answer was to loosen the commit condition to `valid || sxrv_x_nonwriting`, which tripped CVA6's
+own assertion `commit_ack |-> commit_instr.valid` - correctly: the entry was not valid.
+The fix is at the protocol layer, where CV-X-IF defines it: the shim acknowledges every accepted
+transaction that will not produce a result, one cycle after the accept, with `we = 0`
+(`overlay/sxrv_cvxif_shim.sv`). The entry is valid before it reaches the head, the upstream commit
+condition releases it unchanged, and patch 0003's commit-stage hunk is gone - what remains there is the
+store-buffer drain gate, which is a different requirement. `sxrv_pkg::sxrv_writes_scalar()` is the single
+definition both sides use, because a disagreement means either a result that never comes or two results
+for one transaction.
+
+**2. The operand side band was captured while the source read was stalled.** CVA6 presents the issue
+transaction as soon as the instruction is in ID and guarantees only that the register transaction carries
+the same id *in the same cycle* - not that the source reads have finished. The shim accepted on
+`issue_valid && issue_ready` alone, so the first run dispatched `vle64.v v1, (t0)` with `rs1 =
+0x8000_00a0`: the operand A of some earlier instruction. The HBLSU's own alignment assertion caught it
+(`unaligned burst address ... (bus 64 bytes)`). The handshake now waits for `&register.rs_valid`; a
+coprocessor that is not ready simply holds the instruction.
+
+**3. `use_pc` is not a spare bit.** Patch 0001 needed to carry "this is a vector memory operation" to the
+commit stage and chose `use_pc`. It is not free: `issue_read_operands` replaces operand A with the
+instruction's own address when `use_pc` is set, so *every* vector load and store handed the coprocessor a
+PC where its base address belonged. The marker moved to `ex.tval`, which nothing reads while `ex.valid` is
+clear, and the `rs1` of an SX-RV operation is its `rs1` again. Both patches carry an amendment paragraph
+saying so.
+
+**4. The linker put `.text` 176 bytes above its load address.** With `-Ttext-segment=0x80000000` the
+program is linked at 0x8000_0000 but `.text` starts at 0x8000_00b0, so `objcopy -O binary` produced an
+image that the testbench loaded 176 bytes low. It ran - PC-relative code does not care - and the only
+symptom was a trace where the vector instructions appeared at addresses that did not match the
+disassembly. `scripts/build_soc_prog.sh` now links with `-Ttext` and *fails the build* if `.text` is not
+at exactly 0x8000_0000.
+
+The first three are core/integration defects and the fourth is a tooling defect; all four are the kind that
+a unit testbench cannot produce, because a unit testbench is the thing that encodes the assumption.
+
+### 15.38.3 What the run demonstrates
+
+`make soc-sim` runs `verif/toolchain/soc/soc_smoke.S` and checks twenty things. The interesting ones:
+
+| Observation | Value | Why it matters |
+| --- | --- | --- |
+| CV-X-IF accepts | 7 | one `vsetvli`, two `vle64.v`, two `vadd.vv`, two `vse64.v` - the whole vector block of the program |
+| Dispatches from the VIQ | 5 events, 4 cycles | two registers were renamed per accept, and one cycle dispatched **two** operations |
+| Same-cycle dual dispatch | 1 | the 1i-2p claim, observed in a CVA6 build rather than argued for |
+| Vector elements computed | 16 | two `vadd.vv` of eight elements each at `vl = 8` |
+| Queue at the end | `count = 0`, `empty = 1` | everything drained; nothing was abandoned |
+| `C[0..7]` | 3 | `A + B = 1 + 2` |
+| `C2[0..7]` | 5 | `C + B = 1 + 2 + 2`, consumed from a register no scalar instruction ever saw |
+| Faults | 0 | no `sxrv_fu_null` slot was touched |
+| Cycles | 676 | from reset to the trap loop, including both scalar stage-1 checks |
+
+The result arrays are the evidence, deliberately: the vector unit writes them straight to memory, whereas
+the program's own done flag ends up in the write-back data cache and the testbench's back-door read never
+sees it. Checking the array rather than a scalar copy of it is also the stronger statement - it is the
+architectural result of the vector unit, not the cache's opinion of it.
+
+What the run does *not* demonstrate: coherency. The D$ is write-back and the vector unit is a separate AXI
+master, so a **scalar store followed by a vector load of the same line reads stale bytes**. The program is
+written to stay inside the direction that works (vector stores, then scalar and testbench reads of lines
+the scalar core never touched), and §15.38.5 records the open item. Marking the data area uncached through
+the PMA was tried first and does not work in this core: with `pma.cacheable = 0` the store drains and the
+load never returns, and the run stops after eleven commits. That regression is recorded here rather than
+deleted from the history, because the next person to reach for the PMA deserves to know the load unit
+hangs there.
+
+### 15.38.4 Two open defects
+
+**A physical register leak.** `sxrv_free_pr_o` reports 30 free registers of 64 at the end of the run, where
+the reset value is 32 and every one of the six vector operations completed and retired. Two registers are
+not returned. The program is unaffected - it does not reuse the same destinations in a loop - so the leak
+does not hide behind a wrong answer, but it is a real defect in the retirement path of the RAT and it is the
+first thing to fix before a loop-based kernel runs. It is recorded here, not worked around.
+
+**`vstart` is zero, `frm` is tied to RNE, and the vector FFLAGS never reach the scalar `fflags` CSR.** All
+three are the same shape: state that lives on the CVA6 side of the boundary and has no path across it yet.
+A fault cannot restart a vector operation mid-way, a non-default rounding mode cannot be selected, and an
+FP exception raised by a lane is invisible to software. None of them blocks the program here; all three
+block numerical software.
+
+### 15.38.5 What this closes and what it opens
+
+M1.3 wanted "the full CVA6 + Aurora program". It exists: a real toolchain, a real core, a real program, and
+a check on the architectural result. The next step it enables is the one the research plan asks for and
+this section cannot answer: **scalar supply**. The 1i-2p decision rests on "the scalar core is not the
+bottleneck", and this SoC is the first place that claim can be measured on a real instruction stream rather
+than asserted from a model. `sxrv_perf_accept_o`, `sxrv_perf_dispatch_o`, `sxrv_perf_dual_o` and
+`sxrv_perf_fence_stall_o` are already exported for exactly that, and the smoke program is deliberately too
+short to say anything about them.
+
+The immediate work list, in the order the defects want (item 0 is §15.38.6):
+
+1. the two-register leak in the RAT retirement path, found by this run;
+2. a loop-based kernel (STREAM triad) with a real `vl` strip-mine, which is what makes the leak fatal;
+3. coherency: either the vector unit behind the cache, or a software-visible flush in the PMA/ISA, decided
+   in the memory map rather than in the testbench;
+4. `vstart`, `frm` and `fflags` across the boundary, which is where the CV-X-IF side band has to grow.
+
+### 15.38.6 The unit suite, and one testbench that the new contract left behind
+
+`make check` is **635 checks, all passing** on the sources after this section, and `make soc-sim` is 20. The
+backend extraction changed no unit behaviour, which is what the identical count is evidence for.
+
+`make sim-shim` is *not* green: it reports 52 of 59. The shim's contract changed underneath its testbench,
+and the seven remaining failures are all the same thing. That bench encodes the pre-§15.38 world in two
+assumptions: a non-writing transaction never produces a result (it asserted `results == 0`), and
+`result_ready` may be held low indefinitely (it tied it low and only raised it where a test wanted a
+write-back). With the acknowledgement, both are false - every accepted non-writing transaction produces
+one result, and holding `result_ready` low stalls the issue port one cycle after every accept, because a
+second acknowledgement cannot start before the first is taken. Two of the assumptions have been replaced
+in the bench already (the non-writing check now asserts "one result, right id, `we = 0`, `rd = 0`, nothing
+written", and `result_ready` is high by default); the seven that remain are checks whose *scope* is now
+wrong, not checks whose property is wrong - "a rejected issue produces no result" fails because the
+acknowledgement of the *previous* instruction is on the port at that moment, which is correct behaviour.
+
+That is stated here rather than fixed quietly at the end of a long section, because the distinction
+matters: the SoC run is the milestone and it is green; the shim bench is a contract that has to be
+rewritten against the new one, and rewriting a check to fit the implementation is exactly the move that
+must not happen silently. The work list at the end of §15.38.5 therefore starts with it:
+
+0. rebase `verif/tb_sxrv_shim.sv` onto the acknowledgement contract - scope each result check to the
+   transaction it is about, and add the two checks the new contract wants (an acknowledgement is never
+   produced for a transaction that was rejected; two acknowledgements are never outstanding);

@@ -1569,7 +1569,8 @@ module sxrv_hblsu #(
         $fatal(1, "sxrv_hblsu: AW issued for a lane with no elements");
     end
     if (ar_fire && (64'(axi_araddr_o) % 64'(BUS_BYTES) != 0))
-      $fatal(1, "sxrv_hblsu: unaligned burst address");
+      $fatal(1, "sxrv_hblsu: unaligned burst address %016h (bus %0d bytes)",
+             {32'h0, axi_araddr_o}, BUS_BYTES);
     if (aw_fire && (64'(axi_awaddr_o) % 64'(BUS_BYTES) != 0))
       $fatal(1, "sxrv_hblsu: unaligned burst address");
   end

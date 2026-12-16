@@ -55,6 +55,17 @@ module sxrv_cvxif_shim #(
     input  sxrv_pkg::done_t           done_i [sxrv_pkg::NUM_FU],
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_i,
 
+    // ------------------------------------------------------------- store commit
+    // The store-commit grant, passed straight out of the sequencer. A vector store is the only
+    // architectural side effect the rename file cannot undo: once the bytes are in memory a
+    // fault cannot restore them, so a store is not allowed to start until the instruction is
+    // the retirement head with no older exception. The units latch this against their own
+    // (slot, generation) and only then release the write channel. It is exported because the
+    // units are the SoC's, not the shim's.
+    output logic                      st_commit_valid_o,
+    output logic [3:0]                st_commit_idx_o,
+    output logic [3:0]                st_commit_gen_o,
+
     // ------------------------------------------------------------------ precise fault
     // The sequencer's fault channel, exported. A precise vector fault has no encoding on
     // the CV-X-IF result channel, so it leaves through here: the commit-stage gate (B3,
@@ -84,7 +95,10 @@ module sxrv_cvxif_shim #(
   logic [31:0]               issue_instr;
   logic [sxrv_pkg::ID_W-1:0] issue_id;
   logic [63:0]               issue_rs1, issue_rs2;
-  logic                      issue_rs_valid;
+  // One bit per source operand, straight from the register transaction. Not collapsed to a
+  // single bit: the issue transaction is presented whether or not the source reads have
+  // completed, so the operand values are only meaningful where these bits are set.
+  logic [$bits(cvxif_req_i.register.rs_valid)-1:0] issue_rs_valid;
 
   logic                      result_valid, result_ready;
   logic [sxrv_pkg::ID_W-1:0] result_id;
@@ -95,10 +109,75 @@ module sxrv_cvxif_shim #(
   assign issue_valid    = cvxif_req_i.issue_valid;
   assign issue_instr    = cvxif_req_i.issue_req.instr;
   assign issue_id       = cvxif_req_i.issue_req.id;
-  assign issue_rs_valid = cvxif_req_i.register.rs_valid[0];
+  assign issue_rs_valid = cvxif_req_i.register.rs_valid;
   assign issue_rs1      = cvxif_req_i.register.rs[0];
   assign issue_rs2      = cvxif_req_i.register.rs[1];
   assign result_ready   = cvxif_req_i.result_ready;
+
+  // ---------------------------------------------------------------------------
+  // Completion acknowledgement
+  //
+  // CV-X-IF has one result per accepted transaction, and CVA6's scoreboard marks an entry valid
+  // only when that result arrives (scoreboard.sv sets sbe.valid on writeback). The sequencer
+  // produces a result for the operations that write a scalar register - the vset* family and
+  // dma.wait - and retires everything else inside the VIQ with no x-result at all. Without a
+  // second source the head of the ROB stalls forever on the first vector add, which is exactly
+  // what the SoC run showed: an accepted vle64 whose entry never became valid.
+  //
+  // So the shim acknowledges every accepted transaction that will not produce a result, one cycle
+  // after the accept, with we = 0. That is the issue-as-commit decision placed at the protocol
+  // layer, where it belongs: the scalar core is told the transaction is finished, the entry
+  // becomes committable, and the ROB never waits on the vector unit. The operation itself is
+  // still tracked by the VIQ, ordered by the barrier/fence path, and its faults leave through
+  // fault_valid_o rather than through the result channel.
+  //
+  // Only one acknowledgement is outstanding at a time. issue_ready is gated on there being room,
+  // so an accept cannot be dropped and an id cannot be reused before its result has been taken.
+  // ---------------------------------------------------------------------------
+  logic                      ack_valid_q;
+  logic [sxrv_pkg::ID_W-1:0] ack_id_q;
+  logic                      seq_res_pending;
+  logic                      seq_issue_ready;
+  logic                      issue_nonwriting;
+  logic                      issue_held_q;
+
+  assign seq_res_pending  = result_valid;                       // a result the core has not taken
+  assign issue_nonwriting = !sxrv_pkg::sxrv_writes_scalar(issue_instr);
+  // The hold goes into the sequencer, not around it: issue_accept_o is computed there from its own
+  // ready, so gating ready at this level would let the queue take an instruction the core was told
+  // to keep presenting. With one issue port and one result port this is the only serialisation
+  // point there is.
+  // The issue transaction is offered as soon as the instruction is in ID, and CVA6 guarantees only
+  // that the register transaction carries the same id in the same cycle - not that the source
+  // reads have finished. Accepting while a source is stalled captures the *previous*
+  // instruction's operand, which is how the first SoC run dispatched a vle64 with rs1 =
+  // 0x8000_00a0 instead of 0x8000_2000 and tripped the HBLSU's own alignment assertion. So the
+  // handshake waits for every source: ready low means "hold the instruction", which is exactly
+  // what the core does with a coprocessor that is not ready.
+  assign issue_ready      = seq_issue_ready && (&issue_rs_valid);
+
+  // A master is allowed to hold issue_valid until it samples ready, and CVA6 does not - which is
+  // why this bit exists. Without it a held valid would be accepted a second time as soon as the
+  // acknowledgement had released the hold, and one instruction would take two queue slots and two
+  // physical registers. The bit clears when the master drops valid, which is the only signal that
+  // the transaction is over.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) issue_held_q <= 1'b0;
+    else if (!issue_valid) issue_held_q <= 1'b0;
+    else if (issue_accept) issue_held_q <= 1'b1;
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ack_valid_q <= 1'b0;
+      ack_id_q    <= '0;
+    end else if (ack_valid_q) begin
+      if (result_ready) ack_valid_q <= 1'b0;
+    end else if (issue_valid && issue_accept && issue_nonwriting) begin
+      ack_valid_q <= 1'b1;
+      ack_id_q    <= issue_id;
+    end
+  end
 
   // ---------------------------------------------------------------------------
   // Sequencer
@@ -109,13 +188,14 @@ module sxrv_cvxif_shim #(
       .clk_i             (clk_i),
       .rst_ni            (rst_ni),
       .issue_valid_i     (issue_valid),
-      .issue_ready_o     (issue_ready),
+      .issue_ready_o     (seq_issue_ready),
       .issue_instr_i     (issue_instr),
       .issue_id_i        (issue_id),
       .issue_accept_o    (issue_accept),
       .issue_rs1_i       (issue_rs1),
       .issue_rs2_i       (issue_rs2),
-      .issue_rs_valid_i  (issue_rs_valid),
+      .issue_rs_valid_i  (&issue_rs_valid),
+      .hold_i            (ack_valid_q || seq_res_pending || issue_held_q),
       .vl_i              (vl_i),
       .vtype_i           (vtype_i),
       .vl_valid_i        (vl_valid_i),
@@ -138,6 +218,9 @@ module sxrv_cvxif_shim #(
       .done_valid_i      (done_valid_i),
       .done_i            (done_i),
       .dma_done_i        (dma_done_i),
+      .st_commit_valid_o (st_commit_valid_o),
+      .st_commit_idx_o   (st_commit_idx_o),
+      .st_commit_gen_o   (st_commit_gen_o),
       .busy_o            (busy_o),
       .empty_o           (empty_o),
       .full_o            (),
@@ -161,12 +244,14 @@ module sxrv_cvxif_shim #(
   assign cvxif_resp_o.issue_resp.writeback    = 1'b1;   // accepted ops may write rd
   assign cvxif_resp_o.issue_resp.register_read = '1;   // rs1/rs2 always read
   assign cvxif_resp_o.register_ready          = issue_ready;
-  assign cvxif_resp_o.result_valid            = result_valid;
+  // The acknowledgement wins the port: it belongs to an instruction that was accepted, and the
+  // sequencer's own result cannot be pending at the same time because issue_ready is gated on it.
+  assign cvxif_resp_o.result_valid            = ack_valid_q | result_valid;
   assign cvxif_resp_o.result.hartid           = cvxif_req_i.issue_req.hartid;
-  assign cvxif_resp_o.result.id               = result_id;
-  assign cvxif_resp_o.result.data             = result_data;
-  assign cvxif_resp_o.result.rd               = result_rd;
-  assign cvxif_resp_o.result.we               = {result_we};
+  assign cvxif_resp_o.result.id               = ack_valid_q ? ack_id_q : result_id;
+  assign cvxif_resp_o.result.data             = ack_valid_q ? 64'h0    : result_data;
+  assign cvxif_resp_o.result.rd               = ack_valid_q ? 5'h0     : result_rd;
+  assign cvxif_resp_o.result.we               = ack_valid_q ? 1'b0     : result_we;
 
 endmodule
 

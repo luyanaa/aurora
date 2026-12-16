@@ -1,0 +1,11 @@
+// SX-RV SoC target manifest.
+//
+// The core-only manifest, unchanged: everything a CV-X-IF build of the core needs is already in
+// it, and the target directory exists only to hand ${TARGET_CFG} a rtl_cfg_pkg.sv with
+// CvxifEn = 1. Kept as a file rather than as a command-line -f so that `TARGET_CFG=sxrv_c64a6`
+// plus `-f ${CVA6_REPO_DIR}/config/target/sxrv_c64a6/Flist.cva6` is enough, which is the same
+// contract every upstream target honours.
+//
+// The trailing newline is load-bearing: a filelist whose last line has no line ending loses
+// that line, and the loss is silent.
+-F ${CVA6_REPO_DIR}/core/Flist.cva6

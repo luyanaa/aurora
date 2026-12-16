@@ -99,11 +99,26 @@
 #   transactions are distinguishable and the sequencer can hold sixteen. Fixing that means
 #   widening TRANS_ID_BITS in the target configuration or narrowing ID_W, and it is
 #   recorded as a P1 item rather than papered over in this hunk.
+#
+# Amendments since the first version of this patch
+# ------------------------------------------------
+# Two port-level defects found while writing the SoC testbench (verif/tb_sxrv_soc.sv), both
+# invisible to tb_sxrv_shim.sv because that testbench instantiates the shim directly and never
+# sees the cva6 port list:
+#
+# 1. sxrv_vl_i and sxrv_vtype_i were declared one bit wide. They are the architectural (vl,
+#    vtype) pair the sequencer captures with every instruction, so a one-bit port silently
+#    truncated them: every vector operation would have dispatched with vl = vl & 1 and vtype =
+#    vtype & 1. Both are 64 bits, which is the width the shim's own ports have had all along.
+# 2. The store-commit grant was not exported. sxrv_core drives the memory units'
+#    st_commit_* from the sequencer, and the sequencer lives in the shim in a CVA6 build, so
+#    without these three ports the units have no grant to latch and a vector store can never be
+#    released - a hang, not a wrong answer. sxrv_st_commit_valid_o/idx_o/gen_o are the
+#    sequencer's existing outputs, passed through unchanged.
 diff --git a/core/cva6.sv b/core/cva6.sv
-index e96e29e..600421f 100644
 --- a/core/cva6.sv
 +++ b/core/cva6.sv
-@@ -74,6 +74,44 @@ module cva6
+@@ -74,6 +74,48 @@
      output cvxif_req_t cvxif_req_o,
      // CVXIF response - SUBSYSTEM
      input cvxif_resp_t cvxif_resp_i,
@@ -120,8 +135,8 @@ index e96e29e..600421f 100644
 +    // verbatim, and both are idle when the define is set.
 +    // ---------------------------------------------------------------------------------
 +    // committed vector state, captured with every accepted instruction
-+    input  logic                                    sxrv_vl_i,
-+    input  logic                                    sxrv_vtype_i,
++    input  logic [63:0]                             sxrv_vl_i,
++    input  logic [63:0]                             sxrv_vtype_i,
 +    input  logic                                    sxrv_vl_valid_i,
 +    // trap / mispredict / fence.i
 +    input  logic                                    sxrv_flush_i,
@@ -133,6 +148,10 @@ index e96e29e..600421f 100644
 +    output logic [sxrv_pkg::DISP_PORTS-1:0]         sxrv_disp_valid_o,
 +    output sxrv_pkg::disp_req_t                     sxrv_disp_req_o [sxrv_pkg::DISP_PORTS],
 +    output logic [sxrv_pkg::DISP_PORTS-1:0]         sxrv_disp_fire_o,
++    // store commit: the only architectural side effect a rollback cannot undo
++    output logic                                    sxrv_st_commit_valid_o,
++    output logic [3:0]                              sxrv_st_commit_idx_o,
++    output logic [3:0]                              sxrv_st_commit_gen_o,
 +    // precise fault, consumed by the B3 commit gate in Phase 2
 +    output logic                                    sxrv_fault_valid_o,
 +    output logic [sxrv_pkg::ID_W-1:0]                sxrv_fault_id_o,
@@ -148,7 +167,7 @@ index e96e29e..600421f 100644
      // noc request, can be AXI or OpenPiton - SUBSYSTEM
      output noc_req_t noc_req_o,
      // noc response, can be AXI or OpenPiton - SUBSYSTEM
-@@ -246,6 +284,121 @@ module cva6
+@@ -246,6 +288,125 @@
    // Pipeline
    // -------------------
  
@@ -252,6 +271,10 @@ index e96e29e..600421f 100644
 +      .done_valid_i   (sxrv_done_valid_i),
 +      .done_i         (sxrv_done_i),
 +      .dma_done_i     (sxrv_dma_done_i),
++      // store commit, out to the memory units in the SoC
++      .st_commit_valid_o(sxrv_st_commit_valid_o),
++      .st_commit_idx_o(sxrv_st_commit_idx_o),
++      .st_commit_gen_o(sxrv_st_commit_gen_o),
 +      // precise fault, for the B3 commit gate (Phase 2)
 +      .fault_valid_o  (sxrv_fault_valid_o),
 +      .fault_id_o     (sxrv_fault_id_o),
@@ -270,7 +293,7 @@ index e96e29e..600421f 100644
    cva6_pipeline #(
        // CVA6 config
        .CVA6Cfg                   (CVA6Cfg),
-@@ -293,7 +446,14 @@ module cva6
+@@ -293,7 +454,14 @@
        .debug_req_i(debug_req_i),
        .rvfi_probes_o(rvfi_probes_o),
        .cvxif_req_o(cvxif_req_o),

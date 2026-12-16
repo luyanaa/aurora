@@ -7,11 +7,20 @@
 #
 # Apply with `git apply -p1` from the root of the CVA6 tree, before 0002 and 0003.
 #
+#
+# Amendment: the memory marker moved out of use_pc
+# -----------------------------------------------
+# sxrv_seq_mem() used to ride to the commit stage in use_pc. That bit is not free:
+# issue_read_operands replaces operand A with the instruction's own address when
+# use_pc is set, so every vector load and store handed the coprocessor a PC where rs1
+# belongs. The first SoC run (make soc-sim) dispatched a vle64 with
+# rs1 = 0x8000_00a0 instead of 0x8000_2000 and stopped in the HBLSU's alignment
+# assertion. The marker now travels in ex.tval, which no other path reads while
+# ex.valid is clear, so the operand A of an SX-RV operation is its rs1 again.
 diff --git a/core/id_stage.sv b/core/id_stage.sv
-index 5ee4ccd..84432a0 100644
 --- a/core/id_stage.sv
 +++ b/core/id_stage.sv
-@@ -128,6 +128,57 @@ module id_stage #(
+@@ -128,6 +128,57 @@
  
    logic              [CVA6Cfg.NrIssuePorts-1:0]       is_control_flow_instr;
    scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0]       decoded_instruction;
@@ -69,7 +78,7 @@ index 5ee4ccd..84432a0 100644
    scoreboard_entry_t [CVA6Cfg.NrIssuePorts-1:0]       decoder_instruction;
    logic              [CVA6Cfg.NrIssuePorts-1:0]       decoded_instruction_valid;
    logic              [CVA6Cfg.NrIssuePorts-1:0][31:0] orig_instr;
-@@ -405,6 +456,26 @@ module id_stage #(
+@@ -405,6 +456,31 @@
      always_comb begin
        decoded_instruction[i] = decoder_instruction[i];
        decoded_instruction[i].fragsize_m1 = fetch_entry_i[i].fragsize_m1;
@@ -85,12 +94,17 @@ index 5ee4ccd..84432a0 100644
 +        decoded_instruction[i].rs2      = instruction_deco[i][24:20];
 +        decoded_instruction[i].use_imm  = 1'b0;
 +        // x0 means "writes no scalar register", the same convention the
-+        // scoreboard uses for a transaction that does not write back; the
-+        // commit stage releases the slot on it. use_pc is the memory marker.
++        // scoreboard uses for a transaction that does not write back.
 +        decoded_instruction[i].rd = sxrv_scalar_dest(
 +            instruction_deco[i]
 +        ) ? instruction_deco[i][11:7] : 5'b0;
-+        decoded_instruction[i].use_pc = sxrv_seq_mem(instruction_deco[i]);
++        // The memory marker rides in ex.tval and NOT in use_pc. use_pc replaces
++        // operand A with the instruction's own address in issue_read_operands,
++        // so a marker there hands the coprocessor the PC where the base address
++        // belongs - the first SoC run dispatched a vle64 with rs1 = the PC of an
++        // unrelated instruction. ex.tval is read only when ex.valid is set, and
++        // ex.valid is cleared just above, so nothing else consumes this bit.
++        decoded_instruction[i].ex.tval = sxrv_seq_mem(instruction_deco[i]) ? 'd1 : 'd0;
 +      end
 +`endif
      end

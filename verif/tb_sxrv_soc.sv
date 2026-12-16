@@ -1,0 +1,609 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// SoC testbench: CVA6 and the SX-RV vector backend on one memory.
+//
+//   [ cva6 (RV64GC, CV-X-IF, patched) ] ──AXI4 64b port 0──┐
+//          │ sxrv_disp_* / sxrv_done_* / sxrv_st_commit_*   │
+//   [ sxrv_backend: lanes, VRF, HBLSU/HOLSU, AXI4 port 1 ] ──┴──▶ [ sxrv_soc_mem ]
+//
+// What is real here and what is not
+// ---------------------------------
+// Real: the scalar core is the pinned CVA6 with the four overlay patches applied (the same tree
+// `scripts/apply_overlay.py` produces), configured by soc/sxrv_c64a6 - RV64GC with CvxifEn = 1,
+// HPDcache I$/D$, Sv39, PMP, and a 64-bit AXI4 port. The sequencer is the one inside
+// core/cva6.sv, instantiated by the shim, so the instruction path is the production one: CVA6
+// decodes, issues on CV-X-IF, the shim accepts, the queue renames, the two dispatch ports pick,
+// and the units write back - all of it RTL that `make check` already exercises module by module.
+// The backend is sxrv_backend, the same module sxrv_core composes.
+//
+// Not real, and stated rather than implied:
+//   * No coherency. The D$ is write-back; the vector backend has no path into it. A scalar store
+//     followed by a vector load of the same line reads stale bytes. The check program is written
+//     so that it does not depend on that direction (vector stores, then scalar loads of addresses
+//     the scalar core has never touched), and reports/15 section 15.38 records the limitation.
+//   * sxrv_flush_i is tied low. The architectural flush of the vector state belongs to the
+//     commit-stage gate (B3, Phase 2); a branch mispredict therefore does not empty the VIQ yet,
+//     which is sound only because the first program has no branch between a vector issue and its
+//     retirement.
+//   * frm is tied to RNE and the vector FFLAGS are not routed to the scalar `fflags` CSR.
+//   * vstart is not modelled (it reads zero), so a trap cannot restart a vector operation
+//     mid-way.
+//
+// How a program is loaded and how it stops
+// ----------------------------------------
+// The hex file is one 64-bit word per line and is written into the memory through its back-door
+// port before reset is released. The program signals the end by storing DONE_MAGIC at DONE_ADDR;
+// the testbench polls that address, and a missing magic word after MAX_CYCLES is a failure with
+// the core's state printed, not a hang.
+//
+// Run: ./sim_soc +prog=<hex> [ +max_cycles=<n> ]   (see `make soc-sim`)
+
+`include "axi_types.svh"
+`include "rvfi_types.svh"
+`include "cvxif_types.svh"
+
+module tb_sxrv_soc;
+
+  localparam config_pkg::cva6_cfg_t CVA6Cfg = build_config_pkg::build_config(
+      cva6_config_pkg::cva6_cfg
+  );
+
+  // ---------------------------------------------------------------------------
+  // CVA6's packed types, derived exactly as core/cva6.sv derives them
+  // ---------------------------------------------------------------------------
+  localparam type axi_ar_chan_t = `AXI_AR_CHAN_T(CVA6Cfg);
+  localparam type axi_aw_chan_t = `AXI_AW_CHAN_T(CVA6Cfg);
+  localparam type axi_w_chan_t  = `AXI_W_CHAN_T(CVA6Cfg);
+  localparam type axi_b_chan_t  = `AXI_B_CHAN_T(CVA6Cfg);
+  localparam type axi_r_chan_t  = `AXI_R_CHAN_T(CVA6Cfg);
+
+  localparam type noc_req_t  = `AXI_REQ_T(CVA6Cfg);
+  localparam type noc_resp_t = `AXI_RSP_T(CVA6Cfg);
+
+  localparam type rvfi_probes_instr_t = `RVFI_PROBES_INSTR_T(CVA6Cfg);
+  localparam type rvfi_probes_csr_t   = `RVFI_PROBES_CSR_T(CVA6Cfg);
+  localparam type rvfi_probes_t = struct packed {
+    rvfi_probes_csr_t   csr;
+    rvfi_probes_instr_t instr;
+  };
+
+  localparam type cvxif_req_t = `CVXIF_REQ_T(CVA6Cfg,
+      `X_COMPRESSED_REQ_T(CVA6Cfg, `HARTID_T(CVA6Cfg)),
+      `X_ISSUE_REQ_T(CVA6Cfg, `HARTID_T(CVA6Cfg), `ID_T(CVA6Cfg)),
+      `X_REGISTER_T(CVA6Cfg, `HARTID_T(CVA6Cfg), `ID_T(CVA6Cfg), `READREGFLAGS_T(CVA6Cfg)),
+      `X_COMMIT_T(CVA6Cfg, `HARTID_T(CVA6Cfg), `ID_T(CVA6Cfg)));
+  localparam type cvxif_resp_t = `CVXIF_RESP_T(CVA6Cfg,
+      `X_COMPRESSED_RESP_T(CVA6Cfg),
+      `X_ISSUE_RESP_T(CVA6Cfg, `WRITEREGFLAGS_T(CVA6Cfg), `READREGFLAGS_T(CVA6Cfg)),
+      `X_RESULT_T(CVA6Cfg, `HARTID_T(CVA6Cfg), `ID_T(CVA6Cfg), `WRITEREGFLAGS_T(CVA6Cfg)));
+
+  // Where the program lives, where the data goes, and how the program says it is done.
+  localparam logic [63:0] PROG_BASE = 64'h0000_0000_8000_0000;
+  localparam logic [63:0] DATA_ADDR = 64'h0000_0000_8000_2000;
+  localparam logic [63:0] DONE_ADDR = 64'h0000_0000_8000_1000;
+  localparam logic [63:0] DONE_MAGIC = 64'h0000_0000_600D_1EAF;
+  localparam logic [63:0] FAIL_ADDR = 64'h0000_0000_8000_1008;
+  // The two result arrays the vector unit stores: A + B = 3 at DATA_ADDR + 0x800 and
+  // A + 2B = 5 at DATA_ADDR + 0x200, eight elements each, written by vse64 and therefore in
+  // memory with no cache in the way. These are what this testbench checks. A scalar copy of the
+  // same values would be a check of the *cache*, not of the vector unit.
+  localparam logic [63:0] C_ADDR  = 64'h0000_0000_8000_2800;
+  localparam logic [63:0] C2_ADDR = 64'h0000_0000_8000_2200;
+
+  localparam int unsigned LANES    = sxrv_pkg::SIM_LANES;
+  // The scalar port is the core's own width; the vector port is the die's 512 bits, which is what
+  // the HBLSU's beat geometry is written for (see the header of verif/sxrv_soc_mem.sv).
+  localparam int unsigned CORE_ID_W = CVA6Cfg.AxiIdWidth;
+  localparam int unsigned CORE_DW   = CVA6Cfg.AxiDataWidth;
+  localparam int unsigned VEC_ID_W  = 4;
+  localparam int unsigned VEC_DW    = 512;
+
+  // ---------------------------------------------------------------------------
+  // Clock and reset
+  // ---------------------------------------------------------------------------
+  logic clk = 1'b0;
+  logic rst_n = 1'b0;
+
+  always #5 clk = ~clk;   // 100 MHz: the SoC path is about function, not frequency
+
+  // ---------------------------------------------------------------------------
+  // CVA6
+  // ---------------------------------------------------------------------------
+  noc_req_t    core_req;
+  noc_resp_t   core_resp;
+  rvfi_probes_t rvfi;
+  cvxif_req_t  cvxif_req;
+  cvxif_resp_t cvxif_resp;
+
+  // The vector boundary: dispatch, completion, the store-commit grant and the fault channel.
+  logic [sxrv_pkg::DISP_PORTS-1:0] vec_disp_valid, vec_disp_ready, vec_disp_fire;
+  sxrv_pkg::disp_req_t             vec_disp_req [sxrv_pkg::DISP_PORTS];
+  logic [sxrv_pkg::NUM_FU-1:0]     vec_done_valid;
+  sxrv_pkg::done_t                 vec_done [sxrv_pkg::NUM_FU];
+  logic                            vec_st_commit_valid;
+  logic [3:0]                      vec_st_commit_idx, vec_st_commit_gen;
+  logic                            vec_fault_valid;
+  logic [sxrv_pkg::ID_W-1:0]       vec_fault_id;
+  logic [63:0]                     vec_fault_tval;
+  logic                            vec_empty;
+  logic [4:0]                      vec_count;
+  logic [7:0]                      vec_free_pr;
+  logic [31:0]                     vec_perf_accept, vec_perf_dispatch, vec_perf_dual;
+  logic [31:0]                     vec_perf_elem, vec_perf_compute, vec_perf_stall;
+
+  logic vec_flush;
+
+  cva6 #(
+      .CVA6Cfg      (CVA6Cfg),
+      .rvfi_probes_t(rvfi_probes_t),
+      .noc_req_t    (noc_req_t),
+      .noc_resp_t   (noc_resp_t)
+  ) i_core (
+      .clk_i      (clk),
+      .rst_ni     (rst_n),
+      .boot_addr_i(PROG_BASE),
+      .hart_id_i  ('0),
+      .irq_i      ('0),
+      .ipi_i      (1'b0),
+      .time_irq_i (1'b0),
+      .debug_req_i(1'b0),
+      .rvfi_probes_o(rvfi),
+      .cvxif_req_o(cvxif_req),
+      // With SXRV_CVXIF the responder is the shim inside the core, so the port is idle.
+      .cvxif_resp_i(cvxif_resp),
+      .noc_req_o  (core_req),
+      .noc_resp_i (core_resp),
+      .dcls_from_common_i('0),
+      .dcls_to_common_o  (),
+`ifdef SXRV_CVXIF
+      // The committed vector state is the sequencer's own CSR file: vl_valid_low tells the
+      // sequencer to use the values it holds rather than a side band, which is the wiring a
+      // standard RVV binary needs (a vsetvli updates the CSR and nothing else).
+      .sxrv_vl_i        (64'h0),
+      .sxrv_vtype_i     (64'h0),
+      .sxrv_vl_valid_i  (1'b0),
+      .sxrv_flush_i     (vec_flush),
+      .sxrv_disp_ready_i(vec_disp_ready),
+      .sxrv_done_valid_i(vec_done_valid),
+      .sxrv_done_i      (vec_done),
+      .sxrv_dma_done_i  (8'h0),
+      .sxrv_disp_valid_o(vec_disp_valid),
+      .sxrv_disp_req_o  (vec_disp_req),
+      .sxrv_disp_fire_o (vec_disp_fire),
+      .sxrv_st_commit_valid_o(vec_st_commit_valid),
+      .sxrv_st_commit_idx_o  (vec_st_commit_idx),
+      .sxrv_st_commit_gen_o  (vec_st_commit_gen),
+      .sxrv_fault_valid_o(vec_fault_valid),
+      .sxrv_fault_id_o   (vec_fault_id),
+      .sxrv_fault_tval_o (vec_fault_tval),
+      .sxrv_empty_o      (vec_empty),
+      .sxrv_count_o      (vec_count),
+      .sxrv_free_pr_o    (vec_free_pr),
+      .sxrv_perf_accept_o(vec_perf_accept),
+      .sxrv_perf_dispatch_o(vec_perf_dispatch),
+      .sxrv_perf_dual_o  (vec_perf_dual)
+`endif
+  );
+
+  // ---------------------------------------------------------------------------
+  // The vector backend
+  // ---------------------------------------------------------------------------
+  // 64-bit AXI on both masters: the point of this testbench is that one program runs, so both
+  // ports share one memory model and the backend is given the SoC's bus width rather than the
+  // die's 512 bits. The HBLSU is width-parameterised, so this is a configuration and not a
+  // different loader.
+  logic [VEC_ID_W-1:0]   vec_arid, vec_awid, vec_rid, vec_bid;
+  logic [31:0]           vec_araddr, vec_awaddr;
+  logic [7:0]            vec_arlen, vec_awlen;
+  logic [2:0]            vec_arsize, vec_awsize;
+  logic [1:0]            vec_arburst, vec_awburst;
+  logic                  vec_arvalid, vec_awvalid, vec_wvalid, vec_wlast;
+  logic                  vec_rready, vec_bready;
+  logic [VEC_DW-1:0]     vec_wdata;
+  logic [VEC_DW/8-1:0]   vec_wstrb;
+  logic                  vec_arready, vec_awready, vec_wready, vec_rvalid, vec_bvalid;
+  logic [1:0]            vec_rresp, vec_bresp;
+  logic                  vec_rlast;
+
+  sxrv_backend #(
+      .N_LANES   (LANES),
+      .REGS      (sxrv_pkg::VRF_REGS),
+      .ELEMS     (sxrv_pkg::VL_ELEMS / LANES),
+      .AXI_DATA_W(VEC_DW),
+      .AXI_ID_W  (VEC_ID_W)
+  ) i_vec (
+      .clk_i             (clk),
+      .rst_ni            (rst_n),
+      .disp_valid_i      (vec_disp_valid),
+      .disp_ready_o      (vec_disp_ready),
+      .disp_req_i        (vec_disp_req),
+      .done_valid_o      (vec_done_valid),
+      .done_o            (vec_done),
+      .kill_i            (1'b0),
+      .st_commit_valid_i (vec_st_commit_valid),
+      .st_commit_idx_i   (vec_st_commit_idx),
+      .st_commit_gen_i   (vec_st_commit_gen),
+      .axi_arid_o        (vec_arid),
+      .axi_araddr_o      (vec_araddr),
+      .axi_arlen_o       (vec_arlen),
+      .axi_arsize_o      (vec_arsize),
+      .axi_arburst_o     (vec_arburst),
+      .axi_arvalid_o     (vec_arvalid),
+      .axi_arready_i     (vec_arready),
+      .axi_rid_i         (vec_rid),
+      .axi_rdata_i       (vec_rdata),
+      .axi_rresp_i       (vec_rresp),
+      .axi_rlast_i       (vec_rlast),
+      .axi_rvalid_i      (vec_rvalid),
+      .axi_rready_o      (vec_rready),
+      .axi_awid_o        (vec_awid),
+      .axi_awaddr_o      (vec_awaddr),
+      .axi_awlen_o       (vec_awlen),
+      .axi_awsize_o      (vec_awsize),
+      .axi_awburst_o     (vec_awburst),
+      .axi_awvalid_o     (vec_awvalid),
+      .axi_awready_i     (vec_awready),
+      .axi_wdata_o       (vec_wdata),
+      .axi_wstrb_o       (vec_wstrb),
+      .axi_wlast_o       (vec_wlast),
+      .axi_wvalid_o      (vec_wvalid),
+      .axi_wready_i      (vec_wready),
+      .axi_bid_i         (vec_bid),
+      .axi_bresp_i       (vec_bresp),
+      .axi_bvalid_i      (vec_bvalid),
+      .axi_bready_o      (vec_bready),
+      .frm_i             (3'b000),
+      .perf_elem_o       (vec_perf_elem),
+      .perf_compute_o    (vec_perf_compute),
+      .perf_stall_o      (vec_perf_stall)
+  );
+
+  logic [VEC_DW-1:0] vec_rdata;
+
+  // ---------------------------------------------------------------------------
+  // Memory: both masters, one array
+  // ---------------------------------------------------------------------------
+  logic                pre_we;
+  logic [63:0]         pre_addr, pre_data;
+  logic [63:0]         peek_addr, peek_data;
+
+  sxrv_soc_mem #(
+      .P0_DATA_W(CORE_DW),
+      .P0_ID_W  (CORE_ID_W),
+      .P1_DATA_W(VEC_DW),
+      .P1_ID_W  (VEC_ID_W),
+      .ADDR_W   (64)
+  ) i_mem (
+      .clk_i (clk),
+      .rst_ni(rst_n),
+      // port 0: the scalar core's caches
+      .p0_ar_id    (core_req.ar.id),
+      .p0_ar_addr  (core_req.ar.addr),
+      .p0_ar_len   (core_req.ar.len),
+      .p0_ar_size  (core_req.ar.size),
+      .p0_ar_burst (core_req.ar.burst),
+      .p0_ar_valid (core_req.ar_valid),
+      .p0_ar_ready (core_resp.ar_ready),
+      .p0_r_id     (core_resp.r.id),
+      .p0_r_data   (core_resp.r.data),
+      .p0_r_resp   (core_resp.r.resp),
+      .p0_r_last   (core_resp.r.last),
+      .p0_r_valid  (core_resp.r_valid),
+      .p0_r_ready  (core_req.r_ready),
+      .p0_aw_id    (core_req.aw.id),
+      .p0_aw_addr  (core_req.aw.addr),
+      .p0_aw_len   (core_req.aw.len),
+      .p0_aw_size  (core_req.aw.size),
+      .p0_aw_burst (core_req.aw.burst),
+      .p0_aw_valid (core_req.aw_valid),
+      .p0_aw_ready (core_resp.aw_ready),
+      .p0_w_data   (core_req.w.data),
+      .p0_w_strb   (core_req.w.strb),
+      .p0_w_last   (core_req.w.last),
+      .p0_w_valid  (core_req.w_valid),
+      .p0_w_ready  (core_resp.w_ready),
+      .p0_b_id     (core_resp.b.id),
+      .p0_b_resp   (core_resp.b.resp),
+      .p0_b_valid  (core_resp.b_valid),
+      .p0_b_ready  (core_req.b_ready),
+      // port 1: the vector backend
+      .p1_ar_id    (vec_arid),
+      .p1_ar_addr  (64'(vec_araddr)),
+      .p1_ar_len   (vec_arlen),
+      .p1_ar_size  (vec_arsize),
+      .p1_ar_burst (vec_arburst),
+      .p1_ar_valid (vec_arvalid),
+      .p1_ar_ready (vec_arready),
+      .p1_r_id     (vec_rid),
+      .p1_r_data   (vec_rdata),
+      .p1_r_resp   (vec_rresp),
+      .p1_r_last   (vec_rlast),
+      .p1_r_valid  (vec_rvalid),
+      .p1_r_ready  (vec_rready),
+      .p1_aw_id    (vec_awid),
+      .p1_aw_addr  (64'(vec_awaddr)),
+      .p1_aw_len   (vec_awlen),
+      .p1_aw_size  (vec_awsize),
+      .p1_aw_burst (vec_awburst),
+      .p1_aw_valid (vec_awvalid),
+      .p1_aw_ready (vec_awready),
+      .p1_w_data   (vec_wdata),
+      .p1_w_strb   (vec_wstrb),
+      .p1_w_last   (vec_wlast),
+      .p1_w_valid  (vec_wvalid),
+      .p1_w_ready  (vec_wready),
+      .p1_b_id     (vec_bid),
+      .p1_b_resp   (vec_bresp),
+      .p1_b_valid  (vec_bvalid),
+      .p1_b_ready  (vec_bready),
+      // back door
+      .pre_we_i    (pre_we),
+      .pre_addr_i  (pre_addr),
+      .pre_data_i  (pre_data),
+      .peek_addr_i (peek_addr),
+      .peek_data_o (peek_data)
+  );
+
+  // ---------------------------------------------------------------------------
+  // Counters and bookkeeping
+  // ---------------------------------------------------------------------------
+  int unsigned cycles;
+  int unsigned max_cycles = 200000;
+  int unsigned checks, errors;
+  int unsigned faults_seen;
+  int unsigned disp_events;
+  int unsigned dual_seen;
+  string       prog_hex, data_hex;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      cycles        <= 0;
+      faults_seen   <= 0;
+      disp_events   <= 0;
+      dual_seen     <= 0;
+    end else begin
+      cycles <= cycles + 1;
+      if (vec_fault_valid) begin
+        faults_seen <= faults_seen + 1;
+        $display("[%0d] vector fault: id=%0d tval=%08h", cycles, vec_fault_id, vec_fault_tval);
+      end
+      if (vec_disp_fire[0]) disp_events <= disp_events + 1;
+      if (vec_disp_fire[1]) disp_events <= disp_events + 1;
+      if (&vec_disp_fire) dual_seen <= dual_seen + 1;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Retire and issue trace
+  //
+  // A hang in an integrated core is not diagnosable from the outside unless the testbench can say
+  // which instruction retired last and which one did not. The core's RVFI probe bus in this CVA6
+  // version carries pipeline pointers rather than a retire record, so the trace reads the commit
+  // stage and the CV-X-IF boundary directly. Read-only hierarchical access, the same mechanism the
+  // unit testbenches use; it is diagnosis, not a check.
+  // ---------------------------------------------------------------------------
+  bit               trace_en;
+  logic [63:0]      dbg_pc;
+  logic             dbg_valid, dbg_ack, dbg_fu, dbg_ex;
+  logic [3:0]       dbg_fu_e;
+  logic [4:0]       dbg_rd;
+  logic [63:0]      dbg_result;
+  logic [63:0]      last_retire_pc;
+  int unsigned      retire_count;
+  int unsigned      stall_cycles;
+  int unsigned      same_pc_count;
+  int unsigned      commit_invalid_acks;
+
+  assign dbg_pc     = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[0].pc;
+  assign dbg_valid  = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[0].valid;
+  assign dbg_ack    = i_core.i_cva6_pipeline.commit_stage_i.commit_ack_o[0];
+  assign dbg_fu_e   = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[0].fu;
+  assign dbg_rd     = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[0].rd;
+  assign dbg_result = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[0].result;
+  assign dbg_ex     = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[0].ex.valid;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      retire_count        <= 0;
+      last_retire_pc      <= '0;
+      stall_cycles        <= 0;
+      same_pc_count       <= 0;
+      commit_invalid_acks <= 0;
+    end else begin
+      if (dbg_ack) begin
+        retire_count   <= retire_count + 1;
+        last_retire_pc <= dbg_pc;
+        stall_cycles   <= 0;
+        same_pc_count  <= (dbg_pc == last_retire_pc) ? same_pc_count + 1 : 0;
+        if (!dbg_valid) commit_invalid_acks <= commit_invalid_acks + 1;
+        if (trace_en)
+          $display("[%0d] commit pc=%016h valid=%0b fu=%0d rd=%0d result=%016h ex=%0b",
+                   cycles, dbg_pc, dbg_valid, dbg_fu_e, dbg_rd, dbg_result, dbg_ex);
+      end else begin
+        stall_cycles <= stall_cycles + 1;
+        if (stall_cycles == 1500 && trace_en)
+          $display("[%0d] no commit for 1500 cycles; head pc=%016h valid=%0b fu=%0d rd=%0d",
+                   cycles, dbg_pc, dbg_valid, dbg_fu_e, dbg_rd);
+      end
+    end
+  end
+
+  // Dispatches: which unit, which operation, which operands. The first thing to look at when a
+  // vector operation hangs, because it separates "the queue never dispatched" from "the unit
+  // never finished".
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (rst_n && trace_en) begin
+      for (int unsigned p = 0; p < sxrv_pkg::DISP_PORTS; p++) begin
+        if (vec_disp_fire[p])
+          $display("[%0d] dispatch port%0d fu=%0d op=%0d instr=%08h rs1=%016h dst=%0d src1=%0d src2=%0d acc=%0d",
+                   cycles, p, vec_disp_req[p].fu, vec_disp_req[p].op, vec_disp_req[p].instr,
+                   vec_disp_req[p].rs1, vec_disp_req[p].pr_dst, vec_disp_req[p].pr_src1,
+                   vec_disp_req[p].pr_src2, vec_disp_req[p].pr_acc);
+      end
+    end
+  end
+
+  // Completions: which unit finished which slot, and whether it faulted. Together with the
+  // dispatch lines this separates "never dispatched" from "dispatched and never finished".
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (rst_n && trace_en) begin
+      for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
+        if (vec_done_valid[f])
+          $display("[%0d] done fu=%0d idx=%0d gen=%0d fault=%0b data=%016h", cycles, f,
+                   vec_done[f].idx, vec_done[f].gen, vec_done[f].fault, vec_done[f].data);
+      end
+    end
+  end
+
+  // The CV-X-IF boundary: what the core offers and what the sequencer accepts.
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (rst_n && trace_en) begin
+      if (i_core.i_sxrv_cvxif_shim.issue_valid && i_core.i_sxrv_cvxif_shim.issue_accept)
+        $display("[%0d] cvxif accept instr=%08h id=%0d", cycles,
+                 i_core.i_sxrv_cvxif_shim.issue_instr, i_core.i_sxrv_cvxif_shim.issue_id);
+      if (i_core.i_sxrv_cvxif_shim.result_valid && i_core.i_sxrv_cvxif_shim.result_ready)
+        $display("[%0d] cvxif result  id=%0d rd=%0d we=%0b data=%016h", cycles,
+                 i_core.i_sxrv_cvxif_shim.result_id, i_core.i_sxrv_cvxif_shim.result_rd,
+                 i_core.i_sxrv_cvxif_shim.result_we, i_core.i_sxrv_cvxif_shim.result_data);
+    end
+  end
+
+  task automatic chk(input string what, input bit ok);
+    checks++;
+    if (!ok) begin
+      errors++;
+      $display("  FAIL %s", what);
+    end
+  endtask
+
+  // An image: 64-bit words, one per line, written through the memory's back door. Trailing zero
+  // words are trimmed (a file ends where its last non-zero word is), but zero words *inside* the
+  // image are written like any other: a data image with a gap is the normal case, not an error.
+  task automatic preload(input string path, input logic [63:0] base);
+    logic [63:0] image [0:8191];
+    int unsigned last;
+    for (int unsigned i = 0; i < 8192; i++) image[i] = '0;
+    $readmemh(path, image);
+    last = 0;
+    for (int unsigned i = 0; i < 8192; i++) if (image[i] != 64'h0) last = i;
+    // 8192 words is 64 KiB: far more than the images here, and a program that does not fit is a
+    // mistake worth catching at load time rather than as a mysterious truncation.
+    chk($sformatf("%s is not empty", path), last > 0 || image[0] != 64'h0);
+    for (int unsigned i = 0; i <= last; i++) begin
+      @(negedge clk);
+      pre_we   = 1'b1;
+      pre_addr = base + 64'(i) * 64'd8;
+      pre_data = image[i];
+    end
+    @(negedge clk);
+    pre_we = 1'b0;
+    $display("preloaded %0d words (%0d bytes) at %016h from %s", last + 1, (last + 1) * 8, base, path);
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Run
+  // ---------------------------------------------------------------------------
+  initial begin
+    checks = 0;
+    errors = 0;
+    pre_we = 1'b0;
+    pre_addr = '0;
+    pre_data = '0;
+    peek_addr = '0;
+    vec_flush = 1'b0;
+
+    if (!$value$plusargs("prog=%s", prog_hex)) prog_hex = "verif/toolchain/golden/soc_smoke.hex";
+    if (!$value$plusargs("data=%s", data_hex)) data_hex = "verif/toolchain/golden/soc_smoke_data.hex";
+    void'($value$plusargs("max_cycles=%d", max_cycles));
+    trace_en = $test$plusargs("trace");
+
+    // Reset, preload, then release. Both images go in while the core is held in reset, so that no
+    // fetch can race them and see a half-written program.
+    rst_n = 1'b0;
+    repeat (8) @(negedge clk);
+    preload(prog_hex, PROG_BASE);
+    preload(data_hex, DATA_ADDR);
+    repeat (4) @(negedge clk);
+    rst_n = 1'b1;
+
+    // Wait for the vector result array. The counter, not the clock, bounds the run: a Verilator
+    // model with a stalled pipeline has no "wall clock" to time out against.
+    for (int unsigned i = 0; i < max_cycles; i++) begin
+      peek_addr = C_ADDR;
+      @(negedge clk);
+      if (peek_data == 64'd3) break;
+    end
+
+    // Then let the program reach its own trap (the trailing `j .`) and the queue drain. A
+    // program that is still committing instructions is not finished, and checking the array
+    // before it stops would race the last store.
+    for (int unsigned i = 0; i < 4000; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+
+    // A dump of the two result regions before the checks, so that a failure names the bytes
+    // instead of only the expectation.
+    for (int unsigned e = 0; e < 8; e++) begin
+      peek_addr = C_ADDR + 64'(e) * 64'd8;
+      #1;
+      $display("  memory C [%0d] = %016h", e, peek_data);
+    end
+    for (int unsigned e = 0; e < 8; e++) begin
+      peek_addr = C2_ADDR + 64'(e) * 64'd8;
+      #1;
+      $display("  memory C2[%0d] = %016h", e, peek_data);
+    end
+
+    // The architectural result: eight elements of 1 + 2 = 3, then eight of 1 + 2 + 2 = 5.
+    for (int unsigned e = 0; e < 8; e++) begin
+      peek_addr = C_ADDR + 64'(e) * 64'd8;
+      #1;
+      chk($sformatf("C[%0d] = 3 as stored by vse64", e), peek_data == 64'd3);
+      peek_addr = C2_ADDR + 64'(e) * 64'd8;
+      #1;
+      chk($sformatf("C2[%0d] = 5 as stored by vse64", e), peek_data == 64'd5);
+    end
+
+    // The queue is empty and the program stopped: two independent statements that the vector
+    // side finished rather than that the testbench gave up.
+    chk("the vector queue is empty", vec_empty && (vec_count == 5'd0));
+    // The program's own trap is a one-instruction loop, so "it is done" is "the same PC has
+    // retired fifty times in a row", not "nothing retired for a while" - the loop commits.
+    chk("the program reached its trap loop", same_pc_count > 50);
+
+    // The software's own verdict, if the write-back cache lets it through. It is not required:
+    // the array above is the evidence, and this is the courtesy.
+    peek_addr = DONE_ADDR;
+    #1;
+    if (peek_data != DONE_MAGIC)
+      $display("note: the done flag is still in the data cache (expected with a write-back D$)");
+    peek_addr = FAIL_ADDR;
+    #1;
+    if (peek_data != 64'h0) begin
+      errors++;
+      $display("  FAIL the program reported a failure code %016h", peek_data);
+    end
+
+    $display("");
+    $display("cycles=%0d accepts=%0d dispatches=%0d dual=%0d faults=%0d",
+             cycles, vec_perf_accept, disp_events, dual_seen, faults_seen);
+    $display("viq_count=%0d free_pr=%0d empty=%0d vector_elems=%0d stall=%0d",
+             vec_count, vec_free_pr, vec_empty, vec_perf_elem, vec_perf_stall);
+    $display("commits=%0d last_pc=%016h invalid_acks=%0d", retire_count, last_retire_pc,
+             commit_invalid_acks);
+    $display("checks=%0d errors=%0d", checks, errors);
+    if (errors != 0) $fatal(1, "tb_sxrv_soc: %0d error(s)", errors);
+    $display("PASS tb_sxrv_soc");
+    $finish;
+  end
+
+  // A guard so that a run which dies before the poll loop still says something useful.
+  initial begin
+    #(1ms);
+    $display("TIMEOUT after %0t: cycles=%0d pc-state unavailable", $time, cycles);
+    $fatal(1, "tb_sxrv_soc: simulation timeout");
+  end
+
+endmodule

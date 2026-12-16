@@ -1,0 +1,16 @@
+// Waivers for the SX-RV SoC elaboration.
+//
+`verilator_config
+
+// cva6_top is upstream's SoC wrapper. It is in the core manifest, so it is compiled, but it
+// instantiates `cva6` without the SX-RV ports - those exist only under SXRV_CVXIF, and our SoC
+// instantiates `cva6` directly. The dangling vector ports are therefore expected here, and
+// pin-missing stays fatal everywhere else, including in the testbench.
+lint_off -rule PINMISSING -file "*/core/cva6_top.sv"
+
+// cvfpu: verified floating-point RTL that upstream waives wholesale for Verilator (see the
+// flag list in CVA6's own regression runner). Waived per file rather than globally so that our
+// RTL keeps the checks.
+lint_off -rule BLKANDNBLK -file "*/core/cvfpu/*"
+lint_off -rule UNOPTFLAT  -file "*/core/cvfpu/*"
+lint_off -rule ASSIGNDLY  -file "*/core/cvfpu/*"

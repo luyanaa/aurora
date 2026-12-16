@@ -57,8 +57,9 @@ Three observations drive every decision in the design documents.
 | `rtl/sxrv/` | The SX-RV hardware. Integration: rename file, 16-entry issue queue, sequencer, dispatcher, shared L2 TLB, store gate, frontend hooks. Execution (Phase 1): banked vector register file, lane with integer ALU and the cvfpu FP64 / packed-FP32 FMA, vector function unit, unit-stride HBLSU and indexed HOLSU sharing one 512-bit AXI4 master, latency-injectable RAM model, and the core that routes dispatch ports to units. `sxrv_config.svh` is generated. |
 | `rtl/area/` | Area budget, split into a fixed *integration* cost (checked against the 520 kGE planning figure) and a per-lane *execution* cost (checked against a 1 000 kGE ceiling at the default lane count). The CVA6 delta is checked against the 1.05 MGE red line. |
 | `overlay/` | The CVA6 side: the CV-X-IF shim and the machine-checked integration anchors. Nothing here edits `deps/cva6`. |
-| `verif/` | Ten directed testbenches (sequencer, peripherals, lane, mask unit, HBLSU, HBLSU address-channel stalls, HOLSU, core, CV-X-IF shim, VRF geometry) plus a function-unit stub and the differential driver; `make sim` runs 612 checks, `make sim-geo` adds 6 at three element widths (1 792 element comparisons), `make sim-diff` adds 17 against Spike's golden arrays (SEW 64 and SEW 32), `make sim-shim` runs 59 more against CVA6's own CV-X-IF typedefs, and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA, including a second `sxrv_fp_fma` instance with `PIPE_REGS = 2` that checks the admission credit under a 40-cycle burst. |
-| `scripts/` | `check_area.py`, `check_anchors.py`, `apply_overlay.py`. |
+| `verif/` | Eleven directed testbenches (sequencer, peripherals, lane, mask unit, HBLSU, HBLSU address-channel stalls, HOLSU, core, CV-X-IF shim, VRF geometry, and the SoC) plus a function-unit stub, a two-master AXI memory model and the differential driver; `make sim` runs 612 checks, `make sim-geo` adds 6 at three element widths (1 792 element comparisons), `make sim-diff` adds 17 against Spike's golden arrays (SEW 64 and SEW 32), `make sim-shim` runs 59 more against CVA6's own CV-X-IF typedefs, `make soc-sim` runs a toolchain-built RV64GCV program on the patched CVA6 with the vector backend attached (20 checks, see [`reports/15`](reports/15-correctness-audit-and-m0.md) §15.38), and `make sim-fpu` re-runs three testbenches against the real cvfpu FMA, including a second `sxrv_fp_fma` instance with `PIPE_REGS = 2` that checks the admission credit under a 40-cycle burst. |
+| `soc/` | The SoC target: `sxrv_c64a6`, an RV64GC AXI4 profile with `CvxifEn = 1` (`config/target/` is where CVA6's own filelist looks for a target), the target's Verilator waivers, and nothing else. Installed into the CVA6 tree by `scripts/install_soc_target.py`. |
+| `scripts/` | `check_area.py`, `check_anchors.py`, `apply_overlay.py`, `check_drivers.py`, `install_soc_target.py`, `build_soc_prog.sh`, the Spike golden runners. |
 | `ppa/` | Measured area, timing and FPGA fit: two container images (IIC-OSIC-TOOLS, OpenXC7), the ASIC/FPGA/core flows, and the committed results. See [`ppa/README.md`](ppa/README.md). |
 | `regression/` | Runs against the *dependencies*: the pinned CVA6 commit, the open toolchains, the PDKs. Nine stages from `env` to `sim-run`, results in `regression/results/`. See [`regression/README.md`](regression/README.md) and [`reports/12`](reports/12-cva6-regression.md). |
 | `generator/` | The analyzer and config generator: vendored quantitative model (`engine/`), `DesignPoint`, six studies, emitters, drift check. See [`generator/README.md`](generator/README.md). |
@@ -124,7 +125,11 @@ all six CVA6 integration anchors still exist exactly once and that all four over
 still apply to the pinned commit. `make sim-fpu` repeats the FP macro-cell, lane and core
 testbenches against the correctly rounded cvfpu FMA, and `make sim-shim` compiles the shim with
 CVA6's real packed CV-X-IF typedefs and runs 59 checks through the sequencer; both need
-`make deps-fpu` once, because cvfpu is a submodule of the CVA6 submodule.
+`make deps-fpu` once, because cvfpu is a submodule of the CVA6 submodule. `make soc-sim` is the
+other kind of test: it needs the prepared CVA6 tree (`make regress-cva6-prepare`), builds the whole
+SoC with Verilator for about five minutes, and runs one program on it. That program is the milestone -
+CVA6 fetches, decodes and issues standard RVV, the sequencer inside it renames and dispatches, the
+lanes and the HBLSU execute, and the testbench checks the result arrays the vector unit stored.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay
@@ -147,7 +152,7 @@ attaches, and `scripts/check_anchors.py` fails when a submodule bump moves one.
 | Phase | Content | Exit criterion |
 | --- | --- | --- |
 | P0 | Spike functional model + custom opcode plugin | Semantics frozen, RVV compliance green |
-| P1 | CVA6 + 4-lane VLEN=1024 unit, Verilator then FPGA — **RTL main line closed** (`make sim` 146/146), CVA6 overlay patches pending elaboration | 250 MHz; STREAM, DAXPY, FFT correct; ≥ 1.5 GF |
+| P1 | CVA6 + 4-lane VLEN=1024 unit, Verilator then FPGA — **RTL main line closed**; the CVA6 overlay elaborates *and runs*: `make soc-sim` executes a toolchain-built RV64GCV program end to end (reports/15 §15.38) | 250 MHz; STREAM, DAXPY, FFT correct; ≥ 1.5 GF |
 | P2 | Masks, compress/expand, gather/scatter, recurrence, bit reversal; SPM + DDR; LLVM intrinsics | All 14 Livermore kernels run |
 | P3 | 16–32 lane 16 nm implementation; CP/AP SoC | PPA report; f_s ≤ 3% |
 | P4 | 4-core cluster and CXL card form factor | HPL/HPCG perf-per-watt benchmark |

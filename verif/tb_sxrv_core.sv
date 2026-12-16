@@ -582,10 +582,10 @@ module tb_sxrv_core;
   always_ff @(posedge clk) begin
     if (rst_n && verbose_issue) begin
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
-        if (dut.unit_valid[f] && dut.unit_ready[f])
+        if (dut.i_backend.unit_valid[f] && dut.i_backend.unit_ready[f])
           $display("  dispatch fu=%0d op=%0d instr=%h dst=%0d src1=%0d src2=%0d acc=%0d",
-                   f, dut.unit_req[f].op, dut.unit_req[f].instr, dut.unit_req[f].pr_dst,
-                   dut.unit_req[f].pr_src1, dut.unit_req[f].pr_src2, dut.unit_req[f].pr_acc);
+                   f, dut.i_backend.unit_req[f].op, dut.i_backend.unit_req[f].instr, dut.i_backend.unit_req[f].pr_dst,
+                   dut.i_backend.unit_req[f].pr_src1, dut.i_backend.unit_req[f].pr_src2, dut.i_backend.unit_req[f].pr_acc);
       end
     end
   end
@@ -970,7 +970,7 @@ module tb_sxrv_core;
     wait_idle(20000);
     check("T5b a fault raises the kill the units see", kill_cycles > kills0);
     check("T5b the fault still retires with its own id", last_fault_id == 8'd31);
-    check("T5b the unit is idle after the fault recovery", !dut.i_vfu.busy_o);
+    check("T5b the unit is idle after the fault recovery", !dut.i_backend.i_vfu.busy_o);
 
     // ------------------------------------------------- T5c a redirect mid-sweep
     // Start a full-register add, wait until the vector unit is busy, then redirect. A unit wired to
@@ -981,7 +981,7 @@ module tb_sxrv_core;
     busy_at_kill = 1'b0;
     for (int unsigned n = 0; n < 200; n = n + 1) begin
       @(negedge clk);
-      if (dut.i_vfu.busy_o) begin busy_at_kill = 1'b1; break; end
+      if (dut.i_backend.i_vfu.busy_o) begin busy_at_kill = 1'b1; break; end
     end
     kills0 = kill_cycles;
     tb_flush = 1'b1;
@@ -990,7 +990,7 @@ module tb_sxrv_core;
     check("T5c the operation was really in flight when the redirect landed", busy_at_kill);
     check("T5c the redirect raised the kill", kill_cycles > kills0);
     for (int unsigned n = 0; n < 8; n = n + 1) @(negedge clk);
-    check("T5c the vector unit is idle eight cycles after the redirect", !dut.i_vfu.busy_o);
+    check("T5c the vector unit is idle eight cycles after the redirect", !dut.i_backend.i_vfu.busy_o);
     check("T5c no result came out of a redirected operation", !r_valid);
     wait_idle(200);
     check("T5c the sequencer is empty after the redirect", empty && (free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS)));

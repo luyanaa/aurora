@@ -368,6 +368,8 @@ module tb_sxrv_shim;
   logic [7:0]     fault_seen_id;
   logic [63:0]    fault_seen_tval;
   logic           result_seen;
+  logic           ack_we_seen;      // we of the last result, whatever its source
+  logic [4:0]     ack_rd_seen;      // rd of the last result
   logic [IDW-1:0] result_seen_id;
   logic [4:0]     result_seen_rd;
   logic           result_seen_we;
@@ -385,6 +387,8 @@ module tb_sxrv_shim;
       fault_seen_id    <= '0;
       fault_seen_tval  <= '0;
       result_seen      <= 1'b0;
+      ack_we_seen      <= 1'b0;
+      ack_rd_seen      <= '0;
       result_seen_id   <= '0;
       result_seen_rd   <= '0;
       result_seen_we   <= 1'b0;
@@ -394,6 +398,8 @@ module tb_sxrv_shim;
       if (resp.result_valid && req.result_ready) begin
         results          <= results + 1;
         result_seen      <= 1'b1;
+        ack_we_seen      <= resp.result.we[0];
+        ack_rd_seen      <= resp.result.rd;
         result_seen_id   <= resp.result.id;
         result_seen_rd   <= resp.result.rd;
         result_seen_we   <= resp.result.we[0];
@@ -473,10 +479,17 @@ module tb_sxrv_shim;
       i_rs2   = rs2;
       accepted = 1'b0;
       n        = 0;
+      // Sample in the cycle of the transfer, not after it. The shim answers a non-writing
+      // transaction with an immediate acknowledgement, and holding the acknowledgement is what
+      // makes it refuse the next transfer - so issue_ready is already low in the cycle after a
+      // handshake, and a sampler that waits a whole cycle sees backpressure instead of the
+      // transfer it just made.
       do begin
-        @(negedge clk);
+        #1;
+        if (!(resp.issue_ready && resp.issue_resp.accept)) @(negedge clk);
         n++;
       end while (!(resp.issue_ready && resp.issue_resp.accept) && n < 50);
+      #1;
       accepted = resp.issue_ready && resp.issue_resp.accept;
       if (n >= 50) $display("  issue id=%0d instr=%h: no handshake in 50 cycles", id, instr);
       i_valid = 1'b0;
@@ -495,7 +508,7 @@ module tb_sxrv_shim;
       i_id    = id;
       i_rs1   = '0;
       i_rs2   = '0;
-      @(negedge clk);
+      #1;
       accepted = resp.issue_ready && resp.issue_resp.accept;
       i_valid  = 1'b0;
       @(negedge clk);
@@ -541,7 +554,12 @@ module tb_sxrv_shim;
     k_valid      = 1'b0;
     k_kill       = 1'b0;
     k_id         = '0;
-    r_ready      = 1'b0;
+    // A real core holds result_ready high: it always wants the result. That matters now in a way
+    // it did not before, because every accepted non-writing transaction is acknowledged on the
+    // result channel - a testbench that keeps result_ready low stalls the shim's issue port one
+    // cycle after every accept, and its queue never fills. Tests that need to hold a result set
+    // this low explicitly.
+    r_ready      = 1'b1;
     flush        = 1'b0;
     ready_mask   = '0;
     dma_tag_done = '0;
@@ -630,8 +648,13 @@ module tb_sxrv_shim;
     chk("T2 the register transaction's rs1/rs2 became the dispatch operands",
         disp_cap[0].rs1 === 64'h0000_1000 && disp_cap[0].rs2 === 64'h0000_2000);
     wait_idle(100, idle_ok);
-    chk("T2 a non-writing operation retires without an x-result",
-        idle_ok && result_seen === 1'b0 && results == 0);
+    // The contract this check encodes has changed, and the change is the point of §15.38: a
+    // non-writing transaction is now acknowledged on the result channel with we = 0, because
+    // CVA6's scoreboard marks an entry valid only at writeback and would otherwise hold the ROB
+    // head forever. What is checked is that the acknowledgement carries no value: one result,
+    // the right id, and we = 0 with no register written.
+    chk("T2 a non-writing operation is acknowledged with we = 0",
+        idle_ok && results == 1 && ack_we_seen === 1'b0 && ack_rd_seen === 5'd0);
     chk("T2 the retired operation returned its physical register", free_pr === 8'd32);
 
     // ---------------------------------------------------------------------------------
@@ -724,7 +747,11 @@ module tb_sxrv_shim;
     chk("T6 the monitor saw we and the data through the packed result struct",
         result_seen_we === 1'b1 && result_seen_data === VFU_VALUE[RFW-1:0]);
     chk("T6 the free list is back to 32", free_pr === 8'd32);
-    r_ready = 1'b0;
+    // The result port stays ready for the rest of the run: the acknowledgement of a non-writing
+    // transaction has to be taken before the next one can be accepted, so a testbench that holds
+    // result_ready low here would stall every later issue for a reason that has nothing to do
+    // with what the later test is measuring.
+    r_ready = 1'b1;
 
     // ---------------------------------------------------------------------------------
     // T7: flush_i empties the queue
