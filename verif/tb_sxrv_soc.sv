@@ -383,6 +383,44 @@ module tb_sxrv_soc;
   int unsigned cls_done [4];
   int unsigned cls_cyc  [4];
   int unsigned cls_wait [4];   // cycles a ready operation waited for its unit
+
+  // How much of the kernel the memory unit spends holding a store that cannot drain yet. The unit
+  // accepts a store, and the store's write phase is gated on the commit grant, so between the accept
+  // and the grant the unit is occupied by an operation that is doing nothing - and every load behind
+  // it waits. This is the prize a store buffer would collect: with the store's context moved out of
+  // the unit, the number below would be time the *next* load could have started.
+  int unsigned st_hold_cyc;    // cycles: store accepted, not yet granted
+  int unsigned unit_busy_cyc;  // cycles: the unit is occupied at all
+  int unsigned ld_occ_cyc;     // cycles: a load owns the unit
+  int unsigned st_occ_cyc;     // cycles: a store owns the unit
+  int unsigned ld_wait_st_cyc; // cycles: a ready load waits while a store owns the unit
+  int unsigned ld_wait_ld_cyc; // cycles: a ready load waits behind a load
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      st_hold_cyc   <= 0;
+      unit_busy_cyc <= 0;
+      ld_occ_cyc    <= 0;
+      st_occ_cyc    <= 0;
+      ld_wait_st_cyc <= 0;
+      ld_wait_ld_cyc <= 0;
+    end else begin
+      if (i_vec.i_hblsu.busy_q) unit_busy_cyc <= unit_busy_cyc + 1;
+      if (i_vec.i_hblsu.ld_active_q) ld_occ_cyc <= ld_occ_cyc + 1;
+      if (i_vec.i_hblsu.st_active_q) begin
+        st_occ_cyc <= st_occ_cyc + 1;
+        if (i_vec.i_hblsu.st_active_q && !i_vec.i_hblsu.st_go_q) st_hold_cyc <= st_hold_cyc + 1;
+      end
+      // Attribution of the load's blocked cycles: the unit would take it (its own ready is high)
+      // but the other memory unit's exclusion says no, and the occupant is a store.
+      for (int unsigned p = 0; p < sxrv_pkg::DISP_PORTS; p++) begin
+        if (vec_disp_valid[p] && !vec_disp_ready[p] &&
+            (op_class(vec_disp_req[p].op) == CLS_MEM_LD)) begin
+          if (i_vec.i_hblsu.st_active_q) ld_wait_st_cyc <= ld_wait_st_cyc + 1;
+          else if (i_vec.i_hblsu.ld_active_q) ld_wait_ld_cyc <= ld_wait_ld_cyc + 1;
+        end
+      end
+    end
+  end
   int unsigned disp_cycle [256];   // dispatch timestamp, by queue index
   int unsigned cls_of_idx [256];   // operation class, by queue index
 
@@ -892,6 +930,10 @@ module tb_sxrv_soc;
              vec_count, vec_free_pr, vec_empty, vec_perf_elem, vec_perf_stall);
     $display("commits=%0d last_pc=%016h invalid_acks=%0d", retire_count, last_retire_pc,
              commit_invalid_acks);
+    $display("hblsu: busy=%0d load_occ=%0d store_occ=%0d store_hold=%0d",
+             unit_busy_cyc, ld_occ_cyc, st_occ_cyc, st_hold_cyc);
+    $display("hblsu: ready-load waits=%0d (behind a store %0d, behind a load %0d)",
+             ld_wait_st_cyc + ld_wait_ld_cyc, ld_wait_st_cyc, ld_wait_ld_cyc);
     // Where the cycles went. Latency is per completed operation of that class, and "blocked" is the
     // number of cycles in which a ready operation of that class was presented to a unit that could
     // not take it - the number that says whether a unit is the critical resource or merely busy.

@@ -179,6 +179,10 @@ module sxrv_soc_axi_port #(
   // beat per strip and then hung with AWLEN = 7 never answered. The address is now latched with
   // its length and advanced per beat, and the response is deferred to the last one.
   // ---------------------------------------------------------------------------
+  // Beat queue depth, declared before anything sized from it.
+  localparam int unsigned WFIFO  = 4;
+  localparam int unsigned WIDX_W = (WFIFO > 1) ? $clog2(WFIFO) : 1;
+
   logic              aw_have;
   logic [ID_W-1:0]   aw_id_q;
   logic [ADDR_W-1:0] aw_addr_q;
@@ -186,9 +190,22 @@ module sxrv_soc_axi_port #(
   logic [2:0]        aw_size_q;
   logic [1:0]        aw_burst_q;
   logic [7:0]        aw_beat_q;
-  logic              w_have;
-  logic [DATA_W-1:0] w_data_q;
-  logic [DATA_W/8-1:0] w_strb_q;
+  // Beat queue, not a single beat register.
+  //
+  // The first version held exactly one beat: `w_ready = !w_have && !b_valid_q`, cleared only when
+  // the array granted the write. That accepts a beat at most every other cycle by construction, so
+  // any measurement of the *core's* write throughput against this model was a measurement of the
+  // model. Four entries is enough to keep W at one beat per cycle while the array drains at one
+  // access per cycle, which is the sustained rate the shared port can offer anyway.
+  logic [WFIFO-1:0][DATA_W-1:0]   wq_data;
+  logic [WFIFO-1:0][DATA_W/8-1:0] wq_strb;
+  logic [WFIFO-1:0]        wq_last;
+  logic                    wq_pop;
+  logic                    wq_push;
+  logic [WIDX_W-1:0]       wq_wr, wq_rd;
+  logic                    wq_empty, wq_full;
+  logic [DATA_W-1:0]       w_data_q;
+  logic [DATA_W/8-1:0]     w_strb_q;
   logic              w_last_q;
   logic              b_valid_q;
   logic [ID_W-1:0]   b_id_q;
@@ -197,16 +214,41 @@ module sxrv_soc_axi_port #(
   assign aw_ready = !aw_have && !b_valid_q;
   // W may lead AW, which AXI permits and the core's write path does: the beat is held until the
   // address that says where it goes has arrived.
-  assign w_ready  = !w_have && !b_valid_q;
+  assign wq_empty = (wq_wr == wq_rd);
+  assign wq_full  = (WIDX_W'(wq_wr + 1'b1) == wq_rd);
+  assign w_ready  = !wq_full && !b_valid_q;
+  assign wq_push  = w_valid && w_ready;
+  assign wq_pop   = wr_fire_o;
   assign b_valid  = b_valid_q;
   assign b_id     = b_id_q;
   assign b_resp   = b_resp_q;
 
-  assign wr_req_o  = aw_have && w_have;
+  assign wr_req_o  = aw_have && !wq_empty;
   assign wr_fire_o = wr_req_o && wr_grant_i;
   assign wr_win_o  = window(aw_addr_q);
   assign wr_data_o = w_data_q;
   assign wr_strb_o = w_strb_q;
+
+  always_comb begin
+    w_data_q = wq_data[wq_rd];
+    w_strb_q = wq_strb[wq_rd];
+    w_last_q = wq_last[wq_rd];
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      wq_wr    <= '0;
+      wq_rd    <= '0;
+    end else begin
+      if (wq_push) begin
+        wq_data[wq_wr] <= w_data;
+        wq_strb[wq_wr] <= w_strb;
+        wq_last[wq_wr] <= w_last;
+        wq_wr          <= WIDX_W'(wq_wr + 1'b1);
+      end
+      if (wq_pop) wq_rd <= WIDX_W'(wq_rd + 1'b1);
+    end
+  end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -217,10 +259,6 @@ module sxrv_soc_axi_port #(
       aw_size_q <= '0;
       aw_burst_q <= '0;
       aw_beat_q <= '0;
-      w_have    <= 1'b0;
-      w_data_q  <= '0;
-      w_strb_q  <= '0;
-      w_last_q  <= 1'b0;
       b_valid_q <= 1'b0;
       b_id_q    <= '0;
       b_resp_q  <= 2'b00;
@@ -234,14 +272,7 @@ module sxrv_soc_axi_port #(
         aw_burst_q <= aw_burst;
         aw_beat_q  <= 8'd0;
       end
-      if (w_valid && w_ready) begin
-        w_have   <= 1'b1;
-        w_data_q <= w_data;
-        w_strb_q <= w_strb;
-        w_last_q <= w_last;
-      end
       if (wr_fire_o) begin
-        w_have <= 1'b0;
         // One array write per beat. The address advances by the transfer size, not by the bus
         // width: a narrow beat would otherwise walk off its own element.
         aw_addr_q <= aw_addr_q + (ADDR_W'(1) << aw_size_q);

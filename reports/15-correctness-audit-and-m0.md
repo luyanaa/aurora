@@ -3866,3 +3866,81 @@ Three items come out of it, in order:
 3. **The execution blocks are still unmeasured** — the lane, the register file, both load/store units and
    the backend are not in this flow's scope, and the 1 188 kGE execution figure is a model. Nothing in
    this section changes that, and the frozen tag is not evidence about it.
+
+### 15.49 The store buffer I was about to build is worth 0.2%, and the drain numbers were the testbench
+
+#### 15.49.1 The measurement, before the design
+
+§15.44 through §15.48 all end at the same next item: a second memory context, justified as the prerequisite
+for the store buffer, whose acceptance criterion is `dual > 0`. Before designing it, the SoC bench now
+counts what a store buffer would actually collect. Four counters, all of them taken from the unit's own
+state every cycle, so none of them depends on a model of what the unit is doing:
+
+| counter | meaning |
+| --- | --- |
+| `busy` | the memory unit is occupied at all |
+| `load_occ` / `store_occ` | which datapath owns it |
+| `store_hold` | a store is in the unit and has **not** been granted: the state a store buffer removes |
+| `ready-load waits` | a load was presented and the unit would not take it, split by the occupant's class |
+
+| kernel | cycles | busy | load_occ | store_occ | **store_hold** | ready-load waits |
+| --- | --- | --- | --- | --- | --- | --- |
+| smoke | 567 | 158 | 130 | 28 | **2** | 64 (behind a store 0) |
+| stream | 1 746 | 992 | 496 | 496 | **4** | 244 (behind a store 0) |
+| dual | 2 654 | 1 488 | 496 | 992 | **8** | 244 (behind a store 0) |
+
+Two numbers, and both of them argue against the design I was about to write.
+
+**A store spends four cycles in the unit unable to drain, not the hundred I assumed.** It enters the unit
+only when it is already the head of the queue, and the head is exactly what the commit grant names, so the
+grant arrives within a cycle or two of the accept. The cycle §15.46 describes is real but the rule that
+breaks it also keeps the wait microscopic. A store buffer would collect **0.22% of the stream kernel** and
+**0.30% of the dual kernel**. It is not worth building, and §15.45's "the store drain still costs 512 of the
+dual kernel's cycles" was about *work in progress*, not about *waiting*.
+
+**No load ever waits behind a store.** 244 of the stream kernel's cycles are a ready load waiting for the
+unit, and all 244 of them are behind another *load*. So the mutual exclusion of the two memory units - the
+thing §15.47.6 expected to matter - never binds in these kernels at all. The binding resource is the load
+datapath's own throughput: 62 cycles per load, one load at a time.
+
+#### 15.49.2 The drain number was partly the memory model
+
+`store_occ` is 124 cycles per store in the stream kernel, for 2 KB against a 64 B/cycle channel: 32 beats'
+worth of work in 124 cycles. Before calling that a defect, the slave has to be able to accept a beat every
+cycle, and it could not: the model's write path was a single beat register, `w_ready = !w_have && !b_valid_q`,
+cleared only when the shared array granted the write. That admits a beat **every other cycle at best**, so
+every drain figure this project has reported was measured against a slave that could not go faster.
+
+It is now a four-entry beat queue. The kernels:
+
+| kernel | before | after | change |
+| --- | --- | --- | --- |
+| smoke | 567 | 567 | — |
+| stream | 1 746 | **1 662** | −4.8% |
+| dual | 2 654 | **2 486** | −6.3% |
+
+and `store_occ` per store in the stream kernel falls from 124 cycles to 103. So roughly a sixth of the
+"drain" was the bench, and the rest is real. §15.45's 512-cycle figure is superseded: at the time it was
+partly a property of this model.
+
+What remains is still **3.2 cycles per beat** where the bus allows one, and it is *not* diagnosed here. The
+suspects, in order of plausibility, are the per-lane refill gate (`st_dr_en` needs `st_cnt[l] < ST_FIFO`,
+with `ST_FIFO = BEATS = 4`) and the W-channel lane arbitration, which advances one lane at a time. Both need
+a measurement against the model that can now sustain a beat per cycle, and this section deliberately stops
+short of claiming which one it is.
+
+#### 15.49.3 What this changes in the plan
+
+The next item is no longer the store buffer. In order:
+
+1. **The load datapath's own concurrency** — 496 cycles of occupancy plus 244 cycles of ready-load waiting is
+   44% of the stream kernel, and both numbers are the load path against itself. Two loads in flight, or a
+   fill that does not need the lane's whole burst to complete before the next operation is accepted, are the
+   candidates; the second is cheaper and the measurement says the first load's remaining beats are what the
+   next load waits for.
+2. **The store drain at 3.2 cycles per beat**, with the two suspects above and a bench that can now tell the
+   difference.
+3. `dual` stays 0, and this section says why it will stay 0 until the kernel or the machine changes: with no
+   store-versus-load contention and both streams identical in shape, there is nothing for a second port to
+   pair with. That is a statement about the benchmark as much as about the RTL, and the honest fix is a
+   kernel in which two independent chains are live at once - a third stream that does not read the loads.
