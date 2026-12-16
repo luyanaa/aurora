@@ -172,10 +172,14 @@ module sxrv_viq #(
       // allowed to drain early in the first place.
       // The rule was removed once, on the argument that the group scoreboard's fix (§15.41.2) had
       // made it redundant, and put back in the same session: a *clean* rebuild of tb_sxrv_core
-      // fails T10 again - four checks and a `wait_idle` timeout - and the run that appeared to pass
-      // it had been linked from a stale binary, because the rebuild's failure was not in the part of
-      // the log that was checked. The rule stays until a run that rebuilt from scratch says
-      // otherwise; reports/15 §15.44.1 records the mistake rather than the intention.
+      // fails T10 again - four checks and a `wait_idle` timeout. The trace of that failure is worth
+      // keeping: with the rule off, the *previous* program's store is dispatched twelve cycles
+      // before the add ahead of it retires (which the rule exists to prevent, and which is exactly
+      // what a second dispatch port would want), that store then completes normally - and the *next*
+      // program never dispatches a single instruction, although its four entries are in the queue
+      // and its loads depend on nothing. So the damage is not in the store's own path but in what
+      // it leaves behind for the next operation, and until that is identified the rule stays.
+      // reports/15 §15.44.1 records both the mistake and this observation.
       if (cand[i] && sxrv_pkg::sxrv_is_store(ent[i].op) && (age[i] != '0)) cand[i] = 1'b0;
       // RAW against producers, by physical register, and in-order memory issue.
       //

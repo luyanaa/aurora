@@ -3368,6 +3368,15 @@ preceded it had failed and the log I inspected did not contain the failure: I gr
 stream that had been filtered already, and a Verilator build that dies in the C++ stage leaves the
 previous binary in place.
 
+A trace of the failure narrows the search without closing it. With the rule off, `SXRV_TRACE` shows
+the **previous** program's store dispatched at cycle 57645 while the add ahead of it retires at 57657 —
+the exact overlap the rule forbids, and the one the second dispatch port would want — and that store
+then drains and retires normally at 57909. The **next** program never dispatches a single instruction:
+its four entries are in the queue, its loads depend on nothing, and no `disp` line appears for the whole
+of the following run. So the damage is not in the store's own path; it is in what the early dispatch
+leaves behind for the next operation, and neither the queue's own rules nor the unit handshake explain
+it on inspection.
+
 Two things are worth more than the paragraph I deleted:
 
 * **The rule is load-bearing and the reason is not fully known.** The argument I gave for removing it —
