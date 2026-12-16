@@ -191,14 +191,17 @@ module tb_sxrv_sequencer;
   logic        seq_flush;          // the sequencer's kill, exported for the units
   int unsigned flush_cycles;
   logic [7:0] fault_id_seen;
+  logic [63:0] fault_tval_seen;
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       saw_fault     <= 1'b0;
       fault_id_seen <= '0;
+      fault_tval_seen <= '0;
       flush_cycles  <= 0;
     end else if (fault_valid) begin
       saw_fault     <= 1'b1;
       fault_id_seen <= 8'(fault_id);
+      fault_tval_seen <= fault_tval;
     end
     if (rst_n && seq_flush) flush_cycles <= flush_cycles + 1;
   end
@@ -972,9 +975,33 @@ module tb_sxrv_sequencer;
     wait_cycles(10);
     check("T16 SEW 8 still sets vill and forces vl = 0",
           dut.i_vcsr.vtype_spec_o[63] && (dut.i_vcsr.vl_spec_o == 64'd0));
+    // A vector instruction issued under vill is an *illegal instruction*, so it traps instead of
+    // reaching a unit with vl = 0. That is the half of the vill contract a CSR file cannot provide on
+    // its own: vl = 0 is a legal configuration (it means "no element"), so a processor that silently
+    // executes under vill cannot be told apart from one that took it seriously.
+    saw_fault = 1'b0;
     issue(INSTR_VALU[3], 8'd208);
     wait_cycles(40);
-    check("T16 vill reaches the datapath as vl = 0", dis_vl == 64'd0);
+    check("T16 a vector instruction under vill raises a fault", saw_fault);
+    check("T16 the vill fault is attributed to its own id", fault_id_seen == 8'd208);
+    check("T16 the vill fault carries the instruction word",
+          fault_tval_seen[31:0] == INSTR_VALU[3]);
+
+    // vsetvli x0, x0 asks to *keep* vl - the idiom a strip-mining loop uses to change vtype without
+    // disturbing the element count it just computed. rs1 = x0 with a real rd is the VLMAX case, so
+    // the two neighbouring encodings have to disagree.
+    issue_rs(enc_vsetvli(5'd5, 5'd6, VTYPEI_E64M1), 8'd212, 64'd40, 64'd0);
+    wait_cycles(10);
+    check("T16 the keep test starts from vl = 40", dut.i_vcsr.vl_spec_o == 64'd40);
+    issue_rs(enc_vsetvli(5'd0, 5'd0, VTYPEI_E64M1), 8'd213, 64'd7, 64'd0);
+    wait_cycles(10);
+    check("T16 vsetvli x0, x0 keeps vl instead of taking VLMAX",
+          dut.i_vcsr.vl_spec_o == 64'd40);
+    // ... and it is still vill-free, so the next vector operation is not a trap.
+    saw_fault = 1'b0;
+    issue(INSTR_VALU[1], 8'd214);
+    wait_cycles(40);
+    check("T16 an operation after vsetvli x0, x0 does not trap", !saw_fault);
 
     // A committed configuration is what a kill restores; the speculative one is dropped.
     issue_rs(enc_vsetvli(5'd5, 5'd6, VTYPEI_E64M1), 8'd207, 64'd40, 64'd0);

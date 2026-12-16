@@ -151,8 +151,10 @@ module sxrv_viq #(
   always_comb begin
     for (int unsigned i = 0; i < DEPTH; i++) begin
       cand[i] = ent[i].valid && !dispatched[i] && !completed[i] && (age[i] < count);
-      // Fences never dispatch to a unit; they complete in the retire path.
+      // Fences never dispatch to a unit; they complete in the retire path. An instruction that is
+      // already known to be illegal does the same, for the same reason: there is nothing to dispatch.
       if (ent[i].is_fence) cand[i] = 1'b0;
+      if (ent[i].fault_imm) cand[i] = 1'b0;
       // Barrier: younger entries wait for the oldest live fence. Ages are unique within
       // the window [head, head+count), so this compares exactly - no wrap, no window
       // argument, and every fence in the queue is represented, not just the first.
@@ -289,7 +291,7 @@ module sxrv_viq #(
   // the entry; a unit's writeback is the other source. Selecting on the entry means neither
   // path needs a field the other does not use.
   assign retire_data_o  = ent[head].is_vsetvl ? ent[head].vl : result_data[head];
-  assign retire_fault_o   = result_fault[head];
+  assign retire_fault_o   = result_fault[head] || ent[head].fault_imm;
   assign commit_valid_o   = (count != '0) && ent[head].valid && !completed[head] &&
                             sxrv_pkg::sxrv_is_store(ent[head].op);
   assign commit_idx_o     = 4'(head);
@@ -361,6 +363,7 @@ module sxrv_viq #(
 
       // Fence completion: the oldest entry, a fence, with every older entry retired.
       if (ent[head].valid && ent[head].is_fence && !completed[head]) completed[head] <= 1'b1;
+      if (ent[head].valid && ent[head].fault_imm && !completed[head]) completed[head] <= 1'b1;
 
       // Accept
       if (push_valid_i && push_ready_o) begin

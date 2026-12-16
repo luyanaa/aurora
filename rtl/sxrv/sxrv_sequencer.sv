@@ -221,7 +221,7 @@ module sxrv_sequencer #(
 
   assign vset_kind       = sxrv_pkg::sxrv_vset_kind(issue_instr_i);
   assign vset_vtypei     = sxrv_pkg::sxrv_vset_vtypei(issue_instr_i, issue_rs2_i);
-  assign vset_avl        = sxrv_pkg::sxrv_vset_avl(issue_instr_i, issue_rs1_i);
+  assign vset_avl        = sxrv_pkg::sxrv_vset_avl(issue_instr_i, issue_rs1_i, vl_src);
   assign vset_vtype_next = sxrv_pkg::sxrv_vtype_resolve(vset_vtypei);
   // The clamp takes the register width in bits, because VLMAX is VLEN/SEW and SEW is part of the
   // vtype being configured - a 32-bit element doubles the element count in the same registers.
@@ -386,6 +386,12 @@ module sxrv_sequencer #(
     entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V) || (dec.op == sxrv_pkg::OP_VSETVL);
     entry_in.is_vsetvl    = (dec.op == sxrv_pkg::OP_VSETVL);
     entry_in.is_dmawait   = (dec.op == sxrv_pkg::OP_DMA_WAIT);
+    // vill: a vector instruction issued under a configuration this datapath rejected is an illegal
+    // instruction, and RVV says so at execution rather than at configuration. Only vsetvl can clear
+    // vill, and a fence or a dma.wait touches no vector state, so those three are exempt. The check
+    // reads the *same* vtype the instruction was issued with, which is the one in the entry.
+    entry_in.fault_imm    = sxrv_pkg::sxrv_vtype_vill(vtype_src) && dec.valid &&
+                            !entry_in.is_fence && !entry_in.is_dmawait;
     entry_in.dma_tag      = dec.dma_tag;
     entry_in.rs1          = issue_rs1_i;
     entry_in.rs2          = issue_rs2_i;
@@ -452,7 +458,9 @@ module sxrv_sequencer #(
 
   assign fault_valid_o  = retire_valid && retire_fault && !retire_entry.wb;
   assign fault_id_o     = retire_entry.id;
-  assign fault_tval_o   = retire_tval;
+  // An immediate fault has no unit to report a tval, so the instruction word is the tval - the same
+  // value a unit fault carries, which is what makes the two indistinguishable to software.
+  assign fault_tval_o   = retire_entry.fault_imm ? {32'h0, retire_entry.instr} : retire_tval;
 
   assign fflags_o       = fflags_q;
 

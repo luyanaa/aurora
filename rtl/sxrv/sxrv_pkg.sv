@@ -462,6 +462,11 @@ package sxrv_pkg;
     logic        is_vsetvl;
     logic        is_dmawait;
     logic [2:0]  dma_tag;
+    // The instruction is illegal in the configuration it was issued under - today that means a vector
+    // operation under vill. It needs no unit: it completes at the head like a fence and retires with a
+    // fault, which is the same shape a unit fault takes and the reason the retire path does not need a
+    // second kind of exception.
+    logic        fault_imm;
     logic [63:0] rs1;
     logic [63:0] rs2;
     logic [63:0] vl;
@@ -939,9 +944,15 @@ package sxrv_pkg;
   // AVL. rs1 = x0 is not a register read: it encodes "the maximum", which is what a
   // strip-mining loop writes when it wants the whole register. vsetivli carries a 5-bit
   // unsigned immediate instead of a register.
+  // The AVL rule, including the case that reads as a typo until it is written down: `vsetvli x0, x0, ...`
+  // with *both* fields zero means "keep the current vl", not "set it to VLMAX". rd = x0 also means the
+  // result is not written, which is why the same encoding is the idiomatic way to change vtype without
+  // disturbing a vl that a strip-mining loop computed. rs1 = x0 with a real rd is the VLMAX case.
   function automatic logic [63:0] sxrv_vset_avl(input logic [31:0] instr,
-                                                input logic [63:0] rs1);
+                                                input logic [63:0] rs1,
+                                                input logic [63:0] vl_cur = 64'h0);
     begin
+      if ((instr[19:15] == 5'd0) && (instr[11:7] == 5'd0)) return vl_cur;
       unique case (sxrv_vset_kind(instr))
         VSET_VLI:  return (instr[19:15] == 5'd0) ? 64'hFFFF_FFFF_FFFF_FFFF : rs1;
         VSET_IVLI: return {59'h0, instr[19:15]};

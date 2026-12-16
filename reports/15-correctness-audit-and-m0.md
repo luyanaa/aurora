@@ -2444,3 +2444,69 @@ One infrastructure note, because it cost two failed runs: the C++ compiler's tem
 `build/tmp` rather than `/tmp`. Verilator's generated code for `tb_sxrv_core` is large enough to fill a 6 GB
 tmpfs, and the failure arrives as "error writing to /tmp/cc....s: No space left on device" - which reads as a
 compiler bug and is a full disk.
+
+## 15.36 vill is an illegal instruction, and `vsetvli x0, x0` keeps vl
+
+Item 4 of §15.30 listed four CSR gaps. Two of them are arithmetic inside this datapath and are now closed;
+the other two are not, and the difference is worth stating precisely rather than as a percentage.
+
+### 15.36.1 vill traps instead of quietly executing at vl = 0
+
+`sxrv_vcsr` has computed `vill` correctly for a while: an unsupported request - SEW 8 or 16, LMUL other
+than 1 - sets bit 63 and forces `vl = 0`. What the pipeline did with that was worse than not having it: the
+next vector instruction *executed*, at `vl = 0`, which for a load means a completion with no element moved
+and for an arithmetic operation a register that keeps its old value. Software cannot distinguish that from a
+processor that took the configuration seriously, which is exactly the failure mode "we implement vill"
+should be protecting against.
+
+RVV makes a vector instruction under `vill` an illegal instruction. The pipeline now raises it in a shape the
+retire path already had:
+
+- the queue entry carries `fault_imm`; such an entry is never dispatched (`cand = 0`), completes at the head
+  the way a fence does, and retires with `retire_fault = result_fault | fault_imm`;
+- the sequencer sets it at accept when the *entry's own* vtype has vill, so the answer travels with the
+  instruction instead of being re-read at dispatch;
+- `fault_tval` is the instruction word, which is what a unit fault carries. Two sources of exception, one
+  shape, so nothing downstream needs to know which one it saw.
+
+`vsetvl`, `fence.v` and `dma.wait` are exempt: the first is what clears vill, and the other two touch no
+vector state. The exemption is written where the flag is set, because "which instructions are vector
+instructions" is a question that will be asked again when the MXU and SFU land.
+
+The check replaced one that asserted the old behaviour ("vill reaches the datapath as vl = 0"), and the
+replacement is three checks rather than one because three things can go wrong independently: the fault can
+fail to appear at all, it can be attributed to the wrong transaction, and it can carry the wrong `tval`.
+
+### 15.36.2 `vsetvli x0, x0` is the keep case, not VLMAX
+
+`sxrv_vset_avl` returned VLMAX whenever `rs1 = x0`. That is right for `vsetvli rd, x0, ...` and wrong for the
+encoding a strip-mining loop actually uses to change vtype without disturbing the element count it just
+computed: `vsetvli x0, x0, ...`, where *both* fields are zero and the AVL is the current `vl`. The function
+now takes `vl_cur` and answers that case first.
+
+The test sets `vl = 40`, then issues `vsetvli x0, x0, e64, m1`, and checks that `vl` is still 40 - followed
+by a vector operation that must not trap, because a keep that accidentally landed on a vill configuration
+would be a different bug with the same symptom.
+
+### 15.36.3 The two gaps that are not arithmetic
+
+`vxrm`, `vxsat` and `vcsr` are not implemented, and adding storage with no consumer would be worse than the
+gap: `vcsr` is a *scalar* CSR, so `csrrw` to it is decoded and executed by CVA6's CSR file, not by this
+block. Wiring them means a path from the overlay's CSR write into `sxrv_vcsr` and a rounding mode into
+whatever consumes it - and nothing consumes `vxrm` yet, because the fixed-point narrowing forms that would
+are not implemented. The honest ordering is: implement the narrowing forms, then the rounding mode that they
+need, then the CSR that controls it.
+
+`vstart` stays hardwired to zero. Restarting an instruction at element *k* means every unit can be entered
+mid-operation, which is a property none of them has: the lane's element walk, the completion engine's
+write bitmap and the HBLSU's run scan all start from a known state. `vstart = 0` is *correct* as long as a
+trap leaves no partial side effect, and that is what §15.33 (no register write in the kill cycle) and §15.34
+(a store writes only when it is the oldest entry) exist to provide: software that takes a trap and
+re-executes the instruction from the beginning gets the right answer. It becomes incorrect the moment a unit
+can be interrupted after moving some elements and before the trap - which is the same "execution epoch"
+boundary §15.33.3 records for the pipelined FMA.
+
+`make check` after §15.36: **635 checks** (sequencer 151, peripherals 31, lane 49, mask unit 27, HBLSU
+address-channel 40, HBLSU 194, HOLSU 77, core 43, differential 17, geometry 6). The sequencer's T16 group
+lost the check that asserted the old vill behaviour and gained six: three for the trap, three for the keep
+case.
