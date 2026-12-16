@@ -393,6 +393,10 @@ module tb_sxrv_shim;
       result_seen_rd   <= '0;
       result_seen_we   <= 1'b0;
       result_seen_data <= '0;
+      for (int unsigned k = 0; k < (1 << IDW); k++) begin
+        ack_cnt_id[k] <= 0;
+        ack_we_id[k]  <= 0;
+      end
     end else begin
       if (req.issue_valid && resp.issue_ready && resp.issue_resp.accept) accepts <= accepts + 1;
       if (resp.result_valid && req.result_ready) begin
@@ -404,6 +408,8 @@ module tb_sxrv_shim;
         result_seen_rd   <= resp.result.rd;
         result_seen_we   <= resp.result.we[0];
         result_seen_data <= resp.result.data;
+        ack_cnt_id[resp.result.id] <= ack_cnt_id[resp.result.id] + 1;
+        if (resp.result.we[0]) ack_we_id[resp.result.id] <= ack_we_id[resp.result.id] + 1;
       end
       if (fault_valid) begin
         faults          <= faults + 1;
@@ -486,12 +492,18 @@ module tb_sxrv_shim;
       // transfer it just made.
       do begin
         #1;
-        if (!(resp.issue_ready && resp.issue_resp.accept)) @(negedge clk);
+        // Latch in the cycle of the handshake. Re-reading after the loop reads the *next*
+        // cycle, where the shim has already withdrawn issue_ready because it owes an
+        // acknowledgement - so a correct transfer would be recorded as no transfer at all.
+        accepted = resp.issue_ready && resp.issue_resp.accept;
+        if (!accepted) @(negedge clk);
         n++;
-      end while (!(resp.issue_ready && resp.issue_resp.accept) && n < 50);
-      #1;
-      accepted = resp.issue_ready && resp.issue_resp.accept;
+      end while (!accepted && n < 50);
       if (n >= 50) $display("  issue id=%0d instr=%h: no handshake in 50 cycles", id, instr);
+      // Keep valid through the edge that completes the transfer. The queue push happens on the
+      // clock edge while issue_valid is high; dropping valid in the cycle of the handshake would
+      // sample an accept and enqueue nothing.
+      @(negedge clk);
       i_valid = 1'b0;
       @(negedge clk);
     end
@@ -580,6 +592,12 @@ module tb_sxrv_shim;
   sxrv_pkg::fu_e   seen_fu;
   logic [31:0]     pd_base;
   int unsigned     d_base, f_base, x_base;
+  // "Did this operation write back?" is a question about one transaction, not about the port's
+  // total, so the acknowledgements are counted per transaction id. r_base and w_base are the
+  // per-test baselines for those counts.
+  int unsigned     ack_cnt_id [1 << IDW];
+  int unsigned     ack_we_id  [1 << IDW];
+  int unsigned     r_base, w_base;
 
   initial begin
     instr_vadd    = opv(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 5'd3, 5'd2, 5'd1);
@@ -660,11 +678,14 @@ module tb_sxrv_shim;
     // ---------------------------------------------------------------------------------
     // T3: issue_resp.accept decides legality; a rejection must not hang the shim
     // ---------------------------------------------------------------------------------
+    r_base = ack_cnt_id[2];
     issue_reject(instr_bad, 2'd2, accepted);
     chk("T3 the sequencer's rejection reaches the core as accept = 0", accepted === 1'b0);
     chk("T3 a rejected issue leaves issue_ready high (no hang)", resp.issue_ready === 1'b1);
     chk("T3 a rejected issue is not enqueued", count === 5'd0);
-    chk("T3 a rejected issue produces no result", resp.result_valid === 1'b0 && results == 0);
+    // Scoped to this transaction: the acknowledgement of the *previous* accepted operation may
+    // still be on the port, and that is the contract, not a defect.
+    chk("T3 a rejected issue produces no result", ack_cnt_id[2] == r_base);
     issue(instr_vadd, 2'd3, 32'h0000_3000, 32'h0000_4000, accepted);
     chk("T3 the next legal instruction is accepted after a rejection", accepted === 1'b1);
     wait_idle(100, idle_ok);
@@ -694,6 +715,8 @@ module tb_sxrv_shim;
     ready_mask[sxrv_pkg::FU_VFU] = 1'b0;
     ready_mask[sxrv_pkg::FU_MXU] = 1'b1;
     f_base                       = faults;
+    r_base                       = ack_cnt_id[2];
+    w_base                       = ack_we_id[2];
     issue(instr_vmmacc, 2'd2, 32'h0, 32'h0, accepted);
     chk("T5 the reserved-unit operation is accepted", accepted === 1'b1);
     begin : t5_wait
@@ -709,8 +732,12 @@ module tb_sxrv_shim;
     chk("T5 the fault carries the transaction id", fault_seen_id === 8'd2);
     chk("T5 the fault carries the instruction word as tval",
         fault_seen_tval === {32'h0, instr_vmmacc});
-    chk("T5 the faulting operation does not write back", results == 0);
-    chk("T5 the faulted entry still retires (a fault is not a hang)", count === 5'd0);
+    wait_idle(100, idle_ok);
+    chk("T5 the faulted entry still retires (a fault is not a hang)", idle_ok && count === 5'd0);
+    // A faulted operation must still be acknowledged: CVA6's scoreboard marks an entry valid only
+    // at writeback, so silence would hold the ROB head. What must not happen is a register write.
+    chk("T5 the faulting operation is acknowledged without writing back",
+        ack_cnt_id[2] == r_base + 1 && ack_we_id[2] == w_base);
     chk("T5 exactly one fault pulse for one operation", (faults - f_base) == 1);
     ready_mask[sxrv_pkg::FU_MXU] = 1'b0;
 
@@ -722,6 +749,8 @@ module tb_sxrv_shim;
     ready_mask[sxrv_pkg::FU_VFU] = 1'b1;
     dma_tag_done[3]              = 1'b1;
     r_ready                      = 1'b0;
+    r_base                       = ack_cnt_id[3];
+    w_base                       = ack_we_id[3];
     issue(instr_dmawait, 2'd3, 32'h0, 32'h0, accepted);
     chk("T6 dma.wait with a destination is accepted", accepted === 1'b1);
     begin : t6_wait
@@ -741,7 +770,9 @@ module tb_sxrv_shim;
     chk("T6 the entry does not retire before the result is taken", count === 5'd1);
     r_ready = 1'b1;
     wait_idle(100, idle_ok);
-    chk("T6 the entry retires once result_ready is asserted", idle_ok && results == 1);
+    chk("T6 the entry retires once result_ready is asserted", idle_ok && count === 5'd0);
+    chk("T6 the writeback carried a register write",
+        ack_cnt_id[3] == r_base + 1 && ack_we_id[3] == w_base + 1);
     chk("T6 the result monitor saw the same id and rd",
         result_seen === 1'b1 && result_seen_id === 2'd3 && result_seen_rd === 5'd5);
     chk("T6 the monitor saw we and the data through the packed result struct",

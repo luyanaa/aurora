@@ -331,7 +331,7 @@ to **351**, and every fixed defect has a check that fails without the fix. The c
 | `tb_sxrv_holsu` | 50 | **63** | gather/scatter register roles per the standard, and the eight narrow-transfer byte lanes |
 | `tb_sxrv_core` | 17 | 17 | unchanged count; gather now arrives through the standard indexed encoding |
 | `tb_sxrv_lane` / `periph` | 28 / 22 | 28 / 22 | encodings only |
-| `tb_sxrv_shim` | 59 | **59** | rejection moved to a genuinely unknown opcode, because a well-formed but unimplemented RVV encoding is now *accepted* and faults |
+| `tb_sxrv_shim` | 59 | **60** | rejection moved to a genuinely unknown opcode, because a well-formed but unimplemented RVV encoding is now *accepted* and faults; §15.38.6 rebases the bench onto the acknowledgement contract |
 
 Defect injection, run deliberately so the new checks are not decoration:
 
@@ -2686,7 +2686,8 @@ than asserted from a model. `sxrv_perf_accept_o`, `sxrv_perf_dispatch_o`, `sxrv_
 `sxrv_perf_fence_stall_o` are already exported for exactly that, and the smoke program is deliberately too
 short to say anything about them.
 
-The immediate work list, in the order the defects want (item 0 is §15.38.6):
+The immediate work list, in the order the defects want (§15.38.6 rebased the shim bench onto the new
+acknowledgement contract, so that item is closed):
 
 1. the two-register leak in the RAT retirement path, found by this run;
 2. a loop-based kernel (STREAM triad) with a real `vl` strip-mine, which is what makes the leak fatal;
@@ -2699,23 +2700,36 @@ The immediate work list, in the order the defects want (item 0 is §15.38.6):
 `make check` is **635 checks, all passing** on the sources after this section, and `make soc-sim` is 20. The
 backend extraction changed no unit behaviour, which is what the identical count is evidence for.
 
-`make sim-shim` is *not* green: it reports 52 of 59. The shim's contract changed underneath its testbench,
-and the seven remaining failures are all the same thing. That bench encodes the pre-§15.38 world in two
-assumptions: a non-writing transaction never produces a result (it asserted `results == 0`), and
+`make sim-shim` went the other way first: at the moment §15.38.2's fix landed it reported 52 of 59,
+because the shim's contract had changed underneath its testbench. That bench encoded the pre-§15.38 world
+in two assumptions: a non-writing transaction never produces a result (it asserted `results == 0`), and
 `result_ready` may be held low indefinitely (it tied it low and only raised it where a test wanted a
 write-back). With the acknowledgement, both are false - every accepted non-writing transaction produces
 one result, and holding `result_ready` low stalls the issue port one cycle after every accept, because a
-second acknowledgement cannot start before the first is taken. Two of the assumptions have been replaced
-in the bench already (the non-writing check now asserts "one result, right id, `we = 0`, `rd = 0`, nothing
-written", and `result_ready` is high by default); the seven that remain are checks whose *scope* is now
-wrong, not checks whose property is wrong - "a rejected issue produces no result" fails because the
-acknowledgement of the *previous* instruction is on the port at that moment, which is correct behaviour.
+second acknowledgement cannot start before the first is taken.
 
-That is stated here rather than fixed quietly at the end of a long section, because the distinction
-matters: the SoC run is the milestone and it is green; the shim bench is a contract that has to be
-rewritten against the new one, and rewriting a check to fit the implementation is exactly the move that
-must not happen silently. The work list at the end of §15.38.5 therefore starts with it:
+The bench has been rebased onto the contract, and its count is **60 checks, all passing**, up from 59 at
+the previous commit. The rebase was not a loosening; three of the changes made the checks stricter, and
+one changed the *question* they ask:
 
-0. rebase `verif/tb_sxrv_shim.sv` onto the acknowledgement contract - scope each result check to the
-   transaction it is about, and add the two checks the new contract wants (an acknowledgement is never
-   produced for a transaction that was rejected; two acknowledgements are never outstanding);
+* the result monitor now counts acknowledgements **per transaction id** (`ack_cnt_id`, `ack_we_id`) rather
+  than in one running total. That is the substantive change: "did this operation write back?" is a
+  property of one transaction, and a running total cannot answer it while an earlier acknowledgement may
+  still be on the port. It is what turns the failure into a fix rather than a relaxation - the old
+  `results == 0` assertion was unanswerable in the new protocol, not merely inconvenient;
+* `T5` no longer claims the faulting operation produces no acknowledgement. It claims the acknowledgement
+  it *must* produce carries no register write (`ack_cnt_id[2] == r_base + 1 && ack_we_id[2] == w_base`).
+  Silence would hold the ROB head; that is exactly the defect §15.38.2 fixed, so a check asserting
+  silence would have re-encoded the bug;
+* `T6` answers "the entry retires" from the queue (`count == 0`) and adds a separate check that the
+  writeback for id 3 was the one that carried `we`;
+* `issue()` now latches `accept` in the cycle of the handshake and holds `issue_valid` one posedge past
+  it - the queue push happens on that edge, and a driver that drops `valid` immediately after the
+  handshake modelled a master no real core is.
+
+So the bench is green because the bench asks better questions, and the two properties the work list asked
+for are both in it: a rejected issue is never acknowledged (T3, per id), and a writeback is counted
+exactly once per transaction (T6, per id). What is *not* yet in it is the second property as an invariant
+rather than a per-test count - "two acknowledgements are never outstanding" is still checked only where a
+test happens to look, and belongs in a protocol monitor (`assert` on `result_valid` stability under
+`!result_ready`, and on `accepts - results <= 1`) next time this bench is opened.
