@@ -2284,3 +2284,91 @@ against regressions, and the four gates are each covered somewhere that would fa
 address-channel 40, HBLSU 182, HOLSU 77, core 43, differential 17, geometry 6). The sequencer, lane, HBLSU
 and core benches each gained; the lane's two and the HBLSU's five are the ones the injections above turn
 red.
+
+## 15.34 A store waits until nothing older can take it back
+
+§15.30 item 2 is the last correctness hole in the memory path: a store put its bytes on the bus while
+older vector operations were still in flight, and a write is the one effect the RTL has no mechanism to
+undo. The register file can be protected by closing a port for a cycle (§15.33). Memory cannot.
+
+The rule now is one sentence: **a store writes memory only when no entry older than it can still fault or
+be squashed.** Inside the vector backend that condition is precise and cheap to compute - it is "the store
+is the head of the queue and has not completed" - and it is exported as a level naming the entry:
+
+```systemverilog
+// sxrv_viq
+assign commit_valid_o = (count != '0) && ent[head].valid && !completed[head] &&
+                        sxrv_pkg::sxrv_is_store(ent[head].op);
+assign commit_idx_o   = 4'(head);
+assign commit_gen_o   = ent[head].gen;
+```
+
+`commit_valid` is masked by the sequencer's own kill, so a grant and a flush cannot both be true. The two
+memory units latch it against the `(idx, gen)` of the operation they hold - the same incarnation tag that
+already drops stale completions - so a grant for another entry, or for an earlier incarnation of the same
+slot, cannot release this one. A load ignores it: a read may always be discarded.
+
+What the gate actually closes, in the HBLSU:
+
+| Closed | Why it has to be |
+| --- | --- |
+| `st_dr_en`, the drain from the VRF | draining fills the W fifo with bytes the operation is not allowed to write, and the fifo is smaller than a lane's slice on purpose |
+| the AW arbiter (`w_gnt`) | an address on the bus is a promise to send the data behind it |
+| `axi_wvalid_o` | belt and braces: the W state machine cannot leave `W_DATA` without an AW, but the gate is stated where the wire is |
+
+The HOLSU scatter path takes the same two gates on its AW and W.
+
+### 15.34.1 Why this cannot deadlock
+
+A store waiting for a grant occupies the only unit that can serve a memory operation, so the obvious
+worry is a cycle: the store waits for older entries to retire, and an older entry waits for the unit the
+store is holding. Three properties rule it out.
+
+1. **Memory operations dispatch in order** in the VIQ (`!dispatched[j]` on any older memory entry), so a
+   store cannot overtake an older load or scatter - the unit it takes is free by construction.
+2. **An older non-memory entry never needs a memory unit.** It is in the VFU or in a reserved unit, so it
+   retires on its own and the head advances to the store.
+3. **Retirement is in order and the head is what the grant names**, so the grant arrives exactly when the
+   store becomes the oldest entry - not after it completes. Had the grant been tied to retirement, a store
+   would wait for its own completion, which is the circular version of this design and does not terminate.
+
+### 15.34.2 The evidence, and the injection
+
+`store_commit_test` in the HBLSU bench, 10 checks, both directions of the gate:
+
+- **Withheld.** The grant is held low and a full-register store is accepted: no AW, no W beat, and all
+  1 024 bytes of the destination still hold the pattern poked before the operation. Then a kill retires
+  the store - one completion, its own idx, no fault - with the AW counter still unchanged, and the unit
+  goes idle.
+- **Late.** The grant is withheld for twelve cycles after accept. No address appears on the bus while it
+  is withheld, and once released every byte of the 1 024 lands with the right value.
+
+The injection that shows those checks are the gate and not the shape of the testbench: forcing `st_go_q`
+high (the pre-fix behaviour, where a store begins writing as soon as it is accepted) fails exactly six
+checks - the two "withheld grant keeps AW/W off the bus", "leaves memory untouched", "a killed store
+retires without writing", "the killed store sent no AW at all", and "no address appears while the grant is
+withheld" - with `checks=192 errors=6` and nothing else in the 192 moving.
+
+The sequencer's `T18` checks the other end of the wire: a store at the head is granted, the grant names
+`i_viq.head`, and the grant is withdrawn once the queue drains.
+
+### 15.34.3 What this does and does not close
+
+Closed: a vector store can no longer write while an older *vector* operation is in flight, and a store
+killed before its grant writes nothing at all.
+
+Not closed, and the reason is architectural rather than local: the grant is computed inside the vector
+backend, so it says "nothing older *in the queue*". CVA6 can still squash the instruction that dispatched
+the store, after the store has become the vector head. Closing that needs the vector store's
+non-speculative point to be CVA6's commit, which is the overlay's `x_result`/`x_commit` boundary and the
+M1.3 integration item - the same boundary that would also give the vector backend a real interrupt path
+instead of the whole-queue flush. Until then the honest statement is: **precise with respect to the vector
+queue, not with respect to the scalar core.**
+
+Also still open on this axis: `vma = 0` masked loads (item 3), the vector CSR gaps (item 4), FMA admission
+credit (item 5), and the full CVA6 + Aurora program (item 6).
+
+`make check` after §15.34: **626 checks** (sequencer 144, peripherals 31, lane 49, mask unit 27, HBLSU
+address-channel 40, HBLSU 192, HOLSU 77, core 43, differential 17, geometry 6). The sequencer gained three
+at the granting end of the store commit, the HBLSU ten at the latching end, and the injection above turns
+six of the ten red while the other 186 stay green.

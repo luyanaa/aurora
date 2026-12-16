@@ -51,6 +51,9 @@ module tb_sxrv_sequencer;
   logic [4:0]       result_rd;
   logic             result_we;
 
+  logic             st_commit_valid;      // a store at the head may write memory
+  logic [3:0]       st_commit_idx;
+  logic [3:0]       st_commit_gen;
   logic             fault_valid;
   logic [ID_W-1:0]  fault_id;
   logic [63:0]      fault_tval;
@@ -105,6 +108,9 @@ module tb_sxrv_sequencer;
       .done_valid_i      (done_valid),
       .done_i            (done),
       .dma_done_i        (dma_done),
+      .st_commit_valid_o (st_commit_valid),
+      .st_commit_idx_o   (st_commit_idx),
+      .st_commit_gen_o   (st_commit_gen),
       .busy_o            (busy),
       .empty_o           (empty),
       .full_o            (full),
@@ -179,6 +185,9 @@ module tb_sxrv_sequencer;
   logic [7:0]  leak_base;
   logic [7:0]  arch_base;
   bit          saw_fault;
+  bit          saw_commit;
+  bit          commit_at_head;
+  logic [3:0]  commit_idx_s;
   logic        seq_flush;          // the sequencer's kill, exported for the units
   int unsigned flush_cycles;
   logic [7:0] fault_id_seen;
@@ -1023,6 +1032,29 @@ module tb_sxrv_sequencer;
     wait_cycles(40);
     check("T17 a vl = 0 gather commits no mapping", dut.i_rat.arch[2] == arch_v2);
     check("T17 the queue is quiet after the empty gather", empty);
+
+    // ------------------------------------------------- T18 the store commit grant
+    // A store may only write memory when it is the oldest entry in the queue, because a younger
+    // store that wrote early would be a side effect no rollback could undo. The grant is that
+    // statement, so the test is: not while an older entry is live, yes when the store reaches the
+    // head, and gone once it retires.
+    issue_rs(enc_load(5'd1, 5'd0), 8'd251, 64'h1000, 64'd0);
+    issue_rs(enc_store(5'd1, 5'd0), 8'd252, 64'h3000, 64'd0);
+    saw_commit = 1'b0;
+    for (int unsigned n = 0; n < 400; n = n + 1) begin
+      @(negedge clk);
+      if (st_commit_valid) begin
+        saw_commit    = 1'b1;
+        commit_idx_s  = st_commit_idx;
+        // The grant must name the head, and the head must be the only thing it can name: if a
+        // younger entry could be granted, the level would have to be checked against something else.
+        commit_at_head = (st_commit_idx == 4'(dut.i_viq.head));
+      end
+      if (empty) break;
+    end
+    check("T18 a store at the head is granted the write", saw_commit);
+    check("T18 the grant names the head of the queue", commit_at_head);
+    check("T18 the grant is withdrawn once the queue drains", !st_commit_valid);
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (cycles=%0d)", checks, errors, cycle);

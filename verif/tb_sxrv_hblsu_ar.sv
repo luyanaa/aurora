@@ -86,10 +86,14 @@ module tb_sxrv_hblsu_ar;
   ) i_dut (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
-      // The kill is exercised in the full HBLSU bench (verif/tb_sxrv_hblsu.sv, kill_test), which has
-      // the memory model and the register-file view a quiesce needs. This bench is about the address
-      // channel, so it holds the kill low and says so rather than leaving the port dangling.
+      // The kill and the store commit are exercised in the full HBLSU bench
+      // (verif/tb_sxrv_hblsu.sv, kill_test and store_commit_test), which has the memory model and the
+      // register-file view they need. This bench is about the read address channel, so it holds the
+      // kill low and withholds the store grant; both are said here rather than left dangling.
       .flush_i        (1'b0),
+      .st_commit_valid_i(1'b0),
+      .st_commit_idx_i(4'd0),
+      .st_commit_gen_i(4'd0),
       .req_valid_i    (req_valid),
       .req_ready_o    (req_ready),
       .req_i          (req),

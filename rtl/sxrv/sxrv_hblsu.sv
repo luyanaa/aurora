@@ -104,6 +104,14 @@ module sxrv_hblsu #(
     // declaration of kill_q - a load cannot be recalled once its bursts are on the bus, so the
     // kill stops the writes and lets the bus finish.
     input  logic flush_i,
+    // Store commit: this unit may write memory. A store's side effect cannot be undone, so the write
+    // phase waits for the sequencer to say the operation is the oldest in the queue - at which point
+    // no entry older than it can still fault or be squashed. The grant is latched against the
+    // (idx, gen) of the operation this unit accepted, so a grant meant for another entry cannot
+    // release this one. A load ignores it: a read may always be discarded.
+    input  logic        st_commit_valid_i,
+    input  logic [3:0]  st_commit_idx_i,
+    input  logic [3:0]  st_commit_gen_i,
     // dispatch from the sequencer: one operation at a time, ready when idle
     input  logic                 req_valid_i,
     output logic                 req_ready_o,
@@ -447,6 +455,12 @@ module sxrv_hblsu #(
   assign ar_stop      = flush_i || kill_q;
   assign ld_kill_done = kill_q && (rd_out == '0) && !axi_rvalid_i && !ar_lock_q;
 
+  // Store commit latch. Set when the grant names the operation this unit holds, cleared by an accept
+  // (a new operation starts ungranted) and by the kill. It is a latch rather than a wire because the
+  // grant is a level in the sequencer and an edge here would be lost between the accept and the first
+  // drain.
+  logic st_go_q;
+
   // One owner for the pair. kill_q is the quiesce in progress and is cleared when the bus is quiet;
   // killed_q is the record that this operation was killed, and it survives to the completion cycle
   // so that the invariant checker can tell a dropped destination from a half-written one.
@@ -463,6 +477,14 @@ module sxrv_hblsu #(
       else if (flush_i && busy_q) kill_q <= 1'b1;
       if (flush_i && busy_q) killed_q <= 1'b1;
     end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)                st_go_q <= 1'b0;
+    else if (accept)            st_go_q <= 1'b0;
+    else if (flush_i)           st_go_q <= 1'b0;
+    else if (st_commit_valid_i && (st_commit_idx_i == idx_q) &&
+             (st_commit_gen_i == gen_q)) st_go_q <= 1'b1;
   end
 
   // ---------------------------------------------------------------------------
@@ -829,7 +851,9 @@ module sxrv_hblsu #(
       // been pushed: a push lands one cycle after the last element is addressed, and
       // gating on the push count would address one element past the end of the
       // operation and write it into the fifo slot the W channel is reading.
-      st_dr_en[l]   = st_active_q && (st_iss_beat[l] < op_beats[l]) &&
+      // Nothing is drained before the commit: draining would fill the W fifo with data the operation
+      // is not yet allowed to write, and the fifo is smaller than a lane's slice for a reason.
+      st_dr_en[l]   = st_active_q && st_go_q && (st_iss_beat[l] < op_beats[l]) &&
                       ((st_iss_sub[l] != '0) || (st_cnt[l] < CNT_W'(ST_FIFO)));
       st_dr_reg[l]  = reg_q;
       st_dr_elem[l] = ELEM_W'((int'(st_iss_beat[l]) * EPB) + int'(st_iss_sub[l]));
@@ -846,7 +870,7 @@ module sxrv_hblsu #(
       k = (int'(w_rr) + int'(i) - 1) % LANES;
       // Same rule as the AR arbiter: a lane with zero beats has no address phase, so it
       // is not eligible and it also is not owed a B response (see st_lane_done).
-      if (st_active_q && !st_aw_done[LANE_W'(k)] && (op_beats[LANE_W'(k)] != '0)) begin
+      if (st_active_q && st_go_q && !st_aw_done[LANE_W'(k)] && (op_beats[LANE_W'(k)] != '0)) begin
         w_gnt_any = 1'b1;
         w_gnt     = LANE_W'(k);
       end
@@ -916,7 +940,7 @@ module sxrv_hblsu #(
   // place where an inaccessible page under a cleared element would still fault.
   assign axi_wstrb_o = ((w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) ?
                         wstrb_last : wstrb_full) & wstrb_m;
-  assign axi_wvalid_o = (w_state == W_DATA) && (st_cnt[w_lane] != '0);
+  assign axi_wvalid_o = (w_state == W_DATA) && (st_cnt[w_lane] != '0) && st_go_q;
   assign axi_wlast_o  = (w_state == W_DATA) &&
                         (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1)));
 

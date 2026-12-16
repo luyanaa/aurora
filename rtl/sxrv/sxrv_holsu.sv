@@ -135,6 +135,11 @@ module sxrv_holsu #(
     input  logic clk_i,
     input  logic rst_ni,
     input  logic flush_i,
+    // Store commit: a scatter may only put bytes on the bus when the sequencer says its instruction is
+    // the oldest in the queue (see sxrv_hblsu's note; the rule is the same and the reason is the same).
+    input  logic        st_commit_valid_i,
+    input  logic [3:0]  st_commit_idx_i,
+    input  logic [3:0]  st_commit_gen_i,
     // dispatch from the sequencer: one operation at a time, ready when idle
     input  logic                 disp_valid_i,
     output logic                 disp_ready_o,
@@ -281,6 +286,9 @@ module sxrv_holsu #(
   logic [3:0]       idx_q, gen_q;
   logic [63:0]      tval_q;
   logic             op_store_q;
+  // The commit latch. Set when the grant names the operation this unit holds; cleared by an accept and
+  // by the kill, like every other piece of per-operation state here.
+  logic             st_go_q;
   logic [REG_W-1:0] areg_q;        // register that holds the element addresses
   logic [REG_W-1:0] dreg_q;        // gather destination
   // Base and length, latched at dispatch. An indexed access is X[rs1] + index, not the
@@ -625,7 +633,7 @@ module sxrv_holsu #(
       if (wq_any_gnt[l]) wq_gnt = LANE_W'(l);
   end
 
-  assign axi_awvalid_o = (wq_state == WQ_AW);
+  assign axi_awvalid_o = (wq_state == WQ_AW) && st_go_q;
   assign axi_awid_o    = AXI_ID_W'(w_lane);
   assign axi_awaddr_o  = wq_addr[w_lane][wq_rd[w_lane]];
   assign axi_awlen_o   = 8'd0;
@@ -637,7 +645,7 @@ module sxrv_holsu #(
   // strobes and the payload lane both come from that same entry's address, so what the
   // master strobes and where it puts the bytes cannot drift apart from the address it
   // announced.
-  assign axi_wvalid_o = (wq_state == WQ_W);
+  assign axi_wvalid_o = (wq_state == WQ_W) && st_go_q;
   assign axi_wlast_o  = (wq_state == WQ_W);
   assign axi_wstrb_o  = elem_wstrb(axi_awaddr_o);
   assign axi_wdata_o  = elem_wdata(wq_data[w_lane][wq_rd[w_lane]], axi_awaddr_o);
@@ -733,6 +741,16 @@ module sxrv_holsu #(
   // ---------------------------------------------------------------------------
   // Dispatch, completion and abort
   // ---------------------------------------------------------------------------
+  // One owner for the commit latch. A grant that names another entry - or another incarnation of this
+  // slot - cannot release this operation, which is the whole reason the grant carries (idx, gen).
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)                st_go_q <= 1'b0;
+    else if (flush_i)           st_go_q <= 1'b0;
+    else if (disp_valid_i && disp_ready_o) st_go_q <= 1'b0;
+    else if (st_commit_valid_i && (st_commit_idx_i == idx_q) &&
+             (st_commit_gen_i == gen_q)) st_go_q <= 1'b1;
+  end
+
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       busy_q       <= 1'b0;

@@ -53,6 +53,14 @@ module sxrv_viq #(
     output logic [4:0]              retire_flags_o,   // FP flags of the retiring instruction
     output logic                    retire_fault_o,
     output logic [63:0]             retire_tval_o,
+    // Store commit: the head is a store that has not completed, so its data may be written. The name
+    // is the contract - a store's side effect is not undoable, so it may only be taken when no entry
+    // older than it can still fault or be squashed. That is exactly "it is the head and it has not
+    // completed", which is what this is. It is a level rather than a pulse because the unit latches it
+    // while it drains, and a pulse that arrived before the unit was ready would be lost.
+    output logic                    commit_valid_o,
+    output logic [3:0]              commit_idx_o,
+    output logic [3:0]              commit_gen_o,
     // Status
     output logic                    empty_o,
     output logic                    full_o,
@@ -282,6 +290,10 @@ module sxrv_viq #(
   // path needs a field the other does not use.
   assign retire_data_o  = ent[head].is_vsetvl ? ent[head].vl : result_data[head];
   assign retire_fault_o   = result_fault[head];
+  assign commit_valid_o   = (count != '0) && ent[head].valid && !completed[head] &&
+                            sxrv_pkg::sxrv_is_store(ent[head].op);
+  assign commit_idx_o     = 4'(head);
+  assign commit_gen_o     = ent[head].gen;
   assign retire_flags_o   = result_flags[head];
   assign retire_tval_o  = result_tval[head];
 

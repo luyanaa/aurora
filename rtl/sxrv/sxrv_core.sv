@@ -163,6 +163,12 @@ module sxrv_core #(
   // physical registers that the recovery has already recycled.
   logic                                     seq_kill;
 
+  // Store commit, routed to both memory units. Only one of them can be busy at a time, so both see the
+  // same grant and each latches it only if it names the operation it holds.
+  logic                                     st_commit_valid;
+  logic [3:0]                               st_commit_idx;
+  logic [3:0]                               st_commit_gen;
+
   logic [N_LANES-1:0]                       lane_fill_en;
   logic [N_LANES-1:0][$clog2(REGS)-1:0]      lane_fill_reg;
   logic [N_LANES-1:0][$clog2(ELEMS)-1:0]    lane_fill_elem;
@@ -215,6 +221,9 @@ module sxrv_core #(
       .fault_id_o     (fault_id_o),
       .fault_tval_o   (fault_tval_o),
       .flush_o        (seq_kill),
+      .st_commit_valid_o(st_commit_valid),
+      .st_commit_idx_o (st_commit_idx),
+      .st_commit_gen_o (st_commit_gen),
       .disp_valid_o   (disp_valid),
       .disp_ready_i   (disp_ready),
       .disp_req_o     (disp_req),
@@ -388,6 +397,9 @@ module sxrv_core #(
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
       .flush_i      (seq_kill),
+      .st_commit_valid_i(st_commit_valid),
+      .st_commit_idx_i(st_commit_idx),
+      .st_commit_gen_i(st_commit_gen),
       .req_valid_i  (unit_valid[int'(sxrv_pkg::FU_HBLSU)]),
       .req_ready_o  (hblsu_ready),
       .req_i        (unit_req[int'(sxrv_pkg::FU_HBLSU)]),
@@ -454,6 +466,9 @@ module sxrv_core #(
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
       .flush_i       (seq_kill),
+      .st_commit_valid_i(st_commit_valid),
+      .st_commit_idx_i(st_commit_idx),
+      .st_commit_gen_i(st_commit_gen),
       .disp_valid_i  (unit_valid[int'(sxrv_pkg::FU_HOLSU)]),
       .disp_ready_o  (holsu_ready),
       .disp_req_i    (unit_req[int'(sxrv_pkg::FU_HOLSU)]),

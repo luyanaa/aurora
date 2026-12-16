@@ -153,6 +153,17 @@ module tb_hblsu_env #(
 
   // Kill knob: pulse flush_i once, `kill_delay` busy cycles into an operation. It is a monitor
   // rather than a fork in the test so that the directed tests keep their straight-line shape.
+  // Store commit grant, as the sequencer drives it: a level naming the (idx, gen) that may write.
+  //
+  // By default it names whatever this unit is holding, which is the sequencer's rule reduced to a bench
+  // that runs one operation at a time - the operation in flight is the oldest by construction. The gate
+  // is exercised by holding it instead: store_commit_test withholds the grant and checks that not one
+  // byte of the operation reaches memory.
+  logic                    commit_hold;
+  wire                     st_commit_valid = !commit_hold && i_dut.busy_q;
+  wire [3:0]               st_commit_idx   = 4'(i_dut.idx_q);
+  wire [3:0]               st_commit_gen   = 4'(i_dut.gen_q);
+
   logic                    kill;
   int unsigned             kill_delay;        // 0 = no kill is armed
   int unsigned             kill_cnt;
@@ -197,6 +208,9 @@ module tb_hblsu_env #(
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
       .flush_i        (kill),
+      .st_commit_valid_i(st_commit_valid),
+      .st_commit_idx_i(st_commit_idx),
+      .st_commit_gen_i(st_commit_gen),
       .req_valid_i    (req_valid),
       .req_ready_o    (req_ready),
       .req_i          (req),
@@ -1313,7 +1327,8 @@ module tb_hblsu_env #(
   localparam int unsigned MASK_BASE = 32'h0000_F000;
   // Inside the RAM's decoded region, so a killed transfer reads real memory rather than the
   // model's out-of-range path: the kill has to work on the ordinary case.
-  localparam int unsigned KILL_BASE = 32'h0000_7000;
+  localparam int unsigned KILL_BASE   = 32'h0000_7000;
+  localparam int unsigned COMMIT_BASE = 32'h0000_8000;
 
   // ---------------------------------------------------------------------------
   // Writing the mask register
@@ -1511,6 +1526,91 @@ module tb_hblsu_env #(
       for (int unsigned g = 0; g < ELEMS; g++)
         if (vrf_mem[l][VREG_B][g] !== 64'h3C3C_3C3C_3C3C_3C3C) bad = bad + 1;
     check("kill: the load after a kill is unaffected", ok && (bad == 0));
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // The store commit gate
+  //
+  // A store's side effect cannot be undone, so the unit holds every byte until the sequencer says the
+  // operation is the oldest in the queue. Two things follow and both are checked here: a store whose
+  // grant never arrives writes nothing, and a store whose grant is late writes at the right moment -
+  // late enough that the fifo cannot have been filled by a drain that started before it.
+  // ---------------------------------------------------------------------------
+  task automatic store_commit_test();
+    bit ok, acc;
+    int unsigned bad;
+    int unsigned aw0, wb0, c0;
+    logic [7:0] b;
+
+    for (int unsigned i = 0; i < VL_ELEMS * 8; i++) mem_poke_port(64'(COMMIT_BASE) + 64'(i), 8'hE7);
+    fill_vreg(VREG_A, 64'hA5A5_0000_0000_0000, 64'd5);
+    clear_hits();
+
+    // (a) The grant is withheld: nothing may reach the write channels, whatever else the unit does.
+    aw0 = axi_aw_bursts;
+    wb0 = axi_w_beats;
+    commit_hold = 1'b1;
+    @(negedge clk_i);
+    drive_req(1'b1, 64'(COMMIT_BASE), VREG_A, 10, VL_ELEMS, 1'b1);
+    wait_accept(acc);
+    repeat (20) @(negedge clk_i);
+    check("store commit: a withheld grant keeps AW off the bus", axi_aw_bursts == aw0);
+    check("store commit: a withheld grant keeps W off the bus", axi_w_beats == wb0);
+    bad = 0;
+    for (int unsigned i = 0; i < VL_ELEMS * 8; i++) begin
+      mem_peek_port(64'(COMMIT_BASE) + 64'(i), b);
+      if (b !== 8'hE7) bad = bad + 1;
+    end
+    check("store commit: a withheld grant leaves memory untouched", bad == 0);
+    // The operation is still outstanding, so a kill can remove it - and must, without a byte written.
+    kill = 1'b1;
+    @(negedge clk_i);
+    kill = 1'b0;
+    ok = 1'b0;
+    for (int unsigned n = 0; n < 200; n = n + 1) begin
+      if (done_valid) begin ok = (done.idx == 4'(10)) && !done.fault; break; end
+      @(negedge clk_i);
+    end
+    check("store commit: a killed store retires without writing", ok);
+    repeat (3) @(negedge clk_i);
+    check("store commit: the killed store sent no AW at all", axi_aw_bursts == aw0);
+    check("store commit: the unit is idle after the killed store", !i_dut.busy_q);
+    req_gen = req_gen + 1;
+    commit_hold = 1'b0;
+
+    // (b) The grant arrives late: no address may appear while it is withheld, and every byte must land
+    // once it does. The hold is timed by the test rather than by the unit, which is the point - a unit
+    // that started draining early would show up here as an AW on the bus before the release.
+    aw0 = axi_aw_bursts;
+    c0  = cyc;
+    commit_hold = 1'b1;
+    @(negedge clk_i);
+    drive_req(1'b1, 64'(COMMIT_BASE), VREG_A, 11, VL_ELEMS, 1'b1);
+    wait_accept(acc);
+    repeat (12) @(negedge clk_i);
+    check("store commit: no address appears while the grant is withheld", axi_aw_bursts == aw0);
+    commit_hold = 1'b0;
+    wait_done(11, ok);
+    ok = ok && acc;
+    req_gen  = req_gen + 1;
+    n_stores = n_stores + 1;
+    check("store commit: the late-granted store completes", ok);
+    bad = 0;
+    for (int unsigned i = 0; i < VL_ELEMS * 8; i++) begin
+      logic [63:0] exp;
+      logic [7:0]  expb;
+      exp  = 64'hA5A5_0000_0000_0000 + 64'(i / 8) * 64'd5;
+      expb = exp[(i % 8) * 8 +: 8];
+      mem_peek_port(64'(COMMIT_BASE) + 64'(i), b);
+      if (b !== expb) begin
+        bad = bad + 1;
+        if (bad < 4)
+          $display("FAIL [lat%0d] commit region byte %0d: got %02h expected %02h",
+                   LATENCY, i, b, expb);
+      end
+    end
+    check("store commit: the late-granted store is byte-exact", bad == 0);
+    check("store commit: the late-granted store waited for its grant", (cyc - c0) >= 12);
   endtask
 
   // ---------------------------------------------------------------------------
@@ -1940,6 +2040,7 @@ module tb_sxrv_hblsu;
     i_env4.masked_load_test();
     i_env4.ar_backpressure_test();
     i_env4.kill_test();
+    i_env4.store_commit_test();
     i_env4.vl_edge_test();
 
     axi_ram_direct_test();

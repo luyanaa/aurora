@@ -826,6 +826,14 @@ package sxrv_pkg;
            (op == OP_DMA2D);
   endfunction
 
+  // Does the operation write memory? A store has a side effect the pipeline cannot undo, so the
+  // distinction between "may read" and "may write" is the one the commit gate is built on: a read
+  // can be discarded, a write cannot. Note that a gather is a load and a scatter is a store even
+  // though both go through the same unit.
+  function automatic logic sxrv_is_store(input op_e op);
+    return (op == OP_VST) || (op == OP_VST_ACC) || (op == OP_VSCATTER);
+  endfunction
+
   // Reads two vector source registers?
   function automatic logic sxrv_reads_two(input op_e op);
     return (op == OP_VALU) || (op == OP_VREC) || (op == OP_VSCAN);

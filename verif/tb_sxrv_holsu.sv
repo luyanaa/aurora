@@ -301,6 +301,13 @@ module tb_holsu_env #(
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
       .flush_i        (flush),
+      // The commit grant is held high here: the sequencer's rule ("the oldest entry in the queue may
+      // write") is what the grant encodes, and this bench drives one operation at a time, so every
+      // operation it dispatches is the oldest by construction. The gate itself is tested where a
+      // store can be withheld - verif/tb_sxrv_hblsu.sv, store_commit_test.
+      .st_commit_valid_i(1'b1),
+      .st_commit_idx_i(disp_req.idx),   // the grant names whatever this bench is holding
+      .st_commit_gen_i(disp_req.gen),
       .disp_valid_i   (disp_valid),
       .disp_ready_o   (disp_ready),
       .disp_req_i     (disp_req),
