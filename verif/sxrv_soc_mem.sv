@@ -93,6 +93,10 @@ module sxrv_soc_axi_port #(
     output logic [ADDR_W-1:0]       rd_win_o,
     input  logic [DATA_W-1:0]       rd_win_data_i,
     output logic                    wr_fire_o,
+    // The port has a beat and an address that belong together and is asking for the array write
+    // port. Separate from wr_fire_o because the arbiter needs the request, not the result: a
+    // grant computed only from fires cannot reach a port whose peer never fires.
+    output logic                    wr_req_o,
     output logic [ADDR_W-1:0]       wr_win_o,
     output logic [DATA_W-1:0]       wr_data_o,
     output logic [DATA_W/8-1:0]     wr_strb_o,
@@ -166,70 +170,109 @@ module sxrv_soc_axi_port #(
   end
 
   // ---------------------------------------------------------------------------
-  // Write engine: latch AW and W independently, apply together, answer one B
+  // Write engine: a burst, one beat per array grant
+  //
+  // This model used to accept exactly one beat per AW - it answered SLVERR on any AWLEN != 0, on
+  // the reasoning that "the HBLSU stores one element per AW". That was true of the first HBLSU and
+  // is not true of this one: a full vector store is one burst of ELEMS/EPB beats (eight 64-byte
+  // beats for 64 binary64 elements on a 512-bit bus), so the first loop kernel wrote exactly one
+  // beat per strip and then hung with AWLEN = 7 never answered. The address is now latched with
+  // its length and advanced per beat, and the response is deferred to the last one.
   // ---------------------------------------------------------------------------
   logic              aw_have;
   logic [ID_W-1:0]   aw_id_q;
   logic [ADDR_W-1:0] aw_addr_q;
   logic [7:0]        aw_len_q;
+  logic [2:0]        aw_size_q;
+  logic [1:0]        aw_burst_q;
+  logic [7:0]        aw_beat_q;
   logic              w_have;
   logic [DATA_W-1:0] w_data_q;
   logic [DATA_W/8-1:0] w_strb_q;
+  logic              w_last_q;
   logic              b_valid_q;
   logic [ID_W-1:0]   b_id_q;
   logic [1:0]        b_resp_q;
 
   assign aw_ready = !aw_have && !b_valid_q;
+  // W may lead AW, which AXI permits and the core's write path does: the beat is held until the
+  // address that says where it goes has arrived.
   assign w_ready  = !w_have && !b_valid_q;
   assign b_valid  = b_valid_q;
   assign b_id     = b_id_q;
   assign b_resp   = b_resp_q;
 
-  assign wr_fire_o = aw_have && w_have && wr_grant_i;
+  assign wr_req_o  = aw_have && w_have;
+  assign wr_fire_o = wr_req_o && wr_grant_i;
   assign wr_win_o  = window(aw_addr_q);
   assign wr_data_o = w_data_q;
   assign wr_strb_o = w_strb_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      aw_have  <= 1'b0;
-      aw_id_q  <= '0;
+      aw_have   <= 1'b0;
+      aw_id_q   <= '0;
       aw_addr_q <= '0;
-      aw_len_q <= '0;
-      w_have   <= 1'b0;
-      w_data_q <= '0;
-      w_strb_q <= '0;
+      aw_len_q  <= '0;
+      aw_size_q <= '0;
+      aw_burst_q <= '0;
+      aw_beat_q <= '0;
+      w_have    <= 1'b0;
+      w_data_q  <= '0;
+      w_strb_q  <= '0;
+      w_last_q  <= 1'b0;
       b_valid_q <= 1'b0;
-      b_id_q   <= '0;
-      b_resp_q <= 2'b00;
+      b_id_q    <= '0;
+      b_resp_q  <= 2'b00;
     end else begin
       if (aw_valid && aw_ready) begin
-        aw_have   <= 1'b1;
-        aw_id_q   <= aw_id;
-        aw_addr_q <= aw_addr;
-        aw_len_q  <= aw_len;
+        aw_have    <= 1'b1;
+        aw_id_q    <= aw_id;
+        aw_addr_q  <= aw_addr;
+        aw_len_q   <= aw_len;
+        aw_size_q  <= aw_size;
+        aw_burst_q <= aw_burst;
+        aw_beat_q  <= 8'd0;
       end
       if (w_valid && w_ready) begin
         w_have   <= 1'b1;
         w_data_q <= w_data;
         w_strb_q <= w_strb;
+        w_last_q <= w_last;
       end
       if (wr_fire_o) begin
-        aw_have   <= 1'b0;
-        w_have    <= 1'b0;
-        b_valid_q <= 1'b1;
-        b_id_q    <= aw_id_q;
-        // A write burst (AWLEN != 0) would need one array write per beat, and no client of this
-        // model issues one: the core is configured with AxiBurstWriteEn = 0 and the HBLSU stores
-        // one element per AW. It is refused with SLVERR rather than silently writing the first
-        // beat `len` times.
-        b_resp_q  <= (in_range(aw_addr_q) && aw_len_q == 8'd0) ? 2'b00 : 2'b10;
+        w_have <= 1'b0;
+        // One array write per beat. The address advances by the transfer size, not by the bus
+        // width: a narrow beat would otherwise walk off its own element.
+        aw_addr_q <= aw_addr_q + (ADDR_W'(1) << aw_size_q);
+        aw_beat_q <= aw_beat_q + 8'd1;
+        if (aw_beat_q == aw_len_q) begin
+          aw_have   <= 1'b0;
+          b_valid_q <= 1'b1;
+          b_id_q    <= aw_id_q;
+          // A single beat may be FIXED or INCR (the core's write path uses either); a burst
+          // must be INCR, because FIXED would mean writing the same address len+1 times and
+          // nothing here does that on purpose.
+          b_resp_q  <= (in_range(aw_addr_q) &&
+                        ((aw_len_q == 8'd0) ? 1'b1 : (aw_burst_q == 2'b01))) ? 2'b00 : 2'b10;
+        end
       end
       if (b_valid_q && b_ready) begin
         b_valid_q <= 1'b0;
       end
     end
   end
+
+  // Both sides of the handshake are checked here rather than trusted: a model that quietly drops
+  // the wrong beat is harder to debug than one that stops.
+  // synopsys translate_off
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && wr_fire_o) begin
+      if (w_last_q !== (aw_beat_q == aw_len_q))
+        $fatal(1, "sxrv_soc_mem: WLAST does not fall on the last beat of the burst");
+    end
+  end
+  // synopsys translate_on
 
   // ---------------------------------------------------------------------------
   // Simulation-only sanity: the port is a bus device, so an address it cannot serve must be
@@ -380,8 +423,8 @@ module sxrv_soc_mem #(
       .w_ready(p0_w_ready),
       .b_id(p0_b_id), .b_resp(p0_b_resp), .b_valid(p0_b_valid), .b_ready(p0_b_ready),
       .rd_win_o(p0_rd_win), .rd_win_data_i(p0_rd_data),
-      .wr_fire_o(p0_wr_fire), .wr_win_o(p0_wr_win), .wr_data_o(p0_wr_data),
-      .wr_strb_o(p0_wr_strb), .wr_grant_i(p0_wr_grant)
+      .wr_fire_o(p0_wr_fire), .wr_req_o(p0_wr_req), .wr_win_o(p0_wr_win),
+      .wr_data_o(p0_wr_data), .wr_strb_o(p0_wr_strb), .wr_grant_i(p0_wr_grant)
   );
 
   sxrv_soc_axi_port #(
@@ -399,22 +442,28 @@ module sxrv_soc_mem #(
       .w_ready(p1_w_ready),
       .b_id(p1_b_id), .b_resp(p1_b_resp), .b_valid(p1_b_valid), .b_ready(p1_b_ready),
       .rd_win_o(p1_rd_win), .rd_win_data_i(p1_rd_data),
-      .wr_fire_o(p1_wr_fire), .wr_win_o(p1_wr_win), .wr_data_o(p1_wr_data),
-      .wr_strb_o(p1_wr_strb), .wr_grant_i(p1_wr_grant)
+      .wr_fire_o(p1_wr_fire), .wr_req_o(p1_wr_req), .wr_win_o(p1_wr_win),
+      .wr_data_o(p1_wr_data), .wr_strb_o(p1_wr_strb), .wr_grant_i(p1_wr_grant)
   );
 
-  // One array write port, alternating between the ports after every applied write.
-  logic wr_last_port;
-  assign p0_wr_grant = !wr_last_port;
-  assign p1_wr_grant =  wr_last_port;
+  // One array write port, granted in turn between the ports that are asking for it. The first
+  // version granted it to port 0 by default and alternated only when a write *fired*, so port 1
+  // could wait forever for a grant that only port 0 could release - which is exactly what the
+  // first vector store did, and the reason it stalled after one beat. A grant has to be computed
+  // from requests.
+  logic              wr_last_port;
+  logic              p0_wr_req, p1_wr_req;
+
+  assign p0_wr_grant = p0_wr_req && (!p1_wr_req || !wr_last_port);
+  assign p1_wr_grant = p1_wr_req && (!p0_wr_req ||  wr_last_port);
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       wr_last_port <= 1'b0;
-    end else if (p0_wr_fire) begin
-      wr_last_port <= 1'b1;
     end else if (p1_wr_fire) begin
       wr_last_port <= 1'b0;
+    end else if (p0_wr_fire) begin
+      wr_last_port <= 1'b1;
     end
   end
 

@@ -58,7 +58,7 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
-        tc-encodings spike-golden \
+        tc-encodings spike-golden soc-build soc-stream soc-prog-stream soc-stale-check \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -249,7 +249,9 @@ tc-encodings:
 #               soc/sxrv_c64a6 into its config/target/, where ${TARGET_CFG} looks for it
 #   soc-elab    lint-only elaboration of the whole SoC: the patched core, the vector backend,
 #               the two-master memory and verif/tb_sxrv_soc.sv, all in one compile
-#   soc-sim     build and run the same thing on the image built by soc-prog
+#   soc-build   build the simulation binary (both kernels share it)
+#   soc-sim     run the twelve-instruction smoke program
+#   soc-stream  run the loop kernel: 16 strips of 64 binary64 elements, C = A + B
 #
 # None of these are part of `check`: the CVA6 sources are a submodule plus a prepared tree, so a
 # machine without them must still be able to run the unit suite.
@@ -290,7 +292,13 @@ soc-elab: soc-target
 soc-prog:
 	@./scripts/build_soc_prog.sh soc_smoke
 
-soc-sim: soc-target
+soc-prog-stream:
+	@./scripts/build_soc_prog.sh soc_stream
+
+# The build and the run are separate targets because the same binary runs both kernels: one
+# instruction stream of twelve instructions, and one loop of sixteen strips. Rebuilding between
+# them would cost five minutes per run and, worse, would hide which of the two changed.
+soc-build: soc-target
 	@mkdir -p $(BUILD) $(TMPDIR)
 	CVA6_REPO_DIR=$(CURDIR)/$(CVA6_TREE) TARGET_CFG=sxrv_c64a6 \
 	  HPDCACHE_DIR=$(CURDIR)/$(CVA6_TREE)/core/cache_subsystem/hpdcache \
@@ -300,8 +308,28 @@ soc-sim: soc-target
 	  $(SOC_PKG) $(CVA6_TREE)/verilator_config.vlt soc/sxrv_c64a6/verilator.vlt \
 	  -f $(CVA6_TREE)/config/target/sxrv_c64a6/Flist.cva6 \
 	  $(SOC_SRCS)
-	./$(BUILD)/obj_soc/sim_soc +prog=verif/toolchain/golden/soc_smoke.hex \
-	  +data=verif/toolchain/golden/soc_smoke_data.hex
+
+# A run does not rebuild. `soc-build` is explicit because a Verilator rebuild of the whole SoC is
+# six minutes and iterating on a kernel must not pay it - but a run against a binary older than the
+# sources is the one mistake this project has made twice, so it is refused rather than warned about.
+SOC_BIN := $(BUILD)/obj_soc/sim_soc
+
+soc-stale-check:
+	@test -x $(SOC_BIN) || { echo "missing $(SOC_BIN): run 'make soc-build'"; exit 2; }
+	@newest=$$(ls -t $(SOC_SRCS) $(SOC_PKG) | head -1); \
+	 if [ "$$newest" -nt $(SOC_BIN) ]; then \
+	   echo "REFUSING: $$newest is newer than $(SOC_BIN) - run 'make soc-build'"; exit 2; \
+	 fi
+
+soc-sim: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_smoke.hex \
+	  +data=verif/toolchain/golden/soc_smoke_data.hex +kernel=smoke
+
+# The first loop: 16 strips of 64 binary64 elements, C = A + B, with the pointers advanced by the
+# *active* length vsetvli returned. 48 allocations against a free list of 32, so a rename leak
+# cannot survive it - which is the reason it exists.
+soc-stream: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_stream.hex +kernel=stream
 
 # The reference result of verif/toolchain/rvv_triad.S, produced by Spike. Not part of `check`:
 # it needs the RISC-V GNU toolchain and a Spike binary, and the upstream build is a fifteen-minute

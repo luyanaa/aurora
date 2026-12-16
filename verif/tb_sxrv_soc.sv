@@ -90,6 +90,14 @@ module tb_sxrv_soc;
   // same values would be a check of the *cache*, not of the vector unit.
   localparam logic [63:0] C_ADDR  = 64'h0000_0000_8000_2800;
   localparam logic [63:0] C2_ADDR = 64'h0000_0000_8000_2200;
+  // The loop kernel's arrays, matching verif/toolchain/soc/soc_stream.S: three 8 KiB regions on
+  // separate pages, filled through the back door and read through it, because the vector unit is a
+  // second bus master with no path into the D$.
+  localparam logic [63:0] SA_ADDR = 64'h0000_0000_8000_2000;
+  localparam logic [63:0] SB_ADDR = 64'h0000_0000_8000_4000;
+  localparam logic [63:0] SC_ADDR = 64'h0000_0000_8000_6000;
+  localparam int unsigned SN_ELEM = 1024;   // NSTRIP * VL in the program
+  localparam int unsigned SVL     = 64;     // elements per strip, the value it sets vl to
 
   localparam int unsigned LANES    = sxrv_pkg::SIM_LANES;
   // The scalar port is the core's own width; the vector port is the die's 512 bits, which is what
@@ -350,6 +358,7 @@ module tb_sxrv_soc;
   // ---------------------------------------------------------------------------
   int unsigned cycles;
   int unsigned max_cycles = 200000;
+  string        kernel_name;
   int unsigned checks, errors;
   int unsigned faults_seen;
   int unsigned disp_events;
@@ -456,6 +465,32 @@ module tb_sxrv_soc;
     end
   end
 
+  // The vector bus and the store-commit grant. A store that never completes is either ungranted -
+  // the sequencer only names the queue head - or granted and stuck on the bus, and those two want
+  // opposite debugging, so the trace says which.
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (rst_n && trace_en) begin
+      if (vec_st_commit_valid)
+        $display("[%0d] st_grant idx=%0d gen=%0d", cycles, vec_st_commit_idx, vec_st_commit_gen);
+      if (vec_awvalid && vec_awready)
+        $display("[%0d] vec AW addr=%016h len=%0d size=%0d", cycles, vec_awaddr, vec_awlen,
+                 vec_awsize);
+      if (vec_wvalid && vec_wready)
+        $display("[%0d] vec W last=%0b strb=%h", cycles, vec_wlast, vec_wstrb);
+      if (vec_bvalid) $display("[%0d] vec B resp=%0d", cycles, vec_bresp);
+      if (vec_arvalid && vec_arready)
+        $display("[%0d] vec AR addr=%016h len=%0d", cycles, vec_araddr, vec_arlen);
+      // The store drain, lane 0: a W burst that stops after one beat is either not being fed
+      // (st_cnt stays zero) or not being granted (w_state stuck), and these five numbers say which.
+      if (i_vec.i_hblsu.st_active_q && (cycles < 900))
+        $display("[%0d] st lane0 cnt=%0d iss_beat=%0d/%0d iss_sub=%0d dr_en=%0b cap_vld=%0b w_state=%0d w_beat=%0d",
+                 cycles, i_vec.i_hblsu.st_cnt[0], i_vec.i_hblsu.st_iss_beat[0],
+                 i_vec.i_hblsu.op_beats[0], i_vec.i_hblsu.st_iss_sub[0],
+                 i_vec.i_hblsu.st_dr_en[0], i_vec.i_hblsu.st_cap_vld[0],
+                 i_vec.i_hblsu.w_state, i_vec.i_hblsu.w_beat);
+    end
+  end
+
   // The CV-X-IF boundary: what the core offers and what the sequencer accepts.
   always_ff @(posedge clk or negedge rst_n) begin
     if (rst_n && trace_en) begin
@@ -481,6 +516,82 @@ module tb_sxrv_soc;
   // nothing else. A rename leak is invisible to every data check in this file - it moves no data -
   // so it needs its own statement, printed with the numbers rather than only as a verdict:
   // "two registers missing" is a diagnosis, "the free list is wrong" is a bug report.
+  // The loop kernel's inputs, written through the back door before reset is released. A is i and
+  // B is 2i as binary64, so C must be 3i - exact for every element here, and different for every
+  // element, which is what makes an off-by-one strip or a permuted lane fail rather than land on
+  // the right answer by luck.
+  task automatic fill_stream_inputs();
+    for (int unsigned e = 0; e < SN_ELEM; e++) begin
+      @(negedge clk);
+      pre_we   = 1'b1;
+      pre_addr = SA_ADDR + 64'(e) * 64'd8;
+      pre_data = $realtobits(real'(e));
+    end
+    for (int unsigned e = 0; e < SN_ELEM; e++) begin
+      @(negedge clk);
+      pre_we   = 1'b1;
+      pre_addr = SB_ADDR + 64'(e) * 64'd8;
+      pre_data = $realtobits(2.0 * real'(e));
+    end
+    @(negedge clk);
+    pre_we = 1'b0;
+    $display("filled A[i] = i and B[i] = 2i for %0d elements at %016h / %016h",
+             SN_ELEM, SA_ADDR, SB_ADDR);
+  endtask
+
+  // Run the loop kernel and check it. Separate from the smoke path because the two ask different
+  // questions: smoke has a single result address to poll and eight elements to compare, while the
+  // loop has no completion signal other than its own trap and 1024 elements to compare, and the
+  // failures worth printing are a count, a first index and which strips went wrong.
+  task automatic run_stream_kernel();
+    int unsigned   bad, first_bad;
+    logic [63:0]   exp;
+    logic [15:0]   bad_strips;
+    bad        = 0;
+    first_bad  = 0;
+    bad_strips = '0;
+
+    for (int unsigned i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+    chk("the loop kernel reached its trap", same_pc_count > 50);
+    // The scalar core stops before the vector unit does: the last strips are still in the queue,
+    // and a store that has not been granted has not written memory. Draining is part of the check,
+    // not a delay - a queue that never empties is the failure.
+    for (int unsigned i = 0; i < 400000; i++) begin
+      @(negedge clk);
+      if (vec_empty && (vec_count == 5'd0)) break;
+    end
+    chk("the vector queue drained after the last strip", vec_empty && (vec_count == 5'd0));
+
+    for (int unsigned e = 0; e < SN_ELEM; e++) begin
+      peek_addr = SC_ADDR + 64'(e) * 64'd8;
+      #1;
+      exp = $realtobits(3.0 * real'(e));
+      if (peek_data !== exp) begin
+        if (bad == 0) first_bad = e;
+        bad_strips[e / SVL] = 1'b1;
+        bad++;
+        if (bad <= 4)
+          $display("  C[%0d] = %016h, expected %016h (A + B)", e, peek_data, exp);
+      end
+    end
+    chk($sformatf("all %0d elements of C are A + B (%0d wrong, first at %0d, strips %04h)",
+                  SN_ELEM, bad, first_bad, bad_strips), bad == 0);
+
+    // A short dump of the boundaries as well as the interior: the first strip and the last are
+    // where a strip-mine gets its pointer arithmetic wrong, and the interior is where a
+    // mis-indexed lane shows up.
+    for (int unsigned k = 0; k < 4; k++) begin
+      for (int unsigned e = 0; e < 2; e++) begin
+        peek_addr = SC_ADDR + (64'(k) * 64'(SN_ELEM / 4) + 64'(e)) * 64'd8;
+        #1;
+        $display("  C[%0d] = %016h", k * (SN_ELEM / 4) + e, peek_data);
+      end
+    end
+  endtask
+
   task automatic chk_empty_free_list();
     int unsigned want;
     want = 32'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS);
@@ -528,18 +639,35 @@ module tb_sxrv_soc;
     vec_flush = 1'b0;
 
     if (!$value$plusargs("prog=%s", prog_hex)) prog_hex = "verif/toolchain/golden/soc_smoke.hex";
-    if (!$value$plusargs("data=%s", data_hex)) data_hex = "verif/toolchain/golden/soc_smoke_data.hex";
+    if (!$value$plusargs("kernel=%s", kernel_name)) kernel_name = "smoke";
+    // The data image belongs to the smoke program. The loop kernel's inputs are computed and
+    // written by this testbench instead, so that the input and the expectation cannot drift apart
+    // in a committed file - and so that a kernel run does not quietly preload somebody else's
+    // bytes into the array it is about to fill.
+    if (!$value$plusargs("data=%s", data_hex))
+      data_hex = (kernel_name == "smoke") ? "verif/toolchain/golden/soc_smoke_data.hex" : "";
     void'($value$plusargs("max_cycles=%d", max_cycles));
     trace_en = $test$plusargs("trace");
+    if ((kernel_name != "smoke") && (kernel_name != "stream")) begin
+      errors++;
+      $display("  FAIL unknown kernel '%s' (smoke, stream)", kernel_name);
+    end
 
     // Reset, preload, then release. Both images go in while the core is held in reset, so that no
     // fetch can race them and see a half-written program.
     rst_n = 1'b0;
     repeat (8) @(negedge clk);
     preload(prog_hex, PROG_BASE);
-    preload(data_hex, DATA_ADDR);
+    if (data_hex.len() != 0) preload(data_hex, DATA_ADDR);
+    if (kernel_name == "stream") fill_stream_inputs();
     repeat (4) @(negedge clk);
     rst_n = 1'b1;
+
+    if (kernel_name == "stream") begin
+      // The loop kernel announces itself by reaching its own trap: there is no single result
+      // element to poll, and polling one would race the analogue of eleven strips.
+      run_stream_kernel();
+    end else begin
 
     // Wait for the vector result array. The counter, not the clock, bounds the run: a Verilator
     // model with a stalled pipeline has no "wall clock" to time out against.
@@ -580,6 +708,8 @@ module tb_sxrv_soc;
       chk($sformatf("C2[%0d] = 5 as stored by vse64", e), peek_data == 64'd5);
     end
 
+    end   // kernel == smoke
+
     // The queue is empty and the program stopped: two independent statements that the vector
     // side finished rather than that the testbench gave up.
     chk("the vector queue is empty", vec_empty && (vec_count == 5'd0));
@@ -609,8 +739,8 @@ module tb_sxrv_soc;
     end
 
     $display("");
-    $display("cycles=%0d accepts=%0d dispatches=%0d dual=%0d faults=%0d",
-             cycles, vec_perf_accept, disp_events, dual_seen, faults_seen);
+    $display("kernel=%s cycles=%0d accepts=%0d dispatches=%0d dual=%0d faults=%0d",
+             kernel_name, cycles, vec_perf_accept, disp_events, dual_seen, faults_seen);
     $display("viq_count=%0d free_pr=%0d empty=%0d vector_elems=%0d stall=%0d",
              vec_count, vec_free_pr, vec_empty, vec_perf_elem, vec_perf_stall);
     $display("commits=%0d last_pc=%016h invalid_acks=%0d", retire_count, last_retire_pc,

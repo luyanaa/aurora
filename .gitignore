@@ -22,3 +22,6 @@ ppa/logs/*.log
 
 # Regression run logs (results are committed, raw logs are not)
 regression/logs/*.log
+
+# CVA6 writes this when its tracer is compiled in; it is a simulation artefact.
+trace_hart_0.dasm

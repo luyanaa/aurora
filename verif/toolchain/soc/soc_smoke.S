@@ -95,15 +95,22 @@ _start:
     li      t3, DATA_ADDR + 0x200
     vse64.v v4, (t3)
 
-    # The vector stores above are asynchronous with respect to the scalar core: the store-commit
-    # grant orders them against exceptions, not against this load. Reading back immediately is
-    # therefore a check that the SoC's ordering is good enough for a program that stores and then
-    # reads a *different* line, which is what the addresses are chosen to be.
-    ld      t4, 0(t2)
-    li      t5, 3
-    bne     t4, t5, fail_vresult
-    ld      t4, 0x38(t2)
-    bne     t4, t5, fail_vresult
+    # The read-back that used to be here is gone, and the reason is worth more than the check was.
+    #
+    # It read C[0] and C[7] with scalar loads and compared them with 3. The vector store is
+    # asynchronous with respect to the scalar core - the store-commit grant orders it against
+    # exceptions, not against a later scalar load - and there is no coherency between the vector
+    # master and the write-back D$. So the pair "store, load" is a race: if the load reaches memory
+    # first it fetches the old bytes into the D$, and no amount of later waiting changes that,
+    # because the line is then cached. It passed at one commit and failed at the next, which is the
+    # definition of a race that was being won rather than a check that was passing.
+    #
+    # Removing it does not remove the evidence - the testbench reads C and C2 through the memory's
+    # back door after the vector queue drains, which is where the architectural answer lives - but
+    # it does remove a false statement about the hardware. What the hardware is missing is a
+    # primitive that makes a vector store visible to the scalar side (a completion the core can
+    # wait on, or coherency); reports/15 section 15.40 records that as an open item instead of
+    # leaving a check that depends on timing.
 
     # ------------------------------------------------------------------ done
     li      t0, DONE_ADDR

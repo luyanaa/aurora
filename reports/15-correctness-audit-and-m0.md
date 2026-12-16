@@ -2895,3 +2895,120 @@ whose *arithmetic* is an invariant of the machine: every allocation has exactly 
 and the total is a constant at quiescence. That is now asserted in the unit bench and in the SoC, and
 the numbers are printed rather than only compared, because "two registers missing" is a diagnosis and
 "the free list is wrong" is a bug report.
+
+## 15.40 The first loop: sixteen strips, and what a burst store exposed
+
+`soc_smoke.S` is twelve instructions and one vector operation per instruction. It cannot fail for
+anything that needs repetition: a register that is never returned, a pointer advanced by the wrong
+amount, a vsetvli whose result is stale by one strip. §15.39 showed what a *twelve-instruction* program
+can still find, but the leak it found would have killed a loop in four iterations and the program could
+not have said so.
+
+`verif/toolchain/soc/soc_stream.S` is the first loop. One vsetvli and one strip of 64 binary64 elements
+per iteration, sixteen iterations, `C[i] = A[i] + B[i]`, with the three pointers advanced by
+`vl * 8` where `vl` is what vsetvli returned in a scalar register - not by a constant, and not by
+VLMAX. It is STREAM's *add* and not its *triad*: the triad form needs a scalar broadcast into a vector
+register (`vfmv.v.f` or the `.vf` arithmetic forms) and neither is in the datapath. What the triad
+form would add is one more operand class; what it would not add is another way to exercise the loop,
+the strip-mine or the rename.
+
+The inputs are not a committed image. `tb_sxrv_soc` fills A with `i` and B with `2i` through the
+memory's back door and computes the expectation, `3i`, itself, so that the input and the check cannot
+drift apart in a file - and every element differs from every other, so an off-by-one strip, a swapped
+array or a permuted lane fails on the element it corrupted rather than landing on the right answer.
+
+### 15.40.1 Two defects, both in the model and neither in the RTL
+
+The first run of the kernel hung: 1024 elements expected, 64 computed, `viq_count = 2`, the queue
+frozen, and the core pinned. The store of the first strip was dispatched and never completed.
+
+The trace added for this (`+trace`, now printing the vector AW/W/B/AR channels and the HBLSU's
+lane-0 store state) showed an AW with `len = 7`, one W beat, and then nothing: the write data channel
+had delivered one 64-byte beat of an eight-beat burst and stopped. Two defects in
+`verif/sxrv_soc_mem.sv`, the SoC's memory model:
+
+* **The write engine only implemented `AWLEN == 0`.** It latched one AW and one W beat, applied one
+  write and answered. Its own comment said "the HBLSU stores one element per AW", which was true of
+  the first HBLSU and is not true of this one: a full vector store is one burst of
+  `ELEMS/EPB` beats. The model now latches the address with its length, advances the address by the
+  transfer size per beat, defers the response to the last beat, and refuses a non-INCR burst rather
+  than aliasing it.
+* **The write grant could not reach port 1.** It was `p1_wr_grant = wr_last_port`, and `wr_last_port`
+  was set only when *port 0 fired* - so the vector port had to wait for the scalar core to write
+  something before it could write at all. The smoke program happened to satisfy that (the core writes
+  its stage-1 sentinel early), which is exactly why the defect survived twelve instructions. It is
+  now a grant over requests (`wr_req_o` from each port), so an idle port cannot starve the other.
+
+Both are model defects, and the distinction matters: the HBLSU's burst write is what AXI requires of a
+512-bit master storing 512 bytes, and the RTL was right. What was wrong was the thing that claimed to
+be a memory, and the comment that recorded an assumption nobody had re-checked.
+
+### 15.40.2 The smoke program's read-back was a race, and is gone
+
+Fixing the model made `soc_smoke` fail its *own* internal check: `FAIL_VRESULT`, the scalar read-back
+of `C[0]` after the vector store. The testbench's checks of the same bytes passed, so memory was
+correct and the program's load had read it too early.
+
+That read-back had always been a race. A vector store retires only after its B response, but a later
+*scalar* load does not wait for it: there is no coherency between the vector master and the write-back
+D$, and no completion primitive the core can wait on. If the load reaches memory first the D$ fills with
+the old line and no amount of later waiting changes it. The pair passed at one commit and fails at the
+next, with two changes in between that have nothing to do with ordering - which is the definition of a
+check that was being won rather than one that was passing.
+
+The read-back has been removed from the program, and the paragraph that used to stand there - "the
+addresses are chosen so that the load does not depend on the store" - is replaced by why it does. The
+evidence for the architectural result is the testbench's back-door read after the queue drains, which
+is where it always actually came from. What the hardware is missing is now an open item instead of a
+check that depends on timing:
+
+* a completion primitive a scalar instruction can wait on (`vse64` plus a scored wait, or `vmv.x.s`
+  after a store), **or**
+* coherency between the vector master and the D$.
+
+One of those is needed before any program can consume a vector store from the scalar side, which is
+most programs. §15.38.5 recorded the coherency half; this records the primitive that would avoid
+needing it.
+
+### 15.40.3 Measured
+
+| | `make soc-sim` (smoke) | `make soc-stream` (the loop) |
+| --- | --- | --- |
+| checks / errors | 21 / 0 | 7 / 0 |
+| cycles | 567 | 5516 |
+| CV-X-IF accepts | 7 | 80 |
+| dispatch events (dual) | 5 (1) | 64 (0) |
+| vector elements | 16 | 1024 |
+| `free_pr` at quiescence | 32 | **32** |
+| `perf_stall_o` (bank denials, summed over lanes) | 0 | 512 |
+
+`accepts = 80` is exactly 16 vsetvli plus 64 vector instructions: the strip-mine issues what it should,
+and no transaction was accepted twice. `free_pr = 32` after 48 allocations is the leak fix of §15.39
+holding under repetition, which the twelve-instruction program could not demonstrate.
+
+The throughput number is the honest one and it is not good: 1024 elements in 5516 cycles is
+**0.19 elements per cycle**, against four lanes of peak. Each strip is strictly load, load, add, store,
+with no overlap between them - 345 cycles per 64-element strip, of which the two loads and the store
+account for nearly all of it (eight 64-byte beats each, at the model's per-beat latency). `dual = 0` for
+the whole kernel: the two dispatch ports never fire together, because the loop's four operations are a
+dependency chain and nothing in the machine yet lets the *next* strip start while this one drains.
+
+That is the M2 problem stated as a measurement rather than a design intent. Two things it wants, in the
+order the numbers point at them: chaining at element-group granularity, so that a load feeds the add
+before the load's last beat and the next strip's load can start while this strip's store drains; and a
+second look at why two HBLSU operations cannot overlap even when they are independent.
+
+### 15.40.4 What this closes and what it opens
+
+Closed: the loop-based kernel that §15.38.5 asked for as item 2, and with it the demonstration that the
+rename survives repetition. `make soc-stream` is a target, `soc-build` is separated from the runs so
+that a kernel can be re-run in five seconds instead of rebuilt in six minutes, and a run against a
+binary older than the RTL is refused rather than warned about.
+
+Opened, in order:
+
+1. **scalar-side completion for vector stores** (§15.40.2) - coherency or a scored wait, decided in the
+   memory map rather than in a program;
+2. **overlap between strips**: chaining and HBLSU concurrency, which is the whole 0.19-to-4 gap;
+3. `vstart`, `frm` and `fflags` across the boundary, unchanged from §15.38.5;
+4. the STREAM *triad* form, which needs the scalar broadcast that the `.vf` forms would provide.
