@@ -119,6 +119,14 @@ area must be at least their sum and should be close: 148.8 measured against 145 
 from the parts (22 + 95 + 28). The 2.6% agreement is evidence that the per-block numbers are
 not artefacts of how a block was cut.
 
+**Two of these rows describe blocks that have since grown, and one of the readings above was right
+for the wrong reason.** The rows are left as measured; report 15 §15.48 re-measures the queue and the
+sequencer and states what changed. In short: the queue is 183.1 kGE standalone and 163.6 kGE inside its
+parent, the sequencer is 184.1, and the *sum comparison* in the paragraph above — 148.8 measured against
+145 predicted from the parts — is a coincidence rather than a cross-check, because `synth -flatten` lets
+a parent cost less than the sum of its children measured alone. A standalone block number is an upper
+bound.
+
 **The shared TLB is 3× under budget, and the budget should move, not the RTL.** 82.1 kGE
 against 260. The RTL stores 64 entries × 4 ways of VPN/PPN/ASID as flops (5 268 of them) and
 compares tags directly; the budget row assumed a CAM-style lookup plus the full three-port

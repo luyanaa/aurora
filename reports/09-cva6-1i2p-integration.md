@@ -186,18 +186,21 @@ post-increment accesses, which is a P2 code-generation decision.
 | CVA6 | MMU/LSU extension | 85 |
 | **CVA6 total** | 904 base + 135 | **1 039** (limit 1 050) |
 | SX-RV | rename file | 22 |
-| SX-RV | 16-entry VIQ | 95 |
-| SX-RV | dispatcher | 28 |
+| SX-RV | 16-entry VIQ + dispatcher | 164 (measured, §15.48) |
 | SX-RV | retire/commit/result | 12 |
 | SX-RV | fence, dma.wait, CSR shadow | 14 |
 | SX-RV | 64-entry shared L2 TLB + 3-way arbiter | 260 |
 | SX-RV | 2D DMA descriptor queue (unfrozen) | 80 |
-| **SX-RV total** | | **511** (plan 520) |
+| **SX-RV total** | | **552** (plan 520) |
 
 Eleven kGE of headroom on the red line is thin, and it is thin on purpose: it forces the
 next feature to be justified rather than absorbed. All numbers are pre-layout estimates
 labelled `extrapolated` except the DMA queue, which is `assumed` because its design is not
-frozen.
+frozen, and the queue/dispatcher row, which is now `measured`: 163.6 kGE on sky130A against
+the 123 the two estimates guessed, taking the integration total from 511 to 552 - inside the
+525-572 band, but with no slack left. Section 15.48 records the measurement, the two
+increments inside it (the transaction id +8.7, the 12-bit vl comparison -15.4) and the
+reduction that should come next.
 
 ## 10. What the 56 checks do and do not prove
 

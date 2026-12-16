@@ -3780,3 +3780,89 @@ with one memory context a store cannot overlap anything anyway. `dual` is zero f
 §15.46.1 found — the memory unit is busy — and that is the item: a second context in the unit, which is
 the store buffer's prerequisite, and which the two fixes above have to precede rather than follow. The
 dispatch rule can be reopened *with* the buffer, when the thing it protects has somewhere to be.
+
+### 15.48 What the issue queue actually costs, and the boundary a check cannot see
+
+#### 15.48.1 Why measure now
+
+The ledger's `sxrv/viq_array` row has read 95 kGE since before the queue existed, labelled
+`extrapolated`, and the last measurement of the block was 145.8 kGE in report 11 — taken before the
+chaining frontier, the barrier-from-the-queue derivation, the fault replay and the transaction id.
+Every one of those writes the queue. So the queue was re-synthesised on sky130A (docker, ABC 5 ns,
+`sky130_fd_sc_hd`, typical corner), and so was the top that contains it.
+
+Two failures came out first, and both are worth recording because they are failures of the *flow*:
+
+* The sequencer's source list did not have `sxrv_vcsr.sv` in it, so the run died with
+  `error: unknown module 'sxrv_vcsr'`. It died loudly, which is the right behaviour, but it means the
+  sequencer number in the CSV (148.8) predates the CSR file and was stale by construction rather than
+  wrong. The list is fixed; a block definition that drifts from the RTL is a flow defect even when it
+  fails.
+* The first attempt at an A/B on the transaction id was built against the *new* package with the *old*
+  queue and failed to elaborate (`no member named 'gen' in 'disp_req_t'`). A rename is a
+  package-and-RTL pair; the A/B has to move both.
+
+#### 15.48.2 The queue, measured three ways
+
+| variant | cells | flops | kGE |
+| --- | --- | --- | --- |
+| `fb7eaad^` — 4-bit incarnation tag, 64-bit vl comparison | 166 594 | 8 381 | **189.8** |
+| `fb7eaad` — 12-bit transaction id, wrap guard | 176 756 | 8 585 | **198.5** |
+| `fb7eaad` + saturated 12-bit vl key | 157 030 | 8 777 | **183.1** |
+
+The transaction id costs **+8.7 kGE** and 204 flops. Sixteen extra bits per entry is 192 flops, worth
+about one kGE; the rest is the wrap guard's sixteen 16-bit comparators and the wider muxing of the
+dispatch and completion packets. That is the price of §15.47, and it is small.
+
+The second row is not the interesting one. The interesting one is the third, because it started as a
+hypothesis and the hypothesis was *wrong in its size*: the chaining test compares the producer's and
+consumer's `vl`, it runs for every pair in the queue, and `vl` is 64 bits wide — 256 pairs of 52-bit
+comparators, which by arithmetic should have been most of the block. Substituting a saturated 12-bit
+key (`sxrv_pkg::sxrv_vl_key`; 2048 is VLMAX at SEW 8, so anything above it clamps to the same register
+and is the same length for the purpose) returns **15.4 kGE and 19 726 cells** — 7.8% of the block, not
+the 30% the arithmetic suggested. The estimate was wrong because a synthesis tool does not build a
+64-bit equality where the high bits are provably constant, and the entry's `vl` is bounded by the
+configuration register it came from. Worth doing, worth measuring, and not the answer it looked like.
+
+Net: the queue is **6.7 kGE smaller** than before this turn despite the wider tag.
+
+#### 15.48.3 The number that matters is the instantiated one
+
+| top | cells | flops | kGE |
+| --- | --- | --- | --- |
+| `sxrv_rat` | — | — | 20.5 |
+| `sxrv_viq` standalone | 157 030 | 8 777 | 183.1 |
+| `sxrv_sequencer` (rat + viq + dispatcher) | 162 496 | 9 167 | **184.1** |
+
+The sequencer contains the register file and the queue, so it must cost at least their sum, and
+20.5 + 183.1 is 203.6. It measures 184.1. The 19.5 kGE difference is not an error: `synth -flatten`
+removes the wires that exist only to be a port and propagates the constants that a standalone block has
+to treat as unknown inputs. **A block measured on its own is an upper bound.** Report 11 read the same
+pair as agreement (148.8 measured against 145 predicted from the parts) and the reading was right for
+the wrong reason — the parts sum *inside* a flattening parent; they do not sum against the parent's own
+measurement.
+
+So the queue plus its dispatcher, as they sit in the design, cost 184.1 − 20.5 = **163.6 kGE** against
+the 123 the two rows guessed (95 + 28). The ledger now carries one measured row of 164 in place of the
+two estimates, and the integration total moves from 511 to **552 kGE** against the 520 plan: six percent
+over, inside the check's ±10% band, and with no slack left.
+
+#### 15.48.4 What this changes
+
+`rtl/area/area_budget.csv` carries the measured row and `make area` passes at 552. The report that owns
+the table, 09, is corrected in place (§9), and report 11's `sxrv_viq` row of 145.8 is superseded by this
+section rather than edited, because it was a true measurement of a smaller block.
+
+Three items come out of it, in order:
+
+1. **The queue is now the block to argue about**, not the TLB (3× under its row) or the DMA queue. Two
+   reductions are plausible and both need measuring before they are believed: the 16 × 16 dependency
+   matrix replaced by a per-register last-writer table (32 × 5 bits, one 16-way tag compare per
+   consumer — `O(DEPTH)` instead of `O(DEPTH²)`), and pruning the pair terms to the entries that can
+   matter. The `vl` key was the cheap one and it is in.
+2. **Standalone block numbers are upper bounds.** Every remaining `extrapolated` row was written with
+   the same arithmetic that missed by 7.8% on a block whose structure is fully known, so the rows are
+   good to ±10% at best. The check's band is ±10% and that is now the honest resolution of the ledger.
+3. **The execution blocks are still unmeasured** — the lane, the register file, both load/store units and
+   the backend are not in this flow's scope, and the 1 188 kGE execution figure is a model. Nothing in
+   this section changes that, and the frozen tag is not evidence about it.

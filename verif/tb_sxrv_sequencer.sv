@@ -764,6 +764,41 @@ module tb_sxrv_sequencer;
           ((disp_src1[51] == disp_dst[50]) || (disp_src2[51] == disp_dst[50])));
     check("T6 drained", empty);
 
+    // ------------------------------------------------------------------ T6b vl key
+    // Chaining asks whether a producer and a consumer move the same number of elements, and the
+    // queue answers it from a narrowed key (sxrv_pkg::sxrv_vl_key) rather than from the 64-bit vl.
+    // Two properties, and the second is the one a truncation would break: below VLMAX the key is the
+    // vl, so different lengths do not chain; above it the key saturates, so two lengths that both
+    // clamp to the register *do* chain.
+    //
+    // VLEN/SEW = 2048 is the largest legal vl (SEW 8), so this drives 3000 and 5000 - both well past
+    // anything the datapath can move, and indistinguishable to it once clamped.
+    vl = 64'd3000;
+    issue(INSTR_VLD[2], 8'd52);                      // writes v2, vl 3000
+    vl = 64'd5000;
+    issue(enc_opv(sxrv_pkg::F6_VADD, 5'd3, 5'd2, 5'd1), 8'd53);   // reads v2, vl 5000
+    wait_cycles(40);
+    check("T6b chaining: two vl values above VLMAX are the same length",
+          (dispatch_time[52] != 0) && (dispatch_time[53] != 0) &&
+          ((dispatch_time[53] - dispatch_time[52]) >= 1) &&
+          ((dispatch_time[53] - dispatch_time[52]) < LAT_HBLSU));
+    wait_empty(400);
+    check("T6b drained", empty);
+
+    vl = 64'd100;
+    issue(INSTR_VLD[2], 8'd54);                      // writes v2, vl 100
+    vl = 64'd200;
+    issue(enc_opv(sxrv_pkg::F6_VADD, 5'd3, 5'd2, 5'd1), 8'd55);   // reads v2, vl 200
+    wait_cycles(40);
+    // Different lengths, so no chaining: the consumer waits for the producer to finish, which is at
+    // least its latency later. The check is the negation of the one above.
+    check("T6b chaining: different lengths below VLMAX do not chain",
+          (dispatch_time[54] != 0) && (dispatch_time[55] != 0) &&
+          ((dispatch_time[55] - dispatch_time[54]) >= LAT_HBLSU));
+    wait_empty(400);
+    check("T6b drained again", empty);
+    vl = 64'd256;
+
     // ------------------------------------------------------------------ T7 fence
     issue(INSTR_VLD[6], 8'd60);
     issue(enc_fence(),  8'd61);

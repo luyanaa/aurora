@@ -26,6 +26,18 @@ which is 312 kGE across four lanes, and it bought a 2.3x element rate (1.31 -> 0
 per element of the vector). That is a trade worth making, but it is a trade, and the number
 in this file is the record of it.
 
+The 520 was tested in reports/15 section 15.48, when the issue queue was synthesised for the
+first time since the chaining work: the queue and its dispatcher cost 163.6 kGE together
+against the 123 the two rows guessed, so the integration total is 552 - six percent over the
+plan and inside this check's band, but no longer with any slack. Two things about that number
+are worth keeping. It is the *instantiated* cost: a standalone VIQ synthesises to 183.1,
+which is 47 kGE higher because flattening into its parent drops the pins and propagates the
+constants, so a block measured on its own is an upper bound and the ledger should carry what
+the block costs where it sits. And the queue is now the block to argue about rather than the
+TLB or the DMA queue - the first reduction is already in (comparing vl through a saturated
+12-bit key instead of the 64-bit field, worth 15.4 kGE), and replacing the 16 x 16 dependency
+matrix with a per-register last-writer table is the candidate after that.
+
 Exit code 0 on success, 1 on any violation.
 """
 from __future__ import annotations

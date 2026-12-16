@@ -72,10 +72,11 @@ PDKS = {
 # is reported rather than a misleading one.
 BLOCKS = {
     "sxrv_rat": (["rtl/sxrv/sxrv_rat.sv"], ["sxrv/rename_file"], "exact scope"),
-    "sxrv_viq": (["rtl/sxrv/sxrv_viq.sv"], ["sxrv/viq_array"], "exact scope"),
+    "sxrv_viq": (["rtl/sxrv/sxrv_viq.sv"], ["sxrv/issue_queue_and_dispatch"],
+                 "the queue alone; the budget row covers the queue and its dispatcher, so the ratio is a lower bound"),
     "sxrv_sequencer": (["rtl/sxrv/sxrv_rat.sv", "rtl/sxrv/sxrv_viq.sv",
-                        "rtl/sxrv/sxrv_sequencer.sv"],
-                       ["sxrv/rename_file", "sxrv/viq_array", "sxrv/dispatcher"],
+                        "rtl/sxrv/sxrv_vcsr.sv", "rtl/sxrv/sxrv_sequencer.sv"],
+                       ["sxrv/rename_file", "sxrv/issue_queue_and_dispatch"],
                        "the top instantiates rat + viq, so the budget is the sum"),
     "sxrv_l2tlb": (["rtl/sxrv/sxrv_l2tlb.sv"], ["sxrv/shared_l2tlb"], "exact scope"),
     "sxrv_macrofusion": (["rtl/sxrv/sxrv_macrofusion.sv"], [],

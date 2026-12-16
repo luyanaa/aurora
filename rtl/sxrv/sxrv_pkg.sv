@@ -493,6 +493,9 @@ package sxrv_pkg;
     logic [63:0] rs1;
     logic [63:0] rs2;
     logic [63:0] vl;
+    // The same vl, narrowed to what a comparison needs. Derived at push from vl, never written or
+    // read anywhere else: the units still get the full 64-bit field on the dispatch request.
+    logic [11:0] vl_key;
     logic [63:0] vtype;
     logic [5:0]  seq;          // allocation order, monotonic, wraps at 64
     logic [XID_W-1:0] xid;     // transaction id, echoed by the unit and matched on completion
@@ -875,6 +878,24 @@ package sxrv_pkg;
   // though both go through the same unit.
   function automatic logic sxrv_is_store(input op_e op);
     return (op == OP_VST) || (op == OP_VST_ACC) || (op == OP_VSCATTER);
+  endfunction
+
+  // ---------------------------------------------------------------------------
+  // vl as a comparison key
+  // ---------------------------------------------------------------------------
+  // Chaining asks one question about a producer and a consumer - "are these the same number of
+  // elements?" - and asks it for every pair in the queue. Comparing the 64-bit architectural vl
+  // answers it, at the cost of a 64-bit equality per pair: 16 x 16 pairs of 52-bit comparators was
+  // the single largest item in the issue queue when it was measured (report 15, section 15.48),
+  // for a quantity whose largest legal value is VLMAX = VLEN/SEW = 2048 at SEW 8.
+  //
+  // The key therefore saturates rather than truncates: everything above 2047 maps to one value.
+  // That is faithful because every consumer clamps vl to what the register can hold - a vl of 5000
+  // and a vl of 9000 move exactly the same elements - so two such operations *are* the same length
+  // as far as chaining is concerned. Truncating instead would map 2049 onto 1 and hang a consumer
+  // behind a producer it would run straight past.
+  function automatic logic [11:0] sxrv_vl_key(input logic [63:0] vl);
+    return (vl > 64'd2047) ? 12'hFFF : vl[11:0];
   endfunction
 
   // Reads two vector source registers?

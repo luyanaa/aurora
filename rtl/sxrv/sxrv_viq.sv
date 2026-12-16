@@ -233,7 +233,9 @@ module sxrv_viq #(
           // something. See the block comment above for why each of the three is required; the
           // fourth term is the indexed-access exception, whose index register is read through the
           // lane's drain port, which the group scoreboard does not gate on the HOLSU side yet.
-          chainable[j] = dispatched[j] && (ent[j].vl == ent[i].vl) &&
+          // Compared through the narrowed key, not the 64-bit vl: see sxrv_pkg::sxrv_vl_key and
+          // section 15.48, where the full-width comparison turned out to be most of the queue.
+          chainable[j] = dispatched[j] && (ent[j].vl_key == ent[i].vl_key) &&
                          !ent[j].uses_mask && !ent[i].uses_mask && !ent[j].fault_imm &&
                          (ent[i].fu != sxrv_pkg::FU_HOLSU);
           if (ent[j].writes_vreg && !chainable[j] &&
@@ -449,6 +451,7 @@ module sxrv_viq #(
       if (push_valid_i && push_ready_o) begin
         ent[push_idx]       <= push_entry_i;
         ent[push_idx].xid   <= xid_ctr;
+        ent[push_idx].vl_key<= sxrv_pkg::sxrv_vl_key(push_entry_i.vl);
         xid_ctr             <= xid_ctr + 1'b1;
         dispatched[push_idx]<= 1'b0;
         completed[push_idx] <= 1'b0;
