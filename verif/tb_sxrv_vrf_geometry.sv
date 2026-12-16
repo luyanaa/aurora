@@ -116,7 +116,12 @@ module vrf_geo_harness #(
   logic [REG_W-1:0]        rd_reg;
   logic [ELEM_W-1:0]       rd_elem;
   logic                    rd_gnt, rd_valid;
+  // The port returns the whole word and the sub-word index it was addressed with; which of the EPW
+  // granules of that word belongs to this read is the caller's select.
+  logic [WORD_BITS-1:0]    rd_word;
+  logic [$clog2(EPW)-1:0]  rd_sub;
   logic [ELEM_BITS-1:0]    rd_data;
+  assign rd_data = rd_word[rd_sub * ELEM_BITS +: ELEM_BITS];
 
   sxrv_vrf #(
       .BANKS     (BANKS),
@@ -134,7 +139,8 @@ module vrf_geo_harness #(
       .rd_elem_i   (rd_elem),
       .rd_gnt_o    (rd_gnt),
       .rd_valid_o  (rd_valid),
-      .rd_data_o   (rd_data),
+      .rd_data_o   (rd_word),
+      .rd_sub_o    (rd_sub),
       .wr0_en_i    (wr0_en),
       .wr0_reg_i   (wr0_reg),
       .wr0_elem_i  (wr0_elem),

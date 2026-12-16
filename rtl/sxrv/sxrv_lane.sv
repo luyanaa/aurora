@@ -53,6 +53,11 @@ module sxrv_lane #(
     // and parked value below. ELEMS and EBITS are the same slice of storage in two units,
     // so ELEMS*EBITS is sxrv_pkg::VRF_REG_BITS and neither may be moved alone.
     parameter int unsigned EBITS      = sxrv_pkg::ELEN_BITS,
+    // The register file's word. A fill carries a whole word, so the lane has to know its width to
+    // place two granules in it; EPW is therefore not a free parameter here but exactly two, and
+    // the elaboration check at the bottom of the module refuses anything else rather than
+    // silently writing one granule of a wider word.
+    parameter int unsigned WORD_BITS  = sxrv_pkg::VRF_WORD_BITS,
     // FP results in flight. The pipe launches one element per cycle, so this has to cover the
     // macro-cell's latency *plus* the cycle a returned result waits before the write port takes
     // it - an entry occupies its slot for latency + 2 cycles. Eight covers the behavioural cell
@@ -89,8 +94,12 @@ module sxrv_lane #(
     input  logic                         fill_en_i,
     input  logic [$clog2(REGS)-1:0]      fill_reg_i,
     input  logic [$clog2(ELEMS)-1:0]     fill_elem_i,
-    input  logic [EBITS-1:0]             fill_data_i,
-    input  logic [EBITS/8-1:0]           fill_be_i,      // half-granule fills at SEW 32
+    // A fill carries a whole word, i.e. two granules, and `fill_elem_i` is the first of them:
+    // it is word-aligned, which the register file checks. The byte strobes are per byte of the
+    // word, so one granule of a word can be written and the other left alone - the completion
+    // engine's tail copy needs exactly that, and a masked-off element of a load needs it too.
+    input  logic [WORD_BITS-1:0]         fill_data_i,
+    input  logic [WORD_BITS/8-1:0]       fill_be_i,
     output logic                         fill_ready_o,
     // ---------------------------------------------------------------- store drain
     // Synchronous read: request with drain_en_i, data is on drain_data_o one cycle later.
@@ -119,6 +128,10 @@ module sxrv_lane #(
   localparam int unsigned CW = $clog2(2*ELEMS + 1);
   localparam int unsigned BE_W = EBITS / 8;
   localparam int unsigned NP = sxrv_pkg::VRF_RD_PORTS;
+  // Elements per word is two by construction: the fill port carries a word and the lane places
+  // exactly one pair of granules in it. WSUB_W indexes that pair.
+  localparam int unsigned EPW = WORD_BITS / EBITS;
+  localparam int unsigned WSUB_W = (EPW > 1) ? $clog2(EPW) : 1;
 
   localparam int unsigned P_VS1 = sxrv_pkg::RD_PORT_VS1;
   localparam int unsigned P_VS2 = sxrv_pkg::RD_PORT_VS2;
@@ -205,6 +218,9 @@ module sxrv_lane #(
   logic [NP-1:0][$clog2(REGS)-1:0]      rd_reg;
   logic [NP-1:0][EW-1:0]                rd_elem;
   logic [NP-1:0]                        rd_gnt, rd_valid;
+  // The port returns the whole word and, registered with it, the sub-word the address selected.
+  logic [NP-1:0][WORD_BITS-1:0]         rd_word;
+  logic [NP-1:0][WSUB_W-1:0]            rd_sub;
   logic [NP-1:0][EBITS-1:0]             rd_data;
 
   logic          wr0_en, wr1_en;
@@ -306,9 +322,14 @@ module sxrv_lane #(
       .wr0_valid_i   (wr0_en),
       .wr0_pr_i      (pr_dst_i),
       .wr0_elem_i    ($clog2(ELEMS)'(wr0_elem)),
-      .wr1_valid_i   (fill_en_i && fill_ready_o),
+      // A fill writes a word; each of its two granules is its own frontier question, because
+      // its byte strobes decide whether that granule was written at all.
+      .wr1_valid_i   (fill_en_i && fill_ready_o && (|fill_be_i[0 +: BE_W])),
       .wr1_pr_i      (sxrv_pkg::PR_BITS'(fill_reg_i)),
       .wr1_elem_i    (fill_elem_i),
+      .wr2_valid_i   (fill_en_i && fill_ready_o && (|fill_be_i[BE_W +: BE_W])),
+      .wr2_pr_i      (sxrv_pkg::PR_BITS'(fill_reg_i)),
+      .wr2_elem_i    ($clog2(ELEMS)'(int'(fill_elem_i) + 1)),
       .q_pr_i        ({sxrv_pkg::PR_BITS'(drain_reg_i), pr_acc_i, pr_src2_i, pr_src1_i}),
       .q_elem_i      ({drain_elem_i, req_elem, req_elem, req_elem}),
       .q_ready_o     (src_ready),
@@ -354,7 +375,8 @@ module sxrv_lane #(
       .rd_elem_i   (rd_elem),
       .rd_gnt_o    (rd_gnt),
       .rd_valid_o  (rd_valid),
-      .rd_data_o   (rd_data),
+      .rd_data_o   (rd_word),
+      .rd_sub_o    (rd_sub),
       .wr0_en_i    (wr0_en),
       .wr0_reg_i   (pr_dst_i[$clog2(REGS)-1:0]),
       .wr0_elem_i  (wr0_elem),
@@ -370,6 +392,14 @@ module sxrv_lane #(
       .wr1_be_i    (fill_be_i),
       .wr1_ready_o (fill_ready_o)
   );
+
+  // The sub-word select, moved out of the register file and into the port. `rd_sub` is registered
+  // beside the word it belongs to, so it names the granule of the data arriving this cycle even
+  // when the collector has already advanced its element index - recomputing `elem % EPW` from the
+  // address registers would select the neighbour element in exactly that cycle.
+  always_comb
+    for (int unsigned p = 0; p < NP; p++)
+      rd_data[p] = rd_word[p][rd_sub[p] * EBITS +: EBITS];
 
   assign drain_valid_o = rd_valid[P_DRN];
   assign drain_data_o  = rd_data[P_DRN];
@@ -805,6 +835,12 @@ module sxrv_lane #(
     if ((sxrv_pkg::VRF_WORD_BITS % EBITS) != 0)
       $fatal(1, "sxrv_lane %0d: EBITS %0d does not divide the %0d-bit word", LANE_ID, EBITS,
              sxrv_pkg::VRF_WORD_BITS);
+    // Two granules, no more: the fill port pairs them and the readiness frontier asks about each
+    // of the two. A word holding three would need a third granule port rather than a wider one,
+    // so the geometry is refused here instead of being silently under-filled.
+    if (EPW != 2)
+      $fatal(1, "sxrv_lane %0d: the %0d-bit word holds %0d granules of %0d bits, not 2", LANE_ID,
+             WORD_BITS, EPW, EBITS);
     if (EBITS > sxrv_pkg::ELEN_MAX)
       $fatal(1, "sxrv_lane %0d: EBITS %0d exceeds ELEN_MAX %0d", LANE_ID, EBITS,
              sxrv_pkg::ELEN_MAX);

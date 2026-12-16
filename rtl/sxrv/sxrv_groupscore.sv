@@ -36,6 +36,14 @@
 // The table is per lane because the writes are: element e of a register lives in lane
 // e / ELEMS_PER_LANE, so "written in order" is a per-lane statement, and one global frontier would
 // be wrong the moment the lanes run at different rates.
+//
+// A word-wide fill is two granules in one cycle, and they are two calls to the advance rule rather
+// than one with a count. The frontier has to move by two only when both granules are really there,
+// and "really there" is the byte strobes: at SEW 64 a masked-off element of an undisturbed masked
+// load leaves its granule alone, while its neighbour in the same word is written. A count of two
+// would claim a present granule that nothing wrote, and the consumer that starts on it reads the
+// previous lifetime of the register. The two calls see each other's result, which is the same
+// property that makes two writes to one register in one cycle unambiguous.
 
 `ifndef SXRV_GROUPSCORE_SV
 `define SXRV_GROUPSCORE_SV
@@ -76,6 +84,13 @@ module sxrv_groupscore #(
     input  logic                        wr1_valid_i,
     input  logic [PR_BITS-1:0]          wr1_pr_i,
     input  logic [$clog2(ELEMS)-1:0]    wr1_elem_i,
+    // The second granule of a word-wide fill, and the reason it is a third port rather than a
+    // count: the register file's fill port writes a whole word, but whether each granule of
+    // that word is *present* is decided by its byte strobes - at SEW 64 a masked-off element
+    // leaves its granule alone - so the two granules answer the frontier question separately.
+    input  logic                        wr2_valid_i,
+    input  logic [PR_BITS-1:0]          wr2_pr_i,
+    input  logic [$clog2(ELEMS)-1:0]    wr2_elem_i,
     // Readiness queries, one per read port.
     input  logic [NQ-1:0][PR_BITS-1:0]          q_pr_i,
     input  logic [NQ-1:0][$clog2(ELEMS)-1:0]    q_elem_i,
@@ -144,6 +159,7 @@ module sxrv_groupscore #(
         else                                       nxt = front[p];
         nxt = step(nxt,     wr0_valid_i, PW'(wr0_pr_i), wr0_elem_i, PW'(p));
         nxt = step(nxt,     wr1_valid_i, PW'(wr1_pr_i), wr1_elem_i, PW'(p));
+        nxt = step(nxt,     wr2_valid_i, PW'(wr2_pr_i), wr2_elem_i, PW'(p));
         if (finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p))) nxt = CW_FULL;
         front[p] <= nxt;
       end

@@ -28,9 +28,9 @@ module tb_sxrv_groupscore;
   logic              rst_n;
   logic              start, finish, writes_vreg;
   logic [PR_BITS-1:0] pr_dst;
-  logic              wr0_valid, wr1_valid;
-  logic [PR_BITS-1:0] wr0_pr, wr1_pr;
-  logic [2:0]        wr0_elem, wr1_elem;
+  logic              wr0_valid, wr1_valid, wr2_valid;
+  logic [PR_BITS-1:0] wr0_pr, wr1_pr, wr2_pr;
+  logic [2:0]        wr0_elem, wr1_elem, wr2_elem;
   logic [NQ-1:0][PR_BITS-1:0] q_pr;
   logic [NQ-1:0][2:0]         q_elem;
   logic [NQ-1:0]              q_ready;
@@ -57,6 +57,9 @@ module tb_sxrv_groupscore;
       .wr1_valid_i   (wr1_valid),
       .wr1_pr_i      (wr1_pr),
       .wr1_elem_i    (wr1_elem),
+      .wr2_valid_i   (wr2_valid),
+      .wr2_pr_i      (wr2_pr),
+      .wr2_elem_i    (wr2_elem),
       .q_pr_i        (q_pr),
       .q_elem_i      (q_elem),
       .q_ready_o     (q_ready),
@@ -116,10 +119,13 @@ module tb_sxrv_groupscore;
     pr_dst      = '0;
     wr0_valid   = 1'b0;
     wr1_valid   = 1'b0;
+    wr2_valid   = 1'b0;
     wr0_pr      = '0;
     wr1_pr      = '0;
     wr0_elem    = '0;
     wr1_elem    = '0;
+    wr2_pr      = '0;
+    wr2_elem    = '0;
     q_pr        = '0;
     q_elem      = '0;
     repeat (3) @(negedge clk);
@@ -211,6 +217,48 @@ module tb_sxrv_groupscore;
     wr1_valid = 1'b0;
     q(4'd6, 1, rdy);
     chk("a same-cycle pair of writes advances the frontier by both", rdy);
+
+    // ---------------------------------------------------------------- a word-wide fill
+    // The load unit fills a whole word, i.e. two granules in one cycle, and it presents them through
+    // the two fill ports rather than through a count. Both granules present is a two-step advance.
+    @(negedge clk);
+    wr1_valid = 1'b1;
+    wr1_pr    = 4'd7;
+    wr1_elem  = 3'd0;
+    wr2_valid = 1'b1;
+    wr2_pr    = 4'd7;
+    wr2_elem  = 3'd1;
+    @(posedge clk);
+    #0.1;
+    wr1_valid = 1'b0;
+    wr2_valid = 1'b0;
+    q(4'd7, 1, rdy);
+    chk("a word-wide fill advances the frontier by both granules", rdy);
+
+    // The other half of the same question: a fill whose strobes cover one granule only. That is what
+    // a masked-off element of an undisturbed masked load looks like, and the granule it did not write
+    // must stay a hole - a count of two would claim it.
+    @(negedge clk);
+    start       = 1'b1;
+    writes_vreg = 1'b1;
+    pr_dst      = 4'd6;
+    @(negedge clk);
+    start       = 1'b0;
+    writes_vreg = 1'b0;
+    @(negedge clk);
+    wr2_valid = 1'b1;
+    wr2_pr    = 4'd6;
+    wr2_elem  = 3'd1;
+    @(posedge clk);
+    #0.1;
+    wr2_valid = 1'b0;
+    q(4'd6, 1, rdy);
+    chk("the upper granule of a word does not make itself readable", !rdy);
+    w1(4'd6, 0);
+    q(4'd6, 0, rdy);
+    chk("the low granule alone advances the frontier by exactly one", rdy);
+    q(4'd6, 1, rdy);
+    chk("and the granule the word did not write stays a hole", !rdy);
 
     // ---------------------------------------------------------------- restart on element 0
     // A physical register is reused after its consumer retires. The first write of the new lifetime

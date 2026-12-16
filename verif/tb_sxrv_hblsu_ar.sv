@@ -58,8 +58,9 @@ module tb_sxrv_hblsu_ar;
   logic [LANES-1:0]                     fill_en, fill_ready;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  fill_reg;
   logic [LANES-1:0][$clog2(ELEMS)-1:0]  fill_elem;
-  logic [LANES-1:0][63:0]               fill_data;
-  logic [LANES-1:0][7:0]                fill_be;
+  // A fill carries a whole word: two granules per grant.
+  logic [LANES-1:0][127:0]              fill_data;
+  logic [LANES-1:0][15:0]               fill_be;
   logic [LANES-1:0]                     drain_en;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  drain_reg;
   logic [LANES-1:0][$clog2(ELEMS)-1:0]  drain_elem;
@@ -147,8 +148,10 @@ module tb_sxrv_hblsu_ar;
   always_ff @(posedge clk_i) begin
     for (int unsigned l = 0; l < LANES; l++) begin
       if (fill_en[l] && fill_ready[l])
-        for (int unsigned b = 0; b < 8; b++)
-          if (fill_be[l][b]) vrf[l][fill_reg[l]][fill_elem[l]][b*8 +: 8] <= fill_data[l][b*8 +: 8];
+        for (int unsigned g = 0; g < 2; g++)
+          for (int unsigned b = 0; b < 8; b++)
+            if (fill_be[l][g*8 + b])
+              vrf[l][fill_reg[l]][fill_elem[l] + g][b*8 +: 8] <= fill_data[l][g*64 + b*8 +: 8];
       drain_data[l] <= drain_en[l] ? vrf[l][drain_reg[l]][drain_elem[l]] : '0;
     end
   end

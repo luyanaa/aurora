@@ -102,6 +102,10 @@ module sxrv_backend #(
   // Every fill and drain path in this file carries elements, and the lanes, both load/store
   // units and the VFU all size themselves from the same package constant.
   localparam int unsigned EBITS = sxrv_pkg::ELEN_BITS;
+  // The register file's fill port carries a whole word, which is two granules, because a beat of
+  // the load path is four words and not eight granules. The store drain is unchanged: it is a read,
+  // one element per request.
+  localparam int unsigned WBITS = sxrv_pkg::VRF_WORD_BITS;
 
   localparam int unsigned REG_W  = $clog2(REGS);
   localparam int unsigned ELEM_W = $clog2(ELEMS);
@@ -109,8 +113,8 @@ module sxrv_backend #(
   logic [N_LANES-1:0]                       lane_fill_en;
   logic [N_LANES-1:0][REG_W-1:0]            lane_fill_reg;
   logic [N_LANES-1:0][ELEM_W-1:0]           lane_fill_elem;
-  logic [N_LANES-1:0][EBITS-1:0]            lane_fill_data;
-  logic [N_LANES-1:0][EBITS/8-1:0]          lane_fill_be;
+  logic [N_LANES-1:0][WBITS-1:0]            lane_fill_data;
+  logic [N_LANES-1:0][WBITS/8-1:0]          lane_fill_be;
   logic [N_LANES-1:0]                       lane_fill_ready;
   logic [N_LANES-1:0]                       lane_drain_en;
   logic [N_LANES-1:0][REG_W-1:0]            lane_drain_reg;
@@ -239,8 +243,16 @@ module sxrv_backend #(
   logic [N_LANES-1:0]        hb_fill_en,  ho_fill_en;
   logic [N_LANES-1:0][REG_W-1:0] hb_fill_reg, ho_fill_reg;
   logic [N_LANES-1:0][ELEM_W-1:0] hb_fill_elem, ho_fill_elem;
-  logic [N_LANES-1:0][EBITS-1:0] hb_fill_data_d, ho_fill_data_d;
-  logic [N_LANES-1:0][EBITS/8-1:0] hb_fill_be_d, ho_fill_be_d;
+  // The load unit's fill is a word; the gather unit's is one granule, widened below.
+  logic [N_LANES-1:0][WBITS-1:0]   hb_fill_data_d;
+  logic [N_LANES-1:0][WBITS/8-1:0] hb_fill_be_d;
+  logic [N_LANES-1:0][EBITS-1:0]   ho_fill_data_d;
+  logic [N_LANES-1:0][EBITS/8-1:0] ho_fill_be_d;
+  // The gather unit fills one granule per cycle, so its granule is placed in the half of the word
+  // its own index selects and the other half is strobed off. The load unit fills both halves and
+  // needs no widening, which keeps its word alignment a property the register file can check.
+  logic [N_LANES-1:0][WBITS-1:0]   ho_fill_word;
+  logic [N_LANES-1:0][WBITS/8-1:0] ho_fill_wbe;
   logic [N_LANES-1:0]        hb_drain_en, ho_drain_en;
   // The two memory units' AXI4 masters, merged onto the backend's single AXI port below.
   logic [AXI_ID_W-1:0]   holsu_axi_arid,  holsu_axi_awid;
@@ -282,12 +294,33 @@ module sxrv_backend #(
   // discarded on the same edge, and the register file would have already written it. One gate
   // at the point where every port is muxed is why no unit has to be trusted with its own
   // last-cycle suppression.
+  // A gather's granule goes in the upper half of the word when its index is odd, so the address the
+  // port is given is the word base either way.
+  always_comb begin
+    for (int unsigned l = 0; l < N_LANES; l++) begin
+      if (ho_fill_elem[l][0]) begin
+        ho_fill_word[l] = {ho_fill_data_d[l], {(WBITS-EBITS){1'b0}}};
+        ho_fill_wbe[l]  = {ho_fill_be_d[l],   {(WBITS/8-EBITS/8){1'b0}}};
+      end else begin
+        ho_fill_word[l] = {{(WBITS-EBITS){1'b0}}, ho_fill_data_d[l]};
+        ho_fill_wbe[l]  = {{(WBITS/8-EBITS/8){1'b0}}, ho_fill_be_d[l]};
+      end
+    end
+  end
+
   assign lane_fill_en   = (holsu_busy ? ho_fill_en   : hb_fill_en)   & {N_LANES{!kill}};
   assign lane_fill_reg  = holsu_busy ? ho_fill_reg  : hb_fill_reg;
-  assign lane_fill_elem = holsu_busy ? ho_fill_elem : hb_fill_elem;
-  assign lane_fill_data = holsu_busy ? ho_fill_data_d : hb_fill_data_d;
+  // The address the fill port takes is the base of the word, so a gather's odd granule is rounded
+  // down and its data, placed in the upper half above, lands where the index says it should.
+  always_comb begin
+    lane_fill_elem = hb_fill_elem;
+    if (holsu_busy)
+      for (int unsigned l = 0; l < N_LANES; l++)
+        lane_fill_elem[l] = {ho_fill_elem[l][ELEM_W-1:1], 1'b0};
+  end
+  assign lane_fill_data = holsu_busy ? ho_fill_word : hb_fill_data_d;
   // The strobes travel with the data: which unit is filling decides both.
-  assign lane_fill_be   = holsu_busy ? ho_fill_be_d : hb_fill_be_d;
+  assign lane_fill_be   = holsu_busy ? ho_fill_wbe  : hb_fill_be_d;
   assign lane_drain_en  = (holsu_busy ? ho_drain_en   : hb_drain_en) & {N_LANES{!kill}};
   assign lane_drain_reg  = holsu_busy ? ho_drain_reg  : hb_drain_reg;
   assign lane_drain_elem = holsu_busy ? ho_drain_elem : hb_drain_elem;

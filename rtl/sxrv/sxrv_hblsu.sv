@@ -95,6 +95,10 @@ module sxrv_hblsu #(
     // (elements per beat, bytes per lane window, transfer size, write strobes) is derived from
     // it, so a second element width changes this one number and nothing else here.
     parameter int unsigned ELEM_BITS   = sxrv_pkg::ELEN_BITS,
+    // Width of the register file's fill port. A fill carries a whole word, which is two granules,
+    // and that is what halves the port occupancy of a beat: a beat is AXI_DATA_W/ELEM_BITS granules
+    // and therefore half as many words.
+    parameter int unsigned WORD_BITS   = sxrv_pkg::VRF_WORD_BITS,
     parameter int unsigned AXI_ID_W    = 4,
     parameter int unsigned OUTSTANDING = 8
 ) (
@@ -122,10 +126,11 @@ module sxrv_hblsu #(
     output logic [LANES-1:0]                       fill_en_o,
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0] fill_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    fill_elem_o,
-    output logic [LANES-1:0][ELEM_BITS-1:0]        fill_data_o,
-    // Byte strobes for the fill: at SEW 32 the last granule of an odd-length transfer carries one
-    // element and must not overwrite the other half.
-    output logic [LANES-1:0][ELEM_BITS/8-1:0]      fill_be_o,
+    output logic [LANES-1:0][WORD_BITS-1:0]        fill_data_o,
+    // Byte strobes for the fill, per byte of the word: at SEW 32 the last granule of an odd-length
+    // transfer carries one element and must not overwrite the other half, and at SEW 64 a masked-off
+    // granule is strobed off while its neighbour in the same word is written.
+    output logic [LANES-1:0][WORD_BITS/8-1:0]      fill_be_o,
     input  logic [LANES-1:0]                       fill_ready_i,
     // drain path out of the per-lane VRF (store)
     output logic [LANES-1:0]                        drain_en_o,
@@ -173,6 +178,9 @@ module sxrv_hblsu #(
   // ---------------------------------------------------------------------------
   localparam int unsigned BUS_BYTES  = AXI_DATA_W / 8;            // bytes per beat
   localparam int unsigned EPB        = AXI_DATA_W / ELEM_BITS;    // elements per beat
+  localparam int unsigned GPW        = WORD_BITS / ELEM_BITS;     // granules per fill word (2)
+  localparam int unsigned G_BE       = ELEM_BITS / 8;             // bytes in a granule
+  localparam int unsigned W_BE       = WORD_BITS / 8;             // bytes in a word
   localparam int unsigned BEATS      = ELEMS / EPB;               // beats per lane burst
   localparam int unsigned LANE_BYTES = ELEMS * (ELEM_BITS / 8);   // lane window
   // Granule strobes. The full mask is every byte; the low mask is the lower element of a granule
@@ -558,12 +566,26 @@ module sxrv_hblsu #(
   // request set, and the mux picks per lane.
   logic [LANES-1:0][REG_W-1:0]   ld_fill_reg;
   logic [LANES-1:0][ELEM_W-1:0]  ld_fill_elem;
-  logic [LANES-1:0][ELEM_BITS-1:0] ld_fill_data;
-  logic [LANES-1:0][ELEM_BITS/8-1:0] ld_fill_be;
+  logic [LANES-1:0][WORD_BITS-1:0] ld_fill_data;
+  logic [LANES-1:0][W_BE-1:0]    ld_fill_be;
 
-  // Beat index inside the lane of the granule the fill path is retiring, and the granule itself.
+  // Beat index inside the lane of the word the fill path is retiring, and the granule itself. Both
+  // are pure functions of the run cursor, so they are computed once for the fill and once for the
+  // advance below, which is the same expression in one place.
   logic [LANES-1:0][CNT_W-1:0] ld_beat_ix;
   logic [LANES-1:0][ELEM_W:0]  ld_gi;
+  // Last granule of the beat the fill path is retiring. Only the operation's own last beat can be
+  // short, and it can be short by one granule - the odd-length SEW-32 transfer that ends in the
+  // middle of a word.
+  logic [LANES-1:0][SUB_W-1:0] ld_sub_end;
+
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      ld_beat_ix[l] = CNT_W'(int'(ld_run_b0[l]) + int'(ld_dr_num[l]));
+      ld_sub_end[l] = (ld_beat_ix[l] == (op_beats[l] - CNT_W'(1))) ?
+                      op_last_sub[l] : SUB_W'(EPB - 1);
+    end
+  end
 
   always_comb begin
     ld_fill_reg  = '0;
@@ -574,11 +596,8 @@ module sxrv_hblsu #(
     for (int unsigned l = 0; l < LANES; l++) begin
       automatic int unsigned gi = (int'(ld_run_b0[l]) * EPB) + (int'(ld_dr_num[l]) * EPB) +
                                   int'(ld_sub[l]);
-      automatic logic        m_lo, m_hi, tail_hi, w_lo, w_hi;
-      automatic logic [ELEM_BITS-1:0] gran;
-      ld_beat_ix[l] = CNT_W'(int'(ld_run_b0[l]) + int'(ld_dr_num[l]));
-      ld_gi[l]      = (ELEM_W + 1)'(gi);
-      // A beat is available as soon as it has been received; the granule stays presented until the
+      ld_gi[l] = (ELEM_W + 1)'(gi);
+      // A beat is available as soon as it has been received; the word stays presented until the
       // register file grants it, so back-pressure repeats a write rather than skipping it.
       //
       // ar_stop is the kill, and it gates the fill in the cycle the kill *arrives* as well as after
@@ -587,38 +606,53 @@ module sxrv_hblsu #(
       // is a unit that writes a granule whenever it is used without the core in between.
       ld_fill_en[l] = ld_active_q && !ar_stop && ld_run_vld[l] &&
                       (ld_rx_num[l] > ld_dr_num[l]);
-      // The element predicate of this granule. At SEW 64 the granule is one element, at SEW 32 it
-      // carries two and each half is decided on its own.
-      if (!masked_q) begin
-        m_lo = 1'b1;
-        m_hi = 1'b1;
-      end else if (sew32_q) begin
-        m_lo = mask_el[l][2*gi];
-        m_hi = mask_el[l][2*gi + 1];
-      end else begin
-        m_lo = mask_gr[l][gi];
-        m_hi = m_lo;
-      end
-      // The last granule of an odd-length SEW-32 transfer carries one element; its upper half is
-      // the tail, so the *tail* policy decides it rather than the mask.
-      tail_hi = sew32_q && op_odd[l] && (gi == (int'(op_n_q[l]) - 1));
-      gran    = ld_buf[l][int'(ld_beat_ix[l])][int'(ld_sub[l])];
-      // A half is written when its element is selected, or when it is agnostic and gets all ones;
-      // only a masked-undisturbed half is left alone, and the accept cycle refuses that case.
-      w_lo = m_lo || vma_q;
-      w_hi = tail_hi ? ta_q : (m_hi || vma_q);
       ld_fill_reg[l]  = reg_q;
+      // The word's first granule. Word-aligned by construction: ld_sub walks 0, 2, 4, 6.
       ld_fill_elem[l] = ELEM_W'(gi);
-      if (!sew32_q) begin
-        // One element per granule, so both halves move together.
-        ld_fill_be[l]   = w_lo ? BE_FULL : '0;
-        ld_fill_data[l] = m_lo ? gran : {ELEM_BITS{1'b1}};
-      end else begin
-        ld_fill_be[l]   = {(w_hi ? {(ELEM_BITS/16){1'b1}} : {(ELEM_BITS/16){1'b0}}),
-                           (w_lo ? {(ELEM_BITS/16){1'b1}} : {(ELEM_BITS/16){1'b0}})};
-        ld_fill_data[l] = {(m_hi && !tail_hi) ? gran[ELEM_BITS-1:ELEM_BITS/2]
-                                              : {ELEM_BITS/2{1'b1}},
-                           m_lo ? gran[ELEM_BITS/2-1:0] : {ELEM_BITS/2{1'b1}}};
+      // The two granules of the word. Each decides its own strobes and its own value, because each
+      // has its own mask bit and its own tail question: a word is two independent elements whose
+      // only relationship is that they travel on one port.
+      for (int unsigned g = 0; g < GPW; g++) begin
+        automatic int unsigned gg = gi + g;
+        automatic logic        live;
+        automatic logic        m_lo, m_hi, tail_hi, w_lo, w_hi;
+        automatic logic [ELEM_BITS-1:0] gran, dat;
+        automatic logic [G_BE-1:0]      be;
+        // A granule beyond the beat's last is not part of this transfer at all; it is tail, and the
+        // completion engine owns it. Its strobes are zero, so the port writes nothing for it.
+        live = (int'(ld_sub[l]) + g) <= int'(ld_sub_end[l]);
+        // The element predicate of this granule. At SEW 64 the granule is one element, at SEW 32 it
+        // carries two and each half is decided on its own.
+        if (!masked_q) begin
+          m_lo = 1'b1;
+          m_hi = 1'b1;
+        end else if (sew32_q) begin
+          m_lo = mask_el[l][2*gg];
+          m_hi = mask_el[l][2*gg + 1];
+        end else begin
+          m_lo = mask_gr[l][gg];
+          m_hi = m_lo;
+        end
+        // The last granule of an odd-length SEW-32 transfer carries one element; its upper half is
+        // the tail, so the *tail* policy decides it rather than the mask.
+        tail_hi = sew32_q && op_odd[l] && (gg == (int'(op_n_q[l]) - 1));
+        gran    = ld_buf[l][int'(ld_beat_ix[l])][int'(ld_sub[l]) + g];
+        // A half is written when its element is selected, or when it is agnostic and gets all ones;
+        // only a masked-undisturbed half is left alone, and the accept cycle refuses that case.
+        w_lo = m_lo || vma_q;
+        w_hi = tail_hi ? ta_q : (m_hi || vma_q);
+        if (!sew32_q) begin
+          // One element per granule, so both halves move together.
+          be  = w_lo ? {G_BE{1'b1}} : '0;
+          dat = m_lo ? gran : {ELEM_BITS{1'b1}};
+        end else begin
+          be  = {(w_hi ? {(G_BE/2){1'b1}} : {(G_BE/2){1'b0}}),
+                 (w_lo ? {(G_BE/2){1'b1}} : {(G_BE/2){1'b0}})};
+          dat = {(m_hi && !tail_hi) ? gran[ELEM_BITS-1:ELEM_BITS/2] : {ELEM_BITS/2{1'b1}},
+                 m_lo ? gran[ELEM_BITS/2-1:0] : {ELEM_BITS/2{1'b1}}};
+        end
+        ld_fill_data[l][g*ELEM_BITS +: ELEM_BITS] = live ? dat : '0;
+        ld_fill_be[l][g*G_BE +: G_BE]             = live ? be  : '0;
       end
     end
   end
@@ -727,8 +761,10 @@ module sxrv_hblsu #(
   logic [LANES-1:0]                  cp_fill_en;
   logic [LANES-1:0][REG_W-1:0]       cp_fill_reg;
   logic [LANES-1:0][ELEM_W-1:0]      cp_fill_elem;
-  logic [LANES-1:0][ELEM_BITS-1:0]   cp_fill_data;
-  logic [LANES-1:0][ELEM_BITS/8-1:0] cp_fill_be;
+  logic [LANES-1:0][WORD_BITS-1:0]   cp_fill_data;
+  logic [LANES-1:0][W_BE-1:0]        cp_fill_be;
+  logic [LANES-1:0][ELEM_BITS-1:0]   cp_dat;         // the granule, before it is placed in its half
+  logic [LANES-1:0][G_BE-1:0]        cp_be;
 
   always_comb begin
     cp_dr_en     = '0;
@@ -739,6 +775,8 @@ module sxrv_hblsu #(
     cp_fill_elem = '0;
     cp_fill_data = '0;
     cp_fill_be   = '0;
+    cp_dat       = '0;
+    cp_be        = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
       // A lane's completion starts only when its own transfer is over: until then the granules the
       // transfer is going to write (including the agnostic halves inside a fetched beat) are not
@@ -753,15 +791,30 @@ module sxrv_hblsu #(
       cp_fill_en[l]   = ld_active_q && !ar_stop && ld_lane_done[l] && cp_vld[l] &&
                         (cp_read[l] ? cp_phase_q[l] : 1'b1);
       cp_fill_reg[l]  = reg_q;
-      cp_fill_elem[l] = cp_g[l];
-      cp_fill_data[l] = {(cp_need_old_hi[l] ? drain_data_i[l][ELEM_BITS-1:ELEM_BITS/2]
-                                            : {ELEM_BITS/2{1'b1}}),
-                         (cp_need_old_lo[l] ? drain_data_i[l][ELEM_BITS/2-1:0]
-                                            : {ELEM_BITS/2{1'b1}})};
-      cp_fill_be[l]   = {(wr_half[l][2*cp_g[l] + 1] ? {(ELEM_BITS/16){1'b0}}
-                                                    : {(ELEM_BITS/16){1'b1}}),
-                         (wr_half[l][2*cp_g[l]]     ? {(ELEM_BITS/16){1'b0}}
-                                                    : {(ELEM_BITS/16){1'b1}})};
+      // The engine walks one granule at a time, so it uses half of the word-wide port: the granule
+      // goes in the half its index selects and the other half's strobes are zero, which the register
+      // file honours byte by byte. Halving this walk too is a second change - the encoder would have
+      // to find the next *pair* of missing granules - and it buys nothing until the tail is the long
+      // pole, which it is not: a complete destination costs one cycle to discover, and the measured
+      // loads are dominated by the beat cadence rather than by the tail.
+      cp_dat[l] = {(cp_need_old_hi[l] ? drain_data_i[l][ELEM_BITS-1:ELEM_BITS/2]
+                                      : {ELEM_BITS/2{1'b1}}),
+                   (cp_need_old_lo[l] ? drain_data_i[l][ELEM_BITS/2-1:0]
+                                      : {ELEM_BITS/2{1'b1}})};
+      cp_be[l]  = {(wr_half[l][2*cp_g[l] + 1] ? {(ELEM_BITS/16){1'b0}}
+                                              : {(ELEM_BITS/16){1'b1}}),
+                   (wr_half[l][2*cp_g[l]]     ? {(ELEM_BITS/16){1'b0}}
+                                              : {(ELEM_BITS/16){1'b1}})};
+      // Word base, and the granule in its own half of the word.
+      cp_fill_elem[l] = ELEM_W'({cp_g[l][ELEM_W-1:1], 1'b0});
+      // An odd granule is the *upper* half of its word; the bit is the granule's own index bit 0.
+      if (cp_g[l][0]) begin
+        cp_fill_data[l] = {cp_dat[l], {(WORD_BITS-ELEM_BITS){1'b0}}};
+        cp_fill_be[l]   = {cp_be[l], {(W_BE-G_BE){1'b0}}};
+      end else begin
+        cp_fill_data[l] = {{(WORD_BITS-ELEM_BITS){1'b0}}, cp_dat[l]};
+        cp_fill_be[l]   = {{(W_BE-G_BE){1'b0}}, cp_be[l]};
+      end
     end
   end
 
@@ -810,16 +863,6 @@ module sxrv_hblsu #(
         drain_elem_o[l]= st_dr_elem[l];
       end
     end
-  end
-
-  // Last element of the beat the fill path is retiring. The beat is the one the run announced plus
-  // the one the lane is draining, and only the operation's own last beat can be short.
-  logic [LANES-1:0][SUB_W-1:0] ld_sub_end;
-
-  always_comb begin
-    for (int unsigned l = 0; l < LANES; l++)
-      ld_sub_end[l] = (ld_beat_ix[l] == (op_beats[l] - CNT_W'(1))) ?
-                      op_last_sub[l] : SUB_W'(EPB - 1);
   end
 
   // ---------------------------------------------------------------------------
@@ -1276,24 +1319,30 @@ module sxrv_hblsu #(
         ld_sub[ld_ar_eff]     <= '0;
         ld_ar_rr              <= LANE_W'((int'(ld_ar_eff) + 1) % LANES);
       end
-      // R: accumulate the beat where the run says it lives, then the fill path retires it granule by
-      // granule.
+      // R: accumulate the beat where the run says it lives, then the fill path retires it a word at a
+      // time - two granules per cycle through the word-wide port.
       if (r_fire) begin
         for (int unsigned k = 0; k < EPB; k++)
           ld_buf[rx_lane][rx_slot][k] <= axi_rdata_i[k*ELEM_BITS +: ELEM_BITS];
         ld_rx_num[rx_lane] <= ld_rx_num[rx_lane] + CNT_W'(1);
       end
-      // Fill: advance only on the VRF grant, so a stalled lane repeats the granule instead of
-      // dropping it. A granule the mask clears is written too - with ones - so nothing is skipped.
+      // Fill: advance only on the VRF grant, so a stalled lane repeats the word instead of dropping
+      // it. A granule the mask clears is written too - with ones, or left alone and completed later -
+      // so nothing is skipped.
+      //
+      // The cursor counts the *first* granule of the word it is presenting, so it steps by GPW and
+      // the beat ends when that word already contains the beat's last granule. The last word of a
+      // short beat can have one granule past the end, and it is written with zero strobes for that
+      // half rather than skipped, because skipping it would leave the cursor with nothing to present.
       for (int unsigned l = 0; l < LANES; l++) begin
         if (ld_fill_en[l] && fill_ready_i[l]) begin
-          if (ld_sub[l] == ld_sub_end[l]) begin
+          if ((int'(ld_sub[l]) + (GPW - 1)) >= int'(ld_sub_end[l])) begin
             ld_sub[l]    <= '0;
             ld_dr_num[l] <= ld_dr_num[l] + CNT_W'(1);
             // The run ends when its last beat is drained, which frees the lane for the next one.
             if ((ld_dr_num[l] + CNT_W'(1)) == ld_run_nb[l]) ld_run_vld[l] <= 1'b0;
           end else begin
-            ld_sub[l] <= ld_sub[l] + SUB_W'(1);
+            ld_sub[l] <= SUB_W'(int'(ld_sub[l]) + GPW);
           end
         end
       end
@@ -1308,10 +1357,15 @@ module sxrv_hblsu #(
     end else if (accept && op_is_ld) begin
       wr_half <= '0;
     end else begin
+      // The byte's own position decides both questions, which is what makes one rule serve the
+      // transfer's two-granule fill and the completion engine's single-granule one: byte b of the
+      // word belongs to granule b/G_BE, and inside that granule to half b%(G_BE)/(ELEM_BITS/16).
       for (int unsigned l = 0; l < LANES; l++)
         if (fill_en_o[l] && fill_ready_i[l])
-          for (int unsigned b = 0; b < ELEM_BITS/8; b++)
-            if (fill_be_o[l][b]) wr_half[l][2*fill_elem_o[l] + (b / (ELEM_BITS/16))] <= 1'b1;
+          for (int unsigned b = 0; b < W_BE; b++)
+            if (fill_be_o[l][b])
+              wr_half[l][2*(int'(fill_elem_o[l]) + int'(b / G_BE)) +
+                           int'((b % G_BE) / (ELEM_BITS/16))] <= 1'b1;
     end
   end
 
@@ -1438,6 +1492,13 @@ module sxrv_hblsu #(
     if (OUTSTANDING < 1) $fatal(1, "sxrv_hblsu: OUTSTANDING must be at least one");
     if (64'(LANES * LANE_BYTES) > 64'h1_0000_0000)
       $fatal(1, "sxrv_hblsu: one operation does not fit the 32-bit AXI address space");
+    // The fill port pairs exactly two granules: the marshalling below places granule 0 in the low
+    // half of the word and granule 1 in the high half, and the beat cursor steps by two.
+    if (GPW != 2)
+      $fatal(1, "sxrv_hblsu: the %0d-bit fill word holds %0d granules of %0d bits, not 2",
+             WORD_BITS, GPW, ELEM_BITS);
+    if ((EPB % GPW) != 0)
+      $fatal(1, "sxrv_hblsu: a beat of %0d granules does not divide into words", EPB);
   end
 
   // Duplicate-fill detector, per *half* granule: a tail copy legitimately writes the upper half of
@@ -1502,16 +1563,20 @@ module sxrv_hblsu #(
       if (accept) req_owed <= 1'b1;
       else if (done_valid_o) req_owed <= 1'b0;
       if (fills_now != 0) fills_this_op <= fills_this_op + fills_now;
+      // A fill carries a word, so the detector walks its granules as well as its halves: two
+      // granules of two halves each, marked by their own byte strobes. The completion engine uses
+      // one granule of the word at a time, so "one write per half granule" is still the invariant and
+      // it still holds across both engines.
       for (int unsigned l = 0; l < LANES; l++) begin
         if (fill_fire[l]) begin
-          for (int unsigned h = 0; h < 2; h++) begin
-            if (fill_be_o[l][h*4]) begin
-              if (fill_seen[l][fill_elem_o[l]][h])
-                $fatal(1, "sxrv_hblsu: fill of lane %0d element %0d half %0d repeated", l,
-                       fill_elem_o[l], h);
-              fill_seen[l][fill_elem_o[l]][h] <= 1'b1;
-            end
-          end
+          for (int unsigned g = 0; g < GPW; g++)
+            for (int unsigned h = 0; h < 2; h++)
+              if (fill_be_o[l][g*G_BE + h*(G_BE/2)]) begin
+                if (fill_seen[l][fill_elem_o[l] + ELEM_W'(g)][h])
+                  $fatal(1, "sxrv_hblsu: fill of lane %0d element %0d half %0d repeated", l,
+                         fill_elem_o[l] + ELEM_W'(g), h);
+                fill_seen[l][fill_elem_o[l] + ELEM_W'(g)][h] <= 1'b1;
+              end
         end
       end
     end

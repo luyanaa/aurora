@@ -35,7 +35,11 @@ module tb_sxrv_lane;
   logic         fill_en = 1'b0;
   logic [sxrv_pkg::PR_BITS-1:0] fill_reg = '0;
   logic [$clog2(ELEMS)-1:0]     fill_elem = '0;
-  logic [63:0]  fill_data = '0;
+  // The port is a whole word wide, i.e. two granules: the loader fills a beat half as often as it
+  // used to. This harness fills one granule at a time and strobes the other half off, which is the
+  // case the port has to support for the completion engine's tail copy.
+  logic [127:0] fill_data = '0;
+  logic [15:0]  fill_be   = '0;
   logic         fill_ready;
   logic         drain_en = 1'b0;
   logic [sxrv_pkg::PR_BITS-1:0] drain_reg = '0;
@@ -92,7 +96,7 @@ module tb_sxrv_lane;
       .fill_reg_i   (fill_reg),
       .fill_elem_i  (fill_elem),
       .fill_data_i  (fill_data),
-      .fill_be_i    ('1),
+      .fill_be_i    (fill_be),
       .fill_ready_o (fill_ready),
       .drain_en_i   (drain_en),
       .drain_reg_i  (drain_reg),
@@ -121,18 +125,26 @@ module tb_sxrv_lane;
     end
   endtask
 
-  // One 64-bit element into the register file through the loader port.
+  // One 64-bit element into the register file through the loader port. The port carries a word, so
+  // an odd granule goes in the upper half and the strobes cover that half only.
   task automatic fill(input int unsigned reg_idx, input int unsigned elem, input logic [63:0] data);
     begin
       @(negedge clk);
       fill_en   = 1'b1;
       fill_reg  = cur_pr(reg_idx);
-      fill_elem = elem[$clog2(ELEMS)-1:0];
-      fill_data = data;
+      fill_elem = elem[$clog2(ELEMS)-1:0] & ~($clog2(ELEMS))'(1);
+      if (elem[0]) begin
+        fill_data = {data, 64'd0};
+        fill_be   = 16'hFF00;
+      end else begin
+        fill_data = {64'd0, data};
+        fill_be   = 16'h00FF;
+      end
       @(posedge clk);
       while (!fill_ready) @(posedge clk);
       @(negedge clk);
       fill_en   = 1'b0;
+      fill_be   = '0;
     end
   endtask
 

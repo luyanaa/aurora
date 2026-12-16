@@ -3449,3 +3449,107 @@ that is already the bottleneck buys a queue and no bandwidth.
 
 Order, with the number that decides each: wide port (728 + 512 → about half), then the store buffer with
 disambiguation (`dual > 0` in `make soc-dual`), then re-measure both kernels.
+
+### 15.45 The word-wide fill port, and what it was not
+
+§15.44.4 put the 128-bit port first and gave it a number: 728 fill and 512 drain cycles of 2778, halved.
+The port is in and the number was wrong — not the cycle count, which did halve, but what it meant. This
+section is the measurement that separates the two.
+
+#### 15.45.1 What changed
+
+* **`sxrv_vrf`**: the fill write port is a whole 128-bit word with sixteen byte strobes, and a read port
+  returns the word it addressed together with the sub-word index it was addressed with. The sub-word mux
+  that used to sit between the array and the port now sits between the port and the collector. That is
+  deliberately a *move* and not a saving: it costs the same gates and buys the one thing the old shape
+  could not do, which is a consumer that wants both granules of one word — the store drain, when it is
+  widened — without a second read of the same word. The sub index is registered beside the data rather
+  than recomputed from the address, because a collector that advances its element index while a read is
+  in flight would otherwise select the neighbour element in exactly the cycle the data arrives.
+* **`sxrv_groupscore`**: a third fill-granule port. A word is two granules and whether each is *present*
+  is decided by its own strobes — a masked-off element of an undisturbed masked load leaves its granule
+  alone while its neighbour in the same word is written — so the frontier takes two separate advances, the
+  second seeing the first's result. Two new checks pin both directions: a two-granule fill advances by
+  two, and a fill that strobes one granule advances by exactly one and leaves the other a hole.
+* **`sxrv_lane`** and **`sxrv_backend`**: the port is a word everywhere it is routed, including through
+  the VFU. The gather unit still fills one granule per cycle, so the backend places that granule in the
+  half its index selects and strobes the other half off; the load path presents both granules itself,
+  which keeps its word alignment something the register file can check and fault on.
+* **`sxrv_hblsu`**: the beat cursor now counts the *first granule of the word it is presenting* and steps
+  by two, so a beat of eight granules takes four grants instead of eight. The last word of a short beat
+  can have one granule past the end, and that half is written with zero strobes rather than skipped,
+  because skipping it would leave the cursor with nothing to present.
+
+#### 15.45.2 The two defects the regression found, both in the bookkeeping
+
+Both were found by an assertion that already existed — the HBLSU's per-half duplicate-fill detector —
+and neither by a value comparison, which is the point worth recording.
+
+1. **The written bitmap marked the wrong granule.** `wr_half` was set with `fill_elem_o` as the granule
+   index, which was right while a fill was one granule. With a word-wide port `fill_elem_o` is the *word
+   base*, so the second granule of every word was never marked as written. The completion engine then
+   wrote it again, and `tb_sxrv_hblsu_ar` failed with "fill of lane 2 element 0 half 0 repeated". The fix
+   derives both the granule and the half from the byte's position in the word, which is one rule for both
+   engines rather than one rule each.
+2. **The completion engine placed an even granule in the upper half.** The branch that selects the half
+   was inverted, so a tail copy for granule 8 wrote granule 9 — over a granule the transfer had already
+   filled. The same assertion caught it, one message later. This is the defect I would not have found by
+   reading: the placement and the guard that selects it were written in the same edit, and a test that
+   compared final arrays would have passed whenever the neighbour was written later or never read.
+
+Both are the kind of error that a wide port invites and that a narrow one cannot express, which is an
+argument for the duplicate detector being per byte rather than per granule: it was written to catch a
+SEW-32 tail copy landing on half a granule, and it caught a word boundary it knew nothing about.
+
+#### 15.45.3 Measured
+
+`make check` is 661 checks, 0 errors (four more than §15.44: the two frontier properties and their two
+directions). `make lint` is clean, `make drivers` finds one owner per register. The area ledger still
+carries 1 188 kGE of execution cost and has **not** been updated for the widened port: the expectation is
+that it is a wash on the read side, because the mux moved rather than vanished, plus a doubled
+marshalling block per lane — and guessing that number would be the same mistake the ledger exists to
+avoid, so it goes to the next synthesis instead.
+
+| measure | §15.44 | now |
+| --- | --- | --- |
+| `make check` | 657 | **661** |
+| smoke: fill cycles / r_beats | 8.00 (arithmetic, not measured) | **4.00** |
+| stream: cycles (1 024 elements) | 1 866 | **1 746** |
+| stream: elements/cycle | 0.548 | **0.586** |
+| stream: fill / drain cycles | 728 / 256 | **472 / 256** |
+| stream: fill cycles per beat | 2.84 | **1.84** |
+| dual: cycles (2 048 element-outputs) | 2 778 | **2 654** |
+| dual: elements/cycle | 0.74 | **0.77** |
+| dual: fill / drain cycles | 728 / 512 | **472 / 512** |
+| dual: load mean latency / blocked | 95.0 / 372 | **63.0 / 244** |
+| dual: compute blocked | 526 | 530 |
+
+The smoke kernel is the clean statement of the port itself: two beats now cost eight fill cycles, which
+is four grants per beat, and a beat is eight granules — so the port is doing exactly what its width says,
+because in that program nothing else is in the way. The 8.00 in the table is that arithmetic applied to
+the old port rather than a measurement of the old binary; the two loop kernels' 728 → 472 are measured,
+and they are the numbers that matter because they say the port is not what was in the way there.
+
+#### 15.45.4 Why the loop kernels moved 6% and not 25%
+
+The port halved its occupancy and the kernel gained 6.4% (stream) and 4.5% (dual). The fill counter says
+why. 256 beats of eight granules is 1 024 word grants, and they were issued over the 472 cycles in which
+*any* of the four lanes was filling — 2.2 of 4 lanes per cycle. Before the change the same transfers
+needed 2 048 grants over 728 cycles, 2.8 of 4, and that is the number that made the port look like the
+bottleneck in §15.42: 70% occupancy is close enough to saturation to be read as saturation. It was not.
+The port is *offered* work only when a beat has arrived, and beats arrive at the memory's pace, so a
+two-times wider port shortens the window in which the fills happen and leaves the window's position
+where it was.
+
+Which means §15.44.4's ordering argument was right about the mechanism and wrong about the size: the port
+was second-order even at 70%, and what is left of the 1 746 cycles is not a port. The load class's mean
+latency did drop from 95 to 63 cycles and its blocked count from 372 to 244, which is the port's real
+contribution: a load's own strips finish sooner, so the strip after it starts sooner. The store drain
+still costs 512 of the dual kernel's cycles because it was left granule-wide on purpose — it walks
+`wr_half`-style state that has no pair structure — and it is now the largest single port number on the
+board, with the same warning attached: it will shorten the store's window, not the kernel.
+
+The next item is therefore the one §15.44.3 named, unchanged and now clearly first: a store buffer with
+load-versus-store address disambiguation, so that a younger load can be dispatched past an older store
+that cannot retire. Its acceptance criterion is still `dual > 0` in `make soc-dual`, and the interesting
+number is not the cycle count but whether the second dispatch port ever fires.

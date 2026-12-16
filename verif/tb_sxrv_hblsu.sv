@@ -76,7 +76,9 @@ module tb_hblsu_env #(
   logic [LANES-1:0]                     fill_en;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  fill_reg;
   logic [LANES-1:0][$clog2(ELEMS)-1:0]  fill_elem;
-  logic [LANES-1:0][63:0]               fill_data;
+  // The fill port is a whole word wide: two granules per transfer, so a beat of eight granules takes
+  // four grants rather than eight.
+  logic [LANES-1:0][127:0]              fill_data;
   logic [LANES-1:0]                     fill_ready;
   logic [LANES-1:0]                     drain_en;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  drain_reg;
@@ -195,7 +197,7 @@ module tb_hblsu_env #(
   // Byte strobe of the fill port, one per lane. Declared with the port's own shape: a
   // [LANES-1:0][63:0] signal would be connected as a flat 256-bit vector and every lane but 0
   // would read zero, which is exactly what a strobe-ignoring model hides.
-  logic [LANES-1:0][7:0]   fill_be;
+  logic [LANES-1:0][15:0]  fill_be;
 
   sxrv_hblsu #(
       .LANES      (LANES),
@@ -318,13 +320,23 @@ module tb_hblsu_env #(
   always_ff @(posedge clk_i) begin
     for (int unsigned l = 0; l < LANES; l++) begin
       if (fill_en[l] && fill_ready[l]) begin
-        // The fill port carries a byte strobe, and at SEW 32 a transfer that ends on an odd element
-        // writes half a granule. A model that ignored the strobe would hold the whole written value
-        // and hide exactly the bug the strobe exists to prevent.
-        for (int unsigned k = 0; k < 8; k++)
-          if (fill_be[l][k])
-            vrf_mem[l][fill_reg[l]][fill_elem[l]][k*8 +: 8] <= fill_data[l][k*8 +: 8];
-        fill_hits[l][fill_elem[l]]            <= fill_hits[l][fill_elem[l]] + 1;
+        // The fill port carries a word and a byte strobe per byte of it, and at SEW 32 a transfer
+        // that ends on an odd element writes half a granule. A model that ignored the strobe would
+        // hold the whole written value and hide exactly the bug the strobe exists to prevent.
+        //
+        // The histogram counts granules that were actually strobed, which is what "each element was
+        // written exactly once" means now that one grant can carry two of them. A granule of a word
+        // the transfer does not own is strobed off and is not counted.
+        for (int unsigned g = 0; g < 2; g++) begin
+          automatic bit hit = 1'b0;
+          for (int unsigned k = 0; k < 8; k++)
+            if (fill_be[l][g*8 + k]) begin
+              vrf_mem[l][fill_reg[l]][fill_elem[l] + g][k*8 +: 8]
+                <= fill_data[l][g*64 + k*8 +: 8];
+              hit = 1'b1;
+            end
+          if (hit) fill_hits[l][fill_elem[l] + g] <= fill_hits[l][fill_elem[l] + g] + 1;
+        end
       end
     end
   end

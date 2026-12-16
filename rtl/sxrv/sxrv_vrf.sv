@@ -39,6 +39,27 @@
 // in RD_PORTS. That is the trade Phase 2 makes - four ports (three datapath operands plus
 // the store drain) instead of one - and it buys the 5x element-rate improvement in
 // reports/14 rather than being free.
+//
+// Port width. A read port returns the whole 128-bit word it addressed and, alongside it, the
+// sub-word index the address selected. The word is what leaves the array either way - the
+// storage has no narrower output - so the sub-word mux was an array-output mux, and moving it
+// out of here does not cost a gate; what it buys is that a consumer wanting *both* granules of
+// a word (the store drain) no longer needs a second read of the same word. Exporting the sub
+// index rather than letting the consumer recompute `elem % EPW` from its own address is a
+// correctness decision: the address a consumer holds in the cycle the data arrives is not
+// always the address that produced it - a collector that advances its element index while a
+// read is in flight would select the neighbour - and a sub index registered in the same flop
+// as the data cannot disagree with it.
+//
+// The fill write port is word-wide for the same reason in the other direction. A loader fills
+// a beat of eight granules and the port used to take one per cycle, so eight cycles of port
+// occupancy per beat; a beat is four words, so the port now takes four cycles and the beat
+// finishes twice as fast. The byte strobes remain per byte across the full word, which is what
+// lets the completion engine write one granule of a word and leave the other alone, and what
+// keeps a 32-bit transfer that ends mid-granule from writing the half it does not own. A wide
+// write always lands at the bottom of its word: the caller that means the second granule puts
+// its bytes in the upper half and strobes those, which is the only way to express "this half
+// and not that one" without a second address field.
 
 `ifndef SXRV_VRF_SV
 `define SXRV_VRF_SV
@@ -70,7 +91,8 @@ module sxrv_vrf #(
     input  logic [RD_PORTS-1:0][$clog2(ELEMS)-1:0]  rd_elem_i,
     output logic [RD_PORTS-1:0]                     rd_gnt_o,     // this port owns its bank
     output logic [RD_PORTS-1:0]                     rd_valid_o,   // data valid this cycle
-    output logic [RD_PORTS-1:0][ELEM_BITS-1:0]      rd_data_o,
+    output logic [RD_PORTS-1:0][WORD_BITS-1:0]      rd_data_o,    // the whole word addressed
+    output logic [RD_PORTS-1:0][$clog2(WORD_BITS/ELEM_BITS)-1:0] rd_sub_o,
     // -------------------------------------------------- write port 0: lane writeback
     input  logic                        wr0_en_i,
     input  logic [$clog2(REGS)-1:0]     wr0_reg_i,
@@ -83,11 +105,13 @@ module sxrv_vrf #(
     input  logic [ELEM_BITS/8-1:0]      wr0_be_i,
     output logic                        wr0_ready_o,
     // ------------------------------------------------------- write port 1: HBLSU fill
+    // Word-wide: see the note above. The element addressed selects the word; the bytes land
+    // where the strobe puts them.
     input  logic                        wr1_en_i,
     input  logic [$clog2(REGS)-1:0]     wr1_reg_i,
     input  logic [$clog2(ELEMS)-1:0]    wr1_elem_i,
-    input  logic [ELEM_BITS-1:0]        wr1_data_i,
-    input  logic [ELEM_BITS/8-1:0]      wr1_be_i,
+    input  logic [WORD_BITS-1:0]        wr1_data_i,
+    input  logic [WORD_BITS/8-1:0]      wr1_be_i,
     output logic                        wr1_ready_o
 );
 
@@ -168,15 +192,16 @@ module sxrv_vrf #(
     if (!rst_ni) begin
       rd_valid_o <= '0;
       rd_data_o  <= '0;
+      rd_sub_o   <= '0;
     end else begin
-      // One register stage, no more: valid and data both land on the cycle after the
-      // request. The word and the half are selected with the address of the cycle being
-      // served, not with a registered copy, which at this edge would still hold the
-      // previous read's sub-word and would return the neighbour element.
+      // One register stage, no more: valid, data and the sub-word all land on the cycle after
+      // the request. The word is selected with the address of the cycle being served, not with
+      // a registered copy, which at this edge would still hold the previous read's word.
       for (int unsigned p = 0; p < RD_PORTS; p++) begin
         rd_valid_o[p] <= rd_gnt[p];
+        rd_sub_o[p]   <= rd_sub[p];
         if (rd_gnt[p])
-          rd_data_o[p] <= mem[rd_bank[p]][rd_off[p]][rd_sub[p] * ELEM_BITS +: ELEM_BITS];
+          rd_data_o[p] <= mem[rd_bank[p]][rd_off[p]];
       end
     end
   end
@@ -213,14 +238,19 @@ module sxrv_vrf #(
 `endif
   assign wr1_fire = wr1_en_i && wr1_ready_o;
 
-  localparam int unsigned BE_W = ELEM_BITS / 8;
+  localparam int unsigned BE_W   = ELEM_BITS / 8;
+  localparam int unsigned W_BE_W = WORD_BITS / 8;
 
   // Per byte, because a partial granule is exactly what a narrower element produces. Two writes
   // to one bank in one cycle are still excluded above, so the two loops cannot collide.
+  //
+  // The fill port writes the whole word: byte b of wr1_be_i is byte b of the word, so a caller
+  // strobes the granules it owns and leaves the rest. Only wr0 has a sub-word offset, because
+  // only wr0 writes one granule by address rather than a word by position.
   always_ff @(posedge clk_i) begin
     if (wr1_fire)
-      for (int unsigned b = 0; b < BE_W; b++)
-        if (wr1_be_i[b]) mem[w1_bank][w1_off][w1_sub * ELEM_BITS + b * 8 +: 8] <= wr1_data_i[b*8 +: 8];
+      for (int unsigned b = 0; b < W_BE_W; b++)
+        if (wr1_be_i[b]) mem[w1_bank][w1_off][b * 8 +: 8] <= wr1_data_i[b*8 +: 8];
     if (wr0_fire)
       for (int unsigned b = 0; b < BE_W; b++)
         if (wr0_be_i[b]) mem[w0_bank][w0_off][w0_sub * ELEM_BITS + b * 8 +: 8] <= wr0_data_i[b*8 +: 8];
@@ -242,6 +272,14 @@ module sxrv_vrf #(
     if (ELEM_BITS > sxrv_pkg::ELEN_MAX)
       $fatal(1, "sxrv_vrf: ELEM_BITS %0d exceeds the architectural maximum %0d",
              ELEM_BITS, sxrv_pkg::ELEN_MAX);
+  end
+
+  // A wide write lands at the bottom of its word, so an address that points at the upper
+  // granule would write the wrong half of the word with no strobe able to say so. This is the
+  // one new way the word-wide port can be wrong, and it is caught rather than documented.
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && wr1_en_i && wr1_ready_o && (w1_sub != '0))
+      $fatal(1, "sxrv_vrf: fill of reg %0d elem %0d is not word-aligned", wr1_reg_i, wr1_elem_i);
   end
   // synopsys translate_on
 
