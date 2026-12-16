@@ -69,6 +69,10 @@ module tb_sxrv_sequencer;
   logic [7:0] free_pr;
   logic [31:0] perf_accept, perf_dispatch, perf_dual, perf_fence;
 
+  // hold_i is the CV-X-IF shim's "not this cycle" input: it goes high for one cycle after every
+  // acknowledgement, because the acknowledgement has to be taken before the next transaction can
+  // start. It is a variable here rather than a constant so that T19 can exercise it.
+  logic             hold_issue;
   logic [NUM_FU-1:0] fu_hold;
   logic [NUM_FU-1:0] fu_ready;
   logic [NUM_FU-1:0] fu_valid;
@@ -85,7 +89,7 @@ module tb_sxrv_sequencer;
       .issue_rs1_i       (issue_rs1),
       .issue_rs2_i       (issue_rs2),
       .issue_rs_valid_i  (issue_rs_valid),
-      .hold_i            (1'b0),
+      .hold_i            (hold_issue),
       .vl_i              (vl),
       .vtype_i           (vtype),
       .vl_valid_i        (vl_valid),
@@ -646,6 +650,7 @@ module tb_sxrv_sequencer;
   // ---------------------------------------------------------------------------
   initial begin
     issue_valid = 0; issue_instr = '0; issue_id = '0;
+    hold_issue = 1'b0;
     issue_rs1 = '0; issue_rs2 = '0; issue_rs_valid = 1'b1;
     vl = 64'd256; vtype = 64'h0; vl_valid = 1'b1;
     kill_valid = 1'b0; kill_id = '0; flush = 1'b0;
@@ -1089,6 +1094,29 @@ module tb_sxrv_sequencer;
     check("T18 a store at the head is granted the write", saw_commit);
     check("T18 the grant names the head of the queue", commit_at_head);
     check("T18 the grant is withdrawn once the queue drains", !st_commit_valid);
+
+    // ---------------------------------------- T19 M0.3: a held issue port must not rename
+    // hold_i is high for the cycle after every acknowledgement, and CVA6 holds issue_valid through
+    // it. The allocation request therefore has to be the *accept*, not "valid and the queue has
+    // room": with hold_i high and push_ready high, the second form takes a physical register for an
+    // instruction that nothing enqueued, and the register is gone for the rest of the program. The
+    // free list does not visibly break - it just slowly empties, so the symptom is a machine that
+    // runs one kernel and then cannot allocate, which is the worst way to find out.
+    leak_base   = free_pr;
+    hold_issue  = 1'b1;
+    issue_valid = 1'b1;
+    issue_instr = INSTR_VALU[0];
+    issue_id    = 8'd230;
+    repeat (8) @(negedge clk);
+    check("T19 a held issue port does not accept", issue_accept === 1'b0);
+    check("T19 a held issue port consumes no physical register", free_pr == leak_base);
+    check("T19 a held issue port enqueues nothing", count == 5'd0);
+    hold_issue = 1'b0;
+    for (int unsigned n = 0; n < 8 && !issue_accept; n++) @(negedge clk);
+    check("T19 the held request is taken once the port is released", issue_accept === 1'b1);
+    issue_valid = 1'b0;
+    wait_cycles(60);
+    check("T19 the accepted request still returns its register", empty && (free_pr == leak_base));
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (cycles=%0d)", checks, errors, cycle);

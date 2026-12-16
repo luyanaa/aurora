@@ -477,6 +477,20 @@ module tb_sxrv_soc;
     end
   endtask
 
+  // At quiescence the free list is the whole register file minus the architectural mappings, and
+  // nothing else. A rename leak is invisible to every data check in this file - it moves no data -
+  // so it needs its own statement, printed with the numbers rather than only as a verdict:
+  // "two registers missing" is a diagnosis, "the free list is wrong" is a bug report.
+  task automatic chk_empty_free_list();
+    int unsigned want;
+    want = 32'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS);
+    checks++;
+    if (vec_free_pr !== 8'(want)) begin
+      errors++;
+      $display("  FAIL free_pr is %0d, expected %0d after the queue drained", vec_free_pr, want);
+    end
+  endtask
+
   // An image: 64-bit words, one per line, written through the memory's back door. Trailing zero
   // words are trimmed (a file ends where its last non-zero word is), but zero words *inside* the
   // image are written like any other: a data image with a gap is the normal case, not an error.
@@ -569,6 +583,14 @@ module tb_sxrv_soc;
     // The queue is empty and the program stopped: two independent statements that the vector
     // side finished rather than that the testbench gave up.
     chk("the vector queue is empty", vec_empty && (vec_count == 5'd0));
+    // Every physical register a writing operation took must be back, because nothing is in flight
+    // and nothing faulted. This is the check that a rename leak fails: the array checks above are
+    // all about data and a leaked register moves no data. It failed at the previous commit with
+    // two registers missing after six vector operations, and the cause was in the sequencer, not
+    // in the units - the allocation request was "issue_valid and the queue has room" rather than
+    // the accept, and the shim's hold cycle is exactly a cycle where the first is true and the
+    // second is not.
+    chk_empty_free_list();
     // The program's own trap is a one-instruction loop, so "it is done" is "the same PC has
     // retired fifty times in a row", not "nothing retired for a while" - the loop commits.
     chk("the program reached its trap loop", same_pc_count > 50);

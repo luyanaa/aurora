@@ -2662,6 +2662,11 @@ load never returns, and the run stops after eleven commits. That regression is r
 deleted from the history, because the next person to reach for the PMA deserves to know the load unit
 hangs there.
 
+**Read §15.39 before trusting the numbers in this section.** They were measured on a tree state that
+was not the one committed: the shim changed afterwards, and rebuilding this commit deadlocks after two
+CV-X-IF transactions. The defect and the two fixes are in §15.39; the paragraph above stands as what
+the run showed, not as a description of the commit it was written into.
+
 ### 15.38.4 Two open defects
 
 **A physical register leak.** `sxrv_free_pr_o` reports 30 free registers of 64 at the end of the run, where
@@ -2675,6 +2680,9 @@ three are the same shape: state that lives on the CVA6 side of the boundary and 
 A fault cannot restart a vector operation mid-way, a non-default rounding mode cannot be selected, and an
 FP exception raised by a lane is invisible to software. None of them blocks the program here; all three
 block numerical software.
+
+The first of the two is closed in §15.39.2 - it was a rename leak, not a testbench artefact, and its
+mechanism also explains why this section's `free_pr = 30` was exactly two registers short.
 
 ### 15.38.5 What this closes and what it opens
 
@@ -2733,3 +2741,157 @@ exactly once per transaction (T6, per id). What is *not* yet in it is the second
 rather than a per-test count - "two acknowledgements are never outstanding" is still checked only where a
 test happens to look, and belongs in a protocol monitor (`assert` on `result_valid` stability under
 `!result_ready`, and on `accepts - results <= 1`) next time this bench is opened.
+
+## 15.39 The rebuild refused to be green: a latch in the handshake and a leak behind it
+
+The commit that closed §15.38 was measured, its numbers were recorded, and then, at the start of the
+next session, the same sources were built again and `make soc-sim` **failed**: two CV-X-IF transactions
+accepted, one dispatch, `free_pr = 0` of 32, and a simulation that ran to its 204 003-cycle cap with the
+core's commit stage pinned. The recorded run and the rebuild are the same commit, the same CVA6 tree
+(verified by applying `overlay/patches/0001..0004` to a pristine clone and diffing all three files) and
+the same golden images. So one of the two measurements is wrong, and since the rebuild is reproducible
+and the recorded one is not, the rebuild is the truth.
+
+The accounting is coherent once the two defects are separated, and it explains the number §15.38.4
+recorded as "two registers missing":
+
+* at the time of the recorded run, the shim did not yet have the latch described below, so the
+  handshake completed and the program finished, leaking exactly two physical registers - the two cycles
+  of `hold_i` that each acknowledgement costs. That is `free_pr = 30`, which §15.38.4 records as an
+  unexplained anomaly;
+* the latch was then added to fix a real hazard (a master that keeps `issue_valid` asserted across the
+  acknowledgement was accepted twice, taking two queue slots and two physical registers), and
+  committed without re-running the SoC. That is what turned an anomaly into a hang, and it is the
+  process defect the rebuild exposed: **a change to the CV-X-IF boundary was committed after the only
+  test that reaches that boundary had last been run.**
+
+### 15.39.1 Defect A: a latch that gates the handshake that clears it
+
+`overlay/sxrv_cvxif_shim.sv` drove
+
+```systemverilog
+hold_i = ack_valid_q || seq_res_pending || issue_held_q;
+```
+
+and `issue_held_q` was set on `issue_accept` and cleared **only** by `!issue_valid`. `hold_i` reaches the
+sequencer, where it takes part in `issue_ready_o`. A master whose only move is to hold `issue_valid`
+until it sees ready - which is what the protocol permits and what CVA6 does while a candidate waits in
+ID - therefore keeps `issue_ready` low forever, never drops valid, and never clears the bit. The
+acceptance the master is waiting for is the only event that could clear the latch, and the latch is
+what prevents it.
+
+Measured, on the rebuild: `accepts=2` (the `vsetvli` at `0x64` and the `vle64` at `0xa0`), `dispatches=1`,
+then 204 003 cycles of nothing. `free_pr` fell to 0 - that is defect B, below, which is visible as a
+number only because the hold lasted 32 cycles.
+
+The replacement is the response window, not a latch:
+
+```systemverilog
+hold_i = ack_valid_q || seq_res_pending;
+```
+
+CV-X-IF gives the core one result per accepted transaction, and the core cannot present the next
+transaction before that result has been taken. A `valid` that persists across an acknowledgement is
+therefore the same transaction, and holding ready for exactly the cycle the acknowledgement (or a
+sequencer result) is outstanding is enough. The property that must hold is stated as a deadlock check
+in `tb_sxrv_shim` T20: present two transactions back to back with `issue_valid` held continuously - the
+payload moves from the first to the second at the cycle of the first handshake, which is what CVA6 does
+when the next coprocessor instruction reaches ID - and require both acceptances. A bench that gives up
+after a fixed number of cycles and calls the result a pass cannot see this class of bug, which is why T20
+is bounded by the two handshakes and not by a timeout.
+
+What the new form does **not** protect against, stated rather than assumed: a master that keeps
+`issue_valid` asserted for more than one cycle *after* the acknowledgement cycle, with an unchanged
+payload, would be accepted twice. The first version of T20 did exactly that by keeping valid one cycle
+too long, and the bench counted a third acceptance for a two-instruction test - so the hazard is real and
+the bench demonstrates it rather than this paragraph asserting it. CVA6 does not do it: the smoke program
+presents seven CV-X-IF instructions and produces exactly seven accepts. No latch can be made safe against
+a master that waits, so the assumption is documented at the code and observed through the accept count
+instead of enforced by a bit that can deadlock.
+
+### 15.39.2 Defect B: the allocation was requested before the instruction existed
+
+`rtl/sxrv/sxrv_sequencer.sv` requested a physical register with
+
+```systemverilog
+alloc_req = issue_valid_i && dec.valid && eff_writes_vreg && !flush_all && push_ready;
+```
+
+which is *almost* the accept. It is true in every cycle in which the queue has room but the port is not
+taking the instruction: `hold_i` high, `fault_recover` high, or `alloc_ok` low. The RAT consumes a free
+bit on `alloc_valid_i && alloc_ok`, so each such cycle burned a register for an instruction that was
+never enqueued. Nothing about the data path notices - the register is simply gone - so the only symptom
+is a free list that is smaller than it should be, and the only way to see it is to assert what the free
+list should be.
+
+This is the defect §15.38.4 recorded as an unexplained "two registers missing", and the mechanism also
+explains the number: with the deadlocking latch in place the hold was permanent, so every cycle burned a
+register and the list emptied to zero; with the latch removed the hold is one cycle per acknowledgement
+and exactly two were burned.
+
+The fix is one line and one definition:
+
+```systemverilog
+alloc_req = accept_fire && eff_writes_vreg;      // accept_fire implies push_ready, !flush, !hold, alloc_ok
+```
+
+`accept_fire` already implies `push_ready`, `!flush_all`, `!fault_recover`, `!hold_i` and `alloc_ok`, so
+the new request can only ever allocate less than the old one; and it is the same signal the rename
+itself uses, which is the property worth having - one definition of "this operation happened", shared by
+the allocator and the map it updates. The RAT keeps its own `alloc_ok` check as a second line, which is
+now redundant and stays because its absence would be a silent leak if the sequencer ever changes.
+
+The trace that found it is now part of the RTL, behind `-DSXRV_TRACE`: the sequencer prints the retire
+line as `op, wr, dst, old, free` rather than `op, flags, acc, fault`, because the fields that decide a
+physical register's lifetime are these, and `free` is sampled *before* the retire returns anything - a
+leak then shows up as a count that fails to come back to where it started.
+
+### 15.39.3 Two checks, and the reason neither existed
+
+Both defects are invisible to data checks. A leaked register moves no data; a deadlocked handshake
+moves no data either, it just stops. The suite had 635 checks and none of them asked either question.
+
+| Check | Where | What it asserts | Fails without the fix |
+| --- | --- | --- | --- |
+| T19 (5 checks) | `tb_sxrv_sequencer` | with `hold_i` high and the queue empty, no register is consumed, nothing is enqueued, and the request is taken once the port is released | yes: `free_pr` falls by one per held cycle |
+| free list at quiescence (1 check) | `tb_sxrv_soc` | after the program's queue drains, `free_pr` is `PHYS - ARCH`, printed with both numbers | yes: 30, and 0 before defect A was fixed |
+| T20 (3 checks) | `tb_sxrv_shim` | two transactions presented with `issue_valid` held continuously across them are both accepted, both retire, and the free list balances | yes: the second is starved forever |
+
+`tb_sxrv_sequencer` had `hold_i` tied to `1'b0`, which is why T11 - the check that a stalled
+`issue_valid` consumes nothing - passed against the leak: it stalls through `push_ready`, not through
+`hold_i`, and the two paths were believed to be the same path. They are not, and the parameter is now a
+signal so that the second path is reachable from a test.
+
+### 15.39.4 Measured
+
+| Quantity | Recorded in §15.38 | Rebuild of that commit | After both fixes |
+| --- | --- | --- | --- |
+| `make soc-sim` | 20 checks, 0 errors | 20 checks, 17 errors | **21 checks, 0 errors** |
+| CV-X-IF accepts | 7 | 2 | **7** |
+| dispatch events (dual cycles) | 5 (1) | 1 (0) | **5 (1)** |
+| `free_pr` at quiescence | 30 (unexplained) | 0 | **32** |
+| cycles | 676 | 204 003 (cap) | **670** |
+| vector elements | 16 | 0 | **16** |
+| `make check` | 635 | 635 | **640** |
+| `make sim-shim` | 60 | 60 | **63** |
+
+The cycle count is 6 lower than the recorded run for the same program: two fewer hold cycles on the
+handshake, and four fewer cycles of the leak's back-pressure. It is not a performance result - the
+program is 27 instructions - but it is the right direction and it is the only number in this table that
+is not a correctness statement.
+
+### 15.39.5 What this says about the way the SoC was closed
+
+M1.3's exit condition was "a real program runs on CVA6 + Aurora". It does, and it did at the recorded
+commit too - on the tree state that was measured. What failed is narrower and worth naming: the *last*
+change to the CV-X-IF boundary was made after the last run of the only test that exercises that
+boundary, and the report recorded the earlier number without a note that the tree had moved. The
+rebuild is the check that catches this, and it is the cheapest check in the project - `make soc-sim`,
+five minutes, no toolchain, no Spike. It should be run before a section is written about the SoC, not
+after.
+
+The other conclusion is about where a leak of this kind belongs. The free list is the only structure
+whose *arithmetic* is an invariant of the machine: every allocation has exactly one matching release,
+and the total is a constant at quiescence. That is now asserted in the unit bench and in the SoC, and
+the numbers are printed rather than only compared, because "two registers missing" is a diagnosis and
+"the free list is wrong" is a bug report.

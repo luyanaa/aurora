@@ -302,8 +302,18 @@ module sxrv_sequencer #(
       eff_writes_vreg = 1'b0;
   end
 
-  assign alloc_req      = issue_valid_i && dec.valid && eff_writes_vreg && !flush_all &&
-                          push_ready;
+  // The allocation request is the accept, not a superset of it. `issue_valid && push_ready` was
+  // the first form, and it is wrong in every cycle in which the port is *not* taking the
+  // instruction although the queue has room: `hold_i` (the CV-X-IF shim raises it for the cycle
+  // after each acknowledgement), `fault_recover`, and `!alloc_ok`. In those cycles the RAT
+  // consumed a free bit for an instruction that was never enqueued, so the register was gone for
+  // the rest of the program - a leak that does not break anything visibly, it just empties the
+  // free list, and the SoC run found it as two registers missing after six vector operations.
+  // `accept_fire` already implies push_ready, !flush_all, !fault_recover, !hold_i and alloc_ok,
+  // so this can only ever allocate less than the old expression. It is also the same signal the
+  // rename below uses, which is the property worth having: one definition of "this operation
+  // happened", used by the allocator and by the map it updates.
+  assign alloc_req      = accept_fire && eff_writes_vreg;
 
   sxrv_rat #(
       .ARCH (sxrv_pkg::ARCH_VREGS),
@@ -469,10 +479,16 @@ module sxrv_sequencer #(
   assign fflags_o       = fflags_q;
 
 `ifdef SXRV_TRACE
+  // A rename trace rather than an instruction trace: the fields that decide a physical register's
+  // lifetime are pr_dst (taken at accept, given back only if the operation faults), pr_old (the
+  // mapping the operation displaced, given back at retire) and writes_vreg (whether either
+  // applies). free= is the free list as it stands *before* this retire returns anything, so a
+  // leak shows up as the count failing to return to where it started.
   always_ff @(posedge clk_i)
     if (retire_fire)
-      $display("TRACE %0t seq retire op=%0d flags=%b acc=%b fault=%0b", $time,
-               retire_entry.op, retire_flags, fflags_q, retire_fault);
+      $display("TRACE %0t seq retire op=%0d flags=%b acc=%b fault=%0b wr=%0b dst=%0d old=%0d free=%0d",
+               $time, retire_entry.op, retire_flags, fflags_q, retire_fault,
+               retire_entry.writes_vreg, retire_entry.pr_dst, retire_entry.pr_old, free_pr_o);
 `endif
   assign empty_o        = viq_empty;
   assign full_o         = viq_full;

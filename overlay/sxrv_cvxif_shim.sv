@@ -139,7 +139,6 @@ module sxrv_cvxif_shim #(
   logic                      seq_res_pending;
   logic                      seq_issue_ready;
   logic                      issue_nonwriting;
-  logic                      issue_held_q;
 
   assign seq_res_pending  = result_valid;                       // a result the core has not taken
   assign issue_nonwriting = !sxrv_pkg::sxrv_writes_scalar(issue_instr);
@@ -156,16 +155,18 @@ module sxrv_cvxif_shim #(
   // what the core does with a coprocessor that is not ready.
   assign issue_ready      = seq_issue_ready && (&issue_rs_valid);
 
-  // A master is allowed to hold issue_valid until it samples ready, and CVA6 does not - which is
-  // why this bit exists. Without it a held valid would be accepted a second time as soon as the
-  // acknowledgement had released the hold, and one instruction would take two queue slots and two
-  // physical registers. The bit clears when the master drops valid, which is the only signal that
-  // the transaction is over.
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) issue_held_q <= 1'b0;
-    else if (!issue_valid) issue_held_q <= 1'b0;
-    else if (issue_accept) issue_held_q <= 1'b1;
-  end
+  // There used to be an issue_held_q here that latched on issue_accept and cleared only when the
+  // master dropped issue_valid, and it was ORed into the sequencer's hold. It deadlocked the SoC:
+  // the bit gates issue_ready low and it is cleared by issue_valid going low, which is exactly the
+  // thing a master waiting for ready never does. Two transactions were accepted and the third was
+  // refused forever, with the queue empty and the core's commit stage pinned.
+  //
+  // The duplicate it was written to prevent is prevented by the response window below: CV-X-IF
+  // gives the core one result per accepted transaction and the core cannot present the next
+  // transaction before that result has been taken, so a valid that persists across the
+  // acknowledgement is the same transaction, and holding ready for the cycle the acknowledgement is
+  // outstanding is enough. What must not be added is a condition a stalled master can keep true by
+  // waiting.
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -195,7 +196,7 @@ module sxrv_cvxif_shim #(
       .issue_rs1_i       (issue_rs1),
       .issue_rs2_i       (issue_rs2),
       .issue_rs_valid_i  (&issue_rs_valid),
-      .hold_i            (ack_valid_q || seq_res_pending || issue_held_q),
+      .hold_i            (ack_valid_q || seq_res_pending),
       .vl_i              (vl_i),
       .vtype_i           (vtype_i),
       .vl_valid_i        (vl_valid_i),

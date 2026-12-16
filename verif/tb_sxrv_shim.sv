@@ -399,6 +399,9 @@ module tb_sxrv_shim;
       end
     end else begin
       if (req.issue_valid && resp.issue_ready && resp.issue_resp.accept) accepts <= accepts + 1;
+      if (t20_dbg && req.issue_valid && resp.issue_ready && resp.issue_resp.accept)
+        $display("  T20 accept at %0t id=%0d instr=%h rs1=%h", $time, req.issue_req.id,
+                 req.issue_req.instr, req.register.rs[0]);
       if (resp.result_valid && req.result_ready) begin
         results          <= results + 1;
         result_seen      <= 1'b1;
@@ -597,7 +600,8 @@ module tb_sxrv_shim;
   // per-test baselines for those counts.
   int unsigned     ack_cnt_id [1 << IDW];
   int unsigned     ack_we_id  [1 << IDW];
-  int unsigned     r_base, w_base;
+  int unsigned     r_base, w_base, a_base;
+  logic            t20_dbg;
 
   initial begin
     instr_vadd    = opv(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 5'd3, 5'd2, 5'd1);
@@ -843,6 +847,62 @@ module tb_sxrv_shim;
     // - which is why the assertion was written as a number in the first place.
     chk("T9 perf_dispatch_o counts both dispatches of one cycle",
         (perf_dispatch - pd_base) == 32'd2);
+
+    // ---------------------------------- T20 back-to-back transactions with valid never dropped
+    // CVA6 does not drop issue_valid between two coprocessor instructions: when the second one
+    // reaches ID, the payload changes and valid stays high. The shim used to hold issue_ready low
+    // until the *master* released valid, which is a condition a waiting master can never satisfy -
+    // so the third CV-X-IF instruction of the smoke program was refused for the remaining two
+    // hundred thousand cycles of the run, with the queue empty and the core's commit stage pinned.
+    //
+    // The property is therefore a deadlock check, not a timing check: two transactions presented
+    // with valid held continuously, each with its own payload, must both be accepted. A bench that
+    // gives up after a fixed number of cycles and reports a pass cannot see this at all, which is
+    // why this one is bounded by the two handshakes and not by a timeout.
+    a_base   = accepts;
+    i_valid  = 1'b1;
+    i_instr  = instr_vadd;
+    i_id     = 2'd1;
+    i_rs1    = 32'h0000_1000;
+    i_rs2    = 32'h0000_2000;
+    t20_dbg  = 1'b1;
+    begin : t20_back_to_back
+      int unsigned n, n_acc;
+      n       = 0;
+      n_acc   = 0;
+      while ((n_acc < 2) && (n < 400)) begin
+        @(negedge clk);
+        if (i_valid && resp.issue_ready && resp.issue_resp.accept) begin
+          n_acc++;
+          // The next instruction takes the port without valid ever going low. This is the shape
+          // the removed latch could not survive: the payload moves on, the assertion does not.
+          if (n_acc == 1) begin
+            i_instr = instr_add2;
+            i_id    = 2'd2;
+            i_rs1   = 32'h0000_3000;
+            i_rs2   = 32'h0000_4000;
+          end
+        end
+        n++;
+      end
+      if (n_acc < 2) $display("  note: T20 saw %0d of 2 handshakes in %0d cycles", n_acc, n);
+    end
+    // Drop valid on the first cycle after the second handshake, not one later: the queue push
+    // happens at the edge the handshake completes, and a master that keeps presenting an
+    // unchanged payload after that would be offering the same instruction a second time. The
+    // shim documents that as out of contract rather than defending against it with a latch, so
+    // the bench models the contract - and the third accept this check caught when it held valid
+    // one cycle too long is exactly the boundary of that documented assumption.
+    i_valid = 1'b0;
+    chk("T20 two transactions presented with valid held continuously are both accepted",
+        (accepts - a_base) == 2);
+    // Both must also finish: a shim that accepts but cannot retire is the same hang one step later,
+    // and a duplicate accept - the hazard the removed latch existed to prevent, for a master that
+    // re-presents an unchanged payload - would show up as an unbalanced free list.
+    wait_idle(400, idle_ok);
+    t20_dbg = 1'b0;
+    chk("T20 both transactions retire", idle_ok);
+    chk("T20 two accepts, two allocations, two releases", free_pr == 8'd32);
 
     // ---------------------------------------------------------------------------------
     // Summary
