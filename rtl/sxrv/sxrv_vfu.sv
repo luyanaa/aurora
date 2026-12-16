@@ -59,11 +59,12 @@ module sxrv_vfu #(
     input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      drain_reg_i,
     input  logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     drain_elem_i,
     output logic [N_LANES-1:0]                        drain_valid_o,
-    output logic [N_LANES-1:0][EBITS-1:0]             drain_data_o,
+    output logic [N_LANES-1:0][sxrv_pkg::VRF_FILL_GRANS*EBITS-1:0] drain_data_o,
     // The element the drain is asking for has been written. Passed out because the unit that reads
     // through the drain - the loader's store path - must not advance its element counter on a read
     // the register file did not serve.
     output logic [N_LANES-1:0]                        drain_ready_o,
+    output logic [N_LANES-1:0]                        drain_win_ready_o,
     // ------------------------------------------------------------ status
     output logic                    busy_o,
     output logic [31:0]             perf_done_o,    // operations completed
@@ -219,6 +220,7 @@ module sxrv_vfu #(
         .drain_valid_o (drain_valid_o[l]),
         .drain_data_o  (drain_data_o[l]),
         .drain_ready_o (drain_ready_o[l]),
+        .drain_win_ready_o (drain_win_ready_o[l]),
         .writes_vreg_i (writes_vreg_q),
         .fill_start_i  (fill_start_i),
         .fill_start_pr_i(fill_start_pr_i),

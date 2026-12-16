@@ -4154,3 +4154,81 @@ own rather than a consequence of this one.
 The store is now the largest object in the kernel: 412 of the stream kernel's 1 564 cycles are
 store occupancy at 103 cycles each, and 56 of those 103 are the drain port. That is where the next
 change goes, and it is the same change as this one on the other side of the register file.
+
+### 15.52 The drain is a beat wide too, and the store falls from 103 cycles to 47
+
+#### 15.52.1 The change, and the port it did not need
+
+§15.51.4 put the store drain first, and it is the same statement as §15.51 on the other side of the
+register file: a store drained one granule per cycle while its bus sent one beat per cycle, so a
+four-lane store needed 64 cycles of port time against 32 of bus time.
+
+The drain port now answers a **window**: the address is the first granule of a beat and all
+`FILL_GRANS` of them arrive the cycle after it is addressed. It costs no new port. The register file
+answers four read ports per cycle and consecutive words are consecutive banks under the existing
+hash, so the four words of a beat are four grants in one cycle and the array stays one read per bank
+per cycle. The lane drives all four ports for a window read and assembles them; while it does, the
+datapath's ports are not asked for, which is the trade the narrow drain already made explicit - the
+drain cannot retry, so it wins - now paid in one burst instead of one granule at a time.
+
+Three consumers share that port and each takes what it needs out of the window: the store takes all
+eight granules, the mask fetch takes eight packed words at a time instead of one (the whole mask of a
+16384-bit register is now a single request), and the tail copy takes the one granule it asked for.
+
+#### 15.52.2 What it measures
+
+| kernel | before | after | change |
+| --- | --- | --- | --- |
+| smoke | 567 | 567 | — |
+| stream | 1 564 | **1 340** | −14.3% |
+| dual | 2 388 | **1 940** | −18.8% |
+
+| per store | before | after |
+| --- | --- | --- |
+| occupancy | 103.0 | **47.0** |
+| aw / beat / drain / bres / quiet | 4 / 32 / **56** / 4 / 6 | 4 / 32 / **1** / 4 / 6 |
+
+The drain is not merely smaller, it is *gone*: one cycle of it, because the beat's window is read in
+the same cycle the previous beat's W is on the wire. What is left of a store is 32 cycles of bus, the
+four address handshakes, and six cycles of nothing in particular. The stream kernel now runs
+1 024 elements in 1 340 cycles - **0.76 elements per cycle** - and the dual kernel 2 048 in 1 940,
+**1.06**, the first time this machine has been above one element per cycle end to end.
+
+`dual` is still 0, and that is unchanged and still expected: the two kernels have the same shape and
+nothing contends.
+
+#### 15.52.3 Three defects the widening found, and how they were caught
+
+The wide drain was written three times before it was right, and each failure was a real one that the
+regression caught rather than a model detail:
+
+1. **A collector took the store's granule for its own operand.** A window read comes back on all four
+   ports, and the datapath latches whatever `rd_valid` names; with the drain using ports 0-3, a
+   compute sharing the lane latched the drain's word as its vs1. The SEW-32 five-element case showed
+   it as a one-granule shift in the stored data. The datapath now sees `rd_valid` qualified by the
+   registered drain request, so a port a compute did not ask for cannot feed it.
+2. **The mask counter wrapped.** It advanced by a window and was as wide as the word count, so
+   against the address-channel bench's small geometry (`ELEMS` = 32, two packed words at SEW 64) one
+   window stepped past the count and wrapped to zero, and the mask phase never ended. The counter now
+   stops *at* the count.
+3. **Readiness meant two different things.** The store needs the whole window present; the tail copy
+   and the mask fetch need only the granule they asked for. Querying the window for everybody refused
+   a tail copy the frontier allowed, and the copy then advanced its phase without data. There are now
+   two queries on the drain port - the granule and the window - and each consumer uses the one it
+   means.
+
+All three were found by tests that already existed: an SEW-32 store check in the core bench, the
+masked-load sweep in the address-channel bench, and the SEW-32 case again. None of them needed a new
+test to be caught, which is the argument for having kept the small geometries.
+
+#### 15.52.4 What is left
+
+| item | measured now | note |
+| --- | --- | --- |
+| the short-vector tail copy | **61 cycles per load** at `vl` = 8, unchanged | the copy engine still walks one granule per cycle; the port is wide, the engine is not |
+| the load's own concurrency | 38 cycles per load, 34 useful | worth ~4 cycles per load |
+| a store's four address handshakes and six idle cycles | 10 of 47 | the store is now mostly bus |
+
+The stream kernel is 304 cycles of load, 188 of store and about 850 of everything else. The memory
+path is no longer the largest object in it, which is the first time that has been true since the SoC
+bench existed.

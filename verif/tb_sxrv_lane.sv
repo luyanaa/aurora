@@ -45,7 +45,11 @@ module tb_sxrv_lane;
   logic [sxrv_pkg::PR_BITS-1:0] drain_reg = '0;
   logic [$clog2(ELEMS)-1:0]     drain_elem = '0;
   logic         drain_valid;
-  logic [63:0]  drain_data;
+  logic         drain_win_ready;
+  // The drain answers a window of eight granules; this harness reads one at a time and takes it at
+  // its own offset, which is what a consumer that wants a single element has to do.
+  logic [511:0] drain_data;
+  logic [$clog2(sxrv_pkg::VRF_FILL_GRANS)-1:0] drain_off_q;
   logic [31:0]  perf_elem, perf_compute, perf_stall;
   logic [4:0]   op_flags;
   logic [2:0]   frm = 3'b000;   // rounding mode, as the scalar frm CSR would supply it
@@ -103,6 +107,7 @@ module tb_sxrv_lane;
       .drain_elem_i (drain_elem),
       .drain_valid_o(drain_valid),
       .drain_data_o (drain_data),
+      .drain_win_ready_o(drain_win_ready),
       .vta_i         (vta),
       .frm_i         (frm),
       .fault_o       (lane_fault),
@@ -159,7 +164,8 @@ module tb_sxrv_lane;
       @(negedge clk);
       drain_en   = 1'b0;
       while (!drain_valid) @(negedge clk);
-      sampled    = drain_data;
+      // The port answers the window the element lives in, so the element is taken at its offset.
+      sampled    = drain_data[(elem % 8) * 64 +: 64];
       data       = sampled;
     end
   endtask

@@ -104,12 +104,18 @@ module sxrv_lane #(
     input  logic [FILL_GRANS*EBITS/8-1:0]    fill_be_i,
     output logic                         fill_ready_o,
     // ---------------------------------------------------------------- store drain
-    // Synchronous read: request with drain_en_i, data is on drain_data_o one cycle later.
+    // Synchronous window read: request the beat's first granule with drain_en_i, all FILL_GRANS
+    // granules of it are on drain_data_o one cycle later. A consumer that wants one granule reads the
+    // window it lives in and takes it at its own offset, which is what keeps this one port rather
+    // than a narrow one for the store and a wide one for the mask and the tail copy.
     input  logic                         drain_en_i,
     input  logic [$clog2(REGS)-1:0]      drain_reg_i,
     input  logic [$clog2(ELEMS)-1:0]     drain_elem_i,
     output logic                         drain_valid_o,
-    output logic [EBITS-1:0]             drain_data_o,
+    output logic [FILL_GRANS*EBITS-1:0]  drain_data_o,
+    // The whole window is present, not just the granule addressed: a store writes every granule of
+    // the beat it drains, so it may not start on a producer that has only reached the first of them.
+    output logic                         drain_win_ready_o,
     // Combinational, from the same address: the element the drain is asking for has been written by
     // its producer. The drain read has no other back-pressure - it owns its port - so this is what a
     // store uses to avoid reading a granule that is still being filled.
@@ -220,6 +226,10 @@ module sxrv_lane #(
   logic [NP-1:0][$clog2(REGS)-1:0]      rd_reg;
   logic [NP-1:0][EW-1:0]                rd_elem;
   logic [NP-1:0]                        rd_gnt, rd_valid;
+  // The datapath's view of the read results. A window read uses all four ports and comes back on all
+  // four, so a collector that latched whatever arrived would take the store's granule for its own
+  // operand - which is exactly what it did the first time the drain went wide.
+  logic [NP-1:0]                        rd_valid_vfu;
   // The port returns the whole word and, registered with it, the sub-word the address selected.
   logic [NP-1:0][WORD_BITS-1:0]         rd_word;
   logic [NP-1:0][WSUB_W-1:0]            rd_sub;
@@ -274,12 +284,12 @@ module sxrv_lane #(
   // Requests cover either the operands still missing for this element, or all three for the
   // next one.
   assign req      = issue_next ? {OP_PORTS{1'b1}}
-                               : ({OP_PORTS{collect_q}} & ~opv_q & ~rd_valid[OP_PORTS-1:0]);
+                               : ({OP_PORTS{collect_q}} & ~opv_q & ~rd_valid_vfu[OP_PORTS-1:0]);
   // The data arriving this cycle answers *last* cycle's request, so both the capture and
   // the operand select are qualified by req_q. Qualifying them by this cycle's req instead
   // drops the operands that arrived while the missing one retried, and the collector then
   // waits for data it has already received.
-  assign opv_now  = opv_q | (rd_valid[OP_PORTS-1:0] & req_q);
+  assign opv_now  = opv_q | (rd_valid_vfu[OP_PORTS-1:0] & req_q);
   assign all_here = collect_q && (&opv_now);
 
   // -----------------------------------------------------------------------------
@@ -297,7 +307,7 @@ module sxrv_lane #(
   // The query element is req_elem for the three operand ports because that is the granule rd_elem
   // addresses, and the drain's own address for the fourth.
   // -----------------------------------------------------------------------------
-  logic [3:0]  src_ready;
+  logic [4:0]  src_ready;
   // The per-register "written to at least its first element" vector. Nothing consumes it yet - the
   // queue gates chaining on `dispatched`, and the lanes gate it per element - so it is folded into
   // the lane's unused-signal sink rather than left as an open port (which is what PINCONNECTEMPTY
@@ -322,7 +332,7 @@ module sxrv_lane #(
       .ELEMS   (ELEMS),
       .PR_BITS (sxrv_pkg::PR_BITS),
       .FILL_GRANS (FILL_GRANS),
-      .NQ      (4)
+      .NQ      (5)
   ) i_grp (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
@@ -342,13 +352,22 @@ module sxrv_lane #(
       .wr1_valid_i   (fill_gran_vld),
       .wr1_pr_i      (sxrv_pkg::PR_BITS'(fill_reg_i)),
       .wr1_elem_i    (fill_elem_i),
-      .q_pr_i        ({sxrv_pkg::PR_BITS'(drain_reg_i), pr_acc_i, pr_src2_i, pr_src1_i}),
-      .q_elem_i      ({drain_elem_i, req_elem, req_elem, req_elem}),
+      .q_pr_i        ({sxrv_pkg::PR_BITS'(drain_reg_i), sxrv_pkg::PR_BITS'(drain_reg_i),
+                       pr_acc_i, pr_src2_i, pr_src1_i}),
+      // Two drain queries, for the two things a drain can mean: the granule addressed (the tail copy
+      // and the mask fetch read one of them) and the whole window (a store writes all of them). The
+      // frontier is ordered, so the window's *last* granule answers the second.
+      .q_elem_i      ({EW'(int'(drain_elem_i) | (FILL_GRANS - 1)), drain_elem_i,
+                       req_elem, req_elem, req_elem}),
       .q_ready_o     (src_ready),
       .started_o     (grp_started)
   );
 
-  assign drain_ready_o = src_ready[3];
+  // The window is ready when its *last* granule is: the frontier counts what is present in order, so
+  // "past the last granule" is the same statement as "every granule of the window" and one query
+  // answers it.
+  assign drain_ready_o     = src_ready[3];
+  assign drain_win_ready_o = src_ready[4];
   // No bypasses: a port the instruction does not read never asks, because `req` is masked by the
   // decoded operand set, and a port it does read must be answered by the frontier. The alternative -
   // "the destination is never a source, so let it through" - is wrong in exactly the case that
@@ -356,22 +375,46 @@ module sxrv_lane #(
   logic [OP_PORTS-1:0] src_ok;
   assign src_ok = src_ready[OP_PORTS-1:0];
 
-  assign rd_en[P_DRN]   = drain_en_i && drain_ready_o;
-  assign rd_reg[P_DRN]  = $clog2(REGS)'(drain_reg_i);
-  assign rd_elem[P_DRN] = drain_elem_i;
-
   logic [EW-1:0] req_elem;
   assign req_elem = issue_next ? EW'(elem_next) : elem_q;
 
-  assign rd_en[P_VS1]   = req[0] && src_ok[0];
-  assign rd_reg[P_VS1]  = $clog2(REGS)'(pr_src1_i);
-  assign rd_elem[P_VS1] = req_elem;
-  assign rd_en[P_VS2]   = req[1] && src_ok[1];
-  assign rd_reg[P_VS2]  = $clog2(REGS)'(pr_src2_i);
-  assign rd_elem[P_VS2] = req_elem;
-  assign rd_en[P_ACC]   = req[2] && src_ok[2];
-  assign rd_reg[P_ACC]  = $clog2(REGS)'(pr_acc_i);
-  assign rd_elem[P_ACC] = req_elem;
+  // The window a drain request lives in, which is what the port answers.
+  logic [EW-1:0] drain_base;
+  assign drain_base = EW'(int'(drain_elem_i) & ~(FILL_GRANS - 1));
+
+  // A window read is the four words of the beat, one per read port. Consecutive words are consecutive
+  // banks under the register file's hash, so all four are granted in the same cycle and the array
+  // stays one read per bank per cycle - which is why this needs no fifth port and no wider bank.
+  //
+  // While the drain is reading, the datapath's ports are not asked for. That is the same trade the
+  // narrow drain made explicit - "the drain has no way to retry a single read, so it wins" - now paid
+  // in one burst: a compute sharing the lane with a store loses those cycles' operands and collects
+  // them on the next, because every operand a collector is missing is retried rather than dropped.
+  always_comb begin
+    rd_en   = '0;
+    rd_reg  = '0;
+    rd_elem = '0;
+    if (drain_en_i) begin
+      for (int unsigned p = 0; p < OP_PORTS + 1; p++) begin
+        rd_en[p]   = drain_ready_o;
+        rd_reg[p]  = $clog2(REGS)'(drain_reg_i);
+        rd_elem[p] = EW'(drain_base + p * (WORD_BITS / EBITS));
+      end
+    end else begin
+      rd_en[P_VS1]   = req[0] && src_ok[0];
+      rd_reg[P_VS1]  = $clog2(REGS)'(pr_src1_i);
+      rd_elem[P_VS1] = req_elem;
+      rd_en[P_VS2]   = req[1] && src_ok[1];
+      rd_reg[P_VS2]  = $clog2(REGS)'(pr_src2_i);
+      rd_elem[P_VS2] = req_elem;
+      rd_en[P_ACC]   = req[2] && src_ok[2];
+      rd_reg[P_ACC]  = $clog2(REGS)'(pr_acc_i);
+      rd_elem[P_ACC] = req_elem;
+      rd_en[P_DRN]   = 1'b0;
+      rd_reg[P_DRN]  = $clog2(REGS)'(drain_reg_i);
+      rd_elem[P_DRN] = EW'(drain_base + (OP_PORTS) * (WORD_BITS / EBITS));
+    end
+  end
 
   sxrv_vrf #(
       .BANKS     (sxrv_pkg::VRF_BANKS),
@@ -415,17 +458,34 @@ module sxrv_lane #(
     for (int unsigned p = 0; p < NP; p++)
       rd_data[p] = rd_word[p][rd_sub[p] * EBITS +: EBITS];
 
-  assign drain_valid_o = rd_valid[P_DRN];
-  assign drain_data_o  = rd_data[P_DRN];
+  // The window, word by word, in granule order: port p returned the word holding granules 2p and
+  // 2p+1, low granule first.
+  always_comb begin
+    drain_data_o = '0;
+    for (int unsigned p = 0; p < NP; p++)
+      for (int unsigned g = 0; g < (WORD_BITS / EBITS); g++)
+        drain_data_o[(p * (WORD_BITS / EBITS) + g) * EBITS +: EBITS] =
+          rd_word[p][g * EBITS +: EBITS];
+  end
+  // Valid means "the window that was asked for came back": the request is registered beside the four
+  // grants, because a lane that was not draining has its read ports answering the datapath and would
+  // otherwise report a valid window it never asked for.
+  logic drain_q;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) drain_q <= 1'b0;
+    else         drain_q <= drain_en_i && drain_ready_o;
+  end
+  assign drain_valid_o = drain_q && (&rd_valid);
+  assign rd_valid_vfu  = rd_valid & {NP{!drain_q}};
 
   // -----------------------------------------------------------------------------
   // Operand select: what arrived this cycle, else what was captured earlier. The two can
   // mix freely, which is what lets a partially served element finish without a full retry.
   // -----------------------------------------------------------------------------
   logic [EBITS-1:0] op_vs1, op_vs2, op_acc;
-  assign op_vs1 = (rd_valid[P_VS1] && req_q[0]) ? rd_data[P_VS1] : opd_q[0];
-  assign op_vs2 = (rd_valid[P_VS2] && req_q[1]) ? rd_data[P_VS2] : opd_q[1];
-  assign op_acc = (rd_valid[P_ACC] && req_q[2]) ? rd_data[P_ACC] : opd_q[2];
+  assign op_vs1 = (rd_valid_vfu[P_VS1] && req_q[0]) ? rd_data[P_VS1] : opd_q[0];
+  assign op_vs2 = (rd_valid_vfu[P_VS2] && req_q[1]) ? rd_data[P_VS2] : opd_q[1];
+  assign op_acc = (rd_valid_vfu[P_ACC] && req_q[2]) ? rd_data[P_ACC] : opd_q[2];
 
   // -----------------------------------------------------------------------------
   // FP macro-cell
@@ -679,7 +739,7 @@ module sxrv_lane #(
     // used where it stands and the registers are not needed).
     if (!all_here) begin
       for (int unsigned p = 0; p < OP_PORTS; p++)
-        if (rd_valid[p] && req_q[p]) begin
+        if (rd_valid_vfu[p] && req_q[p]) begin
           opv_d[p] = 1'b1;
           opd_d[p] = rd_data[p];
         end

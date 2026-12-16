@@ -64,7 +64,9 @@ module tb_sxrv_hblsu_ar;
   logic [LANES-1:0]                     drain_en;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  drain_reg;
   logic [LANES-1:0][$clog2(ELEMS)-1:0]  drain_elem;
-  logic [LANES-1:0][63:0]               drain_data;
+  // The drain answers a whole window: eight granules, one bus beat.
+  logic [LANES-1:0][511:0]              drain_data;
+  logic [LANES-1:0]                     drain_valid;
 
   logic [AXI_ID_W-1:0]   arid, awid, rid, bid;
   logic [31:0]           araddr, awaddr;
@@ -110,7 +112,9 @@ module tb_sxrv_hblsu_ar;
       .drain_reg_o    (drain_reg),
       .drain_elem_o   (drain_elem),
       .drain_data_i   (drain_data),
+      .drain_valid_i  (drain_valid),
       .drain_ready_i  ({LANES{1'b1}}),
+      .drain_win_ready_i ({LANES{1'b1}}),
       .axi_arid_o     (arid),
       .axi_araddr_o   (araddr),
       .axi_arlen_o    (arlen),
@@ -152,7 +156,10 @@ module tb_sxrv_hblsu_ar;
           for (int unsigned b = 0; b < 8; b++)
             if (fill_be[l][g*8 + b])
               vrf[l][fill_reg[l]][fill_elem[l] + g][b*8 +: 8] <= fill_data[l][g*64 + b*8 +: 8];
-      drain_data[l] <= drain_en[l] ? vrf[l][drain_reg[l]][drain_elem[l]] : '0;
+      for (int unsigned g = 0; g < 8; g++)
+        drain_data[l][g*64 +: 64] <= (drain_en[l] && (((drain_elem[l] & ~5'd7) + g) < ELEMS))
+                                     ? vrf[l][drain_reg[l]][(drain_elem[l] & ~5'd7) + g] : '0;
+      drain_valid[l] <= drain_en[l];
     end
   end
 

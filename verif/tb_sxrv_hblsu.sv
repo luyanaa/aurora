@@ -83,7 +83,9 @@ module tb_hblsu_env #(
   logic [LANES-1:0]                     drain_en;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  drain_reg;
   logic [LANES-1:0][$clog2(ELEMS)-1:0]  drain_elem;
-  logic [LANES-1:0][63:0]               drain_data;
+  // The drain answers a whole window: eight granules, one bus beat.
+  logic [LANES-1:0][511:0]              drain_data;
+  logic [LANES-1:0]                     drain_valid;
 
   logic [AXI_ID_W-1:0]     arid, awid, rid, bid;
   logic [31:0]             araddr, awaddr;
@@ -228,7 +230,9 @@ module tb_hblsu_env #(
       .drain_reg_o    (drain_reg),
       .drain_elem_o   (drain_elem),
       .drain_data_i   (drain_data),
+      .drain_valid_i  (drain_valid),
       .drain_ready_i  ({LANES{1'b1}}),
+      .drain_win_ready_i ({LANES{1'b1}}),
       .axi_arid_o     (arid),
       .axi_araddr_o   (araddr),
       .axi_arlen_o    (arlen),
@@ -342,8 +346,12 @@ module tb_hblsu_env #(
   end
 
   always_ff @(posedge clk_i) begin
-    for (int unsigned l = 0; l < LANES; l++)
-      drain_data[l] <= drain_en[l] ? vrf_mem[l][drain_reg[l]][drain_elem[l]] : '0;
+    for (int unsigned l = 0; l < LANES; l++) begin
+      for (int unsigned g = 0; g < 8; g++)
+        drain_data[l][g*64 +: 64] <= (drain_en[l] && (((drain_elem[l] & ~5'd7) + g) < ELEMS))
+                                     ? vrf_mem[l][drain_reg[l]][(drain_elem[l] & ~5'd7) + g] : '0;
+      drain_valid[l] <= drain_en[l];
+    end
   end
 
 

@@ -55,8 +55,11 @@ module sxrv_groupscore #(
     parameter int unsigned PR_BITS = sxrv_pkg::PR_BITS,
     // Granules one memory-port write carries, i.e. the width of the fill window.
     parameter int unsigned FILL_GRANS = sxrv_pkg::VRF_FILL_GRANS,
-    // One query per register-file read port the lane exposes: vs1, vs2, accumulator, drain.
-    parameter int unsigned NQ      = 4
+    // One query per register-file read port the lane exposes: vs1, vs2, accumulator, the drain's
+    // granule, and the drain's whole window (a store needs all of it; the tail copy and the mask
+    // fetch need only the granule they asked for, and demanding the window of them would refuse a
+    // read the frontier allows).
+    parameter int unsigned NQ      = 5
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,

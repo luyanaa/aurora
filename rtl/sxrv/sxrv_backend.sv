@@ -122,10 +122,11 @@ module sxrv_backend #(
   logic [N_LANES-1:0]                       lane_drain_en;
   logic [N_LANES-1:0][REG_W-1:0]            lane_drain_reg;
   logic [N_LANES-1:0][ELEM_W-1:0]           lane_drain_elem;
-  logic [N_LANES-1:0][EBITS-1:0]            lane_drain_data;
+  logic [N_LANES-1:0][FILL_BITS-1:0]        lane_drain_data;
   logic [N_LANES-1:0]                       lane_drain_valid;
   logic [N_LANES-1:0]                       lane_drain_ready;
   logic [N_LANES-1:0]                       lane_drain_ready_vfu;
+  logic [N_LANES-1:0]                       lane_drain_win_ready;
 
   logic [31:0] vfu_done, vfu_elems, vfu_compute, vfu_stall;
   logic        vfu_busy;
@@ -237,6 +238,7 @@ module sxrv_backend #(
       .drain_valid_o(lane_drain_valid),
       .drain_data_o (lane_drain_data),
       .drain_ready_o(lane_drain_ready_vfu),
+      .drain_win_ready_o(lane_drain_win_ready),
       .busy_o       (vfu_busy),
       .perf_done_o  (vfu_done),
       .perf_elems_o (vfu_elems),
@@ -349,6 +351,20 @@ module sxrv_backend #(
   assign lane_drain_en  = (holsu_busy ? ho_drain_en   : hb_drain_en) & {N_LANES{!kill}};
   assign lane_drain_reg  = holsu_busy ? ho_drain_reg  : hb_drain_reg;
   assign lane_drain_elem = holsu_busy ? ho_drain_elem : hb_drain_elem;
+  // The drain answers a window and a gather wants one granule out of it. The element is registered
+  // here rather than read from the request: the data belongs to the address of the cycle the request
+  // was made in, and a unit that advances its index while a read is in flight would take the
+  // neighbour - the same reason the register file registers its sub-word index.
+  logic [N_LANES-1:0][ELEM_W-1:0] ho_drain_elem_q;
+  logic [N_LANES-1:0][EBITS-1:0]  ho_drain_gran;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) ho_drain_elem_q <= '0;
+    else         ho_drain_elem_q <= ho_drain_elem;
+  end
+  always_comb begin
+    for (int unsigned l = 0; l < N_LANES; l++)
+      ho_drain_gran[l] = lane_drain_data[l][(int'(ho_drain_elem_q[l]) % FILL_GRANS) * EBITS +: EBITS];
+  end
   // Readiness of the element the drain addresses, from the lane that owns the granule. It travels
   // with the address it belongs to, so it is not muxed separately: the unit that owns the port is
   // the unit whose request the lanes answered.
@@ -386,7 +402,9 @@ module sxrv_backend #(
       .drain_reg_o  (hb_drain_reg),
       .drain_elem_o (hb_drain_elem),
       .drain_data_i (lane_drain_data),   // one cycle after drain_en_o, per the VRF contract
+      .drain_valid_i(lane_drain_valid),
       .drain_ready_i(lane_drain_ready),
+      .drain_win_ready_i(lane_drain_win_ready),
       .axi_arid_o   (hb_axi_arid),
       .axi_araddr_o (hb_axi_araddr),
       .axi_arlen_o  (hb_axi_arlen),
@@ -456,7 +474,7 @@ module sxrv_backend #(
       .drain_reg_o   (ho_drain_reg),
       .drain_elem_o  (ho_drain_elem),
       .drain_valid_o (holsu_drain_valid),
-      .drain_data_i  (lane_drain_data),
+      .drain_data_i  (ho_drain_gran),
       .drain_ready_i (lane_drain_ready),
       .ptw_req_valid_o(holsu_ptw_req_valid),
       .ptw_req_vpn_o  (holsu_ptw_req_vpn),

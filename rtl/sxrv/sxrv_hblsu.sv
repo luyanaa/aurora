@@ -79,9 +79,8 @@
 // register, same index - no element can be lost or duplicated. The drain port is the
 // VRF's synchronous read port: drain_en_o/drain_reg_o/drain_elem_o are presented in
 // cycle T and drain_data_i is valid in cycle T+1 (the same element stays addressed if
-// the request is held), so the store datapath keeps the address side (st_iss_sub) and
-// the capture side (st_cap_sub) in separate registers and never consumes data in the
-// cycle it addresses an element.
+// the request is held) and the window it answers is a beat, so the store's drain walks beats and
+// never consumes data in the cycle it addresses one.
 
 `ifndef SXRV_HBLSU_SV
 `define SXRV_HBLSU_SV
@@ -140,11 +139,22 @@ module sxrv_hblsu #(
     output logic [LANES-1:0]                        drain_en_o,
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0]  drain_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]     drain_elem_o,
-    input  logic [LANES-1:0][ELEM_BITS-1:0]         drain_data_i,
+    // The drain answers a whole window, one bus beat, in the cycle after it is addressed - the same
+    // width the fill side writes. A consumer that wants one granule reads the window it lives in and
+    // takes it at its offset: the mask fetch, the tail copy, and the store.
+    input  logic [LANES-1:0][EPB*ELEM_BITS-1:0]     drain_data_i,
+    // The requested window really arrived. A window the lane could not grant is retried rather than
+    // assumed, which is what lets a compute sharing the lane take the ports for a cycle.
+    input  logic [LANES-1:0]                        drain_valid_i,
     // The element the drain addresses has been written by its producer. A store that reads a granule
     // its producer has not filled yet would write the old contents of a freshly allocated register
     // to memory, and the drain port has no other back-pressure to say so.
     input  logic [LANES-1:0]                        drain_ready_i,
+    // The whole window is present, not just the granule addressed. The store needs that (it writes
+    // every granule of the beat); the tail copy and the mask fetch need only their own granule, and
+    // holding them to the window would refuse reads the frontier allows - which is how a short
+    // vector's tail copy first broke.
+    input  logic [LANES-1:0]                        drain_win_ready_i,
     // AXI4 master: one 512-bit data bus, separate read and write channels
     output logic [AXI_ID_W-1:0]   axi_arid_o,
     output logic [31:0]           axi_araddr_o,
@@ -703,6 +713,7 @@ module sxrv_hblsu #(
     mk_dr_elem = '0;
     // One lane: every mask bit of a 16384-bit register fits inside lane 0's slice, so reading the
     // same granule from eight lanes would only fetch seven lanes of data that means nothing.
+    // A window is EPB packed words, so the whole mask of a 16384-bit register is one or two requests.
     mk_dr_en[0]   = mk_active_q && (mk_cnt_q < mk_words);
     mk_dr_reg[0]  = mask_reg_q;
     mk_dr_elem[0] = ELEM_W'(mk_cnt_q);
@@ -783,10 +794,16 @@ module sxrv_hblsu #(
   logic [LANES-1:0]                  cp_fill_en;
   logic [LANES-1:0][REG_W-1:0]       cp_fill_reg;
   logic [LANES-1:0][ELEM_W-1:0]      cp_fill_elem;
+  logic [LANES-1:0][ELEM_BITS-1:0]   cp_old;         // the granule, out of the window read
   logic [LANES-1:0][FILL_BITS-1:0]   cp_fill_data;
   logic [LANES-1:0][FILL_BE_W-1:0]   cp_fill_be;
   logic [LANES-1:0][ELEM_BITS-1:0]   cp_dat;         // the granule, before it is placed in its half
   logic [LANES-1:0][G_BE-1:0]        cp_be;
+
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++)
+      cp_old[l] = drain_data_i[l][(int'(cp_g[l]) % EPB) * ELEM_BITS +: ELEM_BITS];
+  end
 
   always_comb begin
     cp_dr_en     = '0;
@@ -807,9 +824,11 @@ module sxrv_hblsu #(
       //
       // The address stays presented for both cycles - the register file's contract for reading one
       // granule - so a denied fill cannot lose the value.
+      // The window the granule lives in, because that is what the port answers; the granule itself is
+      // taken out of it one cycle later (cp_dat).
       cp_dr_en[l]     = ld_active_q && ld_lane_done[l] && cp_vld[l] && cp_read[l];
       cp_dr_reg[l]    = acc_q;
-      cp_dr_elem[l]   = cp_g[l];
+      cp_dr_elem[l]   = ELEM_W'((int'(cp_g[l]) / EPB) * EPB);
       cp_fill_en[l]   = ld_active_q && !ar_stop && ld_lane_done[l] && cp_vld[l] &&
                         (cp_read[l] ? cp_phase_q[l] : 1'b1);
       cp_fill_reg[l]  = reg_q;
@@ -819,9 +838,10 @@ module sxrv_hblsu #(
       // to find the next *pair* of missing granules - and it buys nothing until the tail is the long
       // pole, which it is not: a complete destination costs one cycle to discover, and the measured
       // loads are dominated by the beat cadence rather than by the tail.
-      cp_dat[l] = {(cp_need_old_hi[l] ? drain_data_i[l][ELEM_BITS-1:ELEM_BITS/2]
+      // The granule at its own offset inside the window that came back.
+      cp_dat[l] = {(cp_need_old_hi[l] ? cp_old[l][ELEM_BITS-1:ELEM_BITS/2]
                                       : {ELEM_BITS/2{1'b1}}),
-                   (cp_need_old_lo[l] ? drain_data_i[l][ELEM_BITS/2-1:0]
+                   (cp_need_old_lo[l] ? cp_old[l][ELEM_BITS/2-1:0]
                                       : {ELEM_BITS/2{1'b1}})};
       cp_be[l]  = {(wr_half[l][2*cp_g[l] + 1] ? {(ELEM_BITS/16){1'b0}}
                                               : {(ELEM_BITS/16){1'b1}}),
@@ -898,8 +918,6 @@ module sxrv_hblsu #(
   logic [LANES-1:0]            st_b_done;
   logic [LANES-1:0][CNT_W-1:0] st_rd_num;                    // beats pushed to the fifo
   logic [LANES-1:0][CNT_W-1:0] st_iss_beat;                   // beat being addressed
-  logic [LANES-1:0][SUB_W-1:0] st_iss_sub;                   // element addressed now
-  logic [LANES-1:0][SUB_W-1:0] st_cap_sub;                   // element returning now
   logic [LANES-1:0][CNT_W-1:0] st_cap_beat;                  // its beat
   logic [LANES-1:0]            st_cap_vld;                   // read issued last cycle
   logic [LANES-1:0]            st_dr_en;
@@ -922,9 +940,8 @@ module sxrv_hblsu #(
     return ST_PTR_W'((int'(p) + 1) % ST_FIFO);
   endfunction
 
-  // Drain address side. A new beat may only start if its buffer slot is free; once a
-  // beat is under way (st_iss_sub != 0) the remaining EPB-1 elements are issued
-  // unconditionally because nothing else can take the slot before the beat is pushed.
+  // Drain address side. A beat is one request, so the only question is whether its buffer slot is
+  // free and whether the register file can answer a window this cycle.
   logic [LANES-1:0][REG_W-1:0]  st_dr_reg;
   logic [LANES-1:0][ELEM_W-1:0] st_dr_elem;
 
@@ -932,17 +949,18 @@ module sxrv_hblsu #(
     st_dr_reg  = '0;
     st_dr_elem = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
-      // The address side counts the beats it has *started*, not the beats that have
-      // been pushed: a push lands one cycle after the last element is addressed, and
-      // gating on the push count would address one element past the end of the
-      // operation and write it into the fifo slot the W channel is reading.
+      // The address side counts the beats it has *started*, not the beats that have been pushed: a
+      // push lands one cycle after the beat is addressed, and gating on the push count would address
+      // one beat past the end of the operation and write it into the fifo slot the W channel is
+      // reading.
+      //
       // Nothing is drained before the commit: draining would fill the W fifo with data the operation
       // is not yet allowed to write, and the fifo is smaller than a lane's slice for a reason.
       st_dr_en[l]   = st_active_q && st_go_q && (st_iss_beat[l] < op_beats[l]) &&
-                      ((st_iss_sub[l] != '0) || (st_cnt[l] < CNT_W'(ST_FIFO))) &&
-                      drain_ready_i[l];
+                      (st_cnt[l] < CNT_W'(ST_FIFO)) && drain_win_ready_i[l];
       st_dr_reg[l]  = reg_q;
-      st_dr_elem[l] = ELEM_W'((int'(st_iss_beat[l]) * EPB) + int'(st_iss_sub[l]));
+      // The window's first granule: a beat is a window, so the walk is beats and not granules.
+      st_dr_elem[l] = ELEM_W'(int'(st_iss_beat[l]) * EPB);
     end
   end
 
@@ -1046,17 +1064,14 @@ module sxrv_hblsu #(
   logic [LANES-1:0]  st_pop;
   logic [OUT_W-1:0]  rd_out_nxt;
 
-  // End of the beat being addressed, and of the beat being captured. They differ by one
-  // cycle of drain latency, so the capture side needs its own beat index (st_cap_beat).
-  logic [LANES-1:0][SUB_W-1:0] st_sub_end, st_cap_end;
-
+  // One beat is one push: what the drain side calls a beat and what the fifo holds are the same
+  // thing now that a beat is one transfer, so the two counters that had to be kept a cycle apart
+  // (st_iss_sub, st_cap_sub) are gone. st_cap_beat survives because the W channel needs to know which
+  // beat it is looking at when it builds the strobes of a short one, and the capture side is the
+  // last place that knows.
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      st_sub_end[l] = (st_iss_beat[l] == (op_beats[l] - CNT_W'(1))) ?
-                      op_last_sub[l] : SUB_W'(EPB - 1);
-      st_cap_end[l] = (st_cap_beat[l] == (op_beats[l] - CNT_W'(1))) ?
-                      op_last_sub[l] : SUB_W'(EPB - 1);
-      st_push[l] = st_cap_vld[l] && (st_cap_sub[l] == st_cap_end[l]);
+      st_push[l] = st_cap_vld[l] && drain_valid_i[l];
       st_pop[l]  = w_fire && (w_lane == LANE_W'(l));
     end
   end
@@ -1297,11 +1312,21 @@ module sxrv_hblsu #(
       mk_word_q <= '0;
       packed_q  <= '0;
     end else if (mk_active_q) begin
-      // The word that arrives now is the one addressed last cycle, not the one being addressed
-      // this cycle: mk_word_q follows the address by one cycle so the capture lands in its place.
-      if (mk_cap_q) packed_q[int'(mk_word_q) * 64 +: 64] <= drain_data_i[0];
+      // The window that arrives now is the one addressed last cycle, not the one being addressed this
+      // cycle: mk_word_q follows the address by one cycle so the capture lands in its place. A window
+      // is EPB packed words and the address is its first one, so the capture is that many stores and
+      // the phase is over in a cycle or two rather than one per word.
+      if (mk_cap_q && drain_valid_i[0])
+        for (int unsigned w = 0; w < EPB; w++)
+          if ((int'(mk_word_q) + w) < int'(mk_words))
+            packed_q[(int'(mk_word_q) + w) * 64 +: 64] <= drain_data_i[0][w*64 +: 64];
       if (mk_dr_en[0]) begin
-        mk_cnt_q  <= mk_cnt_q + MK_W'(1);
+        // The counter advances a window at a time and stops *at* the word count rather than past it.
+        // It is as wide as the count, so stepping past it wraps to zero and the phase never ends -
+        // which is exactly what the first version did against the small geometry of the
+        // address-channel bench, where one window is more than half the mask.
+        mk_cnt_q  <= (int'(mk_cnt_q) + EPB >= int'(mk_words)) ? mk_words
+                                                             : MK_W'(int'(mk_cnt_q) + EPB);
         mk_word_q <= mk_cnt_q;
       end
       mk_cap_q <= mk_dr_en[0];
@@ -1446,8 +1471,6 @@ module sxrv_hblsu #(
       st_b_done  <= '0;
       st_rd_num  <= '0;
       st_iss_beat<= '0;
-      st_iss_sub <= '0;
-      st_cap_sub <= '0;
       st_cap_beat <= '0;
       st_cap_vld <= '0;
       st_cnt     <= '0;
@@ -1462,8 +1485,6 @@ module sxrv_hblsu #(
       st_b_done  <= '0;
       st_rd_num  <= '0;
       st_iss_beat<= '0;
-      st_iss_sub <= '0;
-      st_cap_sub <= '0;
       st_cap_beat <= '0;
       st_cap_vld <= '0;
       st_cnt     <= '0;
@@ -1479,11 +1500,13 @@ module sxrv_hblsu #(
       // path out of the register file.
       for (int unsigned l = 0; l < LANES; l++)
         st_cap_vld[l] <= st_dr_en[l];
-      st_cap_sub <= st_iss_sub;
       st_cap_beat <= st_iss_beat;
       for (int unsigned l = 0; l < LANES; l++) begin
-        if (st_cap_vld[l])
-          st_buf[l][st_wr_ptr[l]][int'(st_cap_sub[l])] <= drain_data_i[l];
+        // A whole beat arrives at once. A window the lane did not grant is not stored and not
+        // counted: st_iss_beat has not moved, so the same beat is requested again next cycle.
+        if (st_cap_vld[l] && drain_valid_i[l])
+          for (int unsigned k = 0; k < EPB; k++)
+            st_buf[l][st_wr_ptr[l]][k] <= drain_data_i[l][k*ELEM_BITS +: ELEM_BITS];
         if (st_push[l]) begin
           st_wr_ptr[l] <= st_ptr_inc(st_wr_ptr[l]);
           st_rd_num[l] <= st_rd_num[l] + CNT_W'(1);
@@ -1491,18 +1514,9 @@ module sxrv_hblsu #(
         if (st_pop[l]) st_rd_ptr[l] <= st_ptr_inc(st_rd_ptr[l]);
         st_cnt[l] <= st_cnt[l] + CNT_W'(st_push[l]) - CNT_W'(st_pop[l]);
       end
-      // Address side, one element per lane per cycle (subject to buffer space). The
-      // beat counter advances when its last element has been addressed, which is one
-      // cycle before that element is captured.
+      // Address side, one beat per lane per cycle (subject to buffer space).
       for (int unsigned l = 0; l < LANES; l++) begin
-        if (st_dr_en[l]) begin
-          if (st_iss_sub[l] == st_sub_end[l]) begin
-            st_iss_sub[l]  <= '0;
-            st_iss_beat[l] <= st_iss_beat[l] + CNT_W'(1);
-          end else begin
-            st_iss_sub[l] <= st_iss_sub[l] + SUB_W'(1);
-          end
-        end
+        if (st_dr_en[l]) st_iss_beat[l] <= st_iss_beat[l] + CNT_W'(1);
       end
       // Write channel: AW then that lane's beat stream, locked to one lane per burst.
       unique case (w_state)

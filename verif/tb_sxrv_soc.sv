@@ -826,11 +826,10 @@ module tb_sxrv_soc;
       // The store drain, lane 0: a W burst that stops after one beat is either not being fed
       // (st_cnt stays zero) or not being granted (w_state stuck), and these five numbers say which.
       if (i_vec.i_hblsu.st_active_q && (cycles < 900))
-        $display("[%0d] st lane0 cnt=%0d iss_beat=%0d/%0d iss_sub=%0d dr_en=%0b cap_vld=%0b w_state=%0d w_beat=%0d",
+        $display("[%0d] st lane0 cnt=%0d iss_beat=%0d/%0d dr_en=%0b cap_vld=%0b w_state=%0d w_beat=%0d",
                  cycles, i_vec.i_hblsu.st_cnt[0], i_vec.i_hblsu.st_iss_beat[0],
-                 i_vec.i_hblsu.op_beats[0], i_vec.i_hblsu.st_iss_sub[0],
-                 i_vec.i_hblsu.st_dr_en[0], i_vec.i_hblsu.st_cap_vld[0],
-                 i_vec.i_hblsu.w_state, i_vec.i_hblsu.w_beat);
+                 i_vec.i_hblsu.op_beats[0], i_vec.i_hblsu.st_dr_en[0],
+                 i_vec.i_hblsu.st_cap_vld[0], i_vec.i_hblsu.w_state, i_vec.i_hblsu.w_beat);
     end
   end
 

@@ -259,7 +259,11 @@ module tb_holsu_env #(
   logic [LANES-1:0][$clog2(VREGS)-1:0]  drain_reg;
   logic [LANES-1:0][$clog2(ELEMS)-1:0]  drain_elem;
   logic [LANES-1:0]                     drain_valid;
+  // The register file answers a window (eight granules) and the gather takes the granule it asked
+  // for, at its own offset inside it.
+  logic [LANES-1:0][511:0]              drain_win;
   logic [LANES-1:0][63:0]               drain_data;
+  logic [LANES-1:0][$clog2(ELEMS)-1:0]  drain_elem_q;
 
   logic [AXI_ID_W-1:0]     arid, awid, rid, bid;
   logic [31:0]             araddr, awaddr;
@@ -445,8 +449,20 @@ module tb_holsu_env #(
   end
 
   always_ff @(posedge clk_i) begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      for (int unsigned g = 0; g < 8; g++)
+        drain_win[l][g*64 +: 64] <= (drain_en[l] && (((drain_elem[l] & ~5'd7) + g) < ELEMS))
+                                    ? vrf_mem[l][drain_reg[l]][(drain_elem[l] & ~5'd7) + g] : '0;
+      // Registered beside the window so the two always describe the same request, then used
+      // combinationally: the granule is the one at the address of the cycle the request was made in,
+      // which is what the port's contract says and what a non-blocking read here would get wrong.
+      drain_elem_q[l] <= drain_elem[l];
+    end
+  end
+
+  always_comb begin
     for (int unsigned l = 0; l < LANES; l++)
-      drain_data[l] <= drain_en[l] ? vrf_mem[l][drain_reg[l]][drain_elem[l]] : '0;
+      drain_data[l] = drain_win[l][(int'(drain_elem_q[l]) % 8) * 64 +: 64];
   end
 
   // ---------------------------------------------------------------------------
