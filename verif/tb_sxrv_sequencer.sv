@@ -1121,6 +1121,43 @@ module tb_sxrv_sequencer;
     check("T18 the grant names the head of the queue", commit_at_head);
     check("T18 the grant is withdrawn once the queue drains", !st_commit_valid);
 
+    // ------------------------------------------- T20 the store dispatch rule, both halves
+    // A store is dispatched only when it is the head. The reason is a cycle, not a hazard
+    // (reports/15 section 15.46): a dispatched store holds the memory unit until the commit, the
+    // commit names the head, so an older entry that has not been dispatched can never run and the
+    // store can never become the head. The looser rule - "no older entry still owes the unit a
+    // request" - is the negation of that cycle, passes these two checks, and still wedges
+    // tb_sxrv_core's T10, because a store that sits in the unit that long outlives its four-bit
+    // incarnation tag and is completed by a foreign instruction. Until the tag is widened the strict
+    // rule is the contract, and these checks pin it.
+    //
+    // Half one: an older *compute* is dispatched and still running. The store must not start, because
+    // it is not the head.
+    issue(INSTR_VALU[0], 8'd240);
+    wait_dispatch(8'd240, 200);
+    issue(enc_store(5'd1, 5'd0), 8'd241);
+    wait_cycles(6);
+    check("T20 a store does not start while an older entry is still in the queue",
+          dispatch_time[8'd241] == 0);
+    wait_dispatch(8'd241, 400);
+    check("T20 it starts once it is the head", dispatch_time[8'd241] != 0);
+    wait_empty(400);
+    check("T20 the queue drains", empty);
+
+    // Half two: an older *load* has not been dispatched because its unit will not take it. The store
+    // waits for the same reason from the other side - with the store in the unit the load would never
+    // run, and the store would never be committed.
+    fu_hold[int'(sxrv_pkg::FU_HBLSU)] = 1'b1;
+    issue(enc_load(5'd2, 5'd0), 8'd242);
+    issue(enc_store(5'd1, 5'd0), 8'd243);
+    wait_cycles(20);
+    check("T20 a store waits behind an older memory operation that has not started",
+          dispatch_time[8'd243] == 0);
+    fu_hold[int'(sxrv_pkg::FU_HBLSU)] = 1'b0;
+    wait_empty(400);
+    check("T20 both drain once the unit is free", empty);
+    check("T20 and the store did dispatch after the load", dispatch_time[8'd243] != 0);
+
     // ---------------------------------------- T19 M0.3: a held issue port must not rename
     // hold_i is high for the cycle after every acknowledgement, and CVA6 holds issue_valid through
     // it. The allocation request therefore has to be the *accept*, not "valid and the queue has

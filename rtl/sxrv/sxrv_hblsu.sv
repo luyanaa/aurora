@@ -466,7 +466,19 @@ module sxrv_hblsu #(
   logic ar_stop;
 
   assign ar_stop      = flush_i || kill_q;
-  assign ld_kill_done = kill_q && (rd_out == '0) && !axi_rvalid_i && !ar_lock_q;
+  // The quiesce is a *load* path: it waits for the bursts already on the wire to close. A store is not
+  // quiesced but finished - its W beats continue because the commit's permission survives the kill (see
+  // st_go_q) - so a store that reached this path would report a second completion for one operation. The
+  // gating on ld_active_q is what keeps the two paths disjoint; the store's own paths are `st_drop` and
+  // `op_finish`.
+  assign ld_kill_done = kill_q && ld_active_q && (rd_out == '0) && !axi_rvalid_i && !ar_lock_q;
+
+  // A store that has announced nothing is dropped by the kill rather than quiesced (see the control FSM).
+  // The two are alternatives, and a cycle in which both fired would complete one operation twice - which
+  // is what happened the first time this was written: the store's drop cleared the unit, and on the next
+  // cycle the *load* quiesce path, which was still armed, reported a second completion for it.
+  logic st_drop;
+  assign st_drop = busy_q && st_active_q && flush_i && !st_go_q;
 
   // Store commit latch. Set when the grant names the operation this unit holds, cleared by an accept
   // (a new operation starts ungranted) and by the kill. It is a latch rather than a wire because the
@@ -486,8 +498,8 @@ module sxrv_hblsu #(
       kill_q   <= 1'b0;
       killed_q <= 1'b0;
     end else begin
-      if (ld_kill_done)      kill_q <= 1'b0;
-      else if (flush_i && busy_q) kill_q <= 1'b1;
+      if (ld_kill_done || st_drop) kill_q <= 1'b0;
+      else if (flush_i && busy_q)  kill_q <= 1'b1;
       if (flush_i && busy_q) killed_q <= 1'b1;
     end
   end
@@ -495,7 +507,13 @@ module sxrv_hblsu #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)                st_go_q <= 1'b0;
     else if (accept)            st_go_q <= 1'b0;
-    else if (flush_i)           st_go_q <= 1'b0;
+    // A flush withdraws the permission only while nothing has been announced. Once an address has left
+    // this unit the store has to finish its beats or break the protocol - the W channel is gated on
+    // this same latch, so clearing it mid-burst stops the data in the middle of a write and leaves the
+    // slave waiting for a beat that will never come. That was the shape of the kill path before this
+    // section: the comment above said a store that has announced must finish, and the assignment here
+    // said the opposite.
+    else if (flush_i && (st_aw_done == '0)) st_go_q <= 1'b0;
     else if (st_commit_valid_i && (st_commit_idx_i == idx_q) &&
              (st_commit_gen_i == gen_q)) st_go_q <= 1'b1;
   end
@@ -1116,6 +1134,27 @@ module sxrv_hblsu #(
         done_o.fault <= 1'b1;
         done_o.tval  <= {32'h0, req_i.instr};
         // Nothing follows this operation into the datapath: it completes in this cycle.
+      end else if (accept && flush_i) begin
+        // A flush in the cycle an operation is accepted. The queue that issued it is dropping its whole
+        // window at this edge, so this operation has no entry left to complete for: it must touch
+        // neither memory nor the register file, and it must not leave the unit busy either. Completing
+        // it at once does both, and the completion is dropped by the queue's tag matching because the
+        // entry it names is gone.
+        //
+        // The hole this closes was found while investigating the store deadlock of reports/15 section
+        // 15.46: the kill latch below gives `accept` priority over the flush, so a flush coinciding with
+        // an accept was swallowed. The unit then started an operation whose queue entry was already
+        // gone, and nothing would ever complete it - a store is the only operation that can be *in* the
+        // unit without being committable, which is why the symptom looked like a store waiting for a
+        // grant that named a different entry.
+        busy_q       <= 1'b0;
+        ld_active_q  <= 1'b0;
+        st_active_q  <= 1'b0;
+        mk_active_q  <= 1'b0;
+        done_valid_o <= 1'b1;
+        done_o.idx   <= req_i.idx;
+        done_o.gen   <= req_i.gen;
+        done_o.fault <= 1'b0;
       end else if (accept) begin
         busy_q      <= 1'b1;
         idx_q       <= req_i.idx;
@@ -1186,6 +1225,18 @@ module sxrv_hblsu #(
         done_valid_o  <= 1'b1;
         done_o.idx    <= idx_q;
         done_o.gen    <= gen_q;
+      end else if (st_drop) begin
+        // A store that has not been committed has announced nothing: no address has left this unit,
+        // because the drain is gated on the commit (`st_go_q`). It is therefore undoable in the only
+        // way that matters - it is dropped - and dropping it is required rather than optional: the
+        // queue that would have committed it is being flushed, so no commit can ever arrive, and a
+        // unit that waits for one holds the memory unit for ever. That is the second half of the
+        // deadlock reports/15 section 15.46 describes; the dispatch rule in sxrv_viq is the first.
+        st_active_q  <= 1'b0;
+        busy_q       <= 1'b0;
+        done_valid_o <= 1'b1;
+        done_o.idx   <= idx_q;
+        done_o.gen   <= gen_q;
       end else if (mk_done) begin
         // The mask is in: the transfer this unit was accepted for starts now.
         mk_active_q <= 1'b0;

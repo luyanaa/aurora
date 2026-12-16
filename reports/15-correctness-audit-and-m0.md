@@ -3553,3 +3553,107 @@ The next item is therefore the one §15.44.3 named, unchanged and now clearly fi
 load-versus-store address disambiguation, so that a younger load can be dispatched past an older store
 that cannot retire. Its acceptance criterion is still `dual > 0` in `make soc-dual`, and the interesting
 number is not the cycle count but whether the second dispatch port ever fires.
+
+### 15.46 The store deadlock, explained — and the defect it was hiding
+
+§15.44.1 recorded a rule it could not justify: *a store is dispatched only when it is the head*, with a
+note saying the mechanism of the deadlock it prevents was not understood. This section finds the
+mechanism, tests the obvious relaxation, and reports the two things that came out of it: the rule is
+right, and the reason it cannot be relaxed yet is not the rule at all.
+
+#### 15.46.1 The experiment, and what it rules out
+
+Removing the rule entirely (and rebuilding: the stale-binary mistake of §15.44.1 is not repeated) gives:
+
+| run | with the rule | without it |
+| --- | --- | --- |
+| `make soc-sim` | 21 checks, 567 cycles | 21 checks, **567 cycles** |
+| `make soc-stream` | 7 checks, 1 746 cycles | 7 checks, **1 746 cycles** |
+| `make soc-dual` | 8 checks, 2 654 cycles, `dual=0` | 8 checks, **2 646 cycles**, `dual=0` |
+| `tb_sxrv_core` T10 (SEW 32) | 43 checks, 0 errors | 43 checks, **4 errors, 4 `wait_idle` timeouts** |
+
+Two conclusions, and the second is a correction to §15.44.3. The rule is not what suppresses the dual
+dispatch: with the rule gone `dual` is still zero, so the earlier claim that the ordering rules alone
+forbid the pairing was incomplete — the single memory unit is what forbids it, because in a strip loop the
+compute that consumes a load finishes long before the load's last beat. And the rule *is* load-bearing for
+T10, in the way the old note said and for a reason it did not.
+
+#### 15.46.2 The mechanism: a cycle, with the queue as the victim
+
+The wedged state, from a per-cycle dump of the queue's eligibility and both dispatch ports' readiness:
+
+```
+VIQ 70235 count=4 head=15 ready=00 st_commit=0:
+      [0 a1 op6 fu3 d0 c0 k0] [1 a2 op1 fu0 d0 c0 k0] [2 a3 op7 fu3 d0 c0 k0] [15 a0 op6 fu3 d0 c0 k1]
+```
+
+and the same line, unchanged, for six thousand consecutive cycles. The head is eligible (`k1`); nothing
+else is; and *both* ports report "unit not ready". The queue is refusing nothing — the memory unit is
+holding a store whose commit will never come:
+
+* a dispatched store holds the memory unit until it is committed, and it cannot drain before that;
+* the commit grant names the *head* (`commit_valid_o` is `ent[head]`'s);
+* the head is a load, and it cannot be dispatched because the store is holding the unit;
+* so the store never becomes the head, never gets its grant, and the unit is held for ever.
+
+That is the cycle the rule breaks, and it is exactly "a store may only be dispatched when nothing older
+can still need the unit".
+
+#### 15.46.3 The relaxation is not enough, and the reason is the tag
+
+The rule's own negation — *a store may be dispatched when every older live entry has already been
+dispatched* — closes the cycle by construction: once dispatched, an entry never asks for the unit again,
+and a fence or a vsetvl retires without asking. It passes the six new T20 checks and all three SoC kernels,
+and it still wedges T10. The trace of that failure is the interesting one:
+
+```
+HB ... 42213 accept idx=14 gen=9 ld=0 st=1
+HB ... 43655 accept idx=14 gen=9 ld=0 st=1
+HB ... 43655 done   idx=14 gen=9
+HB ... 69857 waiting idx=14 gen=9 grant=0 idx=15 gen=10
+```
+
+The same store accepted twice under the same tag, with a completion between the two that it could not
+have earned, and then six thousand cycles of waiting for a grant that names a different entry. The
+completion `done idx=14 gen=9` belongs to a *different* instruction: the incarnation tag is
+`idx[3:0]` and `gen[3:0]`, sixteen slots and a four-bit counter, so `(idx, gen)` repeats every sixteen
+pushes. A store that sits in the unit for thousands of cycles outlives its tag. The foreign completion
+marks its entry complete, the entry retires — with its data never written — the retire clears
+`dispatched[14]`, and the slot is dispatched a second time.
+
+So the strict rule is not merely conservative: it keeps every dispatched store's lifetime short enough for
+an eight-bit tag, and the tag is the real defect. Widening it is the prerequisite for dispatching a store
+early, and for a two-operation memory unit in general — an operation that occupies a unit for a whole
+strip cannot share an eight-bit namespace with fifteen other slots.
+
+#### 15.46.4 Three defects fixed on the way
+
+Each was found by an invariant the unit already carries, and each is independently correct:
+
+1. **A killed, uncommitted store was never dropped.** It waited for a commit that a flushed queue can
+   never issue, holding the unit for ever. It is now dropped by the kill (`st_drop`), which is sound
+   precisely because the drain is gated on the commit: nothing has been announced.
+2. **A kill withdrew the write permission after the address had left.** `st_go_q` was cleared by any
+   flush, and the W channel is gated on that same latch, so a kill mid-burst stopped the data in the
+   middle of a write and left the slave waiting for a beat that never came — while the comment two lines
+   above said a store that has announced an address must finish. The permission is now withdrawn only
+   while `st_aw_done == 0`. Pinned by four new checks in `tb_sxrv_hblsu`, which kill a store after its
+   first W beat and require the whole region to be byte-exact.
+3. **A flush in the accept cycle was swallowed.** The kill latch gives `accept` priority over the flush,
+   so a flush coinciding with an accept started an operation whose queue entry was already gone. It now
+   completes at once, touching neither memory nor the register file. And the load's quiesce path was
+   completing stores too, which reported one operation twice; it is now gated on `ld_active_q`.
+
+#### 15.46.5 State
+
+`make check` is **671 checks, 0 errors**: sequencer 163 (six new, T20, which pin the strict rule in both
+directions — a store does not start behind a live older entry, does start once it is the head, and waits
+behind an older undispatched memory operation), HBLSU 198 (four new, the store kill), and every other
+bench unchanged. `make lint` is clean and `make drivers` finds one owner per signal. The SoC kernels are
+cycle-identical to §15.45.
+
+The next item is therefore not the store buffer but the tag: a unique transaction id per dispatched
+operation, wide enough that no instruction can outlive it, with the completion matched on it rather than
+on `(idx, gen)`. Then two memory operations in flight, and then `dual > 0` — which stays the acceptance
+criterion for the memory-ordering work and is now known to be unreachable while one memory operation at a
+time is the rule.

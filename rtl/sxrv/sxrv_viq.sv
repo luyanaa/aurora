@@ -164,22 +164,26 @@ module sxrv_viq #(
       if (cand[i] && barrier_valid && (age[i] > barrier_age)) cand[i] = 1'b0;
       // dma.wait(tag)
       if (cand[i] && ent[i].is_dmawait && !dma_done_i[ent[i].dma_tag]) cand[i] = 1'b0;
-      // A store only moves data once the queue has committed it, and the commit is the *head's*
-      // (`commit_valid_o`). Dispatching a store that is not the oldest entry therefore hands the
-      // memory unit an operation that cannot drain, and an older load queued behind it cannot use
-      // the same unit - a deadlock the T10 SEW-32 program of tb_sxrv_core reached in one run. The
-      // rule costs nothing: a store has no dispatch-to-drain overlap to lose, because it is not
-      // allowed to drain early in the first place.
-      // The rule was removed once, on the argument that the group scoreboard's fix (§15.41.2) had
-      // made it redundant, and put back in the same session: a *clean* rebuild of tb_sxrv_core
-      // fails T10 again - four checks and a `wait_idle` timeout. The trace of that failure is worth
-      // keeping: with the rule off, the *previous* program's store is dispatched twelve cycles
-      // before the add ahead of it retires (which the rule exists to prevent, and which is exactly
-      // what a second dispatch port would want), that store then completes normally - and the *next*
-      // program never dispatches a single instruction, although its four entries are in the queue
-      // and its loads depend on nothing. So the damage is not in the store's own path but in what
-      // it leaves behind for the next operation, and until that is identified the rule stays.
-      // reports/15 §15.44.1 records both the mistake and this observation.
+      // A store is dispatched only when it is the head of the queue.
+      //
+      // The mechanism, which this note used to say was unknown (reports/15 sections 15.44.1 and 15.46),
+      // is a cycle. A store that is dispatched takes the memory unit and holds it until the queue
+      // commits it; the commit names the head; so an older entry that has not been dispatched yet can
+      // never get the unit it needs to run, can never retire, the store can never become the head, and
+      // the unit is held for ever. The trace: with this rule off, the queue wedges with four entries
+      // live, the head among them eligible, and *both* dispatch ports reporting "unit not ready" for
+      // six thousand consecutive cycles - the unit is holding an uncommittable store, and the queue is
+      // refusing nothing.
+      //
+      // The obvious relaxation - "no older entry still owes the unit a request" - is the exact negation
+      // of that cycle and it is not enough, which is why it is not here. It survives the T20 checks
+      // below and it passes `make soc-sim` / `soc-stream` / `soc-dual`, and it still wedges
+      // tb_sxrv_core's T10 SEW-32 program, because it lets a store sit in the unit for thousands of
+      // cycles and the completion tag is not unique for that long: `gen` is four bits, so (idx, gen)
+      // repeats every sixteen pushes. The trace of the failure has the same store accepted twice under
+      // the same tag, with a completion in between that it could not have earned - a foreign
+      // instruction's, matched by an aliased tag - and the store's slot then re-dispatched. Widening
+      // the tag is the prerequisite for any early store dispatch, not a detail of it.
       if (cand[i] && sxrv_pkg::sxrv_is_store(ent[i].op) && (age[i] != '0)) cand[i] = 1'b0;
       // RAW against producers, by physical register, and in-order memory issue.
       //

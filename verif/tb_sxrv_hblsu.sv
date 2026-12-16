@@ -1624,6 +1624,43 @@ module tb_hblsu_env #(
     end
     check("store commit: the late-granted store is byte-exact", bad == 0);
     check("store commit: the late-granted store waited for its grant", (cyc - c0) >= 12);
+
+    // (c) A kill in the middle of the write phase must *not* withdraw the permission. Once an address
+    // has left the unit the store has to finish its beats or break the protocol: the W channel is gated
+    // on the same latch the commit sets, so a kill that cleared it mid-burst would stop the data in the
+    // middle of a write and leave the slave waiting for a beat that never comes. The check is that the
+    // whole region is written and that the completion arrives exactly once.
+    for (int unsigned i = 0; i < VL_ELEMS * 8; i++) mem_poke_port(64'(COMMIT_BASE) + 64'(i), 8'hC3);
+    commit_hold = 1'b0;
+    @(negedge clk_i);
+    drive_req(1'b1, 64'(COMMIT_BASE), VREG_A, 12, VL_ELEMS, 1'b1);
+    wait_accept(acc);
+    // Wait until the write phase has actually started, then kill it.
+    wb0 = axi_w_beats;
+    for (int unsigned n = 0; n < 200; n = n + 1) begin
+      if (axi_w_beats > wb0) break;
+      @(negedge clk_i);
+    end
+    check("store kill: the write phase had started before the kill", axi_w_beats > wb0);
+    kill = 1'b1;
+    @(negedge clk_i);
+    kill = 1'b0;
+    wait_done(12, ok);
+    ok = ok && acc;
+    req_gen  = req_gen + 1;
+    n_stores = n_stores + 1;
+    check("store kill: a store killed mid-burst still completes exactly once", ok);
+    bad = 0;
+    for (int unsigned i = 0; i < VL_ELEMS * 8; i++) begin
+      logic [63:0] exp;
+      logic [7:0]  expb;
+      exp  = 64'hA5A5_0000_0000_0000 + 64'(i / 8) * 64'd5;
+      expb = exp[(i % 8) * 8 +: 8];
+      mem_peek_port(64'(COMMIT_BASE) + 64'(i), b);
+      if (b !== expb) bad = bad + 1;
+    end
+    check("store kill: the whole region was written, not just the part before the kill", bad == 0);
+    check("store kill: the unit is idle afterwards", !i_dut.busy_q);
   endtask
 
   // ---------------------------------------------------------------------------
