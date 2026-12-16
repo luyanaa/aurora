@@ -53,7 +53,11 @@
 `define SXRV_FP_FMA_SV
 
 module sxrv_fp_fma #(
-    parameter int unsigned WIDTH = 64
+    parameter int unsigned WIDTH     = 64,
+    // Pipeline registers inside fpnew's ADDMUL unit. 0 is the combinational configuration this file
+    // shipped with (one result per cycle, no latency); a real 1.6 GHz FP64 unit needs 1-3, and the
+    // *admission rule* has to change with it - see the credit note below the FIFO declarations.
+    parameter int unsigned PIPE_REGS = 0
 ) (
     input  logic                clk_i,
     input  logic                rst_ni,
@@ -85,7 +89,7 @@ module sxrv_fp_fma #(
   };
 
   localparam fpnew_pkg::fpu_implementation_t FPU_IMPL = '{
-      PipeRegs: '{default: 0},
+      PipeRegs: '{default: PIPE_REGS},
       UnitTypes: '{
           '{default: fpnew_pkg::MERGED},    // ADDMUL  : one merged FP64/FP32 unit
           '{default: fpnew_pkg::DISABLED},  // DIVSQRT : no divider / square root
@@ -257,9 +261,33 @@ module sxrv_fp_fma #(
   assign fifo_push  = fpu_out_valid && !fifo_full;
   assign fifo_pop   = out_valid_q && ready_i;
 
-  // Ready only depends on our own FIFO, never on ready_i: an accepted operation can always be
-  // parked, so the producer never sees a stall that depends on the consumer's timing.
-  assign ready_o      = !fifo_full;
+  // Admission is a credit, not an occupancy test.
+  //
+  // While PIPE_REGS = 0 the result of an accepted operation arrives in the same cycle, so "the FIFO is
+  // not full" is the whole condition. The moment fpnew has registers, an accepted operation is in
+  // flight for PIPE_REGS cycles with nothing in the FIFO to account for it - and a producer that keeps
+  // presenting operations because the FIFO is not full overruns it on the cycle the results land.
+  // The rule is the one Little's law gives: whatever is in the FIFO plus whatever is in the pipe must
+  // stay inside the buffer, queued + in flight <= depth. inflight_q counts exactly that interval,
+  // incremented by an accept and decremented by a result.
+  logic [FW:0]        inflight_q;
+  logic               fpu_in_fire;
+  int unsigned        fpu_credit_used;
+
+  assign fpu_in_fire = fpu_in_valid && fpu_in_ready;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)        inflight_q <= '0;
+    else if (flush_i)   inflight_q <= '0;
+    else                inflight_q <= inflight_q + (FW+1)'(fpu_in_fire) - (FW+1)'(fpu_out_valid);
+  end
+
+  // Ready only depends on our own state, never on ready_i: an accepted operation can always be
+  // parked, so the producer never sees a stall that depends on the consumer's timing. The invariant
+  // the credit keeps is stated here as well, because a simulation that only measures the outside of
+  // the block cannot see a credit that is off by one.
+  assign fpu_credit_used = int'(fifo_cnt_q) + int'(inflight_q);
+  assign ready_o         = fpu_credit_used < FIFO_DEPTH;
   assign fpu_in_valid = valid_i & ready_o;
 
   // Head of the FIFO drives the consumer port.

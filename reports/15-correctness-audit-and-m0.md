@@ -2510,3 +2510,42 @@ boundary §15.33.3 records for the pipelined FMA.
 address-channel 40, HBLSU 194, HOLSU 77, core 43, differential 17, geometry 6). The sequencer's T16 group
 lost the check that asserted the old vill behaviour and gained six: three for the trap, three for the keep
 case.
+
+## 15.37 Admission is a credit, and the measurement that could not demand it
+
+§15.30 item 5 is the last latent bug in the execution path: `sxrv_fp_fma` admitted an operation when "the
+output FIFO is not full", which is correct exactly while `PipeRegs = 0`. With registers in fpnew, an
+accepted operation spends `PIPE_REGS` cycles in the pipe with nothing in the FIFO to account for it, so a
+producer that keeps presenting operations because the FIFO has room overruns it on the cycle the results
+land. The rule is Little's law, not occupancy:
+
+```
+queued + in flight <= depth
+```
+
+`inflight_q` now counts exactly the interval between acceptance and result, and admission is
+`fifo_cnt_q + inflight_q < FIFO_DEPTH`. `PIPE_REGS` became a parameter so the depth can be chosen per target,
+and the sum is a named signal (`fpu_credit_used`) rather than an expression inside an `assign`, because a
+credit that is off by one is invisible from outside the block.
+
+**The measurement, and what it could not demand.** The FPU bench now instantiates the unit twice: the
+combinational one it always had, and one with `PIPE_REGS = 2`, presented one operation per cycle for forty
+cycles. It checks four things: the burst was long enough to matter, the invariant `queued + in flight <= 4`
+held on every cycle, every accepted operation came back, and every result was correct. All four pass, and
+`accepted = 40, returned = 40`.
+
+What the run *also* showed is that this fpnew configuration is latency-0 even with `PIPE_REGS = 2`:
+`out_valid` is high in the acceptance cycle, the sum `queued + in flight` never exceeds one, and the
+non-degenerate branch of the credit is therefore implemented but not demanded by this bench. That is
+recorded rather than papered over: the property check stays because it is the property, and it costs one
+comparison per cycle; the day fpnew honours `PipeRegs` - or the day the lane grows a real FP64 pipeline of
+its own, which is the M2 item §15.30 item 5 belongs to - it becomes the check that catches the overrun.
+
+This is the difference between a fix and a verified fix, and it is worth one paragraph because the temptation
+was to write "credit implemented and tested" and move on. The credit is implemented; the test exercises the
+interface under sustained pressure and confirms nothing is lost, duplicated or miscomputed; the specific
+overrun branch is unproven until the pipeline exists.
+
+All six items of §15.30 are now closed except the one that is not a defect but an integration milestone:
+item 6, the full CVA6 + Aurora program (M1.3). `make check` is **635 checks** on the sources after §15.37, and
+`make sim-fpu` is 40 in the FPU bench, 51 in the lane and 41 in the core, all passing.

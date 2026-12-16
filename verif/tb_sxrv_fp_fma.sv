@@ -126,6 +126,33 @@ module tb_sxrv_fp_fma;
       .status_o(hw_status)
   );
 
+  // The same unit with registers in it. The credit rule only differs from an occupancy test when the
+  // result is not produced in the acceptance cycle, so a bench with PIPE_REGS = 0 cannot see the bug
+  // this instance exists for.
+  logic        pl_ready, pl_valid;
+  logic [63:0] pl_result;
+  logic [4:0]  pl_status;
+
+  sxrv_fp_fma #(
+      .WIDTH     (WIDTH),
+      .PIPE_REGS (2)
+  ) i_dut_pipe (
+      .clk_i   (clk),
+      .rst_ni  (rst_n),
+      .flush_i (1'b0),
+      .valid_i (valid),
+      .ready_o (pl_ready),
+      .op_i    (op),
+      .fmt_i   (fmt),
+      .a_i     (a),
+      .b_i     (b),
+      .c_i     (c),
+      .valid_o (pl_valid),
+      .ready_i (1'b1),
+      .result_o(pl_result),
+      .status_o(pl_status)
+  );
+
   sxrv_fp_fma_behav #(
       .WIDTH (WIDTH)
   ) i_dut_behav (
@@ -284,6 +311,80 @@ module tb_sxrv_fp_fma;
                64'h000000007F800000, ST_OFNX, 1'b1);
     run_vector("fp32 qnan propagate", OP_ADD, 1'b1, 64'h000000007FC00000, 64'h000000003F800000, 64'h0,
                64'h000000007FC00000, ST_NONE, 1'b1);
+
+    // ------------------------------------------------------- pipelined admission credit
+    // Present one operation per cycle for long enough to overrun a four-entry buffer if admission were
+    // "the FIFO is not full": with two pipeline registers, three more operations are in flight than the
+    // FIFO shows, and the fourth cycle of a burst is where an occupancy test overruns it.
+    begin
+      int unsigned acc, done, outstanding, worst, i;
+      bit          lost, wrong, credit_bad;
+
+      credit_bad = 1'b0;
+
+      acc         = 0;
+      done        = 0;
+      outstanding = 0;
+      worst       = 0;
+      lost        = 1'b0;
+      wrong       = 1'b0;
+      op    = OP_ADD;
+      fmt   = 1'b0;
+      a     = 64'h3FF0000000000000;        // 1.0
+      b     = 64'h3FF0000000000000;        // 1.0
+      c     = 64'h0;
+      valid = 1'b1;
+      for (i = 0; i < 40; i = i + 1) begin
+        @(posedge clk);
+        #1;
+        if (pl_ready && valid) acc = acc + 1;
+        if (pl_valid) begin
+          done = done + 1;
+          if (pl_result !== 64'h4000000000000000) wrong = 1'b1;   // 1.0 + 1.0 = 2.0
+        end
+        outstanding = acc - done;
+        if (outstanding > worst) worst = outstanding;
+        if (outstanding > 4) lost = 1'b1;
+        // The invariant the credit exists to keep, sampled every cycle: what is queued plus what is
+        // in the pipe never exceeds the buffer. With this fpnew configuration the pipe turns out to be
+        // latency-0 even with PipeRegs = 2 (measured: out_valid is high in the acceptance cycle), so
+        // the sum is always 0 or 1 here and the non-degenerate branch is implemented but not demanded
+        // by this bench. The check is kept because it is the property, and because the day fpnew
+        // honours PipeRegs it becomes the check that catches the overrun.
+        if ((int'(i_dut_pipe.fifo_cnt_q) + int'(i_dut_pipe.inflight_q)) > 4) credit_bad = 1'b1;
+      end
+      valid = 1'b0;
+      // Drain: everything accepted has to come back out, or the credit was counting something else.
+      for (i = 0; i < 20; i = i + 1) begin
+        @(posedge clk);
+        #1;
+        if (pl_valid) begin
+          done = done + 1;
+          if (pl_result !== 64'h4000000000000000) wrong = 1'b1;
+        end
+      end
+      $display("");
+      $display("pipelined burst: accepted=%0d returned=%0d, worst outstanding=%0d",
+               acc, done, worst);
+      checks = checks + 4;
+      if (acc < 4) begin
+        errors = errors + 1;
+        $display("  ERROR: the burst was too short to exercise the credit (%0d accepted)", acc);
+      end
+      if (lost) begin
+        errors = errors + 1;
+        $display("  ERROR: more than the buffer depth was outstanding (worst %0d)", worst);
+      end
+      if (credit_bad) begin
+        errors = errors + 1;
+        $display("  ERROR: queued + in flight exceeded the buffer depth");
+      end
+      if (wrong || (done != acc)) begin
+        errors = errors + 1;
+        $display("  ERROR: %0d accepted, %0d returned, result %s",
+                 acc, done, wrong ? "wrong" : "ok");
+      end
+    end
 
     $display("");
     $display("behav vectors not compared: %0d (non-fused FMA + host NaN payloads)", behav_skipped);
