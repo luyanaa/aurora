@@ -77,7 +77,8 @@ module sxrv_vfu #(
   localparam int unsigned CW = $clog2(2*ELEMS + 1);
 
   logic                         busy_q;
-  logic [3:0]                   idx_q, gen_q;
+  logic [sxrv_pkg::IDX_W-1:0]   idx_q;
+  logic [sxrv_pkg::XID_W-1:0]   xid_q;
   logic [31:0]                  instr_q;
   logic [sxrv_pkg::PR_BITS-1:0] src1_q, src2_q, dst_q, acc_q;
   logic                         op_supported_q;
@@ -248,7 +249,7 @@ module sxrv_vfu #(
     if (!rst_ni) begin
       busy_q         <= 1'b0;
       idx_q          <= '0;
-      gen_q          <= '0;
+      xid_q          <= '0;
       instr_q        <= '0;
       src1_q         <= '0;
       src2_q         <= '0;
@@ -272,7 +273,7 @@ module sxrv_vfu #(
         if (disp_valid_i && disp_ready_o) begin
           busy_q         <= 1'b1;
           idx_q          <= disp_req_i.idx;
-          gen_q          <= disp_req_i.gen;
+          xid_q          <= disp_req_i.xid;
           instr_q        <= disp_req_i.instr;
           src1_q         <= disp_req_i.pr_src1;
           src2_q         <= disp_req_i.pr_src2;
@@ -299,7 +300,7 @@ module sxrv_vfu #(
           done_o.flags  <= fault_now ? 5'd0 : flags_all;
           done_o.fault   <= fault_now;
           done_o.tval   <= fault_now ? {32'h0, instr_q} : '0;
-          done_o.gen    <= gen_q;
+          done_o.xid    <= xid_q;
           busy_q        <= 1'b0;
           lane_active_q <= '0;
           lane_done_q   <= '0;

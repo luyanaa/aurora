@@ -93,8 +93,8 @@ module tb_sxrv_hblsu_ar;
       // kill low and withholds the store grant; both are said here rather than left dangling.
       .flush_i        (1'b0),
       .st_commit_valid_i(1'b0),
-      .st_commit_idx_i(4'd0),
-      .st_commit_gen_i(4'd0),
+      .st_commit_idx_i(sxrv_pkg::XID_W'(0)),
+      .st_commit_xid_i(sxrv_pkg::XID_W'(0)),
       .req_valid_i    (req_valid),
       .req_ready_o    (req_ready),
       .req_i          (req),
@@ -345,8 +345,8 @@ module tb_sxrv_hblsu_ar;
     req.pr_src1   = '0;
     req.pr_src2   = '0;
     req.uses_mask = 1'b1;
-    req.idx       = 4'd1;
-    req.gen       = 4'd0;
+    req.idx       = sxrv_pkg::IDX_W'(1);
+    req.xid       = sxrv_pkg::XID_W'(0);
     // SEW 64, LMUL 1, vta = 1 (agnostic), vma = 1.
     req.vtype     = 64'h0000_0000_0000_00C0;
     // vle64.v v3, (a0), v0.t - vm = 0 because the mask is the point of the test.

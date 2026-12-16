@@ -35,7 +35,8 @@ module sxrv_fu_null #(
 );
 
   logic                busy_q;
-  logic [3:0]          idx_q, gen_q;
+  logic [sxrv_pkg::IDX_W-1:0] idx_q;
+  logic [sxrv_pkg::XID_W-1:0] xid_q;
   logic [31:0]         instr_q;
   logic [31:0]         perf_q;
 
@@ -45,7 +46,7 @@ module sxrv_fu_null #(
     if (!rst_ni) begin
       busy_q       <= 1'b0;
       idx_q        <= '0;
-      gen_q        <= '0;
+      xid_q        <= '0;
       instr_q      <= '0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
@@ -58,13 +59,13 @@ module sxrv_fu_null #(
       end else if (disp_valid_i && disp_ready_o) begin
         busy_q       <= 1'b1;
         idx_q        <= disp_req_i.idx;
-        gen_q        <= disp_req_i.gen;
+        xid_q        <= disp_req_i.xid;
         instr_q      <= disp_req_i.instr;
       end else if (busy_q) begin
         busy_q       <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= idx_q;
-        done_o.gen   <= gen_q;
+        done_o.xid   <= xid_q;
         done_o.data  <= '0;
         done_o.fault <= FAULT_ON_USE;
         done_o.tval  <= FAULT_ON_USE ? {32'h0, instr_q} : '0;

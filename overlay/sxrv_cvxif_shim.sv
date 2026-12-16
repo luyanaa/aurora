@@ -64,7 +64,7 @@ module sxrv_cvxif_shim #(
     // units are the SoC's, not the shim's.
     output logic                      st_commit_valid_o,
     output logic [3:0]                st_commit_idx_o,
-    output logic [3:0]                st_commit_gen_o,
+    output logic [sxrv_pkg::XID_W-1:0] st_commit_xid_o,
 
     // ------------------------------------------------------------------ precise fault
     // The sequencer's fault channel, exported. A precise vector fault has no encoding on
@@ -221,7 +221,7 @@ module sxrv_cvxif_shim #(
       .dma_done_i        (dma_done_i),
       .st_commit_valid_o (st_commit_valid_o),
       .st_commit_idx_o   (st_commit_idx_o),
-      .st_commit_gen_o   (st_commit_gen_o),
+      .st_commit_xid_o   (st_commit_xid_o),
       .busy_o            (busy_o),
       .empty_o           (empty_o),
       .full_o            (),

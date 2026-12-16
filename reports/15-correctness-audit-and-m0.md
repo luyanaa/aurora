@@ -3657,3 +3657,126 @@ operation, wide enough that no instruction can outlive it, with the completion m
 on `(idx, gen)`. Then two memory operations in flight, and then `dual > 0` — which stays the acceptance
 criterion for the memory-ordering work and is now known to be unreachable while one memory operation at a
 time is the rule.
+
+### 15.47 The transaction id, the guard that makes it airtight, and the bug the relaxation was hiding
+
+#### 15.47.1 What the tag becomes
+
+§15.46 left one item: a tag that cannot alias while an operation is live. The old one was
+`idx[3:0]` + `gen[3:0]` — a four-bit counter against a sixteen-slot queue, repeating every sixteen
+pushes — and it is now `sxrv_pkg::XID_W`, the slot index plus twelve bits of reincarnation, sixteen bits
+in all. Three things changed beyond the width:
+
+* **The counter never moves backwards and never jumps.** It increments on *push* and nowhere else. It
+  used to be bumped on flush as well, which was the narrow counter's way of retiring a namespace by
+  force; with a monotonic counter a flush needs no help, because the entry it kills is gone (a late
+  completion finds nothing) and a slot reused afterwards carries a different id (a late completion finds
+  the wrong one). Both rejections are the ones the completion path already performs.
+* **Every consumer matches on it.** `disp_req_t`, `done_t` and the VIQ entry carry `xid`; the queue
+  matches `(idx == xid's slot)` and `xid` on completion; both memory units latch it, and the store
+  commit grant compares it. `done_t.idx` and `commit_idx_o` were `logic [3:0]` literals and are now
+  `sxrv_pkg::IDX_W`, so the two halves of the name cannot drift.
+* **A guard, which is the actual argument.** The width is a margin; the guard is what makes a
+  misattributed completion impossible at *any* width. A push that would hand out the id of an entry
+  still in the queue is refused until that entry leaves:
+
+  ```systemverilog
+  for (int unsigned i = 0; i < DEPTH; i++)
+    if (ent[i].valid && (ent[i].xid == sxrv_pkg::XID_W'(xid_ctr + 1'b1))) xid_collision = 1'b1;
+  assign push_ready_o = (count < CNT_W'(DEPTH)) && !flush_i && !xid_collision;
+  ```
+
+  Sixteen 16-bit comparators on the accept path, and nothing at all in a cycle where no id collides,
+  which is every cycle of every kernel measured below. It is not a livelock argument either: the entry
+  holding the id is live, and a live entry either completes and retires, or is killed — and a kill
+  clears the queue without consulting any id. The `xid_unique` assertion (240 comparisons, simulation
+  only) states the same property about live entries, so a violation is reported rather than believed.
+
+#### 15.47.2 The width, measured instead of argued
+
+An operation's lifetime is a number, so it was measured rather than reasoned about. Under
+`-DSXRV_VIQ_STATS` the queue reports the largest number of pushes it ever made while any entry was
+live:
+
+| run | id space | max pushes while an entry was live | max occupancy |
+| --- | --- | --- | --- |
+| `tb_sxrv_core`, 4 lanes | 65 536 | **6** | 6 |
+| `tb_sxrv_core`, 8 lanes (`dut8`) | 65 536 | **4** | 4 |
+| `make soc-sim` | 65 536 | **6** | 6 |
+| `make soc-stream` | 65 536 | **5** | 5 |
+| `make soc-dual` | 65 536 | **7** | 7 |
+
+Seven pushes against an id space of 65 536 is a factor of nine thousand. The old four-bit tag gave 16,
+which is a factor of 2.3 over the same measurement — and that is the honest explanation of why it
+survived so long: on any *correct* run it never aliased. It aliased only in the run where an operation
+lived fourteen hundred cycles because a unit was holding it, which is §15.47.4.
+
+#### 15.47.3 The relaxation retried, and a correction to §15.46.3
+
+§15.46.3 said the relaxation — *a store may be dispatched when no older live entry still owes the memory
+unit a request* — "passes the six new T20 checks". **It does not.** It fails T20's first half, and
+correctly so: that check issues a compute, then a store, and requires the store not to start while the
+older entry is still in the queue; under the relaxation a compute is not a memory operation, so the
+store starts at once. The sentence in §15.46.3 was wrong and is superseded by this paragraph.
+
+§15.46.3 also said widening the tag was the prerequisite for early store dispatch. It was *necessary and
+not sufficient*: with the sixteen-bit tag the relaxation still wedged T10 — 4 errors, two of them
+`wait_idle` timeouts — and the wedge was not the tag. What the trace showed:
+
+```
+HBV 42125 push  slot=14 xid=0025
+HBA 42213 acc   idx=14  xid=0025 st=1     <- accepted, and no dispatch was recorded
+HBA 43653 finish idx=14 xid=0025 st=1
+HBA 43655 acc   idx=14  xid=0025 st=1     <- accepted again, same entry
+HBV 43657 retire slot=14 xid=0025
+```
+
+The store was accepted by the memory unit while the queue still had it marked as *not dispatched*. It
+was therefore still eligible, and forty cycles later the same entry was offered again and accepted
+again, replacing the unit's context underneath an operation nobody would ever complete. That is why the
+queue then wedged with `count=4`, an eligible head, and both ports reporting "unit not ready" for two
+thousand cycles: the unit was holding a store whose entry the *second* accept had already retired.
+
+#### 15.47.4 The bug behind it: the backend gated the ready and not the valid
+
+```systemverilog
+assign unit_ready[FU_HBLSU] = hblsu_ready && !holsu_busy;   // what the queue is told
+unit_valid[FU_HBLSU]        = present;                      // what the unit is offered
+```
+
+The two memory units share one bus, so at most one may be busy, and the exclusion was expressed in
+`unit_ready` only. Whenever the HOLSU was busy and the HBLSU idle, the HBLSU saw a valid request and its
+*own* ready, and accepted; the queue saw the port's ready low, and recorded nothing. The unit ran an
+operation that the queue would offer again, and no assertion covered the gap, because the gap is between
+two modules and each of them was internally consistent.
+
+The fix is to gate what the unit is offered with the same term as the ready (`unit_gate[]`, one per
+function unit), so that *a unit accepts exactly what the queue counted as dispatched*, and an assertion
+in the backend that a unit's accept implies `unit_ready` — which is the property, stated where both
+signals exist. This is a pre-existing defect: the strict store rule makes it rare, not impossible, and
+any memory unit that ever gains a second context would hit it far more often than a dispatch rule would.
+
+#### 15.47.5 The other bug: a flush in the accept cycle, for a store
+
+§15.46.4 item 3 fixed the accept-with-flush case for operations the unit will never start. A *store*
+accepted while `flush_i` was high was still armed and then never saw another flush: no commit can arrive
+for an entry that no longer exists, and `st_drop` needs a flush that has already passed. The unit held it
+for ever and answered every later request with "not ready" — a second way to build the state §15.46
+describes. The accept branch now completes any operation at once when the flush is coincident, touching
+neither memory nor the register file, and `tb_sxrv_hblsu` pins it with five new checks: one completion,
+no AW, no W beat, memory untouched, unit idle.
+
+#### 15.47.6 State, and what the store buffer is actually waiting for
+
+`make check` is **676 checks, 0 errors** — sequencer 163, HBLSU 203 (five new: the accept-with-flush
+case), and every other bench unchanged; `make lint` is clean and `make drivers` finds one owner per
+signal. The SoC kernels are cycle-identical to §15.46 — 567 / 1 746 / 2 654 cycles, `dual=0` in all
+three — which is what the backend fix should do: it removes accepts that should never have happened,
+and none of them happened in a correct run.
+
+The strict dispatch rule stays. The relaxation now *works* (T10 passes with it, 43 checks, 0 errors),
+which changes the argument for keeping the rule but not the conclusion: it buys nothing yet, because
+with one memory context a store cannot overlap anything anyway. `dual` is zero for the same reason
+§15.46.1 found — the memory unit is busy — and that is the item: a second context in the unit, which is
+the store buffer's prerequisite, and which the two fixes above have to precede rather than follow. The
+dispatch rule can be reopened *with* the buffer, when the thing it protects has somewhere to be.

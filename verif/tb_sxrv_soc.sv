@@ -131,7 +131,8 @@ module tb_sxrv_soc;
   logic [sxrv_pkg::NUM_FU-1:0]     vec_done_valid;
   sxrv_pkg::done_t                 vec_done [sxrv_pkg::NUM_FU];
   logic                            vec_st_commit_valid;
-  logic [3:0]                      vec_st_commit_idx, vec_st_commit_gen;
+  logic [sxrv_pkg::IDX_W-1:0]        vec_st_commit_idx;
+  logic [sxrv_pkg::XID_W-1:0]        vec_st_commit_xid;
   logic                            vec_fault_valid;
   logic [sxrv_pkg::ID_W-1:0]       vec_fault_id;
   logic [63:0]                     vec_fault_tval;
@@ -182,7 +183,7 @@ module tb_sxrv_soc;
       .sxrv_disp_fire_o (vec_disp_fire),
       .sxrv_st_commit_valid_o(vec_st_commit_valid),
       .sxrv_st_commit_idx_o  (vec_st_commit_idx),
-      .sxrv_st_commit_gen_o  (vec_st_commit_gen),
+      .sxrv_st_commit_xid_o  (vec_st_commit_xid),
       .sxrv_fault_valid_o(vec_fault_valid),
       .sxrv_fault_id_o   (vec_fault_id),
       .sxrv_fault_tval_o (vec_fault_tval),
@@ -232,7 +233,7 @@ module tb_sxrv_soc;
       .kill_i            (1'b0),
       .st_commit_valid_i (vec_st_commit_valid),
       .st_commit_idx_i   (vec_st_commit_idx),
-      .st_commit_gen_i   (vec_st_commit_gen),
+      .st_commit_xid_i   (vec_st_commit_xid),
       .axi_arid_o        (vec_arid),
       .axi_araddr_o      (vec_araddr),
       .axi_arlen_o       (vec_arlen),
@@ -577,8 +578,8 @@ module tb_sxrv_soc;
     if (rst_n && trace_en) begin
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         if (vec_done_valid[f])
-          $display("[%0d] done fu=%0d idx=%0d gen=%0d fault=%0b data=%016h", cycles, f,
-                   vec_done[f].idx, vec_done[f].gen, vec_done[f].fault, vec_done[f].data);
+          $display("[%0d] done fu=%0d idx=%0d xid=%0d fault=%0b data=%016h", cycles, f,
+                   vec_done[f].idx, vec_done[f].xid, vec_done[f].fault, vec_done[f].data);
       end
     end
   end
@@ -589,7 +590,7 @@ module tb_sxrv_soc;
   always_ff @(posedge clk or negedge rst_n) begin
     if (rst_n && trace_en) begin
       if (vec_st_commit_valid)
-        $display("[%0d] st_grant idx=%0d gen=%0d", cycles, vec_st_commit_idx, vec_st_commit_gen);
+        $display("[%0d] st_grant idx=%0d xid=%0d", cycles, vec_st_commit_idx, vec_st_commit_xid);
       if (vec_awvalid && vec_awready)
         $display("[%0d] vec AW addr=%016h len=%0d size=%0d", cycles, vec_awaddr, vec_awlen,
                  vec_awsize);

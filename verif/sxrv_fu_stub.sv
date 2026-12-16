@@ -25,8 +25,8 @@ module sxrv_fu_stub #(
 
   logic                  busy;
   logic [7:0]            countdown;
-  logic [3:0]            idx_q;
-  logic [3:0]            gen_q;
+  logic [sxrv_pkg::IDX_W-1:0] idx_q;
+  logic [sxrv_pkg::XID_W-1:0] xid_q;
   logic [63:0]           data_q;
 
   assign ready_o = !busy && !hold_i && !HOLDS;
@@ -46,7 +46,7 @@ module sxrv_fu_stub #(
         busy      <= 1'b1;
         countdown <= 8'(LAT);
         idx_q     <= req_i.idx;
-        gen_q     <= req_i.gen;
+        xid_q     <= req_i.xid;
         data_q    <= {52'h0, FU_ID, req_i.idx};
       end else if (busy) begin
         if (countdown == 8'd1) begin
@@ -56,7 +56,7 @@ module sxrv_fu_stub #(
           done_o.data  <= data_q;
           done_o.fault <= 1'b0;
           done_o.tval  <= '0;
-          done_o.gen   <= gen_q;
+          done_o.xid   <= xid_q;
         end else begin
           countdown <= 8'(countdown - 1'b1);
         end

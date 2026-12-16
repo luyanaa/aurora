@@ -138,8 +138,8 @@ module sxrv_holsu #(
     // Store commit: a scatter may only put bytes on the bus when the sequencer says its instruction is
     // the oldest in the queue (see sxrv_hblsu's note; the rule is the same and the reason is the same).
     input  logic        st_commit_valid_i,
-    input  logic [3:0]  st_commit_idx_i,
-    input  logic [3:0]  st_commit_gen_i,
+    input  logic [sxrv_pkg::IDX_W-1:0] st_commit_idx_i,
+    input  logic [sxrv_pkg::XID_W-1:0] st_commit_xid_i,
     // dispatch from the sequencer: one operation at a time, ready when idle
     input  logic                 disp_valid_i,
     output logic                 disp_ready_o,
@@ -288,7 +288,8 @@ module sxrv_holsu #(
   logic             busy_q;        // an operation is accepted and not yet completed
   logic             abort_q;       // it stopped early: drain, then finish
   logic             fault_q;       // ... and the completion carries a fault
-  logic [3:0]       idx_q, gen_q;
+  logic [sxrv_pkg::IDX_W-1:0] idx_q;
+  logic [sxrv_pkg::XID_W-1:0] xid_q;
   logic [63:0]      tval_q;
   logic             op_store_q;
   // The commit latch. Set when the grant names the operation this unit holds; cleared by an accept and
@@ -747,13 +748,13 @@ module sxrv_holsu #(
   // Dispatch, completion and abort
   // ---------------------------------------------------------------------------
   // One owner for the commit latch. A grant that names another entry - or another incarnation of this
-  // slot - cannot release this operation, which is the whole reason the grant carries (idx, gen).
+  // slot - cannot release this operation, which is the whole reason the grant carries (idx, xid).
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)                st_go_q <= 1'b0;
     else if (flush_i)           st_go_q <= 1'b0;
     else if (disp_valid_i && disp_ready_o) st_go_q <= 1'b0;
     else if (st_commit_valid_i && (st_commit_idx_i == idx_q) &&
-             (st_commit_gen_i == gen_q)) st_go_q <= 1'b1;
+             (st_commit_xid_i == xid_q)) st_go_q <= 1'b1;
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -762,7 +763,7 @@ module sxrv_holsu #(
       abort_q      <= 1'b0;
       fault_q      <= 1'b0;
       idx_q        <= '0;
-      gen_q        <= '0;
+      xid_q        <= '0;
       tval_q       <= '0;
       op_store_q   <= 1'b0;
       areg_q       <= '0;
@@ -786,7 +787,7 @@ module sxrv_holsu #(
         abort_q    <= 1'b0;
         fault_q    <= 1'b0;
         idx_q      <= disp_req_i.idx;
-        gen_q      <= disp_req_i.gen;
+        xid_q      <= disp_req_i.xid;
         op_store_q <= instr_store;
         // Standard RVV roles, identical for gather and scatter: the offsets are the vs2
         // field (pr_src2) and a store's data register is vs3, which is the *destination*
@@ -801,7 +802,7 @@ module sxrv_holsu #(
           busy_q       <= 1'b0;
           done_valid_o <= 1'b1;
           done_o.idx   <= disp_req_i.idx;
-          done_o.gen   <= disp_req_i.gen;
+          done_o.xid   <= disp_req_i.xid;
           done_o.fault <= 1'b1;
           done_o.tval  <= {32'h0, disp_req_i.instr};
         end
@@ -809,7 +810,7 @@ module sxrv_holsu #(
         busy_q       <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= idx_q;
-        done_o.gen   <= gen_q;
+        done_o.xid   <= xid_q;
       end else if (abort_req) begin
         // A translation or protection fault: stop the element stream, report when quiet.
         abort_q <= 1'b1;
@@ -821,7 +822,7 @@ module sxrv_holsu #(
         if (fault_q) begin
           done_valid_o <= 1'b1;
           done_o.idx   <= idx_q;
-          done_o.gen   <= gen_q;
+          done_o.xid   <= xid_q;
           done_o.fault <= 1'b1;
           done_o.tval  <= tval_q;
         end

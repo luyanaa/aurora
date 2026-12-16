@@ -111,11 +111,11 @@ module sxrv_hblsu #(
     // Store commit: this unit may write memory. A store's side effect cannot be undone, so the write
     // phase waits for the sequencer to say the operation is the oldest in the queue - at which point
     // no entry older than it can still fault or be squashed. The grant is latched against the
-    // (idx, gen) of the operation this unit accepted, so a grant meant for another entry cannot
+    // (idx, xid) of the operation this unit accepted, so a grant meant for another entry cannot
     // release this one. A load ignores it: a read may always be discarded.
     input  logic        st_commit_valid_i,
-    input  logic [3:0]  st_commit_idx_i,
-    input  logic [3:0]  st_commit_gen_i,
+    input  logic [sxrv_pkg::IDX_W-1:0] st_commit_idx_i,
+    input  logic [sxrv_pkg::XID_W-1:0] st_commit_xid_i,
     // dispatch from the sequencer: one operation at a time, ready when idle
     input  logic                 req_valid_i,
     output logic                 req_ready_o,
@@ -305,8 +305,8 @@ module sxrv_hblsu #(
   logic [REG_W-1:0] acc_q;
   logic [LANES-1:0][2*ELEMS-1:0] wr_half;     // halves the destination already holds
   logic [LANES-1:0]           cp_phase_q;     // 0 = address the read, 1 = write the data back
-  logic [3:0]       idx_q;
-  logic [3:0]       gen_q;
+  logic [sxrv_pkg::IDX_W-1:0] idx_q;
+  logic [sxrv_pkg::XID_W-1:0] xid_q;
   logic [63:0]      base_q;
   logic [REG_W-1:0] reg_q;
   logic             accept;
@@ -515,7 +515,7 @@ module sxrv_hblsu #(
     // said the opposite.
     else if (flush_i && (st_aw_done == '0)) st_go_q <= 1'b0;
     else if (st_commit_valid_i && (st_commit_idx_i == idx_q) &&
-             (st_commit_gen_i == gen_q)) st_go_q <= 1'b1;
+             (st_commit_xid_i == xid_q)) st_go_q <= 1'b1;
   end
 
   // ---------------------------------------------------------------------------
@@ -1100,7 +1100,7 @@ module sxrv_hblsu #(
       ld_active_q  <= 1'b0;
       st_active_q  <= 1'b0;
       idx_q        <= '0;
-      gen_q        <= '0;
+      xid_q        <= '0;
       base_q       <= '0;
       reg_q        <= '0;
       sew32_q      <= 1'b0;
@@ -1130,7 +1130,7 @@ module sxrv_hblsu #(
         busy_q       <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= req_i.idx;
-        done_o.gen   <= req_i.gen;
+        done_o.xid   <= req_i.xid;
         done_o.fault <= 1'b1;
         done_o.tval  <= {32'h0, req_i.instr};
         // Nothing follows this operation into the datapath: it completes in this cycle.
@@ -1153,12 +1153,12 @@ module sxrv_hblsu #(
         mk_active_q  <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= req_i.idx;
-        done_o.gen   <= req_i.gen;
+        done_o.xid   <= req_i.xid;
         done_o.fault <= 1'b0;
       end else if (accept) begin
         busy_q      <= 1'b1;
         idx_q       <= req_i.idx;
-        gen_q       <= req_i.gen;
+        xid_q       <= req_i.xid;
         base_q      <= req_i.rs1;
         // Register numbers are narrowed to the implemented VRF width. A load writes its
         // destination (vd, pr_dst). A store reads its data register from vs3, which in an
@@ -1205,15 +1205,24 @@ module sxrv_hblsu #(
         mk_active_q <= req_i.uses_mask && (op_is_ld || op_is_st);
         ld_active_q <= op_is_ld && !req_i.uses_mask;
         st_active_q <= op_is_st && !req_i.uses_mask;
-        if (!(op_is_ld || op_is_st)) begin
-          // Not a unit-stride move: complete at once rather than hold the issue queue
-          // behind an operation this unit will never start.
+        if (flush_i || !(op_is_ld || op_is_st)) begin
+          // Nothing starts. Two cases, and the same answer for both: an operation that is not a
+          // unit-stride move would never start here at all, and an operation accepted in the very
+          // cycle its queue was flushed has no entry left to complete it. The second case is the
+          // one that cost a wedged test: `accept` takes priority over the kill branch below, so a
+          // store accepted while `flush_i` was high armed the store path and then never saw another
+          // flush - no commit can arrive for an entry that no longer exists, and `st_drop` needs a
+          // flush that has already gone. The unit then held a store for ever and answered every
+          // later request with "not ready". The state to be in is idle, having touched neither
+          // memory nor the register file, with a completion the queue drops because the entry it
+          // names is gone.
           busy_q       <= 1'b0;
           ld_active_q  <= 1'b0;
           st_active_q  <= 1'b0;
+          mk_active_q  <= 1'b0;
           done_valid_o <= 1'b1;
           done_o.idx   <= req_i.idx;
-          done_o.gen   <= req_i.gen;
+          done_o.xid   <= req_i.xid;
         end
       end else if (mk_active_q && flush_i) begin
         // Killed during the mask phase: nothing has been transferred and no address has been
@@ -1224,7 +1233,7 @@ module sxrv_hblsu #(
         st_active_q   <= 1'b0;
         done_valid_o  <= 1'b1;
         done_o.idx    <= idx_q;
-        done_o.gen    <= gen_q;
+        done_o.xid    <= xid_q;
       end else if (st_drop) begin
         // A store that has not been committed has announced nothing: no address has left this unit,
         // because the drain is gated on the commit (`st_go_q`). It is therefore undoable in the only
@@ -1236,7 +1245,7 @@ module sxrv_hblsu #(
         busy_q       <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= idx_q;
-        done_o.gen   <= gen_q;
+        done_o.xid   <= xid_q;
       end else if (mk_done) begin
         // The mask is in: the transfer this unit was accepted for starts now.
         mk_active_q <= 1'b0;
@@ -1249,14 +1258,14 @@ module sxrv_hblsu #(
         ld_active_q  <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= idx_q;
-        done_o.gen   <= gen_q;
+        done_o.xid   <= xid_q;
       end else if (op_finish) begin
         busy_q       <= 1'b0;
         ld_active_q  <= 1'b0;
         st_active_q  <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= idx_q;
-        done_o.gen   <= gen_q;
+        done_o.xid   <= xid_q;
       end
     end
   end

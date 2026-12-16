@@ -156,8 +156,8 @@ module sxrv_core #(
   // Store commit, routed to both memory units. Only one of them can be busy at a time, so both see the
   // same grant and each latches it only if it names the operation it holds.
   logic                                     st_commit_valid;
-  logic [3:0]                               st_commit_idx;
-  logic [3:0]                               st_commit_gen;
+  logic [sxrv_pkg::IDX_W-1:0]               st_commit_idx;
+  logic [sxrv_pkg::XID_W-1:0]               st_commit_xid;
 
   // ---------------------------------------------------------------------------
   // Blocking assignments into the unit ports are driven per port below; the array form
@@ -200,7 +200,7 @@ module sxrv_core #(
       .flush_o        (seq_kill),
       .st_commit_valid_o(st_commit_valid),
       .st_commit_idx_o (st_commit_idx),
-      .st_commit_gen_o (st_commit_gen),
+      .st_commit_xid_o (st_commit_xid),
       .disp_valid_o   (disp_valid),
       .disp_ready_i   (disp_ready),
       .disp_req_o     (disp_req),
@@ -249,7 +249,7 @@ module sxrv_core #(
       .kill_i            (seq_kill),
       .st_commit_valid_i (st_commit_valid),
       .st_commit_idx_i   (st_commit_idx),
-      .st_commit_gen_i   (st_commit_gen),
+      .st_commit_xid_i   (st_commit_xid),
       .axi_arid_o        (axi_arid_o),
       .axi_araddr_o      (axi_araddr_o),
       .axi_arlen_o       (axi_arlen_o),

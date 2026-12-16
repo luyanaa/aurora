@@ -208,6 +208,29 @@ package sxrv_pkg;
   parameter int unsigned NUM_FU      = `SXRV_CFG_NUM_FU;
 
   // ---------------------------------------------------------------------------
+  // Transaction id
+  // ---------------------------------------------------------------------------
+  // Every dispatched operation carries a tag, and the memory units latch that tag so a commit
+  // grant or a completion meant for one operation cannot be taken by another. The tag has to be
+  // unique for as long as the operation can live, and an operation lives longer than the quarter
+  // turn of a small counter suggests: a store sits in the memory unit until it is *committed*,
+  // which is a whole strip later, and the queue may wrap several times meanwhile.
+  //
+  // A four-bit incarnation counter against a sixteen-slot queue repeats every sixteen pushes,
+  // and that aliasing was not hypothetical (report 15, section 15.46): the same store was
+  // accepted twice under idx=14, a foreign completion retired it - data never written - and the
+  // slot was dispatched again. The tag is therefore the slot index plus twelve bits of
+  // reincarnation: 4096 pushes to one slot before its namespace turns over, which is two orders
+  // of magnitude more than the longest measured lifetime of an operation (section 15.47).
+  //
+  // The width is a margin, not the argument. What makes a misattributed completion impossible at
+  // *any* width is the wrap guard in sxrv_viq: a push that would hand out the id of an entry
+  // still in the queue is refused until that entry leaves. So the sizing decides only when the
+  // guard is worth having, and the guard decides whether the sizing is safe.
+  parameter int unsigned IDX_W  = $clog2(VIQ_DEPTH);   // VIQ slot index
+  parameter int unsigned XID_W  = IDX_W + 12;          // 4096 incarnations per slot
+
+  // ---------------------------------------------------------------------------
   // Rounding and FP macro-cell capability
   // ---------------------------------------------------------------------------
   // RISC-V `frm` encoding, the same three bits as the scalar CSR field.
@@ -472,14 +495,14 @@ package sxrv_pkg;
     logic [63:0] vl;
     logic [63:0] vtype;
     logic [5:0]  seq;          // allocation order, monotonic, wraps at 64
-    logic [3:0]  gen;          // incarnation tag, so a stale completion is dropped
+    logic [XID_W-1:0] xid;     // transaction id, echoed by the unit and matched on completion
   } viq_entry_t;
 
   // ---------------------------------------------------------------------------
   // Dispatch request handed to a function unit
   // ---------------------------------------------------------------------------
   typedef struct packed {
-    logic [3:0]  idx;          // VIQ slot, returned on completion
+    logic [IDX_W-1:0] idx;     // VIQ slot, returned on completion
     logic [31:0] instr;
     fu_e         fu;
     op_e         op;
@@ -496,7 +519,7 @@ package sxrv_pkg;
     logic [63:0] vtype;
     logic        wb;
     logic [4:0]  rd;
-    logic [3:0]  gen;
+    logic [XID_W-1:0] xid;
     // Old mapping of vd, i.e. the register the operation reads as an accumulator
     // (vfmacc-style read-modify-write). It is not pr_dst: pr_dst is the fresh physical
     // register the result is written to, and reading that one would read garbage.
@@ -513,14 +536,14 @@ package sxrv_pkg;
 
   // Completion response from a function unit
   typedef struct packed {
-    logic [3:0]  idx;
+    logic [IDX_W-1:0] idx;
     logic [63:0] data;         // scalar writeback value when wb is set
     logic        fault;        // precise fault detected before commit
     // {NV, DZ, OF, UF, NX} raised by the elements of this instruction. Sticky in the core's
     // accumulator until software clears it; a unit that raises none drives zeros.
     logic [4:0]  flags;
     logic [63:0] tval;
-    logic [3:0]  gen;          // must match the slot's incarnation
+    logic [XID_W-1:0] xid;     // must match the live entry's transaction id
   } done_t;
 
   // ---------------------------------------------------------------------------

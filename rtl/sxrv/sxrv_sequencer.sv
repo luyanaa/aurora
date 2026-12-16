@@ -94,12 +94,12 @@ module sxrv_sequencer #(
     // forwards this to every unit and closes its VRF ports with it in the kill cycle.
     output logic                        flush_o,
     // A store may write memory. High while the oldest entry in the queue is a store that has not
-    // completed; the memory units latch it against the idx/gen of the operation they hold, so a
+    // completed; the memory units latch it against the idx/xid of the operation they hold, so a
     // stale grant cannot reach a younger store and a grant for a killed operation cannot arrive at
     // all (the flush empties the queue on the same edge).
     output logic                        st_commit_valid_o,
-    output logic [3:0]                  st_commit_idx_o,
-    output logic [3:0]                  st_commit_gen_o,
+    output logic [sxrv_pkg::IDX_W-1:0]  st_commit_idx_o,
+    output logic [sxrv_pkg::XID_W-1:0]  st_commit_xid_o,
     output logic                        busy_o,
     output logic                        empty_o,
     output logic                        full_o,
@@ -118,8 +118,8 @@ module sxrv_sequencer #(
   sxrv_pkg::decoded_t   dec;
   logic                 flush_all;
   logic                 commit_valid;
-  logic [3:0]           commit_idx;
-  logic [3:0]           commit_gen;
+  logic [sxrv_pkg::IDX_W-1:0] commit_idx;
+  logic [sxrv_pkg::XID_W-1:0] commit_xid;
 
   logic [sxrv_pkg::AR_BITS-1:0] lookup_arch [4];
   logic [sxrv_pkg::PR_BITS-1:0] lookup_pr   [4];
@@ -188,7 +188,7 @@ module sxrv_sequencer #(
   assign flush_o       = flush_all | fault_recover;
   assign st_commit_valid_o = commit_valid && !flush_all && !fault_recover;
   assign st_commit_idx_o   = commit_idx;
-  assign st_commit_gen_o   = commit_gen;
+  assign st_commit_xid_o   = commit_xid;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) fault_recover_q <= 1'b0;
@@ -450,7 +450,7 @@ module sxrv_sequencer #(
       .retire_tval_o  (retire_tval),
       .commit_valid_o (commit_valid),
       .commit_idx_o   (commit_idx),
-      .commit_gen_o   (commit_gen),
+      .commit_xid_o   (commit_xid),
       .empty_o        (viq_empty),
       .full_o         (viq_full),
       .count_o        (viq_count),

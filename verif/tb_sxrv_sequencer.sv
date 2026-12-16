@@ -53,7 +53,7 @@ module tb_sxrv_sequencer;
 
   logic             st_commit_valid;      // a store at the head may write memory
   logic [3:0]       st_commit_idx;
-  logic [3:0]       st_commit_gen;
+  logic [sxrv_pkg::XID_W-1:0] st_commit_xid;
   logic             fault_valid;
   logic [ID_W-1:0]  fault_id;
   logic [63:0]      fault_tval;
@@ -115,7 +115,7 @@ module tb_sxrv_sequencer;
       .dma_done_i        (dma_done),
       .st_commit_valid_o (st_commit_valid),
       .st_commit_idx_o   (st_commit_idx),
-      .st_commit_gen_o   (st_commit_gen),
+      .st_commit_xid_o   (st_commit_xid),
       .busy_o            (busy),
       .empty_o           (empty),
       .full_o            (full),

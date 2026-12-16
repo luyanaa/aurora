@@ -155,7 +155,7 @@ module tb_hblsu_env #(
 
   // Kill knob: pulse flush_i once, `kill_delay` busy cycles into an operation. It is a monitor
   // rather than a fork in the test so that the directed tests keep their straight-line shape.
-  // Store commit grant, as the sequencer drives it: a level naming the (idx, gen) that may write.
+  // Store commit grant, as the sequencer drives it: a level naming the (idx, xid) that may write.
   //
   // By default it names whatever this unit is holding, which is the sequencer's rule reduced to a bench
   // that runs one operation at a time - the operation in flight is the oldest by construction. The gate
@@ -163,8 +163,8 @@ module tb_hblsu_env #(
   // byte of the operation reaches memory.
   logic                    commit_hold;
   wire                     st_commit_valid = !commit_hold && i_dut.busy_q;
-  wire [3:0]               st_commit_idx   = 4'(i_dut.idx_q);
-  wire [3:0]               st_commit_gen   = 4'(i_dut.gen_q);
+  wire [sxrv_pkg::IDX_W-1:0] st_commit_idx = sxrv_pkg::IDX_W'(i_dut.idx_q);
+  wire [sxrv_pkg::XID_W-1:0] st_commit_xid = sxrv_pkg::XID_W'(i_dut.xid_q);
 
   logic                    kill;
   int unsigned             kill_delay;        // 0 = no kill is armed
@@ -212,7 +212,7 @@ module tb_hblsu_env #(
       .flush_i        (kill),
       .st_commit_valid_i(st_commit_valid),
       .st_commit_idx_i(st_commit_idx),
-      .st_commit_gen_i(st_commit_gen),
+      .st_commit_xid_i(st_commit_xid),
       .req_valid_i    (req_valid),
       .req_ready_o    (req_ready),
       .req_i          (req),
@@ -644,7 +644,7 @@ module tb_hblsu_env #(
   // ---------------------------------------------------------------------------
   // Request driving and completion collection
   // ---------------------------------------------------------------------------
-  int unsigned req_gen;      // incarnation tag, echoed by the DUT
+  int unsigned req_xid;      // incarnation tag, echoed by the DUT
   int unsigned n_stores;
   int unsigned n_loads;
 
@@ -658,8 +658,8 @@ module tb_hblsu_env #(
     req.op    = is_store ? sxrv_pkg::OP_VST : sxrv_pkg::OP_VLD;
     req.fu    = sxrv_pkg::FU_HBLSU;
     req.rs1   = base;
-    req.idx   = 4'(idx);
-    req.gen   = 4'(req_gen);
+    req.idx   = sxrv_pkg::IDX_W'(idx);
+    req.xid   = sxrv_pkg::XID_W'(req_xid);
     req.vl    = 64'(vl);
     // e64, LMUL 1, and the tail policy: bit 6 is vta, 1 = tail-agnostic (the toolchain default,
     // where the tail of the destination is architecturally unspecified) and 0 = tail-undisturbed,
@@ -720,10 +720,10 @@ module tb_hblsu_env #(
     for (n = 0; n < DONE_BUDGET; n = n + 1) begin
       if (done_valid) begin
         op_busy = 1'b0;
-        ok = (done.idx == 4'(exp_idx)) && (done.gen == 4'(req_gen)) && (done.fault == 1'b0);
+        ok = (done.idx == sxrv_pkg::IDX_W'(exp_idx)) && (done.xid == sxrv_pkg::XID_W'(req_xid)) && (done.fault == 1'b0);
         if (!ok)
-          $display("FAIL [lat%0d] completion mismatch: idx=%0d gen=%0d fault=%0b",
-                   LATENCY, done.idx, done.gen, done.fault);
+          $display("FAIL [lat%0d] completion mismatch: idx=%0d xid=%0d fault=%0b",
+                   LATENCY, done.idx, done.xid, done.fault);
         break;
       end
       @(negedge clk_i);
@@ -777,7 +777,7 @@ module tb_hblsu_env #(
     ok = ok && quiet;
     if (is_store) n_stores = n_stores + 1;
     else          n_loads  = n_loads + 1;
-    req_gen = req_gen + 1;
+    req_xid = req_xid + 1;
     // Measured, not derived: cycles from the drive to the last quiet cycle, and the bus
     // traffic the operation actually caused.
     meas_cycles  = cyc - c0;
@@ -887,7 +887,7 @@ module tb_hblsu_env #(
     fill_ready = '1;
     req_valid  = 1'b0;
     req        = '0;
-    req_gen    = 0;
+    req_xid    = 0;
     n_stores   = 0;
     n_loads    = 0;
 
@@ -905,7 +905,7 @@ module tb_hblsu_env #(
     fill_vreg(VREG_A, 64'h0000_0000_0000_1000, 64'd3);   // 0x1000 + 3*i
     clear_hits();
     run_op(1'b1, 64'(TEST_BASE), VREG_A, 0, ok);
-    check("store of 128 elements completes once (idx/gen echoed, fault clear)", ok);
+    check("store of 128 elements completes once (idx/xid echoed, fault clear)", ok);
 
     compare_mem(64'(TEST_BASE), 64'h0000_0000_0000_1000, 64'd3, bad, checked);
     check("stored memory is byte-exact: element i at base+8*i", (bad == 0) && (checked == 8 * VL_ELEMS));
@@ -914,7 +914,7 @@ module tb_hblsu_env #(
     fill_vreg(VREG_B, 64'hA5A5_A5A5_0000_0000, 64'd1);
     clear_hits();
     run_op(1'b0, 64'(TEST_BASE), VREG_B, 1, ok);
-    check("load of 128 elements completes once (idx/gen echoed, fault clear)", ok);
+    check("load of 128 elements completes once (idx/xid echoed, fault clear)", ok);
 
     compare_vreg(VREG_B, 64'h0000_0000_0000_1000, 64'd3, bad, checked);
     check("loaded register matches every element", (bad == 0) && (checked == VL_ELEMS));
@@ -943,7 +943,7 @@ module tb_hblsu_env #(
         end
       join
       fill_ready = '1;
-      req_gen = req_gen + 1;
+      req_xid = req_xid + 1;
       n_loads = n_loads + 1;
       ok = ok && acc;
       compare_vreg(VREG_C, 64'h0000_0000_0000_1000, 64'd3, bad, checked);
@@ -1015,7 +1015,7 @@ module tb_hblsu_env #(
     drive_req(1'b1, 64'(SRC_BASE), VREG_A, 6);
     wait_accept(acc);
     wait_done(6, ok);
-    req_gen  = req_gen + 1;
+    req_xid  = req_xid + 1;
     n_stores = n_stores + 1;
     compare_mem(64'(SRC_BASE), 64'h0000_0000_0000_6000, 64'd9, bad, checked);
     check("a store drains pr_acc (vs3) and ignores both source ports",
@@ -1024,7 +1024,7 @@ module tb_hblsu_env #(
 
   task automatic dual_channel_test();
     bit ok_store, ok_load, quiet, acc;
-    int unsigned store_gen;
+    int unsigned store_xid;
     int unsigned bad, checked;
     bit early_accept;
 
@@ -1036,7 +1036,7 @@ module tb_hblsu_env #(
     wait_accept(acc);
     wait_done(3, ok_store);
     ok_store = ok_store && acc;
-    req_gen = req_gen + 1;
+    req_xid = req_xid + 1;
     n_stores = n_stores + 1;
     compare_mem(64'(ODD_BASE), 64'h0000_0000_0000_4000, 64'd5, bad, checked);
     check("store pattern: element i+1 is at base+8*(i+1), no drain off-by-one",
@@ -1048,10 +1048,10 @@ module tb_hblsu_env #(
     early_accept = 1'b0;
     @(negedge clk_i);
     drive_req(1'b1, 64'(DUAL_BASE), VREG_A, 4);
-    store_gen = req_gen;
+    store_xid = req_xid;
     wait_accept(acc);
     n_stores = n_stores + 1;
-    req_gen = req_gen + 1;                  // the load below is the next transaction
+    req_xid = req_xid + 1;                  // the load below is the next transaction
     // Present the load now: it must not be accepted until the store has completed.
     @(negedge clk_i);
     drive_req(1'b0, 64'(ODD_BASE), VREG_B, 5);
@@ -1059,7 +1059,7 @@ module tb_hblsu_env #(
       if (req_ready) early_accept = 1'b1;
       @(negedge clk_i);
     end
-    ok_store = (done.idx == 4'd4) && (done.gen == 4'(store_gen)) && (done.fault == 1'b0);
+    ok_store = (done.idx == sxrv_pkg::IDX_W'(4)) && (done.xid == sxrv_pkg::XID_W'(store_xid)) && (done.fault == 1'b0);
     // The store is done, so the pending load is accepted from here on.
     wait_accept(acc);
     wait_done(5, ok_load);
@@ -1070,7 +1070,7 @@ module tb_hblsu_env #(
       if (done_valid) quiet = 1'b0;
     end
     ok_load = ok_load && quiet;
-    req_gen = req_gen + 1;
+    req_xid = req_xid + 1;
     n_loads = n_loads + 1;
 
     check("a load presented while a store is in flight is not accepted early",
@@ -1118,7 +1118,7 @@ module tb_hblsu_env #(
     region_snapshot(64'(SHORT_BASE));
     fill_vreg(VREG_A, 64'h0000_0000_0000_2000, 64'd3);
     run_op(1'b1, 64'(SHORT_BASE), VREG_A, 8, ok, 40);
-    check("short store (vl=40) completes once and echoes idx/gen", ok);
+    check("short store (vl=40) completes once and echoes idx/xid", ok);
     compare_region(64'(SHORT_BASE), 40, 64'h0000_0000_0000_2000, 64'd3, bad_lo, bad_hi,
                    checked);
     check("short store (vl=40) wrote elements 0..39 byte-exact",
@@ -1132,7 +1132,7 @@ module tb_hblsu_env #(
     fill_vreg(VREG_B, 64'hA5A5_A5A5_0000_0000, 64'd1);
     clear_hits();
     run_op(1'b0, 64'(SHORT_BASE), VREG_B, 9, ok, 40);
-    check("short load (vl=40) completes once and echoes idx/gen", ok);
+    check("short load (vl=40) completes once and echoes idx/xid", ok);
     compare_vreg_range(VREG_B, 64'h0000_0000_0000_2000, 64'd3, 0, 40, bad, checked);
     check("short load (vl=40) loaded elements 0..39", (bad == 0) && (checked == 40));
     // vl = 40 with vta = 1: the tail is agnostic, and agnostic here is all ones (see the
@@ -1153,7 +1153,7 @@ module tb_hblsu_env #(
     region_snapshot(64'(MID_BASE));
     fill_vreg(VREG_A, 64'h0000_0000_0000_3000, 64'd5);
     run_op(1'b1, 64'(MID_BASE), VREG_A, 10, ok, 44);
-    check("mid-beat store (vl=44) completes once and echoes idx/gen", ok);
+    check("mid-beat store (vl=44) completes once and echoes idx/xid", ok);
     compare_region(64'(MID_BASE), 44, 64'h0000_0000_0000_3000, 64'd5, bad_lo, bad_hi,
                    checked);
     check("mid-beat store (vl=44) wrote elements 0..43 byte-exact", bad_lo == 0);
@@ -1166,7 +1166,7 @@ module tb_hblsu_env #(
     fill_vreg(VREG_B, 64'h5A5A_5A5A_0000_0000, 64'd1);
     clear_hits();
     run_op(1'b0, 64'(MID_BASE), VREG_B, 11, ok, 44);
-    check("mid-beat load (vl=44) completes once and echoes idx/gen", ok);
+    check("mid-beat load (vl=44) completes once and echoes idx/xid", ok);
     compare_vreg_range(VREG_B, 64'h0000_0000_0000_3000, 64'd5, 0, 44, bad, checked);
     check("mid-beat load (vl=44) loaded elements 0..43", (bad == 0) && (checked == 44));
     compare_vreg_range(VREG_B, 64'hFFFF_FFFF_FFFF_FFFF, 64'd0, 44, VL_ELEMS, bad, checked);
@@ -1268,7 +1268,7 @@ module tb_hblsu_env #(
     fill_vreg(VREG_A, 64'h1111_0000_0000_0000, 64'd7);   // the old mapping of vd
     fill_vreg(VREG_B, 64'h2222_0000_0000_0000, 64'd7);   // the fresh register, poisoned
     run_op(1'b0, 64'(COPY_BASE), VREG_B, 20, ok, 40, 1'b0, VREG_A);
-    check("tail copy (e64, vl=40) completes once and echoes idx/gen", ok);
+    check("tail copy (e64, vl=40) completes once and echoes idx/xid", ok);
     c_copy = meas_cycles;
     check("tail copy (e64, vl=40) costs no extra bus traffic",
           (meas_rbeats == 5) && (meas_rbursts == 2));
@@ -1393,7 +1393,7 @@ module tb_hblsu_env #(
     mask_alternate(VL_ELEMS);
     clear_hits();
     run_op(1'b1, 64'(MASK_BASE), VREG_A, 30, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
-    check("masked store (e64) completes once and echoes idx/gen", ok);
+    check("masked store (e64) completes once and echoes idx/xid", ok);
     bad = 0;
     for (i = 0; i < VL_ELEMS; i++) begin
       exp = (i % 2 == 0) ? (64'h0000_0000_0001_0000 + 64'(i) * 64'd5)
@@ -1581,14 +1581,14 @@ module tb_hblsu_env #(
     kill = 1'b0;
     ok = 1'b0;
     for (int unsigned n = 0; n < 200; n = n + 1) begin
-      if (done_valid) begin ok = (done.idx == 4'(10)) && !done.fault; break; end
+      if (done_valid) begin ok = (done.idx == sxrv_pkg::IDX_W'(10)) && !done.fault; break; end
       @(negedge clk_i);
     end
     check("store commit: a killed store retires without writing", ok);
     repeat (3) @(negedge clk_i);
     check("store commit: the killed store sent no AW at all", axi_aw_bursts == aw0);
     check("store commit: the unit is idle after the killed store", !i_dut.busy_q);
-    req_gen = req_gen + 1;
+    req_xid = req_xid + 1;
     commit_hold = 1'b0;
 
     // (b) The grant arrives late: no address may appear while it is withheld, and every byte must land
@@ -1605,7 +1605,7 @@ module tb_hblsu_env #(
     commit_hold = 1'b0;
     wait_done(11, ok);
     ok = ok && acc;
-    req_gen  = req_gen + 1;
+    req_xid  = req_xid + 1;
     n_stores = n_stores + 1;
     check("store commit: the late-granted store completes", ok);
     bad = 0;
@@ -1647,7 +1647,7 @@ module tb_hblsu_env #(
     kill = 1'b0;
     wait_done(12, ok);
     ok = ok && acc;
-    req_gen  = req_gen + 1;
+    req_xid  = req_xid + 1;
     n_stores = n_stores + 1;
     check("store kill: a store killed mid-burst still completes exactly once", ok);
     bad = 0;
@@ -1661,6 +1661,36 @@ module tb_hblsu_env #(
     end
     check("store kill: the whole region was written, not just the part before the kill", bad == 0);
     check("store kill: the unit is idle afterwards", !i_dut.busy_q);
+
+    // (d) A kill in the *accept* cycle. The request and the flush arrive together, and the accept path
+    // takes priority over the kill branch, so this used to arm the operation for a queue entry that no
+    // longer existed: no commit could ever arrive for it, `st_drop` needs a flush that has already
+    // passed, and the unit answered every later request with "not ready" for the rest of the test. The
+    // state to be in is idle, having touched nothing, with one completion the queue drops by its tag.
+    for (int unsigned i = 0; i < VL_ELEMS * 8; i++) mem_poke_port(64'(COMMIT_BASE) + 64'(i), 8'h5A);
+    aw0 = axi_aw_bursts;
+    wb0 = axi_w_beats;
+    commit_hold = 1'b0;
+    @(negedge clk_i);
+    drive_req(1'b1, 64'(COMMIT_BASE), VREG_A, 13, VL_ELEMS, 1'b1);
+    while (!req_ready) @(negedge clk_i);    // the next posedge is the handshake
+    kill = 1'b1;
+    @(negedge clk_i);                       // ... and it happened with the flush high
+    kill      = 1'b0;
+    req_valid = 1'b0;
+    op_busy   = 1'b1;
+    op_store  = 1'b1;
+    wait_done(13, ok);
+    check("accept+flush: a store accepted in the kill cycle still completes once", ok);
+    check("accept+flush: it announced no address", axi_aw_bursts == aw0);
+    check("accept+flush: it sent no data", axi_w_beats == wb0);
+    check("accept+flush: the unit is idle afterwards", !i_dut.busy_q);
+    bad = 0;
+    for (int unsigned i = 0; i < VL_ELEMS * 8; i++) begin
+      mem_peek_port(64'(COMMIT_BASE) + 64'(i), b);
+      if (b !== 8'h5A) bad = bad + 1;
+    end
+    check("accept+flush: memory was not touched", bad == 0);
   endtask
 
   // ---------------------------------------------------------------------------
@@ -1691,7 +1721,7 @@ module tb_hblsu_env #(
     mask_alternate(VL_ELEMS);
     clear_hits();
     run_op(1'b0, 64'(MASK_BASE), VREG_B, 40, ok, VL_ELEMS, 1'b1, 0, 1'b0, 1'b1, 0);
-    check("masked load (e64) completes once and echoes idx/gen", ok);
+    check("masked load (e64) completes once and echoes idx/xid", ok);
     bad = 0;
     for (int unsigned l = 0; l < LANES; l++)
       for (g = 0; g < ELEMS; g++) begin
@@ -1995,7 +2025,7 @@ module tb_sxrv_hblsu;
                         input int unsigned beats, input logic [SW_BYTES-1:0] strb,
                         input logic [511:0] data, input logic [511:0] beat_step = '0);
     @(negedge clk);
-    s_awid    = 4'd0;
+    s_awid    = sxrv_pkg::XID_W'(0);
     s_awaddr  = 32'(addr);
     s_awlen   = 8'(beats - 1);
     s_awsize  = size;
@@ -2026,7 +2056,7 @@ module tb_sxrv_hblsu;
   task automatic axi_rd(input int unsigned addr, input logic [2:0] size,
                         input int unsigned beats);
     @(negedge clk);
-    s_arid    = 4'd0;
+    s_arid    = sxrv_pkg::XID_W'(0);
     s_araddr  = 32'(addr);
     s_arlen   = 8'(beats - 1);
     s_arsize  = size;

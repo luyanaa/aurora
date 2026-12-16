@@ -151,7 +151,7 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +    // store commit: the only architectural side effect a rollback cannot undo
 +    output logic                                    sxrv_st_commit_valid_o,
 +    output logic [3:0]                              sxrv_st_commit_idx_o,
-+    output logic [3:0]                              sxrv_st_commit_gen_o,
++    output logic [sxrv_pkg::XID_W-1:0]              sxrv_st_commit_xid_o,
 +    // precise fault, consumed by the B3 commit gate in Phase 2
 +    output logic                                    sxrv_fault_valid_o,
 +    output logic [sxrv_pkg::ID_W-1:0]                sxrv_fault_id_o,
@@ -274,7 +274,7 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +      // store commit, out to the memory units in the SoC
 +      .st_commit_valid_o(sxrv_st_commit_valid_o),
 +      .st_commit_idx_o(sxrv_st_commit_idx_o),
-+      .st_commit_gen_o(sxrv_st_commit_gen_o),
++      .st_commit_xid_o(sxrv_st_commit_xid_o),
 +      // precise fault, for the B3 commit gate (Phase 2)
 +      .fault_valid_o  (sxrv_fault_valid_o),
 +      .fault_id_o     (sxrv_fault_id_o),

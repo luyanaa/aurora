@@ -59,8 +59,8 @@ module sxrv_viq #(
     // completed", which is what this is. It is a level rather than a pulse because the unit latches it
     // while it drains, and a pulse that arrived before the unit was ready would be lost.
     output logic                    commit_valid_o,
-    output logic [3:0]              commit_idx_o,
-    output logic [3:0]              commit_gen_o,
+    output logic [sxrv_pkg::IDX_W-1:0] commit_idx_o,
+    output logic [sxrv_pkg::XID_W-1:0] commit_xid_o,
     // Status
     output logic                    empty_o,
     output logic                    full_o,
@@ -82,7 +82,7 @@ module sxrv_viq #(
 
   logic [IDX_W-1:0]     head;
   logic [CNT_W-1:0]     count;
-  logic [3:0]           gen_ctr;
+  logic [sxrv_pkg::XID_W-1:0] xid_ctr;
 
   logic [IDX_W-1:0]     barrier_idx;
   logic [CNT_W-1:0]     barrier_age;
@@ -103,7 +103,25 @@ module sxrv_viq #(
   // Queue pointers
   // ---------------------------------------------------------------------------
   assign push_idx    = IDX_W'(head + IDX_W'(count));
-  assign push_ready_o = (count < CNT_W'(DEPTH)) && !flush_i;
+
+  // Wrap guard. The transaction counter is free-running, so in principle a live entry can outlive
+  // its own id: 4096 pushes to other slots while it waits is enough for the counter to arrive back
+  // at its number, and the completion of whatever holds the recycled number would then be accepted
+  // by it. Sizing the id generously makes that unreachable in practice; this makes it impossible in
+  // principle, for any width. A push that would hand out the id of a live entry is refused until
+  // that entry has left, which is one comparator per slot (sixteen, here) on the accept path and
+  // nothing at all in the cycle where no id collides - which is every cycle of every kernel measured
+  // so far. The blocked push is not a livelock argument: the entry holding the id is live, and a live
+  // entry either completes and retires or is killed, and a kill clears it without consulting the id.
+  logic xid_collision;
+  always_comb begin
+    xid_collision = 1'b0;
+    for (int unsigned i = 0; i < DEPTH; i++) begin
+      if (ent[i].valid && (ent[i].xid == sxrv_pkg::XID_W'(xid_ctr + 1'b1))) xid_collision = 1'b1;
+    end
+  end
+
+  assign push_ready_o = (count < CNT_W'(DEPTH)) && !flush_i && !xid_collision;
   assign full_o      = (count == CNT_W'(DEPTH));
   assign empty_o     = (count == '0);
   assign count_o     = CNT_W'(count);
@@ -176,14 +194,20 @@ module sxrv_viq #(
       // refusing nothing.
       //
       // The obvious relaxation - "no older entry still owes the unit a request" - is the exact negation
-      // of that cycle and it is not enough, which is why it is not here. It survives the T20 checks
-      // below and it passes `make soc-sim` / `soc-stream` / `soc-dual`, and it still wedges
-      // tb_sxrv_core's T10 SEW-32 program, because it lets a store sit in the unit for thousands of
-      // cycles and the completion tag is not unique for that long: `gen` is four bits, so (idx, gen)
-      // repeats every sixteen pushes. The trace of the failure has the same store accepted twice under
-      // the same tag, with a completion in between that it could not have earned - a foreign
-      // instruction's, matched by an aliased tag - and the store's slot then re-dispatched. Widening
-      // the tag is the prerequisite for any early store dispatch, not a detail of it.
+      // of that cycle, and it is neither sufficient nor the reason this rule exists. It was measured
+      // twice. The first time it wedged tb_sxrv_core's T10 SEW-32 program while passing every other
+      // bench, and the trace showed the same store accepted twice under one tag: the tag was four bits
+      // of incarnation against a sixteen-slot queue and repeated every sixteen pushes, which is why the
+      // tag is now sxrv_pkg::XID_W. The second time - with the wide tag - T10 passed and the *bench*
+      // failed instead: T20's first half requires that a store does not start while an older entry is
+      // still in the queue, and a compute is not a memory operation, so the store starts at once. That
+      // is the relaxation behaving as defined, not a defect, and it is why this rule is a contract with
+      // a check rather than a hazard this comment could argue away.
+      //
+      // The rule stays because of what the relaxation buys, which is nothing yet: with one memory
+      // context at a time a store cannot overlap anything anyway, so `dual` is zero either way (section
+      // 15.47). It can be reopened with the store buffer, whose prerequisite is that second context -
+      // not another dispatch rule.
       if (cand[i] && sxrv_pkg::sxrv_is_store(ent[i].op) && (age[i] != '0)) cand[i] = 1'b0;
       // RAW against producers, by physical register, and in-order memory issue.
       //
@@ -306,7 +330,7 @@ module sxrv_viq #(
       disp_req_o[p].vtype         = ent[sel_idx[p]].vtype;
       disp_req_o[p].wb            = ent[sel_idx[p]].wb;
       disp_req_o[p].rd            = ent[sel_idx[p]].rd;
-      disp_req_o[p].gen           = ent[sel_idx[p]].gen;
+      disp_req_o[p].xid           = ent[sel_idx[p]].xid;
       disp_req_o[p].pr_acc        = ent[sel_idx[p]].pr_old;
       disp_req_o[p].writes_vreg   = ent[sel_idx[p]].writes_vreg;
     end
@@ -344,8 +368,8 @@ module sxrv_viq #(
   assign retire_fault_o   = result_fault[head] || ent[head].fault_imm;
   assign commit_valid_o   = (count != '0) && ent[head].valid && !completed[head] &&
                             sxrv_pkg::sxrv_is_store(ent[head].op);
-  assign commit_idx_o     = 4'(head);
-  assign commit_gen_o     = ent[head].gen;
+  assign commit_idx_o     = head;
+  assign commit_xid_o     = ent[head].xid;
   assign retire_flags_o   = result_flags[head];
   assign retire_tval_o  = result_tval[head];
 
@@ -358,9 +382,9 @@ module sxrv_viq #(
       count         <= '0;
       // A constant reset value is required: an async reset that loads an expression
       // becomes an async-load flop ($aldff), which no open standard-cell library has,
-      // and which yosys reports as an unmapped cell with unknown area. The generation
-      // counter is bumped on flush and on push, not on reset.
-      gen_ctr       <= '0;
+      // and which yosys reports as an unmapped cell with unknown area. The transaction
+      // counter is bumped on push, not on reset.
+      xid_ctr       <= '0;
       for (int unsigned i = 0; i < DEPTH; i++) begin
         ent[i].valid   <= 1'b0;
         dispatched[i]  <= 1'b0;
@@ -373,7 +397,13 @@ module sxrv_viq #(
     end else if (flush_i) begin
       head          <= '0;
       count         <= '0;
-      gen_ctr       <= 4'(gen_ctr + 1'b1);
+      // The counter is deliberately *not* bumped here. It used to be, when the tag was narrow
+      // enough to alias inside a test and a flush had to retire the namespace by force. With the
+      // counter only ever moving forward, a flush needs no help: the entry it kills is gone, so a
+      // late completion finds nothing to complete, and a slot reused afterwards carries a
+      // different id, so a late completion finds the wrong id. Both rejections are the ones the
+      // completion path already performs; a second mechanism for the same job is a second thing
+      // to get wrong.
       for (int unsigned i = 0; i < DEPTH; i++) begin
         ent[i].valid  <= 1'b0;
         dispatched[i] <= 1'b0;
@@ -385,7 +415,7 @@ module sxrv_viq #(
         // A stale completion (flushed instruction, slot reused) is dropped by matching
         // the incarnation tag, not by trusting the index alone.
         if (done_valid_i[f] && ent[done_i[f].idx].valid &&
-            (ent[done_i[f].idx].gen == done_i[f].gen)) begin
+            (ent[done_i[f].idx].xid == done_i[f].xid)) begin
           completed[done_i[f].idx]    <= 1'b1;
           result_data[done_i[f].idx]  <= done_i[f].data;
           result_flags[done_i[f].idx] <= done_i[f].flags;
@@ -418,8 +448,8 @@ module sxrv_viq #(
       // Accept
       if (push_valid_i && push_ready_o) begin
         ent[push_idx]       <= push_entry_i;
-        ent[push_idx].gen   <= gen_ctr;
-        gen_ctr             <= 4'(gen_ctr + 1'b1);
+        ent[push_idx].xid   <= xid_ctr;
+        xid_ctr             <= xid_ctr + 1'b1;
         dispatched[push_idx]<= 1'b0;
         completed[push_idx] <= 1'b0;
       end
@@ -469,9 +499,25 @@ module sxrv_viq #(
           else $error("sxrv_viq: push into slot %0d, which is still valid", push_idx);
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         if (done_valid_i[f] && ent[done_i[f].idx].valid &&
-            (ent[done_i[f].idx].gen == done_i[f].gen))
+            (ent[done_i[f].idx].xid == done_i[f].xid))
           assert (ent[done_i[f].idx].fu == sxrv_pkg::fu_e'(f))
             else $error("sxrv_viq: completion on wrong unit for slot %0d", done_i[f].idx);
+      end
+      // No two live entries share a transaction id - the exact condition under which a completion
+      // can still be misattributed, and the property the old four-bit tag could not hold. The units
+      // latch (idx, xid) and the queue matches on both, so distinct ids among live entries are what
+      // make "this completion belongs to the instruction that issued it" true by construction. It
+      // costs 240 comparisons in simulation only, and it is the check that would have caught the
+      // 2026-12 aliasing the first time it happened rather than in a wedged trace.
+      begin : xid_unique
+        for (int unsigned a = 0; a < DEPTH; a++) begin
+          for (int unsigned b = 0; b < DEPTH; b++) begin
+            if ((a != b) && ent[a].valid && ent[b].valid)
+              assert (ent[a].xid != ent[b].xid)
+                else $error("sxrv_viq: slots %0d and %0d share transaction id %0h",
+                            a, b, ent[a].xid);
+          end
+        end
       end
       // The barrier must name a live fence, and no live fence may sit ahead of it. The
       // single latched barrier these checks replace could hold a stale sequence number
@@ -496,6 +542,33 @@ module sxrv_viq #(
     end
   end
   // synopsys translate_on
+
+`ifdef SXRV_VIQ_STATS
+  // The number that decides XID_W: how far the transaction counter travels while one operation is
+  // live. The id space has to be wider than this by a margin worth stating, and the only honest way
+  // to state it is to measure the distribution rather than reason about a strip length. Compile with
+  // -DSXRV_VIQ_STATS to get the maximum over the whole run printed at $finish.
+  int unsigned stat_max_live_pushes = 0;
+  int unsigned stat_max_occupancy   = 0;
+  int unsigned stat_d;
+
+  always_ff @(posedge clk_i) begin
+    if (rst_ni) begin
+      if (int'(count) > int'(stat_max_occupancy)) stat_max_occupancy <= int'(count);
+      for (int unsigned i = 0; i < DEPTH; i++) begin
+        if (ent[i].valid) begin
+          stat_d = (int'(xid_ctr) - int'(ent[i].xid)) % (1 << sxrv_pkg::XID_W);
+          if (stat_d > stat_max_live_pushes) stat_max_live_pushes <= stat_d;
+        end
+      end
+    end
+  end
+
+  final begin
+    $display("STAT viq id_space=%0d max_pushes_while_live=%0d max_occupancy=%0d",
+             (1 << sxrv_pkg::XID_W), stat_max_live_pushes, stat_max_occupancy);
+  end
+`endif
 
 endmodule
 

@@ -241,7 +241,8 @@ module tb_sxrv_shim;
 
   // FU_VFU: behavioural, accepts in one cycle and completes in the next.
   logic                         vfu_busy;
-  logic [3:0]                   vfu_idx, vfu_gen;
+  logic [sxrv_pkg::IDX_W-1:0]   vfu_idx;
+  logic [sxrv_pkg::XID_W-1:0]   vfu_xid;
   logic [31:0]                  vfu_instr;
   logic                         vfu_done_valid;
   sxrv_pkg::done_t              vfu_done;
@@ -327,7 +328,7 @@ module tb_sxrv_shim;
     if (!rst_n) begin
       vfu_busy       <= 1'b0;
       vfu_idx        <= '0;
-      vfu_gen        <= '0;
+      vfu_xid        <= '0;
       vfu_instr      <= '0;
       vfu_done_valid <= 1'b0;
       vfu_done       <= '0;
@@ -339,18 +340,18 @@ module tb_sxrv_shim;
       end else if (disp_fire[0] && (disp_req[0].fu == sxrv_pkg::FU_VFU)) begin
         vfu_busy  <= 1'b1;
         vfu_idx   <= disp_req[0].idx;
-        vfu_gen   <= disp_req[0].gen;
+        vfu_xid   <= disp_req[0].xid;
         vfu_instr <= disp_req[0].instr;
       end else if (disp_fire[1] && (disp_req[1].fu == sxrv_pkg::FU_VFU)) begin
         vfu_busy  <= 1'b1;
         vfu_idx   <= disp_req[1].idx;
-        vfu_gen   <= disp_req[1].gen;
+        vfu_xid   <= disp_req[1].xid;
         vfu_instr <= disp_req[1].instr;
       end else if (vfu_busy) begin
         vfu_busy       <= 1'b0;
         vfu_done_valid <= 1'b1;
         vfu_done.idx   <= vfu_idx;
-        vfu_done.gen   <= vfu_gen;
+        vfu_done.xid   <= vfu_xid;
         vfu_done.data  <= VFU_VALUE;
         vfu_done.fault <= 1'b0;
         vfu_done.tval  <= 64'h0;

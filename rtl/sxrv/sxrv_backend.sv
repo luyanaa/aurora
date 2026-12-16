@@ -56,10 +56,10 @@ module sxrv_backend #(
     output sxrv_pkg::done_t             done_o [NUM_FU],
     // The single kill, from whichever module owns the sequencer.
     input  logic                        kill_i,
-    // Store commit grant, latched by both memory units against (idx, gen).
+    // Store commit grant, latched by both memory units against (idx, xid).
     input  logic                        st_commit_valid_i,
-    input  logic [3:0]                  st_commit_idx_i,
-    input  logic [3:0]                  st_commit_gen_i,
+    input  logic [sxrv_pkg::IDX_W-1:0]  st_commit_idx_i,
+    input  logic [sxrv_pkg::XID_W-1:0]  st_commit_xid_i,
     // ------------------------------------------------------------- AXI4 master
     output logic [AXI_ID_W-1:0]         axi_arid_o,
     output logic [31:0]                 axi_araddr_o,
@@ -147,12 +147,31 @@ module sxrv_backend #(
   logic                unit_ready [NUM_FU];
   sxrv_pkg::disp_req_t unit_req   [NUM_FU];
 
+  // Not every "ready" is the unit's own. The two memory units share one bus, so at most one of them
+  // may be busy: `unit_ready` for either is its own idle AND the other's. That second term has to
+  // gate what the unit is *offered*, not only what the queue is *told* - otherwise a unit whose own
+  // ready is high accepts an operation while the queue, seeing the port's ready low, records no
+  // dispatch at all. The entry stays eligible and is offered again later, and the unit's context is
+  // overwritten underneath an operation nobody will ever complete.
+  //
+  // That is not a hypothetical: it is how the relaxed store rule wedged tb_sxrv_core's T10 with a
+  // store accepted twice under one transaction id, the second accept replacing the first, while the
+  // queue still believed the store had never started (reports/15 section 15.47). The invariant this
+  // restores is the only one that matters here: a unit accepts exactly what the queue counted.
+  logic                unit_gate  [NUM_FU];
+
   always_comb begin
     for (int unsigned f = 0; f < NUM_FU; f++) begin
       logic from_p0, from_p1;
       from_p0 = (disp_req_i[0].fu == sxrv_pkg::fu_e'(f));
       from_p1 = (disp_req_i[1].fu == sxrv_pkg::fu_e'(f));
-      unit_valid[f] = (disp_valid_i[0] && from_p0) || (disp_valid_i[1] && from_p1);
+      // The bus arbitration, as a gate rather than a comment: every term `unit_ready` adds beyond
+      // the unit's own idle belongs here too.
+      if (f == int'(sxrv_pkg::FU_HBLSU))      unit_gate[f] = holsu_ready;
+      else if (f == int'(sxrv_pkg::FU_HOLSU)) unit_gate[f] = hblsu_ready;
+      else                                    unit_gate[f] = 1'b1;
+      unit_valid[f] = ((disp_valid_i[0] && from_p0) || (disp_valid_i[1] && from_p1)) &&
+                      unit_gate[f];
       unit_req[f]   = (disp_valid_i[0] && from_p0) ? disp_req_i[0] : disp_req_i[1];
     end
   end
@@ -345,7 +364,7 @@ module sxrv_backend #(
       .flush_i      (kill),
       .st_commit_valid_i(st_commit_valid_i),
       .st_commit_idx_i(st_commit_idx_i),
-      .st_commit_gen_i(st_commit_gen_i),
+      .st_commit_xid_i(st_commit_xid_i),
       .req_valid_i  (unit_valid[int'(sxrv_pkg::FU_HBLSU)]),
       .req_ready_o  (hblsu_ready),
       .req_i        (unit_req[int'(sxrv_pkg::FU_HBLSU)]),
@@ -415,7 +434,7 @@ module sxrv_backend #(
       .flush_i       (kill),
       .st_commit_valid_i(st_commit_valid_i),
       .st_commit_idx_i(st_commit_idx_i),
-      .st_commit_gen_i(st_commit_gen_i),
+      .st_commit_xid_i(st_commit_xid_i),
       .disp_valid_i  (unit_valid[int'(sxrv_pkg::FU_HOLSU)]),
       .disp_ready_o  (holsu_ready),
       .disp_req_i    (unit_req[int'(sxrv_pkg::FU_HOLSU)]),
@@ -544,6 +563,26 @@ module sxrv_backend #(
     if ((64'(ELEMS) * 64'(EBITS)) % 64'(sxrv_pkg::VRF_WORD_BITS) != 0)
       $fatal(1, "sxrv_backend: a %0d-bit slice is not a whole number of %0d-bit words",
              ELEMS * EBITS, sxrv_pkg::VRF_WORD_BITS);
+  end
+  // synopsys translate_on
+
+  // The queue's dispatch record and the datapath's accept are the same event, and this is the
+  // assertion that says so. A unit accepts when it is offered a valid and its own ready is high; the
+  // queue records a dispatch when the port's ready - which is the unit's ready AND that unit's share
+  // of the bus - is high. Any term the ready has and the valid does not is a desynchronisation, and
+  // it is silent: the unit runs an operation the queue will offer again.
+  // synopsys translate_off
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && !kill) begin
+      if (unit_valid[int'(sxrv_pkg::FU_HBLSU)] && hblsu_ready)
+        assert (unit_ready[int'(sxrv_pkg::FU_HBLSU)])
+          else $error("sxrv_backend: HBLSU accepted idx=%0d, which the queue did not mark as dispatched",
+                      unit_req[int'(sxrv_pkg::FU_HBLSU)].idx);
+      if (unit_valid[int'(sxrv_pkg::FU_HOLSU)] && holsu_ready)
+        assert (unit_ready[int'(sxrv_pkg::FU_HOLSU)])
+          else $error("sxrv_backend: HOLSU accepted idx=%0d, which the queue did not mark as dispatched",
+                      unit_req[int'(sxrv_pkg::FU_HOLSU)].idx);
+    end
   end
   // synopsys translate_on
 

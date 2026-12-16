@@ -307,7 +307,7 @@ module tb_holsu_env #(
       // store can be withheld - verif/tb_sxrv_hblsu.sv, store_commit_test.
       .st_commit_valid_i(1'b1),
       .st_commit_idx_i(disp_req.idx),   // the grant names whatever this bench is holding
-      .st_commit_gen_i(disp_req.gen),
+      .st_commit_xid_i(disp_req.xid),
       .disp_valid_i   (disp_valid),
       .disp_ready_o   (disp_ready),
       .disp_req_i     (disp_req),
@@ -731,7 +731,7 @@ module tb_holsu_env #(
   // ---------------------------------------------------------------------------
   // Dispatch, completion and the quiet-window check
   // ---------------------------------------------------------------------------
-  int unsigned req_gen;         // incarnation tag, echoed by the DUT
+  int unsigned req_xid;         // incarnation tag, echoed by the DUT
   int unsigned n_gathers;
   int unsigned n_scatters;
 
@@ -761,7 +761,7 @@ module tb_holsu_env #(
   endtask
 
   task automatic drive_gather(input int unsigned dst, input int unsigned areg,
-                              input logic [6:0] opc, input logic [3:0] idx);
+                              input logic [6:0] opc, input logic [sxrv_pkg::IDX_W-1:0] idx);
     @(negedge clk_i);
     clear_req();
     // vs2 (bits 24:20) carries the offset vector, vd the destination.
@@ -772,12 +772,12 @@ module tb_holsu_env #(
     disp_req.pr_src2 = 8'(areg);
     disp_req.pr_dst  = 8'(dst);
     disp_req.idx     = idx;
-    disp_req.gen     = 4'(req_gen);
+    disp_req.xid     = sxrv_pkg::XID_W'(req_xid);
     disp_valid       = 1'b1;
   endtask
 
   task automatic drive_scatter(input int unsigned areg, input int unsigned dreg,
-                               input int unsigned dst_field, input logic [3:0] idx);
+                               input int unsigned dst_field, input logic [sxrv_pkg::IDX_W-1:0] idx);
     @(negedge clk_i);
     clear_req();
     // Standard indexed store: the offset vector is vs2 (bits 24:20) and the data register
@@ -791,13 +791,13 @@ module tb_holsu_env #(
     disp_req.pr_acc  = 8'(dreg);
     disp_req.pr_dst  = 8'(dst_field);      // a store allocates no destination: ignored
     disp_req.idx     = idx;
-    disp_req.gen     = 4'(req_gen);
+    disp_req.xid     = sxrv_pkg::XID_W'(req_xid);
     disp_valid       = 1'b1;
   endtask
 
   task automatic drive_raw(input logic [31:0] instr, input int unsigned pr1,
                            input int unsigned pr2, input int unsigned prd,
-                           input logic [3:0] idx);
+                           input logic [sxrv_pkg::IDX_W-1:0] idx);
     @(negedge clk_i);
     clear_req();
     disp_req.instr   = instr;
@@ -818,7 +818,7 @@ module tb_holsu_env #(
       disp_req.pr_dst  = 8'(prd);
     end
     disp_req.idx     = idx;
-    disp_req.gen     = 4'(req_gen);
+    disp_req.xid     = sxrv_pkg::XID_W'(req_xid);
     disp_valid       = 1'b1;
   endtask
 
@@ -837,16 +837,16 @@ module tb_holsu_env #(
     disp_valid = 1'b0;
   endtask
 
-  task automatic wait_done(input logic [3:0] exp_idx, output bit ok);
+  task automatic wait_done(input logic [sxrv_pkg::IDX_W-1:0] exp_idx, output bit ok);
     int unsigned n;
     ok = 1'b0;
     for (n = 0; n < BUDGET; n = n + 1) begin
       if (done_valid) begin
         done_snap = done;
-        ok        = (done.idx == exp_idx) && (done.gen == 4'(req_gen));
+        ok        = (done.idx == exp_idx) && (done.xid == sxrv_pkg::XID_W'(req_xid));
         if (!ok)
-          $display("FAIL [env%0d] completion mismatch: idx=%0d gen=%0d fault=%0b", ENV_ID,
-                   done.idx, done.gen, done.fault);
+          $display("FAIL [env%0d] completion mismatch: idx=%0d xid=%0d fault=%0b", ENV_ID,
+                   done.idx, done.xid, done.fault);
         break;
       end
       @(negedge clk_i);
@@ -865,7 +865,7 @@ module tb_holsu_env #(
   // One operation end to end: dispatch, accept, completion, then prove the unit stays
   // quiet (exactly one completion per dispatch).
   task automatic run_op(input logic [31:0] instr, input int unsigned pr1, input int unsigned pr2,
-                        input int unsigned prd, input bit is_store, input logic [3:0] idx,
+                        input int unsigned prd, input bit is_store, input logic [sxrv_pkg::IDX_W-1:0] idx,
                         output bit ok);
     bit acc, quiet;
     @(negedge clk_i);
@@ -877,7 +877,7 @@ module tb_holsu_env #(
     ok = ok && quiet;
     if (is_store) n_scatters = n_scatters + 1;
     else          n_gathers  = n_gathers + 1;
-    req_gen = req_gen + 1;
+    req_xid = req_xid + 1;
   endtask
 
   // ---------------------------------------------------------------------------
@@ -1005,7 +1005,7 @@ module tb_holsu_env #(
     flush      = 1'b0;
     ptw_stall  = 1'b0;
     r_stall_en = 1'b0;
-    req_gen    = 0;
+    req_xid    = 0;
     n_gathers  = 0;
     n_scatters = 0;
     done_snap  = '0;
@@ -1054,8 +1054,8 @@ module tb_holsu_env #(
     clear_hits();
     ar_base = mon_ar_cnt;
     run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_G), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_G,
-           1'b0, 4'd0, ok);
-    check("gather of 128 scattered elements completes once (idx and gen echoed, no fault)",
+           1'b0, sxrv_pkg::XID_W'(0), ok);
+    check("gather of 128 scattered elements completes once (idx and xid echoed, no fault)",
           ok && !done_snap.fault);
     cmp_vreg(DST_G, 1'b0, bad, checked);
     check("gather result is byte-exact for all 128 elements", (bad == 0) && (checked == VL_ELEMS));
@@ -1138,7 +1138,7 @@ module tb_holsu_env #(
         end
       join
       fill_ready = '1;
-      req_gen    = req_gen + 1;
+      req_xid    = req_xid + 1;
       n_gathers  = n_gathers + 1;
       expect_quiet(3, quiet);
       cmp_vreg(DST_G, 1'b0, bad, checked);
@@ -1157,7 +1157,7 @@ module tb_holsu_env #(
       flush = 1'b1;
       @(negedge clk_i);
       flush = 1'b0;
-      req_gen = req_gen + 1;
+      req_xid = req_xid + 1;
       expect_quiet(120, quiet);
       idle = disp_ready;
       check("flush during a gather produces no completion", quiet && acc);
@@ -1466,7 +1466,7 @@ module tb_holsu_env #(
     clear_hits();
     n0 = ptw_requests;
     run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_G), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_G,
-           1'b0, 4'd0, ok);
+           1'b0, sxrv_pkg::XID_W'(0), ok);
     check("translated gather of 128 elements completes once", ok && !done_snap.fault);
     check($sformatf("128 elements of one page merge into exactly ONE page-table request (saw %0d)",
                     ptw_requests - n0), (ptw_requests - n0) == 1);
@@ -1591,13 +1591,13 @@ module tb_holsu_env #(
 
   // Dispatch + wait, split out because the stall test forks around it.
   task automatic wait_done_after_dispatch(input int unsigned dst, input int unsigned areg,
-                                          input logic [3:0] idx, output bit ok);
+                                          input logic [sxrv_pkg::IDX_W-1:0] idx, output bit ok);
     bit acc;
     drive_gather(dst, areg, sxrv_pkg::OPC_OP_V, idx);
     wait_accept(acc);
     wait_done(idx, ok);
     ok      = ok && acc;
-    req_gen = req_gen + 1;
+    req_xid = req_xid + 1;
     n_gathers = n_gathers + 1;
   endtask
 
@@ -1616,7 +1616,7 @@ module tb_holsu_env #(
     for (int unsigned g = 0; g < VL_ELEMS; g++) tb_wr64(elem_pa(2, g), pat(g));
     fill_vreg(DST_G, 64'h0BAD_0BAD_0000_0000);
     run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_G), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_G,
-           1'b0, 4'd0, ok);
+           1'b0, sxrv_pkg::XID_W'(0), ok);
     check("a read-only translation still serves a gather", ok && !done_snap.fault);
 
     // Same page, opposite direction: the entry is already resident and its perms say no.
