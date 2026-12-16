@@ -3944,3 +3944,141 @@ The next item is no longer the store buffer. In order:
    store-versus-load contention and both streams identical in shape, there is nothing for a second port to
    pair with. That is a statement about the benchmark as much as about the RTL, and the honest fix is a
    kernel in which two independent chains are live at once - a third stream that does not read the loads.
+
+### 15.50 Where a load's 62 cycles go: the memory port is a quarter of the bus
+
+#### 15.50.1 The buckets, and why a cycle has to belong to exactly one
+
+§15.49.3 left two items and both were statements about what a cycle is spent on: the load path's own
+concurrency and the store drain. Neither had a number. `store_occ` says a *store* owns the unit for 103
+cycles, and the two candidate causes §15.49.2 named - the per-lane refill gate and the write-channel lane
+arbitration - predict the same total, so the total cannot choose between them.
+
+The SoC bench now charges every cycle in which a load or a store owns the unit to exactly one bucket, in a
+fixed priority order. The buckets partition the occupancy the previous section printed, and each one is read
+from the unit's own state rather than from a model of it:
+
+| load bucket | meaning |
+| --- | --- |
+| `head` | accepted, no address announced yet |
+| `beat` | a read beat was accepted - the bus is moving |
+| `fill` | the *transfer* wrote a word of the destination |
+| `addr` | an address was accepted |
+| `copy` | the completion engine moved a granule (fill, or the old-mapping read it needs first) |
+| `denied` | the fill port had a word to write and the register file did not take it |
+| `wait` | a run is open with beats to come, and none arrived |
+| `quiet` | none of the above |
+
+| store bucket | meaning |
+| --- | --- |
+| `aw` | an address was accepted |
+| `beat` | a write beat was accepted |
+| `drain` | the register file granted a word to the drain port |
+| `bres` | a write response arrived |
+| `starve` | the write channel was on the bus, had no beat to send, and the drain is why |
+| `wstall` | a beat was offered and the bus refused it |
+| `quiet` | none of the above |
+
+`fill` and `copy` are counted apart because they are different faults with different fixes: a `fill` cycle is
+the bus outrunning the port, a `copy` cycle is the tail that a *renamed* destination has to be made complete
+with before it can retire - and the second is proportional to the register, not to `vl`.
+
+#### 15.50.2 The full-register load: 32 cycles of bus and 28 of port
+
+| kernel | loads | occupancy | per load | R beats | head | beat | fill | copy | denied | wait | quiet |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| smoke | 2 | 130 | 65.0 | 2 | 2 | 2 | 8 | **116** | 0 | 0 | 2 |
+| stream | 8 | 496 | 62.0 | 256 | 8 | 256 | 224 | 0 | 0 | 0 | 8 |
+| dual | 8 | 496 | 62.0 | 256 | 8 | 256 | 224 | 0 | 0 | 0 | 8 |
+
+In the stream kernel the 32 cycles charged to `beat` are 32 beats of 64 bytes in 32 cycles: **64 B/cycle,
+which is the bus at one beat per cycle**. The bus is not the problem. Two cycles are control - one to
+announce the first address, one to notice the destination is complete - and the remaining **28 are the
+register-file port**.
+
+The arithmetic is a rate argument, not a capacity one. A lane's window is 8 beats (64 elements at the SoC's
+four-lane geometry), a beat is 8 elements, and the fill port moves one 128-bit word per cycle, which is 2
+elements. A lane therefore absorbs a beat **four times slower** than the bus delivers one. The arbiter gives
+one lane the whole burst before the next lane gets a turn, so when the last lane's burst finishes that lane
+still owes 32 words of port time; the earlier lanes' fills overlap the later lanes' bursts, which is why the
+tail measures 28 rather than 32. A full-register load is 32 (bus, saturated) + 28 (port tail) + 2 (control).
+
+#### 15.50.3 The clip I tried, and why the sum did not move
+
+The obvious cheap fix is to cut each lane's burst short so the arbiter rotates the lanes: with four lanes
+each getting a beat every four cycles, a port that takes four cycles per beat exactly keeps up. The scan was
+clipped to two beats per run and measured:
+
+| kernel | before | after | change |
+| --- | --- | --- | --- |
+| smoke | 567 | 567 | — |
+| stream | 1 662 | 1 566 | −5.8% |
+| dual | 2 486 | 2 390 | −3.9% |
+
+and per load 62 → 56: the tail fell from 28 to 8, as predicted. It did not fall to zero, and the trace says
+why. Addresses were accepted at cycles 329, 332, 335, 338 - one every *three* cycles for a two-beat burst,
+because the slave holds one read transaction at a time and clears its busy flag only after the last beat is
+taken. Sixteen bursts therefore cost sixteen idle beat cycles, and 16 + 8 ≈ 0 + 28: **cutting the burst
+converts port tail into address-channel idle, and the sum is invariant.** The clip is reverted rather than
+kept, because its value depends on a property of the slave - how many read transactions it will hold - and
+not on a property of the machine. It is a parameter worth revisiting against a slave with four outstanding
+reads, where it would be a pure win; the measurement is recorded here so that decision does not have to be
+made again from scratch.
+
+#### 15.50.4 The short vector, where the bus is irrelevant
+
+The smoke kernel loads 8 elements at VLMAX 256: `head` 1 + `beat` 1 + transfer `fill` 4 + **`copy` 58**.
+The transfer is over in six cycles and the other 58 are the completion engine.
+
+That is not a defect in the engine, it is the price of renaming combined with a tail policy. A load's
+destination is a *fresh* physical register, so the elements the operation does not write hold whatever was
+there - and no policy allows that. Under `vta = 1` every one of them is written with all ones, one granule
+per cycle per lane, in parallel across lanes: 64 granules per lane is 64 cycles for an 8-element load. The
+cost is proportional to the register (256 elements) and not to `vl`, so a strip-mined loop at `vl` = 64 pays
+it on every strip, and the 62-cycle full-register load pays nothing at all because it has no tail.
+
+§15.45 named three ways to avoid writing a tail that is only agnostic and measured none of them. The
+measurement now says the prize: at a strip length of 8, 89% of a load is the tail. Two of the three survive
+as candidates - write the whole beat in one cycle (the same port change below), or do not write agnostic
+granules at all and carry per-granule validity so a read of an undefined granule returns ones.
+
+#### 15.50.5 The store, and the two suspects of §15.49.2
+
+| kernel | stores | occupancy | per store | W beats | aw | beat | drain | bres | starve | wstall | quiet |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| smoke | 2 | 28 | 14.0 | 2 | 2 | 2 | 14 | 2 | 2 | 0 | 6 |
+| stream | 4 | 412 | 103.0 | 128 | 16 | 128 | **224** | 16 | 4 | 0 | 24 |
+| dual | 8 | 824 | 103.0 | 256 | 32 | 256 | **448** | 32 | 8 | 0 | 48 |
+
+Per store: 4 `aw` + 32 `beat` + **56 `drain`** + 4 `bres` + 1 `starve` + 6 `quiet`. The bus never refused a
+beat (`wstall` = 0) and the write channel was never short of data for a reason other than its own lane
+(`starve` = 1). So neither the bus nor the model is the limit any more - the model fixed in §15.49.2 can now
+sustain a beat per cycle, and this is what the store looks like against it.
+
+The 56 is the same statement as the load's 28. A lane needs 32 words of drain for its 8 beats, one word per
+cycle, so 32 is the floor; the other 24 are serialisation. `ST_FIFO` lets a lane queue four beats - sixteen
+words - ahead of the write channel, and the write channel carries one lane's burst at a time, so while lane 0
+is on the wire the other three lanes can each prefetch sixteen words and then have to wait. Of §15.49.2's two
+suspects, **the refill gate is the binding one and the lane arbitration is what it serialises behind**: the
+gate is why a lane cannot run further ahead, the arbitration is why it would matter if it could.
+
+#### 15.50.6 What this makes the next change
+
+All three numbers - the load's 28, the short load's 58, the store's 56 - are the same quantity: **the
+register file's memory port moves 2 elements per cycle per lane while the bus delivers 8.** The port, not the
+bus, not the arbiter, not the model. So the next change is to make the memory port a beat wide: 8 granules =
+512 bits per lane per cycle on the fill side, and the same on the drain side.
+
+What that is expected to buy, from the same arithmetic: the load's tail 28 → 8 (the last lane's 8 beats, one
+per cycle), the short load's copy 58 → 8, the store's drain 56 → 32 if the gate stays at four beats and → 8
+if it grows with the burst. The stream kernel would go from 1 662 cycles to roughly 1 150.
+
+What it costs, and why it is not a second write per bank: the bank hash is `bank = (reg + word) mod 8`, so a
+beat's four words land in four *consecutive* banks. The array stays 1R1W per bank; what grows is the write
+data muxing into each bank and the decoder fan-out, plus the same again on the read side for the drain port.
+
+The alternative - two memory operations in flight - is not additive with this, and the numbers say why: in
+the stream kernel the aggregate port time is 256 cycles and the aggregate bus time is 256, so overlapping one
+load's tail with the next load's bus time recovers the same ~230 cycles the wider port does, but it
+multiplies the per-lane beat buffers by the number of contexts (2 KB per lane each) and it does nothing for
+the short vector, whose 58 cycles are the tail copy and would still be there.

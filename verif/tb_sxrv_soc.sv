@@ -541,6 +541,173 @@ module tb_sxrv_soc;
   end
 
   // ---------------------------------------------------------------------------
+  // Where a load's cycles go
+  //
+  // A load occupies the unit for 62 cycles in the stream kernel and carries eight beats of 64 bytes
+  // for it. The gap between those two numbers is what to fix next, and reasoning about it produced
+  // three wrong answers in a row, so it is counted instead of argued: every cycle in which a load
+  // owns the unit is charged to exactly one bucket, in the priority order below, and the buckets
+  // partition the occupancy the summary already prints.
+  //
+  //   head     the operation is accepted and no address has been announced yet
+  //   beat     a read beat arrived - the bus is moving
+  //   fill     the *transfer* filled a word of the destination
+  //   addr     an address was accepted - the bus is moving
+  //   copy     the completion engine moved a granule (fill or old-mapping read)
+  //   denied   the fill port had a word to write and did not get it
+  //   wait     a run is open with beats to come, and nothing arrived
+  //   quiet    a load owns the unit and none of the above is true
+  //
+  // "fill" and "copy" are separated because they are different faults with the same fix: a fill
+  // cycle is the bus outrunning the port, a copy cycle is the tail a renamed destination has to be
+  // made complete with before it can retire. The second is proportional to the *register*, not to
+  // vl, so it is what a short vector pays and a full one does not.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned LDP_HEAD  = 0;
+  localparam int unsigned LDP_BEAT  = 1;
+  localparam int unsigned LDP_FILL  = 2;
+  localparam int unsigned LDP_ADDR  = 3;
+  localparam int unsigned LDP_COPY  = 4;
+  localparam int unsigned LDP_DENY  = 5;
+  localparam int unsigned LDP_WAIT  = 6;
+  localparam int unsigned LDP_QUIET = 7;
+  localparam int unsigned LDP_N     = 8;
+
+  int unsigned ld_phase [LDP_N];
+  int unsigned ld_ops;          // loads accepted by the unit
+  int unsigned ld_beats_seen;   // read beats that belonged to one
+  int unsigned ld_fill_words;   // fill words accepted
+  logic        ld_first_ar_q;   // this load has announced at least one address
+  int unsigned ld_sel;
+
+  logic ld_any_fill_en, ld_any_fill_gnt, ld_any_ld_fill, ld_any_cp, ld_any_cp_gnt;
+  logic ld_any_want_beat;
+  always_comb begin
+    ld_any_fill_en  = 1'b0;
+    ld_any_fill_gnt = 1'b0;
+    ld_any_ld_fill  = 1'b0;
+    ld_any_cp       = 1'b0;
+    ld_any_cp_gnt   = 1'b0;
+    ld_any_want_beat= 1'b0;
+    for (int unsigned l = 0; l < sxrv_pkg::SIM_LANES; l++) begin
+      ld_any_fill_en  = ld_any_fill_en  | i_vec.i_hblsu.fill_en_o[l];
+      ld_any_fill_gnt = ld_any_fill_gnt | (i_vec.i_hblsu.fill_en_o[l] &
+                                           i_vec.i_hblsu.fill_ready_i[l]);
+      // The transfer's own fill wins the port when both want it, which is the unit's own rule.
+      ld_any_ld_fill  = ld_any_ld_fill | (i_vec.i_hblsu.ld_fill_en[l] &
+                                          i_vec.i_hblsu.fill_ready_i[l]);
+      ld_any_cp       = ld_any_cp | i_vec.i_hblsu.cp_dr_en[l] | i_vec.i_hblsu.cp_fill_en[l];
+      ld_any_cp_gnt   = ld_any_cp_gnt | (i_vec.i_hblsu.cp_fill_en[l] &
+                                         !i_vec.i_hblsu.ld_fill_en[l] &
+                                         i_vec.i_hblsu.fill_ready_i[l]);
+      // Beats still to arrive for an open run, or a run that wants announcing.
+      ld_any_want_beat= ld_any_want_beat |
+                        (i_vec.i_hblsu.ld_run_vld[l] &
+                         (i_vec.i_hblsu.ld_rx_num[l] < i_vec.i_hblsu.ld_run_nb[l])) |
+                        (!i_vec.i_hblsu.ld_run_vld[l] & i_vec.i_hblsu.run_vld[l]);
+    end
+  end
+
+  always_comb begin
+    ld_sel = LDP_QUIET;
+    if (i_vec.i_hblsu.r_fire)                        ld_sel = LDP_BEAT;
+    else if (ld_any_ld_fill)                         ld_sel = LDP_FILL;
+    else if (ld_any_cp_gnt || ld_any_cp)             ld_sel = LDP_COPY;
+    else if (i_vec.i_hblsu.ar_fire)                  ld_sel = LDP_ADDR;
+    else if (ld_any_fill_en)                         ld_sel = LDP_DENY;
+    else if (ld_any_want_beat)                       ld_sel = LDP_WAIT;
+    // Highest priority of all: a load that has announced nothing is not waiting for the bus yet.
+    if (i_vec.i_hblsu.ld_active_q && !ld_first_ar_q) ld_sel = LDP_HEAD;
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      for (int unsigned p = 0; p < LDP_N; p++) ld_phase[p] <= 0;
+      ld_ops        <= 0;
+      ld_beats_seen <= 0;
+      ld_fill_words <= 0;
+      ld_first_ar_q <= 1'b0;
+    end else begin
+      if (i_vec.i_hblsu.ld_active_q) ld_phase[ld_sel] <= ld_phase[ld_sel] + 1;
+      // A load is counted where it is accepted, not where it is active: the occupancy bucket below
+      // is what a *cycle* count says about the head, and conflating the two hides how many loads
+      // the per-load average is over.
+      if (i_vec.i_hblsu.accept && (op_class(i_vec.i_hblsu.req_i.op) == CLS_MEM_LD))
+        ld_ops <= ld_ops + 1;
+      if (i_vec.i_hblsu.r_fire)     ld_beats_seen <= ld_beats_seen + 1;
+      if (ld_any_fill_gnt)          ld_fill_words <= ld_fill_words + 1;
+      if (!i_vec.i_hblsu.ld_active_q)          ld_first_ar_q <= 1'b0;
+      else if (i_vec.i_hblsu.ar_fire)          ld_first_ar_q <= 1'b1;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Where a store's cycles go
+  //
+  // Same treatment for the write side, and the buckets are chosen so that the two questions that
+  // keep coming up are answered by a number rather than an argument: whether the drain port feeds
+  // the write channel fast enough (`drain` against `starve`), and whether the bus refuses beats
+  // (`wstall`). A store's occupancy that is none of these is `quiet`.
+  //
+  //   aw       an address was accepted
+  //   wbeat    a write beat was accepted
+  //   drain    the register file granted a word to the drain port
+  //   bres     the write response arrived
+  //   starve   the write channel was on the bus, had nothing to send, and the drain is the reason
+  //   wstall   a beat was offered and the bus refused it
+  //   quiet    a store owns the unit and none of the above is true
+  // ---------------------------------------------------------------------------
+  localparam int unsigned STP_AW     = 0;
+  localparam int unsigned STP_WBEAT  = 1;
+  localparam int unsigned STP_DRAIN  = 2;
+  localparam int unsigned STP_BRES   = 3;
+  localparam int unsigned STP_STARVE = 4;
+  localparam int unsigned STP_WSTALL = 5;
+  localparam int unsigned STP_QUIET  = 6;
+  localparam int unsigned STP_N      = 7;
+
+  int unsigned st_phase [STP_N];
+  int unsigned st_ops;
+  int unsigned st_drain_words;
+  int unsigned st_sel;
+  logic        st_any_drain_gnt;
+  logic        st_w_empty;        // the write channel wants a beat and has none
+
+  always_comb begin
+    st_any_drain_gnt = 1'b0;
+    for (int unsigned l = 0; l < sxrv_pkg::SIM_LANES; l++)
+      st_any_drain_gnt = st_any_drain_gnt | (i_vec.i_hblsu.st_dr_en[l] &
+                                             i_vec.i_hblsu.drain_ready_i[l]);
+    // w_state 2 is W_DATA (see the unit's write-channel state machine): the write channel is
+    // allowed to drive a beat and the buffer for the lane it holds is empty.
+    st_w_empty = (i_vec.i_hblsu.w_state == 2'd2) &&
+                 (i_vec.i_hblsu.st_cnt[i_vec.i_hblsu.w_lane] == '0);
+  end
+
+  always_comb begin
+    st_sel = STP_QUIET;
+    if (i_vec.i_hblsu.aw_fire)                    st_sel = STP_AW;
+    else if (i_vec.i_hblsu.w_fire)                st_sel = STP_WBEAT;
+    else if (st_any_drain_gnt)                    st_sel = STP_DRAIN;
+    else if (i_vec.i_hblsu.b_fire)                st_sel = STP_BRES;
+    else if (i_vec.i_hblsu.axi_wvalid_o && !i_vec.i_hblsu.axi_wready_i) st_sel = STP_WSTALL;
+    else if (st_w_empty)                          st_sel = STP_STARVE;
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      for (int unsigned p = 0; p < STP_N; p++) st_phase[p] <= 0;
+      st_ops         <= 0;
+      st_drain_words <= 0;
+    end else begin
+      if (i_vec.i_hblsu.st_active_q) st_phase[st_sel] <= st_phase[st_sel] + 1;
+      if (i_vec.i_hblsu.accept && (op_class(i_vec.i_hblsu.req_i.op) == CLS_MEM_ST))
+        st_ops <= st_ops + 1;
+      if (st_any_drain_gnt) st_drain_words <= st_drain_words + 1;
+    end
+  end
+
+  // ---------------------------------------------------------------------------
   // Retire and issue trace
   //
   // A hang in an integrated core is not diagnosable from the outside unless the testbench can say
@@ -619,6 +786,25 @@ module tb_sxrv_soc;
           $display("[%0d] done fu=%0d idx=%0d xid=%0d fault=%0b data=%016h", cycles, f,
                    vec_done[f].idx, vec_done[f].xid, vec_done[f].fault, vec_done[f].data);
       end
+    end
+  end
+
+  // The load timeline, one operation, one line a cycle. The bucket partition says how many cycles
+  // each phase owns; this says in which order they happen, which is the difference between "the
+  // port is slow" and "the port is idle because the next burst has not been announced".
+  bit          ld_trace_en;
+  int unsigned ld_trace_ops;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      ld_trace_ops <= 0;
+    end else if (ld_trace_en && i_vec.i_hblsu.ld_active_q) begin
+      $display("[%0d] ld ar=%0d r=%0d runv=%b rx=%0d,%0d,%0d,%0d dr=%0d,%0d,%0d,%0d fill=%b",
+               cycles, i_vec.i_hblsu.ar_fire, i_vec.i_hblsu.r_fire, i_vec.i_hblsu.ld_run_vld,
+               i_vec.i_hblsu.ld_rx_num[0], i_vec.i_hblsu.ld_rx_num[1],
+               i_vec.i_hblsu.ld_rx_num[2], i_vec.i_hblsu.ld_rx_num[3],
+               i_vec.i_hblsu.ld_dr_num[0], i_vec.i_hblsu.ld_dr_num[1],
+               i_vec.i_hblsu.ld_dr_num[2], i_vec.i_hblsu.ld_dr_num[3],
+               ld_any_fill_gnt);
     end
   end
 
@@ -828,6 +1014,7 @@ module tb_sxrv_soc;
       data_hex = (kernel_name == "smoke") ? "verif/toolchain/golden/soc_smoke_data.hex" : "";
     void'($value$plusargs("max_cycles=%d", max_cycles));
     trace_en = $test$plusargs("trace");
+    ld_trace_en = $test$plusargs("ldtrace");
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual")) begin
       errors++;
       $display("  FAIL unknown kernel '%s' (smoke, stream, dual)", kernel_name);
@@ -951,6 +1138,22 @@ module tb_sxrv_soc;
              port_r_beats, port_w_beats, port_fill_cycles, port_drain_cycles,
              (port_r_beats != 0) ? port_fill_cycles / port_r_beats : 0,
              (port_r_beats != 0) ? ((port_fill_cycles * 100) / port_r_beats) % 100 : 0);
+    // The load's occupancy, charged to exactly one bucket per cycle. `ld_ops` is the number of loads
+    // the sum is over, and `beats` and `words` are how much work each bucket bought.
+    $display("load: ops=%0d occ=%0d beats=%0d fill_words=%0d per_op=%0d.%02d",
+             ld_ops, ld_occ_cyc, ld_beats_seen, ld_fill_words,
+             (ld_ops != 0) ? ld_occ_cyc / ld_ops : 0,
+             (ld_ops != 0) ? ((ld_occ_cyc * 100) / ld_ops) % 100 : 0);
+    $display("load: head=%0d beat=%0d fill=%0d addr=%0d copy=%0d denied=%0d wait=%0d quiet=%0d",
+             ld_phase[LDP_HEAD], ld_phase[LDP_BEAT], ld_phase[LDP_FILL], ld_phase[LDP_ADDR],
+             ld_phase[LDP_COPY], ld_phase[LDP_DENY], ld_phase[LDP_WAIT], ld_phase[LDP_QUIET]);
+    $display("store: ops=%0d occ=%0d drain_words=%0d per_op=%0d.%02d",
+             st_ops, st_occ_cyc, st_drain_words,
+             (st_ops != 0) ? st_occ_cyc / st_ops : 0,
+             (st_ops != 0) ? ((st_occ_cyc * 100) / st_ops) % 100 : 0);
+    $display("store: aw=%0d beat=%0d drain=%0d bres=%0d starve=%0d wstall=%0d quiet=%0d",
+             st_phase[STP_AW], st_phase[STP_WBEAT], st_phase[STP_DRAIN], st_phase[STP_BRES],
+             st_phase[STP_STARVE], st_phase[STP_WSTALL], st_phase[STP_QUIET]);
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_soc: %0d error(s)", errors);
     $display("PASS tb_sxrv_soc");
