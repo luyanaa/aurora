@@ -4699,6 +4699,20 @@ and the committed CSV keeps the default-geometry rows, so nothing in this reposi
 that was not measured. Recording a failed experiment as a failed experiment is the point of this
 paragraph: the alternative is a section that quotes an estimate as if it were a synthesis.
 
+There is a workaround, and it doubles as a scaling measurement. The same block at two lanes completes
+every time, because the beat arrays `opt_mem_priority` holds are half the size:
+
+| `sxrv_hblsu` | cells | FF | kGE |
+| --- | --- | --- | --- |
+| `LANES = 2` (`--param LANES=2`) | 47 770 | 8 725 | **97.2** |
+| `LANES = 4` (default) | 86 538 | 17 255 | 183.9 |
+
+That is 1.89x the area for twice the lanes, so the unit is very nearly linear in lane count with a small
+fixed cost - the useful thing to know before choosing a lane count for an area-constrained point, which
+is §15.48's sweep seen from the other side of the machine. The two-lane run is the one to quote when
+reproducibility matters; the four-lane run is the one that describes the machine this project runs, and
+it is a single sample.
+
 Two things this section does change, both small:
 
 - `--param` exists and is documented, so a parameter sweep of any block is one command rather than an
