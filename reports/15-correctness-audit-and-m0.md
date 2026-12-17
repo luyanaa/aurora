@@ -5672,3 +5672,58 @@ cycles - is between the *two sources*, which no operand gating can remove.
 
 Across the three kernels the session's two changes are 4 326 → 4 078 cycles (−5.7%), with `make check`
 at 1 115 checks and the register-file layout unchanged.
+
+### 15.70 There is no bank conflict left; the stair-step is chaining, and §15.69.4 was wrong
+
+§15.69.4 ended with a sentence that this section retracts: *"its remaining collision - lane 3's 116
+stall cycles - is between the two sources, which no operand gating can remove."* That was an
+inference from the lane's stall counter, and the counter cannot support it. This section splits the
+counter and finds that **every one of those cycles is the readiness frontier, none is a bank denial**.
+
+#### 15.70.1 The counter conflated two events
+
+`sxrv_lane`'s `perf_stall` counts `req & ~rd_gnt`. But `rd_en[P_VS1] = req[0] && src_ok[0]`, where
+`src_ok` is the *frontier's* answer for that operand: a read the frontier refuses is never presented
+to the register file, so `rd_gnt` is low for a reason that has nothing to do with banks. "The producer
+has not written this element yet" and "another port wants this bank" both show up as one number.
+
+Three counters now separate them, all read from the lane every cycle: `front` (`req & ~src_ok`),
+`bank` (`req & src_ok & ~rd_gnt`), and `drain` (cycles the drain engine owns all four ports).
+
+#### 15.70.2 The measurement
+
+| kernel | lane | busy | retire | stall (old) | **front** | **bank** | drain |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| stream | 0 | 288 | 256 | 8 | **8** | **0** | 0 |
+| stream | 3 | 396 | 256 | 116 | **116** | **0** | 0 |
+| pipe | 0 | 314 | 256 | 6 | **6** | **0** | 24 |
+| pipe | 3 | 393 | 256 | 89 | **89** | **0** | 24 |
+
+`bank` is zero in every lane of both kernels. §15.68's hash fold and §15.69's operand gating removed
+the conflicts so completely that the register file now never denies a datapath read. Every cycle the
+old counter called a stall is the frontier saying "element not written yet".
+
+#### 15.70.3 What those cycles are, and why removing them would be the regression
+
+They are chaining, doing its job. Two facts make that the only reading:
+
+- the loads fill each lane's slice **one lane per cycle** - a fill port is eight granules for *one*
+  lane - so a lane's data arrives later the higher its index, which is the direction of the
+  stair-step (8, 44, 80, 116) and of nothing else in the design;
+- the compute is dispatched as soon as its producers have *begun*, not when they have finished, so
+  the lane that gets its data last spends the most cycles waiting for it - and spends them inside an
+  operation that is otherwise finished.
+
+Those are cycles the *kernel* does not pay: the compute does 256 granule-cycles of work and occupies
+408, so 152 of its cycles are waiting - and that 152 is `front` 116 plus `wait` 4 plus `idle` 20 on
+the slowest lane, i.e. it is exactly the counts above - while the load's 304 cycles are running. The
+two overlap; serialising them - waiting for a whole producer before starting the consumer - would make
+the kernel longer, not shorter. So the item "remove the remaining stall" is closed as a non-item, and the honest
+statement is that the compute path now costs one cycle per element of real work with the overlap on
+top.
+
+What is left in `stream` (1 216 cycles) is therefore not the ALU: compute 408 (of which 248 is
+overlapped producer wait), load occupancy 304, store occupancy 188, and 20 idle cycles per lane. The
+next lever is the memory path again - but not the second load context, which §15.67 priced at 3.6%:
+it is the *store drain*, 188 cycles for 128 beats where the bus allows 128, and `pipe`'s 24
+drain-owned cycles are the one place a compute and a store genuinely contend for the lane's ports.

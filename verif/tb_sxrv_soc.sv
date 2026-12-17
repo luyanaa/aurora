@@ -415,6 +415,12 @@ module tb_sxrv_soc;
   //
   // The genvar is what makes the hierarchical reference legal: Verilator needs a constant index, and
   // an unrolled generate block supplies one per lane.
+  // Which port was denied, per lane. The lane's own stall counter says *that* an operand lost its
+  // bank grant, never which one - and "the two sources collide" and "the drain stole the bank" are
+  // different defects with different fixes. Four ports: vs1, vs2, the accumulator and the drain.
+  int unsigned lane_front [LANES];
+  int unsigned lane_bank  [LANES];
+  int unsigned lane_drn   [LANES];
   int unsigned lane_retire [LANES];
   int unsigned lane_stall  [LANES];
   int unsigned lane_wait   [LANES];
@@ -426,10 +432,33 @@ module tb_sxrv_soc;
       if (!rst_n) begin
         lane_retire[g] <= 0;
         lane_stall[g]  <= 0;
+        lane_front[g]  <= 0;
+        lane_bank[g]   <= 0;
+        lane_drn[g]    <= 0;
         lane_wait[g]   <= 0;
         lane_fpfull[g] <= 0;
         lane_idle[g]   <= 0;
       end else if (i_vec.i_vfu.gen_lane[g].i_lane.busy_o) begin
+        // Two different reasons a request does not turn into a grant, and the lane's own stall
+        // counter cannot tell them apart: the *frontier* refuses the read because the producer has
+        // not written that element yet (`req & ~src_ok`), or the bank arbitration denies it
+        // (`req & src_ok & ~rd_gnt`). The first is chaining working - a consumer running ahead of
+        // its producer - and the second is a conflict. Splitting them is what stops a bank fix being
+        // written for a chaining effect, which is exactly the mistake section 15.70 corrects.
+        if ((i_vec.i_vfu.gen_lane[g].i_lane.req[0] && !i_vec.i_vfu.gen_lane[g].i_lane.src_ok[0]) ||
+            (i_vec.i_vfu.gen_lane[g].i_lane.req[1] && !i_vec.i_vfu.gen_lane[g].i_lane.src_ok[1]) ||
+            (i_vec.i_vfu.gen_lane[g].i_lane.req[2] && !i_vec.i_vfu.gen_lane[g].i_lane.src_ok[2]))
+          lane_front[g] <= lane_front[g] + 1;
+        if ((i_vec.i_vfu.gen_lane[g].i_lane.req[0] && i_vec.i_vfu.gen_lane[g].i_lane.src_ok[0] &&
+             !i_vec.i_vfu.gen_lane[g].i_lane.rd_gnt[0]) ||
+            (i_vec.i_vfu.gen_lane[g].i_lane.req[1] && i_vec.i_vfu.gen_lane[g].i_lane.src_ok[1] &&
+             !i_vec.i_vfu.gen_lane[g].i_lane.rd_gnt[1]) ||
+            (i_vec.i_vfu.gen_lane[g].i_lane.req[2] && i_vec.i_vfu.gen_lane[g].i_lane.src_ok[2] &&
+             !i_vec.i_vfu.gen_lane[g].i_lane.rd_gnt[2]))
+          lane_bank[g] <= lane_bank[g] + 1;
+        // The drain engine takes all four ports for itself while it runs, which is a third reason.
+        if (i_vec.i_vfu.gen_lane[g].i_lane.rd_en[3])
+          lane_drn[g] <= lane_drn[g] + 1;
         if (i_vec.i_vfu.gen_lane[g].i_lane.element_done)
           lane_retire[g] <= lane_retire[g] + 1;
         else if (|(i_vec.i_vfu.gen_lane[g].i_lane.req &
@@ -1334,11 +1363,9 @@ module tb_sxrv_soc;
     for (int unsigned l = 0; l < LANES; l++) begin
       int unsigned busy_cyc;
       busy_cyc = lane_retire[l] + lane_stall[l] + lane_wait[l] + lane_fpfull[l] + lane_idle[l];
-      $display("lane%0d: busy=%0d retire=%0d stall=%0d wait=%0d fpfull=%0d idle=%0d%s",
+      $display("lane%0d: busy=%0d retire=%0d stall=%0d wait=%0d fpfull=%0d idle=%0d front=%0d bank=%0d drain=%0d",
                l, busy_cyc, lane_retire[l], lane_stall[l], lane_wait[l], lane_fpfull[l],
-               lane_idle[l], (busy_cyc != 0) ?
-               $sformatf(" (retire %0d%%, stall %0d%%)", (lane_retire[l] * 100) / busy_cyc,
-                         (lane_stall[l] * 100) / busy_cyc) : "");
+               lane_idle[l], lane_front[l], lane_bank[l], lane_drn[l]);
     end
     $display("hblsu: ready-load waits=%0d (behind a store %0d, behind a load %0d)",
              ld_wait_st_cyc + ld_wait_ld_cyc, ld_wait_st_cyc, ld_wait_ld_cyc);
