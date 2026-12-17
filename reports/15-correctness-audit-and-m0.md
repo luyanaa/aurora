@@ -4639,10 +4639,15 @@ budget rows and nothing else changed:
 
 | | model | with the two measurements |
 | --- | --- | --- |
-| `sxrv/lane_datapath_per_lane` (4 lanes) | 184 | 184 - 46 + 45.2 = 183.2 |
+| `sxrv/lane_datapath_per_lane` (4 lanes) | 184 | 184 - 4x46 + 4x45.212 = 180.8 |
 | `sxrv/hblsu` | 47 | 183.9 |
-| execution total | 1 188 | **1 324** |
-| P3's execution ceiling | 1 200 | **1 324, over by 124** |
+| execution total | 1 188 | **1 321.7** |
+| P3's execution ceiling | 1 200 | **1 321.7, over by 121.7** |
+
+`make area` now prints that second total beside the ledger's ("`measured rows 1321.7 (hblsu 47->183.9,
+lane_datapath_per_lane 46->45.2)`") without checking it, which is the distinction this section wants:
+the ledger is a budget, the measurement is evidence, and a gate that swapped one for the other would
+either move the ceiling silently or hide a regression silently.
 
 So the ceiling that milestone P3 names is met by the model and missed by the measurement, with three
 of the nine execution rows - the register file, the lane datapath's own logic, and both remaining

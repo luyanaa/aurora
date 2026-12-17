@@ -100,10 +100,38 @@ def main() -> int:
     integration = totals["sxrv_integration"]
     execution = totals["sxrv_execution"]
 
+    # A second total, with the rows that have actually been synthesised taken from the PPA results
+    # instead of the ledger (reports/15 sections 15.56-15.58). It is printed, not checked: the ledger
+    # is a budget and the measurement is evidence, and a gate that silently swaps one for the other
+    # would either move the ceiling or hide a regression depending on which way the wind blew. The
+    # comparison is by budget row name, so a measured block counts once and only where it exists.
+    ledger = {
+        row["block"].strip(): (float(row["kge"]), int(row.get("count") or 1))
+        for row in rows
+        if row["side"].strip() == "sxrv" and (row.get("class") or "integration").strip() == "execution"
+    }
+    measured = {}
+    results = ROOT / "ppa" / "results" / "asic_ppa.csv"
+    if results.exists():
+        for row in csv.DictReader(results.open()):
+            if (row.get("status") or "").strip() != "ok":
+                continue
+            for name in (row.get("budget_row") or "").split("+"):
+                name = name.strip().split("/")[-1]      # "sxrv/hblsu" -> "hblsu"
+                if name in ledger:
+                    measured[name] = max(measured.get(name, 0.0), float(row["kge"]))
+    exec_measured = execution
+    for name, kge_measured in measured.items():
+        _budget, count = ledger[name]
+        exec_measured += (kge_measured - _budget) * count
+
     print(f"{'group':22} {'kGE':>8}")
     print(f"{'cva6 delta':22} {totals['cva6']:8.1f}  (base {CVA6_BASE_KGE:.0f} -> {cva6_total:.0f})")
     print(f"{'sxrv integration':22} {integration:8.1f}  (budget {SX_BUDGET_KGE:.0f})")
     print(f"{'sxrv execution':22} {execution:8.1f}  ({lane_count} lanes, limit {EXEC_LIMIT_KGE:.0f})")
+    if measured:
+        covered = ", ".join(f"{n} {ledger[n][0]:.0f}->{v:.1f}" for n, v in sorted(measured.items()))
+        print(f"{'  measured rows':22} {exec_measured:8.1f}  ({covered})")
     print(f"{'sxrv total':22} {integration + execution:8.1f}")
     print()
 
