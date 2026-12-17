@@ -215,29 +215,71 @@ module sxrv_groupscore #(
     clear_pr  = PW'(pr_dst_i);
   end
 
-  // One allocation per cycle, in the order the events can arrive. A dispatch comes first: it is the
-  // event that *creates* a lifetime. A write that lands on element 0 of a register with no entry and
-  // no `started` bit is the same event observed where it happens - the module's third rule - and it
-  // is also the only way an entry can appear without a dispatch, which is why it can allocate too.
+  // Up to *two* allocations per cycle, in the order the events can arrive. Two, because the machine
+  // dispatches two operations in a cycle and the interesting pair is a computation and a load - two
+  // destinations that both need a fresh frontier. Serving one per cycle was a bandwidth limit dressed
+  // as a capacity question: the table has 24 entries, and with one allocator the second destination of
+  // a paired dispatch silently reuses whatever entry it already had and nothing stalls to say so.
+  //
+  // A dispatch comes first - it is the event that *creates* a lifetime - and the memory side's
+  // fill_start is the same event from the other port, so those two are served first and independently.
+  // A write that lands on element 0 of a register with no entry and no `started` bit is the third rule
+  // observed where it happens, and it uses whichever allocator is still free.
+  logic [PW-1:0] alloc_pr1;
+  logic          alloc_vld1;
+  logic [SW-1:0] alloc_idx1;
+  logic          alloc0_vld, alloc1_vld;
+  logic [PW-1:0] alloc0_pr, alloc1_pr;
+  logic [SW-1:0] alloc0_idx;
+
   always_comb begin
-    if (clear_vld && !(|start_hit))        begin alloc_vld = 1'b1; alloc_pr = PW'(pr_dst_i); end
-    else if (fill_start_i && !(|fill_hit)) begin alloc_vld = 1'b1; alloc_pr = PW'(fill_start_pr_i); end
-    else if (wr0_valid_i && (wr0_elem_i == '0) && !(|w0_hit) && !started_q[PW'(wr0_pr_i)])
-                                           begin alloc_vld = 1'b1; alloc_pr = PW'(wr0_pr_i); end
-    else if (wr1_valid_i[0] && (wr1_elem_i == '0) && !(|w1_hit) && !started_q[PW'(wr1_pr_i)])
-                                           begin alloc_vld = 1'b1; alloc_pr = PW'(wr1_pr_i); end
-    else                                   begin alloc_vld = 1'b0; alloc_pr = '0; end
+    alloc0_vld = 1'b0;
+    alloc0_pr  = '0;
+    alloc1_vld = 1'b0;
+    alloc1_pr  = '0;
+    if (clear_vld && !(|start_hit)) begin
+      alloc0_vld = 1'b1;
+      alloc0_pr  = PW'(pr_dst_i);
+      // the memory side's destination, if it is a different register
+      if (fill_start_i && !(|fill_hit) && (PW'(fill_start_pr_i) != PW'(pr_dst_i))) begin
+        alloc1_vld = 1'b1;
+        alloc1_pr  = PW'(fill_start_pr_i);
+      end
+    end else if (fill_start_i && !(|fill_hit)) begin
+      alloc0_vld = 1'b1;
+      alloc0_pr  = PW'(fill_start_pr_i);
+    end else if (wr0_valid_i && (wr0_elem_i == '0) && !(|w0_hit) && !started_q[PW'(wr0_pr_i)]) begin
+      alloc0_vld = 1'b1;
+      alloc0_pr  = PW'(wr0_pr_i);
+    end else if (wr1_valid_i[0] && (wr1_elem_i == '0) && !(|w1_hit) && !started_q[PW'(wr1_pr_i)]) begin
+      alloc0_vld = 1'b1;
+      alloc0_pr  = PW'(wr1_pr_i);
+    end
   end
 
-  // Lowest free entry. The loop runs downwards so the last assignment is the lowest index.
+  // Two lowest free entries, allocated independently: the first is the lowest index free in the table
+  // as it stands, the second the lowest free one that the first did not just take.
   always_comb begin
-    alloc_idx  = '0;
+    alloc0_idx = '0;
+    alloc_idx1 = '0;
     alloc_free = 1'b0;
     for (int unsigned s = SLOTS; s > 0; s--)
       if (!slot_vld_q[s-1]) begin
-        alloc_idx  = SW'(s-1);
+        alloc0_idx = SW'(s-1);
         alloc_free = 1'b1;
       end
+    alloc_vld1 = 1'b0;
+    for (int unsigned s = SLOTS; s > 0; s--)
+      if (!slot_vld_q[s-1] && (SW'(s-1) != alloc0_idx)) begin
+        alloc_idx1 = SW'(s-1);
+        alloc_vld1 = 1'b1;
+      end
+    // Keep the old names for the rest of the module: alloc_vld/alloc_idx are the first allocator.
+    alloc_vld  = alloc0_vld;
+    alloc_pr   = alloc0_pr;
+    alloc_idx  = alloc0_idx;
+    alloc_pr1  = alloc1_pr;
+    alloc_vld1 = alloc_vld1 && alloc1_vld;
   end
 
   // ---------------------------------------------------------------------------
@@ -275,13 +317,15 @@ module sxrv_groupscore #(
         logic [PW-1:0] this_pr;
         logic [CW-1:0] base, nxt;
 
-        alloc_this = alloc_vld && (alloc_idx == SW'(s));
+        alloc_this = (alloc_vld && (alloc_idx == SW'(s))) ||
+                     (alloc_vld1 && (alloc_idx1 == SW'(s)));
         // A dispatch to a register that still has an entry restarts that entry's walk rather than
         // allocating a second one: one entry per register is an invariant of the table.
         reset_this = (clear_vld && start_hit[s]) || (fill_start_i && fill_hit[s]);
         free_this  = finish_i && writes_vreg_i && fin_hit[s];
 
-        this_pr = alloc_this ? alloc_pr : slot_tag_q[s];
+        this_pr = alloc_this ? ((alloc_vld && (alloc_idx == SW'(s))) ? alloc_pr : alloc_pr1)
+                             : slot_tag_q[s];
         base    = (alloc_this || reset_this) ? '0 : slot_cnt_q[s];
         nxt     = step(base, wr0_valid_i, PW'(wr0_pr_i), wr0_elem_i, this_pr);
         for (int unsigned g = 0; g < FILL_GRANS; g++)
@@ -319,7 +363,7 @@ module sxrv_groupscore #(
   // only: the synthesis front-end rejects `$fatal` in this shape, and the flow passes SXRV_SYNTH.
 `ifndef SXRV_SYNTH
   always_ff @(posedge clk_i) begin
-    if (rst_ni && alloc_vld && !alloc_free)
+    if (rst_ni && ((alloc_vld && !alloc_free) || (alloc_vld1 && !alloc_free)))
       $fatal(1, "sxrv_groupscore: %0d entries busy, a producer was dispatched for register %0d",
              SLOTS, alloc_pr);
   end
