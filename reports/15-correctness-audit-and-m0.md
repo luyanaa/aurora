@@ -4836,3 +4836,83 @@ Two things this session learned about the flow itself, worth carrying: `--param 
 these one command, and a synthesis that looks dead may only be slow - §15.58 declared the shallow-buffer
 run failed and §15.59's correction had to retract it. Check for a result before writing that there is
 none.
+
+### 15.61 The write-beat buffer was two defects in one parameter
+
+§15.60's first item read: *make `ST_FIFO = 8` legal by moving the assemble gate one cycle later, so a
+shallower write beat buffer cannot wrap onto the slot the W channel reads.* The item's premise was wrong
+in a way that turned out to be worth more than the item, so the record goes first.
+
+**A lane burst is four beats, not sixteen.** `BEATS = ELEMS_PER_LANE / EPB = 32 / 8 = 4` at the shipped
+geometry, so "shallower than a burst" means 2 or 3, and 8 - the number §15.58 and §15.59 experimented
+with, and the number commit `d7074ec` reported as **105.6 kGE / 9 031 FF** - is *deeper* than a burst.
+Measured now, same geometry, same flow, that depth is **261.8 kGE and 25 455 flip-flops**. The earlier
+figure cannot be a depth-8 beat buffer for a unit whose depth-4 buffer is 17 255 FF: more depth is more
+state, and less state was reported for more depth. That number is left in the record as unexplained
+rather than re-derived into something it was not; the sweep below replaces it, and §15.60's prize line
+("78.3 kGE, 8 224 FF") is superseded by the measured range in the table.
+
+**Two defects, and the second one bit me, not the first.** Attempt one ran depth 8 and deadlocked on the
+very first store: zero W beats, `st_dr_en` low with an empty queue. The cause was not the wrap. The
+admission gate cast the depth into the counter's width - `CNT_W'(ST_FIFO)` is `3'(8) = 0` when the count
+is three bits wide - so `(0 + 0) < 0` refused every beat. Then the invariant written to hold the fix
+(`st_cnt <= ST_FIFO`) carried the same cast and fired at depth 8 on a queue of *one* beat. Both
+comparisons are now written in `int`, and the RTL says why.
+
+The wrap itself is the other defect: a beat addressed in cycle N-1 is pushed at the end of cycle N, so a
+lane's occupancy is `st_cnt` plus the beat in flight, and the write pointer is the first free slot only
+while that sum is below the depth. The old gate tested `st_cnt` alone, which allows `ST_FIFO + 1`. At the
+shipped depth of 4 that was a latent corruption nobody's test reached; at 2 it is immediate.
+
+**The fix, in three lines and one check.**
+
+```systemverilog
+st_dr_en[l] = st_active_q && st_go_q && (st_iss_beat[l] < op_beats[l]) &&
+              ((int'(st_cnt[l]) + int'(st_cap_vld[l])) < int'(ST_FIFO)) &&
+              drain_win_ready_i[l];
+```
+
+plus a live invariant per lane, `st_cnt <= ST_FIFO`, which prints the count and the depth it exceeded.
+
+**Injection, because a check that has never fired is a check nobody has tested.** With the old gate put
+back into a copy of the source (in `build/`, not the repository), depth 2 dies on the *existing*
+check `store beat assembly overwrote a queued beat on lane 0` and depth 4 passes all 203 checks. So the
+old code was correct only because the buffer happened to be exactly one burst deep - the RTL comment that
+turned that into a requirement was describing the bug - and the two new lines are what make the depth a
+parameter instead of a coincidence.
+
+**The sweep** (sky130, `--param ST_FIFO=N`, the §15.57 flow, cells/flip-flops from `stat -liberty`):
+
+| depth | cells | FF | kGE | store `vl=128`, latency 4 |
+| --- | --- | --- | --- | --- |
+| 2 | 69 834 | 13 151 | **144.9** | 60 cycles |
+| 4 (default) | 86 724 | 17 255 | **183.7** | 56 cycles |
+| 8 | 116 596 | 25 455 | **261.8** | 56 cycles |
+
+The arithmetic closes: a beat of depth is `LANES x EPB x ELEM_BITS = 4 x 8 x 64 = 2 048` bits, and the
+measured differences are 4 104 FF for two beats and 8 200 FF for four - the same buffer plus eight
+control flops - at a flat **19.5 kGE per beat of depth**. At the shipped depth the buffer is 8 192 of the
+unit's 17 255 flip-flops, 47% of them, and about 39 of its 183.7 kGE.
+
+**What the numbers say, and what this commit therefore does not do.** Halving the buffer takes 21% of the
+memory unit's area and costs four cycles on a sixteen-beat store; doubling it buys nothing at all, because
+the W channel serves one lane's burst at a time and the buffer is not the constraint. On this evidence
+depth 2 is the better operating point and depth 8 is pointless. The default is nevertheless left at 4 in
+this commit: with a single memory context the channel feeds one lane per burst, and item 3 of §15.60 adds
+a second context in which two lanes stream at once - the slack requirement changes there, so the depth is
+chosen with that number in hand rather than before it. The measurement is the input to that choice, and
+the choice is now dated to item 3.
+
+**Verification.** The testbench's depth is a parameter (`-GST_FIFO`), and the same directed sequence now
+runs at three depths: **203 checks each, 0 errors**, with the depth printed in the summary line so the
+three runs cannot be confused for one. `make check` runs all three, because a geometry parameter that is
+only ever exercised at its default is a parameter with no regression; the two extra builds cost about
+sixteen minutes on this box, which is most of the increase in `make check`'s wall time.
+
+The rest of the regression holds the numbers §15.60 asked for: `make check` **1 086 checks, 0 errors**
+(680 plus the 406 of the two added runs), `soc-stream` **1 340**, `soc-dual` **1 940**, `soc-pipe`
+**1 046** cycles - all three exactly where they were, with `drain_cycles = 32` for the store phases, so
+neither the wrap fix nor the extra admission cycle costs the kernels anything. `make area` prints the
+measured execution side at **1 321.5 kGE** against the modelled 1 188 and P3's 1 200 ceiling (it was
+1 321.7 with the previous depth-4 measurement; the row is re-measured in this commit, 183.7 rather than
+183.9), and `make ppa-check` passes 24 rows over 3 PDKs and 2 toolchains with no failures.

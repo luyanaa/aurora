@@ -26,7 +26,11 @@
 // One HBLSU + memory model + lane VRF, and the directed sequence for it.
 // ---------------------------------------------------------------------------
 module tb_hblsu_env #(
-    parameter int unsigned LATENCY = 4
+    parameter int unsigned LATENCY = 4,
+    // Depth of the unit's write-side beat buffer, in beats. The default is one lane burst, which is
+    // what the unit shipped with; a second run of this same testbench at half a burst exercises the
+    // wrapping case, and the unit has to be byte-exact at both (reports/15 section 15.61).
+    parameter int unsigned ST_FIFO = sxrv_pkg::ELEMS_PER_LANE / (512 / 64)
 ) (
     input logic clk_i,
     input logic rst_ni
@@ -207,7 +211,8 @@ module tb_hblsu_env #(
       .VRF_REGS   (VREGS),
       .AXI_DATA_W (AXI_DATA_W),
       .AXI_ID_W   (AXI_ID_W),
-      .OUTSTANDING(8)
+      .OUTSTANDING(8),
+      .ST_FIFO    (ST_FIFO)
   ) i_dut (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
@@ -751,6 +756,22 @@ module tb_hblsu_env #(
       $display("  STUCK cp_vld=%b wrhalf0=%b fill_en=%b fill_rdy=%b opn=%0d,%0d,%0d,%0d",
                i_dut.cp_vld, i_dut.wr_half[0], i_dut.fill_en_o, i_dut.fill_ready_i,
                i_dut.op_n_q[0], i_dut.op_n_q[1], i_dut.op_n_q[2], i_dut.op_n_q[3]);
+      // Store-side state, printed with the load-side one because a store that never writes is
+      // usually a load-side unit that never let go: this line says which term of the drain
+      // admission is false rather than which unit is busy.
+      $display("  STUCK st: go=%0d cnt=%0d,%0d,%0d,%0d cap=%b iss=%0d,%0d,%0d,%0d rdnum=%0d,%0d,%0d,%0d",
+               i_dut.st_go_q, i_dut.st_cnt[0], i_dut.st_cnt[1], i_dut.st_cnt[2], i_dut.st_cnt[3],
+               i_dut.st_cap_vld, i_dut.st_iss_beat[0], i_dut.st_iss_beat[1],
+               i_dut.st_iss_beat[2], i_dut.st_iss_beat[3],
+               i_dut.st_rd_num[0], i_dut.st_rd_num[1], i_dut.st_rd_num[2], i_dut.st_rd_num[3]);
+      $display("  STUCK st: dren=%b ptr=%0d/%0d,%0d/%0d,%0d/%0d,%0d/%0d awdone=%b bdone=%b wstate=%0d wlane=%0d dvalid=%b",
+               i_dut.st_dr_en, i_dut.st_wr_ptr[0], i_dut.st_rd_ptr[0], i_dut.st_wr_ptr[1],
+               i_dut.st_rd_ptr[1], i_dut.st_wr_ptr[2], i_dut.st_rd_ptr[2], i_dut.st_wr_ptr[3],
+               i_dut.st_rd_ptr[3], i_dut.st_aw_done, i_dut.st_b_done, i_dut.w_state,
+               i_dut.w_lane, drain_valid);
+      $display("  STUCK st: drain_en=%b dpvalid=%b beff=%0d,%0d,%0d,%0d",
+               drain_en, drain_valid, i_dut.op_beats[0], i_dut.op_beats[1],
+               i_dut.op_beats[2], i_dut.op_beats[3]);
     end
   endtask
 
@@ -1902,7 +1923,13 @@ endmodule
 // ---------------------------------------------------------------------------
 // Testbench top: three latencies, one shared reset, one summary line.
 // ---------------------------------------------------------------------------
-module tb_sxrv_hblsu;
+module tb_sxrv_hblsu #(
+    // Overridden on the command line (-GST_FIFO=8) to run the identical directed sequence against a
+    // write-side buffer half a lane burst deep. The depth is a parameter and not a second testbench
+    // because the case that has to hold - a buffer that wraps before the operation ends - is the
+    // same case the default geometry runs, only reachable.
+    parameter int unsigned ST_FIFO = sxrv_pkg::ELEMS_PER_LANE / (512 / 64)
+);
 
   logic clk   = 1'b0;
   logic rst_n = 1'b0;
@@ -1915,9 +1942,9 @@ module tb_sxrv_hblsu;
   // only in the testbench makes the tool report a timescale mismatch per RTL module.
   always #5 clk = ~clk;
 
-  tb_hblsu_env #(.LATENCY(4))   i_env4   (.clk_i(clk), .rst_ni(rst_n));
-  tb_hblsu_env #(.LATENCY(28))  i_env28  (.clk_i(clk), .rst_ni(rst_n));
-  tb_hblsu_env #(.LATENCY(110)) i_env110 (.clk_i(clk), .rst_ni(rst_n));
+  tb_hblsu_env #(.LATENCY(4),   .ST_FIFO(ST_FIFO)) i_env4   (.clk_i(clk), .rst_ni(rst_n));
+  tb_hblsu_env #(.LATENCY(28),  .ST_FIFO(ST_FIFO)) i_env28  (.clk_i(clk), .rst_ni(rst_n));
+  tb_hblsu_env #(.LATENCY(110), .ST_FIFO(ST_FIFO)) i_env110 (.clk_i(clk), .rst_ni(rst_n));
 
 
   // ---------------------------------------------------------------------------
@@ -2161,7 +2188,9 @@ module tb_sxrv_hblsu;
 
     checks = checks + i_env4.checks + i_env28.checks + i_env110.checks;
     errors = errors + i_env4.errors + i_env28.errors + i_env110.errors;
-    $display("checks=%0d errors=%0d", checks, errors);
+    // The depth is printed with the counts: the same number of checks has to pass at both depths for
+    // the two runs to mean anything together.
+    $display("checks=%0d errors=%0d st_fifo=%0d", checks, errors, ST_FIFO);
     if (errors != 0) $fatal(1, "HBLSU verification failed");
     $finish;
   end

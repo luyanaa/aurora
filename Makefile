@@ -111,6 +111,19 @@ sim:
 	  -o sim_hblsu $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_hblsu.sv
 	./$(BUILD)/obj_hblsu/sim_hblsu
+	# The same directed sequence at two other write-buffer depths, and the check count has to match
+	# the run above at all three. Depth 2 is the case the unit used to forbid: half a lane burst, so
+	# the buffer wraps before the operation ends. Depth 8 is past a lane burst, which is legal and
+	# which the first attempt at this parameter got wrong by folding the depth into the count width
+	# (reports/15 section 15.61).
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu --Mdir $(BUILD)/obj_hblsu_d2 \
+	  -o sim_hblsu_d2 -GST_FIFO=2 $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
+	  verif/tb_sxrv_hblsu.sv
+	./$(BUILD)/obj_hblsu_d2/sim_hblsu_d2
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu --Mdir $(BUILD)/obj_hblsu_d8 \
+	  -o sim_hblsu_d8 -GST_FIFO=8 $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
+	  verif/tb_sxrv_hblsu.sv
+	./$(BUILD)/obj_hblsu_d8/sim_hblsu_d8
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_holsu --Mdir $(BUILD)/obj_holsu \
 	  -o sim_holsu $(PKG) rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_holsu.sv

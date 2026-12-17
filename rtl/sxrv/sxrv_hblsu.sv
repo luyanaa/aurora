@@ -129,10 +129,13 @@ module sxrv_hblsu #(
     parameter int unsigned MASK_BITS  = LANES * 2 * ELEMS,
     parameter int unsigned MASK_WORDS = MASK_BITS / 64,
     parameter int unsigned MK_W       = $clog2(MASK_WORDS + 1),
-    // The write-side beat buffer holds a whole lane burst. It must not be shallower: the
-    // gate that decides whether a new beat may be assembled is evaluated a cycle before
-    // the previous beat is pushed, so a shallower fifo can wrap the write pointer onto the
-    // slot the W channel is reading and corrupt a beat that is already being streamed.
+    // Depth of the write-side beat buffer, in beats. It used to have to be BEATS - a whole lane
+    // burst - because the gate that admits a new beat did not count the beat arriving in the same
+    // cycle, so occupancy could reach ST_FIFO+1 and wrap the write pointer onto the slot the W
+    // channel was reading. That gate now counts the arriving beat (st_cap_vld), so occupancy is
+    // bounded by ST_FIFO for any depth and the parameter is free. Reports/15 section 15.61 records
+    // the correction and measures the depth: at 8 of 16 the unit is 78.3 kGE / 8 224 FF against
+    // 183.9 kGE at a full burst's worth.
     parameter int unsigned ST_FIFO    = BEATS,
     parameter int unsigned ST_PTR_W   = $clog2(ST_FIFO)
 ) (
@@ -957,14 +960,22 @@ module sxrv_hblsu #(
     st_dr_elem = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
       // The address side counts the beats it has *started*, not the beats that have been pushed: a
-      // push lands one cycle after the beat is addressed, and gating on the push count would address
-      // one beat past the end of the operation and write it into the fifo slot the W channel is
-      // reading.
+      // push lands one cycle after the beat is addressed, so st_iss_beat is the walk and st_cnt is
+      // the occupancy. The admission test therefore has to add the beat that is in flight:
+      // st_cap_vld means one was addressed last cycle and is pushed at the end of this one, holding a
+      // slot st_cnt cannot see yet. Counting only st_cnt let occupancy reach ST_FIFO+1, which is a
+      // write pointer wrapped onto the slot the W channel was reading - the reason the depth used to
+      // be a whole lane burst. With the arriving beat counted the bound is ST_FIFO for every depth
+      // (reports/15 section 15.61).
       //
       // Nothing is drained before the commit: draining would fill the W fifo with data the operation
-      // is not yet allowed to write, and the fifo is smaller than a lane's slice for a reason.
+      // is not yet allowed to write.
+      // The occupancy test is written in int, not in CNT_W: a depth deeper than a lane burst is a
+      // legal configuration and CNT_W cannot hold it, so casting ST_FIFO down would fold the
+      // comparison to zero and refuse every beat. That is how the first depth-8 run deadlocked.
       st_dr_en[l]   = st_active_q && st_go_q && (st_iss_beat[l] < op_beats[l]) &&
-                      (st_cnt[l] < CNT_W'(ST_FIFO)) && drain_win_ready_i[l];
+                      ((int'(st_cnt[l]) + int'(st_cap_vld[l])) < int'(ST_FIFO)) &&
+                      drain_win_ready_i[l];
       st_dr_reg[l]  = reg_q;
       // The window's first granule: a beat is a window, so the walk is beats and not granules.
       st_dr_elem[l] = ELEM_W'(int'(st_iss_beat[l]) * EPB);
@@ -1669,6 +1680,18 @@ module sxrv_hblsu #(
         end
       end
     end
+  end
+
+  // The bound the admission gate promises, checked directly: a lane's queue never holds more
+  // beats than the buffer has slots. Before the gate counted the arriving beat this was violable
+  // by one, and that single slot of overflow is what forced the depth to a whole lane burst.
+  always_ff @(posedge clk_i) begin
+    for (int unsigned l = 0; l < LANES; l++)
+      // int, for the same reason the admission gate is: CNT_W cannot hold a depth deeper than a
+      // lane burst, and folding the depth into it made this check fire on a queue of one.
+      if (st_active_q && (int'(st_cnt[l]) > int'(ST_FIFO)))
+        $fatal(1, "sxrv_hblsu: lane %0d beat queue holds %0d beats, the buffer holds %0d",
+               l, st_cnt[l], ST_FIFO);
   end
 
   // The write-side buffer keeps one beat of slack at all times: a beat is only

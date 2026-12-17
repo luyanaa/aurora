@@ -1,6 +1,6 @@
 block,pdk,clock_mhz,cells,dff_cells,area_um2,nand2_um2,ge,kge,tool,budget_row,caveat,status
 sxrv_groupscore,sky130,200.0,53636,448,169709.0,3.7536,45212,45.2,host,sxrv/lane_datapath_per_lane,"the frontier alone, which is part of the lane-datapath row it is compared with, so the ratio is a lower bound",ok
-sxrv_hblsu,sky130,200.0,86538,17255,690105.6,3.7536,183852,183.9,host,sxrv/hblsu,"exact scope: one unit-stride memory unit, without the AXI interconnect it is behind or the second master the machine plans",ok
+sxrv_hblsu,sky130,200.0,86724,17255,689699.0,3.7536,183743,183.7,host,sxrv/hblsu,"exact scope: one unit-stride memory unit, without the AXI interconnect it is behind or the second master the machine plans",ok
 sxrv_l2tlb,gf180,149.3,47456,5268,935934.5,10.976,85271,85.3,docker,sxrv/shared_l2tlb,exact scope,ok
 sxrv_l2tlb,ihp-sg13g2,303.0,52074,5268,558459.1,7.2576,76948,76.9,docker,sxrv/shared_l2tlb,exact scope,ok
 sxrv_l2tlb,sky130,200.0,57820,5268,308288.2,3.7536,82131,82.1,docker,sxrv/shared_l2tlb,exact scope,ok

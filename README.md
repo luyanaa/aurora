@@ -13,7 +13,7 @@ exists: a calibrated design argument, the quantitative model behind it — vendo
 and the generated report tables — and a verified hardware scaffold for the issue boundary:
 rename, 16-entry queue, two-port dispatch, sequencer, shared TLB, store-buffer gate and
 frontend hooks, a unit-stride memory path whose masking is exact at the granule, all lint-clean and
-passing 680 checks under Verilator - twenty-six of which pin the element-readiness
+passing 1 086 checks under Verilator - twenty-six of which pin the element-readiness
 frontier that makes chaining possible (including the two that say a word-wide fill of one granule and
 of two are different questions), twenty-seven of which probe the mask register's layout bit by bit, seventeen of which compare a toolchain-built RVV program against Spike's own output element for
 element, six of which exercise the register file at three element widths, and two of which measure two
@@ -131,9 +131,10 @@ red line, SX-RV 552 kGE integration + 1 188 kGE execution at four lanes, the int
 figure measured rather than guessed since report 15 §15.48, and the execution figure still a
 model - except its element-readiness frontier, which the PPA flow now synthesises at 45.2 kGE
 against a 46 kGE whole-lane-datapath row: 0.98, i.e. the tracking logic costs as much as the
-datapath it is budgeted inside, and the unit-stride memory unit at 183.9 kGE against a 47 kGE row
-- 3.91, 71% of it flip-flops - which puts the measured execution side at 1 321.7 kGE against P3's
-1 200 kGE ceiling, §15.57) and confirms that
+datapath it is budgeted inside, and the unit-stride memory unit at 183.7 kGE against a 47 kGE row
+- 3.91, 71% of it flip-flops, with a depth sweep of that unit's write-beat buffer costing it at
+19.5 kGE per beat - which puts the measured execution side at 1 321.5 kGE against P3's
+1 200 kGE ceiling, §15.57 and §15.61) and confirms that
 all six CVA6 integration anchors still exist exactly once and that all four overlay patches
 still apply to the pinned commit. `make sim-fpu` repeats the FP macro-cell, lane and core
 testbenches against the correctly rounded cvfpu FMA, and `make sim-shim` compiles the shim with
