@@ -146,13 +146,19 @@ module sxrv_memctx (
   assign grant_names_incoming = st_commit_valid_i && (st_commit_idx_i == up_req_i.idx) &&
                                 (st_commit_xid_i == up_req_i.xid);
 
+  // One arbitration, one handshake. The forward of a parked store and the admission of a load both
+  // want the engine this cycle, and there is one engine, so the arbitration is resolved once and
+  // `up_ready_o` is derived from the *result* rather than in parallel with it. Written any other way
+  // the two questions answer independently and the module lies: with `fwd` and `accept_load` both high
+  // the upstream is told the load was taken while the engine is handed the parked store, so the load is
+  // dispatched by the queue and never executed - the defect this form removes. `load_blocked` is part
+  // of the same arbitration for the same reason: a load refused for overlap must not appear on the
+  // downstream valid either.
   logic accept_park, accept_load;
   always_comb begin
-    accept_park = up_valid_i && up_is_store && !park_vld_q && grant_names_incoming;
-    // A load goes straight through when the engine can take it and its bytes are not covered by the
-    // parked store.
-    accept_load = up_valid_i && !up_is_store && dn_ready_i && !bus_busy_i;
-    up_ready_o  = (accept_park || accept_load) && !load_blocked;
+    accept_park = up_valid_i && up_is_store && !park_vld_q && grant_names_incoming && !load_blocked;
+    accept_load = up_valid_i && !up_is_store && !load_blocked && !fwd && dn_ready_i && !bus_busy_i;
+    up_ready_o  = accept_park || accept_load;
     overlap_block_o = up_valid_i && load_blocked;
   end
 

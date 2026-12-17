@@ -5169,3 +5169,37 @@ refused store that is not retried explains 10 of 17 without any memory involveme
 
 `sxrv_memctx.sv` is kept, uninstantiated, with both admission rules in its history. Item 3 stays open and
 its cost is now three measurements rather than an argument.
+
+#### 15.64.3 The deadlock was the handshake: one arbitration, one handshake, and pipe runs again
+
+The review of §15.64.2 named a defect that could be read straight out of the module, ahead of any port
+filter theory: `fwd` and `accept_load` were computed independently and then combined, so a cycle with a
+parked store being forwarded *and* a load arriving asserted `up_ready_o` for the load while handing the
+engine the store. The queue marked the load dispatched; the load was never executed; nothing completed and
+the queue stopped. That is exactly the `dispatches=10 accepts=17` signature §15.64.2 could not attribute.
+
+Fixed by resolving the arbitration once and deriving the handshake from its result - `accept_load` now
+carries `!fwd`, and `!load_blocked` sits inside both branches instead of outside the `||` - so the
+upstream is only ever told "taken" about the request the downstream is actually fed. Measured on the
+wired-in tree:
+
+| kernel | baseline | park v2 (independent handshake) | park v3 (one arbitration) |
+| --- | --- | --- | --- |
+| `stream` | 1 340 | 1 344 | **1 344** |
+| `dual` | 1 940 | 1 948 | **1 948** |
+| `pipe` | 1 046 | 400 714 timeout | **1 049**, `rc=0` |
+
+So the diagnosis was right and the port filter was a red herring: with one arbitration the pipe kernel
+completes, byte-exact, zero faults, and the module's ordering rules - park only the head store, admit a
+load only when its bytes are outside the parked one - hold for the whole kernel.
+
+And `dual` is still **0**. The park removes a deadlock the park itself had introduced; it buys no pairing,
+which is what §15.60 item 3 hoped for and what the 0.2-0.3% store-wait measurement should have predicted.
+It also costs 4, 8 and 3 cycles on the three kernels - the park's latency - for that nothing.
+
+So the integration is reverted a third time, now for a reason that is a measurement rather than a bug:
+the mechanism is correct, costs three cycles, and buys no dispatch pairing in the workloads this machine
+has. `sxrv_memctx.sv` keeps the corrected arbitration and stays uninstantiated. The verdict the same
+review reached - a **second load context** rather than a store park - is now the item with evidence
+behind it: the 244 load-blocked cycles in `stream` are loads waiting for loads, not loads waiting for
+cuts, and two loads in flight is the shape that matches the kernels.
