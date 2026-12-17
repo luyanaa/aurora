@@ -174,7 +174,11 @@ module sxrv_viq #(
       cand[i] = ent[i].valid && !dispatched[i] && !completed[i] && (age[i] < count);
       // Fences never dispatch to a unit; they complete in the retire path. An instruction that is
       // already known to be illegal does the same, for the same reason: there is nothing to dispatch.
-      if (ent[i].is_fence) cand[i] = 1'b0;
+      // A vsetvl is ineligible for the same reason but is *not* a fence: it has no unit, and it is
+      // not a barrier. Its configuration is already in the CSR file's speculative copy by the time
+      // the next instruction is pushed, so the entry behind it reads the vl it establishes, and
+      // reports/15 section 15.73 measured the barrier at 38% of `stream`.
+      if (ent[i].is_fence || ent[i].is_vsetvl) cand[i] = 1'b0;
       if (ent[i].fault_imm) cand[i] = 1'b0;
       // Barrier: younger entries wait for the oldest live fence. Ages are unique within
       // the window [head, head+count), so this compares exactly - no wrap, no window
@@ -443,8 +447,10 @@ module sxrv_viq #(
         // occupancy. push_idx is head + count, so the error also mis-addresses the slot.
       end
 
-      // Fence completion: the oldest entry, a fence, with every older entry retired.
-      if (ent[head].valid && ent[head].is_fence && !completed[head]) completed[head] <= 1'b1;
+      // Fence completion: the oldest entry, a fence, with every older entry retired. A vsetvl
+      // completes the same way - it has no unit to report it - but it sets no barrier.
+      if (ent[head].valid && (ent[head].is_fence || ent[head].is_vsetvl) && !completed[head])
+        completed[head] <= 1'b1;
       if (ent[head].valid && ent[head].fault_imm && !completed[head]) completed[head] <= 1'b1;
 
       // Accept

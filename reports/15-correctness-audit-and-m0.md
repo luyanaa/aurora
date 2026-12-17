@@ -6000,3 +6000,81 @@ partition charges the cycle to `denied` because that is checked first. The secon
 `denied` is almost entirely the final drain - 248 of 309 cycles spent in `j self` while the last
 store's 128 beats leave - so its 30% "denied" share is not contention and cannot be compared with
 `stream`'s 12%. The comparison that is valid is the one §15.72.3 made: kernel minus 259, minus tail.
+
+### 15.74 The barrier was not the critical path: the loop's own `beqz` is
+
+§15.73 measured 463 cycles of `stream` with the scalar core parked on the loop's `vsetvli`, priced
+the fix at 400-500 cycles, and §15.73.2 attributed `pipe`'s 14% advantage to the barrier it avoids.
+This section implements the fix, measures it, and gets **zero**. The measurement is the valuable part:
+the barrier was never on the critical path, and §15.73.2 was wrong about why `pipe` is faster.
+
+#### 15.74.1 The change
+
+Three edits, all of them the ones §15.73.3 said were required:
+
+1. `sxrv_sequencer.sv`: `entry_in.is_fence = (dec.op == OP_FENCE_V)`, so a `vsetvl` no longer marks
+   itself a fence. The comment that justified the old line - "until the vector CSR file exists" - no
+   longer applies: the file splits `vl`/`vtype` into a speculative copy that advances at accept and an
+   architectural copy that advances at retirement, and a `vsetvl` carries the value it commits in its
+   own entry. A `vsetvl` issued under `vill` also gets its own exemption from the illegal-instruction
+   check, because it is the instruction that *clears* `vill` and it is no longer covered by the fence
+   exemption.
+2. `sxrv_viq.sv`: a `vsetvl` stays ineligible for dispatch (`is_fence || is_vsetvl`), since it has no
+   unit, and completes at the head like a fence - but it sets no barrier.
+3. Nothing else. `fence.v` still sets one, and the store-at-head rule, the RAW checks and the `dma.wait`
+   gate are untouched.
+
+#### 15.74.2 The measurement: unchanged, down to the cycle
+
+| kernel | before | after | `accepts` before | after |
+| --- | --- | --- | --- | --- |
+| stream | 1 216 | **1 216** | 20 | 20 |
+| dual | 1 816 | **1 816** | 28 | 28 |
+| pipe | 1 046 | **1 046** | 17 | 17 |
+
+The bucket tables are identical too: `dependent` 620 with 463 on the `vsetvli` and 150 on the trap
+loop, `denied` 148 with the same rows. The unit suite passes - `make check` is **1 115 checks, 0
+errors**, `make sim` included - so the change is correct and free, and it buys nothing.
+
+#### 15.74.3 Why, and the correction to §15.73.2
+
+`accepts` is the number that explains it. Twenty acceptances on `stream` is exactly four strips of five
+`vsetvl`/`vle64`/`vle64`/`vfadd`/`vse64` instructions: with the barrier gone the core still never
+pushed the next strip's loads into the queue while the current strip was in flight. It could not, and
+the reason is two instructions into the loop:
+
+```
+8000005c:  vsetvli t5, t4, e64, m1, ta, ma
+80000060:  beqz    t5, fail_vset
+```
+
+The strip-mine's guard reads `t5`, the register the `vsetvli` writes, and CVA6 issues in order: the
+branch cannot issue before the `vsetvli`, and the `vsetvli`'s result is produced by the sequencer when
+the instruction *retires*, which is in order, which is after the previous strip's four vector
+operations. The dependency the core waits on is a **scalar** one, from the configuration
+instruction's own result to the branch that checks it, and no change to the VIQ's barrier touches it.
+The barrier was a second, redundant obstacle behind the real one.
+
+So §15.73.2's explanation of `pipe` is replaced: `pipe` is 170 cycles faster because hoisting the
+`vsetvli` out of the loop removes the barrier *and* the per-iteration `beqz t5` - the scalar dependency
+disappears with the instruction - not because it avoids a barrier. The barrier's own price, measured
+directly, is now known to be zero.
+
+#### 15.74.4 What the next experiment has to be, and what it risks
+
+The fix that follows is the one this section isolates: a `vsetvli` should produce its **scalar result
+at accept**, not at retirement. The value is already computed combinationally there
+(`vset_vl_next`), the CSR state is already split, and CV-X-IF has separate result and commit channels,
+so the branch behind it could issue immediately. What makes it a change and not a wire is the kill
+path: a value written through `x_result` is speculative, a younger instruction's fault can still flush
+the `vsetvli` that produced it, and the architectural register file then holds a value no instruction
+committed. CVA6 tracks in-flight writes for its own instructions and not for a result the coprocessor
+returned; so the experiment needs either a repair action on kill (write the old value back, which
+requires the old value to be kept) or a proof that a `vsetvli` whose result has been issued cannot be
+killed. Stating it here rather than trying it in passing is deliberate: it is the first change in this
+report that would put a speculative value into a *scalar* architectural register, and the mechanism
+that undoes it does not exist yet.
+
+The barrier change itself is kept: it is correct, it is free, `make check` covers it, and it removes a
+rule whose justification has expired. It is recorded as neutral rather than as an improvement, because
+that is what was measured.

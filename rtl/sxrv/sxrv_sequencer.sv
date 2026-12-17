@@ -399,19 +399,29 @@ module sxrv_sequencer #(
     // load that owns the tail of its destination was still in flight, and the merge then
     // read a register that had not been written yet. vta is bit 6 of vtype (vma is 7).
     entry_in.reads_vd     = sxrv_pkg::sxrv_reads_vd(issue_instr_i, vtype_src[6], dec, vtype_src[7]);
-    // vsetvl retires here too: it has no unit to dispatch to, and until the vector CSR file
-    // exists the only honest behaviour is to accept it, retire it in order and leave vl/vtype
-    // alone. That lets a standard RVV binary run up to the point where it truly needs a CSR,
-    // instead of dying at the first vsetvli with an illegal instruction.
-    entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V) || (dec.op == sxrv_pkg::OP_VSETVL);
+    // vsetvl is *not* a fence. It has no unit to dispatch to - the VIQ keeps it ineligible for
+    // that reason alone - and when this line was written the vector CSR file did not exist, so
+    // the only honest behaviour was to accept the instruction, retire it in order and leave
+    // vl/vtype alone. Marking it a fence also made it the queue's barrier, and reports/15
+    // section 15.73 measured what that costs: nothing younger may dispatch while it waits, so a
+    // strip-mined loop cannot start its next strip until its predecessor has drained - 463 of
+    // `stream`'s 620 dependent cycles and 38% of the kernel, for a barrier the CSR file does
+    // not need. What the file does instead is split the state: `vl`/`vtype` advance at accept, so
+    // the instruction behind a pending vsetvl already reads the configuration it establishes,
+    // and the value a vsetvl commits travels in its own entry, so two in flight are ordered by
+    // retirement and a kill restores the committed copy. `fence.v` stays a fence: it is the only
+    // instruction that orders anything.
+    entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V);
     entry_in.is_vsetvl    = (dec.op == sxrv_pkg::OP_VSETVL);
     entry_in.is_dmawait   = (dec.op == sxrv_pkg::OP_DMA_WAIT);
     // vill: a vector instruction issued under a configuration this datapath rejected is an illegal
     // instruction, and RVV says so at execution rather than at configuration. Only vsetvl can clear
     // vill, and a fence or a dma.wait touches no vector state, so those three are exempt. The check
     // reads the *same* vtype the instruction was issued with, which is the one in the entry.
+    // vsetvl needs its own exemption now that it is no longer a fence: a vsetvli issued under a
+    // vill configuration is the instruction that clears it, not one that faults.
     entry_in.fault_imm    = sxrv_pkg::sxrv_vtype_vill(vtype_src) && dec.valid &&
-                            !entry_in.is_fence && !entry_in.is_dmawait;
+                            !entry_in.is_fence && !entry_in.is_vsetvl && !entry_in.is_dmawait;
     entry_in.dma_tag      = dec.dma_tag;
     entry_in.rs1          = issue_rs1_i;
     entry_in.rs2          = issue_rs2_i;
