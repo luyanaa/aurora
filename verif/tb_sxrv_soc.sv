@@ -421,6 +421,11 @@ module tb_sxrv_soc;
       end
     end
   end
+  // +disptrace: one line per dispatch and per completion, in order. What the two-port question
+  // needs is the *interleaving*, and the summary counters cannot show it: "no pair fired" is the
+  // same sentence for two very different causes, an entry that was never eligible on the second
+  // port and an entry that was eligible while that port's unit was busy.
+  bit disptrace_en;
   int unsigned disp_cycle [256];   // dispatch timestamp, by queue index
   int unsigned cls_of_idx [256];   // operation class, by queue index
 
@@ -504,6 +509,32 @@ module tb_sxrv_soc;
         cls_done[c] <= cls_done[c] + d_done[c];
         cls_cyc[c]  <= cls_cyc[c]  + d_cyc[c];
         cls_wait[c] <= cls_wait[c] + d_wait[c];
+      end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // +disptrace: the dispatch interleaving, one line per event
+  //
+  // A summary counter can say "no pair fired" and nothing else, which is the same sentence for two
+  // very different causes: an entry that was never eligible on the second port, and an entry that
+  // was eligible while that port's unit was busy. The trace reads the queue's own candidate arrays
+  // so the two are told apart rather than guessed at.
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (rst_n && disptrace_en) begin
+      for (int unsigned p = 0; p < sxrv_pkg::DISP_PORTS; p++) begin
+        if (vec_disp_fire[p])
+          $display("[%0d] disp p%0d idx=%0d op=%0d fu=%0d", cycles, p, vec_disp_req[p].idx,
+                   vec_disp_req[p].op, vec_disp_req[p].fu);
+        else if (vec_disp_valid[p] && !vec_disp_ready[p])
+          $display("[%0d] disp p%0d idx=%0d refused: unit busy", cycles, p, vec_disp_req[p].idx);
+      end
+      if (vec_disp_fire[0] && !vec_disp_valid[1]) begin
+        for (int unsigned i = 0; i < sxrv_pkg::VIQ_DEPTH; i++)
+          if (i_core.i_sxrv_cvxif_shim.i_seq.i_viq.cand[i] && !i_core.i_sxrv_cvxif_shim.i_seq.i_viq.cand1[i])
+            $display("           eligible but filtered off port 1: idx=%0d op=%0d fu=%0d", i,
+                     i_core.i_sxrv_cvxif_shim.i_seq.i_viq.ent[i].op, i_core.i_sxrv_cvxif_shim.i_seq.i_viq.ent[i].fu);
       end
     end
   end
@@ -1107,10 +1138,12 @@ module tb_sxrv_soc;
       data_hex = (kernel_name == "smoke") ? "verif/toolchain/golden/soc_smoke_data.hex" : "";
     void'($value$plusargs("max_cycles=%d", max_cycles));
     trace_en = $test$plusargs("trace");
+    disptrace_en = $test$plusargs("disptrace");
     ld_trace_en = $test$plusargs("ldtrace");
-    if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual")) begin
+    if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&
+        (kernel_name != "pipe")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual)", kernel_name);
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe)", kernel_name);
     end
 
     // Reset, preload, then release. Both images go in while the core is held in reset, so that no
@@ -1119,7 +1152,8 @@ module tb_sxrv_soc;
     repeat (8) @(negedge clk);
     preload(prog_hex, PROG_BASE);
     if (data_hex.len() != 0) preload(data_hex, DATA_ADDR);
-    if ((kernel_name == "stream") || (kernel_name == "dual")) fill_stream_inputs();
+    if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe"))
+      fill_stream_inputs();
     repeat (4) @(negedge clk);
     rst_n = 1'b1;
 
@@ -1132,6 +1166,19 @@ module tb_sxrv_soc;
       // one thing soc_stream cannot show - a ready compute and a ready store in the same cycle,
       // which is the overlap the second dispatch port exists for.
       run_stream_kernel(1'b1);
+    end else if (kernel_name == "pipe") begin
+      // The same arithmetic as `stream` with the schedule the second dispatch port is for: the
+      // store of a strip is issued after the next strip's loads, so that when it becomes the oldest
+      // entry and dispatches, the next strip's computation is already eligible on the other port.
+      // The result array is the same C = A + B, so the same checks apply; what changes is the
+      // overlap, and that is what the dispatch counters report (report 15 section 15.55).
+      run_stream_kernel(1'b0);
+      // No check on the pairing. It does not fire on this kernel, section 15.55 shows from the
+      // dispatch trace why it cannot with one memory context and one vector ALU, and a check that
+      // asserts the absence of a feature is one that has to be deleted the day the feature arrives.
+      $display("");
+      $display("pipe: paired dispatches=%0d, accepts=%0d, dispatches=%0d (see section 15.55)",
+               dual_seen, vec_perf_accept, disp_events);
     end else begin
 
     // Wait for the vector result array. The counter, not the clock, bounds the run: a Verilator

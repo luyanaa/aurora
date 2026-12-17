@@ -4378,3 +4378,113 @@ Reproduce with `make soc-sim`, `make soc-stream` and `make soc-dual`; each print
 prologue and the body on three lines after the memory unit's counters, and per-store intervals under
 them. `make soc-stale-check` refuses a run against a binary older than the sources, which is the reason
 this section's numbers can be trusted to come from the RTL it describes.
+
+### 15.55 A pipelined kernel: 128 cycles a strip, and why the second port still does not fire
+
+#### 15.55.1 The schedule, and what it is worth
+
+§15.54 left two numbers on the table: a strip of `soc_stream.S` costs 197 to 259 cycles of which
+133 are computation, and `dual` counts zero paired dispatches. Both are statements about the *order*
+the loop issues its operations in, so both are reachable from software, and `soc_pipe.S` is that
+software:
+
+```
+strip n:   C[n] = A[n] + B[n]          the computation
+           load A[n+1], load B[n+1]    younger than the computation, older than its store
+           store C[n]                  older than the next strip's loads
+```
+
+Same arithmetic, same four 256-element strips, same arrays, same checks - so the comparison is a
+comparison of schedules and nothing else.
+
+| kernel | cycles | elements / cycle | a strip | compute latency | body idle (§15.54) |
+| --- | --- | --- | --- | --- | --- |
+| `stream` | 1 340 | 0.76 | 197-259 | 133.0 | 3 of 731 |
+| `pipe` | **1 046** | **0.98** | **128 / 128 / 71** | **101.8** | 0 of 103 |
+
+That is 22% off the kernel and a strip that is 35% shorter, and the reason is not a faster unit: the
+loads are 38 cycles and the store 47 in both kernels, unchanged. What changed is that the loads of
+strip *n*+1 now run during the computation of strip *n* instead of after it, so the memory unit and
+the lanes work at the same time instead of taking turns.
+
+The computation's own latency also falls, from 133 to 101.8 for the same 256 elements, and this
+section does not fully separate the two candidates for that. One is chaining: in `stream` the
+computation is dispatched one cycle after its own second load and spends part of its life waiting for
+element groups of the registers it is reading to be filled, while in `pipe` it reads registers filled
+a strip earlier and never chases a fill. The other is port contention on the register file, where the
+fill of the *next* strip's registers in `pipe` targets registers the computation is not reading. What
+the counters do say is that neither is the unit being busy: the computation's own `blocked` count is
+0 in `stream` and 27 in `pipe`, so in both kernels the ALU was free when the operation was eligible -
+27 cycles of `pipe` is the ALU finishing the previous strip's computation, not the pattern §15.55.2
+is about. Separating the two would take per-lane stall counters, which this machine does not have
+yet, and the number is not quoted anywhere else.
+
+The steady-state period is 128 cycles per 256-element strip, i.e. **two elements per cycle** on four
+lanes, and the end-to-end 0.98 is that period diluted by the same 409-cycle cold prologue §15.54
+measured (512 cycles of window for a program that finishes issuing at ~455 and drains to 1 046).
+
+So the machine's remaining serialization was worth 22% and the report should not have needed a
+correctness review to find it: a strip is a schedule, and the compiler owns the schedule.
+
+#### 15.55.2 The second dispatch port still does not fire, and now we know why
+
+`pipe` was also written to make the pairing happen: when the store of strip *n* finally becomes the
+oldest entry and dispatches, the computation of strip *n*+1 is already eligible and sits on the other
+unit. The count is **zero**. A `+disptrace` option was added to the SoC testbench to say why, printing
+one line per dispatch, per refusal and per candidate the port filter removed, and the answer is a
+skew of one or two cycles:
+
+```
+[448] disp p0 idx=3 op=1 fu=0        the computation dispatches, ALU free
+[448] disp p1 idx=4 refused: unit busy    a load was *selected* for port 1 and its unit was not free
+[449] disp p0 idx=4 refused: unit busy    the load is now port 0's pick, still refused
+[449] disp p1 idx=6 refused: unit busy    and the next computation is port 1's pick, refused too
+```
+
+Read at 448: the second port made a legal selection - a different unit, a different operation, no
+register conflict - and the memory unit was still absorbing the load dispatched one cycle earlier. Read
+at 449: the two refusals swap, the ALU is now busy and the memory unit still is. The two units' busy
+windows tile the timeline end to end, so an operation for one of them comes ready exactly when the
+other is occupied. `dual` shows the same shape with twice the work between the boundaries - load,
+load, compute, compute, store, store, one dispatch per unit per turn - which is what
+"one memory context and one vector ALU, both continuously fed" looks like from the queue.
+
+The statements that follow are the useful ones:
+
+- The second port pays only when a unit is *idle* while an operation for it is *ready*. These kernels
+  never produce that, because each unit is fed continuously and the operations are not
+  interchangeable: a load cannot use the ALU, a computation cannot use the memory unit.
+- The configurations that would change it are the ones the roadmap already names: a second memory
+  context (store buffer, or the two LSUs no longer mutually excluded), or a vector unit split into
+  independently schedulable ALU, FMA, permute and reduction units. Either turns "one unit per
+  operation class" into "more units than classes", which is the only way two ready operations can
+  find two free units in the same cycle.
+- Until then, `dual = 0` is not a defect: it is a measurement of how narrow this machine's unit set
+  is. §15.44.3 said more than that - "the second dispatch port therefore cannot fire in a loop of this
+  shape, and no amount of kernel rearrangement will change that: the pairing it needs is forbidden by
+  the ordering, not by the scheduling". The first half is right for `soc_stream.S` and the second half
+  is wrong: `soc_pipe.S` is exactly such a rearrangement, and at cycle 448 the queue offered a load
+  and a computation on the two ports in the same cycle - the ordering did not forbid it, and the
+  selection was legal. What stopped it was the memory unit still absorbing the load dispatched one
+  cycle earlier. §15.46 had already measured the count staying at zero when the memory rule was
+  removed; this is the mechanism that number was missing.
+
+The testbench therefore prints the count and asserts nothing about it. A check that requires pairing
+would have to be deleted the day the store buffer lands, which is the day the count should become
+non-zero; what is worth guarding is the *data*, and the four arrays are checked element by element.
+
+#### 15.55.3 What is measured and what is not
+
+- Four kernels, one binary: `make soc-sim` 21 checks, `make soc-stream` 7, `make soc-dual` 8,
+  `make soc-pipe` 7, all green; `pipe` runs 1 046 cycles against `stream`'s 1 340 for byte-identical
+  output.
+- The pipelined kernel is *not* a new benchmark of the architecture: it is the same four-strip
+  microkernel twice, and the prologue is most of its total. What it establishes is the size of the
+  schedule's contribution and the shape of the limit that remains - the memory unit at 38 + 38 + 47 =
+  123 cycles and the ALU at 101.8 per strip, against a period of 128.
+- The 22% is a property of this kernel shape, not a general claim. A kernel with no cross-strip
+  independence (a reduction, a recurrence) cannot be scheduled this way at all, and the SX extensions
+  in the milestone list are exactly those.
+
+Reproduce with `make soc-pipe`; add `+disptrace` for the interleaving, and `+ldtrace` for the memory
+unit's own cycle buckets. `make check` 680 checks, 0 errors.

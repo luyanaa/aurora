@@ -58,7 +58,8 @@ LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
-        tc-encodings spike-golden soc-build soc-stream soc-dual soc-prog-stream soc-prog-dual soc-stale-check \
+        tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
+        soc-prog-pipe soc-stale-check \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -254,9 +255,12 @@ tc-encodings:
 #               soc/sxrv_c64a6 into its config/target/, where ${TARGET_CFG} looks for it
 #   soc-elab    lint-only elaboration of the whole SoC: the patched core, the vector backend,
 #               the two-master memory and verif/tb_sxrv_soc.sv, all in one compile
-#   soc-build   build the simulation binary (both kernels share it)
+#   soc-build   build the simulation binary (every kernel shares it)
 #   soc-sim     run the twelve-instruction smoke program
-#   soc-stream  run the loop kernel: 16 strips of 64 binary64 elements, C = A + B
+#   soc-stream  run the loop kernel: four strips of 256 binary64 elements at VLMAX, C = A + B
+#   soc-dual    the same with a second output stream, C = A + B and D = A - B
+#   soc-pipe    the same arithmetic, software-pipelined: a strip's store is issued after the next
+#               strip's loads, so the memory unit and the lanes overlap (reports/15 section 15.55)
 #
 # None of these are part of `check`: the CVA6 sources are a submodule plus a prepared tree, so a
 # machine without them must still be able to run the unit suite.
@@ -303,6 +307,9 @@ soc-prog-stream:
 soc-prog-dual:
 	@./scripts/build_soc_prog.sh soc_dual
 
+soc-prog-pipe:
+	@./scripts/build_soc_prog.sh soc_pipe
+
 # The build and the run are separate targets because the same binary runs both kernels: one
 # instruction stream of twelve instructions, and one loop of sixteen strips. Rebuilding between
 # them would cost five minutes per run and, worse, would hide which of the two changed.
@@ -345,6 +352,13 @@ soc-stream: soc-target soc-stale-check
 # kernel puts a ready compute and a ready store in reach of the two ports at once.
 soc-dual: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_dual.hex +kernel=dual
+
+# The same arithmetic as `stream`, scheduled so that a strip's store is issued after the next
+# strip's loads: when that store finally becomes the oldest entry and dispatches, the next
+# computation is already eligible on the second port. Same arrays, same checks; what it adds is the
+# measurement the two-port dispatch exists for (reports/15 section 15.55).
+soc-pipe: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_pipe.hex +kernel=pipe
 
 # The reference result of verif/toolchain/rvv_triad.S, produced by Spike. Not part of `check`:
 # it needs the RISC-V GNU toolchain and a Spike binary, and the upstream build is a fifteen-minute
