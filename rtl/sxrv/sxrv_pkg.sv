@@ -196,6 +196,13 @@ package sxrv_pkg;
     return VRF_REG_BITS / bits;
   endfunction
   parameter int unsigned VIQ_DEPTH   = `SXRV_CFG_VIQ_DEPTH;   // chaining/issue window
+  // Size of each lane's live-set readiness table. Derived, not a second knob: a register needs an
+  // entry only while a producer is writing it, and at most one producer per queue entry can be
+  // live, so the queue's depth is the exact bound. It used to be a literal 24 next to a VIQ depth
+  // of 16, which is safe but only by hand - a design point with VIQ 32 and the same literal would
+  // have stopped tracking producers silently. Two extra entries cover a slot that is freed and
+  // reallocated in the same cycle, once per allocate port.
+  parameter int unsigned GRP_LIVE_SLOTS = VIQ_DEPTH + 2 * DISP_PORTS;
   parameter int unsigned DISP_PORTS  = `SXRV_CFG_DISP_PORTS;  // vector issue ports (1i-2p)
   parameter int unsigned SCALAR_ISSUE_WIDTH = `SXRV_CFG_SCALAR_ISSUE_WIDTH;  // CVA6 stays 1
   parameter int unsigned ARCH_VREGS  = `SXRV_CFG_ARCH_VREGS;

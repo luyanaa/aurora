@@ -385,7 +385,11 @@ module sxrv_lane #(
       .ELEMS   (ELEMS),
       .PR_BITS (sxrv_pkg::PR_BITS),
       .FILL_GRANS (FILL_GRANS),
-      .NQ      (5)
+      .NQ      (5),
+      // The live set is sized from the queue, so a design point cannot pick a VIQ depth its
+      // readiness table cannot track.
+      .NSLOT   (sxrv_pkg::GRP_LIVE_SLOTS),
+      .PRODUCERS_MAX (sxrv_pkg::VIQ_DEPTH)
   ) i_grp (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),

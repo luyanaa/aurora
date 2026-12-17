@@ -55,10 +55,21 @@ module sxrv_soc_axi_port #(
     parameter int unsigned ADDR_W = 64,
     parameter logic [63:0] BASE   = 64'h0000_0000_8000_0000,
     parameter int unsigned WORDS  = 1 << 21,
-    parameter int unsigned PORT    = 0
+    parameter int unsigned PORT    = 0,
+    // How many reads the port will hold at once, and how long the first beat of each takes. One
+    // slot with no latency is the model every kernel number before reports/15 section 15.75 was
+    // measured against, so the defaults keep those numbers reproducible; the two knobs exist so a
+    // latency and memory-level-parallelism sweep is a run-time choice rather than a rebuild.
+    parameter int unsigned RD_SLOTS = 1
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
+    // Cycles from an accepted AR to its first beat, and how many reads may be in flight. The load
+    // side of the die this models is not a zero-latency SRAM, which is the whole reason the sweep
+    // exists. `osd_i` is the run-time depth, so one build can measure every point of the sweep;
+    // RD_SLOTS is the most it can ever be.
+    input  logic [15:0]             lat_i,
+    input  logic [4:0]              osd_i,
     // ------------------------------------------------------------------ AXI4 slave
     input  logic [ID_W-1:0]         ar_id,
     input  logic [ADDR_W-1:0]       ar_addr,
@@ -120,51 +131,127 @@ module sxrv_soc_axi_port #(
 
   // ---------------------------------------------------------------------------
   // Read engine
+  //
+  // A table of slots rather than one transaction. Each accepted AR takes a free slot and counts
+  // `lat_i` down; a slot whose count is zero is asking for its turn on the R channel, and one beat
+  // per cycle is returned from the table in round-robin order. That is what makes the sweep in
+  // reports/15 section 15.75 meaningful: with one slot the unit's own outstanding-burst credit
+  // cannot be expressed and every burst costs latency plus beats, while with several slots the
+  // question "does the memory unit hide the latency" becomes a measurement.
+  //
+  // The beats of one burst stay in order; the array window the beat comes from is presented
+  // combinationally on `rd_win_o`, which the parent turns into the beat's words.
   // ---------------------------------------------------------------------------
-  logic              rd_busy;
-  logic [ID_W-1:0]   rd_id_q;
-  logic [ADDR_W-1:0] rd_addr_q;
-  logic [7:0]        rd_len_q;
-  logic [2:0]        rd_size_q;
-  logic [7:0]        rd_beat_q;
-  logic [1:0]        rd_resp_q;
+  localparam int unsigned SLOT_W = (RD_SLOTS <= 1) ? 1 : $clog2(RD_SLOTS);
 
-  assign ar_ready  = !rd_busy;
-  assign r_valid   = rd_busy;
-  assign r_data    = rd_win_data_i;
-  assign r_id      = rd_id_q;
-  assign r_resp    = rd_resp_q;
-  assign r_last    = rd_busy && (rd_beat_q == rd_len_q);
-  assign rd_win_o  = window(rd_addr_q);
+  logic              sl_vld  [RD_SLOTS];
+  logic [ID_W-1:0]   sl_id   [RD_SLOTS];
+  logic [ADDR_W-1:0] sl_addr [RD_SLOTS];
+  logic [7:0]        sl_len  [RD_SLOTS];
+  logic [2:0]        sl_size [RD_SLOTS];
+  logic [7:0]        sl_beat [RD_SLOTS];
+  logic [1:0]        sl_resp [RD_SLOTS];
+  logic [15:0]       sl_wait [RD_SLOTS];
+
+  logic [SLOT_W-1:0] rr_q;         // where the round-robin search starts
+  logic [SLOT_W-1:0] pick;
+  logic              pick_vld;
+  logic              ar_fire;
+  logic              rd_fire;      // a beat was taken this cycle
+
+  assign ar_fire  = ar_valid && ar_ready;
+  assign rd_fire  = r_valid && r_ready;
+
+  // A free slot, if any. A port with one slot is the old behaviour exactly: `ar_ready` while idle.
+  always_comb begin
+    ar_ready = 1'b0;
+    for (int unsigned i = 0; i < RD_SLOTS; i++)
+      if (!sl_vld[i] && (i < int'(osd_i))) ar_ready = 1'b1;
+  end
+
+  // The slot to return a beat from: every live slot whose latency has expired, first one at or
+  // after the round-robin pointer, then wrapping. One beat per cycle, so the port never offers
+  // more than the bus can carry.
+  always_comb begin
+    pick      = '0;
+    pick_vld  = 1'b0;
+    for (int unsigned k = 0; k < RD_SLOTS; k++) begin
+      int unsigned idx;
+      idx = (int'(rr_q) + k) % RD_SLOTS;
+      if (!pick_vld && sl_vld[idx] && (sl_wait[idx] == 16'd0)) begin
+        pick     = SLOT_W'(idx);
+        pick_vld = 1'b1;
+      end
+    end
+    // With one slot the search has one candidate and the loop above already finds it; this keeps
+    // the single-slot case readable next to the general one.
+    if (RD_SLOTS == 1) begin
+      pick     = '0;
+      pick_vld = sl_vld[0] && (sl_wait[0] == 16'd0);
+    end
+  end
+
+  assign r_valid = pick_vld;
+  assign r_id    = sl_id[pick];
+  assign r_resp  = sl_resp[pick];
+  assign r_last  = pick_vld && (sl_beat[pick] == sl_len[pick]);
+  assign r_data  = rd_win_data_i;
+  assign rd_win_o = window(sl_addr[pick]);
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      rd_busy   <= 1'b0;
-      rd_id_q   <= '0;
-      rd_addr_q <= '0;
-      rd_len_q  <= '0;
-      rd_size_q <= '0;
-      rd_beat_q <= '0;
-      rd_resp_q <= 2'b00;
-    end else if (!rd_busy) begin
-      if (ar_valid && ar_ready) begin
-        rd_busy   <= 1'b1;
-        rd_id_q   <= ar_id;
-        rd_addr_q <= ar_addr;
-        rd_len_q  <= ar_len;
-        rd_size_q <= ar_size;
-        rd_beat_q <= 8'd0;
-        rd_resp_q <= (in_range(ar_addr) && ar_burst == 2'b01) ? 2'b00 : 2'b10;
+      rr_q <= '0;
+      for (int unsigned i = 0; i < RD_SLOTS; i++) begin
+        sl_vld[i]  <= 1'b0;
+        sl_id[i]   <= '0;
+        sl_addr[i] <= '0;
+        sl_len[i]  <= '0;
+        sl_size[i] <= '0;
+        sl_beat[i] <= '0;
+        sl_resp[i] <= 2'b00;
+        sl_wait[i] <= '0;
       end
-    end else if (r_valid && r_ready) begin
-      if (rd_beat_q == rd_len_q) begin
-        rd_busy <= 1'b0;
-      end else begin
-        rd_beat_q <= rd_beat_q + 8'd1;
-        // INCR: the next beat's window. Advancing by the bus width when the burst is a full-width
-        // one is the same thing, and doing it from the transfer size keeps a narrow burst inside
-        // one window instead of walking off the end of it.
-        rd_addr_q <= window(rd_addr_q) + (ADDR_W'(1) << rd_size_q);
+    end else begin
+      // The countdown, first, so that a slot accepted this cycle is not also counted down this
+      // cycle: a zero-latency port has its beat in the cycle after the handshake, which is what the
+      // single-transaction model did and what every earlier measurement assumed.
+      for (int unsigned i = 0; i < RD_SLOTS; i++)
+        if (sl_vld[i] && (sl_wait[i] != 16'd0)) sl_wait[i] <= sl_wait[i] - 16'd1;
+
+      // Accept: exactly one slot, the first free one inside the run-time depth. Filling every free
+      // slot with the same transaction is what the first version did, and it made one AR look like
+      // eight bursts of the same address: the client took four beats, saw no last, and hung.
+      if (ar_fire) begin
+        int unsigned slot;
+        logic        found;
+        slot  = RD_SLOTS;
+        found = 1'b0;
+        for (int unsigned i = 0; i < RD_SLOTS; i++)
+          if (!found && !sl_vld[i] && (i < int'(osd_i))) begin
+            slot  = i;
+            found = 1'b1;
+          end
+        if (found) begin
+          sl_vld[slot]  <= 1'b1;
+          sl_id[slot]   <= ar_id;
+          sl_addr[slot] <= ar_addr;
+          sl_len[slot]  <= ar_len;
+          sl_size[slot] <= ar_size;
+          sl_beat[slot] <= 8'd0;
+          sl_resp[slot] <= (in_range(ar_addr) && ar_burst == 2'b01) ? 2'b00 : 2'b10;
+          sl_wait[slot] <= lat_i;
+        end
+      end
+
+      // Beats: the picked slot advances by its transfer size, and the last one frees the slot.
+      if (rd_fire) begin
+        rr_q <= pick + SLOT_W'(1);
+        if (sl_beat[pick] == sl_len[pick]) begin
+          sl_vld[pick] <= 1'b0;
+        end else begin
+          sl_beat[pick] <= sl_beat[pick] + 8'd1;
+          sl_addr[pick] <= window(sl_addr[pick]) + (ADDR_W'(1) << sl_size[pick]);
+        end
       end
     end
   end
@@ -331,10 +418,17 @@ module sxrv_soc_mem #(
     parameter int unsigned P1_ID_W   = 4,
     parameter int unsigned ADDR_W    = 64,
     parameter logic [63:0] BASE      = 64'h0000_0000_8000_0000,
-    parameter int unsigned WORDS     = 1 << 21
+    parameter int unsigned WORDS     = 1 << 21,
+    // Read slots per port. One is the zero-latency model every kernel number before reports/15
+    // section 15.75 was measured with; the sweep builds the same design with more.
+    parameter int unsigned P0_RD_SLOTS = 1,
+    parameter int unsigned P1_RD_SLOTS = 1
 ) (
     input  logic                   clk_i,
     input  logic                   rst_ni,
+    // Cycles from an accepted AR to its first beat, and the read depth, on both ports.
+    input  logic [15:0]            lat_i,
+    input  logic [4:0]             osd_i,
     // ------------------------------------------------------------------ port 0: scalar core
     input  logic [P0_ID_W-1:0]     p0_ar_id,
     input  logic [ADDR_W-1:0]      p0_ar_addr,
@@ -441,9 +535,9 @@ module sxrv_soc_mem #(
 
   sxrv_soc_axi_port #(
       .DATA_W(P0_DATA_W), .ID_W(P0_ID_W), .ADDR_W(ADDR_W),
-      .BASE(BASE), .WORDS(WORDS), .PORT(0)
+      .BASE(BASE), .WORDS(WORDS), .PORT(0), .RD_SLOTS(P0_RD_SLOTS)
   ) i_port0 (
-      .clk_i(clk_i), .rst_ni(rst_ni),
+      .clk_i(clk_i), .rst_ni(rst_ni), .lat_i(lat_i), .osd_i(osd_i),
       .ar_id(p0_ar_id), .ar_addr(p0_ar_addr), .ar_len(p0_ar_len), .ar_size(p0_ar_size),
       .ar_burst(p0_ar_burst), .ar_valid(p0_ar_valid), .ar_ready(p0_ar_ready),
       .r_id(p0_r_id), .r_data(p0_r_data), .r_resp(p0_r_resp), .r_last(p0_r_last),
@@ -460,9 +554,9 @@ module sxrv_soc_mem #(
 
   sxrv_soc_axi_port #(
       .DATA_W(P1_DATA_W), .ID_W(P1_ID_W), .ADDR_W(ADDR_W),
-      .BASE(BASE), .WORDS(WORDS), .PORT(1)
+      .BASE(BASE), .WORDS(WORDS), .PORT(1), .RD_SLOTS(P1_RD_SLOTS)
   ) i_port1 (
-      .clk_i(clk_i), .rst_ni(rst_ni),
+      .clk_i(clk_i), .rst_ni(rst_ni), .lat_i(lat_i), .osd_i(osd_i),
       .ar_id(p1_ar_id), .ar_addr(p1_ar_addr), .ar_len(p1_ar_len), .ar_size(p1_ar_size),
       .ar_burst(p1_ar_burst), .ar_valid(p1_ar_valid), .ar_ready(p1_ar_ready),
       .r_id(p1_r_id), .r_data(p1_r_data), .r_resp(p1_r_resp), .r_last(p1_r_last),

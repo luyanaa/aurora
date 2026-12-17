@@ -6078,3 +6078,124 @@ that undoes it does not exist yet.
 The barrier change itself is kept: it is correct, it is free, `make check` covers it, and it removes a
 rule whose justification has expired. It is recorded as neutral rather than as an improvement, because
 that is what was measured.
+
+### 15.75 The memory model was the limit: latency, read depth, and what a second load context is worth
+
+Every kernel number in this report before this section was measured against a memory model that
+accepted **one read per port** and returned its first beat in the cycle after the address handshake.
+The second half of that was known - it is why the prologue's fetch costs what it costs. The first half
+was not: the HBLSU asks for four bursts per load and the model could only take one address at a time,
+so the unit's own outstanding-burst credit (eight) could never be used and every burst paid the full
+round trip in series.
+
+This section makes both properties knobs, measures the design at 4 / 28 / 110 / 250 cycles with a read
+depth of 1 / 2 / 4 / 8, and separates what the memory costs from what the machine costs. The knobs are
+run-time (`+lat=` and `+osd=`) so one build covers the sweep; their defaults are the old model, and the
+old numbers reproduce **exactly** - 1 216 / 1 816 / 1 046 with `+lat=0 +osd=1` - which is what makes the
+comparison below trustworthy.
+
+#### 15.75.1 The sweep
+
+`stream`, cycles, three kernels' worth of detail in the table after it:
+
+| latency | depth 1 | depth 2 | depth 4 | depth 8 | vs 1 216 |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1 216 | - | **1 126** | 1 126 | 0.93 |
+| 4 | 1 372 | 1 264 | 1 194 | 1 194 | 0.98 |
+| 28 | 2 332 | 1 816 | 1 602 | 1 602 | 1.32 |
+| 110 | 5 612 | 3 702 | 2 996 | 2 996 | 2.46 |
+| 250 | 11 212 | 6 922 | 5 376 | 5 376 | 4.42 |
+
+| latency (depth 4) | stream | dual | pipe | load wait | denied | prologue |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 1 126 | 1 716 | 1 002 | 0 | 136 / 452 / 281 | 329 |
+| 4 | 1 194 | 1 780 | 1 094 | 8 | 152 / 484 / 295 | 357 |
+| 28 | 1 602 | 2 164 | 1 646 | 200 | 248 / 676 / 407 | 525 |
+| 110 | 2 996 | 3 476 | 3 532 | 856 | 576 / 1 332 / 817 | 1 099 |
+| 250 | 5 376 | 5 854 | 6 752 | 1 976 | 1 136 / 2 452 / 1 517 | 2 079 |
+
+Every cell passes its checks; the kernels stay byte-exact throughout.
+
+#### 15.75.2 Four things the sweep says
+
+1. **The single-read model was a limit, and it was hiding 5-9%.** At zero latency, allowing four reads
+   in flight makes `stream` 1 216 -> 1 126, `dual` 1 816 -> 1 716, `pipe` 1 046 -> 1 002 with identical
+   bytes: the HBLSU's four bursts per load were being served one after another by a model that could
+   hold one. So the headline numbers of this report are *pessimistic by 5-9% on the load path*, and the
+   correction is a property of the model, not of any RTL change since. §15.75.6 records the decision.
+2. **Depth saturates at four.** Depth 4 and depth 8 are identical in **every one of the twelve cells**,
+   at every latency: with eight slots available the unit still never has more than four reads
+   outstanding. That is the HBLSU's real memory-level parallelism today, and it is a property of the
+   unit rather than of the bus.
+3. **At real latency the machine is latency-bound, not bandwidth-bound.** Per completed load at depth 4
+   the unit occupies 145 cycles at 110 and 285 at 250, against a prediction of latency + beats = 142 and
+   282: one latency per load plus its 32 beats, i.e. all four of its bursts overlapped. The load's
+   `wait` phase - the unit holding the bus with nothing to transfer - goes from 0 at zero latency to
+   1 976 cycles on `stream` at 250.
+4. **The second load context is worth exactly the load's `wait` phase, and that phase is zero at zero
+   latency.** At `+lat=0` the unit transfers a beat in every cycle it owns, `denied` is 136 with `wait`
+   = 0, and a second context has nothing to recover - which is the finding §15.67 refused the module on,
+   and it stands *there*. At 110 cycles it is 576 / 1 332 / 817 cycles of idle bus on the three kernels
+   and at 250 it is 1 136 / 2 452 / 1 517: on `stream` that is 21% of the kernel, on `dual` 42%.
+
+#### 15.75.3 What this does to the earlier refusal
+
+The refusal of a second load context in §15.67 was correct for the machine it was measured on and wrong
+as a general design statement, and this section is the correction: **the value of a second memory
+context is a function of the memory latency, and the zero-latency point is the one where it is zero.**
+The right form of the item is the one §15.75.2 measures - a threshold. With the numbers above the
+threshold is between 4 and 28 cycles of latency: below it a second context recovers nothing, above it,
+it recovers the `wait` phase, which is a fifth to two fifths of these kernels.
+
+That does not make it the next thing to build. §15.75.2's fourth point matters more: at 110 cycles the
+prologue alone is 1 099 cycles of `stream`'s 2 996, because each 16-byte fetch pays a full latency, and
+no scheduling change fixes that. The next experiment is therefore the one the review asked for second:
+**kernel length, 1K / 4K / 16K / 64K**, so that the fixed cost and the steady-state rate separate and
+the multi-context decision is made against a rate rather than against a total.
+
+#### 15.75.4 A caveat on the model, stated rather than buried
+
+`+osd=` is a knob on a testbench model, not a claim about a DRAM controller. It models *how many reads
+the port can hold*, and the useful thing it establishes is the sensitivity of the machine to that
+number. A real controller has far more than four in flight and adds bank and refresh behaviour this
+model does not have; what transfers is the shape - zero-latency hides the load path, and the load path
+is where the next factor of two is at realistic latency.
+
+#### 15.75.5 Scoreboard capacity becomes a derived constraint
+
+The review asked for the live-set bound to be structural rather than per-cycle. It is now: the size of
+each lane's readiness table is
+`sxrv_pkg::GRP_LIVE_SLOTS = VIQ_DEPTH + 2 * DISP_PORTS` (20 at the current 16-deep queue), the lane
+instantiates it with `NSLOT = GRP_LIVE_SLOTS` and passes `PRODUCERS_MAX = VIQ_DEPTH`, and
+`sxrv_groupscore` refuses at time zero if `NSLOT` cannot hold that many producers plus the one slot a
+just-finished producer occupies for a cycle:
+
+```systemverilog
+  initial if ((PRODUCERS_MAX != 0) && (SLOTS < PRODUCERS_MAX + 1))
+    $fatal(1, "sxrv_groupscore: %0d slots cannot track %0d live producers plus a pending free", ...);
+```
+
+A design point that raises the queue depth now raises the table with it, and a hand-written
+instantiation that under-sizes it fails at t=0 rather than losing a frontier at cycle 40 000. The
+per-cycle `$fatal` on slot exhaustion stays as the backstop. The area ledger does not move - its
+per-lane row is a formula, not a re-synthesis - so this section does not claim a measured area, only a
+corrected constraint.
+
+#### 15.75.6 The decision this forces
+
+Two models, two sets of numbers, and neither is wrong: the single-read model is what every earlier
+section measured, and the four-deep model is what the hardware asks for. Rather than restate a
+hundred figures, the rule from here is:
+
+* the **canonical** model is `+lat=0 +osd=4`, the zero-latency read path at the depth the HBLSU
+  actually uses, and new kernel numbers are quoted against it;
+* a figure measured on the single-read model keeps its value and is marked `d1` where the distinction
+  matters - `stream` is 1 216 `d1` and 1 126 canonical, `dual` 1 816 `d1` and 1 716, `pipe` 1 046 `d1`
+  and 1 002;
+* the defaults stay at `osd=1` in the testbench, so `make soc-stream` still reproduces the `d1` column
+  exactly and no earlier table in this report silently changes meaning;
+* the sweep is reproducible in either direction with one build, which is the property the run-time
+  knobs were added for.
+
+The headline numbers in `README.md` are quoted with both, so a reader who compares this report against
+its own predecessors can see which model each figure came from.

@@ -281,15 +281,26 @@ module tb_sxrv_soc;
   logic [63:0]         pre_addr, pre_data;
   logic [63:0]         peek_addr, peek_data;
 
+  // The memory model's two knobs: the latency from an accepted read to its first beat, and how many
+  // reads each port holds. Both are run-time so that one build can measure a sweep; the defaults are
+  // the zero-latency single-read model every kernel number before reports/15 section 15.75 was
+  // measured with, which is why those numbers stay reproducible.
+  logic [15:0] mem_lat;
+  logic [4:0]  mem_osd;
+
   sxrv_soc_mem #(
       .P0_DATA_W(CORE_DW),
       .P0_ID_W  (CORE_ID_W),
       .P1_DATA_W(VEC_DW),
       .P1_ID_W  (VEC_ID_W),
-      .ADDR_W   (64)
+      .ADDR_W   (64),
+      .P0_RD_SLOTS(8),
+      .P1_RD_SLOTS(8)
   ) i_mem (
       .clk_i (clk),
       .rst_ni(rst_n),
+      .lat_i (mem_lat),
+      .osd_i (mem_osd),
       // port 0: the scalar core's caches
       .p0_ar_id    (core_req.ar.id),
       .p0_ar_addr  (core_req.ar.addr),
@@ -1494,6 +1505,13 @@ module tb_sxrv_soc;
       data_hex = (kernel_name == "smoke") ? "verif/toolchain/golden/soc_smoke_data.hex" : "";
     void'($value$plusargs("max_cycles=%d", max_cycles));
     trace_en = $test$plusargs("trace");
+    mem_lat = 16'd0;
+    mem_osd = 5'd1;
+    void'($value$plusargs("lat=%d", mem_lat));
+    void'($value$plusargs("osd=%d", mem_osd));
+    if (mem_osd == 5'd0) mem_osd = 5'd1;
+    if (mem_lat != 16'd0 || mem_osd != 5'd1)
+      $display("memory model: latency=%0d cycles, read depth=%0d per port", mem_lat, mem_osd);
     disptrace_en = $test$plusargs("disptrace");
     ld_trace_en = $test$plusargs("ldtrace");
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&

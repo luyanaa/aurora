@@ -74,9 +74,13 @@ module sxrv_groupscore #(
     // read the frontier allows).
     parameter int unsigned NQ      = 5,
     // How many registers may be mid-lifetime at once, i.e. the size of the live set. It must be at
-    // least the number of producers the queue can have in flight (the VIQ depth); the module asserts
-    // that rather than growing silently if it is not.
-    parameter int unsigned NSLOT   = 24
+    // least the number of producers the queue can have in flight (the VIQ depth), plus one slot for
+    // a producer that finished this cycle and is still marked occupied, because a free is visible to
+    // the allocator one cycle later. `PRODUCERS_MAX` is how the instantiating design states its own
+    // bound; the module checks it at time zero rather than trusting that somebody computed NSLOT by
+    // hand, which is how a design point with a deeper queue would have lost a frontier silently.
+    parameter int unsigned NSLOT   = 24,
+    parameter int unsigned PRODUCERS_MAX = 0
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -390,9 +394,17 @@ module sxrv_groupscore #(
   end
 
   // The live set is sized for the queue's depth, not for the register file. If a configuration ever
-  // outruns it the table would silently stop tracking a producer, so it says so instead. Simulation
-  // only: the synthesis front-end rejects `$fatal` in this shape, and the flow passes SXRV_SYNTH.
+  // outruns it the table would silently stop tracking a producer, so it says so instead - both at
+  // time zero, from the bound the design declares, and per cycle if traffic finds a case the bound
+  // did not cover. Simulation only: the synthesis front-end rejects `$fatal` in this shape, and the
+  // flow passes SXRV_SYNTH.
 `ifndef SXRV_SYNTH
+  initial begin
+    if ((PRODUCERS_MAX != 0) && (SLOTS < PRODUCERS_MAX + 1))
+      $fatal(1, "sxrv_groupscore: %0d slots cannot track %0d live producers plus a pending free",
+             SLOTS, PRODUCERS_MAX);
+  end
+
   always_ff @(posedge clk_i) begin
     if (rst_ni && !flush_i && alloc_a_vld && !alloc_a_ok)
       $fatal(1, "sxrv_groupscore: %0d entries busy, a producer was dispatched for register %0d",
