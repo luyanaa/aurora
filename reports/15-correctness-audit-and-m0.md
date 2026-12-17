@@ -4916,3 +4916,68 @@ neither the wrap fix nor the extra admission cycle costs the kernels anything. `
 measured execution side at **1 321.5 kGE** against the modelled 1 188 and P3's 1 200 ceiling (it was
 1 321.7 with the previous depth-4 measurement; the row is re-measured in this commit, 183.7 rather than
 183.9), and `make ppa-check` passes 24 rows over 3 PDKs and 2 toolchains with no failures.
+
+### 15.62 The frontier costs 0.705 kGE per tracked register, which dominates the granularity axis
+
+§15.60's second item was the granularity experiment §15.59 specified and §15.59.1 re-specified against
+the real structure. This commit does not run it. It measures the axis that the numbers turned out to sit
+on instead, and the reason is in the table.
+
+`sxrv_groupscore` tracks `PHYS` physical registers; the shipped default is **64**
+(`sxrv_pkg::VRF_PHYS_SIM`, the Phase 1 allocation point), not 192. Sweeping that parameter is two
+minutes per point and needs no RTL change:
+
+| `PHYS` | cells | FF | kGE |
+| --- | --- | --- | --- |
+| 24 | 19 952 | 168 | **17.1** |
+| 64 (default) | 53 636 | 448 | **45.2** |
+| 192 | 161 148 | 1 344 | **135.4** |
+
+Linear to three significant figures: **0.705 kGE, 840 cells and 7 flip-flops per tracked register**
+(17.1 -> 45.2 is 0.703 kGE per register, 45.2 -> 135.4 is 0.705). The 64-register point reproduces the
+committed `ppa/results/asic_ppa.csv` row cell for cell, which is the control that the parameter's default
+is the machine that ships.
+
+**Correction to §15.59.1.** That section said the module keeps "192 registers x 7 bits of state, 1 344
+bits = 448 FF over the module's 3-way split". Two of those three numbers are wrong. The shipped table is
+64 registers, 448 bits, **448 FF** - the flip-flop count is the state, one to one, with no split to
+divide by. 192 registers is the *architecture's* physical count at the larger configuration, and at that
+geometry the table is 1 344 FF and 135.4 kGE, measured above, not 448 FF. The structural conclusion of
+§15.59.1 stands - the cost is in the per-register `step` chain, not in the address arithmetic - but its
+arithmetic was off by a factor of three in the direction that made the target machine look affordable.
+
+**What that does to item 2.** Item 2's criteria were "granularity 2 at least 8 kGE below 45.2,
+granularity 4 at least 14 below". At 45.2 kGE the whole per-register `step` chain - ten steps of a 7-bit
+compare-and-increment, 840 cells per register - is 53 636 cells. A mask-accumulate frontier *adds* state
+(§15.59.1: 8 bits per register at granularity 2, 9 at 4) and replaces that compare with a
+pending-mask update plus a group compare, so the 8 kGE saving it was asked for is a claim about relative
+cell counts that the sweep above does not support: the saving would have to come out of a chain that is
+already 840 cells per register wide, while the alternative below removes 640 of those cells per register
+outright.
+
+**The axis that dominates it.** If cost is 0.705 kGE per tracked register, then *how many registers are
+tracked* is worth more than *how finely each one is tracked*, and unlike granularity it costs no chaining
+resolution at all. A live set - track only the registers with an in-flight producer - keeps per-granule
+readiness (granularity 1) and shrinks the table to the number of registers that can be in flight at once.
+At the shipped 64 the queue depth (16) bounds that live set; the table above prices 24 registers at
+17.1 kGE, i.e. **28.1 kGE below the shipped frontier with the chaining resolution untouched**. Against the
+target 192-register machine the same move is worth ~90 kGE before its own cost.
+
+That move is not free and is not measured: a live set needs a slot table (24 slots x a 6-bit register tag
+and a 7-bit count, ~104 FF), the allocation and free of slots on dispatch and completion, and an
+indirection on each of the `NQ` queries - five comparators against 24 slots instead of five against 64
+registers. The next experiment is specified here so it cannot be fitted to its result, in the same form
+§15.59 used:
+
+| | criterion |
+| --- | --- |
+| construction | instantiate `sxrv_groupscore` at `PHYS = 24` and add the slot table and its indirection around it; granularity stays 1 |
+| area | the whole block, table included, at least **12 kGE** below 45.2. That is 28.1 kGE of table removed minus up to 16 kGE for the slot machinery; a scheme that spends most of its saving on its own indirection has not found a lever |
+| function | `make check` unchanged at 1 086 checks, 0 errors, with a new check that a query for a register with no slot is *ready* (nothing in flight, so nothing to wait for) and one that slot reuse cannot resurrect a stale frontier |
+| performance | `make soc-stream` and `make soc-pipe` within 2% of 1 340 and 1 046 - the frontier is on every vector read, so a cycle here is a cycle everywhere |
+| honesty | if it misses 12 kGE, the section says which of the table or the indirection ate the saving, and item 2 is then answered on the granularity axis as originally specified rather than replaced |
+
+Nothing in this commit changes RTL: the module is unchanged, `make check` is unaffected, and the
+committed `sxrv_groupscore` row in `ppa/results/asic_ppa.csv` stays at the default geometry's 45.2 kGE.
+The sweep is an experiment and is not written into the CSV, for the same reason the depth sweep in
+§15.61 is not.

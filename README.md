@@ -131,7 +131,8 @@ red line, SX-RV 552 kGE integration + 1 188 kGE execution at four lanes, the int
 figure measured rather than guessed since report 15 §15.48, and the execution figure still a
 model - except its element-readiness frontier, which the PPA flow now synthesises at 45.2 kGE
 against a 46 kGE whole-lane-datapath row: 0.98, i.e. the tracking logic costs as much as the
-datapath it is budgeted inside, and the unit-stride memory unit at 183.7 kGE against a 47 kGE row
+datapath it is budgeted inside - 0.705 kGE per tracked register, linear from 24 to 192, which is the
+one row where the target 192-register machine is priced and does not fit (§15.62), and the unit-stride memory unit at 183.7 kGE against a 47 kGE row
 - 3.91, 71% of it flip-flops, with a depth sweep of that unit's write-beat buffer costing it at
 19.5 kGE per beat - which puts the measured execution side at 1 321.5 kGE against P3's
 1 200 kGE ceiling, §15.57 and §15.61) and confirms that
