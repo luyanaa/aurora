@@ -5056,3 +5056,43 @@ is *per lane*, so 19.6 kGE per lane is **78.4 kGE for the four-lane machine**, a
 the measured execution side at **1 243.1 kGE** rather than 1 321.5 - still 43 kGE over P3's 1 200 kGE
 ceiling, but the first time that number has moved in the right direction since the execution side started
 being measured in §15.56/§15.57. `make ppa-check` passes 24 rows over 3 PDKs and 2 toolchains.
+
+### 15.64 The store park: written, integrated, deadlocked, reverted
+
+§15.60's third item is the second memory context. This commit starts it and stops where the measurement
+says to stop, which is the point of writing the numbers down.
+
+**What was built.** `rtl/sxrv/sxrv_memctx.sv`, a context module between the dispatch ports and the
+memory engine: a store parks in it instead of occupying the engine while it waits for the sequencer's
+grant, the engine stays free for a younger load, and a load is admitted only when its bytes are not
+covered by the parked store - `[rs1, rs1 + vl*sew)` compared as two intervals, saturating at the top of
+the address space, with `vl = 0` overlapping nothing. The engine is untouched: it still sees one
+operation at a time and still enforces its own ordering. The module is lint-clean and carries the
+invariant that the engine never sees a store without a grant.
+
+**What happened when it was wired in.** All three kernels still compared byte-exact and reported zero
+faults, and two of them paid four and eight cycles (`stream` 1 344 against 1 340, `dual` 1 948 against
+1 940) - the park costs a cycle of latency before the store reaches the engine and buys nothing yet.
+`soc-pipe` did not finish in any meaningful time: **400 714 cycles against 1 046**, ten dispatches out of
+seventeen accepts, the run ending on its timeout rather than on the comparison. That is a scheduling
+deadlock, not a slow path: the parked store's grant arrives, the engine is busy with the load the park
+was supposed to enable, and the store that would free the queue never runs - while the queue will not
+dispatch past it.
+
+**What this commit does about it.** The integration is reverted (`sxrv_backend.sv` is back to the
+direct connection) and only the module and its reasoning are kept, with the lint hook that compiles it.
+Shipping a deadlocking memory path to gain four cycles of regression would be a worse trade than
+leaving the item open. Item 3 stays open, and the next attempt starts from the failure instead of from
+the design: the hypothesis to test first is that the grant is produced only while the store is inside
+the engine - the sequencer asserts `st_commit` for the oldest entry, and whether "oldest" also requires
+"dispatched and held by the unit" decides whether parking can work at all. That is a question about the
+sequencer's grant, not about this module, and answering it is cheaper than the wiring was.
+
+**And the revert is not yet verified, which is the last thing this section owes the record.** The three
+kernels ran on the integrated tree, and their numbers are above. The reverted tree was *not* re-measured:
+the rebuild after the revert did not complete in this session, so the last kernel numbers that belong to
+this exact RTL are the ones commit `630e41b` measured before the module existed - 1 340 / 1 940 / 1 046,
+byte-exact - and this section cannot claim more than that the source diff between the two is a single
+reverted file. Re-running `make soc-build` and the three kernels, then `make check` for 1 092, is the
+first action of the next session, and `sxrv_memctx.sv` should be read as a design with a measured failure
+attached rather than as a landed mechanism.

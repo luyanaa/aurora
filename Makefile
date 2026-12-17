@@ -85,6 +85,8 @@ lint:
 	  $(PKG) rtl/sxrv/sxrv_groupscore.sv || exit 1
 	@echo "lint sxrv_axi_ram"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_axi_ram \
 	  $(PKG) rtl/sxrv/sxrv_axi_ram.sv || exit 1
+	@echo "lint sxrv_memctx"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_memctx \
+	  $(PKG) rtl/sxrv/sxrv_memctx.sv || exit 1
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
 
 sim:
