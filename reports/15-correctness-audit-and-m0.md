@@ -4687,6 +4687,30 @@ and it is a different change: it trades chaining resolution for area, which is e
 chaining-granularity axis report 01 puts in the middle of its design space. That is now the experiment
 to run, and `--param` is how it will be run.
 
+**Correction, same section, one commit later.** It did finish. The `ST_FIFO=8` run was slow, not dead:
+it completed after this paragraph was written, and the result is the one the paragraph said would not
+be claimed:
+
+| `sxrv_hblsu` | cells | FF | kGE |
+| --- | --- | --- | --- |
+| `ST_FIFO = BEATS` = 32 (default) | 86 538 | 17 255 | 183.9 |
+| `ST_FIFO = 8` (`--param ST_FIFO=8`) | 55 428 | 9 031 | **105.6** |
+
+So **78.3 kGE - 43% of the memory unit - is the depth of the write beat buffer**, and 8 224 of its
+17 255 flip-flops. That is the lever §15.57.3 hypothesised and could not price; it is now priced, and it
+is the largest single number in the execution ledger that has a design parameter attached to it.
+
+It is an area result and not a validated configuration: the unit's own comment says the buffer must not
+be shallower than `BEATS`, because the gate that decides whether a new beat may be assembled is
+evaluated a cycle before the previous beat is pushed, so a shallower FIFO can wrap its write pointer onto
+the slot the W channel is reading. Making `ST_FIFO = 8` legal is a change to that gate, not a parameter
+setting - and it is now worth doing, with 78 kGE as the prize and a streaming-correctness argument as
+the cost.
+
+The rest of this paragraph stands as written, including the part that was wrong: it is left in place
+because a report that edits its own mistakes out of the record is not a record. The original text
+follows.
+
 The second candidate did not finish - twice. `--param ST_FIFO=8` on the memory unit was started and
 produced no result; the second attempt reached yosys's `opt_mem_priority` pass and was killed there, the
 pass that took 26 of the first successful run's seconds and holds the whole beat-array network in memory
