@@ -5727,3 +5727,66 @@ overlapped producer wait), load occupancy 304, store occupancy 188, and 20 idle 
 next lever is the memory path again - but not the second load context, which §15.67 priced at 3.6%:
 it is the *store drain*, 188 cycles for 128 beats where the bus allows 128, and `pipe`'s 24
 drain-owned cycles are the one place a compute and a store genuinely contend for the lane's ports.
+
+### 15.71 Every cycle of the three kernels, in four buckets
+
+§15.70 left the store drain and the cyclic interleaving as candidates, both small. Before starting
+either, this section asks the question that should come first and had never been asked in a form with
+an answer: **the per-unit occupancy adds up to less than the kernel, so where is the rest?** Four
+counters taken from the sequencer and the dispatch ports every cycle, and they partition the kernel
+exactly - which is what makes them useful rather than suggestive:
+
+| bucket | meaning |
+| --- | --- |
+| `scalar` | the queue is empty and no unit is busy: the vector machine has nothing at all |
+| `dependent` | entries in the queue, none eligible: the head is waiting for an operand |
+| `denied` | an entry was eligible and its unit would not take it |
+| `progress` | a dispatch fired |
+
+| kernel | cycles | scalar | dependent | denied | progress |
+| --- | --- | --- | --- | --- | --- |
+| stream | 1 216 | 432 (36%) | **620 (51%)** | 148 (12%) | 16 |
+| dual | 1 816 | 544 (30%) | **696 (38%)** | 552 (30%) | 24 |
+| pipe | 1 046 | 509 (49%) | 212 (20%) | 309 (30%) | 16 |
+
+The sums are 1 216 of 1 216, 1 816 of 1 816, 1 046 of 1 046 - a partition, not a sample, and the
+counter prints the sum so a future reader can see that it still is one.
+
+#### 15.71.1 What each bucket says, and the two that are left
+
+**`denied` is the memory unit, and it is the number §15.67 priced.** `stream`'s 148 is the same 148
+as the "ready-load waits" counter - a load eligible while another load owns the unit. `dual`'s 552
+and `pipe`'s 309 are the same thing with more memory work in flight. This bucket is exactly the
+second-load-context item, and the reason it stays unbuilt is unchanged: the unit is transferring a
+beat in every one of those cycles.
+
+**`dependent` is the dependency chain, and it is the largest bucket in `stream`.** 620 cycles in
+which the head entry had operands outstanding: the add waiting for its two loads, the store waiting
+for the add. No dispatch change removes this - it is the kernel's critical path - and it is the bucket
+that a wider instruction window, more unrolling, or deeper chaining would attack. It is also the
+bucket that says the 1i-2p debate is not where the cycles are: even with two dispatches a cycle,
+`dual = 0` because there is nothing *eligible* to pair.
+
+**`scalar` is 36-49% of every kernel, and it is not a defect in the vector machine.** It is the
+prologue and epilogue: pointer setup, the strip loop's scalar arithmetic, the last store's commit.
+§15.54 already measured the *loop body's* scalar share at 0.41% and found 326 of `stream`'s 329 idle
+cycles inside the prologue's cold instruction fetch. What this table adds is the size of the whole
+thing: **every absolute number in this report's kernel sections carries a 430-510-cycle scalar
+prologue**, so `stream`'s four strips of 256 elements cost 784 cycles of vector work, not 1 216.
+
+That last point matters for how every earlier kernel comparison in this report should be read, and it
+is worth stating plainly rather than discovered later: a change that leaves the prologue alone can
+only move 784 of `stream`'s 1 216 cycles, and the percentages this section and §15.68-§15.70 quote
+are percentages of the whole kernel. The loop-body percentages are the ones to compare against an
+ideal.
+
+#### 15.71.2 What this leaves, in order
+
+1. **The scalar prologue is now the single largest bucket** and it is not a vector-machine problem:
+   432 cycles on `stream`, 544 on `dual`, 509 on `pipe`. Whether it is instruction fetch, pointer
+   arithmetic, or the kernel's own structure is a measurement nobody has made on the integrated
+   machine, and it is the next one to make.
+2. `dependent` next: 620 cycles of dependency wait on a kernel whose whole job is `C = A + B` means
+   the strips are not overlapping, which is a queue and scheduling question (`pipe` shows the shape:
+   it trades `dependent` for `denied` and comes out 170 cycles ahead).
+3. `denied` last, because it is the bus and §15.67 already priced it.

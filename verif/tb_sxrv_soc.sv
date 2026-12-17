@@ -477,6 +477,36 @@ module tb_sxrv_soc;
     end
   end
 
+  // ---------------------------------------------------------------------------------------------
+  // Where the cycles that are *not* in a unit went
+  //
+  // The per-class occupancy above adds up to less than the kernel, and the difference is the part a
+  // throughput fix has to attack - or leave alone, if it turns out to be the scalar core. Four
+  // buckets, read from the sequencer and the dispatch ports every cycle:
+  //
+  //   scalar     nothing in the vector machine at all: the queue is empty and no unit is busy
+  //   dependent  entries in the queue, none eligible: waiting for an operand (a load's fill, or a
+  //              producer's completion)
+  //   denied     an entry was eligible and its unit would not take it
+  //   progress   a dispatch fired
+  //
+  // "denied" is the one that says a unit is the limit; "dependent" says the queue is.
+  // ---------------------------------------------------------------------------------------------
+  int unsigned nv_scalar, nv_dependent, nv_denied, nv_progress;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      nv_scalar <= 0; nv_dependent <= 0; nv_denied <= 0; nv_progress <= 0;
+    end else if (|vec_disp_fire) begin
+      nv_progress <= nv_progress + 1;
+    end else if (vec_empty && !i_core.i_sxrv_cvxif_shim.i_seq.busy_o) begin
+      nv_scalar <= nv_scalar + 1;
+    end else if (|vec_disp_valid) begin
+      nv_denied <= nv_denied + 1;
+    end else begin
+      nv_dependent <= nv_dependent + 1;
+    end
+  end
+
   int unsigned r_beat_cyc;     // cycles carrying an R beat
   int unsigned r_stall_cyc;    // cycles a beat was offered and the unit could not take it
   int unsigned ld_idle_cyc;    // cycles a load owned the unit with no burst outstanding
@@ -1360,6 +1390,9 @@ module tb_sxrv_soc;
              unit_busy_cyc, ld_occ_cyc, st_occ_cyc, st_hold_cyc);
     $display("hblsu: r_beat_cyc=%0d r_stall_cyc=%0d ld_idle_cyc=%0d ar_credit_cyc=%0d",
              r_beat_cyc, r_stall_cyc, ld_idle_cyc, ar_credit_cyc);
+    $display("kernel: scalar=%0d dependent=%0d denied=%0d progress=%0d (sum %0d of %0d)",
+             nv_scalar, nv_dependent, nv_denied, nv_progress,
+             nv_scalar + nv_dependent + nv_denied + nv_progress, cycles);
     for (int unsigned l = 0; l < LANES; l++) begin
       int unsigned busy_cyc;
       busy_cyc = lane_retire[l] + lane_stall[l] + lane_wait[l] + lane_fpfull[l] + lane_idle[l];
