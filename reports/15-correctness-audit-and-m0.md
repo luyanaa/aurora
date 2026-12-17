@@ -5237,3 +5237,30 @@ The first action next is `make check` from a clean `build/` - expect 1 092 plus 
 checks - then the three kernels at 1 340 / 1 940 / 1 046, then the frontier's own bench. If the flush fix
 is wrong the kernel comparisons will say so loudly, because a table emptied at the wrong moment makes
 present elements look absent, which stalls a copy rather than corrupting it.
+
+#### 15.65.1 Both frontier changes failed verification and are reverted
+
+`make check` on commit `5e62ac0` came back with an error before it finished, and both of its RTL changes
+are implicated:
+
+- the new directed check failed **on its own stimulus**: "seven producers in flight hold seven entries"
+  did not hold. The bench drives `start` across seven cycles while changing `pr_dst` underneath it, which
+  is not seven dispatches at all - the same `start` stays high and the earlier destinations are never
+  released. A test that fails for a reason in the test proves nothing about the hardware, and this one is
+  written that way.
+- `tb_sxrv_core` did not **compile** (`make -C build/obj_core ... exited with 2`), which is the one signal
+  that cannot be a stimulus error: the lane's new `.flush_i` connection to the frontier is either out of
+  scope in that instance or its shape does not match. Lint passing and the core testbench building are
+  different questions, and only the second one is load-bearing.
+
+So both changes are reverted - `rtl/sxrv/sxrv_groupscore.sv`, `rtl/sxrv/sxrv_lane.sv` and the frontier
+bench are restored to `de5f9f1`, which is the state `make check` last passed at 1 092 and the kernels last
+matched at 1 340 / 1 940 / 1 046. What survives is the *diagnosis*, which is the part that was read out of
+the source and cannot be undone by a build: a killed compute producer never reaches `finish_i`
+(`sxrv_lane.sv` clears `done_o` on a flush), so the live set leaks one entry per killed producer and
+must be emptied by the kill rather than by the finish. And the two-allocator change is a bandwidth fix
+whose need is real - two destinations, one allocator - but whose RTL was never regression-tested.
+
+Both are open, with their failure recorded rather than their intent. The next attempt at either should
+start by building `tb_sxrv_core` before writing a check, and by writing the directed stimulus so that
+each dispatch is a separate `start` pulse - the two mistakes this commit made.

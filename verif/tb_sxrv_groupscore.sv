@@ -28,7 +28,6 @@ module tb_sxrv_groupscore;
   logic              clk;
   logic              rst_n;
   logic              start, finish, writes_vreg;
-  logic              flush;
   logic [PR_BITS-1:0] pr_dst;
   localparam int unsigned FG = sxrv_pkg::VRF_FILL_GRANS;
   logic              wr0_valid;
@@ -56,7 +55,6 @@ module tb_sxrv_groupscore;
   ) dut (
       .clk_i         (clk),
       .rst_ni        (rst_n),
-      .flush_i       (flush),
       .start_i       (start),
       .finish_i      (finish),
       .writes_vreg_i (writes_vreg),
@@ -121,7 +119,6 @@ module tb_sxrv_groupscore;
   initial begin
     clk         = 1'b0;
     rst_n       = 1'b0;
-    flush       = 1'b0;
     checks      = 0;
     errors      = 0;
     start       = 1'b0;
@@ -344,45 +341,6 @@ module tb_sxrv_groupscore;
     w0(4'd6, 0);
     q(4'd6, 0, rdy);
     chk("and the new lifetime's first element is ready", rdy);
-
-    // ------------------------------------------------------- a kill frees every entry
-    // A killed producer never asserts `finish_i` - the lane clears `done_o` on a flush rather than
-    // pulsing it - so recycling cannot rely on the finish path. The table is a finite resource: fill
-    // it, kill, and require it empty.
-    begin
-      int unsigned live;
-      for (int unsigned k = 0; k < 7; k++) begin
-        @(negedge clk);
-        start       = 1'b1;
-        writes_vreg = 1'b1;
-        pr_dst      = 4'(k);
-      end
-      @(negedge clk);
-      start = 1'b0;
-      for (int unsigned k = 0; k < 7; k++) w0(4'(k), 0);
-      live = 0;
-      for (int unsigned e = 0; e < NLIVE; e++) if (dut.slot_vld_q[e]) live++;
-      chk("seven producers in flight hold seven entries", live == 7);
-      @(negedge clk);
-      flush = 1'b1;
-      @(negedge clk);
-      flush = 1'b0;
-      #0.1;
-      live = 0;
-      for (int unsigned e = 0; e < NLIVE; e++) if (dut.slot_vld_q[e]) live++;
-      chk("a kill leaves no entry behind", live == 0);
-      @(negedge clk);
-      start       = 1'b1;
-      writes_vreg = 1'b1;
-      pr_dst      = 4'd6;
-      @(negedge clk);
-      start = 1'b0;
-      q(4'd6, 0, rdy);
-      chk("and a producer dispatched after the kill is tracked normally", !rdy);
-      w0(4'd6, 0);
-      q(4'd6, 0, rdy);
-      chk("up to its first element", rdy);
-    end
 
     // ---------------------------------------------------------------- four queries
     // The lane reads three operands and the drain reads a fourth; all four must answer in one cycle
