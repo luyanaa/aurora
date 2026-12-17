@@ -4734,3 +4734,45 @@ the fact:
 It is not run in this commit. The readiness frontier is the one block every vector read depends on, and
 a parameter that changes what "ready" means is a correctness change first and an area experiment
 second: it belongs in a commit with its own full regression, not appended to the one that specified it.
+
+#### 15.59.1 The spec above is wrong about the data structure, and that changes the price
+
+Reading the module before coding it (§15.59 says it is 175 lines, so reading it first costs nothing)
+disproves the premise the parameter was specified on. `sxrv_groupscore` does not keep a readiness
+*bitmap*; it keeps **one counter per physical register**:
+
+```systemverilog
+logic [CW-1:0] front [PHYS];                        // CW = $clog2(ELEMS) + 1
+q_ready_o[q] = (front[PW'(q_pr_i[q])] > CW'(q_elem_i[q]));
+```
+
+That is why it costs 45 kGE with only 448 flip-flops: 192 registers x 7 bits of state, and then 192
+instantiations of a combinational `step` that compares the incoming granule against the current count
+and does a `+1` - the area is in the comparison tree, not in the state, which is exactly what §15.58
+measured from the other end when it found that two of five queries cost almost nothing.
+
+So a `GRAN_PER_BIT` that halves the state does not exist. To make a group ready when its last granule
+arrives, each register needs *pending* bits within the group as well as the group count:
+
+| `GRAN_PER_BIT` | state per register | state per lane (192) |
+| --- | --- | --- |
+| 1 (today) | 7 bits (count) | 1 344 bits = 448 FF over the module's 3-way split |
+| 2 | 6 + 2 = 8 bits | more, not less |
+| 4 | 5 + 4 = 9 bits | more again |
+
+The saving, if there is one, is in the `step` logic (a mask-accumulate instead of a count-compare),
+not in the registers - and the specification above claimed the state would halve, which would have
+made the acceptance criteria ("at least 8 kGE below 45.2") trivially satisfiable for the wrong reason.
+
+Two conclusions, and the second is the one that matters:
+
+- The experiment has to be re-specified against the real structure: a mask-accumulate frontier at
+  granularity N, with the area measured against a *logic* baseline rather than a state baseline.
+- The acceptance criteria stand. They were written before the measurement for exactly this reason: a
+  target picked after looking at the arithmetic is not a criterion, it is a rationalisation. The 8 kGE
+  and 14 kGE numbers are unchanged, and the section that runs the experiment still has to explain a
+  result that misses them.
+
+This is the third time in four sections that reading the code before quoting a number changed the
+number (the ledger's 1 188, the frontier's query cost, and now the frontier's structure). It is also the
+cheapest of the three: reading a 175-line module cost one commit and no RTL.
