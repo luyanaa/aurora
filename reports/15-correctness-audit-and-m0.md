@@ -4283,3 +4283,98 @@ That is not a defect in the memory path - it is the machine's *scalar supply* be
 at a short `vl` will pay it per strip, and the two levers are the ones the design notes already name:
 a longer strip, or a cheaper dispatch path. Neither is a memory change, so neither is in this
 section; what is in it is that the number is now measurable without the memory path standing on it.
+
+### 15.54 The scalar share, measured: 0.4% inside the loop, 31% at the door
+
+#### 15.54.1 What the number has to mean before it can be quoted
+
+Milestone P3's exit criterion is that the scalar side is at most 3% of a kernel. The project has been
+unable to measure it for as long as the memory path was the limit: with a load at 38 cycles and a store
+at 47, that is over, and the criterion can be answered. Answering it needs a definition, because there
+are two ways to compute a "scalar share" and only one of them is a measurement.
+
+The wrong way is a ratio of counts: scalar instructions retired against vector instructions retired.
+It is wrong because the two sides' instructions are not comparable - a vector instruction occupies its
+unit for tens of cycles - so the ratio says nothing about time.
+
+What is counted here is time: the cycles in which the vector side had no work at all, divided by the
+cycles of the program. The sequencer already exports the statement - `empty_o` - and it means what it
+is taken to mean here, which is worth checking rather than assuming: an entry occupies the issue queue
+from *accept* to *completion* (`retire_valid_o` requires `completed[head]`), so "empty" is "nothing
+accepted and unfinished", not "nothing waiting to be dispatched". The testbench keeps a second,
+independent statement of the same thing - dispatches minus completions - and the two agreed on every
+cycle of all three kernels. A disagreement between them would have been the bug; the agreement is what
+lets the number be quoted.
+
+The window is the program: reset to the trap loop, and closed on the trap rather than on `$finish`,
+because the last stores drain *after* the program stops and those cycles belong to neither side. Two
+closing rules were tried and both are reported. The first closes on the first repeated program counter,
+which is the trap loop's second iteration. The second is the testbench's own notion of "done": fifty
+consecutive retires of one PC. They differ by the trap-and-drain tail only, and the tail is not idle -
+stores from the loop are still completing during it - so both give an identical numerator (329 cycles
+on the stream kernel) and denominators of 1 060 and 1 160, i.e. 31.0% and 28.4%. Neither is kinder than
+the other to the conclusion.
+
+#### 15.54.2 The measurement, split where the two questions are
+
+| kernel | window | prologue (idle) | body (idle) | body share |
+| --- | --- | --- | --- | --- |
+| `smoke` | 465 | 368 / 365 | 97 / 40 | 41.2% |
+| `stream` | 1 060 | 329 / 326 | 731 / **3** | **0.41%** |
+| `dual` | 1 435 | 338 / 335 | 1 097 / **3** | **0.27%** |
+
+The prologue is everything before the first vector operation reaches a unit, and it is almost entirely
+idle: 326 of 329 cycles on `stream`, 335 of 338 on `dual`. It is also nearly independent of the kernel
+- three programs of different lengths land within 40 cycles of each other - which is what a fixed
+fetch chain looks like: the program is 30 words in a memory the instruction cache has never seen, the
+model's AXI latency is 28 cycles, and there is no prefetch. 240 bytes at two words a fetch is fifteen
+transactions, and fifteen times twenty-something is the prologue.
+
+The body is the part a sustained-throughput claim is about. At four lanes, with 256-element strips,
+`stream`'s body has **three idle cycles in 731** and `dual`'s **three in 1 097**. Both are inside P3's
+3% ceiling with a factor of seven to spare, and the criterion is met not because the scalar core is
+fast but because there is so little for it to do: the loops retire 9 to 19 instructions per completed
+store, and on `stream` consecutive store completions are 197 to 259 cycles apart.
+
+#### 15.54.3 Correcting §15.53, by name
+
+§15.53 ended: "the other 530 are the scalar core and the CV-X-IF handshake". That reading is wrong, and
+this section's instrument is what shows it. 368 of the smoke kernel's 530 non-memory cycles are the
+prologue's cold instruction fetch; most of the remainder is the six vector operations' own occupancy
+(36 cycles of load, 14 of store, 33 of compute) and the trap. The CV-X-IF handshake does not appear as
+a measurable gap anywhere: in the two loop kernels the body has three idle cycles in total, and a
+handshake that cost cycles per instruction would put hundreds there.
+
+What survives from §15.53 is its concluding sentence - the share is measurable now. What does not
+survive is the explanation it offered for a number it had no instrument behind. The smoke kernel is not
+bounded by scalar supply; it is bounded by the fetch of a program the cache has never seen, which is a
+property of this testbench and this memory model, not of the design.
+
+The related finding is that the scalar side runs *ahead*. On `stream` the program reaches its trap loop
+at cycle 1 059 while stores it issued are still completing at 1 235 and 1 340; the program is done
+between 176 and 281 cycles before the vector side is. So `stream`'s 197 to 259 cycles per strip are
+not the scalar core at all. They are the serialized chain the strip expresses: load A (38), load B (38,
+and 148 cycles of the two loads' waits are behind each other), compute (133), store (47). Only 133 of
+the 197 are computation, and the pointer updates and the branch fit in the gaps. That is the next factor of two,
+and it is why `dual` exists - two independent chains that a second dispatch port could overlap - and
+why `dual` still counting zero paired dispatches is the defect to attack next, not the scalar core.
+
+#### 15.54.4 What the instrument does not say
+
+- Four lanes, one queue, one vector unit, one strip length. Nothing here is a statement about P3's
+  16-32 lane build or about a real workload; it is a statement about a microkernel on this machine.
+- Idle is a *subset* of scalar-limited: a cycle in which the queue holds work that is not yet ready is
+  not charged to the scalar side, so 0.4% is a lower bound and 3% a ceiling it clears.
+- The prologue is a property of the testbench and the memory model - cold I-cache, 28-cycle AXI, no
+  prefetch - and not of CVA6. It is reported because a kernel's end-to-end share includes it and the
+  two have to be separated to mean anything: `stream` looks 75 times worse than its own body.
+- The 41% body share on `smoke` is not a counterexample to any of this. A nineteen-element program has
+  no steady state; its "body" is six operations and a trap.
+
+The invariant is unchanged: `make check` 680 checks, 0 errors, and the three kernels at 567 / 1 340 /
+1 940 cycles. The instrument is testbench-only, and it costs the design nothing.
+
+Reproduce with `make soc-sim`, `make soc-stream` and `make soc-dual`; each prints the window, the
+prologue and the body on three lines after the memory unit's counters, and per-store intervals under
+them. `make soc-stale-check` refuses a run against a binary older than the sources, which is the reason
+this section's numbers can be trusted to come from the RTL it describes.

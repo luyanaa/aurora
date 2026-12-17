@@ -442,6 +442,7 @@ module tb_sxrv_soc;
   int unsigned d_done [4];
   int unsigned d_cyc  [4];
   int unsigned d_wait [4];
+  int unsigned d_done_n;   // completions this cycle, any class
 
   always_comb begin
     for (int unsigned c = 0; c < 4; c++) begin
@@ -450,6 +451,7 @@ module tb_sxrv_soc;
       d_cyc[c]  = 0;
       d_wait[c] = 0;
     end
+    d_done_n = 0;
     for (int unsigned p = 0; p < sxrv_pkg::DISP_PORTS; p++) begin
       if (vec_disp_valid[p] && !vec_disp_ready[p])
         d_wait[op_class(vec_disp_req[p].op)] = d_wait[op_class(vec_disp_req[p].op)] + 1;
@@ -458,6 +460,7 @@ module tb_sxrv_soc;
     end
     for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
       if (vec_done_valid[f]) begin
+        d_done_n = d_done_n + 1;
         d_done[cls_of_idx[vec_done[f].idx]] = d_done[cls_of_idx[vec_done[f].idx]] + 1;
         d_cyc[cls_of_idx[vec_done[f].idx]]  = d_cyc[cls_of_idx[vec_done[f].idx]] +
                                               (int'(cycles) - int'(disp_cycle[vec_done[f].idx]));
@@ -501,6 +504,97 @@ module tb_sxrv_soc;
         cls_done[c] <= cls_done[c] + d_done[c];
         cls_cyc[c]  <= cls_cyc[c]  + d_cyc[c];
         cls_wait[c] <= cls_wait[c] + d_wait[c];
+      end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // The scalar share, measured rather than argued
+  //
+  // Milestone P3's exit criterion is that the scalar side is at most 3% of a kernel, and the project
+  // has never been able to measure it: while the memory path dominated, every kernel was limited by
+  // something the scalar core did not control. Now that a load is 38 cycles and a store 47, the
+  // question is answerable, and the definition has to be printed beside the number.
+  //
+  // "The scalar share" is the cycles in which the vector side had no work at all - queue empty, so
+  // the scalar core is the limit of progress. The sequencer's `empty_o` is the statement: an entry
+  // occupies the queue from accept to *completion* (`retire_valid_o` requires `completed[head]`), so
+  // "empty" means "nothing accepted and unfinished", not "nothing waiting to be dispatched". That is
+  // why the redundant in-flight counter below reproduced every count in all three kernels exactly;
+  // a disagreement between the two would itself be the bug.
+  //
+  // The window is the program: reset to the one-instruction trap loop, closed on the trap rather
+  // than on `$finish`, because the cycles after the trap are the last stores draining and they are
+  // not the program being scalar-bound. Retirements inside the window are counted too, because the
+  // useful form of the number is cycles of scalar idleness *per scalar instruction retired*.
+  // ---------------------------------------------------------------------------
+  int unsigned inflight_q;    // dispatched, not yet completed: a cross-check on `empty_i`
+  int unsigned sc_empty_cyc;  // window cycles with no vector work anywhere
+  int unsigned sc_total_cyc;  // window length
+  int unsigned sc_end_cyc;    // the value of `cycles` when the window closed
+  int unsigned sc_retire_q;   // scalar instructions retired inside the window
+  logic        sc_done_q;
+  // Per-strip decomposition. A store completing marks the end of a strip: its dependencies are
+  // loaded, computed and written, so the interval between two completions is one iteration of the
+  // kernel, and the scalar instructions retired inside that interval are what the vector side waited
+  // for. Steady state is the interesting part; the first strip pays the cold instruction fetch.
+  int unsigned st_mark_cyc;
+  int unsigned st_mark_ret;
+  int unsigned st_mark_idle;
+  int unsigned st_strip;
+  // Two phases, because they are not the same question. Everything before the first vector operation
+  // reaches a unit is prologue: the instruction fetch of a program the cache has never seen, at the
+  // memory model's latency, with nothing the vector side could have been doing. Everything after is
+  // the body, and the body is what a sustained throughput claim is about.
+  int unsigned sc_pro_cyc;    // prologue length
+  int unsigned sc_pro_idle;   // idle cycles in the prologue
+  logic        sc_pro_done_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      inflight_q   <= 0;
+      sc_empty_cyc <= 0;
+      sc_total_cyc <= 0;
+      sc_end_cyc   <= 0;
+      sc_retire_q  <= 0;
+      sc_done_q    <= 1'b0;
+      st_mark_cyc  <= 0;
+      st_mark_ret  <= 0;
+      st_mark_idle <= 0;
+      st_strip     <= 0;
+      sc_pro_cyc   <= 0;
+      sc_pro_idle  <= 0;
+      sc_pro_done_q <= 1'b0;
+    end else begin
+      inflight_q <= inflight_q + (d_disp[CLS_MEM_LD] + d_disp[CLS_MEM_ST] + d_disp[CLS_COMP] +
+                                  d_disp[CLS_OTHER]) - d_done_n;
+      if (d_done[CLS_MEM_ST] != 0) begin
+        if (st_strip != 0)
+          $display("scalar: strip %0d ended at %0d: %0d cycles, %0d scalar instructions, %0d idle",
+                   st_strip, cycles, cycles - st_mark_cyc, sc_retire_q - st_mark_ret,
+                   sc_empty_cyc - st_mark_idle);
+        st_strip   <= st_strip + 1;
+        st_mark_cyc <= cycles;
+        st_mark_ret <= sc_retire_q;
+        st_mark_idle <= sc_empty_cyc;
+      end
+      if (!sc_done_q) begin
+        sc_total_cyc <= sc_total_cyc + 1;
+        if (dbg_ack) sc_retire_q <= sc_retire_q + 1;
+        if (vec_empty && (inflight_q == 0)) sc_empty_cyc <= sc_empty_cyc + 1;
+        if (!sc_pro_done_q) begin
+          sc_pro_cyc  <= sc_pro_cyc + 1;
+          if (vec_empty && (inflight_q == 0)) sc_pro_idle <= sc_pro_idle + 1;
+          if ((d_disp[CLS_MEM_LD] + d_disp[CLS_MEM_ST] + d_disp[CLS_COMP] +
+               d_disp[CLS_OTHER]) != 0)
+            sc_pro_done_q <= 1'b1;
+        end
+        // The first repeated PC is the trap loop's second iteration, so this closes the window on
+        // the instruction that ends the program rather than fifty iterations into it.
+        if (same_pc_count > 0) begin
+          sc_done_q  <= 1'b1;
+          sc_end_cyc <= cycles;
+        end
       end
     end
   end
@@ -1120,6 +1214,25 @@ module tb_sxrv_soc;
              unit_busy_cyc, ld_occ_cyc, st_occ_cyc, st_hold_cyc);
     $display("hblsu: ready-load waits=%0d (behind a store %0d, behind a load %0d)",
              ld_wait_st_cyc + ld_wait_ld_cyc, ld_wait_st_cyc, ld_wait_ld_cyc);
+    $display("scalar: idle=%0d of %0d window cycles, share=%0d.%02d%% (window closed at %0d)",
+             sc_empty_cyc, sc_total_cyc,
+             (sc_total_cyc != 0) ? (sc_empty_cyc * 100) / sc_total_cyc : 0,
+             (sc_total_cyc != 0) ? ((sc_empty_cyc * 10000) / sc_total_cyc) % 100 : 0,
+             sc_end_cyc);
+    $display("scalar: prologue=%0d cyc / %0d idle; body=%0d cyc / %0d idle; body share %0d.%02d%%",
+             sc_pro_cyc, sc_pro_idle, sc_total_cyc - sc_pro_cyc, sc_empty_cyc - sc_pro_idle,
+             (sc_total_cyc != sc_pro_cyc) ?
+               ((sc_empty_cyc - sc_pro_idle) * 100) / (sc_total_cyc - sc_pro_cyc) : 0,
+             (sc_total_cyc != sc_pro_cyc) ?
+               (((sc_empty_cyc - sc_pro_idle) * 10000) / (sc_total_cyc - sc_pro_cyc)) % 100 : 0);
+    $display("scalar: retired=%0d in the window, %0d.%02d idle cycles per scalar instruction",
+             sc_retire_q,
+             (sc_retire_q != 0) ? (sc_empty_cyc / sc_retire_q) : 0,
+             (sc_retire_q != 0) ? ((sc_empty_cyc * 100) / sc_retire_q) % 100 : 0);
+    if (st_strip != 0)
+      $display("scalar: strip %0d (the epilogue) ended at %0d: %0d cycles, %0d scalar, %0d idle",
+               st_strip, cycles, cycles - st_mark_cyc, sc_retire_q - st_mark_ret,
+               sc_empty_cyc - st_mark_idle);
     // Where the cycles went. Latency is per completed operation of that class, and "blocked" is the
     // number of cycles in which a ready operation of that class was presented to a unit that could
     // not take it - the number that says whether a unit is the critical resource or merely busy.
