@@ -4819,3 +4819,20 @@ Two conclusions, and the second is the one that matters:
 This is the third time in four sections that reading the code before quoting a number changed the
 number (the ledger's 1 188, the frontier's query cost, and now the frontier's structure). It is also the
 cheapest of the three: reading a 175-line module cost one commit and no RTL.
+
+### 15.60 The open items, in the order their numbers decide
+
+Written so that the next session does not need this one's transcript. Each line carries the number that
+sizes it and the test that accepts it; nothing here is started.
+
+| # | item | the number | acceptance |
+| --- | --- | --- | --- |
+| 1 | `ST_FIFO = 8` made legal: move the assemble gate one cycle later so a shallower write beat buffer cannot wrap onto the slot the W channel reads (`sxrv_hblsu.sv:132`) | **78.3 kGE**, 8 224 FF, measured | `make check` 680/0; `soc-stream` 1 340 +- 2%; `soc-pipe` 1 046 +- 2%; and a store-heavy kernel whose 1 024-element array still compares equal |
+| 2 | Mask-accumulate readiness frontier at granularity 2 and 4, against a *logic* baseline (§15.59.1: the state grows, the `step` tree is what can shrink) | 45.2 kGE, criteria already committed (>= 8 / >= 14 kGE) | 680 checks; kernels within 2%, and a loss on the long strips reported as the interesting result |
+| 3 | Second memory context: a store buffer with address disambiguation, so a younger non-overlapping load may run while a store waits for its grant (§15.44.3, §15.55.2) | `dual = 0` today; the trace in §15.55.2 shows the selection is legal and the unit is busy | `make soc-dual` pairs at least once, plus a check that an overlapping load still waits |
+| 4 | The register file as an SRAM macro rather than flops - the one execution row that has never been measured because ABC does not finish 8 KiB of flops here | ledger 196 kGE per lane, unverified in either direction | a macro-based area, or a documented macro model with its source |
+
+Two things this session learned about the flow itself, worth carrying: `--param NAME=VALUE` makes any of
+these one command, and a synthesis that looks dead may only be slow - §15.58 declared the shallow-buffer
+run failed and §15.59's correction had to retract it. Check for a result before writing that there is
+none.
