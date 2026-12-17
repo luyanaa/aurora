@@ -5408,3 +5408,89 @@ rebuild. What is *not* claimed: the frontier still has no way to distinguish a k
 finished one *within* a cycle - the kill is a whole-table event, which is correct for a squash and
 useless for anything narrower - and the second memory context (`stream`'s 244 load-blocked cycles are
 loads waiting for loads) remains the next item, untouched.
+
+### 15.67 The second load context is worth 48 cycles, so it is not built
+
+§15.66 ended by naming the next item: a second load context, on the evidence of §15.44.3 and
+§15.49.3 that `stream`'s ready loads wait 148 cycles and every one of them waits behind another load.
+This section prices that item before designing it, and the price is 3.6% of the kernel - so it is not
+built, and the reason it looked bigger is that "a ready load waits" is not the same statement as "the
+unit it waits for is idle".
+
+#### 15.67.1 Three counters, and the question each one answers
+
+The SoC bench already counted occupancy (`busy`, `load_occ`, `store_occ`, `store_hold`) and the
+blocked cycles of a presented load, split by which class owned the unit. Neither can tell bus time
+from unit time, which is the whole question here. Three more:
+
+| counter | what it proves |
+| --- | --- |
+| `r_beat_cyc` | cycles the unit accepted an R beat: the bus, doing work |
+| `r_stall_cyc` | cycles a beat was offered and the unit could not absorb it: the unit, not the bus |
+| `ld_idle_cyc` | cycles a load owned the unit with no burst outstanding: the fixed cost the unit adds per load |
+| `ar_credit_cyc` | cycles a run was ready but the outstanding-burst credit was spent: a self-imposed limit |
+
+All four are read from the unit's own state every cycle, so none of them is a model of what the unit is
+doing.
+
+#### 15.67.2 The measurement
+
+| kernel | cycles | load_occ | r_beats | `r_beat_cyc` | `r_stall_cyc` | `ld_idle_cyc` | `ar_credit_cyc` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| stream | 1 340 | 304 | 256 | **256** | **0** | **48** | 0 |
+| dual | 1 940 | 304 | 256 | **256** | **0** | **48** | 0 |
+| pipe | 1 046 | 304 | 256 | **256** | **0** | **48** | 0 |
+
+Three facts follow, and they are not the ones the earlier sections expected.
+
+**The load path never fails to absorb a beat.** `r_stall_cyc` is zero in all three kernels: every beat
+the memory model offered was accepted in the cycle it was offered. The fill path that §15.50 suspected
+of gating the transfer is not gating it at all; a beat is eight granules and the port takes all eight at
+once.
+
+**The load path transfers in 256 cycles and occupies 304.** The difference is 6 cycles per load of
+"occupied, nothing outstanding" - the AR round trip at the head of each load, plus the last beat's
+retirement. That fixed cost, not the transfer, is what a second context could overlap: with load 2's
+address out while load 1's last beats are arriving, the 48 cycles would be hidden.
+
+**Therefore the ceiling for two load contexts is 48 cycles, not 148.** The 148 blocked cycles are
+cycles in which the unit was moving beats; two loads in flight would still have to move the same 256
+beats over the same channel, and at 256/256 that channel is already saturated. Concurrency cannot
+shorten a transfer whose rate is fixed by the bus. 48 cycles of 1 340 is **3.6%**, and that is the
+best case - the head-of-load AR round trip is only partly overlapable, because the second load's own
+first beat cannot arrive before its address does.
+
+The `pipe` kernel deserves a note because its blocked count is larger (283, of which 94 behind a
+store). §15.49 established that no load waits behind a *store's grant* in the other two kernels; in
+`pipe` the software pipeline puts a store in the unit while the next strip's load wants it, so the
+store-behind-load exclusion does bind there. But the store's own beats use the same channel, so the
+argument is identical: the shared resource is `r_beats + w_beats`, and a second context would move the
+same total.
+
+#### 15.67.3 What this supersedes, and the item that replaces it
+
+§15.44.3 wrote that "496 cycles of occupancy plus 244 cycles of ready-load waiting is 44% of the
+stream kernel" and §15.49.3 made the load path's own concurrency the next item on that basis. The
+occupancy figure stands; the second half does not. **A blocked load is not recoverable time when the
+unit it waits for is transferring a beat every cycle**, and the counters now say so directly. The
+second load context is therefore not built, and the criterion that would reverse that decision is
+written down instead: `r_stall_cyc > 0`, or `r_beat_cyc` well below `load_occ` with the beats not
+movable any other way. Neither holds.
+
+What the same measurement puts first instead is the compute path:
+
+| class | ops | latency total | mean | share of `stream` (1 340 cycles) |
+| --- | --- | --- | --- | --- |
+| compute | 4 | 532 | 133.0 | **39.7%** |
+| load | 8 | 312 | 39.0 | 23.3% |
+| store | 4 | 192 | 48.0 | 14.3% |
+| ready-load waits | - | 148 | - | 11.0% |
+
+Each compute moves 256 binary64 elements over four lanes: 64 granules per lane, and it takes 133
+cycles where the lane's design point is one granule per cycle. That is **2.08 cycles per granule per
+lane**, or 1.93 elements per cycle machine-wide against a 4.0 theoretical - 48%. `vector_elems=1024
+stall=752` says the operand collector's own stall counter accounts for 752 lane-cycles of it, so the
+loss is in the lane and not in the queue: the same place §15.43's 32-elements-in-33-cycles single-lane
+measurement said was clean when the lane had no neighbour. The next item is therefore the gap between
+those two measurements - one lane alone at 1.00 element/cycle, four lanes in the machine at 0.48 - and
+it is worth up to 20% of `stream` (266 cycles), eight times the load context this section refuses.

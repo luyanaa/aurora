@@ -398,6 +398,14 @@ module tb_sxrv_soc;
   int unsigned st_occ_cyc;     // cycles: a store owns the unit
   int unsigned ld_wait_st_cyc; // cycles: a ready load waits while a store owns the unit
   int unsigned ld_wait_ld_cyc; // cycles: a ready load waits behind a load
+  // Three counters for the load path's own efficiency, which is the question a second load context has
+  // to answer (reports/15 section 15.67). A blocked load is only worth unblocking if the unit it waits
+  // for is idle; if the unit is transferring one beat per cycle, the waiting load is waiting for the
+  // bus and a second context buys the overhead, not the transfer.
+  int unsigned r_beat_cyc;     // cycles carrying an R beat
+  int unsigned r_stall_cyc;    // cycles a beat was offered and the unit could not take it
+  int unsigned ld_idle_cyc;    // cycles a load owned the unit with no burst outstanding
+  int unsigned ar_credit_cyc;  // cycles a run was ready but the outstanding-burst credit was spent
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       st_hold_cyc   <= 0;
@@ -406,8 +414,21 @@ module tb_sxrv_soc;
       st_occ_cyc    <= 0;
       ld_wait_st_cyc <= 0;
       ld_wait_ld_cyc <= 0;
+      r_beat_cyc     <= 0;
+      r_stall_cyc    <= 0;
+      ld_idle_cyc    <= 0;
+      ar_credit_cyc  <= 0;
     end else begin
       if (i_vec.i_hblsu.busy_q) unit_busy_cyc <= unit_busy_cyc + 1;
+      if (i_vec.i_hblsu.axi_rvalid_i && i_vec.i_hblsu.axi_rready_o) r_beat_cyc <= r_beat_cyc + 1;
+      if (i_vec.i_hblsu.axi_rvalid_i && !i_vec.i_hblsu.axi_rready_o) r_stall_cyc <= r_stall_cyc + 1;
+      if (i_vec.i_hblsu.ld_active_q && (i_vec.i_hblsu.rd_out == '0) && !i_vec.i_hblsu.axi_rvalid_i)
+        ld_idle_cyc <= ld_idle_cyc + 1;
+      // The AR side: a run is ready to announce but the outstanding-burst credit is spent, which is a
+      // limit this unit sets for itself rather than one the bus imposes.
+      if (i_vec.i_hblsu.ld_active_q && !i_vec.i_hblsu.ar_lock_q &&
+          (i_vec.i_hblsu.rd_out >= 8'(8)) && (|i_vec.i_hblsu.ld_ar_any))
+        ar_credit_cyc <= ar_credit_cyc + 1;
       if (i_vec.i_hblsu.ld_active_q) ld_occ_cyc <= ld_occ_cyc + 1;
       if (i_vec.i_hblsu.st_active_q) begin
         st_occ_cyc <= st_occ_cyc + 1;
@@ -1262,6 +1283,8 @@ module tb_sxrv_soc;
              commit_invalid_acks);
     $display("hblsu: busy=%0d load_occ=%0d store_occ=%0d store_hold=%0d",
              unit_busy_cyc, ld_occ_cyc, st_occ_cyc, st_hold_cyc);
+    $display("hblsu: r_beat_cyc=%0d r_stall_cyc=%0d ld_idle_cyc=%0d ar_credit_cyc=%0d",
+             r_beat_cyc, r_stall_cyc, ld_idle_cyc, ar_credit_cyc);
     $display("hblsu: ready-load waits=%0d (behind a store %0d, behind a load %0d)",
              ld_wait_st_cyc + ld_wait_ld_cyc, ld_wait_st_cyc, ld_wait_ld_cyc);
     $display("scalar: idle=%0d of %0d window cycles, share=%0d.%02d%% (window closed at %0d)",
