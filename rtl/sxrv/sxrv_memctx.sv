@@ -132,17 +132,27 @@ module sxrv_memctx (
     load_blocked   = ranges_overlap && !up_is_store;
   end
 
-  logic accept_park, accept_pass;
+  // A store parks only when the grant already names it, i.e. only when it is the head of the queue at
+  // the moment it is offered (reports/15 section 15.64.1). Two rules that look equally natural both
+  // deadlock:
+  //   * "a store always parks" - a younger store parks, the older one behind it cannot be dispatched
+  //     past the occupied park, and the younger one is never granted because it is not the head;
+  //   * "a store parks when the engine is idle" - the same deadlock one level down, because the older
+  //     store is still in the queue when the younger one takes the slot.
+  // A store that is *not* the head is therefore refused here and waits in the queue, where it blocks
+  // nothing: an entry younger than it could not retire past it anyway. When it becomes the head, the
+  // grant names it and it parks - and only then is the engine free for a load behind it.
+  logic grant_names_incoming;
+  assign grant_names_incoming = st_commit_valid_i && (st_commit_idx_i == up_req_i.idx) &&
+                                (st_commit_xid_i == up_req_i.xid);
+
+  logic accept_park, accept_load;
   always_comb begin
-    // A store always parks. Sending it into the engine would make the engine busy for the whole wait
-    // and undo the point of this module; the forward path below is what feeds it.
-    accept_park = up_valid_i && up_is_store && !park_vld_q;
+    accept_park = up_valid_i && up_is_store && !park_vld_q && grant_names_incoming;
     // A load goes straight through when the engine can take it and its bytes are not covered by the
-    // parked store. It is *not* blocked by the park itself: a parked store that is not the oldest
-    // entry is waiting for an older load to retire, and refusing that load here would deadlock the
-    // queue against itself.
-    accept_pass = up_valid_i && !up_is_store && dn_ready_i && !bus_busy_i;
-    up_ready_o  = (accept_park || accept_pass) && !load_blocked;
+    // parked store.
+    accept_load = up_valid_i && !up_is_store && dn_ready_i && !bus_busy_i;
+    up_ready_o  = (accept_park || accept_load) && !load_blocked;
     overlap_block_o = up_valid_i && load_blocked;
   end
 
@@ -152,7 +162,9 @@ module sxrv_memctx (
   logic fwd;
   assign fwd = park_granted && dn_ready_i && !bus_busy_i;
 
-  assign dn_valid_o = fwd || accept_pass;
+  // A store never goes straight into the engine: it parks, and the forward path below is the only
+  // way it reaches the engine.
+  assign dn_valid_o = fwd || accept_load;
   assign dn_req_o   = fwd ? park_q : up_req_i;
 
   // ---------------------------------------------------------------------------
@@ -195,13 +207,15 @@ module sxrv_memctx (
     end
   end
 
-  // The engine never sees a store this module has not been granted: that is the property the whole
-  // module exists to keep, and a violation would be a store with no sanctioned order. Simulation
-  // only, because the synthesis front-end rejects `$fatal` in this shape (the flow defines SXRV_SYNTH).
+  // The engine sees a store only through the grant path, and a parked store is only ever forwarded
+  // once its grant has arrived. Simulation only, because the synthesis front-end rejects `$fatal` in
+  // this shape (the flow defines SXRV_SYNTH).
 `ifndef SXRV_SYNTH
   always_ff @(posedge clk_i) begin
     if (rst_ni && dn_valid_o && dn_ready_i && (dn_req_o.op == sxrv_pkg::OP_VST) && !fwd)
       $fatal(1, "sxrv_memctx: a store reached the engine without its grant");
+    if (rst_ni && fwd && !park_granted)
+      $fatal(1, "sxrv_memctx: a parked store was forwarded before it was granted");
   end
 `endif
 

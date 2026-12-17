@@ -5139,3 +5139,33 @@ That is a three-line change to `sxrv_memctx.sv`'s admission block and a re-run o
 is **not** made in this commit: this one records the answer to the question, so that the next attempt
 starts from a cause instead of from a design. `sxrv_memctx.sv` remains uninstantiated and the three
 kernels remain the baseline they were verified at in §15.64.
+
+#### 15.64.2 The head-store rule does not fix it, and the failure moved
+
+§15.64.1 predicted that parking only the store the grant names - the head at accept - would remove the
+deadlock. It was implemented and measured, and the kernel says it did not:
+
+| kernel | baseline | park v1 (always park) | park v2 (head only) |
+| --- | --- | --- | --- |
+| `stream` | 1 340 | 1 344 | 1 344 |
+| `dual` | 1 940 | 1 948 | 1 948 |
+| `pipe` | 1 046 | **400 714** | **400 714** |
+
+The integrated tree was reverted again, and this time the revert is exact rather than argued: the only
+files that changed are `sxrv_backend.sv`, which is restored byte for byte to the state commit `bc93503`
+verified at 1 340 / 1 940 / 1 046 and 1 092 checks, and `sxrv_memctx.sv`, which nothing instantiates.
+`git diff` on the tracked tree is empty apart from the report.
+
+Two things are worth more than the number. First, the v2 run reports the *same* 400 714 and the same
+`dispatches=10 accepts=17`: the queue stops dispatching with seven entries it has accepted and never
+issued. That is a queue-side signature, not a memory-engine one - the engine in v2 is idle whenever the
+parked store is waiting, so the engine is not the thing that is stuck. Second, the hypothesis in
+§15.64.1 was derived from reading the admission rule and the grant, and it was still wrong in the
+direction that matters: the deadlock is downstream of both. The next question is therefore not about
+`st_commit` or about admission but about the *port filter*: whether a store refused at a dispatch port is
+ever offered again when it becomes the head, or whether the filter records the refusal and moves on. A
+refused store that is not retried explains 10 of 17 without any memory involvement at all, and it is a
+`+disptrace` run away rather than a rebuild.
+
+`sxrv_memctx.sv` is kept, uninstantiated, with both admission rules in its history. Item 3 stays open and
+its cost is now three measurements rather than an argument.
