@@ -5264,3 +5264,27 @@ whose need is real - two destinations, one allocator - but whose RTL was never r
 Both are open, with their failure recorded rather than their intent. The next attempt at either should
 start by building `tb_sxrv_core` before writing a check, and by writing the directed stimulus so that
 each dispatch is a separate `start` pulse - the two mistakes this commit made.
+
+#### 15.65.2 The second attempt at the kill fix, and the two facts it produced
+
+The fix was re-applied with the lane's port name checked (`flush_i` really is the lane's kill input), the
+stimulus rewritten so each dispatch is its own single-cycle `start` pulse, and the bench built before any
+claim was made this time. Two checks failed, and both are informative:
+
+- **`started_q` cannot survive a kill.** The design left it alone on the theory that a squash does not
+  change whether a register has been written in its lifetime. The bench says otherwise in the only place
+  that matters: after a kill, the architectural registers hold their *committed* contents, and a query for
+  element 0 of pr 0-3 must answer ready. Leaving `started_q` cleared by the killed dispatch makes those
+  reads come back not-ready, which is the "four query ports" check failing after the kill test. So the
+  kill must restore `started_q[p] = (p < ARCH)` - the same value reset gives - and clear the rest.
+- **Seven dispatches did not produce seven entries.** The count was wrong with a stimulus that is now
+  correct, so the difference is in the hardware path, and the candidates are narrow: `NSLOT` was not
+  passed by the bench (it takes the module's default of 24, clamped to `PHYS` = 8), or one of the seven
+  dispatches did not allocate because its register already held an entry from the earlier part of the
+  bench. Both are worth one debug print before the next edit, not another rewrite.
+
+Reverted again to `de5f9f1`. The lesson this time is narrower than the last one and worth keeping: the
+first failure was a test that could not pass, this one is a design that could almost pass - and the
+difference was found by building the bench before believing the diff. `sxrv_groupscore` remains without a
+kill input and the live set remains leaky on a killed compute producer; the fix now has a specified shape
+(empty the table, *restore* `started_q` for the architectural set) and two known traps.
