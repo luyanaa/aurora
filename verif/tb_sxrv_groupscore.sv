@@ -24,11 +24,20 @@ module tb_sxrv_groupscore;
   localparam int unsigned ELEMS   = 8;
   localparam int unsigned PR_BITS = 4;
   localparam int unsigned NQ      = 4;
+  // Passed explicitly, and smaller than PHYS, so the bench also pins that the parameter reaches the
+  // table: with seven entries the live set can hold exactly the seven producers the last section
+  // dispatches, and an eighth would trip the module's own $fatal.
+  localparam int unsigned NSLOT   = 7;
 
   logic              clk;
   logic              rst_n;
-  logic              start, finish, writes_vreg;
+  logic              flush;
+  // The committed map the bench models: the identity, i.e. pr 0..ARCH-1 hold architectural contents.
+  // The table restores its "whole" bits from this on a kill.
+  logic [PHYS-1:0]   flush_map;
+  logic              start, fill_start, finish, writes_vreg;
   logic [PR_BITS-1:0] pr_dst;
+  logic [PR_BITS-1:0] fill_start_pr;
   localparam int unsigned FG = sxrv_pkg::VRF_FILL_GRANS;
   logic              wr0_valid;
   logic [FG-1:0]     wr1_valid;   // one bit per granule of the memory port's window
@@ -43,7 +52,7 @@ module tb_sxrv_groupscore;
 
   // The module's live set is min(NSLOT, PHYS) entries; the bench keeps the same rule so it can look
   // for a register's entry without trusting that the table is empty.
-  localparam int unsigned NLIVE = (PHYS < 24) ? PHYS : 24;
+  localparam int unsigned NLIVE = (PHYS < NSLOT) ? PHYS : NSLOT;
   bit six_has_entry;
 
   sxrv_groupscore #(
@@ -51,11 +60,16 @@ module tb_sxrv_groupscore;
       .ARCH    (ARCH),
       .ELEMS   (ELEMS),
       .PR_BITS (PR_BITS),
-      .NQ      (NQ)
+      .NQ      (NQ),
+      .NSLOT   (NSLOT)
   ) dut (
       .clk_i         (clk),
       .rst_ni        (rst_n),
+      .flush_i       (flush),
+      .flush_map_i   (flush_map),
       .start_i       (start),
+      .fill_start_i  (fill_start),
+      .fill_start_pr_i(fill_start_pr),
       .finish_i      (finish),
       .writes_vreg_i (writes_vreg),
       .pr_dst_i      (pr_dst),
@@ -113,15 +127,63 @@ module tb_sxrv_groupscore;
     ready = q_ready[0];
   endtask
 
+  // One dispatch pulse, one cycle: the renamer hands this lane an operation whose destination is
+  // `pr`. Single-cycle by construction - the pulse spans exactly one posedge - because a start held
+  // for two cycles is two dispatches, and a check that counted entries after it would be counting
+  // something else.
+  task automatic dispatch(input logic [PR_BITS-1:0] pr);
+    @(negedge clk);
+    start       = 1'b1;
+    writes_vreg = 1'b1;
+    pr_dst      = pr;
+    @(negedge clk);
+    start       = 1'b0;
+    writes_vreg = 1'b0;
+  endtask
+
+  // One kill pulse, one cycle. The lane clears `done_o` on a kill rather than pulsing it, so this is
+  // the only event a killed producer ever gets.
+  task automatic kill();
+    @(negedge clk);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+  endtask
+
+  // Entries the table holds, all of them: the live set's occupancy, which is what a kill has to
+  // return to zero and what a pair of same-cycle dispatches has to grow by two.
+  function automatic int unsigned live_total();
+    int unsigned n;
+    n = 0;
+    for (int unsigned s = 0; s < NLIVE; s++)
+      if (dut.slot_vld_q[s]) n++;
+    return n;
+  endfunction
+
+  // Entries carrying a given register's tag: one per register is the table's invariant, so this is
+  // also how a duplicate allocation is caught.
+  function automatic int unsigned live_of(input logic [PR_BITS-1:0] pr);
+    int unsigned n;
+    n = 0;
+    for (int unsigned s = 0; s < NLIVE; s++)
+      if (dut.slot_vld_q[s] && (dut.slot_tag_q[s] == pr)) n++;
+    return n;
+  endfunction
+
   bit rdy;
   int unsigned p;
+  int unsigned before_kill;
 
   initial begin
     clk         = 1'b0;
     rst_n       = 1'b0;
+    flush       = 1'b0;
+    flush_map   = {{(PHYS-ARCH){1'b0}}, {ARCH{1'b1}}};
     checks      = 0;
     errors      = 0;
     start       = 1'b0;
+    fill_start  = 1'b0;
+    fill_start_pr = '0;
     finish      = 1'b0;
     writes_vreg = 1'b0;
     pr_dst      = '0;
@@ -352,6 +414,82 @@ module tb_sxrv_groupscore;
     #0.1;
     chk("all four query ports answer independently",
         (q_ready === 4'b1111));
+
+    // ------------------------------------------------------- two dispatches in one cycle
+    // The lane is one port for compute and one for memory, and the queue can use both in the same
+    // cycle (reports/15 section 15.66). A single allocator would serve the compute dispatch and drop
+    // the memory one, and a load's register with no entry answers "nothing written" for the rest of
+    // the kernel - the consumer behind it waits on elements the load has already delivered.
+    kill();
+    @(negedge clk);
+    start         = 1'b1;
+    writes_vreg   = 1'b1;
+    pr_dst        = 4'd0;
+    fill_start    = 1'b1;
+    fill_start_pr = 4'd1;
+    @(negedge clk);
+    start         = 1'b0;
+    writes_vreg   = 1'b0;
+    fill_start    = 1'b0;
+    #0.1;
+    chk("a compute and a memory dispatch in one cycle both get an entry",
+        (live_of(4'd0) == 1) && (live_of(4'd1) == 1));
+    q(4'd0, 0, rdy);
+    chk("... the compute destination is cleared", !rdy);
+    q(4'd1, 0, rdy);
+    chk("... and so is the memory destination", !rdy);
+    w0(4'd0, 0);
+    q(4'd0, 0, rdy);
+    chk("... and they advance independently", rdy);
+    q(4'd1, 0, rdy);
+    chk("... the unfinished one staying empty", !rdy);
+
+    // The same register named by both dispatches in one cycle is one lifetime, not two: two entries
+    // with one tag would answer each other's queries, and a kill-targeted rollback would free the
+    // register twice.
+    @(negedge clk);
+    start         = 1'b1;
+    writes_vreg   = 1'b1;
+    pr_dst        = 4'd2;
+    fill_start    = 1'b1;
+    fill_start_pr = 4'd2;
+    @(negedge clk);
+    start         = 1'b0;
+    writes_vreg   = 1'b0;
+    fill_start    = 1'b0;
+    #0.1;
+    chk("one register named by both dispatches holds exactly one entry", live_of(4'd2) == 1);
+    q(4'd2, 0, rdy);
+    chk("... and that entry is cleared", !rdy);
+
+    // ---------------------------------------------------------------- a kill returns to reset
+    // A kill rolls the renamer back to the committed mapping, so nothing is mid-lifetime and the
+    // architectural registers hold defined contents again. Both halves are checked: the table empties
+    // (a leaked entry is a slot the live set cannot spare, and the lane clears `done_o` on a kill
+    // rather than pulsing it, so a killed producer never reaches finish_i), and `started_q` is
+    // *restored* rather than cleared (an architectural register that answers "empty" after a kill
+    // stalls the next kernel's first instruction).
+    kill();
+    for (int unsigned k = 0; k < NLIVE; k++) dispatch(4'(k));
+    #0.1;
+    before_kill = live_total();
+    chk($sformatf("seven single-cycle dispatches make seven entries (saw %0d)", before_kill),
+        before_kill == NLIVE);
+    kill();
+    #0.1;
+    chk($sformatf("a kill empties the table (%0d entries before)", before_kill),
+        live_total() == 0);
+    q(4'd0, 7, rdy);
+    chk("an architectural register is whole again after a kill", rdy);
+    q(4'd5, 0, rdy);
+    chk("a register above the architectural set is not", !rdy);
+    dispatch(4'd5);
+    #0.1;
+    q(4'd5, 0, rdy);
+    chk("a dispatch after the kill is untracked until its first write", !rdy);
+    w0(4'd5, 0);
+    q(4'd5, 0, rdy);
+    chk("... which is what makes it readable", rdy);
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d", checks, errors);

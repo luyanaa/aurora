@@ -55,6 +55,12 @@ module sxrv_rat #(
     // through the same map rather than special-cased.
     input  logic [AR_BITS-1:0]      lookup_arch_i [4],
     output logic [PR_BITS-1:0]      lookup_pr_o [4],
+    // The committed map's image: one bit per physical register, set for the registers that hold an
+    // architectural register's contents. Not the same as `p < ARCH` once renaming has run - the
+    // committed map scatters across the whole physical file - and the lanes need the difference: a
+    // kill makes every register that is *not* in this set undefined, while the ones in it still hold
+    // the architectural contents a tail merge reads.
+    output logic [PHYS_N-1:0]       arch_bm_o,
     // Status.
     output logic [7:0]              free_count_o
 );
@@ -97,6 +103,14 @@ module sxrv_rat #(
 
   for (genvar a = 0; a < 4; a++) begin : gen_lookup
     assign lookup_pr_o[a] = spec[lookup_arch_i[a]];
+  end
+
+  // The committed image, decoded one register at a time. ARCH comparators into a PHYS-wide OR: the
+  // same shape as the flush path already uses to rebuild the free bitmap, and it is not on any
+  // instruction's critical path - the lanes sample it in the kill cycle only.
+  always_comb begin
+    arch_bm_o = '0;
+    for (int unsigned a = 0; a < ARCH; a++) arch_bm_o[PW'(arch[a])] = 1'b1;
   end
 
   // ---------------------------------------------------------------------------

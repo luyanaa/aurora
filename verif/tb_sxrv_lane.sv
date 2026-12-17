@@ -75,6 +75,11 @@ module tb_sxrv_lane;
 
   always #1 clk = ~clk;
 
+  // The committed map this bench models: the identity, which is what the renamer holds from reset.
+  // The lane's readiness table restores its "whole" bits from this mask on a kill.
+  localparam logic [sxrv_pkg::VRF_PHYS_SIM-1:0] ARCH_BM =
+      (sxrv_pkg::VRF_PHYS_SIM'($unsigned(64'h1) << sxrv_pkg::ARCH_VREGS)) - 1'b1;
+
   sxrv_lane #(
       .LANE_ID (0),
       .REGS    (REGS),
@@ -83,6 +88,7 @@ module tb_sxrv_lane;
       .clk_i        (clk),
       .rst_ni       (rst_n),
       .flush_i      (flush),
+      .arch_bm_i    (ARCH_BM),
       .start_i      (start),
       .writes_vreg_i(1'b1),
       .fill_start_i (1'b0),

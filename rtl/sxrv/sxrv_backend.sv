@@ -56,6 +56,9 @@ module sxrv_backend #(
     output sxrv_pkg::done_t             done_o [NUM_FU],
     // The single kill, from whichever module owns the sequencer.
     input  logic                        kill_i,
+    // The committed map's image, which the lanes' readiness tables sample in the kill cycle: see
+    // sxrv_groupscore's flush_map_i. It travels with the kill because it is the same event.
+    input  logic [sxrv_pkg::VRF_PHYS_SIM-1:0] arch_bm_i,
     // Store commit grant, latched by both memory units against (idx, xid).
     input  logic                        st_commit_valid_i,
     input  logic [sxrv_pkg::IDX_W-1:0]  st_commit_idx_i,
@@ -218,6 +221,7 @@ module sxrv_backend #(
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
       .flush_i      (kill),
+      .arch_bm_i    (arch_bm_i),
       .disp_valid_i (unit_valid[int'(sxrv_pkg::FU_VFU)]),
       .disp_ready_o (unit_ready[int'(sxrv_pkg::FU_VFU)]),
       .disp_req_i   (unit_req[int'(sxrv_pkg::FU_VFU)]),

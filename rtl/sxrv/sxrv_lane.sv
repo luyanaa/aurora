@@ -70,6 +70,9 @@ module sxrv_lane #(
     input  logic                         clk_i,
     input  logic                         rst_ni,
     input  logic                         flush_i,
+    // The committed map's image, sampled in the kill cycle by the readiness table: after a squash the
+    // registers in this set still hold architectural contents, and every other register is undefined.
+    input  logic [sxrv_pkg::VRF_PHYS_SIM-1:0] arch_bm_i,
     // ---------------------------------------------------------------- dispatch
     input  logic                         start_i,      // one pulse per operation
     // Whether this operation produces a vector register. A store does not, and its start must not
@@ -339,6 +342,8 @@ module sxrv_lane #(
   ) i_grp (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
+      .flush_i       (flush_i),
+      .flush_map_i   (arch_bm_i),
       .start_i       (start_i),
       .fill_start_i  (fill_start_i),
       .fill_start_pr_i(fill_start_pr_i),

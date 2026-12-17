@@ -80,6 +80,23 @@ module sxrv_groupscore #(
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
+    // The core has killed everything in flight; this lane's view of it is that no producer owns a
+    // register any more. The table returns to exactly its reset state - no entries, the architectural
+    // mappings whole, every other physical register undefined - because that is what the register file
+    // itself now holds: a kill rolls the renamer back to the committed mapping, so nothing is
+    // mid-lifetime and nothing above the architectural set has defined contents.
+    //
+    // Without this port the table leaks: the lane clears `done_o` on a kill instead of pulsing it
+    // (sxrv_lane.sv, the flush branch), so a killed producer never reaches finish_i and its entry -
+    // a slot the live set cannot spare - is never freed.
+    input  logic                        flush_i,
+    // The committed map's image, valid in the kill cycle: which physical registers hold architectural
+    // contents. A kill makes every register *outside* this set undefined and leaves the ones inside it
+    // whole, because their contents are what the architectural names now read. This cannot be
+    // reconstructed from the register index - `p < ARCH` is the mask only before the first rename - and
+    // the failure it causes is not subtle: a tail merge reads the committed destination of its own
+    // operation, so if that register reads as empty the lane waits for a write that never comes.
+    input  logic [PHYS-1:0]             flush_map_i,
     // The operation in progress has finished: its destination is whole, whatever the writes landed
     // on. This is what keeps a consumer from waiting for an element its producer will never write.
     // A new lifetime begins: the operation that owns pr_dst_i has been dispatched, so whatever the
@@ -199,9 +216,17 @@ module sxrv_groupscore #(
   // ---------------------------------------------------------------------------
   // Allocation, release and the reset a dispatch performs
   // ---------------------------------------------------------------------------
-  logic        alloc_vld, alloc_free;
-  logic [PW-1:0] alloc_pr;
-  logic [SW-1:0] alloc_idx;
+  // Two allocators, not one. A lane can be told two things in the same cycle - a compute operation
+  // dispatched to it, and a memory operation dispatched to fill a register - and they name different
+  // registers. A single allocator takes whichever the priority chain ranks first and drops the other,
+  // which leaves the dropped producer's register untracked: with no entry and `started` clear it
+  // answers "nothing written" forever, and the consumer that waits on it waits for the whole kernel.
+  // The two dispatch events therefore get an allocator each, and the write-without-dispatch
+  // fallbacks share those two rather than asking for two more ports into the same table.
+  logic           alloc_a_vld, alloc_b_vld;
+  logic           alloc_a_ok,  alloc_b_ok;
+  logic [PW-1:0]  alloc_a_pr,  alloc_b_pr;
+  logic [SW-1:0]  alloc_a_idx, alloc_b_idx;
   logic [SLOTS-1:0] start_hit, fill_hit;
   logic        clear_vld;                       // a dispatch: this register's lifetime restarts
   logic [PW-1:0] clear_pr;
@@ -215,29 +240,67 @@ module sxrv_groupscore #(
     clear_pr  = PW'(pr_dst_i);
   end
 
-  // One allocation per cycle, in the order the events can arrive. A dispatch comes first: it is the
-  // event that *creates* a lifetime. A write that lands on element 0 of a register with no entry and
-  // no `started` bit is the same event observed where it happens - the module's third rule - and it
-  // is also the only way an entry can appear without a dispatch, which is why it can allocate too.
+  // Allocator A takes the compute side, allocator B the memory side, and each falls back to its own
+  // write port. A fallback is suppressed when the other allocator - or this one - is already naming
+  // the same register this cycle, because two entries for one register break the table's invariant
+  // (the queries match on the tag, and the second entry would answer for the first).
+  logic        w0_fb, w1_fb;
   always_comb begin
-    if (clear_vld && !(|start_hit))        begin alloc_vld = 1'b1; alloc_pr = PW'(pr_dst_i); end
-    else if (fill_start_i && !(|fill_hit)) begin alloc_vld = 1'b1; alloc_pr = PW'(fill_start_pr_i); end
-    else if (wr0_valid_i && (wr0_elem_i == '0) && !(|w0_hit) && !started_q[PW'(wr0_pr_i)])
-                                           begin alloc_vld = 1'b1; alloc_pr = PW'(wr0_pr_i); end
-    else if (wr1_valid_i[0] && (wr1_elem_i == '0) && !(|w1_hit) && !started_q[PW'(wr1_pr_i)])
-                                           begin alloc_vld = 1'b1; alloc_pr = PW'(wr1_pr_i); end
-    else                                   begin alloc_vld = 1'b0; alloc_pr = '0; end
+    alloc_a_vld = 1'b0;
+    alloc_a_pr  = '0;
+    alloc_b_vld = 1'b0;
+    alloc_b_pr  = '0;
+
+    if (clear_vld && !(|start_hit)) begin
+      alloc_a_vld = 1'b1;
+      alloc_a_pr  = PW'(pr_dst_i);
+    end
+    if (fill_start_i && !(|fill_hit) && !(alloc_a_vld && (alloc_a_pr == PW'(fill_start_pr_i)))) begin
+      alloc_b_vld = 1'b1;
+      alloc_b_pr  = PW'(fill_start_pr_i);
+    end
+
+    // The third and fourth sources are the same event observed where it happens: a first write at
+    // element 0 to a register nobody has started. They exist so a table that somehow missed a
+    // dispatch still tracks the producer instead of answering for it.
+    w0_fb = wr0_valid_i && (wr0_elem_i == '0) && !(|w0_hit) && !started_q[PW'(wr0_pr_i)] &&
+            !(alloc_a_vld && (alloc_a_pr == PW'(wr0_pr_i))) &&
+            !(alloc_b_vld && (alloc_b_pr == PW'(wr0_pr_i)));
+    w1_fb = wr1_valid_i[0] && (wr1_elem_i == '0) && !(|w1_hit) && !started_q[PW'(wr1_pr_i)] &&
+            !(alloc_a_vld && (alloc_a_pr == PW'(wr1_pr_i))) &&
+            !(alloc_b_vld && (alloc_b_pr == PW'(wr1_pr_i)));
+
+    if (!alloc_a_vld && w0_fb) begin
+      alloc_a_vld = 1'b1;
+      alloc_a_pr  = PW'(wr0_pr_i);
+    end
+    if (!alloc_b_vld && w1_fb && !(alloc_a_vld && (alloc_a_pr == PW'(wr1_pr_i)))) begin
+      alloc_b_vld = 1'b1;
+      alloc_b_pr  = PW'(wr1_pr_i);
+    end
+    if (!alloc_a_vld && w1_fb) begin
+      alloc_a_vld = 1'b1;
+      alloc_a_pr  = PW'(wr1_pr_i);
+    end
   end
 
-  // Lowest free entry. The loop runs downwards so the last assignment is the lowest index.
+  // Lowest two free entries, in one ascending pass: the first free entry goes to A, the next to B.
   always_comb begin
-    alloc_idx  = '0;
-    alloc_free = 1'b0;
-    for (int unsigned s = SLOTS; s > 0; s--)
-      if (!slot_vld_q[s-1]) begin
-        alloc_idx  = SW'(s-1);
-        alloc_free = 1'b1;
+    alloc_a_ok  = 1'b0;
+    alloc_a_idx = '0;
+    alloc_b_ok  = 1'b0;
+    alloc_b_idx = '0;
+    for (int unsigned s = 0; s < SLOTS; s++) begin
+      if (!slot_vld_q[s]) begin
+        if (!alloc_a_ok) begin
+          alloc_a_ok  = 1'b1;
+          alloc_a_idx = SW'(s);
+        end else if (!alloc_b_ok) begin
+          alloc_b_ok  = 1'b1;
+          alloc_b_idx = SW'(s);
+        end
       end
+    end
   end
 
   // ---------------------------------------------------------------------------
@@ -269,19 +332,31 @@ module sxrv_groupscore #(
       slot_vld_q  <= '0;
       slot_tag_q  <= '0;
       slot_cnt_q  <= '0;
+    end else if (flush_i) begin
+      // A kill returns this table to the committed state, because that is what the register file holds
+      // again: every producer in flight is gone, so no register is mid-lifetime, and the registers the
+      // committed map names are defined again. `started_q` is therefore *restored* rather than merely
+      // cleared, and it is restored from the map rather than from the register index - after the first
+      // rename the set of registers holding architectural contents is scattered across the file, and a
+      // tail merge reads exactly such a register (the committed destination of its own operation).
+      for (int unsigned p = 0; p < PHYS; p++)
+        started_q[p] <= flush_map_i[p];
+      slot_vld_q  <= '0;
     end else begin
       for (int unsigned s = 0; s < SLOTS; s++) begin
-        logic        alloc_this, reset_this, free_this;
+        logic        alloc_a_this, alloc_b_this, alloc_this, reset_this, free_this;
         logic [PW-1:0] this_pr;
         logic [CW-1:0] base, nxt;
 
-        alloc_this = alloc_vld && (alloc_idx == SW'(s));
+        alloc_a_this = alloc_a_vld && alloc_a_ok && (alloc_a_idx == SW'(s));
+        alloc_b_this = alloc_b_vld && alloc_b_ok && (alloc_b_idx == SW'(s));
+        alloc_this   = alloc_a_this || alloc_b_this;
         // A dispatch to a register that still has an entry restarts that entry's walk rather than
         // allocating a second one: one entry per register is an invariant of the table.
         reset_this = (clear_vld && start_hit[s]) || (fill_start_i && fill_hit[s]);
         free_this  = finish_i && writes_vreg_i && fin_hit[s];
 
-        this_pr = alloc_this ? alloc_pr : slot_tag_q[s];
+        this_pr = alloc_a_this ? alloc_a_pr : (alloc_b_this ? alloc_b_pr : slot_tag_q[s]);
         base    = (alloc_this || reset_this) ? '0 : slot_cnt_q[s];
         nxt     = step(base, wr0_valid_i, PW'(wr0_pr_i), wr0_elem_i, this_pr);
         for (int unsigned g = 0; g < FILL_GRANS; g++)
@@ -289,7 +364,7 @@ module sxrv_groupscore #(
 
         if (alloc_this || reset_this) begin
           slot_vld_q[s] <= 1'b1;
-          slot_tag_q[s] <= alloc_this ? alloc_pr : slot_tag_q[s];
+          slot_tag_q[s] <= this_pr;
           slot_cnt_q[s] <= nxt;
         end else if (free_this) begin
           slot_vld_q[s] <= 1'b0;
@@ -319,9 +394,12 @@ module sxrv_groupscore #(
   // only: the synthesis front-end rejects `$fatal` in this shape, and the flow passes SXRV_SYNTH.
 `ifndef SXRV_SYNTH
   always_ff @(posedge clk_i) begin
-    if (rst_ni && alloc_vld && !alloc_free)
+    if (rst_ni && !flush_i && alloc_a_vld && !alloc_a_ok)
       $fatal(1, "sxrv_groupscore: %0d entries busy, a producer was dispatched for register %0d",
-             SLOTS, alloc_pr);
+             SLOTS, alloc_a_pr);
+    if (rst_ni && !flush_i && alloc_b_vld && !alloc_b_ok)
+      $fatal(1, "sxrv_groupscore: %0d entries busy, a second producer was dispatched in the same cycle, for register %0d",
+             SLOTS, alloc_b_pr);
   end
 `endif
 

@@ -93,6 +93,11 @@ module sxrv_sequencer #(
     // recovery, and a unit that only sees flush_i keeps running through a fault. The core
     // forwards this to every unit and closes its VRF ports with it in the kill cycle.
     output logic                        flush_o,
+    // The committed map's image, one bit per physical register. The lanes' readiness frontier needs
+    // it for the same reason the free list does: a kill makes every register outside this set
+    // undefined, and inside it the architectural contents are still there. `p < ARCH_VREGS` is only
+    // the same set before the first rename.
+    output logic [PHYS-1:0]             arch_bm_o,
     // A store may write memory. High while the oldest entry in the queue is a store that has not
     // completed; the memory units latch it against the idx/xid of the operation they hold, so a
     // stale grant cannot reach a younger store and a grant for a killed operation cannot arrive at
@@ -344,6 +349,7 @@ module sxrv_sequencer #(
       .rollback_pr_i   (retire_entry.pr_old),
       .lookup_arch_i (lookup_arch),
       .lookup_pr_o   (lookup_pr),
+      .arch_bm_o     (arch_bm_o),
       .free_count_o  (free_pr_o)
   );
 

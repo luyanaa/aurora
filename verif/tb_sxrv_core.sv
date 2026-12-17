@@ -575,7 +575,26 @@ module tb_sxrv_core;
       @(negedge clk);
       n++;
     end
-    if (n >= limit) $display("  wait_idle: timed out after %0d cycles", limit);
+    if (n >= limit) begin
+      // A timeout dump, because the interesting failures here are waits, not wrong answers: the core
+      // stays busy forever when a lane blocks on an element no producer will ever write. The five
+      // query ports and the frontier table are the whole state of that question - the register a lane
+      // is waiting for, whether the table tracks it, and how far it has been written.
+      $display("  wait_idle: timed out after %0d cycles", limit);
+      $display("  busy=%b empty=%b vfu_busy=%b", busy, empty, dut.i_backend.i_vfu.busy_o);
+      $display("  lane0 op=%0d busy=%b collect=%b src_ready=%b q_pr=%0d/%0d/%0d/%0d/%0d",
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.op_q,
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.busy_o,
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.collect_q,
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.src_ready,
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.q_pr_i[0],
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.q_pr_i[1],
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.q_pr_i[2],
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.q_pr_i[3],
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.q_pr_i[4]);
+      $display("  q_ready=%b", dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.q_ready_o);
+      $display("  started=%b", dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.started_o);
+    end
   endtask
 
   // Dispatch trace: what the sequencer actually sends to which unit.

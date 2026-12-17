@@ -231,6 +231,9 @@ module tb_sxrv_soc;
       .done_valid_o      (vec_done_valid),
       .done_o            (vec_done),
       .kill_i            (1'b0),
+      // No kill in this bench, so the committed mask is never sampled. It is still given the identity,
+      // which is what the renamer holds from reset, rather than left dangling.
+      .arch_bm_i         ((sxrv_pkg::VRF_PHYS_SIM'($unsigned(64'h1) << sxrv_pkg::ARCH_VREGS)) - 1'b1),
       .st_commit_valid_i (vec_st_commit_valid),
       .st_commit_idx_i   (vec_st_commit_idx),
       .st_commit_xid_i   (vec_st_commit_xid),

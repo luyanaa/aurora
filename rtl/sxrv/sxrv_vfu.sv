@@ -35,6 +35,9 @@ module sxrv_vfu #(
     input  logic                    clk_i,
     input  logic                    rst_ni,
     input  logic                    flush_i,
+    // The committed map's image: forwarded to every lane's readiness table, which needs it to know
+    // which registers still hold architectural contents in the kill cycle.
+    input  logic [sxrv_pkg::VRF_PHYS_SIM-1:0] arch_bm_i,
     // ------------------------------------------------------------ dispatch (FU_VFU)
     input  logic                    disp_valid_i,
     output logic                    disp_ready_o,
@@ -194,6 +197,7 @@ module sxrv_vfu #(
         .clk_i         (clk_i),
         .rst_ni        (rst_ni),
         .flush_i       (flush_i),
+        .arch_bm_i     (arch_bm_i),
         .start_i       (start[l]),
         .instr_i       (instr_lane),
         .pr_src1_i     (src1_lane),

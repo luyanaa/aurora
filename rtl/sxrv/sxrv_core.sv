@@ -152,6 +152,10 @@ module sxrv_core #(
   // unit wired to flush_i alone keeps executing through a fault, and its write-backs land on
   // physical registers that the recovery has already recycled.
   logic                                     seq_kill;
+  // The committed map's image, forwarded with the kill: a lane's readiness table needs to know which
+  // registers still hold architectural contents after a squash, and after the first rename that set
+  // is no longer "the first ARCH_VREGS indices".
+  logic [sxrv_pkg::VRF_PHYS_SIM-1:0]        seq_arch_bm;
 
   // Store commit, routed to both memory units. Only one of them can be busy at a time, so both see the
   // same grant and each latches it only if it names the operation it holds.
@@ -198,6 +202,7 @@ module sxrv_core #(
       .fault_id_o     (fault_id_o),
       .fault_tval_o   (fault_tval_o),
       .flush_o        (seq_kill),
+      .arch_bm_o      (seq_arch_bm),
       .st_commit_valid_o(st_commit_valid),
       .st_commit_idx_o (st_commit_idx),
       .st_commit_xid_o (st_commit_xid),
@@ -247,6 +252,7 @@ module sxrv_core #(
       .done_valid_o      (done_valid),
       .done_o            (done),
       .kill_i            (seq_kill),
+      .arch_bm_i         (seq_arch_bm),
       .st_commit_valid_i (st_commit_valid),
       .st_commit_idx_i   (st_commit_idx),
       .st_commit_xid_i   (st_commit_xid),

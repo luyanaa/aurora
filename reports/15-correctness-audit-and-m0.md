@@ -5288,3 +5288,123 @@ first failure was a test that could not pass, this one is a design that could al
 difference was found by building the bench before believing the diff. `sxrv_groupscore` remains without a
 kill input and the live set remains leaky on a killed compute producer; the fix now has a specified shape
 (empty the table, *restore* `started_q` for the architectural set) and two known traps.
+
+### 15.66 The table was never short and the build was never broken; the kill needed the map
+
+Both remaining review findings (§5.1 was closed in §15.64, §5.2 and §5.3 were open) are implemented
+in this commit and measured. The path to them went through two of this project's own earlier claims,
+and both were wrong.
+
+#### 15.66.1 First, the claim that could not be checked: `tb_sxrv_core` did not compile
+
+§15.65.1 recorded that the core testbench "did not **compile** (`make -C build/obj_core ... exited
+with 2`)" and read that as evidence about the lane wiring: *"the lane's new `.flush_i` connection to
+the frontier is either out of scope in that instance or its shape does not match."* §15.65.2 repeated
+it as the load-bearing justification for reverting both changes. **Both readings were wrong.** The
+build log, which was never opened, says:
+
+```
+%Error: Verilator threw signal 15. Suggest trying --debug --gdbbt
+%Error: Command Failed ulimit -s unlimited ... verilator_bin ...
+RC=255
+```
+
+Signal 15 is `SIGTERM` to `verilator_bin` in mid-elaboration, not a compile error and not
+`g++` exhausting memory. The evidence for that reading was collected before any edit was attempted
+again: the kernel log has no OOM kill (its only `SIGTERM` entry is `journald` from days earlier),
+`systemd-oomd` and `earlyoom` are both inactive, the session's cgroup exposes no `memory.max`, and
+`free -m` reports 9.5 GiB available of 11.9 GiB. A retry under `strace -f -e signal=all` - the
+instrument that would name a sender - recorded **no signal at all** and built to `RC=0`, and the
+binary ran `checks=43 errors=0`. The same tree, the same command, one SIGTERM.
+
+So the correct statement about that commit is narrower and less useful to a reader looking for a
+design defect: *one build was killed from outside and I did not read the log before drawing a
+conclusion about the RTL.* The lesson is the one this report keeps relearning in new clothes -
+`make lint` clean, a testbench that passes, and a testbench that *builds* are three different claims,
+and only the third one was being made, from a log that says something else.
+
+#### 15.66.2 §5.2: two allocators, and a coverage hole found under them
+
+The live set allocated one entry per cycle, in a priority chain that puts the compute dispatch
+first. With two dispatch ports a lane can be told two things in the same cycle - a compute operation
+and a memory operation dispatched to fill a register - and the second one's register was left
+untracked. An untracked register answers "nothing written yet" for every element, so the consumer
+that waits on it waits for the whole kernel; §15.63 already noted that the *capacity* was not the
+limit, and this is the bandwidth case next to it.
+
+The module now has two allocators: A takes the compute side (`start_i`) and falls back to its own
+write port, B takes the memory side (`fill_start_i`) and falls back to the write port that fills a
+window. Each suppresses itself when the other already names the same register, because that is one
+lifetime and not two - the queries match on the tag, and a second entry would answer for the first.
+The free-slot search is a single ascending pass that hands out the lowest two free entries.
+
+The bench changed more than the RTL. It never drove `fill_start_i` at all - the port was dangling,
+so the *memory-side allocation path had never been exercised* in 32 checks that all passed, including
+one named "a same-cycle pair of writes advances the frontier by both" (which drives the *write* ports,
+not the dispatch ports). The bench now drives both dispatch ports and checks the pair, the
+same-register case, and the independent advance afterwards. It also passes `NSLOT` explicitly, at 7,
+so the parameter has to reach the table for the seven-dispatch check below to mean anything.
+
+#### 15.66.3 §5.3: the kill empties the table, and the "seven dispatches" mystery was the bench
+
+`sxrv_groupscore` takes `flush_i` and, on it, empties the live set and *restores* `started_q`. The
+restore is not a formality: the lane clears `done_o` on a kill instead of pulsing it
+(`sxrv_lane.sv`, the flush branch), so a killed compute producer never reaches `finish_i` and its slot
+-leaks; and the architectural registers must read as whole immediately afterwards, because a squash
+leaves their committed contents in the file. A kill therefore has to do what reset does, for the same
+reason reset does it.
+
+The count that failed in §15.65.2 - "seven dispatches did not make seven entries" - is now measured
+rather than diagnosed: **seven** single-cycle dispatches into an empty table make **seven** entries,
+and the check prints the number it saw (`saw 7`) so a future reader sees the state and not a claim.
+The earlier shortfall was the bench's own table, which was not empty: a dispatch to a register that
+already holds an entry *resets* that entry rather than allocating a second one - the table's invariant,
+now checked directly as "one register named by both dispatches holds exactly one entry" - so seven
+dispatches over a table already holding two of those tags cannot make seven new ones.
+
+Then the restore itself was wrong, and the core testbench said so in the most expensive way available.
+`started_q[p] = (p < ARCH)` is the committed map only *before* the first rename. Afterwards the
+architectural contents are scattered across the physical file - `v3` was pr 34 in the run - and the
+consequence is not subtle, because a tail merge reads exactly such a register: `vadd` with
+`vta = 0` merges the committed destination of its own operation, so if that register reads as empty
+the lane blocks on an operand that will never be written, forever. Four checks in the SEW-32 block
+failed on `wait_idle: timed out after 2000 cycles`, and the dump added to `wait_idle` for exactly this
+purpose named it in one run: `q_pr=1/2/34/0/0 q_ready=11011` - the accumulator port, pr 34, not ready.
+
+So the mask comes from the renamer. `sxrv_rat` exports `arch_bm_o`, the committed map's image, decoded
+one register at a time (ARCH comparators into a PHYS-wide OR) - the same set its own flush path
+already builds to rebuild the free bitmap; the sequencer, the core, the backend, the VFU and the lane
+carry it with the kill, and the frontier samples it in the kill cycle. Sixty-four bits of broadcast
+per lane, sampled on one event, is the price of not guessing which registers are defined.
+
+This is the second time this item produced a fact that only a full-machine run could have produced,
+and the third time it produced one that a *directed* frontier test could not: the table's own bench
+passed throughout, because it models the committed map as the identity. §15.65.2 closed with "the fix
+now has a specified shape (empty the table, *restore* `started_q` for the architectural set)"; the shape
+was right and the *source* of the set was wrong.
+
+#### 15.66.4 What the three findings cost, and what is verified
+
+| measurement | before | after |
+| --- | --- | --- |
+| `make check` | 1 092 checks | **1 105 checks, 0 errors** |
+| frontier bench | 32 checks | **45 checks, 0 errors** |
+| `sxrv_groupscore` (sky130) | 25.6 kGE / 400 FF | **26.8 kGE / 400 FF** |
+| `sxrv_rat` (sky130) | 20.6 kGE / 704 FF | **21.8 kGE / 704 FF** |
+| measured execution side | 1 243.1 kGE | **1 247.9 kGE** |
+| `stream` / `dual` / `pipe` | 1 340 / 1 940 / 1 046 | **1 340 / 1 940 / 1 046** |
+
+The kernels do not move by a cycle, which is the honest result: both changes are about states those
+three kernels never enter (no same-cycle dispatch pair - `dual = 0` is still 0 - and no kill in the
+loop). What they buy is that a machine which *does* enter them stops being wrong, and the two blocks'
+areas are now known: 1.2 kGE for the second allocator, 1.2 kGE for the committed mask. The RAT
+measures 21.8 kGE against its 22 kGE ledger row, so it still fits its own budget after the addition;
+the frontier's growth lands in the one execution row that is measured rather than modelled, four lanes
+of it, which is the 4.8 kGE between 1 243.1 and 1 247.9.
+
+The three review findings are now closed in the only sense this report accepts: 5.1 in §15.64 with a
+measured deadlock-to-1 049-cycle fix, 5.2 and 5.3 here with regression and kernel numbers from a clean
+rebuild. What is *not* claimed: the frontier still has no way to distinguish a killed producer from a
+finished one *within* a cycle - the kill is a whole-table event, which is correct for a squash and
+useless for anything narrower - and the second memory context (`stream`'s 244 load-blocked cycles are
+loads waiting for loads) remains the next item, untouched.
