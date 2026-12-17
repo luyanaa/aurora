@@ -5102,3 +5102,40 @@ and read the log's own `kernel=` lines rather than a file that may not have been
 `sxrv_memctx.sv` should therefore be read as a design with a measured failure attached, not as a landed
 mechanism: it compiles, it is lint-clean, its ordering rule is written down and its deadlock is
 reproducible, and nothing in the datapath instantiates it.
+
+#### 15.64.1 The grant does not require the unit, so the deadlock is elsewhere - and it has a cause
+
+§15.64 left one question to answer before any RTL moved again: does the sequencer produce `st_commit`
+only while the store is held by the unit? Read, not guessed, and the answer is **no**:
+
+```systemverilog
+// rtl/sxrv/sxrv_viq.sv
+assign commit_valid_o = (count != '0) && ent[head].valid && !completed[head] &&
+                        sxrv_pkg::sxrv_is_store(ent[head].op);
+```
+
+The grant is a level function of the queue: the head is a store, it is valid, it has not completed, the
+queue is not being flushed. Nothing about where the store is, and nothing that a parked store would fail
+to satisfy. §15.64's stated hypothesis was wrong, which is why it was written as a hypothesis.
+
+So the deadlock has a different cause, and re-reading the admission rule written in that commit shows it
+without needing a waveform. **A store may be dispatched before it is the head** - the queue dispatches on
+operand readiness, and being the oldest is what the grant waits for, not what dispatch waits for. The
+park slot is one entry, and the rule was "a store always parks". Two stores therefore collide: the
+younger one is dispatched first and parks; the older one, still in the queue, cannot be dispatched
+because the park is occupied; the younger one is never granted, because it is not the head and the head
+is the store that cannot get out. `soc-pipe` reaches exactly this - ten dispatches of seventeen accepts,
+then nothing until the timeout.
+
+The fix is small and it uses a signal the module already has: park a store **only when the grant already
+names it** (`st_commit_valid_i` and the index and transaction id of the incoming request), i.e. only when
+it is the head at the moment it is accepted. Every other store goes into the engine and waits for its
+grant there, which is precisely the pre-`sxrv_memctx` behaviour and therefore no regression; the engine
+stays free only in the case that pays - the head store parked, a load admitted behind it. A store
+arriving while one is parked must still be refused, because it is younger and the parked store has not
+written.
+
+That is a three-line change to `sxrv_memctx.sv`'s admission block and a re-run of the three kernels. It
+is **not** made in this commit: this one records the answer to the question, so that the next attempt
+starts from a cause instead of from a design. `sxrv_memctx.sv` remains uninstantiated and the three
+kernels remain the baseline they were verified at in §15.64.
