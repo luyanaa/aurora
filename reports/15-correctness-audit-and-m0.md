@@ -4687,8 +4687,13 @@ and it is a different change: it trades chaining resolution for area, which is e
 chaining-granularity axis report 01 puts in the middle of its design space. That is now the experiment
 to run, and `--param` is how it will be run.
 
-The second candidate did not finish. `--param ST_FIFO=8` on the memory unit was started and produced no
-result before this section was written; the run is reproducible
+The second candidate did not finish - twice. `--param ST_FIFO=8` on the memory unit was started and
+produced no result; the second attempt reached yosys's `opt_mem_priority` pass and was killed there, the
+pass that took 26 of the first successful run's seconds and holds the whole beat-array network in memory
+at once. So the 183.9 kGE number stands from the run that completed, but it is *not* reliably
+reproducible on a two-core, 8 GiB machine: one run of three finished, which is recorded here rather than
+left for the next person to discover as a flake and distrust every measurement in this file. The run is
+reproducible
 (`python3 ppa/flows/asic_ppa.py --block sxrv_hblsu --pdk sky130 --toolchain host --param ST_FIFO=8`)
 and the committed CSV keeps the default-geometry rows, so nothing in this repository claims a number
 that was not measured. Recording a failed experiment as a failed experiment is the point of this
