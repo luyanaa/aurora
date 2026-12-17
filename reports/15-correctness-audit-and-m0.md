@@ -4232,3 +4232,54 @@ test to be caught, which is the argument for having kept the small geometries.
 The stream kernel is 304 cycles of load, 188 of store and about 850 of everything else. The memory
 path is no longer the largest object in it, which is the first time that has been true since the SoC
 bench existed.
+
+### 15.53 The completion engine writes a window at a time: a short load is 11 cycles, not 65
+
+#### 15.53.1 The prediction §15.51 got wrong, and what it actually needed
+
+§15.51.3 recorded a prediction that failed: widening the fill port did not widen the *engine*, so the
+tail copy of a short vector stayed at 61 cycles a load. The engine walked one granule per cycle and
+presented it in a window whose other seven granules were strobed off - a wide port doing one
+granule's work, 64 times.
+
+The fix is not a wider port; it is to let the encoder answer a whole window. The priority encoder
+still finds the *lowest* missing granule, and from it the window that granule lives in; then, for each
+of the eight granules of that window, the same two policy questions are asked as before - is this half
+inside the operation (so `vma` owns it) or past it (so `vta` does), and does the undisturbed choice
+mean the old mapping or ones - and the whole window is written in one cycle with per-granule,
+per-half strobes. A granule the transfer already wrote gets no strobe; a granule that needs the old
+mapping gets one read window, and the write follows it a cycle later.
+
+What this buys is exactly the ratio between the two granularities: a 32-granule tail is four windows,
+so four writes instead of 32, and a copied tail is four reads on top instead of 32.
+
+#### 15.53.2 What it measures
+
+| per load | §15.51 | now |
+| --- | --- | --- |
+| occupancy at `vl` = 8 | 65.0 | **11.0** |
+| head / beat / fill / copy / quiet | 1 / 1 / 2 / **61** / 1 | 1 / 1 / 2 / **7** / 1 |
+
+and the bench's own cost check, which asserts the relation rather than the number:
+
+```
+  tail completion: vta=0 26 cycles, vta=1 23 cycles, delta 3
+```
+
+The delta between an undisturbed and an agnostic tail was 24-32 cycles when the copy walked granules;
+it is 3 now, and the check that measures it was rewritten to bound it from *above* (a per-granule
+engine would exceed the bound) instead of asserting a minimum. That is a stronger test than the one
+it replaced, and the reason is in the commit message and here: the contract did not weaken, its unit
+changed.
+
+#### 15.53.3 The smoke kernel did not move, and that is the finding
+
+The short load is now 11 cycles and the smoke kernel is **still 567 cycles**. Its load occupancy is
+22 cycles and its store occupancy 14; the other 530 are the scalar core and the CV-X-IF handshake.
+
+That is not a defect in the memory path - it is the machine's *scalar supply* being the limit on a
+19-element program, which is the quantity this project set out to measure in the first place
+(report 01's $\rho$ and the 3% scalar-share target in report 15's milestone P3). A strip-mined loop
+at a short `vl` will pay it per strip, and the two levers are the ones the design notes already name:
+a longer strip, or a cheaper dispatch path. Neither is a memory change, so neither is in this
+section; what is in it is that the number is now measurable without the memory path standing on it.

@@ -747,9 +747,13 @@ module sxrv_hblsu #(
 
   logic [LANES-1:0]                  cp_vld;        // a granule is still missing on this lane
   logic [LANES-1:0][ELEM_W-1:0]      cp_g;          // ... and this is the lowest one
-  logic [LANES-1:0]                  cp_need_old_lo, cp_need_old_hi;
-  logic [LANES-1:0]                  cp_lo_below, cp_hi_below;   // the half is inside the operation
-  logic [LANES-1:0]                  cp_read;       // the granule needs the old mapping read out
+  logic [LANES-1:0][ELEM_W-1:0]      cp_win;        // the window that granule lives in
+  // Per granule of that window: is it missing (in whole or in half), and which halves of it have to
+  // come from the old mapping rather than from ones. The engine writes the whole window in one
+  // cycle, so these are EPB-wide rather than scalar - which is the whole point of the change.
+  logic [LANES-1:0][EPB-1:0]         cp_gr_miss;
+  logic [LANES-1:0][2*EPB-1:0]       cp_gr_old;     // one bit per *half*: needs the old value
+  logic [LANES-1:0]                  cp_read;       // some half of the window needs the old mapping
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
@@ -764,26 +768,41 @@ module sxrv_hblsu #(
       // Which policy owns the missing halves: anything at or past the operation's own granule count
       // is the tail, including the upper half of the granule an odd SEW-32 transfer stopped in.
       // Everything below that is a masked-off half, and those are agnostic because vma = 0 is
-      // refused at accept.
-      // Compared one bit wider than a granule index, because a full lane has ELEMS granules and
-      // ELEMS itself does not fit in ELEM_W bits - truncated it would read as zero and every granule
-      // of a full-length lane would look like a tail.
-      // Two policies, one rule. A half at or past the operation's own count is the *tail* and is
-      // governed by vta; a half below it that the mask cleared is governed by vma. Either way the
-      // undisturbed choice copies the old mapping and the agnostic choice writes ones, so the
-      // difference between "tail undisturbed" and "mask undisturbed" is which bit of vtype answers
-      // the question - not which engine does the work.
+      // refused at accept. Two policies, one rule: the undisturbed choice copies the old mapping and
+      // the agnostic choice writes ones, so the difference between "tail undisturbed" and "mask
+      // undisturbed" is which bit of vtype answers the question - not which engine does the work.
       //
       // Measured against op_n_q, the per-lane granule count, and not against a lane's slice: a lane
-      // past vl has op_n = 0 and every granule of it is tail.
-      cp_lo_below[l]    = ((ELEM_W + 1)'(cp_g[l]) < op_n_q[l]);
-      cp_hi_below[l]    = cp_lo_below[l] &&
-                          !(op_odd[l] &&
-                            (((ELEM_W + 1)'(cp_g[l]) + (ELEM_W+1)'(1)) == op_n_q[l]));
-      cp_need_old_lo[l] = cp_lo_below[l] ? !vma_q : tu_q;
-      cp_need_old_hi[l] = cp_hi_below[l] ? !vma_q : tu_q;
-      cp_read[l] = (cp_need_old_lo[l] && !wr_half[l][2*cp_g[l]]) ||
-                   (cp_need_old_hi[l] && !wr_half[l][2*cp_g[l] + 1]);
+      // past vl has op_n = 0 and every granule of it is tail. Compared one bit wider than a granule
+      // index, because a full lane has ELEMS granules and ELEMS itself does not fit in ELEM_W bits -
+      // truncated it would read as zero and every granule of a full-length lane would look like a
+      // tail.
+      //
+      // The window the lowest missing granule lives in, and then the same two policy questions for
+      // every granule of it. A granule already written by the transfer is strobed off; one that is
+      // missing is written with ones or with the old mapping, half by half.
+      cp_win[l] = ELEM_W'((int'(cp_g[l]) / EPB) * EPB);
+      cp_read[l] = 1'b0;
+      for (int unsigned k = 0; k < EPB; k++) begin
+        automatic int unsigned g = int'(cp_win[l]) + k;
+        automatic logic lo_below, hi_below, need_lo, need_hi, miss_lo, miss_hi;
+        // A granule at or past the operation's own count is the tail, including the upper half of the
+        // granule an odd SEW-32 transfer stopped in; everything below it that the mask cleared is a
+        // masked-off half, and those are agnostic because vma = 0 is refused at accept. Either way the
+        // undisturbed choice copies the old mapping and the agnostic choice writes ones, so the
+        // difference between the two policies is which bit of vtype answers the question.
+        lo_below = ((ELEM_W + 1)'(g) < op_n_q[l]) && (g < ELEMS);
+        hi_below = lo_below &&
+                   !(op_odd[l] && (((ELEM_W + 1)'(g) + (ELEM_W+1)'(1)) == op_n_q[l]));
+        miss_lo  = (g < ELEMS) && !wr_half[l][2*g];
+        miss_hi  = (g < ELEMS) && !wr_half[l][2*g + 1];
+        need_lo  = miss_lo && (lo_below ? !vma_q : tu_q);
+        need_hi  = miss_hi && (hi_below ? !vma_q : tu_q);
+        cp_gr_miss[l][k] = miss_lo || miss_hi;
+        cp_gr_old[l][2*k]     = need_lo;
+        cp_gr_old[l][2*k + 1] = need_hi;
+        cp_read[l] = cp_read[l] || need_lo || need_hi;
+      end
       cp_vld[l]  = cp_vld[l] && ld_touch;
     end
   end
@@ -794,15 +813,12 @@ module sxrv_hblsu #(
   logic [LANES-1:0]                  cp_fill_en;
   logic [LANES-1:0][REG_W-1:0]       cp_fill_reg;
   logic [LANES-1:0][ELEM_W-1:0]      cp_fill_elem;
-  logic [LANES-1:0][ELEM_BITS-1:0]   cp_old;         // the granule, out of the window read
+  logic [LANES-1:0][FILL_BITS-1:0]   cp_old;         // the old mapping's window, out of the port
   logic [LANES-1:0][FILL_BITS-1:0]   cp_fill_data;
   logic [LANES-1:0][FILL_BE_W-1:0]   cp_fill_be;
-  logic [LANES-1:0][ELEM_BITS-1:0]   cp_dat;         // the granule, before it is placed in its half
-  logic [LANES-1:0][G_BE-1:0]        cp_be;
 
   always_comb begin
-    for (int unsigned l = 0; l < LANES; l++)
-      cp_old[l] = drain_data_i[l][(int'(cp_g[l]) % EPB) * ELEM_BITS +: ELEM_BITS];
+    for (int unsigned l = 0; l < LANES; l++) cp_old[l] = drain_data_i[l];
   end
 
   always_comb begin
@@ -814,8 +830,6 @@ module sxrv_hblsu #(
     cp_fill_elem = '0;
     cp_fill_data = '0;
     cp_fill_be   = '0;
-    cp_dat       = '0;
-    cp_be        = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
       // A lane's completion starts only when its own transfer is over: until then the granules the
       // transfer is going to write (including the agnostic halves inside a fetched beat) are not
@@ -832,35 +846,29 @@ module sxrv_hblsu #(
       cp_fill_en[l]   = ld_active_q && !ar_stop && ld_lane_done[l] && cp_vld[l] &&
                         (cp_read[l] ? cp_phase_q[l] : 1'b1);
       cp_fill_reg[l]  = reg_q;
-      // The engine walks one granule at a time, so it uses half of the word-wide port: the granule
-      // goes in the half its index selects and the other half's strobes are zero, which the register
-      // file honours byte by byte. Halving this walk too is a second change - the encoder would have
-      // to find the next *pair* of missing granules - and it buys nothing until the tail is the long
-      // pole, which it is not: a complete destination costs one cycle to discover, and the measured
-      // loads are dominated by the beat cadence rather than by the tail.
-      // The granule at its own offset inside the window that came back.
-      cp_dat[l] = {(cp_need_old_hi[l] ? cp_old[l][ELEM_BITS-1:ELEM_BITS/2]
-                                      : {ELEM_BITS/2{1'b1}}),
-                   (cp_need_old_lo[l] ? cp_old[l][ELEM_BITS/2-1:0]
-                                      : {ELEM_BITS/2{1'b1}})};
-      cp_be[l]  = {(wr_half[l][2*cp_g[l] + 1] ? {(ELEM_BITS/16){1'b0}}
-                                              : {(ELEM_BITS/16){1'b1}}),
-                   (wr_half[l][2*cp_g[l]]     ? {(ELEM_BITS/16){1'b0}}
-                                              : {(ELEM_BITS/16){1'b1}})};
-      // Window base, and the granule at its own offset inside it. The engine walks one granule per
-      // cycle through a port that carries a beat, which wastes seven eighths of the width and is
-      // still the right trade: a filled granule costs one cycle either way, and finding the next
-      // *pair* or *windowful* of missing granules would put a second priority encoder in front of a
-      // walk that only happens on the tail. What the wide port does buy here is the tail itself:
-      // reports/15 section 15.50 measured 58 cycles of it for a short load, one per granule.
-      cp_fill_elem[l] = ELEM_W'((int'(cp_g[l]) / EPB) * EPB);
+      // The whole window in one write: every granule the window is missing gets its value and its
+      // strobes, every granule already written by the transfer gets none. Two policies, per granule
+      // and per half, and the encoder that chose the window is the same one as before - what changed
+      // is that it no longer has to run once per granule, which is what a short vector was paying.
+      //
+      // The value of a half that needs the old mapping comes out of the window read; the value of one
+      // that is agnostic is all ones, which is the only thing tail-agnostic permits.
+      cp_fill_elem[l] = cp_win[l];
       cp_fill_data[l] = '0;
       cp_fill_be[l]   = '0;
-      for (int unsigned k = 0; k < EPB; k++)
-        if (int'(cp_g[l]) % EPB == int'(k)) begin
-          cp_fill_data[l][k*ELEM_BITS +: ELEM_BITS] = cp_dat[l];
-          cp_fill_be[l][k*G_BE +: G_BE]             = cp_be[l];
-        end
+      for (int unsigned k = 0; k < EPB; k++) begin
+        automatic logic [ELEM_BITS-1:0] old_g = cp_old[l][k*ELEM_BITS +: ELEM_BITS];
+        automatic logic                  o_lo  = cp_gr_old[l][2*k];
+        automatic logic                  o_hi  = cp_gr_old[l][2*k + 1];
+        cp_fill_data[l][k*ELEM_BITS +: ELEM_BITS] =
+            {(o_hi ? old_g[ELEM_BITS-1:ELEM_BITS/2] : {ELEM_BITS/2{1'b1}}),
+             (o_lo ? old_g[ELEM_BITS/2-1:0]        : {ELEM_BITS/2{1'b1}})};
+        cp_fill_be[l][k*G_BE +: G_BE] =
+            {((cp_gr_miss[l][k] && !wr_half[l][2*(int'(cp_win[l]) + k) + 1]) ?
+                  {(ELEM_BITS/16){1'b1}} : {(ELEM_BITS/16){1'b0}}),
+             ((cp_gr_miss[l][k] && !wr_half[l][2*(int'(cp_win[l]) + k)]) ?
+                  {(ELEM_BITS/16){1'b1}} : {(ELEM_BITS/16){1'b0}})};
+      end
     end
   end
 

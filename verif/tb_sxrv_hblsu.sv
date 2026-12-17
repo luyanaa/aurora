@@ -1295,14 +1295,16 @@ module tb_hblsu_env #(
     c_agn = meas_cycles;
     compare_vreg_range(VREG_B, 64'hFFFF_FFFF_FFFF_FFFF, 64'd0, 40, VL_ELEMS, bad, checked);
     check("tail-agnostic (e64, vl=40) writes ones in the tail", bad == 0);
-    // The lanes fill in parallel, so the cost is one cycle per granule of the *longest* tail (28
-    // granules on lane 0, 32 on the other three) for agnostic and two for undisturbed - and both
-    // overlap the transfer of the lanes that still have one, so the difference is the copy's extra
-    // read, not a serial phase.
+    // The lanes fill in parallel, so the cost of the copy's old-mapping read is one cycle per
+    // *window* of the longest tail: 32 granules on the three lanes past vl is four windows, not 32
+    // granules, and the difference against the agnostic all-ones write is a handful of cycles rather
+    // than the 24 the granule-at-a-time engine cost. The bound is therefore an upper one - which the
+    // old engine would fail - with the slack standing for the overlap against the transfer of the
+    // lanes that still have one.
     $display("  tail completion: vta=0 %0d cycles, vta=1 %0d cycles, delta %0d", c_copy, c_agn,
              c_copy - c_agn);
-    check("an undisturbed tail costs one read per granule more than an agnostic one",
-          ((c_copy - c_agn) >= (ELEMS - 8)) && ((c_copy - c_agn) <= (ELEMS + 24)));
+    check("an undisturbed tail costs one read per window, not per granule",
+          ((c_copy - c_agn) >= 1) && ((c_copy - c_agn) <= (ELEMS / 8 + 8)));
 
     // ---- SEW 32, vl = 41 (odd): granule 20 carries element 40 in its low half and a tail element
     // in its high half, so the completion engine has to write that granule's *upper* half and
