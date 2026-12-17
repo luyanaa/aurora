@@ -130,8 +130,13 @@ def lib_path(pdk: dict, toolchain: str) -> str:
 
 
 def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
-                 toolchain: str = "docker") -> str:
+                 toolchain: str = "docker", params: list[str] | None = None) -> str:
     reads = " ".join(sources)
+    # -G overrides a module parameter for the measurement, which is how a structural question - how
+    # much of the frontier is its query count, how much of the memory unit is its beat buffer - gets
+    # an area answer without editing the RTL. A run with overrides is an experiment and says so in
+    # the report; the committed CSV keeps the default-geometry rows.
+    g = "".join(f" -G {p}" for p in (params or []))
     lib = lib_path(pdk, toolchain)
     return "\n".join([
         # --allow-use-before-declare: three files in the RTL declare an identifier below its first
@@ -140,7 +145,7 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
         # declared next to the logic that owns them, and rewriting that layout to satisfy a linter
         # is a bigger change than this measurement needs. The relaxation is stated here rather than
         # hidden, and it is the only one the flow uses.
-        f"read_slang --allow-use-before-declare -Irtl/sxrv --top {top} rtl/sxrv/sxrv_pkg.sv "
+        f"read_slang --allow-use-before-declare -Irtl/sxrv{g} --top {top} rtl/sxrv/sxrv_pkg.sv "
         f"{reads}",
         f"hierarchy -top {top}",
         f"synth -top {top} -flatten",
@@ -211,6 +216,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pdk", action="append", choices=sorted(PDKS))
     ap.add_argument("--block", action="append", choices=sorted(BLOCKS))
     ap.add_argument("--delay-ps", type=int, default=None, help="override the ABC target")
+    ap.add_argument("--param", action="append", metavar="NAME=VALUE",
+                    help="override a module parameter for this measurement (repeatable)")
     ap.add_argument("--toolchain", default="auto", choices=["auto", "host", "docker"],
                     help="yosys backend: oss-cad-suite on the host, or the IIC container")
     ap.add_argument("--from-logs", action="store_true",
@@ -244,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
                 out = log.read_text()
             else:
                 script = BUILD / f"{top}_{pname}.ys"
-                script.write_text(yosys_script(top, sources, pdk, delay, toolchain))
+                script.write_text(yosys_script(top, sources, pdk, delay, toolchain, args.param))
                 out = run_in_container(
                     f"yosys -s {script.relative_to(ROOT)} 2>&1 | tee {log.relative_to(ROOT)}",
                     check=False, toolchain=toolchain)

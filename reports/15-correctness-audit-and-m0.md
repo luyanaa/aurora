@@ -4657,3 +4657,41 @@ levers are the ones the report keeps naming - a shared SRAM beat buffer instead 
 arrays, fewer readiness queries (§15.48's sweep, one level down), and a second memory context that
 would at least buy throughput for the state it costs. Whether the ceiling moves or the design does is
 a question for P3's area target, not for this section.
+
+### 15.58 The obvious lever does not work: five readiness queries cost 3.7% of the frontier
+
+§15.57.4 ended with two candidate ways to shrink the measured 45 kGE frontier and 184 kGE memory unit:
+fewer readiness queries, and a shallower beat buffer. The measurement answers the first, and the answer
+is no.
+
+The flow now takes `--param NAME=VALUE`, which overrides a module parameter for one measurement - the
+way a structural question gets an area answer without editing the RTL - and the frontier's query count
+is its `NQ` parameter:
+
+| `NQ` | cells | area (µm²) | kGE | against the 46 kGE lane row |
+| --- | --- | --- | --- | --- |
+| 5 (default) | 53 636 | 169 709 | 45.2 | 0.98 |
+| 3 | 52 608 | 163 263 | **43.5** | **0.95** |
+
+Two queries out of five cost **1.7 kGE**, which is 3.7% of the frontier and 0.4% of the execution
+ledger. So the tracking logic is not several comparators expensive because it runs several queries; it
+is expensive because each query is a `ELEMS_PER_LANE`-step sequential comparison with a priority hop,
+and there are four lanes' worth of them inside the 448 flip-flops. Reducing the *granularity* - one
+readiness bit per two or four granules instead of per granule - is the lever the arithmetic points at,
+and it is a different change: it trades chaining resolution for area, which is exactly the
+chaining-granularity axis report 01 puts in the middle of its design space. That is now the experiment
+to run, and `--param` is how it will be run.
+
+The second candidate did not finish. `--param ST_FIFO=8` on the memory unit was started and produced no
+result before this section was written; the run is reproducible
+(`python3 ppa/flows/asic_ppa.py --block sxrv_hblsu --pdk sky130 --toolchain host --param ST_FIFO=8`)
+and the committed CSV keeps the default-geometry rows, so nothing in this repository claims a number
+that was not measured. Recording a failed experiment as a failed experiment is the point of this
+paragraph: the alternative is a section that quotes an estimate as if it were a synthesis.
+
+Two things this section does change, both small:
+
+- `--param` exists and is documented, so a parameter sweep of any block is one command rather than an
+  edit-and-revert cycle.
+- The frontier's row in `ppa/results/asic_ppa.csv` stays at the default geometry, because that is the
+  configuration the machine runs.
