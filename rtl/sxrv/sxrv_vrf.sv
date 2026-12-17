@@ -152,9 +152,24 @@ module sxrv_vrf #(
     int unsigned w;
     begin
       eword        = 32'(elem_i) / 32'(EPW);
-      // Rotated hash: the register index participates, so the three operands of one
-      // element usually land in three banks.
-      bank         = BANK_BITS'((32'(reg_i) + eword) % 32'(BANKS));
+      // Rotated hash, with the register's *high* bits folded in as well.
+      //
+      // The register index has to participate or every element of every operation reads one bank, and
+      // it did - but only its low bits did, so two operands whose registers are congruent modulo BANKS
+      // collided on *every* element of the operation, and two operands that collide can never be read
+      // in the same cycle. That is not a small effect: it halved whole operations. Measured in the
+      // `stream` kernel (reports/15 section 15.68), the two `vfadd` ops whose three operand registers
+      // fell in three banks ran at 1.09 cycles per element, and the two that had a congruent pair
+      // (`s1 = 2`, `acc = 34`, both bank 2) at 2.06 - one bubble per element, for the whole
+      // operation.
+      //
+      // Adding reg/BANKS to the rotation breaks exactly that aliasing: registers differ by less than
+      // BANKS now land in different banks, and two registers an exact multiple of BANKS apart (the
+      // case renaming produces most often) land in banks that differ by one. The map stays a bijection
+      // for a fixed register - the BANKS ewords of one word group still take BANKS distinct banks -
+      // and two registers never share a word group, so no (bank, offset) pair is claimed twice. The
+      // cost is one shift and one add in the address decode, off every critical path.
+      bank         = BANK_BITS'((32'(reg_i) + 32'(reg_i) / 32'(BANKS) + eword) % 32'(BANKS));
       w            = 32'(reg_i) * 32'(WORDS_PER_REG) + eword;
       word_in_bank = OFF_BITS'(w / 32'(BANKS));
       sub          = EPW_W'(32'(elem_i) % 32'(EPW));

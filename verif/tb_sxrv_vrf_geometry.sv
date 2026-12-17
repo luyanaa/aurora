@@ -5,7 +5,8 @@
 // only look as if it does at 64 bits?
 //
 // The reason this testbench exists. `sxrv_vrf` locates an element with one rule - word =
-// reg*WORDS_PER_REG + elem/EPW, bank = (reg + elem/EPW) mod BANKS, sub-word = elem mod EPW - and
+// reg*WORDS_PER_REG + elem/EPW, bank = (reg + reg/BANKS + elem/EPW) mod BANKS, sub-word =
+// elem mod EPW - and
 // every part of it is written in terms of EPW = WORD_BITS/ELEM_BITS. A datapath that had a 64
 // baked into the word or sub-word arithmetic would still pass every 64-bit test in this
 // repository, because at 64 bits the general rule and the baked-in one are the same rule. The
@@ -61,7 +62,10 @@ module vrf_geo_harness #(
   // ---------------------------------------------------------------------------
   function automatic longint key_of(input int unsigned reg_i, input int unsigned elem_i);
     int unsigned eword = elem_i / EPW;
-    int unsigned bank  = (reg_i + eword) % BANKS;
+    // The register's high bits are folded in as well (reports/15 section 15.68): the low bits alone
+    // aliased every element of an operation whose operands were a multiple of BANKS apart, which is
+    // a pairing renaming produces constantly.
+    int unsigned bank  = (reg_i + reg_i / BANKS + eword) % BANKS;
     int unsigned wib   = (reg_i * WORDS_PER_REG + eword) / BANKS;
     int unsigned sub   = elem_i % EPW;
     // (bank, word_in_bank, sub) packed into one key: each field is far below 16 bits here.

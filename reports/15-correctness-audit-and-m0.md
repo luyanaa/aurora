@@ -5494,3 +5494,107 @@ loss is in the lane and not in the queue: the same place §15.43's 32-elements-i
 measurement said was clean when the lane had no neighbour. The next item is therefore the gap between
 those two measurements - one lane alone at 1.00 element/cycle, four lanes in the machine at 0.48 - and
 it is worth up to 20% of `stream` (266 cycles), eight times the load context this section refuses.
+
+### 15.68 The bank hash aliased whole operations, and half a `vfadd`'s cycles were one collision
+
+§15.67 ended by ranking the compute path first and noting that the operand collector's stall counter
+explained 752 lane-cycles of `stream`'s 532 compute cycles while ~0.35 cycles per element were
+unattributed. This section finds what both numbers are, fixes one of them, and measures the result:
+**`stream` 1 340 → 1 216 cycles**, with `dual` and `pipe` inside 0.3% and 1.4%.
+
+#### 15.68.1 Where a lane's cycles go, counted from the lane
+
+Five counters per lane, read from the lane's own state every cycle, so every busy cycle lands in
+exactly one bucket: `retire` an element finished, `stall` a bank grant was denied, `wait` operands
+outstanding with no denial, `fpfull` operands ready but the FP queue full, `idle` busy with nothing
+requested and nothing retiring. The lane is reached through a genvar in the bench, which is what makes
+the hierarchical reference a constant.
+
+Measured on the *first* build, over the whole kernel (256 granules per lane, four computes):
+
+| lane | busy | retire | stall | wait | idle |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 412 | 256 | 8 | 130 | 18 |
+| 1 | 448 | 256 | 44 | 130 | 18 |
+| 2 | 484 | 256 | 80 | 130 | 18 |
+| 3 | 520 | 256 | 116 | 130 | 18 |
+
+`wait` is *identical* on all four lanes, 130 cycles each, and it is half a cycle per element: the
+fixed cost of a request that is never overlapped, not a per-lane accident. `stall` instead steps by
+exactly 36 per lane, and **this section does not explain that**. Each lane has a private register file,
+so nothing in one lane's banks can deny another's; the lanes are started staggered by the queue's
+order, which shifts their busy windows but cannot change how many grants they are denied; and the trace
+below shows every lane encountering the same collision. The stair-step is left as an open observation
+with a number on it (36 cycles per lane) rather than given a story it has not earned.
+
+#### 15.68.2 The trace: alternate operations run at exactly twice the cost
+
+The lane already carries a per-cycle trace behind `SXRV_TRACE`, and one build with it on names the
+mechanism:
+
+| operation | operands (physical) | banks | cycles | per element |
+| --- | --- | --- | --- | --- |
+| 1 | `s1=33 s2=32 acc=3` | 1, 0, 3 | 70 | **1.09** |
+| 2 | `s1=2 s2=1 acc=34` | 2, 1, **2** | 132 | **2.06** |
+
+The slow operation has two operands in one bank - `vs1` and the accumulator - and a pair of operands
+that map to one bank can never be granted in the same cycle, on *any* element. It is not an occasional
+conflict: it is the operation's cost, doubled, from end to end. Two of the four computes in `stream`
+were of this kind, which is where the per-lane stair-step came from: every lane sees the same collision,
+and the lanes that finish their share later carry more of it inside their busy window.
+
+The cause is the hash. `bank = (reg + eword) mod BANKS` rotated by the register's **low bits only**, so
+any two registers an exact multiple of `BANKS` apart collided permanently - and that is the pairing
+renaming produces constantly, because a destination's previous mapping and its sources come from
+opposite ends of the pool. The lane bench had a check for this (`L10`) that *required* the stalls: it
+was measuring the defect and calling it the cost of aliasing.
+
+#### 15.68.3 The fix, and the check that had to be inverted
+
+`bank = (reg + reg/BANKS + eword) mod BANKS`. The fold keeps the map a bijection - for one register
+the `BANKS` ewords of a word group still take `BANKS` distinct banks, and two registers never share a
+word group - so no `(bank, offset)` pair is claimed twice, and it costs one shift and one add in the
+address decode. Registers less than `BANKS` apart now land in different banks, and registers an exact
+multiple apart land in banks that differ by one.
+
+Three test changes, all of them deliberate:
+
+- **`L10` is inverted.** It used to check `perf_stall - stall_before >= 16` for registers `v1`/`v9`;
+  it now checks the answer only, and the cost claim moved to where it can be stated exactly. The
+  reason is that a lane-level bench *cannot choose its accumulator's bank* - the miniature renamer
+  hands out the destination - so a stall count there measures whichever three registers happen to be
+  live. That is how the old check passed: it happened to be measuring the defect.
+- **`tb_sxrv_vrf_banks` is new** and checks the property at the ports, where registers can be named:
+  four consecutive registers grant all four ports; four registers a multiple of `BANKS` apart grant
+  all four, and still do sixteen elements later; two sources eight apart plus an accumulator grant
+  three; two ports on one register still arbitrate to exactly one. Six checks.
+- The element-width bench's *model* of the address rule carries the fold too, so its injectivity proof
+  and the RTL cannot drift apart.
+
+The mutation run is what makes the new bench worth its name: revert the hash to `(reg + eword) mod
+BANKS` and three of the six checks fail - the three that name registers a multiple of `BANKS` apart -
+while the two control checks still pass.
+
+#### 15.68.4 Measured, and what the residual is
+
+| kernel | before | after | change |
+| --- | --- | --- | --- |
+| stream | 1 340 | **1 216** | **−9.3%** |
+| dual | 1 940 | 1 944 | +0.2% |
+| pipe | 1 046 | 1 061 | +1.4% |
+
+`stream`'s compute occupancy falls from 532 cycles to 408 and `wait` on lane 0 from 130 to 4: the
+unoverlapped-request bubble and the permanent collision were the same defect seen from two sides.
+`dual` and `pipe` stay inside the 2% band this project uses for a performance experiment, and they are
+reported rather than hidden - `pipe` is 15 cycles *worse*, because a hash is a permutation: it removes
+one aliasing class and can create another, and in `pipe` four of the eight operand triples changed
+class in the wrong direction.
+
+That is exactly why this is not the end of the item. With three operands and eight banks, *no* hash can
+guarantee three distinct banks; the fold removes the class that renaming makes systematic, and the
+residual is a coin flip per operation. The trace shows what the real fix is, and it is not a hash at
+all: the lane reads `vs1`, `vs2` **and the accumulator on every element**, `req = 111`, even for a
+`vfadd` whose `vl` equals `VLMAX` - an operation with no tail to merge and therefore no use for the old
+`vd`. Dropping that third read when the tail is empty halves the collision probability, frees the port,
+and is the next item; it needs the mask and merge paths to say exactly when the old `vd` is read, which
+is why it is specified here rather than patched in.

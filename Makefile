@@ -143,6 +143,10 @@ sim-geo:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_geometry --Mdir $(BUILD)/obj_geo \
 	  -o sim_geo $(PKG) rtl/sxrv/sxrv_vrf.sv verif/tb_sxrv_vrf_geometry.sv
 	./$(BUILD)/obj_geo/sim_geo
+	@echo "banks: the read-port hash, which the element-width walk cannot see"
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_banks --Mdir $(BUILD)/obj_banks \
+	  -o sim_banks $(PKG) rtl/sxrv/sxrv_vrf.sv verif/tb_sxrv_vrf_banks.sv
+	./$(BUILD)/obj_banks/sim_banks
 
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs

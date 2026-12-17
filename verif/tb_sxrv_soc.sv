@@ -402,6 +402,52 @@ module tb_sxrv_soc;
   // to answer (reports/15 section 15.67). A blocked load is only worth unblocking if the unit it waits
   // for is idle; if the unit is transferring one beat per cycle, the waiting load is waiting for the
   // bus and a second context buys the overhead, not the transfer.
+  // Where a compute's cycles go, per lane, read from the lane's own state every cycle (reports/15
+  // section 15.68). The four computes in `stream` occupy 532 cycles for 256 granules per lane, and
+  // the operand collector's stall counter accounts for 752 lane-cycles of that - so the question is
+  // what the *rest* is. Every busy cycle falls into exactly one of these:
+  //
+  //   retire   an element finished (the useful one)
+  //   stall    a bank grant was denied, so an operand retried
+  //   wait     operands outstanding, none denied: the bank's own latency
+  //   fpfull   every operand is here but the FP result queue is full
+  //   idle     busy with no request outstanding and nothing retiring
+  //
+  // The genvar is what makes the hierarchical reference legal: Verilator needs a constant index, and
+  // an unrolled generate block supplies one per lane.
+  int unsigned lane_retire [LANES];
+  int unsigned lane_stall  [LANES];
+  int unsigned lane_wait   [LANES];
+  int unsigned lane_fpfull [LANES];
+  int unsigned lane_idle   [LANES];
+
+  for (genvar g = 0; g < LANES; g++) begin : gen_lane_attrib
+    always_ff @(posedge clk) begin
+      if (!rst_n) begin
+        lane_retire[g] <= 0;
+        lane_stall[g]  <= 0;
+        lane_wait[g]   <= 0;
+        lane_fpfull[g] <= 0;
+        lane_idle[g]   <= 0;
+      end else if (i_vec.i_vfu.gen_lane[g].i_lane.busy_o) begin
+        if (i_vec.i_vfu.gen_lane[g].i_lane.element_done)
+          lane_retire[g] <= lane_retire[g] + 1;
+        else if (|(i_vec.i_vfu.gen_lane[g].i_lane.req &
+                   ~i_vec.i_vfu.gen_lane[g].i_lane.rd_gnt[3:0]))
+          lane_stall[g] <= lane_stall[g] + 1;
+        else if (i_vec.i_vfu.gen_lane[g].i_lane.collect_q &&
+                 !i_vec.i_vfu.gen_lane[g].i_lane.all_here)
+          lane_wait[g] <= lane_wait[g] + 1;
+        else if (i_vec.i_vfu.gen_lane[g].i_lane.all_here &&
+                 i_vec.i_vfu.gen_lane[g].i_lane.is_fp_op &&
+                 !i_vec.i_vfu.gen_lane[g].i_lane.fp_valid)
+          lane_fpfull[g] <= lane_fpfull[g] + 1;
+        else
+          lane_idle[g] <= lane_idle[g] + 1;
+      end
+    end
+  end
+
   int unsigned r_beat_cyc;     // cycles carrying an R beat
   int unsigned r_stall_cyc;    // cycles a beat was offered and the unit could not take it
   int unsigned ld_idle_cyc;    // cycles a load owned the unit with no burst outstanding
@@ -1285,6 +1331,15 @@ module tb_sxrv_soc;
              unit_busy_cyc, ld_occ_cyc, st_occ_cyc, st_hold_cyc);
     $display("hblsu: r_beat_cyc=%0d r_stall_cyc=%0d ld_idle_cyc=%0d ar_credit_cyc=%0d",
              r_beat_cyc, r_stall_cyc, ld_idle_cyc, ar_credit_cyc);
+    for (int unsigned l = 0; l < LANES; l++) begin
+      int unsigned busy_cyc;
+      busy_cyc = lane_retire[l] + lane_stall[l] + lane_wait[l] + lane_fpfull[l] + lane_idle[l];
+      $display("lane%0d: busy=%0d retire=%0d stall=%0d wait=%0d fpfull=%0d idle=%0d%s",
+               l, busy_cyc, lane_retire[l], lane_stall[l], lane_wait[l], lane_fpfull[l],
+               lane_idle[l], (busy_cyc != 0) ?
+               $sformatf(" (retire %0d%%, stall %0d%%)", (lane_retire[l] * 100) / busy_cyc,
+                         (lane_stall[l] * 100) / busy_cyc) : "");
+    end
     $display("hblsu: ready-load waits=%0d (behind a store %0d, behind a load %0d)",
              ld_wait_st_cyc + ld_wait_ld_cyc, ld_wait_st_cyc, ld_wait_ld_cyc);
     $display("scalar: idle=%0d of %0d window cycles, share=%0d.%02d%% (window closed at %0d)",
