@@ -5906,3 +5906,97 @@ cycles after the last retirement, which is the last store's commit grant.
   than of Aurora; this section states the interval and its two candidate owners and stops there.
 - **It does not change throughput work.** The next item in §15.71.2 stands: `dependent` (620 cycles in
   `stream`) is the queue and the strip overlap, and `denied` (148) is the memory unit §15.67 priced.
+
+### 15.73 The `dependent` bucket is not an operand wait: it is the loop's `vsetvli`, held as a fence
+
+§15.71.1 described the `dependent` bucket as "the dependency chain: the add waiting for its two
+loads, the store waiting for the add". That description is wrong, and this section replaces it. The
+partition counts cycles in which the queue holds entries and none is eligible; it does not say what
+the *scalar core* was doing in those cycles, and the answer turns out to be that the core was not
+waiting for a vector operand at all - it was stuck on the next iteration's `vsetvli`.
+
+The probe is a histogram of the commit stage's head PC over the `dependent` and `denied` cycles: the
+head of the commit stage is the instruction that has not retired, so charging every such cycle to it
+names the instruction the whole machine was waiting for. Two tables of 64 PCs each, so a table cannot
+silently drop the cycles that would have explained the bucket (the first version used sixteen and lost
+265 of `pipe`'s).
+
+| bucket | kernel | cycles | largest head PC | what it is | share |
+| --- | --- | --- | --- | --- | --- |
+| dependent | stream | 620 | 0x8000_005c | `vsetvli t5, t4, e64, m1, ta, ma` | 463 (75%) |
+| dependent | stream | 620 | 0x8000_00a8 | `j 0x8000_00a8` (the trap loop) | 150 (24%) |
+| dependent | dual | 696 | 0x8000_0068 | the same `vsetvli` | 521 (75%) |
+| dependent | dual | 696 | 0x8000_00c0 | the trap loop | 171 (25%) |
+| dependent | pipe | 212 | 0x8000_0140 | the trap loop | 209 (99%) |
+
+Three of the five rows are the same instruction in two programs. In `stream` and `dual`, three
+quarters of the bucket is the scalar core parked on the loop's `vsetvli`, and the remaining quarter is
+the trap loop after the last store - which is the tail §15.72.3 separated, not a dependency. The
+strip's own `vfadd` and `vse64` never appear at all: the head is on the strip's first `vle64` for four
+cycles in `stream` and four in `dual`, and on nothing else. The operand waits §15.71.1 named - the add
+waiting for its two loads, the store waiting for the add - are worth **zero** cycles in both kernels.
+
+#### 15.73.1 Why a `vsetvli` parks the core
+
+`sxrv_sequencer.sv:406` gives the answer in one line:
+
+```systemverilog
+entry_in.is_fence = (dec.op == sxrv_pkg::OP_FENCE_V) || (dec.op == sxrv_pkg::OP_VSETVL);
+```
+
+A `vsetvli` enters the VIQ marked as a fence, and the VIQ treats a fence as both ineligible - `if
+(ent[i].is_fence) cand[i] = 1'b0`, line 177, because it has no unit to dispatch to - and as the
+queue's barrier, so `if (cand[i] && barrier_valid && (age[i] > barrier_age)) cand[i] = 1'b0` (line
+182) stops everything younger from dispatching while it waits. The fence itself completes only when it
+reaches the head (line 447). One strip therefore runs as: the `vsetvli` enters, it waits for every
+older vector operation to finish, it retires, and only then can the strip's two loads be dispatched.
+A 197-cycle strip - two loads at a mean of 39 cycles each, 102 of compute, 48 of store - spends
+about 115 of those 197 waiting for its own predecessor to drain. Four strips is 463 cycles, 38% of the
+kernel, and it is the largest single item in `stream` that Aurora itself owns.
+
+#### 15.73.2 `pipe` is the control experiment, and it was already run
+
+`pipe` computes the same bytes with the `vsetvli` hoisted out of the loop by hand (software
+pipelining, §15.55). Its `dependent` bucket is 212 cycles, of which 209 is the trap loop: the parking
+is **absent**, and the kernel is 170 cycles faster for it. The measurement therefore has an
+independent confirmation built into the benchmark set - the same hardware, the same arithmetic, the
+barrier removed by the assembler rather than by the RTL - and it prices the RTL change that follows at
+roughly what `pipe` already collects: 400 to 500 cycles on `stream` and `dual`.
+
+#### 15.73.3 What a non-barrier `vsetvli` still has to guarantee
+
+The change is one predicate - a `vsetvl` is not a fence - and it carries three obligations that have
+to be discharged before it can be believed:
+
+1. **Younger instructions must read the new configuration.** Today no instruction is ever pushed
+   behind a pending `vsetvli` (the barrier forbids it), so the sequencer's speculative `vtype`/`vl`
+   path is exercised only in the trivial case. With the barrier gone it becomes load-bearing: a load
+   pushed after a pending `vsetvli` must carry the *new* `vl`, and a `vsetvli` that faults or is
+   killed must leave the old one in place.
+2. **Retirement stays in order.** The CSR write commits at retirement, after every older instruction
+   has captured its own snapshot. That is already true (retirement is by age) and has to be shown to
+   stay true.
+3. **`fence.v` stays a barrier**, and a `vsetvli` must still not be dispatched to a unit: it needs
+   `cand[i] = 0` for a different reason than a fence, and the completion rule at line 447 has to cover
+   it or it never retires.
+
+The next section measures the change. This section only establishes that the cycles are there, that
+they belong to the sequencer's fence rule rather than to the datapath, and that a program which
+already avoids the barrier runs 14% faster.
+
+#### 15.73.4 What the `denied` table adds
+
+| kernel | denied | largest head PC | what it is | share |
+| --- | --- | --- | --- | --- |
+| stream | 148 | 0x8000_005c `vsetvli` | an entry eligible while the core is parked | 71 |
+| stream | 148 | 0x8000_0070 `vse64`, 0x8000_006c `vfadd` | the unit was busy | 13, 12 |
+| dual | 552 | 0x8000_0068 `vsetvli` | the same overlap | 354 |
+| dual | 552 | 0x8000_00c0 trap, 0x8000_0080/84 `vse64` | tail drain, second stream | 68, 27 |
+| pipe | 309 | 0x8000_0140 trap | the last store's beats, program already finished | 248 |
+
+Two things follow. The first is that `denied` and `dependent` overlap in wall time: while the core is
+parked on a `vsetvli`, an entry that *is* eligible can still be refused by a busy unit, and the
+partition charges the cycle to `denied` because that is checked first. The second is that `pipe`'s
+`denied` is almost entirely the final drain - 248 of 309 cycles spent in `j self` while the last
+store's 128 beats leave - so its 30% "denied" share is not contention and cannot be compared with
+`stream`'s 12%. The comparison that is valid is the one §15.72.3 made: kernel minus 259, minus tail.

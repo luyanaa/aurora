@@ -493,17 +493,69 @@ module tb_sxrv_soc;
   // "denied" is the one that says a unit is the limit; "dependent" says the queue is.
   // ---------------------------------------------------------------------------------------------
   int unsigned nv_scalar, nv_dependent, nv_denied, nv_progress;
+  localparam logic [1:0] BK_SCALAR = 2'd0, BK_DEPEND = 2'd1, BK_DENIED = 2'd2, BK_PROG = 2'd3;
+  logic [1:0] cur_bucket;
+  always_comb begin
+    if (|vec_disp_fire) cur_bucket = BK_PROG;
+    else if (vec_empty && !i_core.i_sxrv_cvxif_shim.i_seq.busy_o) cur_bucket = BK_SCALAR;
+    else if (|vec_disp_valid) cur_bucket = BK_DENIED;
+    else cur_bucket = BK_DEPEND;
+  end
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       nv_scalar <= 0; nv_dependent <= 0; nv_denied <= 0; nv_progress <= 0;
-    end else if (|vec_disp_fire) begin
-      nv_progress <= nv_progress + 1;
-    end else if (vec_empty && !i_core.i_sxrv_cvxif_shim.i_seq.busy_o) begin
-      nv_scalar <= nv_scalar + 1;
-    end else if (|vec_disp_valid) begin
-      nv_denied <= nv_denied + 1;
     end else begin
-      nv_dependent <= nv_dependent + 1;
+      case (cur_bucket)
+        BK_PROG:   nv_progress  <= nv_progress + 1;
+        BK_SCALAR: nv_scalar    <= nv_scalar + 1;
+        BK_DENIED: nv_denied    <= nv_denied + 1;
+        default:   nv_dependent <= nv_dependent + 1;
+      endcase
+    end
+  end
+
+  // Which instruction the scalar core is sitting on while the queue waits
+  //
+  // The partition says how many cycles are "dependent" - entries in the queue and none eligible - but
+  // not what the core was doing about it, and the two candidates need different fixes: a core parked
+  // on the vector store cannot issue the next strip at all, whereas a core parked on a load that is
+  // already in the queue is waiting on the memory. The commit stage's head is the instruction that
+  // has not retired yet, so a histogram of that PC over the `dependent` and `denied` cycles answers
+  // it without touching the RTL. Two tables, 64 PCs each - the pipe program alone retires 53 - so
+  // that a table cannot silently drop the cycles that would have explained the bucket.
+  localparam int unsigned BK_SLOTS = 64;
+  logic [63:0]      bk_pc  [2][BK_SLOTS];
+  int unsigned      bk_cyc [2][BK_SLOTS];
+  int unsigned      bk_n   [2];
+  int unsigned      bk_lost;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      bk_n    <= '{0, 0};
+      bk_lost <= 0;
+      for (int unsigned b = 0; b < 2; b++)
+        for (int unsigned s = 0; s < BK_SLOTS; s++) begin
+          bk_pc[b][s]  <= '0;
+          bk_cyc[b][s] <= 0;
+        end
+    end else if ((cur_bucket == BK_DEPEND) || (cur_bucket == BK_DENIED)) begin
+      int unsigned b;
+      int unsigned slot;
+      logic        found;
+      b     = (cur_bucket == BK_DEPEND) ? 0 : 1;
+      slot  = BK_SLOTS;
+      found = 1'b0;
+      for (int unsigned s = 0; s < BK_SLOTS; s++)
+        if (!found && (bk_cyc[b][s] != 0) && (bk_pc[b][s] == dbg_pc)) begin
+          slot  = s;
+          found = 1'b1;
+        end
+      if (!found && (bk_n[b] < BK_SLOTS)) slot = bk_n[b];
+      if (!found && (bk_n[b] == BK_SLOTS)) bk_lost <= bk_lost + 1;
+      if (slot < BK_SLOTS) begin
+        bk_pc[b][slot]  <= dbg_pc;
+        bk_cyc[b][slot] <= bk_cyc[b][slot] + 1;
+        if (!found) bk_n[b] <= bk_n[b] + 1;
+      end
     end
   end
 
@@ -1568,6 +1620,35 @@ module tb_sxrv_soc;
     $display("kernel: scalar=%0d dependent=%0d denied=%0d progress=%0d (sum %0d of %0d)",
              nv_scalar, nv_dependent, nv_denied, nv_progress,
              nv_scalar + nv_dependent + nv_denied + nv_progress, cycles);
+    for (int unsigned b = 0; b < 2; b++) begin
+      int unsigned ord[BK_SLOTS];
+      int unsigned tot, shown;
+      tot = 0;
+      for (int unsigned s = 0; s < bk_n[b]; s++) begin
+        ord[s] = s;
+        tot = tot + bk_cyc[b][s];
+      end
+      for (int unsigned i = 0; i < bk_n[b]; i++) begin
+        int unsigned best;
+        best = i;
+        for (int unsigned j = i + 1; j < bk_n[b]; j++)
+          if (bk_cyc[b][ord[j]] > bk_cyc[b][ord[best]]) best = j;
+        if (best != i) begin
+          int unsigned t;
+          t = ord[i]; ord[i] = ord[best]; ord[best] = t;
+        end
+      end
+      $display("bucket: %0s spans %0d cycles over %0d pcs (lost %0d)",
+               (b == 0) ? "dependent" : "denied   ", tot, bk_n[b], bk_lost);
+      shown = 0;
+      for (int unsigned i = 0; i < bk_n[b] && shown < 6; i++) begin
+        if (bk_cyc[b][ord[i]] != 0) begin
+          $display("bucket:   %0s head pc=%016h cycles=%0d",
+                   (b == 0) ? "dependent" : "denied   ", bk_pc[b][ord[i]], bk_cyc[b][ord[i]]);
+          shown = shown + 1;
+        end
+      end
+    end
     for (int unsigned l = 0; l < LANES; l++) begin
       int unsigned busy_cyc;
       busy_cyc = lane_retire[l] + lane_stall[l] + lane_wait[l] + lane_fpfull[l] + lane_idle[l];
