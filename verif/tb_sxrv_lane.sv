@@ -265,6 +265,15 @@ module tb_sxrv_lane;
   logic [63:0] got;
   logic        ok;
 
+  // Watches one port of the register file, to count how often an operation asks for it. `rd_en` is
+  // the module's own request vector, so this measures what the datapath did rather than what it was
+  // meant to do.
+  bit          watch_acc;
+  int unsigned acc_reads;
+  always_ff @(posedge clk) begin
+    if (watch_acc && dut.rd_en[sxrv_pkg::RD_PORT_ACC]) acc_reads <= acc_reads + 1;
+  end
+
   // ---------------------------------------------------------------------------------
   // Stimulus
   // ---------------------------------------------------------------------------------
@@ -453,6 +462,45 @@ module tb_sxrv_lane;
       check("L11 vta=0 merged the tail of the destination", ok);
       drain_read(R_C, 4, got);
       check("L11 vta=0 computed the elements below vl", got === (pat(4) + 64'(4) + 64'd10));
+    end
+
+    // ------------------------------- L21 the accumulator is read only when it is used
+    // Two operations, one predicate: a full-length vfadd under vta = 0 has an empty tail, so no
+    // element merges and the old vd is not needed; a short vl under the same policy merges every
+    // element at or past vl, so it is. The check is on the *port*, not on the timing: a cycle count
+    // here would pass or fail depending on which banks the three registers happened to be given, and
+    // that is precisely the kind of luck reports/15 section 15.69 is trying to remove.
+    begin
+      int unsigned reads;
+      logic [63:0] old_c9, src_a4, src_b4;
+      acc_reads = 0;
+      watch_acc = 1'b1;
+      vta = 1'b0;
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+      watch_acc = 1'b0;
+      reads = acc_reads;
+      check("L21 a full-length operation with vta=0 never reads the accumulator", reads == 0);
+      acc_reads = 0;
+      watch_acc = 1'b1;
+      vta = 1'b0;
+      drain_read(R_C, 9, old_c9);
+      drain_read(R_A, 4, src_a4);
+      drain_read(R_B, 4, src_b4);
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+      watch_acc = 1'b0;
+      $display("    L21 tail merge read the accumulator %0d times over %0d elements",
+               acc_reads, ELEMS - 5);
+      check("L21 a merging operation does read it", acc_reads > 0);
+      // The merged element must be the *old* destination, whatever the previous test left there:
+      // captured before the run rather than assumed, so this check does not encode another test's
+      // data.
+      drain_read(R_C, 9, got);
+      check("L21 and the merged element is the old destination", got === old_c9);
+      // Element 4 is below vl, so it is computed from the two sources captured before the run.
+      drain_read(R_C, 4, got);
+      check("L21 while the elements below vl were computed",
+            got === f64($bitstoshortreal(src_a4) + $bitstoshortreal(src_b4)));
+      vta = 1'b1;
     end
 
     // --------------------------------------------------------- L12 vta = 1 skips the tail

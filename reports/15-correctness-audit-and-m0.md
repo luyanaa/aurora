@@ -5598,3 +5598,77 @@ all: the lane reads `vs1`, `vs2` **and the accumulator on every element**, `req 
 `vd`. Dropping that third read when the tail is empty halves the collision probability, frees the port,
 and is the next item; it needs the mask and merge paths to say exactly when the old `vd` is read, which
 is why it is specified here rather than patched in.
+
+### 15.69 The third operand was asked for and never used
+
+§15.68 ended by naming the residual: with three operands and eight banks no hash can guarantee three
+distinct banks, and the trace showed the lane reading `vs1`, `vs2` **and the accumulator** on every
+element - `req = 111` - even for a `vfadd` whose `vl` equals `VLMAX`, an operation with an empty tail
+and therefore no use for the old `vd`. This section stops the read, and the kernels say what it was
+worth.
+
+#### 15.69.1 When the accumulator is actually used
+
+Two reasons, and the source says so in two places: an accumulating operation (`vfmacc`, where vd is an
+addend), and a merge. A merge is an element at or past `vl` under `vta = 0`, which writes the old vd
+back, and at SEW 32 a granule whose high half is past `vl`, which assembles that half from the old vd
+on the integer path - the FP path strobes only the low half and does not really need it there, but the
+predicate asks for it anyway so that one rule covers both paths.
+
+So `acc_needed(granule)` is a function of the operation and of the granule index:
+`vfmacc || granule >= vl || (SEW32 && granule's high element >= vl)`.
+
+#### 15.69.2 Two predicates, because one would close a loop
+
+The obvious implementation reads the predicate for "the element this request is for", which is
+`issue_next ? elem_next : elem_q`. It does not work: `issue_next` depends on `element_done`, which
+depends on `all_here`, which - once an unused operand is treated as present - depends on the
+predicate. The first version of this change aborted the lane bench with *"Active region did not
+converge"*, which is the simulator's way of reporting exactly that loop.
+
+The split that works:
+
+| predicate | names | used for |
+| --- | --- | --- |
+| `need_acc_req` | the element the request is for | masking the request (`req[P_ACC]`) |
+| `need_acc_cur` | `elem_q`, the element being collected | masking the *requirement* (`opv_now[P_ACC]`) |
+
+`compute_q` is fixed for the operation, so both agree on any given element; the difference is only
+which element they name, and that is what keeps the collector acyclic. An operand the operation does
+not need is present by definition, or the collector waits forever for a port it deliberately never
+enabled.
+
+#### 15.69.3 The check is on the port, not on the clock
+
+`L21` counts cycles in which the module's own `rd_en[P_ACC]` is high, over two operations:
+
+| operation | accumulator reads |
+| --- | --- |
+| `vfadd`, `vl = VLMAX`, `vta = 0` (empty tail) | **0** |
+| `vfadd`, `vl = 5`, `vta = 0` (27 elements merge) | 30 |
+
+and the merged element is compared against the old destination *captured before the run*, with
+element 4 compared against the two sources captured the same way - so the check does not encode
+another test's data, which is how the first version of it failed.
+
+A timing check was rejected for this: whether a given operation runs at 1.0 or 2.0 cycles per element
+depends on which banks its three registers were given, which is a coin flip, and a bench that asserts
+on it is asserting on luck. The port count is the property; the cycle count is the consequence, and
+the kernels measure that.
+
+#### 15.69.4 Measured
+
+| kernel | before this section | after | against the session's starting point |
+| --- | --- | --- | --- |
+| stream | 1 216 | 1 216 | 1 340 → **1 216** |
+| dual | 1 944 | **1 816** | 1 940 → **1 816** (−6.4%) |
+| pipe | 1 061 | **1 046** | 1 046 → **1 046** |
+
+`dual` gains the most: its compute occupancy falls 824 → 696 cycles and lane 0's `wait` 134 → 8, so
+the third read was costing it both a bank access and the unoverlapped request that goes with it.
+`pipe` returns to its best figure, which the hash change had cost it. `stream` does not move: its two
+slow operations were already fixed by the hash, and its remaining collision - lane 3's 116 stall
+cycles - is between the *two sources*, which no operand gating can remove.
+
+Across the three kernels the session's two changes are 4 326 → 4 078 cycles (−5.7%), with `make check`
+at 1 115 checks and the register-file layout unchanged.

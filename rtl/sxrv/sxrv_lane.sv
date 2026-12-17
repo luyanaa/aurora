@@ -287,15 +287,62 @@ module sxrv_lane #(
   // the measured difference between 33 and 64 cycles for a 32-element add.
   assign issue_next = element_done && ((CW'(elem_next)) < walk_g);
 
+  // The accumulator is asked for only when the element being requested will *use* it.
+  //
+  // It is read for two reasons and no others: an accumulating operation (`vfmacc`, where vd is an
+  // addend), and a merge - an element at or past `vl` under `vta = 0` writes the old vd back, and at
+  // SEW 32 a granule whose high half is past `vl` assembles that half from the old vd. An operation
+  // with `vl == VLMAX` and `vta = 0` has an empty tail, so its accumulator is read for nothing.
+  //
+  // Reading it for nothing is not free: the port costs a bank access, and with three operands and
+  // eight banks the third one is what makes a collision likely. Measured in the `stream` kernel
+  // (reports/15 section 15.68), whole `vfadd` operations ran at 2.06 cycles per element instead of
+  // 1.09 because one of their operands shared a bank with another - and the accumulator, whose
+  // register is the *previous* mapping of the destination, is the one that collides.
+  //
+  // The condition is evaluated for `req_elem` - the element the request is for - and not for
+  // `elem_q`, because `issue_next` asks for the next element in the cycle the current one retires.
+  // `compute_q` is fixed for the operation, so the predicate is stable for a given element between
+  // the cycle its request goes out and the cycle its data lands.
+  // A function rather than an expression, because it is evaluated for two different elements in the
+  // same cycle and the two must agree on the rule.
+  function automatic logic acc_needed(input logic [CW-1:0] gran);
+    logic [CW-1:0] gap;
+    gap = epg2_q ? CW'(gran) * 2 : CW'(gran);
+    // The low half needs it when the low element is a merge; so does the high half, at SEW 32.
+    return (op_q == sxrv_pkg::LOP_FFMA) || (gap >= compute_q) ||
+           (epg2_q && ((gap + 1'b1) >= compute_q));
+  endfunction
+
+  // Two predicates, and the split is what keeps the collector acyclic. `need_acc_req` decides
+  // whether the request going out this cycle asks for the accumulator, and it names the element that
+  // request is for. `need_acc_cur` answers the *readiness* question for the element being collected
+  // now, and it names `elem_q` only - if readiness depended on `issue_next` it would close a loop
+  // through `all_here`, `element_done` and back.
+  logic             need_acc_req, need_acc_cur;
+  assign need_acc_req = issue_next ? acc_needed(CW'(elem_next)) : acc_needed(CW'(elem_q));
+  assign need_acc_cur = acc_needed(CW'(elem_q));
+
   // Requests cover either the operands still missing for this element, or all three for the
-  // next one.
-  assign req      = issue_next ? {OP_PORTS{1'b1}}
-                               : ({OP_PORTS{collect_q}} & ~opv_q & ~rd_valid_vfu[OP_PORTS-1:0]);
+  // next one - less the accumulator, when this element has no use for it.
+  logic [OP_PORTS-1:0] req_raw;
+  assign req_raw   = issue_next ? {OP_PORTS{1'b1}}
+                                : ({OP_PORTS{collect_q}} & ~opv_q & ~rd_valid_vfu[OP_PORTS-1:0]);
+  // A port the operation does not need is not requested, and does not hold up the collector either.
+  always_comb begin
+    req           = req_raw;
+    req[P_ACC]    = req_raw[P_ACC] && need_acc_req;
+  end
   // The data arriving this cycle answers *last* cycle's request, so both the capture and
   // the operand select are qualified by req_q. Qualifying them by this cycle's req instead
   // drops the operands that arrived while the missing one retried, and the collector then
   // waits for data it has already received.
-  assign opv_now  = opv_q | (rd_valid_vfu[OP_PORTS-1:0] & req_q);
+  // An operand the operation does not need is present by definition, or the collector would wait
+  // forever for a port it deliberately never enabled.
+  always_comb begin
+    opv_now        = opv_q | (rd_valid_vfu[OP_PORTS-1:0] & req_q);
+    opv_now[P_ACC] = opv_now[P_ACC] | ~need_acc_cur;
+  end
   assign all_here = collect_q && (&opv_now);
 
   // -----------------------------------------------------------------------------
