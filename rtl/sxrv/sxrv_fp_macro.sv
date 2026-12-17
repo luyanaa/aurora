@@ -131,6 +131,8 @@ module sxrv_fp_macro #(
     return (fmt == 2'd2) ? compute_packed(op, a, b, c) : compute(op, fmt, a, b, c);
   endfunction
 
+  logic [LATENCY-1:0]       vld_q;
+  logic [LATENCY-1:0][63:0] res_q;
   // Always ready: the pipe accepts an operation every cycle. The lane protects itself with a
   // result queue rather than by asking the macro to stall.
   assign ready_o  = 1'b1;
@@ -138,8 +140,6 @@ module sxrv_fp_macro #(
   assign result_o = res_q[LATENCY-1];
   assign status_o = 5'b0;   // no flag modelling here: the fused path carries the real one
 
-  logic [LATENCY-1:0]       vld_q;
-  logic [LATENCY-1:0][63:0] res_q;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin

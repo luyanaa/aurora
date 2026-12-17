@@ -128,7 +128,10 @@ runs the differential driver, seventeen checks whose last one
 compares all 300 elements of a toolchain-built STREAM triad against Spike, and verifies the
 area budget (CVA6 1 039 kGE against a 1 050 kGE
 red line, SX-RV 552 kGE integration + 1 188 kGE execution at four lanes, the integration
-figure measured rather than guessed since report 15 §15.48) and confirms that
+figure measured rather than guessed since report 15 §15.48, and the execution figure still a
+model - except its element-readiness frontier, which the PPA flow now synthesises at 45.2 kGE
+against a 46 kGE whole-lane-datapath row: 0.98, i.e. the tracking logic costs as much as the
+datapath it is budgeted inside, §15.56) and confirms that
 all six CVA6 integration anchors still exist exactly once and that all four overlay patches
 still apply to the pinned commit. `make sim-fpu` repeats the FP macro-cell, lane and core
 testbenches against the correctly rounded cvfpu FMA, and `make sim-shim` compiles the shim with

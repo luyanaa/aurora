@@ -4488,3 +4488,84 @@ non-zero; what is worth guarding is the *data*, and the four arrays are checked 
 
 Reproduce with `make soc-pipe`; add `+disptrace` for the interleaving, and `+ldtrace` for the memory
 unit's own cycle buckets. `make check` 680 checks, 0 errors.
+
+### 15.56 The element-readiness frontier costs as much as the lane datapath it is budgeted inside
+
+#### 15.56.1 Why this number did not exist
+
+The execution ledger - 1 188 kGE for lanes, register files, both memory units and the router - has
+been a *model* from the day it was written, and this report has said so each time it quoted it
+(§15.28, §15.45). The PPA flow could synthesise the integration blocks (rename, queue, sequencer, L2
+TLB) because each of them is one file of plain logic; the execution blocks are not, and the reason is
+different in each case:
+
+| block | why it had never been measured |
+| --- | --- |
+| `sxrv_lane`, `sxrv_vfu` | they instantiate `sxrv_fp_macro`, the *behavioural* FP model, which is written on `real`. slang refuses it for synthesis, and the real FP datapath (cvfpu) is a submodule this flow does not read |
+| `sxrv_vrf` | it elaborates and ABC does not finish: one lane's 8 KiB of registers plus its read muxes is past what two cores will map in a sitting |
+| `sxrv_hblsu` | its ANSI port list refers to localparams declared below it (`EPB`, `MASK_BITS`), which Verilator accepts and slang does not |
+| `sxrv_groupscore` | nothing. It was simply never added to the flow |
+
+The last row is the one this section fixes, and it is the one worth fixing first.
+
+#### 15.56.2 The measurement
+
+`python3 ppa/flows/asic_ppa.py --block sxrv_groupscore --pdk sky130 --toolchain host`:
+
+```
+sky130: NAND2 = 3.7536 um2, ABC target 5000 ps
+  sxrv_groupscore: 53636 cells, 448 FF, 169709.0 um2 = 45212 GE = 45.2 kGE
+```
+
+Sky130, 130 nm, a 200 MHz ABC target, one lane's frontier without the register file it gates, and
+**448 flip-flops** - which is the point of the number. The element-readiness scoreboard is
+`NQ` queries over `ELEMS_PER_LANE` granules at up to `ELEMS_PER_LANE` outstanding steps, and its cost
+is 53 636 mapped cells for those 448 bits of state: 120 cells per bit of state. It is almost all
+comparison and priority logic.
+
+Against the ledger:
+
+| block | measured (sky130) | budget row | ratio |
+| --- | --- | --- | --- |
+| `sxrv_groupscore` | **45.2 kGE** | `sxrv/lane_datapath_per_lane` = 46 kGE | **0.98** |
+
+The frontier is *one part* of a lane - the ALU, the shift/permute path, the FP interface, the write
+port arbitration and the drain window logic are all outside it - and it consumes 98% of the row that
+is supposed to pay for the whole datapath. The execution ledger's 1 188 kGE is therefore not merely
+unmeasured, it is too small by roughly one lane-datapath row per lane: 4 × 46 = 184 kGE of the
+1 188 should be at least twice that, and the second half is the frontier.
+
+That is also the most interesting sentence in this section for the research programme, because it is
+the first *measured* evidence for the claim report 01 makes about renaming and readiness: the cost of
+long-vector element tracking is not in the registers, it is in the comparisons. A design that wanted
+to cheapen it would reduce the number of queries or the granularity of the frontier - which is exactly
+the parameter sweep §15.48 proposed for the queue, applied one level down.
+
+#### 15.56.3 What is still not measured, and the cost of each
+
+- **The register file.** ABC did not finish one lane's 8 KiB in ten minutes on two cores; the run was
+  killed rather than reported. That is the argument for the macro in the budget row, made by
+  experiment rather than by assertion, and the flow now says so where someone would look for the
+  block.
+- **The lane and the vector unit.** They cannot be synthesised at all while the behavioural FP model
+  is what they instantiate. Measuring them needs the flow to read cvfpu, or a `SYNTHESIS` guard that
+  swaps the macro for a black box - and a black-boxed FPU answers the wrong question, because the FP
+  datapath is a large part of what is being measured.
+- **The memory unit.** `sxrv_hblsu` needs its port-list parameters moved above the ports. That is
+  mechanical, it is the same class of defect as the two the lane had, and it is the next thing this
+  flow should be able to do: the `hblsu` row is 47 kGE against a unit with two AXI masters' worth of
+  state, and it is the row most likely to be wrong in the optimistic direction.
+
+Two of those are now written into the flow as comments where the block would be listed, so the
+absence is a statement with a reason instead of a gap. `make ppa-check` passes with 23 result rows and
+0 failures; the frontier's row is the only measured execution line in the ledger.
+
+#### 15.56.4 The RTL that had to change, and the one thing it did not
+
+`slang` also rejected `sxrv_lane.sv` and `sxrv_fp_macro.sv` for using three and two identifiers before
+declaring them. SystemVerilog does not permit that; Verilator does. The declarations moved above their
+first use, which is a pure reordering - no behaviour change, no signal renamed - and it is the kind of
+defect that stays invisible until a second tool reads the file, which is what happened here.
+
+The registers in the frontier were not touched. A number that disagrees with a budget is not a reason
+to change the design in the same commit that first measures it.

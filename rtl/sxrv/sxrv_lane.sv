@@ -271,7 +271,10 @@ module sxrv_lane #(
   assign fp_q_full = (fp_q_cnt == FPQ_FULL);
   // Arrival: the macro returns results in launch order, so the pulse belongs to the entry at the
   // arrival pointer, which is the oldest one still waiting for data. The write happens later.
+  logic        fp_valid, fp_ready, fp_valid_o;
   assign fp_done   = fp_valid_o;
+  logic [EW-1:0] req_elem;
+  logic [BE_W-1:0]  wr0_be;
 
   // Ask only for what is neither held nor arriving. That is what makes the collector
   // deadlock-free: a denied operand retries alone and therefore wins its bank.
@@ -375,7 +378,6 @@ module sxrv_lane #(
   logic [OP_PORTS-1:0] src_ok;
   assign src_ok = src_ready[OP_PORTS-1:0];
 
-  logic [EW-1:0] req_elem;
   assign req_elem = issue_next ? EW'(elem_next) : elem_q;
 
   // The window a drain request lives in, which is what the port answers.
@@ -490,7 +492,6 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   // FP macro-cell
   // -----------------------------------------------------------------------------
-  logic        fp_valid, fp_ready, fp_valid_o;
   logic [1:0]  fp_op;
   // The macro-cell's operands are 64 bits whatever this lane's element width is: a binary64
   // element, or two packed binary32 ones. `fp_fmt` tells it which, and at SEW 32 the answer is
@@ -593,7 +594,6 @@ module sxrv_lane #(
   logic [EBITS-1:0] el_val;
   logic [BE_W-1:0]  el_be;
   logic        wr_req;
-  logic [BE_W-1:0]  wr0_be;
 
   // An element below vl is computed; an element at or past vl keeps the accumulator, which is the
   // tail merge. A lane with no computed elements is therefore a pure copy.
