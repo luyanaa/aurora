@@ -131,7 +131,9 @@ red line, SX-RV 552 kGE integration + 1 188 kGE execution at four lanes, the int
 figure measured rather than guessed since report 15 §15.48, and the execution figure still a
 model - except its element-readiness frontier, which the PPA flow now synthesises at 45.2 kGE
 against a 46 kGE whole-lane-datapath row: 0.98, i.e. the tracking logic costs as much as the
-datapath it is budgeted inside, §15.56) and confirms that
+datapath it is budgeted inside, and the unit-stride memory unit at 183.9 kGE against a 47 kGE row
+- 3.91, 71% of it flip-flops - which puts the measured execution side at 1 324 kGE against P3's
+1 200 kGE ceiling, §15.57) and confirms that
 all six CVA6 integration anchors still exist exactly once and that all four overlay patches
 still apply to the pinned commit. `make sim-fpu` repeats the FP macro-cell, lane and core
 testbenches against the correctly rounded cvfpu FMA, and `make sim-shim` compiles the shim with

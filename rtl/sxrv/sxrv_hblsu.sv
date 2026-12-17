@@ -99,7 +99,42 @@ module sxrv_hblsu #(
     // and therefore half as many words.
     parameter int unsigned WORD_BITS   = sxrv_pkg::VRF_WORD_BITS,
     parameter int unsigned AXI_ID_W    = 4,
-    parameter int unsigned OUTSTANDING = 8
+    parameter int unsigned OUTSTANDING = 8,
+    // ---------------------------------------------------------------------------
+    // Geometry
+    // ---------------------------------------------------------------------------
+    parameter int unsigned BUS_BYTES  = AXI_DATA_W / 8,            // bytes per beat
+    parameter int unsigned EPB        = AXI_DATA_W / ELEM_BITS,    // elements per beat
+    parameter int unsigned GPW        = WORD_BITS / ELEM_BITS,     // granules per fill word (2)
+    parameter int unsigned G_BE       = ELEM_BITS / 8,             // bytes in a granule
+    parameter int unsigned BEATS      = ELEMS / EPB,               // beats per lane burst
+    parameter int unsigned LANE_BYTES = ELEMS * (ELEM_BITS / 8),   // lane window
+    // Granule strobes. The full mask is every byte; the low mask is the lower element of a granule
+    // and is what an operation with an odd element count writes in its last granule.
+    parameter logic [ELEM_BITS/8-1:0] BE_FULL = '1,
+    parameter logic [ELEM_BITS/8-1:0] BE_LOW  = {{(ELEM_BITS/16){1'b0}}, {(ELEM_BITS/16){1'b1}}},
+    parameter int unsigned REG_W      = $clog2(VRF_REGS),
+    parameter int unsigned ELEM_W     = $clog2(ELEMS),
+    parameter int unsigned LANE_W     = $clog2(LANES),
+    parameter int unsigned BEAT_W     = (BEATS > 1) ? $clog2(BEATS) : 1,
+    parameter int unsigned CNT_W      = $clog2(BEATS + 1),         // 0 .. BEATS
+    parameter int unsigned SUB_W      = $clog2(EPB),               // element in beat
+    parameter int unsigned SIZE_LOG   = $clog2(BUS_BYTES),         // AXSIZE of a beat
+    parameter int unsigned OUT_W      = 8,                         // outstanding counter
+    parameter int unsigned SLOT_W     = (BEATS > 1) ? $clog2(BEATS) : 1,
+    parameter int unsigned GRAN_BYTES = ELEM_BITS / 8,             // bytes of one granule
+    // Mask geometry. The mask is one bit per element, packed, so a whole vector's mask is
+    // LANES*2*ELEMS bits at the narrowest width and they all live in lane 0's slice (see
+    // sxrv_mask_unit). MASK_WORDS is how many 64-bit granules of that slice the fetch reads.
+    parameter int unsigned MASK_BITS  = LANES * 2 * ELEMS,
+    parameter int unsigned MASK_WORDS = MASK_BITS / 64,
+    parameter int unsigned MK_W       = $clog2(MASK_WORDS + 1),
+    // The write-side beat buffer holds a whole lane burst. It must not be shallower: the
+    // gate that decides whether a new beat may be assembled is evaluated a cycle before
+    // the previous beat is pushed, so a shallower fifo can wrap the write pointer onto the
+    // slot the W channel is reading and corrupt a beat that is already being streamed.
+    parameter int unsigned ST_FIFO    = BEATS,
+    parameter int unsigned ST_PTR_W   = $clog2(ST_FIFO)
 ) (
     input  logic clk_i,
     input  logic rst_ni,
@@ -186,42 +221,6 @@ module sxrv_hblsu #(
     input  logic                  axi_bvalid_i,
     output logic                  axi_bready_o
 );
-
-  // ---------------------------------------------------------------------------
-  // Geometry
-  // ---------------------------------------------------------------------------
-  localparam int unsigned BUS_BYTES  = AXI_DATA_W / 8;            // bytes per beat
-  localparam int unsigned EPB        = AXI_DATA_W / ELEM_BITS;    // elements per beat
-  localparam int unsigned GPW        = WORD_BITS / ELEM_BITS;     // granules per fill word (2)
-  localparam int unsigned G_BE       = ELEM_BITS / 8;             // bytes in a granule
-  localparam int unsigned BEATS      = ELEMS / EPB;               // beats per lane burst
-  localparam int unsigned LANE_BYTES = ELEMS * (ELEM_BITS / 8);   // lane window
-  // Granule strobes. The full mask is every byte; the low mask is the lower element of a granule
-  // and is what an operation with an odd element count writes in its last granule.
-  localparam logic [ELEM_BITS/8-1:0] BE_FULL = '1;
-  localparam logic [ELEM_BITS/8-1:0] BE_LOW  = {{(ELEM_BITS/16){1'b0}}, {(ELEM_BITS/16){1'b1}}};
-  localparam int unsigned REG_W      = $clog2(VRF_REGS);
-  localparam int unsigned ELEM_W     = $clog2(ELEMS);
-  localparam int unsigned LANE_W     = $clog2(LANES);
-  localparam int unsigned BEAT_W     = (BEATS > 1) ? $clog2(BEATS) : 1;
-  localparam int unsigned CNT_W      = $clog2(BEATS + 1);         // 0 .. BEATS
-  localparam int unsigned SUB_W      = $clog2(EPB);               // element in beat
-  localparam int unsigned SIZE_LOG   = $clog2(BUS_BYTES);         // AXSIZE of a beat
-  localparam int unsigned OUT_W      = 8;                         // outstanding counter
-  localparam int unsigned SLOT_W     = (BEATS > 1) ? $clog2(BEATS) : 1;
-  localparam int unsigned GRAN_BYTES = ELEM_BITS / 8;             // bytes of one granule
-  // Mask geometry. The mask is one bit per element, packed, so a whole vector's mask is
-  // LANES*2*ELEMS bits at the narrowest width and they all live in lane 0's slice (see
-  // sxrv_mask_unit). MASK_WORDS is how many 64-bit granules of that slice the fetch reads.
-  localparam int unsigned MASK_BITS  = LANES * 2 * ELEMS;
-  localparam int unsigned MASK_WORDS = MASK_BITS / 64;
-  localparam int unsigned MK_W       = $clog2(MASK_WORDS + 1);
-  // The write-side beat buffer holds a whole lane burst. It must not be shallower: the
-  // gate that decides whether a new beat may be assembled is evaluated a cycle before
-  // the previous beat is pushed, so a shallower fifo can wrap the write pointer onto the
-  // slot the W channel is reading and corrupt a beat that is already being streamed.
-  localparam int unsigned ST_FIFO    = BEATS;
-  localparam int unsigned ST_PTR_W   = $clog2(ST_FIFO);
 
   // ---------------------------------------------------------------------------
   // Length: vl, folded into a per-lane element count and a per-lane burst length

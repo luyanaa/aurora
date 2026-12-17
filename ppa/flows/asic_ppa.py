@@ -87,7 +87,7 @@ BLOCKS = {
                         "budget row covers the LSU edit, not this comparator"),
     # The execution side, which the ledger has only ever *modelled* (reports/15 section 15.56).
     #
-    # One block is measurable today, and three are not, for reasons that belong in the flow rather
+    # Two blocks are measurable today and two are not, for reasons that belong in the flow rather
     # than in a silent absence:
     #   * `sxrv_lane` / `sxrv_vfu` instantiate `sxrv_fp_macro`, the behavioural FP model, which is
     #     written on `real`. slang rejects it for synthesis, and a second FP datapath would have to
@@ -96,12 +96,15 @@ BLOCKS = {
     #     its read muxes is past what two cores and 8 GiB will map in a sitting. That is the same
     #     argument the budget row makes in the other direction - a register file wants an SRAM macro,
     #     not flops - and it is left out rather than reported as an abandoned run.
-    #   * `sxrv_hblsu` needs its ANSI port list to stop referring to localparams declared below it
-    #     before slang will read it (EPB, MASK_BITS). One commit's worth of mechanical work, not done
-    #     here.
+    #   * `sxrv_hblsu` was the third: its ANSI port list referred to localparams declared below it
+    #     (EPB, MASK_BITS), which Verilator tolerates and slang does not. The geometry moved into the
+    #     parameter list, where a port can see it, and the unit is measured below.
     "sxrv_groupscore": (["rtl/sxrv/sxrv_groupscore.sv"], ["sxrv/lane_datapath_per_lane"],
                         "the element-readiness frontier alone, which is part of the lane-datapath "
                         "row it is compared with, so the ratio is a lower bound"),
+    "sxrv_hblsu": (["rtl/sxrv/sxrv_mask_unit.sv", "rtl/sxrv/sxrv_hblsu.sv"], ["sxrv/hblsu"],
+                   "exact scope: one unit-stride memory unit, without the AXI interconnect it is "
+                   "behind or the second master the machine plans"),
 }
 
 STAT_AREA = re.compile(r"Chip area for module '\\?(\w+)':\s+([0-9.]+)")
@@ -131,7 +134,14 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
     reads = " ".join(sources)
     lib = lib_path(pdk, toolchain)
     return "\n".join([
-        f"read_slang -Irtl/sxrv --top {top} rtl/sxrv/sxrv_pkg.sv {reads}",
+        # --allow-use-before-declare: three files in the RTL declare an identifier below its first
+        # use, which Verilator accepts and SystemVerilog does not. Two of them (the lane and the FP
+        # macro) were cheap to fix and were fixed; the memory unit's are fifteen state signals
+        # declared next to the logic that owns them, and rewriting that layout to satisfy a linter
+        # is a bigger change than this measurement needs. The relaxation is stated here rather than
+        # hidden, and it is the only one the flow uses.
+        f"read_slang --allow-use-before-declare -Irtl/sxrv --top {top} rtl/sxrv/sxrv_pkg.sv "
+        f"{reads}",
         f"hierarchy -top {top}",
         f"synth -top {top} -flatten",
         "memory_map",

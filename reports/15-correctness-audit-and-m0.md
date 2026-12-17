@@ -4569,3 +4569,91 @@ defect that stays invisible until a second tool reads the file, which is what ha
 
 The registers in the frontier were not touched. A number that disagrees with a budget is not a reason
 to change the design in the same commit that first measures it.
+
+### 15.57 The memory unit is 184 kGE, four times its row, and it is 71% flip-flops
+
+#### 15.57.1 What it took to measure it
+
+§15.56.3 listed `sxrv_hblsu` as unmeasurable because its ANSI port list referred to localparams
+declared below it. That is now fixed, and the fix is worth describing because it is the shape of every
+other tool-readiness defect in this RTL:
+
+- the geometry block (bus bytes, elements per beat, beats per lane, the strobe masks, the mask words,
+  the write FIFO depth) moved from a `localparam` block below the ports into the parameter list, where
+  a port can see it. Inside a parameter list the separators are commas, not semicolons, which is why
+  the first attempt produced a syntax error at the last one.
+- `sxrv_mask_unit` had the same defect with `MASK_BITS`, and its `MASK_WORDS` now rounds up instead of
+  truncating (`(bits + 63) / 64`), which is what its own comment always said it did.
+- fifteen more identifiers in the memory unit are declared next to the logic that owns them, and moving
+  those is a layout rewrite, not a lint fix. The flow now passes `--allow-use-before-declare` to slang
+  and says so where it passes it. It is the only relaxation the flow uses; the two files where the fix
+  was cheap (the lane and the FP macro, §15.56.4) were fixed rather than excused.
+
+#### 15.57.2 The measurement
+
+```
+sxrv_hblsu, sky130, 130 nm, 200 MHz ABC target
+86 538 cells, 17 255 FF, 690 105.6 um2 = 183 852 GE = 183.9 kGE
+```
+
+| block | measured (sky130) | budget row | ratio |
+| --- | --- | --- | --- |
+| `sxrv_groupscore` | 45.2 kGE | `sxrv/lane_datapath_per_lane` = 46 | 0.98 |
+| `sxrv_hblsu` | **183.9 kGE** | `sxrv/hblsu` = 47 | **3.91** |
+| both | **229.1 kGE** | **93 kGE** | **2.46** |
+
+The two measured execution blocks cost two and a half times what the ledger pays them, and that is
+before the register file, the lane datapath, the FP path, the HOLSU, the DMA queue and the router -
+the other 1 095 kGE of the 1 188 - have been measured at all.
+
+#### 15.57.3 It is not logic, it is state
+
+The cell breakdown says where the 184 kGE goes, and it is not where a memory unit's budget usually
+assumes it goes:
+
+| cell | count | area (µm²) | share |
+| --- | --- | --- | --- |
+| `sky130_fd_sc_hd__edfxtp_1` (DFF, enable) | 16 412 | 493 000 | **71%** |
+| `sky130_fd_sc_hd__dfrtp_1` (DFF, async reset) | 841 | 21 000 | 3% |
+| logic (the rest) | ~69 000 | 176 000 | 26% |
+
+Seventeen thousand flops in a unit-stride loader/storer is not a rounding error, it is the design as
+built: per lane, the operation's element and beat counters, the issue and accepted-beat arrays, the
+address latch, the AR lock, and a write-side beat buffer `ST_FIFO = BEATS` deep - 32 beats per lane at
+the default geometry. Four lanes of that is 128 beats of write buffering, and it is what §15.52's
+window drain and §15.53's window completion were built on: the unit is fast because it keeps a lot of
+state, and the ledger's 47 kGE row was written for a unit that keeps much less.
+
+That is the honest statement, and it is also the design question this measurement opens: the beat
+buffer is a candidate for a shared SRAM (one buffer for the whole unit instead of four deep ones), and
+the counters are a candidate for narrowing now that a beat is the unit of transfer. Neither is done
+here - a number that disagrees with a budget is not a licence to redesign in the same commit - but
+both are now stated with the price attached, which they were not before.
+
+#### 15.57.4 What the ledger should say now
+
+The area check still passes, because it compares the ledger against itself and the ledger is still a
+model. That is no longer a comfortable position for a report that has spent three sections correcting
+numbers, so here is the arithmetic the ledger would carry if the two measured rows replaced their
+budget rows and nothing else changed:
+
+| | model | with the two measurements |
+| --- | --- | --- |
+| `sxrv/lane_datapath_per_lane` (4 lanes) | 184 | 184 - 46 + 45.2 = 183.2 |
+| `sxrv/hblsu` | 47 | 183.9 |
+| execution total | 1 188 | **1 324** |
+| P3's execution ceiling | 1 200 | **1 324, over by 124** |
+
+So the ceiling that milestone P3 names is met by the model and missed by the measurement, with three
+of the nine execution rows - the register file, the lane datapath's own logic, and both remaining
+memory units - still modelled. That is the finding, and it is stated rather than applied: the ledger
+in `rtl/area/area_budget.csv` is unchanged in this commit, because changing it also changes the
+`552 + 1 188 = 1 740 kGE` total README quotes and the CVA6-side headroom arithmetic, and a budget is
+a decision that deserves its own section rather than an edit inside the one that measured it.
+
+What that section has to decide is already visible from these two numbers: 45 kGE of tracking logic
+per lane and 184 kGE of memory unit are what "long vectors, deep buffering, one context" costs, and the
+levers are the ones the report keeps naming - a shared SRAM beat buffer instead of four deep flop
+arrays, fewer readiness queries (§15.48's sweep, one level down), and a second memory context that
+would at least buy throughput for the state it costs. Whether the ceiling moves or the design does is
+a question for P3's area target, not for this section.

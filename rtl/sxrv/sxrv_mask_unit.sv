@@ -38,7 +38,14 @@
 module sxrv_mask_unit #(
     parameter int unsigned LANES  = sxrv_pkg::LANES,
     parameter int unsigned ELEMS  = sxrv_pkg::ELEMS_PER_LANE,  // 64-bit granules per lane
-    parameter int unsigned ELEM_BITS = sxrv_pkg::ELEN_BITS
+    parameter int unsigned ELEM_BITS = sxrv_pkg::ELEN_BITS,
+    // One bit per element at the narrowest width the datapath carries (SEW = ELEN/2), rounded up to
+    // whole granules: a geometry whose bit count is not a multiple of 64 must not silently lose the
+    // tail of the mask. A parameter rather than a localparam because the port list is typed by it,
+    // and a port may not refer to a localparam declared below it: slang rejects that even where a
+    // simulator accepts it.
+    parameter int unsigned MASK_BITS  = LANES * 2 * ELEMS,
+    parameter int unsigned MASK_WORDS = (LANES * 2 * ELEMS + 63) / 64
 ) (
     // Mask bits of one architectural register, positionally: packed_i[i] is the predicate of
     // element i. Only the first LANES*ECUR bits are meaningful and only the first 64*ELEMS of them
@@ -52,11 +59,8 @@ module sxrv_mask_unit #(
     output logic [LANES-1:0][ELEMS-1:0]   gran_o
 );
 
-  // One bit per element at the narrowest width the datapath carries (SEW = ELEN/2), rounded up to
-  // whole granules: a geometry whose bit count is not a multiple of 64 must not silently lose the
-  // tail of the mask.
-  localparam int unsigned MASK_BITS  = LANES * 2 * ELEMS;
-  localparam int unsigned MASK_WORDS = (MASK_BITS + 63) / 64;
+  // MASK_BITS and MASK_WORDS are parameters now, because the ports are typed by them; see the
+  // parameter list.
 
   // One bit per element, so the mask of a whole vector is a few granules of one lane's slice. The
   // count is a property of the width, not of vl: the unit is read out for vl elements, but the
