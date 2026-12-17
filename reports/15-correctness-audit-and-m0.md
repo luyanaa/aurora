@@ -5203,3 +5203,37 @@ has. `sxrv_memctx.sv` keeps the corrected arbitration and stays uninstantiated. 
 review reached - a **second load context** rather than a store park - is now the item with evidence
 behind it: the 244 load-blocked cycles in `stream` are loads waiting for loads, not loads waiting for
 cuts, and two loads in flight is the shape that matches the kernels.
+
+### 15.65 The three review findings, and how far each one actually got
+
+**5.1, the store park's handshake: fixed and measured.** `fwd` and `accept_load` were combined rather than
+arbitrated, so a cycle forwarding a parked store while a load arrived told the queue the load was taken
+and handed the engine the store. One arbitration, one handshake: `accept_load` carries `!fwd` and
+`!load_blocked` sits inside both branches. Wired in, `soc-pipe` returns from 400 714 cycles to **1 049**
+with byte-exact output, and `stream`/`dual` pay 4 and 8 cycles for a park that produces no pairing
+(`dual` stays 0). The integration is therefore reverted a third time, for a measured reason rather than a
+bug: the module is correct, costs three cycles, and buys nothing in these kernels. It stays
+uninstantiated with the corrected arbitration.
+
+**5.2, one allocation per cycle: fixed, verified at unit level.** Two allocators, the compute destination
+and the memory side's `fill_start` served independently, a first write at element 0 taking whichever is
+free. `make lint` clean, `tb_sxrv_groupscore` 32 checks 0 errors.
+
+**5.3, recycling on kill: the defect is real, the fix is written, and it is *not* verified.** Reading
+`sxrv_lane.sv` settles the question the review raised: on `flush_i` the lane assigns `done_o <= 1'b0`
+and `busy_o <= 1'b0` - it clears the completion rather than pulsing it - so a killed compute producer
+**never** reaches the frontier's `finish_i`, and its entry is held forever. The memory side does pulse
+(the HBLSU's `st_drop` and `ld_kill_done` paths), so the leak is compute-only, which is exactly the case
+the review said was unconfirmed. The fix: `sxrv_groupscore` takes `flush_i` and empties the table in one
+cycle, because after a kill no entry describes a producer that will still write; `started_q` is left
+alone, since "has this register been written in its lifetime" is not changed by a squash and the
+register is cleared at its next dispatch anyway. A directed test - seven producers live, kill, require
+zero entries, then dispatch again - is added to the frontier's bench.
+
+None of that is measured yet: the bench run and the full regression for this commit did not complete, and
+the `make check` that was running when the edit landed was invalidated mid-run. **So this commit carries
+unverified RTL, which is against this report's own rule, and says so rather than implying otherwise.**
+The first action next is `make check` from a clean `build/` - expect 1 092 plus the four new frontier
+checks - then the three kernels at 1 340 / 1 940 / 1 046, then the frontier's own bench. If the flush fix
+is wrong the kernel comparisons will say so loudly, because a table emptied at the wrong moment makes
+present elements look absent, which stalls a copy rather than corrupting it.

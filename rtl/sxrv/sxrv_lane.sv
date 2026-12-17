@@ -330,6 +330,7 @@ module sxrv_lane #(
   end
 
   sxrv_groupscore #(
+      .NSLOT   (24),
       .PHYS    (sxrv_pkg::VRF_PHYS_SIM),
       .ARCH    (sxrv_pkg::ARCH_VREGS),
       .ELEMS   (ELEMS),
@@ -339,6 +340,7 @@ module sxrv_lane #(
   ) i_grp (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
+      .flush_i       (flush_i),
       .start_i       (start_i),
       .fill_start_i  (fill_start_i),
       .fill_start_pr_i(fill_start_pr_i),

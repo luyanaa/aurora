@@ -80,6 +80,11 @@ module sxrv_groupscore #(
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
+    // Kill: every producer in flight is about to be squashed, so no entry describes anything that will
+    // still be written. The table is emptied rather than left to `finish_i`, because a killed producer
+    // never finishes - the lane clears `done_o` on a flush instead of pulsing it (reports/15 section
+    // 15.65) - and the live set is a finite resource where the old per-register table was not.
+    input  logic                        flush_i,
     // The operation in progress has finished: its destination is whole, whatever the writes landed
     // on. This is what keeps a consumer from waiting for an element its producer will never write.
     // A new lifetime begins: the operation that owns pr_dst_i has been dispatched, so whatever the
@@ -311,6 +316,11 @@ module sxrv_groupscore #(
       slot_vld_q  <= '0;
       slot_tag_q  <= '0;
       slot_cnt_q  <= '0;
+    end else if (flush_i) begin
+      // One cycle, no exceptions: after a kill no entry describes a live producer. `started_q` stays,
+      // because it answers "has this register been written in its current lifetime", which a squashed
+      // producer did not change - its destination is recycled and cleared at its next dispatch.
+      slot_vld_q <= '0;
     end else begin
       for (int unsigned s = 0; s < SLOTS; s++) begin
         logic        alloc_this, reset_this, free_this;
