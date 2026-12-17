@@ -4700,3 +4700,37 @@ Two things this section does change, both small:
   edit-and-revert cycle.
 - The frontier's row in `ppa/results/asic_ppa.csv` stays at the default geometry, because that is the
   configuration the machine runs.
+
+### 15.59 The granularity experiment, specified before it is run
+
+§15.58 showed that the frontier's cost is not its query count: five queries cost 1.7 kGE more than
+three, i.e. 0.85 kGE each, while the frontier as a whole is 45.2 kGE. Each query is a sequential scan
+over `ELEMS_PER_LANE` = 64 granules with a priority hop, so the arithmetic points at the *number of
+granules the scan steps over*, not at how many scans there are. That is the chaining-granularity axis
+report 01 puts in the middle of its design space, and it is the next measurement.
+
+The change, stated so that it can be reviewed before it is coded:
+
+- `sxrv_groupscore` gains a `GRAN_PER_BIT` parameter (default 1, the present behaviour). A readiness
+  entry covers `GRAN_PER_BIT` consecutive granules; the frontier's step count becomes
+  `ELEMS_PER_LANE / GRAN_PER_BIT` and its state `ELEMS_PER_LANE / GRAN_PER_BIT` bits per tracked
+  register, so granularity 2 halves both.
+- A read of granule *g* is ready when entry `g / GRAN_PER_BIT` is complete, so a consumer waits for at
+  most `GRAN_PER_BIT` - 1 granules it could have had: chaining resolution is traded for area, and at
+  granularity 4 a consumer of the last granule of a group waits for the whole group.
+- Everything downstream is unchanged: the fill already writes whole windows (§15.51-15.53), the drain
+  already queries windows, and `sxrv_reads_vd`/chaining legality do not look at readiness at all.
+
+Acceptance criteria for the commit that runs it, written here so the numbers cannot be chosen after
+the fact:
+
+| | criterion |
+| --- | --- |
+| area | granularity 2 at least 8 kGE below 45.2, granularity 4 at least 14 below - the frontier's step array is most of it, and a change that moves less than that is not worth the chaining it costs |
+| function | `make check` 680 checks, 0 errors, unchanged |
+| performance | `make soc-stream` and `make soc-pipe` within 2% of 1 340 and 1 046 cycles; the long strips are where chaining resolution is supposed to matter, so a *loss* there is the interesting result and has to be reported as one |
+| honesty | whichever way it goes, the section states which of area or chaining the measurement says this machine should prefer, and quotes the configuration the committed machine actually runs |
+
+It is not run in this commit. The readiness frontier is the one block every vector read depends on, and
+a parameter that changes what "ready" means is a correctness change first and an area experiment
+second: it belongs in a commit with its own full regression, not appended to the one that specified it.
