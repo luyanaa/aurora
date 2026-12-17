@@ -48,6 +48,19 @@
 `ifndef SXRV_GROUPSCORE_SV
 `define SXRV_GROUPSCORE_SV
 
+// The table is a *live set*, not one entry per physical register (reports/15 section 15.63). A
+// register needs a frontier counter only while a producer is writing it; when the producer finishes
+// the register is whole and its entry is freed, and when the next producer is dispatched the entry is
+// allocated again. What made the earlier one-entry-per-register table expensive is that it paid the
+// step chain - ten compare-and-increments, 840 cells - for all 64 registers when at most the queue's
+// depth of them can be mid-lifetime at once. Measured at 0.705 kGE per tracked register, that is the
+// difference between 45.2 kGE and 17.1.
+//
+// "Whole" is therefore derived rather than stored per register: a register with no entry that has
+// been written at least once in this lifetime is full. One bit per register keeps that answer -
+// `started_q` - and it is also the module's `started_o`, so the derivation costs nothing the
+// interface did not already need.
+
 module sxrv_groupscore #(
     parameter int unsigned PHYS    = sxrv_pkg::VRF_PHYS_SIM,
     parameter int unsigned ARCH    = sxrv_pkg::ARCH_VREGS,
@@ -59,7 +72,11 @@ module sxrv_groupscore #(
     // granule, and the drain's whole window (a store needs all of it; the tail copy and the mask
     // fetch need only the granule they asked for, and demanding the window of them would refuse a
     // read the frontier allows).
-    parameter int unsigned NQ      = 5
+    parameter int unsigned NQ      = 5,
+    // How many registers may be mid-lifetime at once, i.e. the size of the live set. It must be at
+    // least the number of producers the queue can have in flight (the VIQ depth); the module asserts
+    // that rather than growing silently if it is not.
+    parameter int unsigned NSLOT   = 24
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -108,8 +125,56 @@ module sxrv_groupscore #(
   localparam int unsigned EW     = $clog2(ELEMS);
   localparam int unsigned CW     = EW + 1;
   localparam logic [CW-1:0] CW_FULL = CW'(ELEMS);
+  localparam int unsigned SLOTS  = (NSLOT < 1) ? 1 : ((NSLOT > PHYS) ? PHYS : NSLOT);
+  localparam int unsigned SW     = (SLOTS > 1) ? $clog2(SLOTS) : 1;
 
-  logic [CW-1:0] front [PHYS];
+  // Written at least once in this lifetime. Zero says the register's contents are the *previous*
+  // lifetime's, which nothing may read; one with no live-set entry says the register is whole.
+  logic [PHYS-1:0]             started_q;
+
+  // The live set: one counter per register that has a producer in flight.
+  logic [SLOTS-1:0]            slot_vld_q;
+  logic [SLOTS-1:0][PW-1:0]    slot_tag_q;
+  logic [SLOTS-1:0][CW-1:0]    slot_cnt_q;
+
+  // ---------------------------------------------------------------------------
+  // Port-to-entry matching
+  // ---------------------------------------------------------------------------
+  // Each port names one register, so each port costs SLOTS tag comparators and one count select -
+  // not PHYS x SLOTS. That is the whole reason the live set is affordable.
+  logic [SLOTS-1:0]            w0_hit, w1_hit, fin_hit;
+  logic [SLOTS-1:0][NQ-1:0]    q_hit;
+  logic [CW-1:0]               w0_cnt, w1_cnt, fin_cnt;
+  logic [CW-1:0]               q_cnt [NQ];
+
+  always_comb begin
+    for (int unsigned s = 0; s < SLOTS; s++) begin
+      w0_hit[s]  = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr0_pr_i));
+      w1_hit[s]  = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr1_pr_i));
+      fin_hit[s] = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_i));
+      for (int unsigned q = 0; q < NQ; q++)
+        q_hit[s][q] = slot_vld_q[s] && (slot_tag_q[s] == PW'(q_pr_i[q]));
+    end
+    w0_cnt  = '0;
+    w1_cnt  = '0;
+    fin_cnt = '0;
+    for (int unsigned s = 0; s < SLOTS; s++) begin
+      if (w0_hit[s])  w0_cnt  = slot_cnt_q[s];
+      if (w1_hit[s])  w1_cnt  = slot_cnt_q[s];
+      if (fin_hit[s]) fin_cnt = slot_cnt_q[s];
+    end
+    for (int unsigned q = 0; q < NQ; q++) begin
+      q_cnt[q] = '0;
+      for (int unsigned s = 0; s < SLOTS; s++)
+        if (q_hit[s][q]) q_cnt[q] = slot_cnt_q[s];
+    end
+  end
+
+
+  // Column of the port-to-entry match matrix: the entries that hold this query's register.
+  function automatic logic [SLOTS-1:0] q_hit_col(input int unsigned q);
+    for (int unsigned s = 0; s < SLOTS; s++) q_hit_col[s] = q_hit[s][q];
+  endfunction
 
   // ---------------------------------------------------------------------------
   // Queries: strictly past the element being read
@@ -117,18 +182,69 @@ module sxrv_groupscore #(
   // Greater, not greater-or-equal: the frontier counts what is present, so element e is present when
   // front > e. Equality here would let a consumer read the element its producer is about to write,
   // which is the whole class of bug this module exists to prevent.
+  //
+  // A register with no entry is answered by `started_q`: whole (ready for every element) if it has
+  // been written in this lifetime, and nothing-at-all if it has not. No per-register scan is needed,
+  // because the query port already knows whether its own register matched an entry.
   always_comb begin
-    for (int unsigned q = 0; q < NQ; q++)
-      q_ready_o[q] = (front[PW'(q_pr_i[q])] > CW'(q_elem_i[q]));
+    for (int unsigned q = 0; q < NQ; q++) begin
+      logic hit;
+      hit = |q_hit_col(q);
+      q_ready_o[q] = hit ? (q_cnt[q] > CW'(q_elem_i[q])) : started_q[PW'(q_pr_i[q])];
+    end
     for (int unsigned p = 0; p < PHYS; p++)
-      started_o[p] = (front[p] != '0);
+      started_o[p] = started_q[p];
+  end
+
+  // ---------------------------------------------------------------------------
+  // Allocation, release and the reset a dispatch performs
+  // ---------------------------------------------------------------------------
+  logic        alloc_vld, alloc_free;
+  logic [PW-1:0] alloc_pr;
+  logic [SW-1:0] alloc_idx;
+  logic [SLOTS-1:0] start_hit, fill_hit;
+  logic        clear_vld;                       // a dispatch: this register's lifetime restarts
+  logic [PW-1:0] clear_pr;
+
+  always_comb begin
+    for (int unsigned s = 0; s < SLOTS; s++) begin
+      start_hit[s] = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_i));
+      fill_hit[s]  = slot_vld_q[s] && (slot_tag_q[s] == PW'(fill_start_pr_i));
+    end
+    clear_vld = start_i && writes_vreg_i;
+    clear_pr  = PW'(pr_dst_i);
+  end
+
+  // One allocation per cycle, in the order the events can arrive. A dispatch comes first: it is the
+  // event that *creates* a lifetime. A write that lands on element 0 of a register with no entry and
+  // no `started` bit is the same event observed where it happens - the module's third rule - and it
+  // is also the only way an entry can appear without a dispatch, which is why it can allocate too.
+  always_comb begin
+    if (clear_vld && !(|start_hit))        begin alloc_vld = 1'b1; alloc_pr = PW'(pr_dst_i); end
+    else if (fill_start_i && !(|fill_hit)) begin alloc_vld = 1'b1; alloc_pr = PW'(fill_start_pr_i); end
+    else if (wr0_valid_i && (wr0_elem_i == '0) && !(|w0_hit) && !started_q[PW'(wr0_pr_i)])
+                                           begin alloc_vld = 1'b1; alloc_pr = PW'(wr0_pr_i); end
+    else if (wr1_valid_i[0] && (wr1_elem_i == '0) && !(|w1_hit) && !started_q[PW'(wr1_pr_i)])
+                                           begin alloc_vld = 1'b1; alloc_pr = PW'(wr1_pr_i); end
+    else                                   begin alloc_vld = 1'b0; alloc_pr = '0; end
+  end
+
+  // Lowest free entry. The loop runs downwards so the last assignment is the lowest index.
+  always_comb begin
+    alloc_idx  = '0;
+    alloc_free = 1'b0;
+    for (int unsigned s = SLOTS; s > 0; s--)
+      if (!slot_vld_q[s-1]) begin
+        alloc_idx  = SW'(s-1);
+        alloc_free = 1'b1;
+      end
   end
 
   // ---------------------------------------------------------------------------
   // Frontier advance
   // ---------------------------------------------------------------------------
-  // One function for the two ports, called twice per register: the second call sees the value the
-  // first would have produced, which is what makes "two writes to the same register in one cycle"
+  // One function for the two write ports, called once per granule: the second call sees the value the
+  // first would have produced, which is what makes "several writes to one register in one cycle"
   // unambiguous without a second copy of the table.
   function automatic logic [CW-1:0] step(
       input logic [CW-1:0]   cur,
@@ -146,29 +262,68 @@ module sxrv_groupscore #(
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
+      // The architectural mappings hold the reset contents of the register file, so they are whole
+      // from the first cycle - with no entry, which is what "whole" means here.
       for (int unsigned p = 0; p < PHYS; p++)
-        // The architectural mappings hold the reset contents of the register file, so they are
-        // whole from the first cycle. Everything above them is free and will be cleared by its
-        // owner's first write.
-        front[p] <= CW'((p < ARCH) ? ELEMS : 0);
+        started_q[p] <= (p < ARCH);
+      slot_vld_q  <= '0;
+      slot_tag_q  <= '0;
+      slot_cnt_q  <= '0;
     end else begin
-      for (int unsigned p = 0; p < PHYS; p++) begin
-        logic [CW-1:0] nxt;
-        // writes_vreg_i is part of the contract, not just a lane-side gate: a store starts on the
-        // same pulse and owns no destination, and clearing whatever pr_dst_i happens to name would
-        // make a store wipe the readiness of an unrelated register.
-        if ((start_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p))) ||
-            (fill_start_i && (PW'(fill_start_pr_i) == PW'(p)))) nxt = '0;
-        else                                       nxt = front[p];
-        nxt = step(nxt,     wr0_valid_i, PW'(wr0_pr_i), wr0_elem_i, PW'(p));
+      for (int unsigned s = 0; s < SLOTS; s++) begin
+        logic        alloc_this, reset_this, free_this;
+        logic [PW-1:0] this_pr;
+        logic [CW-1:0] base, nxt;
+
+        alloc_this = alloc_vld && (alloc_idx == SW'(s));
+        // A dispatch to a register that still has an entry restarts that entry's walk rather than
+        // allocating a second one: one entry per register is an invariant of the table.
+        reset_this = (clear_vld && start_hit[s]) || (fill_start_i && fill_hit[s]);
+        free_this  = finish_i && writes_vreg_i && fin_hit[s];
+
+        this_pr = alloc_this ? alloc_pr : slot_tag_q[s];
+        base    = (alloc_this || reset_this) ? '0 : slot_cnt_q[s];
+        nxt     = step(base, wr0_valid_i, PW'(wr0_pr_i), wr0_elem_i, this_pr);
         for (int unsigned g = 0; g < FILL_GRANS; g++)
-          nxt = step(nxt, wr1_valid_i[g], PW'(wr1_pr_i),
-                     EW'(int'(wr1_elem_i) + g), PW'(p));
-        if (finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p))) nxt = CW_FULL;
-        front[p] <= nxt;
+          nxt = step(nxt, wr1_valid_i[g], PW'(wr1_pr_i), EW'(int'(wr1_elem_i) + g), this_pr);
+
+        if (alloc_this || reset_this) begin
+          slot_vld_q[s] <= 1'b1;
+          slot_tag_q[s] <= alloc_this ? alloc_pr : slot_tag_q[s];
+          slot_cnt_q[s] <= nxt;
+        end else if (free_this) begin
+          slot_vld_q[s] <= 1'b0;
+        end else if (slot_vld_q[s]) begin
+          slot_cnt_q[s] <= nxt;
+        end
+      end
+
+      for (int unsigned p = 0; p < PHYS; p++) begin
+        logic first_write, clears, finishes;
+        first_write = (wr0_valid_i && (PW'(wr0_pr_i) == PW'(p)) && (wr0_elem_i == '0)) ||
+                      (wr1_valid_i[0] && (PW'(wr1_pr_i) == PW'(p)) && (wr1_elem_i == '0));
+        clears      = (clear_vld && (PW'(pr_dst_i) == PW'(p))) ||
+                      (fill_start_i && (PW'(fill_start_pr_i) == PW'(p)));
+        finishes    = finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p));
+        // A write that arrives with its own dispatch wins over the clear: it proves the lifetime has
+        // begun, which is the only thing this bit is asked.
+        if (first_write)   started_q[p] <= 1'b1;
+        else if (clears)   started_q[p] <= 1'b0;
+        else if (finishes) started_q[p] <= 1'b1;
       end
     end
   end
+
+  // The live set is sized for the queue's depth, not for the register file. If a configuration ever
+  // outruns it the table would silently stop tracking a producer, so it says so instead. Simulation
+  // only: the synthesis front-end rejects `$fatal` in this shape, and the flow passes SXRV_SYNTH.
+`ifndef SXRV_SYNTH
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && alloc_vld && !alloc_free)
+      $fatal(1, "sxrv_groupscore: %0d entries busy, a producer was dispatched for register %0d",
+             SLOTS, alloc_pr);
+  end
+`endif
 
 endmodule
 

@@ -4981,3 +4981,78 @@ Nothing in this commit changes RTL: the module is unchanged, `make check` is una
 committed `sxrv_groupscore` row in `ppa/results/asic_ppa.csv` stays at the default geometry's 45.2 kGE.
 The sweep is an experiment and is not written into the CSV, for the same reason the depth sweep in
 §15.61 is not.
+
+### 15.63 The live set: 45.2 kGE to 25.6, and it keeps the granularity
+
+§15.62 priced the frontier at 0.705 kGE per tracked register and specified this experiment with its
+criteria written down first. The change is the one it specified: the table keeps one entry per register
+*being produced*, not one per register in the file.
+
+**What the table is now.** A register needs a counter only while a producer is writing it. When the
+producer finishes, the register is whole - ready for every element - and its entry is freed; when the
+next producer is dispatched the entry comes back with a zero count. "Whole" therefore has to be derived
+rather than stored per register: a register with **no entry** that has been written at least once in this
+lifetime is whole, and one bit per register (`started_q`, 64 of them) keeps that answer. It is also the
+module's `started_o`, so the derivation costs nothing the interface did not already need. The queries
+follow from the same fact - a query port already knows whether its own register matched an entry, so
+
+```systemverilog
+q_ready_o[q] = hit ? (cnt > elem) : started_q[q_pr];
+```
+
+is the whole of it: one comparator per port plus the select, and no per-register scan anywhere.
+
+**Why it is affordable.** The old table paid the step chain - ten compare-and-increments, 840 cells -
+64 times. The live set pays it 24 times, and the indirection is per *port* rather than per register:
+seven ports x 24 tag comparators and one count select each, not 64 x 24 of anything. Measured
+(sky130, the §15.57 flow):
+
+| | cells | FF | kGE |
+| --- | --- | --- | --- |
+| one entry per register (`NSLOT = PHYS`) | 53 636 | 448 | 45.2 |
+| live set, 24 entries | **29 306** | **400** | **25.6** |
+
+**19.6 kGE, 43% of the block**, against a criterion of 12 kGE: met with 7.6 kGE to spare. The flip-flop
+count closes arithmetically as well - 64 `started` bits plus 24 entries of (1 valid + 6 tag + 7 count) =
+400, which is 48 fewer than the 448 the per-register counts needed. Nothing was traded for it: the
+granularity is still one granule, so the element a consumer waits for is the element it asked for. The
+axis that had been specified as the experiment (a mask-accumulate frontier at granularity 2 or 4, which
+*adds* state and loses resolution) is not needed to meet the same criterion, which is what §15.62
+predicted and this commit now measures.
+
+**Two behaviours that used to be structural.** With entries freed and reused, two invariants that the
+old table got for free are now things the hardware has to get right, and both are checked:
+
+- a register with no entry answers *ready* - because with nothing in flight there is nothing to wait
+  for - and the bench proves the entry is really gone before asking (§15.63's first new check);
+- an entry handed to a second lifetime starts at zero, or the consumer of a reused register reads the
+  previous lifetime's elements. The bench dispatches the same register twice around a finish and
+  requires the second lifetime's element 0 to be un-ready until it is written.
+
+Injected back (`base = slot_cnt_q[s]` instead of `'0` on allocation, a copy of the source in `build/`),
+those checks fail - 2 of 32 - so they are live rather than decoration.
+
+**Allocation.** One entry per cycle, priority: the dispatch's destination, then the memory side's
+(`fill_start_i`, a load's destination), then a write that lands on element 0 of a register that has
+neither an entry nor a `started` bit - the module's third rule, observed where it happens. A dispatch to
+a register that still holds an entry restarts that entry rather than allocating a second, which is the
+one-entry-per-register invariant. `NSLOT` is 24 against a queue depth of 16: the second port can be
+filling a load's destination while a compute owns another, and the margin is there for that overlap. The
+size is not silently forgiving - if a configuration ever dispatches more producers than there are
+entries the module says so (`$fatal`, simulation only; the synthesis front-end rejects that shape, so the
+flow passes `SXRV_SYNTH` and the RTL says which check is invisible to it. That is the one place the flow
+and the simulation disagree and it is written down rather than hidden).
+
+**Verification, against the criteria §15.62 committed to before the RTL existed.** `make check`
+**1 092 checks, 0 errors** - the 1 086 of `5aebd12` plus six new ones in the frontier's own bench (which
+is 32 checks now, and whose injection run is above). The three kernels are *identical*, not merely
+within 2%: `soc-stream` 1 340, `soc-dual` 1 940, `soc-pipe` 1 046 cycles. That is the expected result
+and worth stating plainly - the frontier is on every vector read, but it answers combinationally and its
+latency did not change, only what it stores, so a read costs the same cycle it did before. Anyone
+predicting a speed-up from a smaller table would have been wrong; the table is area, not time.
+
+The machine-level figure follows from the lane count, which is the part worth underlining: the frontier
+is *per lane*, so 19.6 kGE per lane is **78.4 kGE for the four-lane machine**, and `make area` now prints
+the measured execution side at **1 243.1 kGE** rather than 1 321.5 - still 43 kGE over P3's 1 200 kGE
+ceiling, but the first time that number has moved in the right direction since the execution side started
+being measured in §15.56/§15.57. `make ppa-check` passes 24 rows over 3 PDKs and 2 toolchains.

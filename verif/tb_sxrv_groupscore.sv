@@ -3,7 +3,8 @@
 //
 // tb_sxrv_groupscore - the element frontier, on its own.
 //
-// Seventeen checks, in the order the rules appear in the module: in-order writes advance, the
+// Thirty-two checks, in the order the rules appear in the module - plus the live set's two: a register
+// with no entry is whole, and an entry reused by a second lifetime starts empty: in-order writes advance, the
 // architectural registers start whole, a *dispatch* clears the register it owns, a reused register
 // restarts at its first element, an out-of-order write does not jump the frontier, a second port can
 // advance it when the first did not, a finish saturates, and a query is strictly past the element it
@@ -39,6 +40,11 @@ module tb_sxrv_groupscore;
   logic [PHYS-1:0]            started;
 
   int unsigned checks, errors;
+
+  // The module's live set is min(NSLOT, PHYS) entries; the bench keeps the same rule so it can look
+  // for a register's entry without trusting that the table is empty.
+  localparam int unsigned NLIVE = (PHYS < 24) ? PHYS : 24;
+  bit six_has_entry;
 
   sxrv_groupscore #(
       .PHYS    (PHYS),
@@ -291,6 +297,50 @@ module tb_sxrv_groupscore;
     finish = 1'b0;
     q(4'd4, 0, rdy);
     chk("a finish without a destination saturates nothing", !rdy);
+
+    // ------------------------------------------------------- live set: freed, reused, not stale
+    // The table is a live set (reports/15 section 15.63): an entry exists only while a producer is
+    // writing its register. Two things that used to be structural are behaviours now - a register
+    // with no entry at all, and an entry handed to a second lifetime - so both are checked here.
+    @(negedge clk);
+    start       = 1'b1;
+    writes_vreg = 1'b1;
+    pr_dst      = 4'd6;
+    @(negedge clk);
+    start = 1'b0;
+    w0(4'd6, 0);
+    w0(4'd6, 1);
+    q(4'd6, 1, rdy);
+    chk("a producer's second element is ready once it is written", rdy);
+    q(4'd6, 2, rdy);
+    chk("and the element past the frontier is not", !rdy);
+    @(negedge clk);
+    finish      = 1'b1;
+    writes_vreg = 1'b1;
+    pr_dst      = 4'd6;
+    @(negedge clk);
+    finish      = 1'b0;
+    writes_vreg = 1'b0;
+    #0.1;
+    six_has_entry = 1'b0;
+    for (int unsigned e = 0; e < NLIVE; e++)
+      if (dut.slot_vld_q[e] && (dut.slot_tag_q[e] == 3'd6)) six_has_entry = 1'b1;
+    chk("a finished register holds no entry: whole is derived, not stored", !six_has_entry);
+    q(4'd6, 7, rdy);
+    chk("and it answers ready with no entry at all", rdy);
+    // The same register dispatched again. Its entry must start empty, or the second lifetime
+    // inherits the first one's frontier and a consumer reads elements nothing wrote.
+    @(negedge clk);
+    start       = 1'b1;
+    writes_vreg = 1'b1;
+    pr_dst      = 4'd6;
+    @(negedge clk);
+    start = 1'b0;
+    q(4'd6, 0, rdy);
+    chk("a reused entry does not inherit the previous lifetime's frontier", !rdy);
+    w0(4'd6, 0);
+    q(4'd6, 0, rdy);
+    chk("and the new lifetime's first element is ready", rdy);
 
     // ---------------------------------------------------------------- four queries
     // The lane reads three operands and the drain reads a fourth; all four must answer in one cycle
