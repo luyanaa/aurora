@@ -59,7 +59,7 @@ SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
-        soc-prog-pipe soc-stale-check \
+        soc-prog-pipe soc-prog-len soc-len soc-stale-check \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -378,6 +378,35 @@ soc-dual: soc-target soc-stale-check
 # measurement the two-port dispatch exists for (reports/15 section 15.55).
 soc-pipe: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_pipe.hex +kernel=pipe
+
+# The length sweep (reports/15 section 15.76). One source, four images: 1K / 4K / 16K / 64K elements
+# of the same loop, so that the kernel's cost can be split into a fixed part and a per-element rate
+# instead of being quoted as one number. The 1K image is built from the same source as the other
+# three and must be byte-identical to soc_stream.hex, which is what makes the four points comparable.
+LEN_CFLAGS_4K  := -DNSTRIP=16 -DA_ADDR=0x80020000 -DB_ADDR=0x80040000 -DC_ADDR=0x80060000
+LEN_CFLAGS_16K := -DNSTRIP=64 -DA_ADDR=0x80020000 -DB_ADDR=0x80080000 -DC_ADDR=0x800E0000
+LEN_CFLAGS_64K := -DNSTRIP=256 -DA_ADDR=0x80100000 -DB_ADDR=0x80200000 -DC_ADDR=0x80300000
+
+soc-prog-len:
+	@SRC_NAME=soc_len ./scripts/build_soc_prog.sh soc_len1k
+	@cmp verif/toolchain/golden/soc_len1k.hex verif/toolchain/golden/soc_stream.hex \
+	  && echo "PASS the 1K image is byte-identical to soc_stream.hex"
+	@SRC_NAME=soc_len SOC_CFLAGS="$(LEN_CFLAGS_4K)" ./scripts/build_soc_prog.sh soc_len4k
+	@SRC_NAME=soc_len SOC_CFLAGS="$(LEN_CFLAGS_16K)" ./scripts/build_soc_prog.sh soc_len16k
+	@SRC_NAME=soc_len SOC_CFLAGS="$(LEN_CFLAGS_64K)" ./scripts/build_soc_prog.sh soc_len64k
+
+# The four points, at the canonical memory model (zero latency, four-deep read path). Each run
+# prints `len: n=... cycles=... elements_per_cycle=...`; the fixed cost and the rate come from
+# fitting those four numbers, not from any single one of them.
+soc-len: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_len1k.hex  +kernel=len +n=1024   +osd=4 \
+	  +abase=0x80002000 +bbase=0x80004000 +cbase=0x80006000
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_len4k.hex  +kernel=len +n=4096   +osd=4 \
+	  +abase=0x80020000 +bbase=0x80040000 +cbase=0x80060000
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_len16k.hex +kernel=len +n=16384  +osd=4 \
+	  +abase=0x80020000 +bbase=0x80080000 +cbase=0x800E0000 +max_cycles=2000000
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_len64k.hex +kernel=len +n=65536  +osd=4 \
+	  +abase=0x80100000 +bbase=0x80200000 +cbase=0x80300000 +max_cycles=8000000
 
 # The reference result of verif/toolchain/rvv_triad.S, produced by Spike. Not part of `check`:
 # it needs the RISC-V GNU toolchain and a Spike binary, and the upstream build is a fifteen-minute

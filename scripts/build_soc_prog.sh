@@ -23,7 +23,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAME="${1:-soc_smoke}"
-SRC="$ROOT/verif/toolchain/soc/${NAME}.S"
+# SRC_NAME and SOC_CFLAGS let one source build several images: the length sweep in reports/15
+# section 15.76 is four images of verif/toolchain/soc/soc_len.S that differ only in -D values, and a
+# name-per-source convention would have made four copies of the program.
+SRC="$ROOT/verif/toolchain/soc/${SRC_NAME:-$NAME}.S"
 DATA_SRC="$ROOT/verif/toolchain/soc/${NAME}.data.hex"
 GOLD="$ROOT/verif/toolchain/golden"
 WORK="$ROOT/build/soc"
@@ -47,7 +50,8 @@ BIN="$WORK/${NAME}.bin"
 # -nostdlib -nostartfiles: the program is the whole of software here, and entry is _start.
 # --no-warn-rwx-segments keeps binutils 2.39+ from failing the link on a bare-metal image whose
 # text segment is naturally writable.
-"${CROSS}gcc" -march=rv64gcv -mabi=lp64d -nostdlib -nostartfiles \
+# shellcheck disable=SC2086
+"${CROSS}gcc" -march=rv64gcv -mabi=lp64d -nostdlib -nostartfiles ${SOC_CFLAGS:-} \
   -Wl,--no-warn-rwx-segments -Wl,-Ttext=0x80000000 -Wl,-e,_start \
   -o "$ELF" "$SRC"
 "${CROSS}objcopy" -O binary "$ELF" "$BIN"

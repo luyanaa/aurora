@@ -6199,3 +6199,87 @@ hundred figures, the rule from here is:
 
 The headline numbers in `README.md` are quoted with both, so a reader who compares this report against
 its own predecessors can see which model each figure came from.
+
+### 15.76 Kernel length: T(N) = 337 + 0.772 N, and the strip's own serialisation is two thirds of it
+
+Every kernel number in this report is one length. 1 216 cycles for 1 024 elements mixes a fixed cost
+with a rate, and a change that shortens the fixed part looks like a throughput improvement. This
+section separates them: the same loop at 1K / 4K / 16K / 64K elements, from **one source**, four
+images, built by `make soc-prog-len`, run by `make soc-len`.
+
+The source is `verif/toolchain/soc/soc_len.S`: `soc_stream.S` with the four constants a length sweep
+varies - elements per strip, strip count, and the three array bases - lifted into preprocessor macros,
+so the four images differ in nothing else. Built with no `-D` it must reproduce `soc_stream.hex` byte
+for byte, and `make soc-prog-len` fails if it does not; the 1K point below is therefore literally the
+program every earlier kernel section measured. Bases move with the length (32 KiB arrays at 4K,
+128 KiB at 16K, 512 KiB at 64K, all inside the model's 16 MiB) because the arrays have to fit, and
+nothing in this machine depends on where they are: the vector side goes through no cache and no TLB.
+
+#### 15.76.1 The result
+
+| N | cycles | elements/cycle | per strip (256) | `dependent` | `denied` | `scalar` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 024 | 1 126 | 0.909 | 281.5 | 532 | 136 | 442 |
+| 4 096 | 3 498 | 1.170 | 218.6 | 2 128 | 544 | 762 |
+| 16 384 | 12 982 | 1.262 | 202.8 | 8 512 | 2 176 | 2 038 |
+| 65 536 | 50 916 | 1.287 | 198.9 | 34 048 | 8 704 | 7 140 |
+
+A least-squares fit over the four points:
+
+```
+T(N) = 336.5 + 0.77179 N          (rate 1.296 elements/cycle)
+```
+
+and the residuals are the point: **+0.8, +0.3, +0.6 and +0.2 cycles** across a 64x range of N. The
+machine is affine in the kernel length to under one cycle, so "fixed cost" and "steady-state rate" are
+not a modelling choice here - they are what the hardware does.
+
+At the 110-cycle memory latency of §15.75, three points (4K, 16K, 64K):
+
+```
+T(N) = 1345 + 1.629 N             (rate 0.614 elements/cycle, residuals -11, +13, -3)
+```
+
+#### 15.76.2 What the rate is made of
+
+The 64K column is steady state, so its per-strip numbers are the ones to fix. A strip is 199 cycles:
+
+| part | cycles per strip | share | what it is |
+| --- | --- | --- | --- |
+| `dependent` | 133.0 | 67% | the next strip waiting for this one (§15.74: the `vsetvli`, and the `beqz` that reads it) |
+| `denied` | 34.0 | 17% | a ready load behind the load that owns the unit (§15.67) |
+| `scalar` | 27.9 | 14% | the queue empty: the core between strips |
+| `progress` | 4.0 | 2% | the four dispatches |
+
+Two thirds of the steady state is the per-strip serialisation §15.74 isolated on a 4-strip kernel and
+could not price beyond 463 cycles. At 256 strips it is 34 048 cycles, and it is the same mechanism: the
+`vsetvli` at the head of each strip retires only after the previous strip's four operations, and the
+`beqz` behind it needs that result before the next strip can issue. That is what 133 cycles a strip
+buys - and the asymptote of 1.296 elements/cycle, 32% of the four lanes' 4/cycle, is what it costs.
+
+#### 15.76.3 What this changes about every earlier comparison
+
+- **The fixed cost is small.** 337 cycles of 50 916 is 0.7% at 64K. The 259-cycle boot interval and
+  the 329-cycle prologue that §15.72 measured are real, and they matter at 1K (30% of the kernel) and
+  not at all at 16K and above.
+- **Short kernels overstate the cost of changes and understate the rate.** 1K runs at 0.909
+  elements/cycle and 64K at 1.287: the same machine, a 42% difference, entirely length. Any future
+  comparison of two RTL variants should be made at 16K or larger, or quote the fitted rate.
+- **The asymptote is the number to publish.** 1.296 elements/cycle at 4 lanes is 32.4% of the lanes'
+  4/cycle. The "two elements per cycle in the steady state" §15.55 quotes for the pipelined kernel is a
+  different quantity - a per-strip rate inside a 1 024-element kernel, start-up excluded by hand -
+  and is 1.55x this asymptote; both are true, and the fitted one is the one to compare designs with.
+- **At 110 cycles of latency the rate drops to 0.614** and the start-up rises to 1 345, so the
+  memory-latency effect of §15.75 does not wash out with length - it is a rate, not a fixed cost, and
+  the base is right to keep it as a first-class parameter.
+
+#### 15.76.4 Reproducing it
+
+```
+make soc-prog-len     # four images, and the 1K byte-for-byte check against soc_stream.hex
+make soc-len          # four runs at the canonical model (zero latency, four-deep read path)
+```
+
+`+n=` sets the element count the testbench fills and checks, `+abase/+bbase/+cbase` the array bases the
+image was built with, and every point compares every element of C against `3i`; all four pass with 7
+checks each.

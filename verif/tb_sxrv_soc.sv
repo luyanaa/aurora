@@ -93,12 +93,16 @@ module tb_sxrv_soc;
   // The loop kernel's arrays, matching verif/toolchain/soc/soc_stream.S: three 8 KiB regions on
   // separate pages, filled through the back door and read through it, because the vector unit is a
   // second bus master with no path into the D$.
-  localparam logic [63:0] SA_ADDR = 64'h0000_0000_8000_2000;
-  localparam logic [63:0] SB_ADDR = 64'h0000_0000_8000_4000;
-  localparam logic [63:0] SC_ADDR = 64'h0000_0000_8000_6000;
-  localparam logic [63:0] SD_ADDR = 64'h0000_0000_8000_A000;
-  localparam int unsigned SN_ELEM = 1024;   // NSTRIP * VL in the program
-  localparam int unsigned SVL     = 64;     // elements per strip, the value it sets vl to
+  // The loop kernel's geometry, from the command line so that one binary runs every length point of
+  // the sweep in reports/15 section 15.76: the three array bases (the program's own -D values), the
+  // element count (VL x NSTRIP) and the strip size the failure report groups by. The defaults are
+  // the 1024-element program, whose numbers earlier sections quote.
+  logic [63:0]   SA_ADDR;
+  logic [63:0]   SB_ADDR;
+  logic [63:0]   SC_ADDR;
+  logic [63:0]   SD_ADDR;
+  int unsigned   SN_ELEM;
+  int unsigned   SVL;
 
   localparam int unsigned LANES    = sxrv_pkg::SIM_LANES;
   // The scalar port is the core's own width; the vector port is the die's 512 bits, which is what
@@ -1380,7 +1384,7 @@ module tb_sxrv_soc;
   task automatic run_stream_kernel(input bit dual);
     int unsigned   bad, first_bad;
     logic [63:0]   exp;
-    logic [15:0]   bad_strips;
+    logic [255:0]  bad_strips;
     bad        = 0;
     first_bad  = 0;
     bad_strips = '0;
@@ -1393,7 +1397,7 @@ module tb_sxrv_soc;
     // The scalar core stops before the vector unit does: the last strips are still in the queue,
     // and a store that has not been granted has not written memory. Draining is part of the check,
     // not a delay - a queue that never empties is the failure.
-    for (int unsigned i = 0; i < 400000; i++) begin
+    for (int unsigned i = 0; i < 4000000; i++) begin
       @(negedge clk);
       if (vec_empty && (vec_count == 5'd0)) break;
     end
@@ -1405,14 +1409,14 @@ module tb_sxrv_soc;
       exp = $realtobits(3.0 * real'(e));
       if (peek_data !== exp) begin
         if (bad == 0) first_bad = e;
-        bad_strips[e / SVL] = 1'b1;
+        bad_strips[(e / SVL) % 256] = 1'b1;
         bad++;
         if (bad <= 4)
           $display("  C[%0d] = %016h, expected %016h (A + B)", e, peek_data, exp);
       end
     end
-    chk($sformatf("all %0d elements of C are A + B (%0d wrong, first at %0d, strips %04h)",
-                  SN_ELEM, bad, first_bad, bad_strips), bad == 0);
+    chk($sformatf("all %0d elements of C are A + B (%0d wrong, first at %0d, %0d strips affected)",
+                  SN_ELEM, bad, first_bad, $countones(bad_strips)), bad == 0);
 
     // The second output stream, when the kernel has one. D = A - B = i - 2i = -i, exact in binary64
     // for every element here, and distinct per element for the same reason C is.
@@ -1433,8 +1437,8 @@ module tb_sxrv_soc;
             $display("  D[%0d] = %016h, expected %016h (A - B)", e, peek_data, exp);
         end
       end
-      chk($sformatf("all %0d elements of D are A - B (%0d wrong, first at %0d, strips %04h)",
-                    SN_ELEM, bad, first_bad, bad_strips), bad == 0);
+      chk($sformatf("all %0d elements of D are A - B (%0d wrong, first at %0d, %0d strips affected)",
+                    SN_ELEM, bad, first_bad, $countones(bad_strips)), bad == 0);
     end
 
     // A short dump of the boundaries as well as the interior: the first strip and the last are
@@ -1505,6 +1509,17 @@ module tb_sxrv_soc;
       data_hex = (kernel_name == "smoke") ? "verif/toolchain/golden/soc_smoke_data.hex" : "";
     void'($value$plusargs("max_cycles=%d", max_cycles));
     trace_en = $test$plusargs("trace");
+    SA_ADDR = 64'h0000_0000_8000_2000;
+    SB_ADDR = 64'h0000_0000_8000_4000;
+    SC_ADDR = 64'h0000_0000_8000_6000;
+    SD_ADDR = 64'h0000_0000_8000_A000;
+    SN_ELEM = 1024;
+    SVL     = 256;
+    void'($value$plusargs("abase=%h", SA_ADDR));
+    void'($value$plusargs("bbase=%h", SB_ADDR));
+    void'($value$plusargs("cbase=%h", SC_ADDR));
+    void'($value$plusargs("dBase=%h", SD_ADDR));
+    void'($value$plusargs("n=%d", SN_ELEM));
     mem_lat = 16'd0;
     mem_osd = 5'd1;
     void'($value$plusargs("lat=%d", mem_lat));
@@ -1515,7 +1530,7 @@ module tb_sxrv_soc;
     disptrace_en = $test$plusargs("disptrace");
     ld_trace_en = $test$plusargs("ldtrace");
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&
-        (kernel_name != "pipe")) begin
+        (kernel_name != "pipe") && (kernel_name != "len")) begin
       errors++;
       $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe)", kernel_name);
     end
@@ -1526,12 +1541,13 @@ module tb_sxrv_soc;
     repeat (8) @(negedge clk);
     preload(prog_hex, PROG_BASE);
     if (data_hex.len() != 0) preload(data_hex, DATA_ADDR);
-    if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe"))
+    if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
+        (kernel_name == "len"))
       fill_stream_inputs();
     repeat (4) @(negedge clk);
     rst_n = 1'b1;
 
-    if (kernel_name == "stream") begin
+    if ((kernel_name == "stream") || (kernel_name == "len")) begin
       // The loop kernel announces itself by reaching its own trap: there is no single result
       // element to poll, and polling one would race the analogue of eleven strips.
       run_stream_kernel(1'b0);
@@ -1631,6 +1647,10 @@ module tb_sxrv_soc;
              vec_count, vec_free_pr, vec_empty, vec_perf_elem, vec_perf_stall);
     $display("commits=%0d last_pc=%016h invalid_acks=%0d", retire_count, last_retire_pc,
              commit_invalid_acks);
+    if ((kernel_name == "stream") || (kernel_name == "len"))
+      $display("len: n=%0d cycles=%0d elements_per_cycle=%0d.%03d", SN_ELEM, cycles,
+               cycles != 0 ? (sxrv_pkg::LANES * 0 + SN_ELEM) / cycles : 0,
+               cycles != 0 ? ((SN_ELEM * 1000) / cycles) % 1000 : 0);
     $display("hblsu: busy=%0d load_occ=%0d store_occ=%0d store_hold=%0d",
              unit_busy_cyc, ld_occ_cyc, st_occ_cyc, st_hold_cyc);
     $display("hblsu: r_beat_cyc=%0d r_stall_cyc=%0d ld_idle_cyc=%0d ar_credit_cyc=%0d",
