@@ -5088,11 +5088,17 @@ the engine - the sequencer asserts `st_commit` for the oldest entry, and whether
 "dispatched and held by the unit" decides whether parking can work at all. That is a question about the
 sequencer's grant, not about this module, and answering it is cheaper than the wiring was.
 
-**And the revert is not yet verified, which is the last thing this section owes the record.** The three
-kernels ran on the integrated tree, and their numbers are above. The reverted tree was *not* re-measured:
-the rebuild after the revert did not complete in this session, so the last kernel numbers that belong to
-this exact RTL are the ones commit `630e41b` measured before the module existed - 1 340 / 1 940 / 1 046,
-byte-exact - and this section cannot claim more than that the source diff between the two is a single
-reverted file. Re-running `make soc-build` and the three kernels, then `make check` for 1 092, is the
-first action of the next session, and `sxrv_memctx.sv` should be read as a design with a measured failure
-attached rather than as a landed mechanism.
+**The revert is verified, and the verifying is worth a paragraph because it cost two wrong runs to get
+to.** A clean rebuild of the reverted tree (`build/obj_soc` removed first, `make soc-build`, then the
+three kernels) prints **`rc=0`, `stream` 1 340, `dual` 1 940, `pipe` 1 046**, `dual = 0`, `faults = 0` -
+the pre-`sxrv_memctx` baseline exactly. Two earlier attempts to measure the same tree did not: one
+rebuilt nothing and re-printed the integrated numbers from the previous log, and the other ran a binary
+linked from objects compiled before the revert. The lesson is not new to this report (§15.58 and §15.59
+both retracted a "failed" run that was only slow) but it is sharper here: **a rebuild that reuses objects
+answers a different question than the one asked**, and the only defence is to delete the object directory
+and read the log's own `kernel=` lines rather than a file that may not have been rewritten. The
+`make check` figure for this commit is 1 092 checks and 0 errors, re-run on the same tree.
+
+`sxrv_memctx.sv` should therefore be read as a design with a measured failure attached, not as a landed
+mechanism: it compiles, it is lint-clean, its ordering rule is written down and its deadlock is
+reproducible, and nothing in the datapath instantiates it.
