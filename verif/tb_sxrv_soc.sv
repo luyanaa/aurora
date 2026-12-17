@@ -1016,6 +1016,181 @@ module tb_sxrv_soc;
     end
   end
 
+  // ---------------------------------------------------------------------------
+  // The scalar prologue, instruction by instruction
+  //
+  // The four-bucket partition (section 15.71) put every kernel cycle in one of
+  // four buckets and found `scalar` to be the largest, 36-49% of each kernel.
+  // That bucket is two different things: cycles with nothing in the vector
+  // machine because the program has not reached its first vector operation, and
+  // cycles at the end after the last one. `sc_pro_cyc` separates them and puts
+  // the prologue at 329, 338 and 409 cycles.
+  //
+  // This block says what those cycles were. Two histograms, one per phase,
+  // keyed by the retiring PC: how often the PC retired, and how many cycles
+  // passed before it retired, charged to the instruction that finally did. The
+  // three shapes are told apart by the table rather than argued about:
+  // instruction fetch is a few distinct PCs with one long gap each, a cold
+  // first line is a single gap on the first retirement, and pointer arithmetic
+  // is one PC retiring many times with a short gap.
+  //
+  // The port-0 counters are the same measurement from the bus's side. A line
+  // the I$ has never served is a read burst on the scalar core's port, and a
+  // 128-byte line at that port's 64-bit width is sixteen beats in one burst,
+  // charged in full: the memory model keeps one read outstanding per port.
+  // Diagnosis, not a check.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned PCH_SLOTS = 64;
+  logic [63:0]      pch_pc  [PCH_SLOTS];
+  int unsigned      pch_ret [2][PCH_SLOTS];
+  int unsigned      pch_gap [2][PCH_SLOTS];
+  int unsigned      pch_used, pch_lost, pch_gapnow;
+  int unsigned      p0_ar_pro, p0_ar_bod, p0_beat_pro, p0_beat_bod;
+  int unsigned      p0_blk_pro, p0_blk_bod;
+  int unsigned      p0_tab_n;
+  logic [63:0]      p0_tab_addr [16];
+  logic [7:0]       p0_tab_len  [16];
+  int unsigned      p0_tab_cyc  [16];
+
+  // The fetch side of the same question, read from the front end rather than from the bus. This
+  // core's frontend issues one fetch request and waits for its data before issuing the next, so a
+  // fetch that costs more than one cycle per request is a serialisation point no matter how fast
+  // the memory is. `inflight` is the wait for data, `itlb` the wait for a translation, `rewind` the
+  // fetch thrown away because its address was not translated yet.
+  `define FCH i_core.i_cva6_pipeline.i_frontend.gen_fetch_vipt.i_frontend_fetch
+  logic             fch_inflight, fch_itlb, fch_rewind, fch_issue;
+  int unsigned      fch_iss_pro, fch_iss_bod, fch_inf_pro, fch_inf_bod;
+  int unsigned      fch_tlb_pro, fch_tlb_bod, fch_rw_pro, fch_rw_bod;
+  assign fch_inflight = `FCH.inflight_valid_q;
+  assign fch_itlb     = `FCH.itlb_waiting;
+  assign fch_rewind   = `FCH.rewind;
+  assign fch_issue    = `FCH.issue;
+
+  // The same question one step closer to the core: the address the front end is asking for, and
+  // whether it is asking. The interval from reset release to the first read burst on the bus contains
+  // either a front end that has not asked yet or a front end whose request was not being served, and
+  // the two are fixed in different places.
+  logic             fch_areq;
+  logic [63:0]      fch_vaddr, fch_first_vaddr;
+  int unsigned      fch_areq_cyc, fch_areq_first, fch_pc_changes;
+  logic [63:0]      fch_vaddr_q;
+  assign fch_areq  = `FCH.areq_o.fetch_req;
+  assign fch_vaddr = i_core.i_cva6_pipeline.i_frontend.fetch_vaddr;
+  `undef FCH
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      pch_used   <= 0;
+      pch_lost   <= 0;
+      pch_gapnow <= 0;
+      p0_ar_pro  <= 0;
+      p0_ar_bod  <= 0;
+      p0_beat_pro <= 0;
+      p0_beat_bod <= 0;
+      p0_blk_pro <= 0;
+      p0_blk_bod <= 0;
+      p0_tab_n   <= 0;
+      fch_iss_pro <= 0;
+      fch_iss_bod <= 0;
+      fch_inf_pro <= 0;
+      fch_inf_bod <= 0;
+      fch_tlb_pro <= 0;
+      fch_tlb_bod <= 0;
+      fch_rw_pro  <= 0;
+      fch_rw_bod  <= 0;
+      fch_areq_cyc   <= 0;
+      fch_areq_first <= 0;
+      fch_pc_changes <= 0;
+      fch_first_vaddr <= '0;
+      fch_vaddr_q    <= '0;
+      for (int unsigned s = 0; s < PCH_SLOTS; s++) begin
+        pch_pc[s] <= '0;
+        pch_ret[0][s] <= 0;
+        pch_ret[1][s] <= 0;
+        pch_gap[0][s] <= 0;
+        pch_gap[1][s] <= 0;
+      end
+      for (int unsigned s = 0; s < 16; s++) begin
+        p0_tab_addr[s] <= '0;
+        p0_tab_len[s]  <= '0;
+        p0_tab_cyc[s]  <= 0;
+      end
+    end else begin
+      pch_gapnow <= pch_gapnow + 1;
+
+      if (dbg_ack && !sc_done_q) begin
+        int unsigned slot;
+        int unsigned ph;
+        logic        found;
+        ph    = sc_pro_done_q ? 1 : 0;
+        slot  = PCH_SLOTS;
+        found = 1'b0;
+        for (int unsigned s = 0; s < PCH_SLOTS; s++) begin
+          if (!found && ((pch_ret[0][s] | pch_ret[1][s]) != 0) && (pch_pc[s] == dbg_pc)) begin
+            slot  = s;
+            found = 1'b1;
+          end
+        end
+        if (!found) begin
+          if (pch_used < PCH_SLOTS) slot = pch_used;
+          else pch_lost <= pch_lost + 1;
+        end
+        if (slot < PCH_SLOTS) begin
+          pch_pc[slot]       <= dbg_pc;
+          pch_ret[ph][slot]  <= pch_ret[ph][slot] + 1;
+          pch_gap[ph][slot]  <= pch_gap[ph][slot] + pch_gapnow;
+          if (!found) pch_used <= pch_used + 1;
+        end
+        pch_gapnow <= 0;
+      end
+
+      if (fch_areq) fch_areq_cyc <= fch_areq_cyc + 1;
+      if (fch_areq && (fch_areq_first == 0)) begin
+        fch_areq_first  <= cycles;
+        fch_first_vaddr <= fch_vaddr;
+      end
+      if (fch_vaddr != fch_vaddr_q) begin
+        fch_pc_changes <= fch_pc_changes + 1;
+        fch_vaddr_q    <= fch_vaddr;
+      end
+      if (fch_issue) begin
+        if (sc_pro_done_q) fch_iss_bod <= fch_iss_bod + 1;
+        else               fch_iss_pro <= fch_iss_pro + 1;
+      end
+      if (fch_inflight) begin
+        if (sc_pro_done_q) fch_inf_bod <= fch_inf_bod + 1;
+        else               fch_inf_pro <= fch_inf_pro + 1;
+      end
+      if (fch_itlb) begin
+        if (sc_pro_done_q) fch_tlb_bod <= fch_tlb_bod + 1;
+        else               fch_tlb_pro <= fch_tlb_pro + 1;
+      end
+      if (fch_rewind) begin
+        if (sc_pro_done_q) fch_rw_bod <= fch_rw_bod + 1;
+        else               fch_rw_pro <= fch_rw_pro + 1;
+      end
+
+      if (core_req.ar_valid && core_resp.ar_ready) begin
+        if (sc_pro_done_q) p0_ar_bod <= p0_ar_bod + 1;
+        else               p0_ar_pro <= p0_ar_pro + 1;
+        if (!sc_pro_done_q && (p0_tab_n < 16)) begin
+          p0_tab_addr[p0_tab_n] <= core_req.ar.addr;
+          p0_tab_len[p0_tab_n]  <= core_req.ar.len;
+          p0_tab_cyc[p0_tab_n]  <= cycles;
+          p0_tab_n              <= p0_tab_n + 1;
+        end
+      end
+      if (core_req.ar_valid && !core_resp.ar_ready) begin
+        if (sc_pro_done_q) p0_blk_bod <= p0_blk_bod + 1;
+        else               p0_blk_pro <= p0_blk_pro + 1;
+      end
+      if (core_resp.r_valid && core_req.r_ready) begin
+        if (sc_pro_done_q) p0_beat_bod <= p0_beat_bod + 1;
+        else               p0_beat_pro <= p0_beat_pro + 1;
+      end
+    end
+  end
+
   // Dispatches: which unit, which operation, which operands. The first thing to look at when a
   // vector operation hangs, because it separates "the queue never dispatched" from "the unit
   // never finished".
@@ -1421,6 +1596,53 @@ module tb_sxrv_soc;
       $display("scalar: strip %0d (the epilogue) ended at %0d: %0d cycles, %0d scalar, %0d idle",
                st_strip, cycles, cycles - st_mark_cyc, sc_retire_q - st_mark_ret,
                sc_empty_cyc - st_mark_idle);
+    // The prologue and body histograms, sorted by charged cycles, worst first. `cycles` on a row is
+    // the time the machine spent between the previous retirement and this one, so the column sums to
+    // the phase's length minus whatever happened after the last retirement in the window.
+    for (int unsigned ph = 0; ph < 2; ph++) begin
+      int unsigned ord[PCH_SLOTS];
+      int unsigned tot_ret, tot_gap, shown;
+      tot_ret = 0;
+      tot_gap = 0;
+      for (int unsigned s = 0; s < pch_used; s++) begin
+        ord[s] = s;
+        tot_ret = tot_ret + pch_ret[ph][s];
+        tot_gap = tot_gap + pch_gap[ph][s];
+      end
+      for (int unsigned i = 0; i < pch_used; i++) begin
+        int unsigned best;
+        best = i;
+        for (int unsigned j = i + 1; j < pch_used; j++)
+          if (pch_gap[ph][ord[j]] > pch_gap[ph][ord[best]]) best = j;
+        if (best != i) begin
+          int unsigned t;
+          t = ord[i]; ord[i] = ord[best]; ord[best] = t;
+        end
+      end
+      $display("pc: %0s retires=%0d cycles=%0d over %0d distinct pcs (lost %0d)",
+               (ph == 0) ? "prologue" : "body    ", tot_ret, tot_gap, pch_used, pch_lost);
+      shown = 0;
+      for (int unsigned i = 0; i < pch_used && shown < 20; i++) begin
+        if (pch_ret[ph][ord[i]] != 0) begin
+          $display("pc:   pc=%016h retires=%0d cycles=%0d mean=%0d.%02d",
+                   pch_pc[ord[i]], pch_ret[ph][ord[i]], pch_gap[ph][ord[i]],
+                   pch_gap[ph][ord[i]] / pch_ret[ph][ord[i]],
+                   ((pch_gap[ph][ord[i]] * 100) / pch_ret[ph][ord[i]]) % 100);
+          shown = shown + 1;
+        end
+      end
+    end
+    $display("port0: prologue bursts=%0d beats=%0d blocked=%0d | body bursts=%0d beats=%0d blocked=%0d",
+             p0_ar_pro, p0_beat_pro, p0_blk_pro, p0_ar_bod, p0_beat_bod, p0_blk_bod);
+    for (int unsigned s = 0; s < p0_tab_n; s++)
+      $display("port0: prologue burst %0d at %0d addr=%016h len=%0d",
+               s, p0_tab_cyc[s], p0_tab_addr[s], p0_tab_len[s]);
+    $display("fetch: prologue issues=%0d inflight=%0d itlb=%0d rewind=%0d",
+             fch_iss_pro, fch_inf_pro, fch_tlb_pro, fch_rw_pro);
+    $display("fetch: body issues=%0d inflight=%0d itlb=%0d rewind=%0d",
+             fch_iss_bod, fch_inf_bod, fch_tlb_bod, fch_rw_bod);
+    $display("fetch: areq cycles=%0d, first areq at %0d for pc=%016h, vaddr changes=%0d",
+             fch_areq_cyc, fch_areq_first, fch_first_vaddr, fch_pc_changes);
     // Where the cycles went. Latency is per completed operation of that class, and "blocked" is the
     // number of cycles in which a ready operation of that class was presented to a unit that could
     // not take it - the number that says whether a unit is the critical resource or merely busy.

@@ -5790,3 +5790,119 @@ ideal.
    the strips are not overlapping, which is a queue and scheduling question (`pipe` shows the shape:
    it trades `dependent` for `denied` and comes out 170 cycles ahead).
 3. `denied` last, because it is the bus and §15.67 already priced it.
+
+### 15.72 The prologue, measured: 259 cycles before the first fetch, then 4.7 cycles a fetch
+
+§15.71.2 put the `scalar` bucket first on the list - the largest of the four, 36-49% of every kernel -
+and said that whether it is instruction fetch, pointer arithmetic or the kernel's own structure had
+never been measured on the integrated machine. This section measures it. The bucket splits into two
+parts that have nothing to do with each other: a **fixed 259-cycle interval** that all four programs
+spend before their first read burst reaches the bus, and a **fetch-limited remainder** at about 4.7
+cycles per 16-byte fetch request.
+
+The instrumentation is testbench-only, in `verif/tb_sxrv_soc.sv`, and changes no RTL: the three
+kernels are still 1 216, 1 816 and 1 046 cycles, and all four programs still pass (7, 8, 7 and the
+smoke program's own checks). It is four measurements:
+
+1. a per-PC retirement histogram, with the cycles between one retirement and the next charged to the
+   instruction that finally retires, split into prologue and body by the existing `sc_pro_done_q`;
+2. the scalar core's port-0 read bursts, with the cycle each one was accepted, so the fetch timeline
+   can be read off the bus instead of inferred;
+3. the front end's own view: is it asking (`areq_o.fetch_req`), is a fetch in flight
+   (`inflight_valid_q`), is it waiting for a translation (`itlb_waiting`, `rewind`);
+4. the same three, split by phase, so a probe never has to guess which regime a number came from.
+
+#### 15.72.1 Four programs, one 259-cycle interval
+
+| program | kernel | prologue | first `areq` | first port-0 burst | first retire | prologue fetches | prologue bursts |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| smoke | 567 | 368 | cycle 1, pc 0x8000_0000 | 259 | 268 | 23 | 13 |
+| stream | 1 216 | 329 | cycle 1, pc 0x8000_0000 | 259 | 268 | 15 | 8 |
+| dual | 1 816 | 338 | cycle 1, pc 0x8000_0000 | 259 | 268 | 17 | 9 |
+| pipe | 1 046 | 409 | cycle 1, pc 0x8000_0000 | 259 | 268 | 31 | 16 |
+
+The front end asks for its first fetch one cycle after reset release, at the right address
+(0x8000_0000, the boot address), and holds the request high for the rest of the kernel - the `areq`
+counter equals the kernel length exactly in all four programs (1 216 of 1 216, 1 816 of 1 816, 1 046
+of 1 046, 567 of 567), so the front end is never the reason nothing is happening. Two numbers are
+then the same in every program: the first burst is at cycle 259 and the first retirement at cycle
+268, and the first burst's address is the boot address in all of them. **A program-independent 259
+cycles passes between a front end that is asking and a bus that has not seen the question.**
+
+Where that lands is between the front end's `areq_o` and the memory, i.e. inside the upstream core:
+the request path leaves the front end, crosses the MMU's fetch port and CVA6's cache subsystem
+(`cva6_hpdcache_subsystem`, `MemSubsystem = MEM_HPDCACHE_AXI`), and only then becomes an AR. The
+fetch unit's own translation state is not the cause - `itlb` and `rewind` are **zero in the prologue
+of all four programs**, so no fetch waited for a translation and none was thrown away untranslated -
+and the port is not the cause either: `blocked` is zero, meaning the memory model never once held an
+address the core offered. This section does not claim which of the two remaining blocks owns the 259
+cycles. What it does claim is the shape: it is fixed, it is upstream of everything Aurora owns, and
+it is 79% of `stream`'s prologue.
+
+#### 15.72.2 What is left of the prologue is fetch, at 4.7 cycles a request
+
+Subtracting the fixed interval from the four prologues leaves 70, 79, 109 and 150 cycles for 15, 17,
+23 and 31 fetch requests: 4.7, 4.6, 4.7, 4.8 cycles per request. Four programs, one number. The
+retirement table says the same thing in the shape of the individual instructions:
+
+| pc | instruction | cycles charged | note |
+| --- | --- | --- | --- |
+| 0x8000_0000 | `lui t0, 0x80` | 268 | everything above, charged to the first instruction |
+| 0x8000_0010 | `addiw t1, t1, -725` | 6 | second half of the first 16-byte block |
+| 0x8000_0028 | `ld t2, 0(t0)` | 10 | reads back the store two instructions earlier |
+| 0x8000_0040 | `addiw t1, t1, 1` | 3 | |
+| 0x8000_0060 | `beqz t5, fail_vset` | 4 | |
+| the other eleven | | 0-6 each | |
+
+`stream`'s prologue is 16 retirements charged 313 cycles, of which 268 is the first instruction and
+45 is the other fifteen - an average of three, against a fetch port that answers one request every ten
+cycles, and the difference is that one 16-byte fetch carries four instructions. The port-0 timeline
+reads 259, 269, 279, 289, (a data burst at 293), 299, 309, 319: a fetch accepted every ten cycles, one
+at a time, which is the front end's own rule rather than the memory's (`stall_inflight`, "a new fetch
+is issued in the cycle the data of the previous one arrives"), and `inflight` counts 58 of the
+prologue's 329 cycles spent waiting for exactly that. Fifteen fetch requests produced seven
+instruction bursts, so eight were served without touching the bus.
+
+The eight bursts carry **sixteen beats in total** for the whole prologue. Sixteen beats at the model's
+zero latency, on a port that never held the core off, against 326 idle cycles: whatever the prologue
+costs, it is not bandwidth, and it is not the memory model. This is also the mechanism §15.54 called
+"cold instruction fetch" and left there: the fetch refill is **16 bytes per burst on a 128-byte line**
+(`ar_len = 1` on every one of them), so a genuinely cold line is eight serialised round trips and not
+one. It does not matter for a kernel that runs for a thousand cycles, which is why it went unnoticed;
+it matters for every absolute number this report quotes.
+
+#### 15.72.3 The bucket, corrected: prologue plus tail, not prologue
+
+§15.71.1 said "every absolute number in this report's kernel sections carries a 430-510-cycle scalar
+prologue", quoting the `scalar` bucket itself (432 / 544 / 509). That sentence is wrong as written and
+this section replaces it: the prologue is 329 / 338 / 409, and the rest of the bucket is the **tail**
+after the last vector operation - in program order the `sd` that writes the done flag, the `fence.i`,
+the trap loop, and whatever the last store still needs to commit - 103 / 206 / 100 cycles. The tail is program tail, not prologue, and the difference
+matters for anyone who tries to remove it: §15.54 and §15.68-§15.70 quote whole-kernel percentages,
+and the fraction of a kernel the vector machine can affect is the kernel minus 259 for every program.
+
+| kernel | total | fixed boot | prologue remainder | vector work + body | tail |
+| --- | --- | --- | --- | --- | --- |
+| stream | 1 216 | 259 | 70 | 784 | 103 |
+| dual | 1 816 | 259 | 79 | 1 272 | 206 |
+| pipe | 1 046 | 259 | 150 | 637 | 100 |
+
+The `dual` tail is the largest of the three and is the second done-flag store plus the same
+`fence.i`; it is also the only one of the three where the epilogue holds vector entries for 208
+cycles after the last retirement, which is the last store's commit grant.
+
+#### 15.72.4 What this changes, and what it does not
+
+- **It does not make the prologue smaller.** 259 of it is the upstream core's boot path, which no
+  change to the vector machine touches, and the remaining 70 on `stream` is fifteen instructions at
+  the fetch port's own rate. The item §15.71.2 ranked first is therefore closed as an attribution and
+  not as a defect: there is no Aurora change in it.
+- **It does bound every comparison in this report.** `stream`'s four strips cost 784 cycles and its
+  prologue 329; a 10% improvement in the vector path is 10% of 784 and 6.4% of 1 216. The percentages
+  in §15.68-§15.70 should be read against the fourth column of the table above, not the second.
+- **It leaves one question open, deliberately.** The 259 cycles are inside CVA6's
+  fetch-to-bus path. Pinning them to the MMU or to the cache subsystem needs a probe on
+  `ypb_fetch_req`/`ypb_fetch_rsp` inside the core, which is a diagnostic of the upstream core rather
+  than of Aurora; this section states the interval and its two candidate owners and stops there.
+- **It does not change throughput work.** The next item in §15.71.2 stands: `dependent` (620 cycles in
+  `stream`) is the queue and the strip overlap, and `denied` (148) is the memory unit §15.67 priced.
