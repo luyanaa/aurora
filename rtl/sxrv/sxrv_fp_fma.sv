@@ -57,7 +57,11 @@ module sxrv_fp_fma #(
     // Pipeline registers inside fpnew's ADDMUL unit. 0 is the combinational configuration this file
     // shipped with (one result per cycle, no latency); a real 1.6 GHz FP64 unit needs 1-3, and the
     // *admission rule* has to change with it - see the credit note below the FIFO declarations.
-    parameter int unsigned PIPE_REGS = 0
+    parameter int unsigned PIPE_REGS = 0,
+    // Output register stages in this wrapper, 0-3. fpnew is combinational in the configuration above,
+    // so a multi-cycle FP64 latency has to live here. The credit rule counts these stages, which is
+    // what makes 0 and 2 the same code path with a different number in it (reports/15 section 15.80).
+    parameter int unsigned OUT_STAGES = 0
 ) (
     input  logic                clk_i,
     input  logic                rst_ni,
@@ -89,6 +93,12 @@ module sxrv_fp_fma #(
   };
 
   localparam fpnew_pkg::fpu_implementation_t FPU_IMPL = '{
+      // A flat nested default, which reports/15 section 15.80 measured to be *elided*: PIPE_REGS = 2
+      // left the accept-to-result latency at one cycle. Written out per operation group it does reach
+      // fpnew - and then this simulator refuses the unit (BLKANDNBLK on fpnew_fma_multi's input
+      // registers, Verilator 5.032), so a latency inside fpnew cannot be measured here at all. That is
+      // why the pipeline below is in this wrapper instead: OUT_STAGES is simulatable, synthesizable and
+      // inside the credit rule; PIPE_REGS is kept for a flow that can elaborate fpnew's own registers.
       PipeRegs: '{default: PIPE_REGS},
       UnitTypes: '{
           '{default: fpnew_pkg::MERGED},    // ADDMUL  : one merged FP64/FP32 unit
@@ -256,9 +266,63 @@ module sxrv_fp_fma #(
   logic [FW:0]                        fifo_cnt_q;
   logic                               fifo_full, fifo_empty, fifo_push, fifo_pop;
 
+  // ---------------------------------------------------------------------------
+  // Output pipeline
+  //
+  // fpnew is combinational here, so the only place a multi-cycle FP64 latency can live is between its
+  // result and the output FIFO. Each stage is one register holding a valid, a result and a status word;
+  // OUT_STAGES = 0 is a plain wire and is the configuration everything before reports/15 section 15.80
+  // was measured on. The FIFO consumes the last stage, and the credit below counts accept-to-FIFO
+  // rather than accept-to-result, which is why the rule does not change with the depth.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned OUT_MAX = (OUT_STAGES > 3) ? 3 : OUT_STAGES;
+
+  logic               stage_valid;
+  logic [WIDTH-1:0]   stage_result;
+  logic [4:0]         stage_status;
+
+  if (OUT_MAX == 0) begin : gen_no_stages
+    assign stage_valid  = fpu_out_valid;
+    assign stage_result = fpu_result;
+    assign stage_status = {fpu_status.NV, fpu_status.DZ, fpu_status.OF,
+                           fpu_status.UF, fpu_status.NX};
+  end else begin : gen_stages
+    logic [OUT_MAX-1:0]             stg_vld_q;
+    logic [OUT_MAX-1:0][WIDTH-1:0]  stg_res_q;
+    logic [OUT_MAX-1:0][4:0]        stg_sts_q;
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin
+      if (!rst_ni) begin
+        stg_vld_q <= '0;
+      end else if (flush_i) begin
+        stg_vld_q <= '0;
+      end else begin
+        stg_vld_q[0] <= fpu_out_valid;
+        for (int unsigned k = 1; k < OUT_MAX; k++) stg_vld_q[k] <= stg_vld_q[k-1];
+      end
+    end
+
+    // Data has no reset: a stage is only read when its valid bit says so.
+    always_ff @(posedge clk_i) begin
+      stg_res_q[0] <= fpu_result;
+      stg_sts_q[0] <= {fpu_status.NV, fpu_status.DZ, fpu_status.OF,
+                       fpu_status.UF, fpu_status.NX};
+      for (int unsigned k = 1; k < OUT_MAX; k++) begin
+        stg_res_q[k] <= stg_res_q[k-1];
+        stg_sts_q[k] <= stg_sts_q[k-1];
+      end
+    end
+
+    assign stage_valid  = stg_vld_q[OUT_MAX-1];
+    assign stage_result = stg_res_q[OUT_MAX-1];
+    assign stage_status = stg_sts_q[OUT_MAX-1];
+  end
+
   assign fifo_full  = (fifo_cnt_q == (FW+1)'(FIFO_DEPTH));
   assign fifo_empty = (fifo_cnt_q == '0);
-  assign fifo_push  = fpu_out_valid && !fifo_full;
+  // The credit guarantees room, so the last stage is always taken; `!fifo_full` is kept as the safety
+  // net it always was and is asserted against below.
+  assign fifo_push  = stage_valid && !fifo_full;
   assign fifo_pop   = out_valid_q && ready_i;
 
   // Admission is a credit, not an occupancy test.
@@ -276,10 +340,13 @@ module sxrv_fp_fma #(
 
   assign fpu_in_fire = fpu_in_valid && fpu_in_ready;
 
+  // In flight means accepted and not yet in the FIFO, so a result arriving from the output stages ends
+  // it. With OUT_STAGES = 0 that is the same cycle as the result, which is the case every earlier
+  // number was measured in.
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)        inflight_q <= '0;
     else if (flush_i)   inflight_q <= '0;
-    else                inflight_q <= inflight_q + (FW+1)'(fpu_in_fire) - (FW+1)'(fpu_out_valid);
+    else                inflight_q <= inflight_q + (FW+1)'(fpu_in_fire) - (FW+1)'(fifo_push);
   end
 
   // Ready only depends on our own state, never on ready_i: an accepted operation can always be
@@ -314,9 +381,8 @@ module sxrv_fp_fma #(
     end else begin
       if (fifo_push) begin
         fifo_valid_q[fifo_wr_q]  <= 1'b1;
-        fifo_data_q[fifo_wr_q]   <= fpu_result;
-        fifo_status_q[fifo_wr_q] <= {fpu_status.NV, fpu_status.DZ, fpu_status.OF,
-                                     fpu_status.UF, fpu_status.NX};
+        fifo_data_q[fifo_wr_q]   <= stage_result;
+        fifo_status_q[fifo_wr_q] <= stage_status;
         fifo_wr_q <= fifo_wr_q + 1'b1;
       end
       if (fifo_pop) begin
@@ -334,13 +400,14 @@ module sxrv_fp_fma #(
   end
 
   // synopsys translate_off
-  // The unit has no internal pipeline registers, so it can never refuse an operation the
-  // wrapper has accepted. (fpnew's busy_o means "valid data in flight", it is high *during*
-  // the operation, hence only used for reporting.)
+  // fpnew has no internal pipeline registers in this configuration, so it can never refuse an operation
+  // the wrapper has accepted. (fpnew's busy_o means "valid data in flight", it is high *during* the
+  // operation, hence only used for reporting.) The result check is on the *last* output stage, not on
+  // fpnew's own port: with OUT_STAGES > 0 the result is several cycles away from the FIFO by then.
   always_ff @(posedge clk_i) begin
     if (rst_ni && fpu_in_valid && !fpu_in_ready)
       $error("sxrv_fp_fma: fpnew_top refused an accepted operation (busy=%b)", fpu_busy);
-    if (rst_ni && !flush_i && fpu_out_valid && !fifo_push)
+    if (rst_ni && !flush_i && stage_valid && !fifo_push)
       $error("sxrv_fp_fma: result produced with a full FIFO and no acceptance");
     if (rst_ni && fifo_cnt_q > (FW+1)'(FIFO_DEPTH))
       $error("sxrv_fp_fma: FIFO count past its depth");

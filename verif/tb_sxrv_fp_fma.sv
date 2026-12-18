@@ -126,16 +126,17 @@ module tb_sxrv_fp_fma;
       .status_o(hw_status)
   );
 
-  // The same unit with registers in it. The credit rule only differs from an occupancy test when the
-  // result is not produced in the acceptance cycle, so a bench with PIPE_REGS = 0 cannot see the bug
-  // this instance exists for.
+  // The same unit with two output stages in it. The credit rule only differs from an occupancy test when
+  // the result is not produced in the acceptance cycle, so a bench with no stages cannot see the bug this
+  // instance exists for. The stages are the wrapper's: fpnew's own `PIPE_REGS` cannot be elaborated by this
+  // simulator (reports/15 section 15.80), and its flat nested default is silently elided in any case.
   logic        pl_ready, pl_valid;
   logic [63:0] pl_result;
   logic [4:0]  pl_status;
 
   sxrv_fp_fma #(
-      .WIDTH     (WIDTH),
-      .PIPE_REGS (2)
+      .WIDTH      (WIDTH),
+      .OUT_STAGES (2)
   ) i_dut_pipe (
       .clk_i   (clk),
       .rst_ni  (rst_n),
@@ -333,10 +334,17 @@ module tb_sxrv_fp_fma;
       a     = 64'h3FF0000000000000;        // 1.0
       b     = 64'h3FF0000000000000;        // 1.0
       c     = 64'h0;
+      // Let the output stages empty before the burst starts: with two stages the last vectors of the
+      // previous test are still in them, and a stale result inside the burst's window is not a wrong
+      // result, it is a wrong measurement.
+      valid = 1'b0;
+      repeat (8) @(negedge clk);
       valid = 1'b1;
       for (i = 0; i < 40; i = i + 1) begin
-        @(posedge clk);
-        #1;
+        // Sampled mid-cycle, once per cycle: sampling after the edge sees the cycle that just ended and
+        // counts a handshake twice or not at all, which is how the first version of this bench reported
+        // "40 accepted, 41 returned" for a unit that had not lost or duplicated anything.
+        @(negedge clk);
         if (pl_ready && valid) acc = acc + 1;
         if (pl_valid) begin
           done = done + 1;
@@ -356,8 +364,7 @@ module tb_sxrv_fp_fma;
       valid = 1'b0;
       // Drain: everything accepted has to come back out, or the credit was counting something else.
       for (i = 0; i < 20; i = i + 1) begin
-        @(posedge clk);
-        #1;
+        @(negedge clk);
         if (pl_valid) begin
           done = done + 1;
           if (pl_result !== 64'h4000000000000000) wrong = 1'b1;
@@ -383,6 +390,54 @@ module tb_sxrv_fp_fma;
         errors = errors + 1;
         $display("  ERROR: %0d accepted, %0d returned, result %s",
                  acc, done, wrong ? "wrong" : "ok");
+      end
+    end
+
+    // ------------------------------------------------------------ accept-to-result latency
+    // The credit above is written for a pipelined fpnew, and its own comment claims the pipe turned out
+    // to be latency-0 in this configuration. That claim is worth measuring rather than asserting: one
+    // operation is presented to both instances, and the cycles from acceptance to a visible result are
+    // counted for each. Equal numbers mean fpnew's PipeRegs does nothing for the ADDMUL here; a
+    // difference of PIPE_REGS means the credit is doing real work.
+    begin
+      int unsigned lat0, lat1, i;
+      bit          got0, got1;
+
+      op    = OP_ADD;
+      fmt   = 1'b0;
+      a     = 64'h3FF0000000000000;        // 1.0
+      b     = 64'h3FF0000000000000;        // 1.0
+      c     = 64'h0;
+      valid = 1'b1;
+      @(posedge clk);                      // the operation is accepted at this edge
+      #1;
+      valid = 1'b0;                        // one operation, not a burst
+      lat0  = 1;                           // the cycle after acceptance
+      lat1  = 1;
+      got0  = 1'b0;
+      got1  = 1'b0;
+      for (i = 0; i < 16; i = i + 1) begin
+        if (hw_valid) begin
+          got0 = 1'b1;
+          if (hw_result !== 64'h4000000000000000) errors = errors + 1;
+        end
+        if (pl_valid) begin
+          got1 = 1'b1;
+          if (pl_result !== 64'h4000000000000000) errors = errors + 1;
+        end
+        if (got0 && got1) break;
+        if (!got0) lat0 = lat0 + 1;
+        if (!got1) lat1 = lat1 + 1;
+        @(posedge clk);
+        #1;
+      end
+      $display("");
+      $display("accept-to-result: OUT_STAGES=0 in %0d cycle(s), OUT_STAGES=2 in %0d cycle(s)",
+               lat0, lat1);
+      checks = checks + 2;
+      if (!got0 || !got1) begin
+        errors = errors + 1;
+        $display("  ERROR: a single operation did not produce its result");
       end
     end
 

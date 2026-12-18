@@ -6562,3 +6562,81 @@ Verified for this section: `make check` **1 115 checks / 0 errors** (the HBLSU's
 and the 1K MD5-equivalent array checks pass at both `+bslots` settings with `checks=7 errors=0`. The area
 ledger is unchanged in kind - the change removes a state encoding, not logic - and `make area` was re-run to
 confirm it still passes.
+
+### 15.80 The FMA's latency: a parameter that did nothing, and one that does
+
+M2's FMA row has said "II = 1 simulated, physical pipeline not implemented" since the cvfpu path was built,
+and the wrapper's credit rule was written for the day the unit had a latency: *queued + in flight ≤ depth*,
+with `inflight_q` counting the interval between an acceptance and its result. That day had never been
+measured. This section measures it, and finds that the parameter meant to provide the latency is inert.
+
+#### 15.80.1 `PIPE_REGS` is silently elided
+
+The wrapper passes fpnew its implementation as a packed struct whose `PipeRegs` field is an array of arrays
+(`opgrp_fmt_unsigned_t`), and it was written the obvious way:
+
+```systemverilog
+PipeRegs: '{default: PIPE_REGS},
+```
+
+Presenting one operation to two instances - one with `PIPE_REGS = 0`, one with `PIPE_REGS = 2` - and counting
+cycles from acceptance to a visible result gives **1 cycle for both**. The parameter reaches nothing: a flat
+`'{default: ...}` on a nested packed array is accepted and elided.
+
+Written out per operation group, it is not elided, and the consequences are visible in the elaborate log:
+
+```
+%Error-BLKANDNBLK: deps/cva6/core/cvfpu/src/fpnew_fma_multi.sv:132:65: Unsupported: Blocked and
+  non-blocking assignments to same variable:
+  ...i_fpnew_fma_multi.inp_pipe_valid_q
+```
+
+so fpnew's own input registers do elaborate once the default is spelled out - and this simulator cannot
+compile them. Both facts are worth having, because between them they close the question: **a latency inside
+fpnew is neither provided by the flat form nor simulatable in the explicit one**, on Verilator 5.032. The
+wrapper keeps the flat form (so synthesis sees `PIPE_REGS` if a flow can elaborate it) and states the
+limitation where the parameter is declared.
+
+#### 15.80.2 The latency goes where it can be simulated
+
+`OUT_STAGES` (0-3, default 0) is a register chain between fpnew's result and the output FIFO: one register
+per stage, carrying a valid bit, the result and the five status bits, cleared by `flush_i`. The credit rule
+moved with it - `inflight_q` now counts from acceptance to *FIFO entry*, so the stages are inside the same
+invariant and no depth of pipeline can overflow the four-entry buffer:
+
+$$\text{fifo\_count} + \text{inflight} \le \text{FIFO\_DEPTH}$$
+
+Measured on the same bench, one operation at a time, then a 40-cycle burst:
+
+| configuration | accept-to-result | burst accepted/returned | worst outstanding | checks |
+| --- | --- | --- | --- | --- |
+| `OUT_STAGES = 0` (shipped) | **1 cycle** | 40 / 40 | 0 | 42 |
+| `OUT_STAGES = 2` | **3 cycles** | 40 / 40 | **2** | 42 |
+
+Three things follow. The latency is real and parametrised - two stages cost exactly two cycles, so a 1.6 GHz
+FP64 FMA with a 2-3 cycle latency is now representable in RTL rather than in a comment. Initiation interval
+is unchanged: 40 operations accepted in 40 cycles with two stages, so the pipeline buys latency without
+touching throughput, which is what the 102.4 GFLOPS arithmetic at 32 lanes and 1.6 GHz assumes. And the
+credit is now non-vacuous - "worst outstanding 2" is a measurement that could not have been made before,
+because with no stages there is nothing in flight to count.
+
+#### 15.80.3 Two measurement bugs this section had to fix first
+
+Both were in the bench, not the unit, and both are recorded because they are exactly the kind of error that
+makes a wrong number look like a finding.
+
+* **Sampling after the clock edge.** The burst loop read `pl_ready && valid` at `posedge + 1`, which sees the
+  cycle that just ended: it counted 40 acceptances and 41 results for a unit that had produced 40 of each.
+  Sampling mid-cycle (`@(negedge clk)`) gives 40/40. This is also why an earlier version of this bench
+  reported "worst outstanding = 0", which was read at the time as "fpnew honours nothing" - it was the
+  sampler, not the pipeline.
+* **A stale result in the burst window.** With two stages, the last vectors of the preceding test are still
+  in the chain when the burst starts, and their results are not the burst's operands. Eight idle cycles
+  before the burst drains them.
+
+The verification for this section is `make sim-fpu`: FMA bench **42 checks / 0 errors**, lane **55 / 0**,
+core **41 / 0**, all three against the real cvfpu. Because the shipped configuration is `OUT_STAGES = 0`, the
+rest of the machine had to be shown unchanged, and is: `make check` **1 115 / 0** (the same total as section
+15.79), `make lint` clean, `make area` PASS at 552 / 1 188 kGE, and the SoC kernels byte-identical at
+**1 216 / 1 816 / 1 046** for `stream` / `dual` / `pipe` and **1 126** and **50 916** for the 1K and 64K length
+points (1 117 / 50 151 at `+bslots=4`), each with `errors=0`.
