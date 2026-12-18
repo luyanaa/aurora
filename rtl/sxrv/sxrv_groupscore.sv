@@ -393,6 +393,66 @@ module sxrv_groupscore #(
     end
   end
 
+  // ---------------------------------------------------------------------------
+  // How much the frontier costs, measured rather than argued
+  // ---------------------------------------------------------------------------
+  // The frontier is exact for a producer that writes in order and conservative when one skips a
+  // granule: a masked fill or a tail copy above a hole leaves the frontier where it is, and a
+  // consumer of a *written* granule above the hole waits for a producer that has already written it.
+  // The alternative - one bit per (register, granule) - costs 4 096 bits per lane in this
+  // configuration (reports/15 section 15.63 priced it), so it is worth knowing whether anything is
+  // waiting on the conservatism before paying for it.
+  //
+  // Two counters answer it, and this is the only place that can: the question is whether a refusal
+  // was for a granule its producer had already written, which needs the option being priced. The
+  // model is per lane, per lifetime - cleared when a producer takes a register, exactly like the
+  // frontier - and it is simulation only, compiled out of synthesis, so nothing here reaches the
+  // area ledger.
+  //
+  //   sim_refuse_q  cycles a query was refused; five ports, some of which nothing was waiting on
+  //   sim_lost_q    of those, the granule had been written: what the bitmap would have granted
+  //
+  // `sim_lost_q` alone is the answer, and it does not need the request mask that the module does not
+  // have: a refusal the frontier was right about cannot be counted here, whatever the port was
+  // doing, because the granule was not written.
+`ifndef SXRV_SYNTH
+  logic [PHYS-1:0][ELEMS-1:0] sim_wr_q;
+  logic [31:0]                sim_refuse_q, sim_lost_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    logic [31:0] refuse_inc, lost_inc;
+    if (!rst_ni) begin
+      sim_wr_q     <= '0;
+      sim_refuse_q <= '0;
+      sim_lost_q   <= '0;
+    end else if (flush_i) begin
+      // A kill ends every lifetime in flight, so no bit of the model describes anything the register
+      // file still holds. The counters are not reset: they measure the run, not a lifetime.
+      sim_wr_q     <= '0;
+    end else begin
+      if (start_i && writes_vreg_i) sim_wr_q[PW'(pr_dst_i)] <= '0;
+      if (fill_start_i)             sim_wr_q[PW'(fill_start_pr_i)] <= '0;
+      if (wr0_valid_i)              sim_wr_q[PW'(wr0_pr_i)][wr0_elem_i] <= 1'b1;
+      for (int unsigned g = 0; g < FILL_GRANS; g++)
+        if (wr1_valid_i[g]) sim_wr_q[PW'(wr1_pr_i)][EW'(int'(wr1_elem_i) + g)] <= 1'b1;
+      // Per port, into a temporary: several refused ports in one cycle are several events, and four
+      // non-blocking increments of one counter in one block is one increment. The first version of
+      // this counted a cycle with all four ports refused as +1, which is how a counter quietly stops
+      // meaning what its name says.
+      refuse_inc = '0;
+      lost_inc   = '0;
+      for (int unsigned q = 0; q < NQ; q++) begin
+        if (!q_ready_o[q]) begin
+          refuse_inc = refuse_inc + 32'd1;
+          if (sim_wr_q[PW'(q_pr_i[q])][q_elem_i[q]]) lost_inc = lost_inc + 32'd1;
+        end
+      end
+      sim_refuse_q <= sim_refuse_q + refuse_inc;
+      sim_lost_q   <= sim_lost_q + lost_inc;
+    end
+  end
+`endif
+
   // The live set is sized for the queue's depth, not for the register file. If a configuration ever
   // outruns it the table would silently stop tracking a producer, so it says so instead - both at
   // time zero, from the bound the design declares, and per cycle if traffic finds a case the bound

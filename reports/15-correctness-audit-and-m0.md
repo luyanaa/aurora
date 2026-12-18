@@ -7046,3 +7046,108 @@ rather than a testbench line. The CSR gap is smaller than it looks: `vsetvli`'s 
 
 The next step in this series is no longer M1.4. It is M2: group-level chaining in the operand collector, which
 `sim-diff` and this differential both stand behind as regressions.
+
+### 15.86 Chaining is exact on every kernel, so the bitmap would have granted nothing
+
+§15.63 replaced the per-register readiness table with a live set and kept the *frontier* as its
+representation of what a producer has written: one counter per register in flight, advancing only when a
+write lands exactly on it. §15.70 then measured what the frontier costs and found that its stalls are chaining
+working, not a conflict, and that the kernel does not pay for them because they overlap the producer's own
+memory time.
+
+One question was left open and it is the one that decides whether M2's "element-group scoreboard" means
+anything: the frontier is a *contiguous prefix*, so it is exact for a producer that writes in order and
+conservative for one that does not. Above a hole - a masked fill, a tail copy - a consumer of a granule that
+*has* been written still waits, because the prefix may not step over the gap. The alternative is one bit per
+(register, granule) and it is expensive, so the audit that opened this phase asked for the measurement
+before the structure: how often a refusal is for a granule that has already been written. This section is
+that measurement.
+
+#### 15.86.1 The counter can only live inside the scoreboard
+
+"Was this refusal for a granule its producer had already written?" is a question about the option being
+priced: answering it needs exactly the per-granule history the bitmap would store. So a two-counter model
+lives inside `sxrv_groupscore`, per lane, under `ifndef SXRV_SYNTH` - compiled out of synthesis, so nothing
+here reaches the area ledger:
+
+| counter | meaning |
+| --- | --- |
+| `sim_refuse_q` | query ports refused, summed over cycles. Unmasked: the five ports ask whether or not the instruction reads them, so this is an upper bound on real waits |
+| `sim_lost_q` | of those, the granule had already been written in this lifetime: what a bitmap would have granted |
+
+`sim_lost_q` needs no request mask, which is why the number it produces is trustworthy: a refusal the
+frontier was *right* about cannot be counted, whatever the port was doing, because nothing had written the
+granule. `sim_wr_q` is cleared when a producer takes a register and on a kill, exactly like the frontier.
+
+#### 15.86.2 The measurement, and the control that makes a zero credible
+
+The SoC testbench sums both counters over the four lanes and prints them with the kernel's other numbers
+(`chain: frontier_refused=... of which_already_written=...`).
+
+| kernel | cycles | frontier refusals | **of which already written** |
+| --- | --- | --- | --- |
+| smoke | 567 | 591 | **0** |
+| stream | 1 204 | 264 | **0** |
+| dual | 1 792 | 264 | **0** |
+| pipe | 1 037 | 202 | **0** |
+
+A counter that reads zero on every workload is a counter that might be wired to nothing, so the unit
+testbench holds the positive control: it drives a hole (elements 0, 1 written, 3 and 4 written, 2 not),
+queries element 4 across a clock edge, and requires `sim_lost_q` to advance by one per asking port - four
+ports, four counts - and then queries the hole itself and requires the counter *not* to advance while
+`sim_refuse_q` does. Both hold:
+
+```
+ok   a written granule above the hole is refused
+ok   and each port asking for it counts as lost readiness
+ok   refusing a granule nothing wrote is not lost readiness
+ok   but the refusal itself is counted
+```
+
+So the zero in the table is a property of the traffic, not of the wiring: every writer in the current design
+writes in increasing order - the lane computes in order, the HBLSU's element counter only moves forward - and
+nothing in these four programs skips a granule. The conservatism is real and reachable, and today nothing
+reaches it.
+
+#### 15.86.3 What the bitmap would cost, and why it is not built
+
+One bit per (register, granule) at this configuration is 64 physical registers x 64 granules = **4 096 bits
+per lane**, and §15.81 measured a flop at **5.33 GE/bit** in sky130. That is **21.8 kGE per lane, 87.3 kGE
+across the four lanes** - 7.3% of the 1 200 kGE execution ceiling - for **zero** reads granted in every
+workload the project has. It is not built.
+
+The decision is recorded with its trigger rather than as a preference: it becomes worth revisiting when a
+kernel that creates holes is on the critical path - a masked strip-mined loop, indexed gather, or the
+completion engine's tail copy feeding a chained consumer - and the number to read first is `sim_lost_q`,
+which is already wired and printed. If a masked kernel shows it in the hundreds per strip, the bitmap has
+earned its area; if it stays near zero, the frontier is the right representation and the money belongs
+somewhere else.
+
+#### 15.86.4 Two mistakes in the measurement itself, recorded
+
+Both were in the first version of this counter and both produced a plausible wrong number rather than an
+error:
+
+* **Four non-blocking increments of one counter in one always block is one increment.** The first version
+  wrote `sim_lost_q <= sim_lost_q + 1` inside the per-port loop, so a cycle with all four ports refused
+  counted as +1. The count is now accumulated into a blocking temporary and added once. A counter that is
+  quietly wrong by a factor of the port count is worse than no counter, because it looks like data.
+* **The testbench baseline was taken one edge too early.** The program's time in that test sits just past a
+  *negedge*, so `@(negedge clk)` passes through the intervening posedge - which samples the previous
+  question - and a baseline taken before it makes the expected delta one too large. The baseline is now taken
+  at the negedge the ports are set on.
+
+#### 15.86.5 Where this leaves M2, and what is next
+
+With this, M2's execution-throughput list is either measured or decided: operand collection reads only the
+operands the operation has (§15.69), the register file denies nothing (§15.70), the frontier's granularity is
+exact for this traffic (here), the FMA's initiation interval is one cycle with a three-stage output chain
+(§15.80), the VRF is sized and priced in both flops and macros (§15.81), and the interleaving question is
+closed by measurement rather than by taste (§15.78).
+
+What is left is not compute. The three kernels spend their cycles in the memory path: `stream`'s 1 204 cycles
+carry 304 of load occupancy and 188 of store occupancy for 384 beats of traffic, i.e. the bus is busy about
+half the time, and §15.76's fit (`T(N) = 342.5 + 0.74835 N`) says the steady state is 1.336 elements per
+cycle where the bus could carry 2.67. That is the M3 item: HBLSU and HOLSU still take the AXI master
+exclusively, and one load context plus one store decides the order of everything. That is where the next
+section goes.

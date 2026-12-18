@@ -262,6 +262,45 @@ module tb_sxrv_groupscore;
     chk("a write above a hole does not fill the hole", !rdy);
     q(4'd5, 4, rdy);
     chk("nor does it make itself readable", !rdy);
+
+    // ---------------------------------------------------------------- what the hole costs
+    // The two checks above are the correct behaviour and also the price of it: element 4 has been
+    // written and is still refused, because the frontier may not step over the hole at 2. Whether
+    // that price is worth paying is a question about *how often* it is paid, and this is the only
+    // place that can answer it - the counter compares each refusal against what has been written,
+    // which is the bitmap being priced (reports/15 section 15.86).
+    //
+    // Every port asks the same question, so the expected delta does not depend on what the other
+    // ports were left holding. The baseline is taken at the negedge the ports are set on: the
+    // program's time is just past a negedge here, so waiting for the next one passes through an edge
+    // that samples the *previous* question, and taking the baseline before it makes the delta one
+    // edge too large. Both facts are recorded because both were mistakes.
+    begin
+      int unsigned lost_before;
+      @(negedge clk);
+      for (int unsigned p = 0; p < NQ; p++) begin
+        q_pr[p]   = 4'd5;
+        q_elem[p] = 3'd4;                  // written, but above the hole
+      end
+      lost_before = dut.sim_lost_q;
+      @(posedge clk);
+      #0.1;
+      chk("a written granule above the hole is refused", !q_ready[0]);
+      chk("and each port asking for it counts as lost readiness",
+          dut.sim_lost_q == lost_before + NQ);
+      @(negedge clk);
+      for (int unsigned p = 0; p < NQ; p++) begin
+        q_pr[p]   = 4'd5;
+        q_elem[p] = 3'd3;                  // the hole itself: nothing wrote it
+      end
+      lost_before = dut.sim_lost_q;
+      @(posedge clk);
+      #0.1;
+      chk("refusing a granule nothing wrote is not lost readiness",
+          dut.sim_lost_q == lost_before);
+      chk("but the refusal itself is counted", dut.sim_refuse_q > '0);
+    end
+
     w0(4'd5, 2);
     q(4'd5, 2, rdy);
     chk("filling the hole advances the frontier to the write below it", rdy);

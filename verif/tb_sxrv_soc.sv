@@ -435,6 +435,18 @@ module tb_sxrv_soc;
   // Which port was denied, per lane. The lane's own stall counter says *that* an operand lost its
   // bank grant, never which one - and "the two sources collide" and "the drain stole the bank" are
   // different defects with different fixes. Four ports: vs1, vs2, the accumulator and the drain.
+  // How often the element frontier refused a read of a granule its producer had already written, per
+  // lane: the price of the frontier's conservatism, and the only number that can justify replacing it
+  // with a bitmap (reports/15 section 15.86). The counters live inside the scoreboard, compiled out
+  // of synthesis, and are read here the same way the lane's stall split is.
+  int unsigned lane_chain_lost    [LANES];
+  int unsigned lane_chain_refused [LANES];
+
+  for (genvar gc = 0; gc < LANES; gc++) begin : gen_lane_chain
+    assign lane_chain_lost[gc]    = i_vec.i_vfu.gen_lane[gc].i_lane.i_grp.sim_lost_q;
+    assign lane_chain_refused[gc] = i_vec.i_vfu.gen_lane[gc].i_lane.i_grp.sim_refuse_q;
+  end
+
   int unsigned lane_front [LANES];
   int unsigned lane_bank  [LANES];
   int unsigned lane_drn   [LANES];
@@ -1826,6 +1838,18 @@ module tb_sxrv_soc;
              vec_count, vec_free_pr, vec_empty, vec_perf_elem, vec_perf_stall);
     $display("commits=%0d last_pc=%016h invalid_acks=%0d", retire_count, last_retire_pc,
              commit_invalid_acks);
+    begin
+      int unsigned lost, refused;
+      lost = 0;
+      refused = 0;
+      for (int unsigned l = 0; l < LANES; l++) begin
+        lost    += lane_chain_lost[l];
+        refused += lane_chain_refused[l];
+      end
+      // "lost" is the reads a per-granule bitmap would have allowed and the frontier refused; it can
+      // only be non-zero above a hole, i.e. behind a masked fill or a tail copy.
+      $display("chain: frontier_refused=%0d of which_already_written=%0d", refused, lost);
+    end
     if ((kernel_name == "stream") || (kernel_name == "len"))
       $display("len: n=%0d cycles=%0d elements_per_cycle=%0d.%03d", SN_ELEM, cycles,
                cycles != 0 ? (sxrv_pkg::LANES * 0 + SN_ELEM) / cycles : 0,
