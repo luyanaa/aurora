@@ -6761,3 +6761,77 @@ the depth sweep is one command per point rather than an edit. What this section 
 right for a machine with a longer memory latency: at the 110-cycle point of §15.75 the store is not the limit
 either, but a deeper buffer's benefit is a hidden-fill effect and should be re-measured if the write path ever
 becomes the critical one.
+
+### 15.83 A second write-address context: the store floor is 41, and the first attempt deadlocked
+
+§15.79 left one item explicitly open: `sxrv_soc_mem` held a single write-address context and would not accept
+the next AW until the previous burst's last beat had reached the array, so a store measured against it could
+not be better than 44 cycles. The fix is what any interconnect with a write buffer does - hold one address
+while the previous burst drains - and it is three edits in the model. The first attempt hung the machine, and
+both the cause and the repair are worth recording, because the cause is the kind of thing that only shows up
+two bursts later.
+
+#### 15.83.1 The deadlock: an address accepted on the cycle its predecessor finishes
+
+The obvious implementation is a one-deep holding register: accept into it when the active context is busy, and
+move it into the active context on the burst's last write. That version hung `stream` inside the store path -
+the testbench printed `st_grant idx=4 xid=4` once per cycle forever, i.e. the operation was at the head of the
+order queue waiting for a completion that never came - and the mechanism is a same-cycle race:
+
+* the burst finishes and the completion path evaluates `aw_pend` (a register, so its *old* value: clear);
+* on the same cycle a new AW is accepted, and the accept path writes `aw_pend <= 1`;
+* the completion path therefore takes its `aw_have <= 0` branch while the accept path leaves a held address
+  behind, i.e. `aw_pend = 1` and `aw_have = 0`.
+
+From the next cycle on the port has a stale address. When the following burst completes, the stale one is
+handed over, so every subsequent burst's beats are written to its predecessor's address and one response is
+never produced. The store operation waits for that response forever. The repair is to give the completion
+path priority and let it take a same-cycle address straight from the bus rather than through the register, and
+to state the invariant as an assertion:
+
+```systemverilog
+if (rst_ni && aw_pend && !aw_have)
+  $fatal(1, "sxrv_soc_mem: a held write address with no active burst");
+```
+
+which fires on the third edit if the priority is wrong. A second, shorter episode is recorded for the same
+reason: writing the ready equation as `aw_ready = !aw_have || (!aw_pend && !aw_new)` where `aw_new` itself
+depends on `aw_ready` is a combinational loop, and Verilator's symptom is `Active region did not converge` at
+the top-level testbench line rather than anything naming the loop. `aw_ready` reads registers only.
+
+#### 15.83.2 Measured: a store is 41, and the 64K point is 49 386
+
+| configuration | store / op | 1K | 4K | 16K | 64K | elements/cycle at 64K |
+| --- | --- | --- | --- | --- | --- | --- |
+| one context, `+bslots=1` (§15.78) | 47.00 | 1 126 | 3 498 | 12 982 | 50 916 | 1.287 |
+| one context, `+bslots=4` (§15.79) | 44.00 | 1 117 | 3 453 | 12 793 | 50 151 | 1.306 |
+| two contexts, `+bslots=1` | 44.00 | 1 117 | - | - | 50 151 | 1.306 |
+| **two contexts, `+bslots=4`** | **41.00** | **1 108** | **3 408** | **12 604** | **49 386** | **1.327** |
+
+The two knobs pay for the same three cycles from opposite ends - a second address context makes the single
+response register stop mattering, and vice versa - which is why the third row equals the second. They are not
+redundant: together they take the store from 47 to 41.
+
+with `stream` / `dual` / `pipe` at **1 204 / 1 792 / 1 037** (from 1 216 / 1 816 / 1 046) and the short-strip
+point unchanged at 2 260. The timeline shows where the three cycles came from:
+
+```
+two contexts, +bslots=4   .dAbbbbbbbb.Abbbbbbbb.Abbbbbbbb.Abbbbbbbb.R.   41 cycles
+                              ^ the AW of the next burst now fires inside the previous burst's drain
+```
+
+32 beats + 4 addresses + 1 drain + 1 response + 3 quiet. The `A` that used to sit in a quiet cycle of its own
+is now inside the beat stream, which is exactly what one more address context buys; the four `A`s are still
+there, they are just free. The remaining three quiet cycles are set-up before the first address, one cycle
+between the last beat and the response, and the tail after it - none of them a pipeline bubble.
+
+The fit over the four points is **T(N) = 342.5 + 0.74835 N**, residuals -0.8 / +0.3 / +0.6 / -0.2, so the
+steady state is now **1.336 elements/cycle** (33.4% of four lanes) and the start-up is 343. Against §15.79's
+numbers the 64K point improves by 765 cycles (1.5%) and the store occupancy by 768 (3 per store x 256), which
+is the whole of the difference - so the prediction in §15.79.3 ("worth 4 cycles a store, 2% of a 64K kernel")
+was right in mechanism and 1 cycle optimistic: one of the four is the response, which cannot move.
+
+`+bslots=4` with two contexts is the canonical write path from here. The defaults keep `+bslots=1`, as
+before, so every table measured before this section still means what it said; and the model's own comment
+carries the race, the priority rule and the assertion, because the next person to touch it will be tempted to
+write the version that hangs.

@@ -318,7 +318,32 @@ module sxrv_soc_axi_port #(
   assign b_full  = (b_cnt >= b_cap);
   assign b_push  = wr_fire_o && (aw_beat_q == aw_len_q);
 
-  assign aw_ready = !aw_have && !b_full;
+  // A second address context, so AW is decoupled from W the way AXI allows. The first version of this
+  // model accepted a new AW only after the previous burst's last beat had reached the array, which no
+  // real interconnect does: an address can be taken while the previous burst is still draining.
+  // reports/15 section 15.79 measured the core asking for the next address in the cycle the last beat
+  // left the bus and being refused; section 15.83 measures what happens when it is not refused.
+  //
+  // The first attempt at this deadlocked the machine, and the reason is worth keeping in the code: an
+  // address accepted in the same cycle its predecessor finishes cannot go into `aw_pend` (the handover
+  // reads the register's old value and the pend is left stale, so the next burst's beats are written to
+  // the previous burst's address and one response never arrives). The completion path therefore takes
+  // such an address straight from the bus, and `aw_pend` is only ever filled while the active burst is
+  // still writing - which the assertion below states.
+  logic              aw_pend;
+  logic [ID_W-1:0]   awp_id_q;
+  logic [ADDR_W-1:0] awp_addr_q;
+  logic [7:0]        awp_len_q;
+  logic [2:0]        awp_size_q;
+  logic [1:0]        awp_burst_q;
+  logic              aw_new;
+
+  // A new address is taken whenever the port has room, and a held one blocks further acceptance - so a
+  // same-cycle accept can only happen with `aw_pend` clear, which is the case the completion path handles
+  // from the bus. Writing it the other way (ready depending on `aw_new`) is a combinational loop through
+  // `aw_ready`, and Verilator reports it as "active region did not converge" rather than as a warning.
+  assign aw_ready = (!aw_have || !aw_pend) && !b_full;
+  assign aw_new   = aw_valid && aw_ready;
   // W may lead AW, which AXI permits and the core's write path does: the beat is held until the
   // address that says where it goes has arrived.
   assign wq_empty = (wq_wr == wq_rd);
@@ -366,17 +391,27 @@ module sxrv_soc_axi_port #(
       aw_size_q <= '0;
       aw_burst_q <= '0;
       aw_beat_q <= '0;
+      aw_pend   <= 1'b0;
       b_rd      <= '0;
       b_cnt     <= 3'd0;
     end else begin
-      if (aw_valid && aw_ready) begin
-        aw_have    <= 1'b1;
-        aw_id_q    <= aw_id;
-        aw_addr_q  <= aw_addr;
-        aw_len_q   <= aw_len;
-        aw_size_q  <= aw_size;
-        aw_burst_q <= aw_burst;
-        aw_beat_q  <= 8'd0;
+      if (aw_new) begin
+        if (!aw_have) begin
+          aw_have    <= 1'b1;
+          aw_id_q    <= aw_id;
+          aw_addr_q  <= aw_addr;
+          aw_len_q   <= aw_len;
+          aw_size_q  <= aw_size;
+          aw_burst_q <= aw_burst;
+          aw_beat_q  <= 8'd0;
+        end else begin
+          aw_pend     <= 1'b1;
+          awp_id_q    <= aw_id;
+          awp_addr_q  <= aw_addr;
+          awp_len_q   <= aw_len;
+          awp_size_q  <= aw_size;
+          awp_burst_q <= aw_burst;
+        end
       end
       if (b_push) begin
         b_id_q[(int'(b_rd) + int'(b_cnt)) % B_SLOTS]   <= aw_id_q;
@@ -394,7 +429,33 @@ module sxrv_soc_axi_port #(
         // A single beat may be FIXED or INCR (the core's write path uses either); a burst must be
         // INCR, because FIXED would mean writing the same address len+1 times and nothing here
         // does that on purpose. The response itself is pushed above, from `b_push`.
-        if (aw_beat_q == aw_len_q) aw_have <= 1'b0;
+        //
+        // Successor, in priority order: an address arriving on this very cycle (taken straight from the
+        // bus, since `aw_pend` cannot be updated in time), then a held one, then idle. Later assignments
+        // to the same registers win, so this overrides whatever the accept block above just decided.
+        if (aw_beat_q == aw_len_q) begin
+          if (aw_new) begin
+            aw_pend    <= 1'b0;
+            aw_have    <= 1'b1;
+            aw_id_q    <= aw_id;
+            aw_addr_q  <= aw_addr;
+            aw_len_q   <= aw_len;
+            aw_size_q  <= aw_size;
+            aw_burst_q <= aw_burst;
+            aw_beat_q  <= 8'd0;
+          end else if (aw_pend) begin
+            aw_pend    <= 1'b0;
+            aw_have    <= 1'b1;
+            aw_id_q    <= awp_id_q;
+            aw_addr_q  <= awp_addr_q;
+            aw_len_q   <= awp_len_q;
+            aw_size_q  <= awp_size_q;
+            aw_burst_q <= awp_burst_q;
+            aw_beat_q  <= 8'd0;
+          end else begin
+            aw_have <= 1'b0;
+          end
+        end
       end
     end
   end
@@ -407,6 +468,15 @@ module sxrv_soc_axi_port #(
       if (w_last_q !== (aw_beat_q == aw_len_q))
         $fatal(1, "sxrv_soc_mem: WLAST does not fall on the last beat of the burst");
     end
+  end
+  // synopsys translate_on
+
+  // synopsys translate_off
+  // A held address belongs to a context that exists: the first attempt at this decoupling left one
+  // behind and the machine deadlocked two bursts later.
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && aw_pend && !aw_have)
+      $fatal(1, "sxrv_soc_mem: a held write address with no active burst");
   end
   // synopsys translate_on
 
