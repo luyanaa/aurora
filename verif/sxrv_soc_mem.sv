@@ -70,6 +70,11 @@ module sxrv_soc_axi_port #(
     // RD_SLOTS is the most it can ever be.
     input  logic [15:0]             lat_i,
     input  logic [4:0]              osd_i,
+    // How many write responses the model may hold before it refuses a new AW or beat. A real
+    // interconnect buffers B; the first version of this model gated the whole write channel on
+    // its single response register, which made part of a store's per-burst overhead the model's
+    // rather than the core's. The knob exists so reports/15 section 15.79 can attribute it.
+    input  logic [3:0]              bslots_i,
     // ------------------------------------------------------------------ AXI4 slave
     input  logic [ID_W-1:0]         ar_id,
     input  logic [ADDR_W-1:0]       ar_addr,
@@ -294,21 +299,36 @@ module sxrv_soc_axi_port #(
   logic [DATA_W-1:0]       w_data_q;
   logic [DATA_W/8-1:0]     w_strb_q;
   logic              w_last_q;
-  logic              b_valid_q;
-  logic [ID_W-1:0]   b_id_q;
-  logic [1:0]        b_resp_q;
+  // Write responses as a queue rather than one register. A burst completion pushes an entry and
+  // `b_ready` pops it; the write channel is blocked only when the queue is actually full, which
+  // is what a real interconnect does. `bslots_i` sets how many may be outstanding, so one build
+  // can both reproduce the original single-register numbers and measure a buffered B channel.
+  localparam int unsigned B_SLOTS = 4;
+  localparam int unsigned BIDX_W  = $clog2(B_SLOTS);
+  logic [ID_W-1:0]   b_id_q   [B_SLOTS];
+  logic [1:0]        b_resp_q [B_SLOTS];
+  logic [BIDX_W-1:0] b_rd;
+  logic [2:0]        b_cnt;
+  logic [2:0]        b_cap;
+  logic              b_empty, b_full, b_push;
 
-  assign aw_ready = !aw_have && !b_valid_q;
+  assign b_cap   = (bslots_i == 4'd0) ? 3'(B_SLOTS)
+                 : (bslots_i > B_SLOTS) ? 3'(B_SLOTS) : 3'(bslots_i);
+  assign b_empty = (b_cnt == 3'd0);
+  assign b_full  = (b_cnt >= b_cap);
+  assign b_push  = wr_fire_o && (aw_beat_q == aw_len_q);
+
+  assign aw_ready = !aw_have && !b_full;
   // W may lead AW, which AXI permits and the core's write path does: the beat is held until the
   // address that says where it goes has arrived.
   assign wq_empty = (wq_wr == wq_rd);
   assign wq_full  = (WIDX_W'(wq_wr + 1'b1) == wq_rd);
-  assign w_ready  = !wq_full && !b_valid_q;
+  assign w_ready  = !wq_full && !b_full;
   assign wq_push  = w_valid && w_ready;
   assign wq_pop   = wr_fire_o;
-  assign b_valid  = b_valid_q;
-  assign b_id     = b_id_q;
-  assign b_resp   = b_resp_q;
+  assign b_valid  = !b_empty;
+  assign b_id     = b_id_q[b_rd];
+  assign b_resp   = b_resp_q[b_rd];
 
   assign wr_req_o  = aw_have && !wq_empty;
   assign wr_fire_o = wr_req_o && wr_grant_i;
@@ -346,9 +366,8 @@ module sxrv_soc_axi_port #(
       aw_size_q <= '0;
       aw_burst_q <= '0;
       aw_beat_q <= '0;
-      b_valid_q <= 1'b0;
-      b_id_q    <= '0;
-      b_resp_q  <= 2'b00;
+      b_rd      <= '0;
+      b_cnt     <= 3'd0;
     end else begin
       if (aw_valid && aw_ready) begin
         aw_have    <= 1'b1;
@@ -359,24 +378,23 @@ module sxrv_soc_axi_port #(
         aw_burst_q <= aw_burst;
         aw_beat_q  <= 8'd0;
       end
+      if (b_push) begin
+        b_id_q[(int'(b_rd) + int'(b_cnt)) % B_SLOTS]   <= aw_id_q;
+        b_resp_q[(int'(b_rd) + int'(b_cnt)) % B_SLOTS] <=
+          (in_range(aw_addr_q) &&
+           ((aw_len_q == 8'd0) ? 1'b1 : (aw_burst_q == 2'b01))) ? 2'b00 : 2'b10;
+      end
+      if (b_valid && b_ready) b_rd <= BIDX_W'((int'(b_rd) + 1) % B_SLOTS);
+      b_cnt <= 3'(int'(b_cnt) + int'(b_push) - int'(b_valid && b_ready));
       if (wr_fire_o) begin
         // One array write per beat. The address advances by the transfer size, not by the bus
         // width: a narrow beat would otherwise walk off its own element.
         aw_addr_q <= aw_addr_q + (ADDR_W'(1) << aw_size_q);
         aw_beat_q <= aw_beat_q + 8'd1;
-        if (aw_beat_q == aw_len_q) begin
-          aw_have   <= 1'b0;
-          b_valid_q <= 1'b1;
-          b_id_q    <= aw_id_q;
-          // A single beat may be FIXED or INCR (the core's write path uses either); a burst
-          // must be INCR, because FIXED would mean writing the same address len+1 times and
-          // nothing here does that on purpose.
-          b_resp_q  <= (in_range(aw_addr_q) &&
-                        ((aw_len_q == 8'd0) ? 1'b1 : (aw_burst_q == 2'b01))) ? 2'b00 : 2'b10;
-        end
-      end
-      if (b_valid_q && b_ready) begin
-        b_valid_q <= 1'b0;
+        // A single beat may be FIXED or INCR (the core's write path uses either); a burst must be
+        // INCR, because FIXED would mean writing the same address len+1 times and nothing here
+        // does that on purpose. The response itself is pushed above, from `b_push`.
+        if (aw_beat_q == aw_len_q) aw_have <= 1'b0;
       end
     end
   end
@@ -429,6 +447,9 @@ module sxrv_soc_mem #(
     // Cycles from an accepted AR to its first beat, and the read depth, on both ports.
     input  logic [15:0]            lat_i,
     input  logic [4:0]             osd_i,
+    // Write responses each port may hold. 1 is the original single-register model; see the port
+    // module for why the depth is a knob and not a constant.
+    input  logic [3:0]             bslots_i,
     // ------------------------------------------------------------------ port 0: scalar core
     input  logic [P0_ID_W-1:0]     p0_ar_id,
     input  logic [ADDR_W-1:0]      p0_ar_addr,
@@ -537,7 +558,7 @@ module sxrv_soc_mem #(
       .DATA_W(P0_DATA_W), .ID_W(P0_ID_W), .ADDR_W(ADDR_W),
       .BASE(BASE), .WORDS(WORDS), .PORT(0), .RD_SLOTS(P0_RD_SLOTS)
   ) i_port0 (
-      .clk_i(clk_i), .rst_ni(rst_ni), .lat_i(lat_i), .osd_i(osd_i),
+      .clk_i(clk_i), .rst_ni(rst_ni), .lat_i(lat_i), .osd_i(osd_i), .bslots_i(bslots_i),
       .ar_id(p0_ar_id), .ar_addr(p0_ar_addr), .ar_len(p0_ar_len), .ar_size(p0_ar_size),
       .ar_burst(p0_ar_burst), .ar_valid(p0_ar_valid), .ar_ready(p0_ar_ready),
       .r_id(p0_r_id), .r_data(p0_r_data), .r_resp(p0_r_resp), .r_last(p0_r_last),
@@ -556,7 +577,7 @@ module sxrv_soc_mem #(
       .DATA_W(P1_DATA_W), .ID_W(P1_ID_W), .ADDR_W(ADDR_W),
       .BASE(BASE), .WORDS(WORDS), .PORT(1), .RD_SLOTS(P1_RD_SLOTS)
   ) i_port1 (
-      .clk_i(clk_i), .rst_ni(rst_ni), .lat_i(lat_i), .osd_i(osd_i),
+      .clk_i(clk_i), .rst_ni(rst_ni), .lat_i(lat_i), .osd_i(osd_i), .bslots_i(bslots_i),
       .ar_id(p1_ar_id), .ar_addr(p1_ar_addr), .ar_len(p1_ar_len), .ar_size(p1_ar_size),
       .ar_burst(p1_ar_burst), .ar_valid(p1_ar_valid), .ar_ready(p1_ar_ready),
       .r_id(p1_r_id), .r_data(p1_r_data), .r_resp(p1_r_resp), .r_last(p1_r_last),

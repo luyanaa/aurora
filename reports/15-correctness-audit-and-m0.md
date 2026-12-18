@@ -6394,6 +6394,12 @@ cycles of AW and B for four lane runs - plus 6 of setup. Nothing here is bandwid
 and `starve` are zero at every length, and the drain is 1 cycle per store because the write buffer is
 deep enough.
 
+**Correction (15.79.2-15.79.3).** The attribution below is superseded: the model's write channel gated
+a new address on its single response register and could not accept one until the previous burst's last
+beat had reached the array, so 3 of these 15 cycles were the testbench's and 4 more are the same
+coupling seen from the other side. Measured, a store is 44 with a buffered responder, and the core is
+readier than the slave throughout.
+
 What would take the 15 cycles out is overlapping one store's AW and B with the next store's beats, which
 needs a second store context. §15.67 refused exactly that on a measurement of 0.2-0.3% of a 1K kernel,
 and this section puts the right number on it: **the overhead is 15 x 256 = 3 840 cycles, 7.5% of a 64K
@@ -6456,3 +6462,103 @@ this report already has, and neither is true of the benchmark set as it stands.
 
 `make soc-len-short` reproduces the short-strip point; the image is built by `make soc-prog-len` from
 the same source as the four length points.
+
+### 15.79 The store's overhead is the memory's, not the core's: a cycle-level timeline
+
+§15.78.1 priced a store's non-payload cycles at 15 and named "AW/B pipelined against the write buffer" as
+the module that would remove them. Two things were missing to decide that: in what *order* the 47 cycles
+fall, and how much of the order the memory model imposes rather than the core. Both are now measured, and
+the answer changes the conclusion: **the store has no recoverable cycle inside the core.**
+
+The testbench grew two instruments, neither of which changes behaviour. `+sttrace` records, per cycle, which
+of the seven store buckets the operation is in and prints the sequence for the first four stores, so the
+residual "6 quiet cycles" becomes a visible position in a sequence. `+bslots=` sets how many write responses
+`sxrv_soc_mem`'s port may hold: one is the single response register every earlier number was measured
+against, and it gated the whole write channel - a new address could not be accepted while a response was
+outstanding. Default 1, so `+bslots` absent reproduces the old model exactly, the same convention
+§15.75.6 used for `+osd`.
+
+#### 15.79.1 The timeline: 32 beats, four addresses, four waits
+
+One 256-element store, 1K kernel, `+osd=4`, first four stores identical:
+
+```
++bslots=1  T = 47   .dAbbbbbbbb.RAbbbbbbbb.RAbbbbbbbb.RAbbbbbbbb.R.
++bslots=4  T = 44   .dAbbbbbbbb.Abbbbbbbb.Abbbbbbbb.Abbbbbbbb.R.
+```
+
+`A` is an accepted AW, `b` a write beat, `d` a drain grant, `R` a write response, `.` a cycle in which none of
+those happened; the string is one store, one character per cycle, from the cycle it takes the memory unit to
+the cycle it gives it up. Every character is one cycle of the operation owning the memory unit; the counts are exactly
+the bucket totals (`aw=4, beat=32, drain=1, bres=4 or 1, quiet=6`), which is what makes the picture
+trustworthy rather than illustrative.
+
+Read off the timeline:
+
+| cycles | what | whose |
+| --- | --- | --- |
+| 32 | the payload, 4 bursts of 8 beats | the operation |
+| 4 | one AW per lane burst | the operation - four bursts need four addresses |
+| 1 | the VRF read that fills the first beat | the drain port |
+| 3 | one cycle between each burst's last beat and the next AW, three of the four | **the memory model** |
+| 1 | the write response | protocol |
+| 2 | one set-up cycle before the first address, one after the last response | protocol |
+| 0-3 | extra write responses inside the window | **the memory model's `+bslots=1`** |
+
+The four cycles in bold are the finding. At the last beat of a burst the core is not idle and not waiting for
+anything of its own: this round removed the `W_IDLE` turn that used to sit there (`w_gnt` already knows the
+next lane at that moment, since a lane's `st_aw_done` is set when its own address is accepted), and the
+timeline did not move by one cycle - 1 117 either way. What holds the next address is `aw_ready`, which
+`sxrv_soc_mem` lowers until the *previous* burst's last beat has been written into the array, one cycle after
+it left the bus. A slave that decouples AW from W - which any interconnect with a write buffer does - would
+take that address immediately and the same beats would follow. So the cycle is the model's, and the core was
+already asking in the first cycle the model allowed.
+
+#### 15.79.2 A buffered responder is worth 1.5% of a 64K kernel
+
+With `bslots=1` the four points come back **1 126 / 3 498 / 12 982 / 50 916**, the same numbers §15.76
+published, and a store is 47.00 at every one of them - so the rewritten B path is bit-compatible with the
+single register it replaced when asked to be. With `bslots=4`:
+
+| N | cycles | elements/cycle | store | load |
+| --- | --- | --- | --- | --- |
+| 1 024 | 1 117 | 0.916 | 44.00 | 35.00 |
+| 4 096 | 3 453 | 1.186 | 44.00 | 35.00 |
+| 16 384 | 12 793 | 1.280 | 44.00 | 35.00 |
+| 65 536 | **50 151** | **1.306** | 44.00 | 35.00 |
+
+The fit is **T(N) = 339.5 + 0.76007 N** with residuals of -0.8, +0.3, +0.6, -0.2 cycles, so the corrected
+steady state is **1.316 elements/cycle** (32.9% of four lanes) and the start-up is 340 - the 256-cycle
+I-cache gate of §15.77 plus 84 of prologue and tail. The three cycles a store loses to the single response
+register cost 3 x 256 = 768 cycles at 64K against the 765 measured, which is the whole of the difference.
+
+`+bslots=4` is the canonical write path from here; the defaults stay at 1 so every table before this section
+still means what it said.
+
+#### 15.79.3 What this corrects
+
+§15.78.1 said "15 of them are protocol" and pointed at a core-side module. The decomposition is:
+
+| share | cycles/store | of which addressable | by what |
+| --- | --- | --- | --- |
+| single response register | 3 | yes | the model, done here |
+| slave write-completion lag | 4 | yes | the model decoupling AW from W |
+| four addresses + one drain + three set-up | 8 | no | four bursts need four addresses |
+
+so of the 7.5%-of-64K figure in §15.78.1, **1.5% was the testbench's** and is now gone, **2% is the
+testbench's still** (the AW coupling), and the remaining ~4% is the structure of a 256-element store as four
+lane bursts - which is not a defect and would not be removed by any change to the core. The store's share of
+a 64K kernel is 22.5% against the load's 35.7%, and its overhead over its own payload is 12 cycles in 44.
+
+The `W_IDLE` removal is kept, as §15.74's `vsetvl` change was kept: correct, free, and measured neutral. It
+buys nothing against this model and it is what would let the core use a slave that answers `aw_ready` in the
+cycle the burst's last beat leaves the bus - worth 4 cycles a store, 2% of a 64K kernel, if the model is ever
+given a second address context. That is the open item this section leaves: **`sxrv_soc_mem` has one address
+context and one array write per cycle, and a store measured against it cannot be better than 44.** Every
+store number in this report, including §15.78.1's, is against that slave.
+
+Verified for this section: `make check` **1 115 checks / 0 errors** (the HBLSU's 203 pass at `ST_FIFO` 2, 4 and
+8 with the `W_IDLE` turn removed), `make lint` clean, `make soc-elab` elaborates, and the four length points
+and the 1K MD5-equivalent array checks pass at both `+bslots` settings with `checks=7 errors=0`. The area
+ledger is unchanged in kind - the change removes a state encoding, not logic - and `make area` was re-run to
+confirm it still passes.

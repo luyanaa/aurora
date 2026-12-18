@@ -291,6 +291,7 @@ module tb_sxrv_soc;
   // measured with, which is why those numbers stay reproducible.
   logic [15:0] mem_lat;
   logic [4:0]  mem_osd;
+  logic [3:0]  mem_bslots;
 
   sxrv_soc_mem #(
       .P0_DATA_W(CORE_DW),
@@ -305,6 +306,7 @@ module tb_sxrv_soc;
       .rst_ni(rst_n),
       .lat_i (mem_lat),
       .osd_i (mem_osd),
+      .bslots_i (mem_bslots),
       // port 0: the scalar core's caches
       .p0_ar_id    (core_req.ar.id),
       .p0_ar_addr  (core_req.ar.addr),
@@ -989,6 +991,35 @@ module tb_sxrv_soc;
 
   int unsigned st_phase [STP_N];
   int unsigned st_ops;
+
+  // ---------------------------------------------------------------------------
+  // Per-cycle timeline of a store
+  //
+  // The buckets say how many cycles a store spends in each phase; they cannot say in what
+  // *order*, and the order is what decides whether a phase can be overlapped with another.
+  // One store is recorded per cycle as a three-bit code (`+sttrace` prints the first four),
+  // so that "15 cycles of protocol" becomes a visible sequence rather than a residual.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned STTR_STORES = 4;
+  localparam int unsigned STTR_CYC    = 64;
+  logic [STTR_STORES-1:0][STTR_CYC-1:0][2:0] sttr_code;
+  int unsigned sttr_s, sttr_c;
+  bit          sttrace_en;
+  // Codes are stored one above the bucket index so that zero means "no cycle recorded":
+  // the bucket index alone cannot distinguish an AW cycle from an empty slot, and the
+  // timeline's length is read off the last non-zero slot.
+  function automatic string sttr_letter(input logic [2:0] c);
+    case (c)
+      3'd1: return "A";   // aw accepted
+      3'd2: return "b";   // write beat
+      3'd3: return "d";   // drain grant
+      3'd4: return "R";   // write response
+      3'd5: return "s";   // starve (write channel up, buffer empty)
+      3'd6: return "X";   // wstall (bus refused a beat)
+      3'd7: return ".";   // quiet
+      default: return " "; // nothing recorded
+    endcase
+  endfunction
   int unsigned st_drain_words;
   int unsigned st_sel;
   logic        st_any_drain_gnt;
@@ -1020,8 +1051,20 @@ module tb_sxrv_soc;
       for (int unsigned p = 0; p < STP_N; p++) st_phase[p] <= 0;
       st_ops         <= 0;
       st_drain_words <= 0;
+      sttr_code      <= '0;
+      sttr_s         <= 0;
+      sttr_c         <= 0;
     end else begin
       if (i_vec.i_hblsu.st_active_q) st_phase[st_sel] <= st_phase[st_sel] + 1;
+
+      if (i_vec.i_hblsu.st_active_q) begin
+        if (sttr_s < STTR_STORES && sttr_c < STTR_CYC)
+          sttr_code[sttr_s][sttr_c] <= (st_sel[2:0] + 3'd1);
+        sttr_c <= sttr_c + 1;
+      end else if (sttr_c != 0) begin
+        sttr_s <= sttr_s + 1;
+        sttr_c <= 0;
+      end
       if (i_vec.i_hblsu.accept && (op_class(i_vec.i_hblsu.req_i.op) == CLS_MEM_ST))
         st_ops <= st_ops + 1;
       if (st_any_drain_gnt) st_drain_words <= st_drain_words + 1;
@@ -1574,13 +1617,17 @@ module tb_sxrv_soc;
     void'($value$plusargs("n=%d", SN_ELEM));
     mem_lat = 16'd0;
     mem_osd = 5'd1;
+    mem_bslots = 4'd1;
     void'($value$plusargs("lat=%d", mem_lat));
     void'($value$plusargs("osd=%d", mem_osd));
+    void'($value$plusargs("bslots=%d", mem_bslots));
     if (mem_osd == 5'd0) mem_osd = 5'd1;
-    if (mem_lat != 16'd0 || mem_osd != 5'd1)
-      $display("memory model: latency=%0d cycles, read depth=%0d per port", mem_lat, mem_osd);
+    if (mem_lat != 16'd0 || mem_osd != 5'd1 || mem_bslots != 4'd1)
+      $display("memory model: latency=%0d cycles, read depth=%0d, write responses=%0d per port",
+               mem_lat, mem_osd, mem_bslots);
     disptrace_en = $test$plusargs("disptrace");
     ld_trace_en = $test$plusargs("ldtrace");
+    sttrace_en  = $test$plusargs("sttrace");
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&
         (kernel_name != "pipe") && (kernel_name != "len")) begin
       errors++;
@@ -1850,6 +1897,19 @@ module tb_sxrv_soc;
              st_ops, st_occ_cyc, st_drain_words,
              (st_ops != 0) ? st_occ_cyc / st_ops : 0,
              (st_ops != 0) ? ((st_occ_cyc * 100) / st_ops) % 100 : 0);
+    if (sttrace_en) begin
+      for (int unsigned k = 0; k < STTR_STORES; k++) begin
+        automatic string line = "";
+        automatic int unsigned len = 0;
+        for (int unsigned c = 0; c < STTR_CYC; c++) begin
+          if (c >= STTR_CYC) break;
+          line = {line, sttr_letter(sttr_code[k][c])};
+        end
+        for (int unsigned c = 0; c < STTR_CYC; c++)
+          if (|sttr_code[k][c]) len = c + 1;
+        $display("sttrace %0d (%0d cycles): %s", k, len, line);
+      end
+    end
     $display("store: aw=%0d beat=%0d drain=%0d bres=%0d starve=%0d wstall=%0d quiet=%0d",
              st_phase[STP_AW], st_phase[STP_WBEAT], st_phase[STP_DRAIN], st_phase[STP_BRES],
              st_phase[STP_STARVE], st_phase[STP_WSTALL], st_phase[STP_QUIET]);

@@ -1554,8 +1554,23 @@ module sxrv_hblsu #(
         end
         W_DATA: begin
           if (w_fire) begin
-            if (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) w_state <= W_IDLE;
-            else w_beat <= w_beat + BEAT_W'(1);
+            if (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) begin
+              // Straight into the next address phase rather than through W_IDLE: the arbiter's
+              // answer for the next lane is available here already, because w_gnt looks at
+              // st_aw_done and op_beats and this lane's st_aw_done was set when its own address was
+              // accepted. reports/15 section 15.79 measured it as neutral against the memory model
+              // in use - what stalls the next address there is the slave's free context, not this
+              // state - and keeps it because it costs a state that was already redundant and
+              // because it leaves the core asking in the first cycle the slave is free.
+              if (w_gnt_any) begin
+                w_lane  <= w_gnt;
+                w_state <= W_AW;
+              end else begin
+                w_state <= W_IDLE;
+              end
+            end else begin
+              w_beat <= w_beat + BEAT_W'(1);
+            end
           end
         end
         default: w_state <= W_IDLE;
