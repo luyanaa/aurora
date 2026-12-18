@@ -63,7 +63,8 @@ SOC_DEFS   ?=
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
-        soc-prog-pipe soc-prog-len soc-len soc-len-short soc-stale-check soc-diff soc-diff-stream \
+        soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-len soc-len soc-len-short \
+        soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
@@ -396,6 +397,16 @@ soc-dual: soc-target soc-stale-check
 # measurement the two-port dispatch exists for (reports/15 section 15.55).
 soc-pipe: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_pipe.hex +kernel=pipe
+
+# The same image with its four strips repeated, so seven store-completion intervals instead of three
+# (reports/15 section 15.91). The second pass reuses the addresses and therefore re-writes data the
+# first pass may still be draining; the values are identical, so the array check is unchanged and the
+# run measures a cadence instead of a pass boundary.
+soc-prog-pipe8:
+	@SRC_NAME=soc_pipe SOC_CFLAGS="-DREPEAT2" ./scripts/build_soc_prog.sh soc_pipe8
+
+soc-pipe8: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_pipe8.hex +kernel=pipe +osd=4
 
 # The first kernel that uses both memory units (reports/15 section 15.87): C[i] = A[idx[i]] + B[i], with
 # the offsets loaded unit-stride and the gather indexed, so the HBLSU and the HOLSU are both asked for

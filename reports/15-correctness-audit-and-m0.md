@@ -7386,7 +7386,9 @@ almost exactly the beat ratio (320/64 = 5x beats against 2.3x cycles) - the gath
 hidden by the fact that its 8x over-fetch is spread over a longer strip, which is why it looks *more*
 efficient against its own floor while being much slower in absolute terms.
 
-**`pipe`'s cadence is not settled in four strips, and this section does not claim it.** Its intervals are 119,
+**`pipe`'s cadence is not settled in four strips, and this section does not claim it.** *(Settled by §15.91: an
+eight-strip image gives seven intervals and a slope of 119.75 cycles a strip, i.e. 2.14 elements per cycle -
+the lower of the two readings below, and the 3.03 one is retracted as a pass-boundary artefact.)* Its intervals are 119,
 119 and 50 cycles; the program is fully unrolled (`soc_pipe.S` has no loop and no `-DNSTRIP`), so four strips
 is all there is and the pipeline is still filling at the end of the run. Read as pairs the rate is 512
 elements per 169 cycles (3.03 elements/cycle, 76% of the floor); read as the mean of the two equal intervals
@@ -7571,3 +7573,61 @@ evidence, does not need it. Removing it would delete the gather's 2 067 cycles f
 left in place on purpose: the differential (`soc-diff-gather`) compares the retired stream against Spike, and
 a barrier at the end of a program is worth having in that stream. The cost is now printed separately on every
 run, so no future section can count it as vector time by accident.
+
+### 15.91 `pipe`'s cadence is 119.75 cycles a strip: 2.14 elements/cycle, and the 3.03 reading was a boundary
+
+§15.89.2 left `pipe` between 2.15 and 3.03 elements per cycle because four unrolled strips give three
+store-completion intervals and the last of them has nothing behind it: 119, 119, 50 cycles. Read as the mean of
+the two equal intervals that is 2.15; read as "512 elements per 169 cycles", pairing the last strip with a
+steady one, it is 3.03. The image that settles it is the same program with its four strips repeated - seven
+intervals instead of three - and it settles the lower number.
+
+#### 15.91.1 The image, and why repeating is legitimate
+
+`soc_pipe.S` is hand-unrolled with one base register per strip per array (`s0`-`s11`), so eight *distinct*
+strips would need 24 scalar registers. The second pass (`-DREPEAT2`, `make soc-prog-pipe8`) reuses the same
+twelve base registers and therefore the same addresses: it computes the same 1 024 elements a second time and
+writes them over the first pass's results. That keeps the arrays, the fill and the array comparison unchanged,
+so the existing `pipe` kernel branch in the testbench checks the whole image with no new code - and it adds a
+write-after-write against data the first pass may still be draining, which is now covered: 7 checks, 0 errors.
+
+The vector registers are new (`v13`-`v24`), the `vsetvli` is not repeated, and there is no scalar instruction
+inside the second pass's body. The run is `make soc-pipe8` (`+osd=4`).
+
+#### 15.91.2 The intervals
+
+| image | store-completion intervals (cycles) | run cycles | flush |
+| --- | --- | --- | --- |
+| 4 strips | 119, 119, 50 | 992 | 19 |
+| 8 strips | 119, 119, 50, **191**, 119, 119, 50 | 1 471 | 19 |
+
+The pattern is periodic and it says what the 50 was: a strip whose *successor's loads are already in flight*
+completes its store 119 cycles after the previous store, and the **last strip of a pass**, which has no
+successor scheduled, completes in 50. So the two numbers are not two candidate rates; they are the chained
+strip and the unchained one. The 191 is the pass boundary - the second pass's first store has to wait for its
+two loads to be issued and its add to run, with the 12 scalar `li` instructions of the pipelining preamble
+still in the stream.
+
+#### 15.91.3 The fit, and what it retracts
+
+Two points on the same image, `+osd=4`, 256 elements per strip:
+
+```
+T(4 strips) =   992
+T(8 strips) = 1 471   ->  slope 119.75 cycles/strip, intercept 513 cycles
+```
+
+256 / 119.75 = **2.138 elements per cycle**, against a 64-beat read-channel floor of 4.00 per cycle: **53% of
+the floor**, and 169.0 / 119.75 = **1.41x `stream`'s rate**. At the bench's default `+osd=1` the same two
+points are 1 037 and 1 561, slope 131, 1.954 elements per cycle - 8% slower, which is the same order as the
+7% the same change of memory model moves `stream` by (1 204 against 1 117), so the deeper read channel is not
+specifically helping the pipelined kernel.
+
+So §15.89.2's upper reading is retracted: **3.03 was a boundary artefact of averaging the last strip of a
+four-strip pass into the steady state.** The honest figure for `pipe` is 2.14, and the software pipeline is
+worth 1.41x `stream`, not "at least 1.4x and possibly 2x".
+
+The 119.75 is also the first cadence in this report that is *not* dominated by the read channel's beat floor:
+64 of the 119.75 cycles are the successor's two loads on a single-beat-per-cycle channel, and the remaining 56
+are the FMA and the store drain behind it. A strip whose beats were halved would not go twice as fast - which
+is the first evidence in the report that `pipe` at least is moving from bandwidth to execution.

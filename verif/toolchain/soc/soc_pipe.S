@@ -124,6 +124,33 @@ _start:
     vfadd.vv v12, v10, v11
     vse64.v  v12, (s11)
 
+#ifdef REPEAT2
+    # A second pass over the same four strips (report 15 section 15.91). The image's purpose is to
+    # measure a cadence, and four store completions do not settle one: the last strip has nothing to
+    # prefetch and its successor is the epilogue. The second pass repeats the addresses, which keeps
+    # the arrays and the testbench's check unchanged and adds a write-after-write against data the
+    # first pass may still be draining - the result is the same values, so the check still holds.
+    vle64.v  v13, (s0)
+    vle64.v  v14, (s4)
+    vfadd.vv v15, v13, v14
+    vle64.v  v16, (s1)
+    vle64.v  v17, (s5)
+    vse64.v  v15, (s8)
+
+    vfadd.vv v18, v16, v17
+    vle64.v  v19, (s2)
+    vle64.v  v20, (s6)
+    vse64.v  v18, (s9)
+
+    vfadd.vv v21, v19, v20
+    vle64.v  v22, (s3)
+    vle64.v  v23, (s7)
+    vse64.v  v21, (s10)
+
+    vfadd.vv v24, v22, v23
+    vse64.v  v24, (s11)
+#endif
+
     # Done. fence.i flushes the write-back D$ so the testbench's back-door read of the flag sees
     # it; it is an end-of-program barrier in this configuration (DcacheFlushOnFenceI = 1) rather
     # than a delay.
