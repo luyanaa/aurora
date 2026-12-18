@@ -1215,6 +1215,50 @@ module tb_sxrv_soc;
   assign pr_cache_req   = i_core.gen_cache_subsystem.i_cache_subsystem.i_icache.icache_req_valid[0];
   assign pr_cache_ready = i_core.gen_cache_subsystem.i_cache_subsystem.i_icache.icache_req_ready[0];
 
+  // ---------------------------------------------------------------------------
+  // Who owns the first 256 cycles
+  //
+  // Section 15.77 localised the start-up gate to the I-cache's `core_req_ready_o` without saying which
+  // of its inputs holds it. The adapter in front of the cache has one candidate that runs to a fixed
+  // length rather than to an event: at reset CVA6 pulses the I-cache flush and the adapter answers it
+  // with a flush-invalidate-all CMO request, and it refuses fetches (`forward_fetch`) until that request
+  // has been acknowledged. These probes time that flush instead of arguing about it.
+  // ---------------------------------------------------------------------------
+  logic        pr_ffwd_flush;      // fetches are being refused for a flush
+  logic [1:0]  pr_ffsm;            // 0 idle, 1 waiting for the flush response
+  int unsigned pr_ffwd_cyc, pr_ffwd_first, pr_ffwd_last;
+  int unsigned pr_ffsm_cyc, pr_ffsm_first, pr_ffsm_last;
+  int unsigned pr_chflush_cyc;
+
+  assign pr_ffwd_flush = i_core.gen_cache_subsystem.i_cache_subsystem.i_icache
+                           .i_cva6_hpicache_if_adapter.forward_flush;
+  assign pr_ffsm       = i_core.gen_cache_subsystem.i_cache_subsystem.i_icache
+                           .i_cva6_hpicache_if_adapter.flush_fsm_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      pr_ffwd_cyc    <= 0;
+      pr_ffwd_first  <= 0;
+      pr_ffwd_last   <= 0;
+      pr_ffsm_cyc    <= 0;
+      pr_ffsm_first  <= 0;
+      pr_ffsm_last   <= 0;
+      pr_chflush_cyc <= 0;
+    end else begin
+      if (pr_flush) pr_chflush_cyc <= pr_chflush_cyc + 1;
+      if (pr_ffwd_flush) begin
+        pr_ffwd_cyc <= pr_ffwd_cyc + 1;
+        if (pr_ffwd_first == 0) pr_ffwd_first <= cycles;
+        pr_ffwd_last <= cycles;
+      end
+      if (pr_ffsm != 2'd0) begin
+        pr_ffsm_cyc <= pr_ffsm_cyc + 1;
+        if (pr_ffsm_first == 0) pr_ffsm_first <= cycles;
+        pr_ffsm_last <= cycles;
+      end
+    end
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       pr_flush_cyc <= 0;
@@ -1867,6 +1911,8 @@ module tb_sxrv_soc;
              pr_areq_pipe_first, pr_areq_pipe_cyc, pr_arsp_pipe_first, pr_stuck_cyc);
     $display("fetch: icache req_ready first at %0d, %0d cycles with a request and no ready",
              pr_cache_ready_first, pr_cache_busy_cyc);
+    $display("fetch: CVA6 icache_flush high %0d cycle(s); adapter flush_fsm busy %0d; flush-refused %0d [%0d..%0d]",
+             pr_chflush_cyc, pr_ffsm_cyc, pr_ffwd_cyc, pr_ffwd_first, pr_ffwd_last);
     // Where the cycles went. Latency is per completed operation of that class, and "blocked" is the
     // number of cycles in which a ready operation of that class was presented to a unit that could
     // not take it - the number that says whether a unit is the critical resource or merely busy.

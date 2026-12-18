@@ -6835,3 +6835,72 @@ was right in mechanism and 1 cycle optimistic: one of the four is the response, 
 before, so every table measured before this section still means what it said; and the model's own comment
 carries the race, the priority rule and the assertion, because the next person to touch it will be tempted to
 write the version that hangs.
+
+### 15.84 The 256-cycle start-up is a stage-1 hazard inside the I-cache, not a cache scan
+
+§15.77 localised the 256 cycles to the I-cache refusing the front end's first request, and deliberately stopped
+at the block boundary: "which of the cache's init sequences spends the 256 is not identified". This section
+identifies it, and the answer is neither of the two candidates that section guessed at.
+
+#### 15.84.1 The flush hypothesis is refuted by measurement
+
+The I-cache sits behind an adapter (`cva6_hpicache_if_adapter`) that turns a CVA6 flush into a
+`HPDCACHE_REQ_CMO_FLUSH_INVAL_ALL` request and **refuses fetches while that request is outstanding**
+(`forward_fetch = vreq & !forward_flush`). That is a fixed-length, event-driven blocker, and it was the obvious
+suspect. It is not the one. Three new probes in the SoC testbench time it:
+
+```
+fetch: CVA6 icache_flush high 1 cycle(s); adapter flush_fsm busy 14; flush-refused 1 [952..952]
+fetch: icache req_ready first at 256, 279 cycles with a request and no ready
+```
+
+* CVA6's `icache_flush` is a **single cycle**, inside reset, so the adapter never sees it leave `FLUSH_IDLE`;
+* the adapter's flush FSM is busy for 14 cycles in the whole run, and they are at **cycle 952** - a `fence.i`
+  in the program, not the start-up;
+* exactly **one** cycle in the whole kernel has a fetch refused by a flush, again at 952.
+
+So no flush runs during the first 256 cycles, and the fetch is refused by something else.
+
+#### 15.84.2 All the admission terms are zero; `nop` is the one that blocks
+
+`core_req_ready_o` in `hpdcache_ctrl_pe` is the conjunction
+
+```systemverilog
+core_req_ready_o = core_req_valid_i & ~scrub_req_valid_i & ~rtab_req_valid_i & ~refill_req_valid_i
+                 & ~rtab_full_i & ~cmo_busy_i & ~uc_busy_i & ~err_busy_i & ~rtab_fence_i & ~nop;
+```
+
+and the terms are portless nets that no hierarchical probe can reach. The measurement was therefore taken from
+inside: a `$display` in that always block, in the **build copy** of `hpdcache_ctrl_pe.sv` (a build artefact -
+`make overlay` regenerates it - not a source edit), printing every term once per refused cycle. Result:
+
+```
+pe scrub=0 rtabv=0 refill=0 rtabfull=0 cmo=0 uc=0 err=0 fence=0 nop=1      (x12, one per refused cycle)
+pe st1nop=1 st2nop=0 dirupdt=0 flushalloc=0 mshralloc=0 refill=0 nop=1
+```
+
+Every admission term is zero. The blocker is `nop`, and inside it the **stage-1** half: `nop = st1_nop | st2_nop`
+with `st2_nop = 0` and no stage-2 work at all (no directory update, no flush allocation, no MSHR allocation, no
+refill). `st1_nop` is only ever set while a *stage-1 request is being handled* - an RTAB allocation, an RTAB
+conflict, or a CMO/fence decode - so at reset, with no refill, no scrub, no RTAB entry and no core request
+accepted, the cache's stage 1 is nevertheless "busy" and sets the hazard bit every cycle. That is a livelock in
+an upstream module, not an initialisation scan: nothing is being cleared, and the directory update path that
+would do such a thing is idle throughout (`dirupdt=0`).
+
+**So the number Aurora should be judged against is 87 cycles, not 343.** Of the fitted 343-cycle start-up, 256
+is CVA6's I-cache refusing a fetch for a reason that is not a scan and not a flush, and the rest - fetch at 4.7
+cycles per request, the `vsetvli`, the first vector issue - is Aurora's own.
+
+Two things this section does **not** do, and why. It does not name the `st1_nop` sub-branch: the branches that
+can set it all require `st1_req_valid_i`, which is the next probe (one `$display`, one 8-minute build) and
+which this round did not spend. And it does not propose a fix in CVA6: the cache is a pinned submodule, the
+overlay patches are the only sanctioned edits, and a change to `hpdcache_ctrl_pe`'s stage-1 rule is a change to
+a module whose upstream maintainers own the protocol. The useful outcome here is negative and exact: the
+start-up cost is not Aurora's, it is not a scan, and it is not the flush that section 15.77's follower would
+have patched.
+
+One operational note worth recording: instrumenting a build-tree file with `git show HEAD:path > path` for a
+*submodule* path emptied the file instead (the path does not exist in the superproject's HEAD). It was
+recovered from the submodule's own `.git` inside the build tree, and the tree is regenerable, so nothing was
+lost - but the safe form is to edit with a script and never to redirect into a source file whose content you
+have not just read.
