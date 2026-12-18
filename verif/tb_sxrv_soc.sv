@@ -221,7 +221,13 @@ module tb_sxrv_soc;
   logic [1:0]            vec_rresp, vec_bresp;
   logic                  vec_rlast;
 
+  // The gather's depth, from the command line so one binary per depth and no source edit: the unit's
+  // own parameter defaults to 4, which is what the shipped design uses (reports/15 section 15.88).
+`ifndef SXRV_HOLSU_OUT
+  `define SXRV_HOLSU_OUT 4
+`endif
   sxrv_backend #(
+      .HOLSU_OUTSTANDING(`SXRV_HOLSU_OUT),
       .N_LANES   (LANES),
       .REGS      (sxrv_pkg::VRF_REGS),
       .ELEMS     (sxrv_pkg::VL_ELEMS / LANES),
@@ -1892,7 +1898,8 @@ module tb_sxrv_soc;
       end
       // "lost" is the reads a per-granule bitmap would have allowed and the frontier refused; it can
       // only be non-zero above a hole, i.e. behind a masked fill or a tail copy.
-      $display("chain: frontier_refused=%0d of which_already_written=%0d", refused, lost);
+      $display("chain: frontier_refused=%0d of which_already_written=%0d holsu_out=%0d", refused,
+               lost, `SXRV_HOLSU_OUT);
     end
     if ((kernel_name == "stream") || (kernel_name == "len"))
       $display("len: n=%0d cycles=%0d elements_per_cycle=%0d.%03d", SN_ELEM, cycles,

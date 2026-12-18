@@ -43,6 +43,10 @@ module sxrv_backend #(
     parameter int unsigned ELEMS      = sxrv_pkg::VL_ELEMS / N_LANES,
     parameter int unsigned AXI_DATA_W = 512,
     parameter int unsigned AXI_ID_W   = 4,
+    // Outstanding gathered elements per lane. A parameter of the unit already; exposed here because
+    // the only way to price the depth is to build the same kernel at several of them (reports/15
+    // section 15.88). LANES*HOLSU_OUTSTANDING is the unit's whole credit pool.
+    parameter int unsigned HOLSU_OUTSTANDING = 4,
     parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
     parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU
 ) (
@@ -458,6 +462,7 @@ module sxrv_backend #(
       .AXI_DATA_W (AXI_DATA_W),
       .AXI_ID_W   (AXI_ID_W),
       .ELEM_BITS  (EBITS),
+      .OUTSTANDING(HOLSU_OUTSTANDING),
       .BYPASS     (1'b1)
   ) i_holsu (
       .clk_i         (clk_i),

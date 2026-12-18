@@ -7192,6 +7192,10 @@ port. `make soc-gather` and `make soc-diff-gather` run both.
 
 #### 15.87.2 What it costs, and where
 
+All numbers in this section are the testbench's default memory model (`+osd=1`, i.e. the memory accepts
+one read at a time). §15.88 corrects them to the canonical `+osd=4` in a table of its own and explains why
+the difference matters; the ratio and every conclusion here are unchanged.
+
 |  | `stream` | `gather` |
 | --- | --- | --- |
 | elements | 1 024 | 1 024 |
@@ -7243,3 +7247,92 @@ Two things this section does not do. It does not build the arbiter, for the reas
 sweep the HOLSU's outstanding credits on this kernel - §15.75's latency sweep measured the HBLSU's, and the
 HOLSU has four credits per lane - which is the experiment that would separate "latency-exposed" into
 "credits" and "one burst at a time" and is the natural next measurement.
+
+### 15.88 The gather's depth is at its knee, and the memory model was hiding it
+
+§15.87 ended with the experiment it could not do: sweep the HOLSU's outstanding-gather depth on the
+gather kernel, to separate "latency-exposed" into "not enough credits" and "one transaction at a time". This
+section runs it, and the first thing it found is that a parameter can be swept against a system that cannot
+respond to it.
+
+#### 15.88.1 The sweep, and the sweep that measured nothing
+
+`sxrv_holsu` already had `OUTSTANDING` (four elements per lane, i.e. a sixteen-element credit pool at four
+lanes). It is now a parameter of `sxrv_backend` as well, so the SoC can be rebuilt at another depth without
+editing anything:
+
+```
+make soc-build SOC_DEFS='-DSXRV_HOLSU_OUT=8'
+```
+
+Six builds - 1, 2, 4, 8, 16, 32 - and the gather kernel's cycle count was **identical in all six, to the
+cycle, at every memory latency**:
+
+| latency | depth 1 | 2 | 4 | 8 | 16 | 32 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | 4 629 | 4 629 | 4 629 | 4 629 | 4 629 | 4 629 |
+| 28 | 32 866 | 32 866 | 32 866 | 32 866 | 32 866 | 32 866 |
+| 110 | 120 196 | 120 196 | 120 196 | 120 196 | 120 196 | 120 196 |
+
+A 32x change in the credit pool with no effect on anything is not a result about the unit; it is a result
+about the bench. The testbench's memory model has a *read depth* (`+osd=`, default **1**), so at the default
+it accepts one read transaction at a time and the unit cannot have a second element in flight whatever its
+credits say. Every number in §15.87 and in this section's first table was taken at that default; §15.76's
+length sweep and §15.83's store work passed `+osd=4` explicitly, which is why their numbers are lower for
+the same program. §15.80's `PipeRegs` was the same mistake in a different shape: a parameter that looks
+swept and is inert because something else in the path is the limit.
+
+#### 15.88.2 The same sweep with a memory that can hold more than one read
+
+`+osd=8` gives the model eight read contexts, and now the depth does something:
+
+| `+lat=110`, 1 024 gathered elements | depth 1 | 2 | 4 | 8 | 16 | 32 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `+osd=4` | 31 422 | - | 31 422 | 31 422 | 31 422 | 31 422 |
+| `+osd=8` | **31 422** | - | **17 102** | 17 102 | 17 102 | 17 102 |
+| `+osd=16` | **31 422** | **17 102** | 17 102 | 17 102 | - | - |
+
+Three readings, and the third is the one worth keeping:
+
+* with the model four deep, nothing helps - the *model* is the four-deep thing, and the unit's sixteen
+  credits are irrelevant to it;
+* with the model eight deep, **depth 1 costs 1.84x depth 4** (31 422 against 17 102) and depth 2 already
+  reaches the floor;
+* **the knee is at two, and the shipped four is past it.** Depth 8, 16 and 32 buy nothing over 4 in any
+  configuration measured here.
+
+So the shipped depth is not under-provisioned, and the review's H1 item ("32-128 credits per lane to hide
+memory latency") is answered: at 110 cycles of latency and four elements per lane, the unit is already at
+the knee, because sixteen elements in flight is more than enough to cover 110 cycles when one address per
+cycle is the real service rate. What would move the floor is not depth but *addresses per cycle* - one AR
+channel, 1 024 gathered elements, one beat each.
+
+At `+lat=0` the depth is irrelevant at any model depth (3 846 cycles for every value at `+osd=4` and 8),
+which is the same statement from the other side: a zero-latency gather is bound by the address channel, not
+by credits.
+
+#### 15.88.3 The correction to §15.87's numbers
+
+Same two programs, canonical memory model (`+osd=4`, the one §15.76's length sweep and §15.83's store work
+used), `+lat=0`:
+
+| | `stream` | `gather` | ratio |
+| --- | --- | --- | --- |
+| `+osd=1` (the default, §15.87's table) | 1 204 | 4 629 | 3.84x |
+| `+osd=4` (canonical) | **1 117** | **3 846** | **3.44x** |
+| `+osd=8` | 1 117 | 3 846 | 3.44x |
+
+The ratio moves from 3.84 to 3.44 and no conclusion moves: the gather still spends 1 024 of its 1 280 read
+beats on 8 KiB of data, still costs 8x over-fetch, and the exclusion is still bounded at 5.5%. What the
+table does say is that **every quoted kernel number in this report now has to carry its memory
+configuration**, and the testbench already prints that line whenever it is not the default - so a number
+quoted without one was taken at `+osd=1`, `+lat=0`, `+bslots=1`.
+
+#### 15.88.4 What this leaves for the gather
+
+The depth is at its knee, the transaction shape is the 8x, and the address channel is the service rate. In
+that order, the levers the measurements now support are: fewer transactions for the same data (a narrower
+bus for scattered access, or an index pattern with locality and a coalescer to exploit it - neither of
+which this index pattern rewards), more addresses per cycle (the review's H3, more than one AR channel), and
+only then depth. That is a different order from the one the review proposed, and it comes from a table
+rather than from an argument.
