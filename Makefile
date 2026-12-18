@@ -59,7 +59,7 @@ SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
-        soc-prog-pipe soc-prog-len soc-len soc-stale-check \
+        soc-prog-pipe soc-prog-len soc-len soc-len-short soc-stale-check \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -394,6 +394,14 @@ soc-prog-len:
 	@SRC_NAME=soc_len SOC_CFLAGS="$(LEN_CFLAGS_4K)" ./scripts/build_soc_prog.sh soc_len4k
 	@SRC_NAME=soc_len SOC_CFLAGS="$(LEN_CFLAGS_16K)" ./scripts/build_soc_prog.sh soc_len16k
 	@SRC_NAME=soc_len SOC_CFLAGS="$(LEN_CFLAGS_64K)" ./scripts/build_soc_prog.sh soc_len64k
+	@SRC_NAME=soc_len SOC_CFLAGS="-DVL=64 -DNSTRIP=16" ./scripts/build_soc_prog.sh soc_len_vl64
+
+# The short-strip point of section 15.78: the same 1024 elements in sixteen strips of 64 instead of
+# four of 256, which is the only length at which the element-to-lane mapping matters (2 260 cycles
+# against 1 126, three lanes dark).
+soc-len-short: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_len_vl64.hex +kernel=len +n=1024 +osd=4 \
+	  +abase=0x80002000 +bbase=0x80004000 +cbase=0x80006000
 
 # The four points, at the canonical memory model (zero latency, four-deep read path). Each run
 # prints `len: n=... cycles=... elements_per_cycle=...`; the fixed cost and the rate come from

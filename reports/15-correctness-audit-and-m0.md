@@ -6358,3 +6358,101 @@ fetch: icache req_ready first at 256, 279 cycles with a request and no ready
 The last number is larger than 256 because the I-cache serves one fetch at a time and refuses the next
 while a miss is in flight - that is its normal backpressure, and §15.72.2 measured what it costs (4.7
 cycles per fetch request).
+
+### 15.78 The store drain, and the interleaving question re-measured before writing any RTL
+
+Two items from the review remain open and are both cheap to close with the machine as it now stands: the
+store's 188 cycles against 128 beats, and whether the element-to-lane mapping should be parameterised.
+The second turns out to depend on the first being understood, and the answer to it changes the plan.
+
+#### 15.78.1 A store is 47.00 cycles at every length; 15 of them are protocol
+
+The 188 cycles for 128 beats in the 1K kernel is exactly `47.00` per store, and the same number comes
+back at every length - 188/4, 752/16, 3 008/64, 12 032/256 - so it is a per-operation cost, not a per-kernel
+one, and it does not amortise:
+
+| part | cycles per store | what it is |
+| --- | --- | --- |
+| beats | 32.00 | the payload: 256 elements at 8 per 512-bit beat |
+| AW | 4.00 | one address handshake per lane burst |
+| B | 4.00 | one write response per lane burst |
+| drain | 1.00 | VRF read grants to feed the write buffer |
+| quiet | 6.00 | 1 cycle of commit-grant hold (`store_hold` = 1 per store) and 5 of setup/teardown |
+| **total** | **47.00** | 68% bus utilisation inside a store |
+
+The load, for the same payload, is **35.00** (1 head + 32 beats + 1 fill + 1 quiet): one address per
+lane and no response to wait for.
+
+The payload is the only part that moves. At a 64-element strip - 8 beats, all in lane 0 - a store is
+**14.00** cycles and a load **11.00**, so the fixed part is 15 cycles of protocol and setup whatever the
+store carries: 32% of a full store, 43% of an eight-beat one. That is the sense in which the overhead
+does not amortise - neither in kernel length (same 47.00 at 1K and at 64K) nor in strip length (it is a
+larger fraction the shorter the store).
+
+For the same payload a store costs 1.34x a load, and the whole difference is per-burst protocol - 8
+cycles of AW and B for four lane runs - plus 6 of setup. Nothing here is bandwidth: `wstall`
+and `starve` are zero at every length, and the drain is 1 cycle per store because the write buffer is
+deep enough.
+
+What would take the 15 cycles out is overlapping one store's AW and B with the next store's beats, which
+needs a second store context. §15.67 refused exactly that on a measurement of 0.2-0.3% of a 1K kernel,
+and this section puts the right number on it: **the overhead is 15 x 256 = 3 840 cycles, 7.5% of a 64K
+kernel**, and the part that a second context recovers without touching the protocol (the commit-grant
+hold) is 1 per store, 0.5%. So the refusal stands for the reason it was made - the wait for a grant is
+negligible - but the *protocol* overhead it did not price is 7.5%, and that is a different module
+(AW/B pipelining against the write buffer) from the one that was refused.
+
+#### 15.78.2 The chaining motive for interleaving is gone; the short-vector motive is real and small
+
+Two measurements decide it.
+
+**Lane arrival skew was the memory model, not the mapping.** §15.70 measured a stair-step of 36 cycles
+per lane (8 / 44 / 80 / 116 of `front`) and attributed it to block-interleaved fill. At the four-deep
+read path of §15.75 it is **8 / 12 / 16 / 20**: the step is 4 cycles, which is exactly the beat rotation
+the arbiter imposes when four lanes' bursts are served round-robin. Element- or beat-granular
+interleaving does not change that rotation - each lane still waits its turn for its first beat - so the
+motive the earlier sections gave for re-interleaving, "the consumer waits longer the higher its lane
+index", was 82% the single-read model and the remaining 18% is not addressable by the mapping.
+
+**What interleaving does buy is lane utilisation at short vl**, and that is dramatic where it applies:
+
+| kernel | cycles | elements/cycle | lanes busy |
+| --- | --- | --- | --- |
+| 1 024 elements, 4 strips of 256 (VLMAX) | 1 126 | 0.909 | all four, 256 each |
+| 1 024 elements, 16 strips of 64 | **2 260** | **0.453** | **lane 0 only** |
+
+Same elements, same instructions, half the throughput and three lanes dark, because with
+`ELEMS_PER_LANE = 64` a strip of 64 elements lives entirely in lane 0. That is the cost the review was
+pointing at, and it is 2.0x.
+
+**What it would cost to fix.** With granularity `G` elements per run, a lane's elements are
+`e / (G * LANES) * G + e % G` and its memory runs are `G` elements strided by `G * LANES`:
+
+| G | address bursts per 256-element VTCM load | beats per burst | lane utilisation at vl = 64 |
+| --- | --- | --- | --- |
+| 64 (block, today) | 4 | 8 | 1 of 4 lanes |
+| 32 | 8 | 4 | 2 of 4 |
+| 8 (beat) | 32 | 1 | 4 of 4 |
+| 4 | 64 | 1 | 4 of 4 |
+| 1 | 256 | 1 | 4 of 4 |
+
+So the granularity knob trades lane utilisation against address round trips, and the trade is only
+attractive when the load is not the limit. At the 110-cycle latency of §15.75, `G = 8` turns a
+256-element load's four 8-beat bursts into thirty-two 1-beat bursts - eight rounds of four instead of
+one - which is 8 x 110 = 880 cycles of latency for a strip whose whole vector work is 199. At zero
+latency it is free, and the short-vl win is real but this machine only meets a short strip once per
+strip-mine: the last strip of a 64K kernel is 1 of 256, 0.4%.
+
+**Conclusion, and the plan.** Block interleaving is the right mapping for this machine as it is
+measured: at VLMAX every lane already works and the burst length is maximal, which is what the target
+workload (long, strip-mined vectors) needs. `INTERLEAVE_G` would be a large change - the HBLSU's two
+address computations, the lane's fill and drain element numbering, the mask unit's packed-bit slicing
+and the tail-copy index space - and its measured prize today is a 2.0x on a strip shape that is 0.4% of
+the kernel, at the cost of 8x the address bursts in the shape that is 99.6%. It is **not implemented**,
+and the condition that would reopen it is written down: a kernel whose strips are habitually short (a
+masked or variable-length workload, where `vl` is data-dependent) or a memory latency low enough that
+thirty-two single-beat bursts cost what four eight-beat bursts do. Both are measurable with the targets
+this report already has, and neither is true of the benchmark set as it stands.
+
+`make soc-len-short` reproduces the short-strip point; the image is built by `make soc-prog-len` from
+the same source as the four length points.
