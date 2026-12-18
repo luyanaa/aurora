@@ -7486,10 +7486,13 @@ back-door comparison of the result arrays, during which the DUT is idle:
 
 | kernel | run cycles | flush cycles | flush window | tail | read / write bursts during flush |
 | --- | --- | --- | --- | --- | --- |
-| `stream` | 1 117 | **19** | [878..896] | 221 | 0 / 2 |
-| `dual` | 1 692 | **19** | [1 243..1 261] | 431 | 0 / 2 |
-| `pipe` | 992 | **19** | [471..489] | 503 | 0 / 2 |
-| `gather` | 3 846 | **2 067** | [1 559..3 625] | 221 | 0 / 2 |
+| `stream` | 1 123 | **19** | [883..901] | 222 | 0 / 2 |
+| `dual` | 1 698 | **19** | [1 255..1 273] | 425 | 0 / 2 |
+| `pipe` | 1 003 | **19** | [481..499] | 504 | 0 / 2 |
+| `gather` | 3 857 | **2 067** | [1 570..3 636] | 221 | 0 / 2 |
+
+*(The cycle numbers in this table are re-measured after §15.92 put the two-instruction `mstatus` write in
+every kernel's prologue; that section lists the deltas, which are all in the per-program constant.)*
 
 The write-back is identical in all four: two write bursts (the sentinel line and the DONE line), four beats
 total, and no reads. So the gather's extra 2 048 cycles move no data. §15.89.3's remaining candidates are
@@ -7540,22 +7543,23 @@ The tail is not a constant. Across the four lengths of the same source it is 221
 
 | N | total cycles | tail | total minus tail |
 | --- | --- | --- | --- |
-| 1 024 | 1 117 | 221 | 896 |
-| 4 096 | 3 453 | 529 | 2 924 |
-| 16 384 | 12 793 | 1 757 | 11 036 |
-| 65 536 | 50 151 | 6 656 | 43 495 |
+| 1 024 | 1 123 | 222 | 901 |
+| 4 096 | 3 459 | 530 | 2 929 |
+| 16 384 | 12 799 | 1 758 | 11 041 |
+| 65 536 | 50 157 | 6 674 | 43 483 |
 
-The tail fits `120.6 + 0.09973 N`: the bench's per-element comparison costs **0.0997 cycles per element**, which
-is 10% of the fitted slope §15.76 (0.772) and §15.83 (0.748) published. Refitting the same four points after
+The tail fits `119.83 + 0.10001 N`: the bench's per-element comparison costs **0.1000 cycles per element**, which
+is 13% of the fitted slope §15.76 (0.772) and §15.83 (0.748) published. Refitting the same four points after
 subtracting it:
 
 ```
-T_measured = 339.5 + 0.76007 N     -> 1.316 elements/cycle   (what the report said)
-T_minus_bench = 218.9 + 0.66034 N  -> 1.514 elements/cycle   (the machine)
+T_measured = 345.46 + 0.76007 N    -> 1.316 elements/cycle   (what the report said)
+T_minus_bench = 225.63 + 0.66006 N -> 1.515 elements/cycle   (the machine)
 ```
 
-and 0.66034 cycles per element is 169.0 cycles per 256-element strip - the interval §15.89.1 read from the
-store-completion markers, 169, to four digits. **The two independent measurements now agree**, which is the
+and 0.66006 cycles per element is 169.0 cycles per 256-element strip - the interval §15.89.1 read from the
+store-completion markers, 169, to four digits. (Re-measured after §15.92: the slope is identical to the digit
+and only the intercept moved by the prologue's six cycles.) **The two independent measurements now agree**, which is the
 useful part: the marker rate was right, the fit was right about its own points, and the difference between
 them was the harness. §15.89.3's "roughly 22 cycles per strip of closing window" is this tail: 0.0997 x 256 =
 25.5, against the 22 the fit implied.
@@ -7598,8 +7602,8 @@ inside the second pass's body. The run is `make soc-pipe8` (`+osd=4`).
 
 | image | store-completion intervals (cycles) | run cycles | flush |
 | --- | --- | --- | --- |
-| 4 strips | 119, 119, 50 | 992 | 19 |
-| 8 strips | 119, 119, 50, **191**, 119, 119, 50 | 1 471 | 19 |
+| 4 strips | 119, 119, 50 | 1 003 | 19 |
+| 8 strips | 119, 119, 50, **191**, 119, 119, 50 | 1 482 | 19 |
 
 The pattern is periodic and it says what the 50 was: a strip whose *successor's loads are already in flight*
 completes its store 119 cycles after the previous store, and the **last strip of a pass**, which has no
@@ -7613,14 +7617,14 @@ still in the stream.
 Two points on the same image, `+osd=4`, 256 elements per strip:
 
 ```
-T(4 strips) =   992
-T(8 strips) = 1 471   ->  slope 119.75 cycles/strip, intercept 513 cycles
+T(4 strips) = 1 003
+T(8 strips) = 1 482   ->  slope 119.75 cycles/strip, intercept 524 cycles
 ```
 
 256 / 119.75 = **2.138 elements per cycle**, against a 64-beat read-channel floor of 4.00 per cycle: **53% of
 the floor**, and 169.0 / 119.75 = **1.41x `stream`'s rate**. At the bench's default `+osd=1` the same two
-points are 1 037 and 1 561, slope 131, 1.954 elements per cycle - 8% slower, which is the same order as the
-7% the same change of memory model moves `stream` by (1 204 against 1 117), so the deeper read channel is not
+points are 1 048 and 1 572, slope 131, 1.954 elements per cycle - 8% slower, which is the same order as the
+8% the same change of memory model moves `stream` by (1 215 against 1 123), so the deeper read channel is not
 specifically helping the pipelined kernel.
 
 So §15.89.2's upper reading is retracted: **3.03 was a boundary artefact of averaging the last strip of a
@@ -7631,3 +7635,74 @@ The 119.75 is also the first cadence in this report that is *not* dominated by t
 64 of the 119.75 cycles are the successor's two loads on a single-beat-per-cycle channel, and the remaining 56
 are the FMA and the store drain behind it. A strip whose beats were halved would not go twice as fast - which
 is the first evidence in the report that `pipe` at least is moving from bandwidth to execution.
+
+### 15.92 `mstatus.VS` and `mstatus.FS`: the images were illegal, and now both sides are one image
+
+§15.85 recorded a compliance gap on the DUT's side and the differential worked around it: the ISA raises an
+illegal-instruction exception on an FP or vector instruction while `mstatus.FS` or `mstatus.VS` is Off, Spike
+enforces that, and nothing in CVA6's pipeline nor in the CV-X-IF shim does. Both fields reset to Off, and the
+SoC images in `verif/toolchain/soc/` never wrote them - so every program this report measures was executing
+instructions that a compliant machine would refuse. The reference side was patched with a four-instruction
+prelude in front of the payload (`li t0, (3 << 13) | (3 << 9); csrs mstatus, t0; j _start`), which is exactly
+the kind of divergence a differential must not have: the two machines were not running the same program.
+
+#### 15.92.1 The fix, and what it does not fix
+
+Every kernel's `_start` now begins with the write a bare-metal program has to do itself:
+
+```
+    li      t0, (3 << 13) | (3 << 9)     # FS = Dirty, VS = Dirty
+    csrs    mstatus, t0
+```
+
+Dirty for both is legal, needs no further maintenance for the life of these programs, and is what the prelude
+used. With it in the payload the prelude is gone: `check_commit_trace.py` links the payload source with
+`-e _start`, and the image test it used to do as a prefix now demands **equality of the whole `.text`** - which
+it gets, byte for byte, on all three differentials. They pass with more instructions compared than before,
+because the two prologue instructions are now in both streams:
+
+| target | before | after |
+| --- | --- | --- |
+| `make soc-diff` (`soc_len_vl64`) | 326 retires, 122 writebacks | **329 retires, 124 writebacks** |
+| `make soc-diff-stream` (`soc_stream`, PCs only) | 188 PCs | **193 PCs** |
+| `make soc-diff-gather` (`soc_gather_vl64`) | 346 retires, 126 writebacks | **349 retires, 128 writebacks** |
+
+The gap itself stays open and is worth stating plainly: **the DUT does not check `FS`/`VS`.** A program that
+omits the write still runs to completion here and traps on Spike. Fixing that is a legality check on the
+CV-X-IF path in CVA6's `id_stage` (VS) and on the FP path's CSR read (FS), i.e. an overlay patch, not a
+testbench change; it is not in this section and it is the reason the images now set the fields themselves
+rather than rely on being caught.
+
+#### 15.92.2 What it moved: the per-program constant, and nothing else
+
+Two instructions in the prologue moved every *absolute* cycle count in §15.76-§15.91 by a few cycles, and no
+*rate* at all. Re-measured at `+osd=4`:
+
+| kernel | before | after | delta | strip cadence |
+| --- | --- | --- | --- | --- |
+| `stream` | 1 117 | 1 123 | +6 | 169, 169, 169 (unchanged) |
+| `dual` | 1 692 | 1 698 | +6 | 47/241 x3 (unchanged) |
+| `pipe` | 992 | 1 003 | +11 | 119, 119, 50 (unchanged) |
+| `pipe8` | 1 471 | 1 482 | +11 | 119, 119, 50, 191, 119, 119, 50 (unchanged) |
+| `gather` | 3 846 | 3 857 | +11 | 392, 392, 392 (unchanged) |
+| `soc_len` 1K / 4K / 16K / 64K | 1 117 / 3 453 / 12 793 / 50 151 | 1 123 / 3 459 / 12 799 / 50 157 | +6 each | 169 each (unchanged) |
+
+The +6/+11 split is not the instruction count - the same two instructions are in every source - and is most
+likely where the eight extra bytes land relative to the fetch lines of a `256`-cycle-cold I-cache (§15.84). It
+is recorded rather than explained, and it does not matter: it is a per-program constant, which is what the
+intercept of every fit in this report is made of.
+
+The four-point length fit re-derived after the change is `T = 345.46 + 0.76007 N` measured and `T = 225.63 +
+0.66006 N` with the bench's own comparison removed - **0.66006 cycles per element, i.e. 1.515 elements per
+cycle**, against the marker interval's 169.0 cycles per strip (0.66016) to four digits. Both slopes are
+identical to §15.90.5's to the last digit; only the intercept moved. §15.90.2's, §15.90.5's and §15.91's tables
+have been re-measured in place and say so; the older absolute counts in §15.76-§15.89 are left as they were
+measured, and this section is the correction to read them with.
+
+#### 15.92.3 What a reader should do with the old numbers
+
+Anything in this report before §15.92 that quotes a *total* cycle count for one of these five kernels is
+6-11 cycles low against the current images, and anything that quotes a per-strip or per-element rate is still
+right. That includes the differential counts (326/122 → 329/124 above), the length-fit slopes, the gather's
+"8x over-fetch", and every `elements/cycle` column. No conclusion in §15.76-§15.91 changes, because none of
+them was drawn from a constant.

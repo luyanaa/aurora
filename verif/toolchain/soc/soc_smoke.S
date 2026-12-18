@@ -47,6 +47,14 @@
 .equ FAIL_VRESULT, 4
 
 _start:
+    # The ISA says an FP or vector instruction raises an illegal-instruction exception while
+    # `mstatus.FS` or `mstatus.VS` is Off, and both fields reset to Off. An operating system sets
+    # them when it allocates floating-point or vector state to a thread; a bare-metal program has to
+    # set them itself, which these images did not do until report 15 section 15.92. Dirty (3) for
+    # both is legal, needs no further maintenance, and is what the differential's Spike reference
+    # used to need in a prelude of its own.
+    li      t0, (3 << 13) | (3 << 9)
+    csrs    mstatus, t0
     # ------------------------------------------------------------------ stage 1: scalar
     li      t0, DATA_ADDR + 0x1000
     li      t1, 0x000000000000ABCD

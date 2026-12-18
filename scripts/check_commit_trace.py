@@ -25,27 +25,20 @@ Two files are compared.
 Spike's log begins with the ROM it runs before jumping to the payload, so the comparison starts at
 the payload's first PC and not at the first line of either file.
 
-`mstatus.FS`/`mstatus.VS`, and why the two sides do not run byte-identical images
---------------------------------------------------------------------------------
-The ISA says an FP or vector instruction with `mstatus.VS = 0` raises an illegal-instruction
-exception, and Spike enforces it; its reset value is 0. The SoC images in `verif/toolchain/soc/` do
-not set those fields and run to completion anyway: CVA6 carries `mstatus.VS` in its CSR read and
-write masks but nothing in its pipeline raises an exception on it, and the vector instructions
-arrive through the CV-X-IF shim, where no legality check reads it either. That is a compliance gap
-on the DUT side, recorded in reports/15 section 15.85; it is not something to paper over here.
+`mstatus.FS`/`mstatus.VS`: both sides now run byte-identical images
+-------------------------------------------------------------------
+The ISA says an FP or vector instruction with `mstatus.FS` or `mstatus.VS` Off raises an
+illegal-instruction exception, and Spike enforces it; both fields reset to Off. Until report 15
+section 15.92 these images ran with both Off and completed anyway, because nothing in CVA6's
+pipeline nor in the CV-X-IF shim raises on them - a compliance gap on the DUT side, recorded in
+section 15.85.
 
-So the reference is built from the *same source* with a four-instruction prelude in front of it:
-
-        _spike_entry:  li t0, (3 << 13) | (3 << 9)
-                       csrs mstatus, t0
-                       j  _start
-
-The prelude is linked *after* the payload, so the payload keeps its addresses and its bytes - this
-script compares the reference's payload against the committed image the testbench loaded, and
-refuses to compare anything if they differ - and the entry point starts at the prelude and falls
-into `_start`. The extra commits are skipped by the same alignment that skips Spike's ROM. The
-prelude clobbers `t0`, which is why it runs before the payload: every program in
-`verif/toolchain/soc/` begins by loading `t0`.
+The images now set both fields in their own prologue (`csrs mstatus, (3 << 13) | (3 << 9)`), so the
+reference is the payload source and nothing else: there is no prelude, the entry point is `_start`,
+and the reference's `.text` must equal the loaded image byte for byte - an equality of the whole
+text rather than the prefix test this script used to do. The
+DUT still does not *check* the fields - a program that skips the write would still run to completion
+here and trap on Spike - and that gap stays open and recorded.
 
 VLEN, and the two programs this is run on
 -----------------------------------------
@@ -101,16 +94,6 @@ V_WRITE = re.compile(r"^v(\d+)$")
 F_WRITE = re.compile(r"^f(\d+)$")
 C_WRITE = re.compile(r"^c\d+_")
 
-PRELUDE = """\
-    .section .text
-    .globl _spike_entry
-_spike_entry:
-    li      t0, (3 << 13) | (3 << 9)
-    csrs    mstatus, t0
-    j       _start
-"""
-
-
 def find_tool(explicit: str | None, default: str) -> str | None:
     for cand in ([explicit] if explicit else []) + [default]:
         if not cand:
@@ -139,13 +122,11 @@ def image_bytes(path: pathlib.Path) -> bytes:
 
 
 def build_reference(args, work: pathlib.Path) -> pathlib.Path:
-    """Link the payload source with the mstatus prelude in front of it."""
-    prelude = work / "spike_prelude.S"
-    prelude.write_text(PRELUDE)
+    """Link the payload source, which is now the whole program."""
     ref = work / "spike_ref.elf"
     cmd = [args.gcc, "-march=rv64gcv", "-mabi=lp64d", "-nostdlib", "-nostartfiles",
            *args.cflags.split(), "-Wl,--no-warn-rwx-segments", "-Wl,-Ttext=0x80000000",
-           "-Wl,-e,_spike_entry", "-o", str(ref), str(args.src), str(prelude)]
+           "-Wl,-e,_start", "-o", str(ref), str(args.src)]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         raise SystemExit(f"FAIL cannot build the Spike reference from {args.src}:\n{proc.stderr}")
@@ -261,21 +242,24 @@ def main(argv: list[str] | None = None) -> int:
     work = pathlib.Path(tempfile.mkdtemp(prefix="sxrv_diff_"))
     ref = build_reference(args, work)
     # The reference has to run the image the testbench loaded, or the two streams are two programs.
-    # The prelude is appended after the payload, so the payload's bytes come first and in order.
+    # With the prelude gone the two are byte-identical, so the test is equality and not a prefix.
     image = image_bytes(args.hex)
-    ref_text = text_bytes(ref, args.objcopy)
-    if len(ref_text) < len(image):
+    # Both sides are stripped of trailing zeros: the image conversion pads its last word and the
+    # linker pads `.text` to an alignment. Neither padding is reachable - every program ends in a
+    # loop inside its own text - and comparing them would be comparing two linkers.
+    ref_text = text_bytes(ref, args.objcopy).rstrip(b"\0")
+    if len(ref_text) != len(image):
         print(f"FAIL the reference is {len(ref_text)} bytes but {args.hex} is {len(image)}")
         print("     they were built from different sources or with different -D flags")
         return 1
-    if ref_text[:len(image)] != image:
+    if ref_text != image:
         bad = next(i for i, (a, b) in enumerate(zip(ref_text, image)) if a != b)
         print(f"FAIL byte {bad} (pc 0x{0x80000000 + bad:016x}) differs: "
               f"reference 0x{ref_text[bad]:02x}, {args.hex} 0x{image[bad]:02x}")
         return 1
 
-    # Enough commits for Spike's ROM, the prelude and the payload, plus slack for the spin the DUT
-    # stops in at the end of the program.
+    # Enough commits for Spike's ROM and the payload, plus slack for the spin the DUT stops in at
+    # the end of the program.
     commits = spike_commits(args, ref, len(dut) + 64, work)
     start = next((i for i, c in enumerate(commits) if c["pc"] == dut[0]["pc"]), None)
     if start is None:
