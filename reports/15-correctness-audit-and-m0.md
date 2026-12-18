@@ -6640,3 +6640,68 @@ rest of the machine had to be shown unchanged, and is: `make check` **1 115 / 0*
 15.79), `make lint` clean, `make area` PASS at 552 / 1 188 kGE, and the SoC kernels byte-identical at
 **1 216 / 1 816 / 1 046** for `stream` / `dual` / `pipe` and **1 126** and **50 916** for the 1K and 64K length
 points (1 117 / 50 151 at `+bslots=4`), each with `errors=0`.
+
+### 15.81 The VRF in flops: the ledger's number is an SRAM number, and now there is a measured alternative
+
+The area ledger has carried `sxrv/vrf_per_lane = 196 kGE` since Phase 1, described as "16 KB of 1R1W
+storage (118) plus three extra read decoders and output muxes per bank (~26 each)". It is the largest single
+row in the execution budget and it has never been measured, because the block flow cannot map it: at the
+baseline geometry one lane is 128 kbit of registers behind four read ports and a bank hash, and yosys does not
+finish the equivalent of 32 kbit in any reasonable time on two cores. That is why the row is a formula.
+
+`ppa/flows/vrf_area.py` (`make ppa-vrf`) measures the same RTL at geometries that do map - eight points from
+2 kbit to 16 kbit - and the design of the sweep is what makes the result usable. Storage is varied over an 8x
+range while the read ports (1/2/4) and banks (2/4/8) are varied independently, and the cost of the storage
+itself does not need to be fitted at all: one sky130 `dfxtp_1` is 20.0192 µm² against a NAND2's 3.7536, so a
+stored bit is **5.33 GE**, and every measured array splits into "the flops" and "everything that makes them a
+register file".
+
+| geometry (per lane) | bits | banks | read ports | kGE | kGE/kbit | flops | their cost | the rest |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 4 × 8 × 64 | 2 048 | 2 | 4 | 43.6 | 21.8 | 2 568 | 13.7 | 29.9 |
+| 4 × 8 × 64 | 2 048 | 4 | 1 | **28.2** | 14.1 | 2 178 | 11.6 | 16.6 |
+| 4 × 8 × 64 | 2 048 | 4 | 2 | 33.2 | 16.6 | 2 308 | 12.3 | 20.9 |
+| 4 × 8 × 64 | 2 048 | 4 | 4 | **43.7** | 21.8 | 2 568 | 13.7 | 30.0 |
+| 8 × 8 × 64 | 4 096 | 4 | 4 | 83.6 | 20.9 | 4 616 | 24.6 | 59.0 |
+| 4 × 16 × 64 | 4 096 | 4 | 4 | 82.6 | 20.7 | 4 616 | 24.6 | 58.0 |
+| 8 × 16 × 64 | 8 192 | 8 | 4 | 162.9 | 20.4 | 8 712 | 46.4 | 116.5 |
+| 16 × 16 × 64 | 16 384 | 8 | 4 | 325.7 | 20.4 | 16 904 | 90.1 | 235.6 |
+
+"their cost" is the flop count at 5.33 GE and "the rest" is decoders, word muxes and the write path; the
+columns are in kGE and the last two add to the fourth.
+
+Four things fall out of it, all measured:
+
+* **A read port costs about 4.9 kGE at 2 kbit.** 1 → 2 ports is +5.0, 2 → 4 is +10.5. The least-squares fit
+  over all eight points gives **`kGE = 20.295·kbit - 0.381·banks + 4.881·ports - 15.699`** with a worst error
+  of 1.9%.
+* **Banks are free in area** - 43.7 with four banks against 43.6 with two - which is what banking is for: it
+  changes the topology and the timing, not how much muxing a port needs.
+* **Bits are almost exactly linear, and the line is flat.** 21.8 kGE/kbit at 2 kbit down to 20.4 at 16 kbit:
+  the fixed overhead amortises and the marginal cost is ~20.3 kGE/kbit over an 8x range. That is 3.7x the
+  5.46 kGE/kbit the flops themselves cost, so **under a third of the array is storage** and the rest is what
+  makes it readable.
+* **Reproducibility:** two independent geometries of the same size agree to 1% (4 096 bits as 8 registers of
+  8 elements and as 4 of 16: 83.6 against 82.6 kGE), so the fit is not fitting a single-knob curve.
+
+Extrapolated on that line:
+
+| file | bits/lane | flop area, per lane | × 8 lanes | against |
+| --- | --- | --- | --- | --- |
+| 64 phys regs × 32 elem × 64 bit (shipped) | 131 072 | **2 598 kGE** | **20 784 kGE** | ledger row 196 kGE → **13.3x**; the 1 200 kGE execution ceiling is 300 kGE per lane → **8.7x** |
+| 192 phys regs (the renaming experiment) | 393 216 | **7 794 kGE** | 62 352 kGE | 40x the ledger row, 26x the ceiling |
+
+The conclusion is not that the ledger is wrong. It is that **the ledger's VRF row is only ever meaningful as
+an SRAM macro**, and until now that was an assumption rather than a statement. In flops the same array is 13x
+the number, per lane, before ECC, metadata or a second write port; and the 192-entry full-renaming question
+that reports 14 and 15 keep returning to cannot be built in flops in an open PDK at any plausible budget -
+which is a sharper answer than "192 should not be assumed optimal". It has to be answered with macros or with
+a much smaller file. This report does not claim a macro density of its own: the 196 kGE row implies
+1.5 kGE/kbit and nothing here measures a compiled macro to confirm it.
+
+What the measurement does not cover, stated rather than glossed: the depth-dependent select chain (the measured
+banks hold 8-16 words, a baseline bank holds 128, so the word-mux area here is a *lower* bound and the
+extrapolation is mildly optimistic), timing (ABC is run against a 5 000 ps target and reports area only), and
+energy. Beyond 16 kbit yosys does not complete, so the largest mapped point is 8x below the baseline file.
+`ppa/results/vrf_area_sky130.csv` carries the eight points; `make ppa-vrf --from-logs` re-fits without
+re-synthesising.

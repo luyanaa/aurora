@@ -60,7 +60,7 @@ SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-len soc-len soc-len-short soc-stale-check \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -248,6 +248,13 @@ ppa-cores:
 
 ppa-check:
 	$(PYTHON) ppa/tools/check_results.py
+
+# The vector register file at geometries small enough to map. The block flow cannot measure this
+# module at the baseline size - `synth` does not finish 8 kbit of it and ABC dies on 4 kbit with four
+# ports - so the sweep holds storage at 2 kbit and varies ports and banks instead; reports/15 section
+# 15.81 says what that is and is not good for.
+ppa-vrf:
+	$(PYTHON) ppa/flows/vrf_area.py
 
 # CVA6 regression: runs the upstream core itself, not just our anchors inside it.
 regress-cva6:

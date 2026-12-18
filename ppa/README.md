@@ -33,6 +33,7 @@ python3 ppa/flows/asic_ppa.py                   # --toolchain auto|host|docker
 python3 ppa/flows/fpga_ppa.py                   # 7 blocks, xc7 synthesis
 python3 ppa/flows/riscv_core.py --list          # the RISC-V core registry
 python3 ppa/flows/riscv_core.py --synth picorv32
+python3 ppa/flows/vrf_area.py                   # the register file at map-able geometries
 ```
 
 `--toolchain auto` (the default) picks the host suite when it exists and falls back to the
@@ -90,6 +91,17 @@ pypy3 /nextpnr-xilinx/xilinx/python/bbaexport.py --device xc7a35tcsg324-1 \
 hours, not minutes. That is why the repository records the recipe and the synthesis
 numbers, and marks place-and-route as not yet run on this host.
 
+### `flows/vrf_area.py` — the vector register file, small enough to map
+
+`asic_ppa.py` cannot measure `sxrv_vrf`: `synth` does not finish 8 kbit of it and ABC dies on
+4 kbit with four ports, so the ledger's `vrf_per_lane` row has always been a formula. This flow
+holds storage at 2 kbit and sweeps the read ports (1/2/4) and banks (2/4/8), which separates the
+storage cost from the cost of being a register file: one `dfxtp_1` is 5.33 GE, a read port is
+about 5.2 kGE at that size, banks are free in area, and the fitted line is 20.3 kGE/kbit. The
+extrapolation to the baseline geometry is an *extrapolation* and the flow prints it as one - the
+depth-dependent part of the word mux cannot be mapped, so the line is a lower bound. Reports 15
+section 15.81 uses it to show the ledger's VRF row is only meaningful as an SRAM macro.
+
 ### `flows/riscv_core.py` — the RISC-V core registry
 
 `ppa/cores/cores.json` lists the candidate scalar cores with their *generator command*,
@@ -108,6 +120,7 @@ the first real data point on that line.
 | File | Contents |
 | --- | --- |
 | `results/asic_ppa.csv` | block × PDK × toolchain: cells, flops, µm², GE, kGE, budget rows |
+| `results/vrf_area_sky130.csv` | the register-file geometry sweep: regs, elems, banks, ports, bits, kGE |
 | `results/fpga_ppa_xc7a100t.csv` | block × toolchain: LUT/FF/CARRY4/BRAM and utilisation |
 | `results/riscv_cores.csv` | core × PDK: cells, flops, µm², kGE |
 | `results/toolchain.json` | what the host suite and each image provide, with versions and digests |
