@@ -6283,3 +6283,78 @@ make soc-len          # four runs at the canonical model (zero latency, four-dee
 `+n=` sets the element count the testbench fills and checks, `+abase/+bbase/+cbase` the array bases the
 image was built with, and every point compares every element of C against `3i`; all four pass with 7
 checks each.
+
+### 15.77 The 259 cycles are a 256-cycle I-cache gate: the review's hypothesis, located
+
+§15.72 measured a program-independent 259 cycles between a front end that asks for its first fetch at
+cycle 1 and the first read burst on the bus. The review proposed the cause - an I-cache reset
+initialisation, a tag/valid array walk, the HPDcache handshake, or an MMU-to-cache ready gate - and
+suggested that a number this stable "looks like a 256-entry initialisation plus a few state
+transitions". This section tests the four candidates and finds the third, with the number the review
+guessed.
+
+Four probes, all read-only, all printed by both the loop and the smoke program:
+
+| probe | stream | smoke | what it excludes |
+| --- | --- | --- | --- |
+| front end's `areq_o.fetch_req` | first at 1, high 1 216 of 1 216 cycles | first at 1, high 567 of 567 | the front end |
+| MMU `fetch_arsp.fetch_valid` | first at **1**, 0 cycles offered-unanswered | first at 1, 0 | the MMU, and the translation |
+| I-cache flush | **1 cycle** | 1 cycle | the flush |
+| I-cache `core_req_ready_o` | first at **256** | first at **256** | the I-cache |
+| I-cache miss request, bus AR | 259 | 259 | - |
+
+The translation answers in the same cycle it is offered, in every cycle of both programs: the MMU is
+not in this at all, and neither is the ITLB (`itlb` and `rewind` were already zero in §15.72.1). The
+I-cache is flushed for exactly one cycle. What the numbers leave is one block, and the block says it
+itself: the I-cache does not accept its first request until **cycle 256**, and the miss request follows
+three cycles later, which is the handshake from the accept to the bus.
+
+So the decomposition of the 259 is:
+
+```
+  256  the I-cache is not accepting requests at all           (CVA6 / HPDcache)
+   +3  accept, tag lookup misses, miss request, bus handshake  (CVA6 / HPDcache)
+= 259  measured                                                (§15.72)
+```
+
+**The review's hypothesis is confirmed in the only form that matters for the design: the number is 256,
+it is the same in both programs, and it lives in the I-cache's readiness rather than in a per-request
+cost.** What is *not* identified is which of the cache's own initialisation sequences spends the 256
+cycles - it is a directory flush walk, a directory initialisation or a configuration counter, and the
+distinction is CVA6-internal and does not change anything Aurora does. Naming it would need probes
+inside `hpdcache`, and this section stops at the block boundary deliberately.
+
+#### 15.77.1 What it does to the fitted start-up
+
+§15.76 fitted the start-up at 337 cycles and called it "fixed cost". With this measurement it splits:
+
+| part | cycles | owner |
+| --- | --- | --- |
+| I-cache initialisation gate | 256 | CVA6 / HPDcache |
+| everything Aurora does before its first vector operation, plus the tail | 81 | Aurora and the program |
+
+So **76% of the start-up is the core's cache, and 24% is the vector machine's own prologue**, and the
+figure that matters for Aurora's start-up work is the 81, not the 337. A longer kernel does not change
+either number, which is why §15.76.3 could say the fixed cost is 0.7% of a 64K kernel - and at 1K it is
+30%, of which 23 points belong to the core.
+
+The 256 also gives the SoC a target it does not currently take: the testbench releases reset and the
+core spends 256 cycles before it will accept an instruction. A program cannot avoid it, a larger kernel
+amortises it, and only a change inside CVA6 (or a cache configuration that initialises faster) removes
+it. It is recorded here as measured and outside Aurora's remit, rather than listed as a pending
+optimisation.
+
+#### 15.77.2 Reproducing it
+
+Both kernels print the four lines; no rebuild-specific flag is needed:
+
+```
+fetch: areq cycles=1216, first areq at 1 for pc=0000000080000000, vaddr changes=304
+fetch: icache flush cycles=1, first miss request at 259, first subsystem req at 259
+fetch: translation offered at 1 (1216 cycles), answered at 1, 0 cycles offered-unanswered
+fetch: icache req_ready first at 256, 279 cycles with a request and no ready
+```
+
+The last number is larger than 256 because the I-cache serves one fetch at a time and refuses the next
+while a miss is in flight - that is its normal backpressure, and §15.72.2 measured what it costs (4.7
+cycles per fetch request).

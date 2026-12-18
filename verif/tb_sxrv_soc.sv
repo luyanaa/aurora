@@ -1145,6 +1145,58 @@ module tb_sxrv_soc;
   assign fch_vaddr = i_core.i_cva6_pipeline.i_frontend.fetch_vaddr;
   `undef FCH
 
+  // Where the 259 cycles of section 15.72 are spent, one block at a time. The interval is between a
+  // front end that is asking (cycle 1) and an AR on the bus (cycle 259), and the candidates the
+  // review listed - an I-cache reset FSM, tag/valid-array initialisation, the HPDcache handshake, an
+  // MMU-to-cache ready gate - are all in that interval. These probes split it: does the request
+  // reach the I-cache's miss unit, is the I-cache being flushed the whole time, and does the
+  // subsystem's read port ever offer an address before the bus sees one.
+  logic             pr_flush, pr_miss_req, pr_sub_req, pr_areq_pipe, pr_arsp_pipe;
+  int unsigned      pr_flush_cyc, pr_miss_first, pr_sub_first;
+  int unsigned      pr_areq_pipe_first, pr_arsp_pipe_first, pr_areq_pipe_cyc, pr_stuck_cyc;
+  assign pr_flush      = i_core.gen_cache_subsystem.i_cache_subsystem.icache_flush_i;
+  assign pr_miss_req   = i_core.gen_cache_subsystem.i_cache_subsystem.i_icache.icache_mem_req_read_valid_o;
+  assign pr_sub_req    = i_core.gen_cache_subsystem.i_cache_subsystem.icache_miss_valid;
+  // The two ends of the translation handshake. The front end's own request is `fch_areq` above; these
+  // are the same request where it enters the MMU and the answer coming back, so the interval can be
+  // charged to the block instead of to the wire.
+  assign pr_areq_pipe = i_core.i_cva6_pipeline.fetch_areq_frontend_ex.fetch_req;
+  assign pr_arsp_pipe = i_core.i_cva6_pipeline.fetch_arsp_ex_frontend.fetch_valid;
+
+  // The I-cache's own request handshake. `core_req_ready_o` low for the interval means the cache was
+  // not accepting work at all - an initialisation gate - while high with a late miss request means it
+  // accepted the fetch and its miss path was slow. The two have different fixes, so this is the probe
+  // that decides between them.
+  logic             pr_cache_ready, pr_cache_req;
+  int unsigned      pr_cache_ready_first, pr_cache_busy_cyc;
+  assign pr_cache_req   = i_core.gen_cache_subsystem.i_cache_subsystem.i_icache.icache_req_valid[0];
+  assign pr_cache_ready = i_core.gen_cache_subsystem.i_cache_subsystem.i_icache.icache_req_ready[0];
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      pr_flush_cyc <= 0;
+      pr_miss_first <= 0;
+      pr_sub_first  <= 0;
+      pr_areq_pipe_first <= 0;
+      pr_arsp_pipe_first <= 0;
+      pr_areq_pipe_cyc   <= 0;
+      pr_stuck_cyc       <= 0;
+      pr_cache_ready_first <= 0;
+      pr_cache_busy_cyc    <= 0;
+    end else begin
+      if (pr_flush) pr_flush_cyc <= pr_flush_cyc + 1;
+      if (pr_miss_req && (pr_miss_first == 0)) pr_miss_first <= cycles;
+      if (pr_sub_req && (pr_sub_first == 0)) pr_sub_first <= cycles;
+      if (pr_areq_pipe) pr_areq_pipe_cyc <= pr_areq_pipe_cyc + 1;
+      if (pr_areq_pipe && (pr_areq_pipe_first == 0)) pr_areq_pipe_first <= cycles;
+      if (pr_arsp_pipe && (pr_arsp_pipe_first == 0)) pr_arsp_pipe_first <= cycles;
+      // Offered and not yet answered: the interval the 259 cycles live in.
+      if (pr_areq_pipe && !pr_arsp_pipe) pr_stuck_cyc <= pr_stuck_cyc + 1;
+      if (pr_cache_ready && (pr_cache_ready_first == 0)) pr_cache_ready_first <= cycles;
+      if (pr_cache_req && !pr_cache_ready) pr_cache_busy_cyc <= pr_cache_busy_cyc + 1;
+    end
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       pch_used   <= 0;
@@ -1762,6 +1814,12 @@ module tb_sxrv_soc;
              fch_iss_bod, fch_inf_bod, fch_tlb_bod, fch_rw_bod);
     $display("fetch: areq cycles=%0d, first areq at %0d for pc=%016h, vaddr changes=%0d",
              fch_areq_cyc, fch_areq_first, fch_first_vaddr, fch_pc_changes);
+    $display("fetch: icache flush cycles=%0d, first miss request at %0d, first subsystem req at %0d",
+             pr_flush_cyc, pr_miss_first, pr_sub_first);
+    $display("fetch: translation offered at %0d (%0d cycles), answered at %0d, %0d cycles offered-unanswered",
+             pr_areq_pipe_first, pr_areq_pipe_cyc, pr_arsp_pipe_first, pr_stuck_cyc);
+    $display("fetch: icache req_ready first at %0d, %0d cycles with a request and no ready",
+             pr_cache_ready_first, pr_cache_busy_cyc);
     // Where the cycles went. Latency is per completed operation of that class, and "blocked" is the
     // number of cycles in which a ready operation of that class was presented to a unit that could
     // not take it - the number that says whether a unit is the critical resource or merely busy.
