@@ -64,6 +64,7 @@ SOC_DEFS   ?=
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-len soc-len soc-len-short soc-stale-check soc-diff soc-diff-stream \
+        soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -340,6 +341,12 @@ soc-prog-dual:
 soc-prog-pipe:
 	@./scripts/build_soc_prog.sh soc_pipe
 
+# The gather kernel and its VL=64 image: the same source built at a length Spike can reach, which
+# is what the per-instruction differential needs (reports/15 sections 15.85 and 15.87).
+soc-prog-gather:
+	@./scripts/build_soc_prog.sh soc_gather
+	@SRC_NAME=soc_gather SOC_CFLAGS="-DVL=64 -DNSTRIP=16" ./scripts/build_soc_prog.sh soc_gather_vl64
+
 # The build and the run are separate targets because the same binary runs both kernels: one
 # instruction stream of twelve instructions, and one loop of sixteen strips. Rebuilding between
 # them would cost five minutes per run and, worse, would hide which of the two changed.
@@ -389,6 +396,19 @@ soc-dual: soc-target soc-stale-check
 # measurement the two-port dispatch exists for (reports/15 section 15.55).
 soc-pipe: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_pipe.hex +kernel=pipe
+
+# The first kernel that uses both memory units (reports/15 section 15.87): C[i] = A[idx[i]] + B[i], with
+# the offsets loaded unit-stride and the gather indexed, so the HBLSU and the HOLSU are both asked for
+# work in every strip and the mutual exclusion between them is measured rather than argued.
+soc-gather: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_gather.hex +kernel=gather
+
+# The same kernel at a vector length Spike can reach, compared instruction by instruction.
+soc-diff-gather: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_gather_vl64.hex +kernel=gather +ctrace
+	@$(PYTHON) scripts/check_commit_trace.py --src verif/toolchain/soc/soc_gather.S \
+	  --cflags "-DVL=64 -DNSTRIP=16" --hex verif/toolchain/golden/soc_gather_vl64.hex \
+	  --isa rv64gcv_zvl4096b --dut $(BUILD)/ctrace.log
 
 # The length sweep (reports/15 section 15.76). One source, four images: 1K / 4K / 16K / 64K elements
 # of the same loop, so that the kernel's cost can be split into a fixed part and a per-element rate

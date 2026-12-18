@@ -7146,8 +7146,100 @@ exact for this traffic (here), the FMA's initiation interval is one cycle with a
 closed by measurement rather than by taste (§15.78).
 
 What is left is not compute. The three kernels spend their cycles in the memory path: `stream`'s 1 204 cycles
-carry 304 of load occupancy and 188 of store occupancy for 384 beats of traffic, i.e. the bus is busy about
-half the time, and §15.76's fit (`T(N) = 342.5 + 0.74835 N`) says the steady state is 1.336 elements per
-cycle where the bus could carry 2.67. That is the M3 item: HBLSU and HOLSU still take the AXI master
-exclusively, and one load context plus one store decides the order of everything. That is where the next
-section goes.
+carry 304 of load occupancy and 188 of store occupancy for 384 beats of traffic - 256 read, 128 write - so
+each channel is idle most of the time (21% and 11% duty) while §15.76's fit (`T(N) = 342.5 + 0.74835 N`) puts
+the steady state at 1.336 elements per cycle where the beats alone would allow 2.67. That is the M3 item, and
+the next section measures what it costs when a kernel needs both memory units rather than one.
+
+### 15.87 The first kernel that uses both memory units: a gather costs eight beats an element
+
+Every kernel in this report until now is unit-stride from end to end, which makes every one of them a
+measurement of the HBLSU alone. The HOLSU has been dispatched by nothing outside its own testbench, and the
+mutual exclusion between the two units (`unit_ready` in `sxrv_backend`: `FU_HBLSU` is gated by `holsu_busy`
+and `FU_HOLSU` by `hblsu_busy`, with one AXI master between them) has never cost a cycle because only one of
+them was ever asked for work.
+
+`soc_gather.S` asks both, in every strip: `C[i] = A[idx[i]] + B[i]`, with the offsets and `B` loaded
+unit-stride and the gather indexed -
+
+```
+vle64.v    v3, (idx)        -> HBLSU
+vle64.v    v2, (b)          -> HBLSU
+vluxei64.v v1, (a), v3      -> HOLSU, offsets in the vector register
+vfadd.vv   v1, v1, v2
+vse64.v    v1, (c)
+```
+
+- with `A[j] = j`, `B[i] = 1.0` filled by the testbench, `idx[i] = 8 * ((7 i) mod 1024)` as a byte offset, and
+`C[i] = idx[i] + 1.0` as the expected result. The index is deliberately not monotonic, is not a multiple of
+the strip length, and wraps seven times over the array, so no lane permutation and no address collapse can
+land on the right answer by accident.
+
+#### 15.87.1 It is correct, and it is correct against Spike
+
+The array comparison passes for all 1 024 elements (`all 1024 elements of C are A[idx] + B`, 0 wrong,
+`checks=7 errors=0`), and the same source built at `-DVL=64` is compared **instruction by instruction**
+against Spike with §15.85's machinery:
+
+```
+differential: 346 instructions compared, 126 integer writebacks, 0 not compared, 0 mismatch(es)
+PASS every retired instruction matches Spike
+```
+
+That is the first end-to-end confirmation of the standard RVV indexed load on this machine: base in `rs1`,
+offsets in `vs2`, through renaming, the readiness frontier, the HOLSU's own address generator and the VRF fill
+port. `make soc-gather` and `make soc-diff-gather` run both.
+
+#### 15.87.2 What it costs, and where
+
+|  | `stream` | `gather` |
+| --- | --- | --- |
+| elements | 1 024 | 1 024 |
+| cycles | **1 204** | **4 629** |
+| elements/cycle | 0.850 | **0.221** |
+| read beats on the bus | 256 | **1 280** |
+| write beats | 128 | 128 |
+| load ops (mean latency) | 8 (39 cycles) | 12 (198 cycles) |
+| compute ops (mean latency) | 4 (102 cycles) | 4 (**522 cycles**) |
+| frontier refusals / already written | 264 / 0 | 14 524 / **0** |
+
+Three numbers carry the section.
+
+**1 024 of the 1 280 read beats are the gather.** Each gathered element is one 8-byte AXI read on a 64-byte
+bus, i.e. one full beat for one eighth of a beat's data. The gather needs 8 KiB and spends 64 KiB of bus
+time on it. That is not a model artefact: a size-3 read occupies a bus cycle whatever the width, so a
+scattered 8-byte access costs eight times the bandwidth of the data it returns, on any AXI interconnect.
+
+**The compute's mean latency goes from 102 to 522 cycles.** The `vfadd` cannot start until the gather's
+frontier has reached the element it reads, and the gather is the slower producer by 256 beats. The 14 524
+frontier refusals are that wait, and §15.86's counter says again that **none** of them was for a granule
+that had already been written: the frontier is exact under gather traffic too, which was worth checking
+because a gather was one of the two cases predicted to break it.
+
+**The kernel is 3.8x the unit-stride one for the same element count**, and neither channel is saturated
+doing it: the read channel carries its 1 280 beats in 4 629 cycles (28% duty) and the write channel its 128
+(3%). So the gather is latency-exposed, not bandwidth-saturated.
+
+#### 15.87.3 The mutual exclusion is now reachable, and it is not the first lever
+
+This kernel asks both units for work in every strip, so the exclusion is no longer hypothetical. It is also
+not where the time is, and that is decidable from the beat count rather than by building an arbiter:
+
+* the gather's 1 024 beats are fixed by its transaction shape, and a second master cannot reduce them;
+* the only work the HBLSU could overlap with them is its own 256 beats, which is **at most 5.5%** of the
+  kernel's 4 629 cycles;
+* the two units cannot interleave *faster* than one beat per cycle between them, because they share one
+  master - a second master would need a second port, which is a memory-system change and not an arbiter.
+
+So dual-LSU concurrency is a 5% item on this workload, and the same 5% could be had by the HBLSU's own
+prefetching. What the measurement says is worth doing first is the shape of the gather itself: 8-byte
+transactions that spend a 64-byte beat are the 8x, and either a narrower bus for scattered access or a
+locality-aware index pattern is worth more than any amount of scheduling. The review's ordering (line
+coalescer before more outstanding credits) is right in general and wrong for *this* index pattern, where
+consecutive elements are 56 bytes apart and never share a beat: a coalescer would merge nothing here. Both
+statements are now measured rather than expected.
+
+Two things this section does not do. It does not build the arbiter, for the reason above. And it does not
+sweep the HOLSU's outstanding credits on this kernel - §15.75's latency sweep measured the HBLSU's, and the
+HOLSU has four credits per lane - which is the experiment that would separate "latency-exposed" into
+"credits" and "one burst at a time" and is the natural next measurement.

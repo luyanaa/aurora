@@ -101,6 +101,7 @@ module tb_sxrv_soc;
   logic [63:0]   SB_ADDR;
   logic [63:0]   SC_ADDR;
   logic [63:0]   SD_ADDR;
+  logic [63:0]   SI_ADDR;   // the gather's offset array (indexed load)
   int unsigned   SN_ELEM;
   int unsigned   SVL;
 
@@ -1556,11 +1557,45 @@ module tb_sxrv_soc;
              SN_ELEM, SA_ADDR, SB_ADDR);
   endtask
 
+  // The gather kernel's index: (7 e) mod N, as a byte offset into A. Chosen so that consecutive
+  // outputs are 56 bytes apart and wrap seven times over the array - no strip is contiguous, no
+  // consecutive pair shares a beat, and every one of the N elements of A is read exactly seven times.
+  function automatic int unsigned gather_index(input int unsigned e);
+    return (7 * e) % SN_ELEM;
+  endfunction
+
+  // A[j] = j, B[i] = 1.0, idx[i] = 8 * gather_index(i). Three arrays instead of two, and the offsets
+  // are the only input a unit-stride unit cannot produce.
+  task automatic fill_gather_inputs();
+    for (int unsigned e = 0; e < SN_ELEM; e++) begin
+      @(negedge clk);
+      pre_we   = 1'b1;
+      pre_addr = SA_ADDR + 64'(e) * 64'd8;
+      pre_data = $realtobits(real'(e));
+    end
+    for (int unsigned e = 0; e < SN_ELEM; e++) begin
+      @(negedge clk);
+      pre_we   = 1'b1;
+      pre_addr = SB_ADDR + 64'(e) * 64'd8;
+      pre_data = $realtobits(1.0);
+    end
+    for (int unsigned e = 0; e < SN_ELEM; e++) begin
+      @(negedge clk);
+      pre_we   = 1'b1;
+      pre_addr = SI_ADDR + 64'(e) * 64'd8;
+      pre_data = 64'(gather_index(e)) * 64'd8;   // byte offset, which is what an indexed load means
+    end
+    @(negedge clk);
+    pre_we = 1'b0;
+    $display("filled A[j] = j, B[i] = 1.0 and idx[i] = (7i) mod %0d for %0d elements", SN_ELEM,
+             SN_ELEM);
+  endtask
+
   // Run the loop kernel and check it. Separate from the smoke path because the two ask different
   // questions: smoke has a single result address to poll and eight elements to compare, while the
   // loop has no completion signal other than its own trap and 1024 elements to compare, and the
   // failures worth printing are a count, a first index and which strips went wrong.
-  task automatic run_stream_kernel(input bit dual);
+  task automatic run_stream_kernel(input bit dual, input bit gather);
     int unsigned   bad, first_bad;
     logic [63:0]   exp;
     logic [255:0]  bad_strips;
@@ -1585,17 +1620,22 @@ module tb_sxrv_soc;
     for (int unsigned e = 0; e < SN_ELEM; e++) begin
       peek_addr = SC_ADDR + 64'(e) * 64'd8;
       #1;
-      exp = $realtobits(3.0 * real'(e));
+      // The gather kernel's expectation is a *different* element of A for each output, and the index
+      // is not monotonic: idx = (7 e) mod N. With A[j] = j and B[i] = 1.0 that is idx + 1.0, exact in
+      // binary64 for every element here.
+      exp = gather ? $realtobits(real'(gather_index(e)) + 1.0) : $realtobits(3.0 * real'(e));
       if (peek_data !== exp) begin
         if (bad == 0) first_bad = e;
         bad_strips[(e / SVL) % 256] = 1'b1;
         bad++;
         if (bad <= 4)
-          $display("  C[%0d] = %016h, expected %016h (A + B)", e, peek_data, exp);
+          $display("  C[%0d] = %016h, expected %016h (%s)", e, peek_data, exp,
+                   gather ? "A[idx] + B" : "A + B");
       end
     end
-    chk($sformatf("all %0d elements of C are A + B (%0d wrong, first at %0d, %0d strips affected)",
-                  SN_ELEM, bad, first_bad, $countones(bad_strips)), bad == 0);
+    chk($sformatf("all %0d elements of C are %s (%0d wrong, first at %0d, %0d strips affected)",
+                  SN_ELEM, gather ? "A[idx] + B" : "A + B", bad, first_bad,
+                  $countones(bad_strips)), bad == 0);
 
     // The second output stream, when the kernel has one. D = A - B = i - 2i = -i, exact in binary64
     // for every element here, and distinct per element for the same reason C is.
@@ -1700,6 +1740,7 @@ module tb_sxrv_soc;
     SB_ADDR = 64'h0000_0000_8000_4000;
     SC_ADDR = 64'h0000_0000_8000_6000;
     SD_ADDR = 64'h0000_0000_8000_A000;
+    SI_ADDR = 64'h0000_0000_8000_8000;
     SN_ELEM = 1024;
     SVL     = 256;
     void'($value$plusargs("abase=%h", SA_ADDR));
@@ -1721,9 +1762,9 @@ module tb_sxrv_soc;
     ld_trace_en = $test$plusargs("ldtrace");
     sttrace_en  = $test$plusargs("sttrace");
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&
-        (kernel_name != "pipe") && (kernel_name != "len")) begin
+        (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe)", kernel_name);
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather)", kernel_name);
     end
 
     // Reset, preload, then release. Both images go in while the core is held in reset, so that no
@@ -1735,25 +1776,28 @@ module tb_sxrv_soc;
     if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
         (kernel_name == "len"))
       fill_stream_inputs();
+    if (kernel_name == "gather") fill_gather_inputs();
     repeat (4) @(negedge clk);
     rst_n = 1'b1;
 
-    if ((kernel_name == "stream") || (kernel_name == "len")) begin
+    if (kernel_name == "gather") begin
+      run_stream_kernel(1'b0, 1'b1);
+    end else if ((kernel_name == "stream") || (kernel_name == "len")) begin
       // The loop kernel announces itself by reaching its own trap: there is no single result
       // element to poll, and polling one would race the analogue of eleven strips.
-      run_stream_kernel(1'b0);
+      run_stream_kernel(1'b0, 1'b0);
     end else if (kernel_name == "dual") begin
       // The same shape with a second output stream: C = A + B and D = A - B. What it adds is the
       // one thing soc_stream cannot show - a ready compute and a ready store in the same cycle,
       // which is the overlap the second dispatch port exists for.
-      run_stream_kernel(1'b1);
+      run_stream_kernel(1'b1, 1'b0);
     end else if (kernel_name == "pipe") begin
       // The same arithmetic as `stream` with the schedule the second dispatch port is for: the
       // store of a strip is issued after the next strip's loads, so that when it becomes the oldest
       // entry and dispatches, the next strip's computation is already eligible on the other port.
       // The result array is the same C = A + B, so the same checks apply; what changes is the
       // overlap, and that is what the dispatch counters report (report 15 section 15.55).
-      run_stream_kernel(1'b0);
+      run_stream_kernel(1'b0, 1'b0);
       // No check on the pairing. It does not fire on this kernel, section 15.55 shows from the
       // dispatch trace why it cannot with one memory context and one vector ALU, and a check that
       // asserts the absence of a feature is one that has to be deleted the day the feature arrives.
