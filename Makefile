@@ -63,7 +63,7 @@ SOC_DEFS   ?=
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
-        soc-prog-pipe soc-prog-len soc-len soc-len-short soc-stale-check \
+        soc-prog-pipe soc-prog-len soc-len soc-len-short soc-stale-check soc-diff soc-diff-stream \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -426,6 +426,29 @@ soc-len: soc-target soc-stale-check
 	  +abase=0x80020000 +bbase=0x80080000 +cbase=0x800E0000 +max_cycles=2000000
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_len64k.hex +kernel=len +n=65536  +osd=4 \
 	  +abase=0x80100000 +bbase=0x80200000 +cbase=0x80300000 +max_cycles=8000000
+
+# The per-retired-instruction differential (reports/15 section 15.85). `sim-diff` compares the array
+# a kernel leaves in memory; this compares the stream that produced it, every PC in order and every
+# integer writeback, against the same source run in Spike. Both targets are outside `check` for the
+# same reason `spike-golden` is: they need the RISC-V toolchain and Spike, and skip cleanly without
+# them.
+#
+# Two programs, because Spike's ceiling is a 4096-bit VLEN and Aurora's is 16384: at SEW=64 that is
+# 64 elements against 256, so `vsetvli` returns a different vl unless the program asks for a length
+# both can honor. `soc_len_vl64` asks for 64 and gets the full comparison; `soc_stream` asks for
+# 256, which only Aurora has, so there the PC stream is compared and the values are left to
+# `sim-diff`'s goldens.
+soc-diff: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_len_vl64.hex +kernel=len +n=1024 +osd=4 \
+	  +abase=0x80002000 +bbase=0x80004000 +cbase=0x80006000 +ctrace
+	@$(PYTHON) scripts/check_commit_trace.py --src verif/toolchain/soc/soc_len.S \
+	  --cflags "-DVL=64 -DNSTRIP=16" --hex verif/toolchain/golden/soc_len_vl64.hex \
+	  --isa rv64gcv_zvl4096b --dut $(BUILD)/ctrace.log
+
+soc-diff-stream: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_stream.hex +kernel=stream +ctrace
+	@$(PYTHON) scripts/check_commit_trace.py --src verif/toolchain/soc/soc_stream.S \
+	  --hex verif/toolchain/golden/soc_stream.hex --pcs-only --dut $(BUILD)/ctrace.log
 
 # The reference result of verif/toolchain/rvv_triad.S, produced by Spike. Not part of `check`:
 # it needs the RISC-V GNU toolchain and a Spike binary, and the upstream build is a fifteen-minute

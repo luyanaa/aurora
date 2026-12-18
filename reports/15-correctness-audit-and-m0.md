@@ -6904,3 +6904,145 @@ One operational note worth recording: instrumenting a build-tree file with `git 
 recovered from the submodule's own `.git` inside the build tree, and the tree is regenerable, so nothing was
 lost - but the safe form is to edit with a script and never to redirect into a source file whose content you
 have not just read.
+
+### 15.85 The retired stream itself: 326 instructions, 122 values, and two defects the audit had not seen
+
+M1.4 asked for the differential to compare *each retired instruction* rather than the final array. Every
+comparison in this report until now has been the other kind: `make sim-diff` reads the array a kernel leaves in
+memory and compares it against Spike's golden, which catches a wrong answer but not a wrong path - a program
+that arrives at the right array through the wrong instructions passes. This section builds the other one, and it
+found two things on the way that have nothing to do with the differential.
+
+#### 15.85.1 What is compared, and where it comes from
+
+Two records, one per side.
+
+The testbench writes `build/ctrace.log` under `+ctrace`, one line per retired instruction, **both commit ports**
+in program order:
+
+```
+<cycle> <pc> <fu> <rd> <result>
+```
+
+Spike writes, under `--log-commits`:
+
+```
+core   0: 3 0x0000000080000000 (0x000002b7) x5  0x0000000000080000
+```
+
+The `3` is the privilege mode, the parenthesised word is the instruction, and what follows is the architectural
+state that instruction committed: `x5 0x...` for an x-register, `v3 0x...` for a whole vector register,
+`c1_fflags 0x...` for a CSR, `mem 0x...` for an address a load or a store touched.
+`scripts/check_commit_trace.py` parses both, skips Spike's ROM (five commits that jump to the payload), aligns
+on the DUT's first PC and then compares, in order: every PC, and the index and value of every integer writeback
+masked to 64 bits.
+
+Two operational points, both learned by failing:
+
+* **The ROM is not optional.** Spike executes five commits at `0x1000` before jumping to `0x8000_0000`, so a
+  comparison that starts at the first line of its log compares a ROM against a program.
+* **A plain run cannot be used.** All of these programs end in a self-jump, so a plain `spike --log-commits` has
+  to be killed by a timeout, and the log it leaves is truncated at whatever the stdio buffer happened to flush -
+  the first attempt looked like Spike stopping after `li t4, 256`. The harness runs in debug mode with
+  `run <N>` and `quit`, which stops on an instruction count and exits 0.
+
+#### 15.85.2 `vsetvli` returns a different `vl` on the two machines, and Spike has a ceiling
+
+The obvious program to compare is `soc_stream`: 1024 elements in four strips of 256, the kernel every other
+section of this report measures. It cannot be compared on values, and the reason is not a defect on either
+side. Spike derives VLEN from the ISA string's `zvl` and **rejects a VLEN above 4096 bits**
+(`Spike does not support VLEN > 4096`), so `--isa=rv64gcv_zvl4096b` gives VLMAX = 64 elements at SEW = 64
+against Aurora's 256. `vsetvli` returns min(AVL, VLMAX), so Spike returns 2 for `soc_stream`'s requested 256 and
+Aurora returns 256, and from that instruction on every scalar both machines derive - `slli t6, t5, 3`, the three
+pointer advances - legitimately differs.
+
+So the differential runs two programs:
+
+| target | program | `vl` | compared | measured |
+| --- | --- | --- | --- | --- |
+| `make soc-diff` | `soc_len.S`, `-DVL=64 -DNSTRIP=16` | 64 on both | PCs and every integer writeback | **326 retires, 122 writebacks, 0 mismatches** |
+| `make soc-diff-stream` | `soc_stream.S` | 256 vs 2 | PCs only | **188 retires, 0 mismatches**, 50 writebacks not compared |
+
+`soc_len.S` built with `-DVL=64` asks for a length both machines can honor, so VLMAX is irrelevant and every
+scalar agrees. That is the full differential, and it is also the honest limit of it: the program exercises 64
+of Aurora's 256 elements per strip, so it covers control flow, the CSR readback of `vl` into `t5`, the pointers,
+the loop bounds and the store addresses completely, and covers the full-width datapath only through
+`make soc-diff-stream`'s PC stream and `sim-diff`'s arrays.
+
+The accounting, printed by the script so the gap is visible rather than implied: of `make soc-diff`'s 326
+retires, 122 carried an x-register writeback and were compared, **48** carried an FP or vector register write
+(not compared), **80** a CSR write (not compared), **51** a memory access (not compared). The trace holds 43
+distinct PCs - the whole program, including the end-of-program spin, which contributes its last 104 retires.
+
+#### 15.85.3 The reference runs a different image, and the check that it does not
+
+The SoC images never set `mstatus.FS`/`mstatus.VS`, and the ISA says an FP or vector instruction with
+`mstatus.VS = 0` raises an illegal-instruction exception. Spike enforces that; its reset value is 0. So Spike
+stops at the first `vsetvli` - and stops *silently*: the trap vectors to `mtvec`, which is 0, which is unmapped,
+so the fetch fault re-traps and the machine sits in a loop that commits nothing at all. The symptom is a log
+that ends after `li t4, 256` and a process that never exits.
+
+The fix is a four-instruction prelude linked **in front of** the same source on the Spike side only:
+
+```
+_spike_entry:  li   t0, (3 << 13) | (3 << 9)      # FS = VS = Dirty
+               csrs mstatus, t0
+               j    _start
+```
+
+The prelude is linked *after* the payload, so the payload keeps its address and its bytes, and this is not
+asserted but **checked**: the script compares the reference's `.text` prefix against the committed hex image the
+testbench loaded, and refuses to compare anything if a byte differs. That check earned its keep immediately - it
+is what caught the image's last word being zero-padded to a whole 64-bit word where the reference had the
+prelude's first instruction there (`0x000000000000006f` against `0x829b62990000006f`).
+
+The prelude clobbers `t0`, which is safe because it runs before the payload and every program in
+`verif/toolchain/soc/` begins by loading `t0` - but it is a coupling, so it is written down here rather than
+left in the script.
+
+#### 15.85.4 Two defects found on the way
+
+**The trace's first version lost 12% of the program.** It read `commit_instr_i[0]` and `commit_ack_o[0]`, which
+is what the existing retire watchdog in the testbench reads and enough for what that watchdog is for. This
+configuration retires **two** instructions per cycle (`NrCommitPorts: 2`), so the first trace held **165 of the
+188** retires of `soc_stream` - every second instruction of each dual-commit cycle missing, and the resulting
+stream still looked plausible, because a program with every other instruction removed is a program. The port
+loop is now explicit and the trace is a record of the program.
+
+**The DUT has no vector-legality check at all.** The images run `vsetvli`, `vle64.v`, `vfadd.vv` and `vse64.v`
+with `mstatus.VS = 0` and retire them, which is not permitted behaviour. CVA6 knows the field
+(`riscv::SSTATUS_VS = 'h00000600` is in its read and write masks) but nothing in the pipeline raises an
+exception on it, and Aurora's vector instructions arrive through the CV-X-IF shim where no check reads it
+either. This is an M1 correctness item, not a simulation artefact: a hart that executes vector instructions
+with `mstatus.VS = 0` is a hart on which a context switch that saved and restored `mstatus` would not restore
+the vector state, because software would have had no reason to save it. The fix has two halves - Aurora traps on
+`VS = 0` for a vector micro-op, and the images gain the same two instructions the Spike prelude uses - and the
+second half moves every quoted cycle count in §15.76-§15.84 by a handful of cycles, so it is a change to make
+once, deliberately, and not in the middle of a measurement series.
+
+#### 15.85.5 It is a check, not a formality
+
+A differential that has never failed is a differential that has never run. Four mutations of a *passing* trace,
+each one line of a file:
+
+| mutation | result |
+| --- | --- |
+| one PC replaced with another program's PC | 1 mismatch, `pc`, reported with the cycle and both PCs |
+| one integer result's low bit flipped | 1 mismatch, `value`, `0x80109` against `0x80009` |
+| one retire's `rd` changed 5 -> 6 | 1 mismatch, `rd` |
+| one retire deleted from the middle | 9 mismatches, from retire 200 on |
+
+The `rd` case is why a writeback Spike records is not skipped when the trace's `rd` disagrees: that disagreement
+is itself the divergence. A first attempt at this comparison wrote `if spike wrote x5 and dut rd == 5` and
+silently *passed* the mutated trace, which is exactly the shape of check this section exists to avoid.
+
+#### 15.85.6 What it does not cover, and the next step
+
+Not covered by this section: vector and FP register values (48 of 326 retires), CSR writes (80 of 326), and
+memory contents. The first is a property of the probe bus, which is CVA6's commit stage and not the vector
+machine; comparing vector values needs a VRF shadow or a vector-writeback port, and that is a real piece of work
+rather than a testbench line. The CSR gap is smaller than it looks: `vsetvli`'s result reaches the trace as
+`t5`'s writeback and *is* compared, 16 times, so `vl` itself is checked even though `vl`'s CSR is not.
+
+The next step in this series is no longer M1.4. It is M2: group-level chaining in the operand collector, which
+`sim-diff` and this differential both stand behind as regressions.

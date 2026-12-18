@@ -1081,6 +1081,7 @@ module tb_sxrv_soc;
   // unit testbenches use; it is diagnosis, not a check.
   // ---------------------------------------------------------------------------
   bit               trace_en;
+  integer           ctrace_fd;      // retire trace file, opened by +ctrace
   logic [63:0]      dbg_pc;
   logic             dbg_valid, dbg_ack, dbg_fu, dbg_ex;
   logic [3:0]       dbg_fu_e;
@@ -1100,6 +1101,24 @@ module tb_sxrv_soc;
   assign dbg_result = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[0].result;
   assign dbg_ex     = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[0].ex.valid;
 
+  // Both commit ports, for the retire trace only. The block above watches port 0, which is enough
+  // to see that the pipeline is or is not retiring, and that is what it is for. A trace of the
+  // program has to hold every instruction, and this configuration retires two per cycle
+  // (`NrCommitPorts: 2`): reading port 0 alone loses every second instruction, which turns a
+  // differential against Spike into a comparison of half a program that happens to agree.
+  logic [63:0]      dbg_pc_p     [CVA6Cfg.NrCommitPorts];
+  logic [3:0]       dbg_fu_p     [CVA6Cfg.NrCommitPorts];
+  logic [4:0]       dbg_rd_p     [CVA6Cfg.NrCommitPorts];
+  logic [63:0]      dbg_result_p [CVA6Cfg.NrCommitPorts];
+  logic [CVA6Cfg.NrCommitPorts-1:0] dbg_ack_p;
+  for (genvar gp = 0; gp < CVA6Cfg.NrCommitPorts; gp++) begin : gen_ctrace_port
+    assign dbg_pc_p[gp]     = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[gp].pc;
+    assign dbg_fu_p[gp]     = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[gp].fu;
+    assign dbg_rd_p[gp]     = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[gp].rd;
+    assign dbg_result_p[gp] = i_core.i_cva6_pipeline.commit_stage_i.commit_instr_i[gp].result;
+    assign dbg_ack_p[gp]    = i_core.i_cva6_pipeline.commit_stage_i.commit_ack_o[gp];
+  end
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       retire_count        <= 0;
@@ -1110,6 +1129,15 @@ module tb_sxrv_soc;
     end else begin
       if (dbg_ack) begin
         retire_count   <= retire_count + 1;
+        // Machine-readable retire trace for the per-instruction differential against Spike
+        // (reports/15 section 15.85). One line per retired instruction, in program order: cycle,
+        // pc, fu, rd, result. Both ports, port 0 first, because the whole point of the file is
+        // that no instruction is missing from it.
+        if (ctrace_fd != 0)
+          for (int unsigned p = 0; p < CVA6Cfg.NrCommitPorts; p++)
+            if (dbg_ack_p[p])
+              $fdisplay(ctrace_fd, "%0d %016h %0d %0d %016h",
+                        cycles, dbg_pc_p[p], dbg_fu_p[p], dbg_rd_p[p], dbg_result_p[p]);
         last_retire_pc <= dbg_pc;
         stall_cycles   <= 0;
         same_pc_count  <= (dbg_pc == last_retire_pc) ? same_pc_count + 1 : 0;
@@ -1648,6 +1676,14 @@ module tb_sxrv_soc;
       data_hex = (kernel_name == "smoke") ? "verif/toolchain/golden/soc_smoke_data.hex" : "";
     void'($value$plusargs("max_cycles=%d", max_cycles));
     trace_en = $test$plusargs("trace");
+    ctrace_fd = 0;
+    if ($test$plusargs("ctrace")) begin
+      ctrace_fd = $fopen("build/ctrace.log", "w");
+      if (ctrace_fd == 0) begin
+        errors++;
+        $display("  FAIL could not open build/ctrace.log");
+      end
+    end
     SA_ADDR = 64'h0000_0000_8000_2000;
     SB_ADDR = 64'h0000_0000_8000_4000;
     SC_ADDR = 64'h0000_0000_8000_6000;
