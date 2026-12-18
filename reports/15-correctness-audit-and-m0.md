@@ -7336,3 +7336,104 @@ bus for scattered access, or an index pattern with locality and a coalescer to e
 which this index pattern rewards), more addresses per cycle (the review's H3, more than one AR channel), and
 only then depth. That is a different order from the one the review proposed, and it comes from a table
 rather than from an argument.
+
+### 15.89 Per strip, not per program: 38% and 82% of two different floors
+
+Every kernel number in this report is total cycles from reset release to the last element in memory, and that
+is the wrong number for the question the milestones ask. §15.76 fitted `T(N) = 337 + 0.772 N` to four lengths
+and §15.83 revised it to `342.5 + 0.74835 N`, both reading as 1.336 elements per cycle of steady state; §15.87
+then read 4 629 cycles for 1 024 gathered elements as "latency-exposed". Both readings mix three different
+things - a startup, a per-strip rate, and a closing drain - and the testbench has printed the means to separate
+them since §15.54: a strip's store completes once per strip, so consecutive store completions bound one strip
+each.
+
+One detail of that print is worth stating because it changes how its lines read: the first store completion
+only initialises the marker (the print is guarded on `st_strip != 0`), so the line labelled "strip 1" reports
+the interval between the *first and second* store completions, not the time from reset. The deltas are correct
+intervals; the cumulative cycle numbers on the same line are what identify which strip they belong to.
+
+#### 15.89.1 The intervals, and how far each kernel is from its own beat floor
+
+`+osd=4 +lat=0`, 1 024 elements each (4 strips of 256 for `stream`, `pipe` and `gather`; 8 strips of 128 for
+`dual`):
+
+| kernel | strip intervals (cycles) | closing window | a strip | **elements/cycle** | beats/strip (r / w) | read-channel floor | at the floor |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `stream` | 169, 169, 169 | 118 | 169 | **1.514** | 64 / 32 | 64 cyc = 4.00 | 38% |
+| `dual` | 47, 241, 47, 241, 47 | 208 | 144 | **0.889** | 64 / 64 | 64 = 2.00 | 44% |
+| `pipe` | 119, 119, 50 | 105 | *unsettled* | 2.15 or 3.03 | 64 / 32 | 64 = 4.00 | 54-76% |
+| `gather` | 392, 392, 392 | 1 945 | 392 | **0.653** | 320 / 32 | 320 = 0.80 | 82% |
+
+The floor is the read channel's: a strip needs `read_beats` of them and the channel accepts one per cycle, and
+read and write are separate channels, so a strip's 64 reads and 32 writes overlap.
+
+#### 15.89.2 What the intervals establish, and one thing they do not
+
+**`stream` is a rate: 169 cycles per strip, and it is the same at every length.** `soc_len` builds the same
+source at 1K, 4K, 16K and 64K, and the first interval is 169 cycles in all four - a 64x change in program
+length moves it not at all. That is what makes it a property of the strip rather than of the program, and it
+is what the per-program average is not.
+
+**The gather is at 82% of its own floor**, and its floor is low (0.80 elements/cycle) because 320 beats carry
+256 elements. Being near it means being near the transaction count, not near the machine. This retracts
+§15.87's "latency-exposed, not bandwidth-saturated": at 82% of its beat floor the gather is beat-bound, and its
+8x over-fetch is the whole of its cost. §15.88 reached the same conclusion from the other direction, by
+sweeping depth and finding no lever; this reaches it by bounding the rate.
+
+**`stream` and `gather` are the two controlled points and they are same-length, same-slots, different traffic:
+38% and 82%.** The same element count with 5x the read beats takes 2.3x as many cycles per strip, which is
+almost exactly the beat ratio (320/64 = 5x beats against 2.3x cycles) - the gather's extra beats are *partly*
+hidden by the fact that its 8x over-fetch is spread over a longer strip, which is why it looks *more*
+efficient against its own floor while being much slower in absolute terms.
+
+**`pipe`'s cadence is not settled in four strips, and this section does not claim it.** Its intervals are 119,
+119 and 50 cycles; the program is fully unrolled (`soc_pipe.S` has no loop and no `-DNSTRIP`), so four strips
+is all there is and the pipeline is still filling at the end of the run. Read as pairs the rate is 512
+elements per 169 cycles (3.03 elements/cycle, 76% of the floor); read as the mean of the two equal intervals
+it is 2.15 (54%). The epilogue window of 105 cycles after a 50-cycle interval says the last strip is not the
+steady state either. **Deciding it needs an eight-strip unrolled image** - a register-rotated extension of the
+same source, not a new idea - and until then the honest statement is that `pipe` is between 2.15 and 3.03 and
+that the software pipeline is worth at least 1.4x over `stream`'s 1.514.
+
+**`dual` alternates 47 and 241**, a period of 288 cycles for two 128-element strips, i.e. 0.889 elements per
+cycle. The alternation is the two output streams: one store completes 47 cycles after the previous, the next
+pair takes 241, because two stores per strip means the second is admitted only after the first retires.
+
+#### 15.89.3 The closing window, which is the largest unattributed number in the report
+
+The last column of the table above is a window the bench opens at the final store and closes when the run
+ends - with the scalar program already parked at its self-jump and, in every case, **zero idle cycles**, i.e.
+the vector machine is busy throughout:
+
+| kernel | closing window | share of the run |
+| --- | --- | --- |
+| `stream` | 118 | 11% |
+| `pipe` | 105 | 11% |
+| `dual` | 208 | 12% |
+| `gather` | **1 945** | **51%** |
+| `len` at 64K | **6 565** | **13%** |
+
+The gather's is half its run, which is the whole of why §15.87 read it as latency-bound: the average included
+a window in which the gather has finished its useful work. And the 64K one explains the length fit: `660 +
+256 x 169 = 43 924` against a measured 50 151 leaves **6 227 cycles**, which the bench attributes to the same
+kind of window. That is why §15.76's slope is 0.748 cycles per element (191.5 per strip) while the strip is
+169 - the slope fits the strip *plus* roughly 22 cycles per strip of closing window, which grows with strip
+count and is invisible in any single short run. The four-point fit is not wrong; it measures the time to
+*finish a program*, which is not the machine's throughput.
+
+**What it is, is not established, and it is left open.** Candidates: the store-commit handshake (a vector
+store is admitted to commit through CVA6's commit stage, and ~22 cycles per strip is the right order for a
+grant plus a drain), the `fence.i` that ends these programs (it flushes the write-back D-cache in this
+configuration), and the DONE-store writeback the bench polls. Naming it needs one probe on the handshake
+§15.79 instrumented for the store. It is recorded rather than guessed because every other number here is a
+per-strip rate and this one is per program: a measurement with the wrong window misleads twice.
+
+#### 15.89.4 A metric that was written, disagreed with the log, and was removed
+
+A `steady:` line was added to the testbench to compute these rates from an array of marker cycles. It was
+removed again before this section was written: its output disagreed with the marker lines the bench already
+prints (`stream`'s mean came out 169 where the markers say `(1 117 - 830) / 2 = 143`), so its arithmetic was
+wrong somewhere not yet found. All numbers above come from the marker lines themselves, which predate this
+section and print their own deltas. A metric that cannot be reconciled with the log it is derived from does
+not ship, and the discrepancy is recorded here rather than debugged at the cost of the measurements it was
+meant to summarise.
