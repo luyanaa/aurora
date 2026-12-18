@@ -7424,7 +7424,13 @@ count and is invisible in any single short run. The four-point fit is not wrong;
 **What it is, is not established, and it is left open.** Candidates: the store-commit handshake (a vector
 store is admitted to commit through CVA6's commit stage, and ~22 cycles per strip is the right order for a
 grant plus a drain), the `fence.i` that ends these programs (it flushes the write-back D-cache in this
-configuration), and the DONE-store writeback the bench polls. Naming it needs one probe on the handshake
+configuration), and the DONE-store writeback the bench polls.
+
+> **Superseded by §15.90.** The window is the `fence.i`, its column in the table above is measured to the end of
+> the simulation rather than to the cycle the bench closes, and the "zero idle cycles, vector machine busy
+> throughout" sentence below is wrong: 6 565 of the 64K row is the bench's own comparison with the DUT idle.
+> §15.90 also removes 0.0997 cycles per element of the same bench time from the length fit, which turns the
+> fitted 1.316 into 1.514 elements per cycle. Naming it needs one probe on the handshake
 §15.79 instrumented for the store. It is recorded rather than guessed because every other number here is a
 per-strip rate and this one is per program: a measurement with the wrong window misleads twice.
 
@@ -7437,3 +7443,131 @@ wrong somewhere not yet found. All numbers above come from the marker lines them
 section and print their own deltas. A metric that cannot be reconciled with the log it is derived from does
 not ship, and the discrepancy is recorded here rather than debugged at the cost of the measurements it was
 meant to summarise.
+
+### 15.90 The closing window is a `fence.i`, and one tenth of the fitted slope is the bench
+
+§15.89.3 left the closing window open and named three candidates. Two of them are now excluded and the third
+is confirmed, with a number: the window is the `fence.i` that ends each of these programs, waiting for the
+write-back D-cache to acknowledge a flush. The core is held in the controller's fence state for the whole
+interval, so no instruction retires in it, and the vector machine is empty. `stream`, `dual`, `pipe` and every
+length of `soc_len` pay 19 cycles for it; `gather` pays 2 067, and that is 54% of the gather's run. The
+difference is exactly 2 048 cycles - the D-cache's line count at 32 KiB and 128-bit lines - and it is *not*
+attributable to data movement, because the flush writes back the same two lines in every kernel measured.
+
+#### 15.90.1 Two probes, one of which needed no rebuild
+
+The retire trace the differential already writes (`+ctrace`) answers the question's first half on its own:
+after the `fence.i` retires at cycle 2 341 the next retirement is the program's self-jump at 4 422, so the
+window contains **zero retires**. It is a stall, not issued work, which already rules out the store-commit
+handshake as the thing being timed: a commit grant stalls one instruction, and this stalls the pipeline.
+
+Naming the stall's owner needed two signals, both of which the testbench can see from the hierarchy it already
+reaches: `i_core.i_cva6_pipeline.dcache_flush_o` (the controller holds it high until the cache acknowledges,
+`controller.sv`: `if (flush_dcache_ack_i && fence_active_q) …`) and
+`i_core.gen_cache_subsystem.i_cache_subsystem.dcache_flush_ack_o`. Sampling them every 100 cycles under `+hole`
+gives the whole shape: `dcflush` rises at 2 342, stays high with the acknowledge low while the I-cache offers
+nothing (`icreq=icrdy=0`) and the VIQ empties at about 3 000, and the acknowledge arrives at 4 408 - one cycle
+after which the self-jump retires and the bench closes its window.
+
+A second, permanent line reports the same thing without a plusarg, and also counts the traffic the core's own
+port carries while the flush is outstanding, because that is what separates a directory walk from a write-back
+of held data:
+
+```
+flush: dcache 2067 cycles [1559..3625] ack=3625, core port during it ar=0 aw=2 w=4
+```
+
+#### 15.90.2 Every kernel's flush: same traffic, two durations
+
+`+osd=4`, 1 024 elements each; "tail" is run end minus the cycle the acknowledge arrives, i.e. the bench's own
+back-door comparison of the result arrays, during which the DUT is idle:
+
+| kernel | run cycles | flush cycles | flush window | tail | read / write bursts during flush |
+| --- | --- | --- | --- | --- | --- |
+| `stream` | 1 117 | **19** | [878..896] | 221 | 0 / 2 |
+| `dual` | 1 692 | **19** | [1 243..1 261] | 431 | 0 / 2 |
+| `pipe` | 992 | **19** | [471..489] | 503 | 0 / 2 |
+| `gather` | 3 846 | **2 067** | [1 559..3 625] | 221 | 0 / 2 |
+
+The write-back is identical in all four: two write bursts (the sentinel line and the DONE line), four beats
+total, and no reads. So the gather's extra 2 048 cycles move no data. §15.89.3's remaining candidates are
+settled by construction: the DONE-store write-back is the first of those two bursts and it happens inside the
+19-cycle case as well, and the store-commit handshake cannot produce a retire-free interval.
+
+#### 15.90.3 The 2 048 cycles are bounded but not attributed
+
+Five experiments, each a rebuild of one kernel image (seconds) rather than of the RTL:
+
+| variant of `soc_gather` | flush cycles |
+| --- | --- |
+| `+osd=1` / `2` / `4` / `8` | 2 067 at all four |
+| indexed load replaced by a unit-stride load | 2 067 |
+| index and gather-base addresses moved to other 4 KiB pages | 2 067 |
+| 4 096-iteration scalar delay before the DONE store, so the vector machine is long drained | 2 067 |
+| a second `fence.i` immediately after the first | 3 (the second one) |
+
+So the extra cost is not memory depth, not the indexed access, not the addresses, not outstanding vector
+traffic, and it does not repeat once the first flush has run: it is a property of the *first* flush in that
+image. 2 048 being the line count is the shape of a full directory walk, but the trace cannot separate "walk
+the directory" from "wait 2 048 cycles for something", and nothing inside the window is Aurora RTL - it is
+CVA6's adapter and HPDcache's flush path. It is recorded as measured and unattributed rather than explained.
+What it is *not* is vector work, and that is all the throughput numbers need.
+
+#### 15.90.4 Correction to §15.89.3: the window was measured to the wrong cycle
+
+§15.89.3 reported a "closing window" of 118 / 105 / 208 / 1 945 / 6 565 cycles and said that in every case the
+window ran with **zero idle cycles, i.e. the vector machine busy throughout**. Both statements come from the
+same two mistakes and both are wrong.
+
+**The arithmetic.** The window was computed as `cycles - st_mark_cyc` at the end of the run, which is the
+interval from the last store completion to the *end of the simulation*, not to the cycle the bench closes its
+window. For `len` at 64K the bench closes at 43 495 - *before* the last strip's store completion at 43 586 -
+so the true closing window there is negative and the 6 565 cycles are the bench comparing 3 x 65 536 elements
+through the back door with the DUT idle. The same measurement printed "0 idle" for that run because
+`sc_total_cyc` and `sc_empty_cyc` stop counting once `sc_done_q` is set; nothing was busy, the counter was
+simply not running any more.
+
+**The conclusion that followed.** Since the vector machine is idle during the tail and held in the fence
+during the flush, "the vector machine is busy throughout" does not hold for any of the five rows. For the
+gather at `+osd=1` the epilogue line prints 1 479 idle cycles of 1 684 - the opposite of what §15.89.3 says it
+printed.
+
+#### 15.90.5 What the fit was absorbing: 0.0997 cycles per element of bench time
+
+The tail is not a constant. Across the four lengths of the same source it is 221, 529, 1 757 and 6 656 cycles:
+
+| N | total cycles | tail | total minus tail |
+| --- | --- | --- | --- |
+| 1 024 | 1 117 | 221 | 896 |
+| 4 096 | 3 453 | 529 | 2 924 |
+| 16 384 | 12 793 | 1 757 | 11 036 |
+| 65 536 | 50 151 | 6 656 | 43 495 |
+
+The tail fits `120.6 + 0.09973 N`: the bench's per-element comparison costs **0.0997 cycles per element**, which
+is 10% of the fitted slope §15.76 (0.772) and §15.83 (0.748) published. Refitting the same four points after
+subtracting it:
+
+```
+T_measured = 339.5 + 0.76007 N     -> 1.316 elements/cycle   (what the report said)
+T_minus_bench = 218.9 + 0.66034 N  -> 1.514 elements/cycle   (the machine)
+```
+
+and 0.66034 cycles per element is 169.0 cycles per 256-element strip - the interval §15.89.1 read from the
+store-completion markers, 169, to four digits. **The two independent measurements now agree**, which is the
+useful part: the marker rate was right, the fit was right about its own points, and the difference between
+them was the harness. §15.89.3's "roughly 22 cycles per strip of closing window" is this tail: 0.0997 x 256 =
+25.5, against the 22 the fit implied.
+
+So the number to quote for `stream` at `+osd=4` is **1.514 elements per cycle**, and every earlier
+elements-per-cycle figure that came from dividing elements by the *run's* cycles is 12% pessimistic by
+construction.
+
+#### 15.90.6 What changed in the harness, and what did not
+
+Added: the `flush:` summary line (always printed, 19 cycles of output), and `+hole` sampling (off by default).
+Not changed: the kernel images. Their end-of-program `fence.i` buys exactly one thing - the `note: the done
+flag is still in the data cache` line becomes a silent success - and the array comparison, which is the actual
+evidence, does not need it. Removing it would delete the gather's 2 067 cycles from the run time, and it is
+left in place on purpose: the differential (`soc-diff-gather`) compares the retired stream against Spike, and
+a barrier at the end of a program is worth having in that stream. The cost is now printed separately on every
+run, so no future section can count it as vector time by accident.

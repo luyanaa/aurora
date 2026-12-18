@@ -1331,6 +1331,66 @@ module tb_sxrv_soc;
     end
   end
 
+  // ---------------------------------------------------------------------------
+  // Who owns the closing window (report 15 section 15.90)
+  //
+  // Section 15.89 could not attribute the interval between a kernel's last store completion and the
+  // cycle the bench stops counting: 11-12% of a short kernel, 51% of the gather's run. The retire
+  // trace answers the first half of the question without a probe - nothing retires at all in that
+  // interval, so it is a stall and not issued work - and this block names the stall's owner. A
+  // `fence.i` retires, the controller asserts `flush_dcache_o` and waits for the cache's ack, so the
+  // two signals split the interval three ways: the core before the flush, the cache during it, and
+  // the core after it. Sampling every HOLE_SAMPLE cycles keeps the log short; `+hole` is off by default so
+  // the ordinary kernels print what they always printed.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned HOLE_SAMPLE = 100;
+  logic             pr_dcflush, pr_dcack;
+  int unsigned      pr_dcflush_cyc, pr_dcflush_first, pr_dcflush_last;
+  int unsigned      pr_dcack_first, pr_dcack_cyc;
+  logic             pr_hole_en;
+  // Traffic the core's own memory port carries while the flush is outstanding. A flush that moves one
+  // or two dirty lines is a directory scan; a flush that moves thousands of beats is a write-back of
+  // data the cache was holding, and the two have nothing in common as a cost model.
+  int unsigned      pr_dc_aw, pr_dc_w, pr_dc_ar;
+  assign pr_dcflush = i_core.i_cva6_pipeline.dcache_flush_o;
+  assign pr_dcack   = i_core.gen_cache_subsystem.i_cache_subsystem.dcache_flush_ack_o;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      pr_dcflush_cyc   <= 0;
+      pr_dcflush_first <= 0;
+      pr_dcflush_last  <= 0;
+      pr_dcack_first   <= 0;
+      pr_dcack_cyc     <= 0;
+      pr_dc_aw         <= 0;
+      pr_dc_w          <= 0;
+      pr_dc_ar         <= 0;
+    end else begin
+      if (pr_dcflush) begin
+        pr_dcflush_cyc <= pr_dcflush_cyc + 1;
+        if (pr_dcflush_first == 0) pr_dcflush_first <= cycles;
+        pr_dcflush_last <= cycles;
+      end
+      if (pr_dcack) begin
+        pr_dcack_cyc <= pr_dcack_cyc + 1;
+        if (pr_dcack_first == 0) pr_dcack_first <= cycles;
+      end
+      if (pr_dcflush) begin
+        if (core_req.ar_valid && core_resp.ar_ready) pr_dc_ar <= pr_dc_ar + 1;
+        if (core_req.aw_valid && core_resp.aw_ready) pr_dc_aw <= pr_dc_aw + 1;
+        if (core_req.w_valid && core_resp.w_ready) pr_dc_w <= pr_dc_w + 1;
+      end
+      // The window is enabled by the plusarg at time zero and by nothing else: a sample that only
+      // started after the last strip would have to guess where the strip ended.
+      if (pr_hole_en && ((cycles % HOLE_SAMPLE) == 0) && (cycles > 2000))
+        $display("hole: [%0d] pc=%016h v=%0b dcflush=%0b(%0d) dcack=%0d icreq=%0b icrdy=%0b vq=%0d same=%0d",
+                 cycles, dbg_pc, dbg_valid, pr_dcflush, pr_dcflush_cyc, pr_dcack_cyc, pr_cache_req,
+                 pr_cache_ready, vec_count, same_pc_count);
+    end
+  end
+
+  initial pr_hole_en = $test$plusargs("hole");
+
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       pch_used   <= 0;
@@ -2005,6 +2065,9 @@ module tb_sxrv_soc;
         end
       end
     end
+    $display("flush: dcache %0d cycles [%0d..%0d] ack=%0d, core port during it ar=%0d aw=%0d w=%0d",
+             pr_dcflush_cyc, pr_dcflush_first, pr_dcflush_last, pr_dcack_first, pr_dc_ar, pr_dc_aw,
+             pr_dc_w);
     $display("port0: prologue bursts=%0d beats=%0d blocked=%0d | body bursts=%0d beats=%0d blocked=%0d",
              p0_ar_pro, p0_beat_pro, p0_blk_pro, p0_ar_bod, p0_beat_bod, p0_blk_bod);
     for (int unsigned s = 0; s < p0_tab_n; s++)
