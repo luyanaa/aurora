@@ -383,7 +383,10 @@ module sxrv_backend #(
       .VRF_REGS    (REGS),
       .AXI_DATA_W  (AXI_DATA_W),
       .AXI_ID_W    (AXI_ID_W),
-      .ELEM_BITS   (EBITS)
+      .ELEM_BITS   (EBITS),
+      // Beats of store buffer per lane, from the package so the depth sweep is a command-line
+      // define rather than an edit (reports/15 section 15.82).
+      .ST_FIFO     (sxrv_pkg::ST_FIFO_BEATS)
   ) i_hblsu (
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),

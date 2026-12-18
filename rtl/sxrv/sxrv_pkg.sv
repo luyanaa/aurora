@@ -280,6 +280,15 @@ package sxrv_pkg;
   // the input muxing, not a second port on the storage.
   parameter int unsigned VRF_FILL_GRANS = 8;
   parameter int unsigned VRF_REGS       = 64;   // physical vector registers per lane
+
+  // Beats of store buffer per lane. Four is the measured knee of reports/15 section 15.82: on
+  // stream / dual / pipe it is cycle-identical to eight (1 216 / 1 816 / 1 046) and 82.5 kGE
+  // cheaper, while two costs 3-5% more time because the buffer can no longer be filled ahead of
+  // the burst. Override with `-DSXRV_ST_FIFO=n` for the sweep.
+`ifndef SXRV_ST_FIFO
+`define SXRV_ST_FIFO 4
+`endif
+  parameter int unsigned ST_FIFO_BEATS = `SXRV_ST_FIFO;
   parameter int unsigned VRF_PHYS_SIM   = 64;   // RAT allocation point in Phase 1
   // Read ports per lane: three datapath operands (vs1, vs2 and the vd accumulator that the
   // tail merge and the FMA both read) plus one for the store drain. Four is the number the

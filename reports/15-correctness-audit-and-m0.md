@@ -6705,3 +6705,59 @@ extrapolation is mildly optimistic), timing (ABC is run against a 5 000 ps targe
 energy. Beyond 16 kbit yosys does not complete, so the largest mapped point is 8x below the baseline file.
 `ppa/results/vrf_area_sky130.csv` carries the eight points; `make ppa-vrf --from-logs` re-fits without
 re-synthesising.
+
+### 15.82 The store buffer depth: four is the knee, and the shipped default was eight
+
+`ST_FIFO` - beats of write buffer per lane - has been parameterised and unit-tested at 2, 4 and 8 since
+§15.61 fixed the depth-8 deadlock, and the SoC has always instantiated it at `BEATS`, which is 8 for a
+64-element lane at 8 elements per beat. Nobody had measured the other two on the machine. This section does,
+because the depth is pure area (8 192 flops per 4-beat step across four lanes) and the report has never said
+whether it buys anything.
+
+Area first, from the block flow at each depth (`make ppa-asic --block sxrv_hblsu --param ST_FIFO=n`, sky130,
+5 000 ps target; `--no-merge` keeps the committed default-geometry row):
+
+| `ST_FIFO` | flops | area | vs depth 8 |
+| --- | --- | --- | --- |
+| 2 | 13 151 | **145.3 kGE** | -122.3 |
+| 4 | 17 255 | **185.1 kGE** | -82.5 |
+| 8 | 25 455 | **267.6 kGE** | - |
+
+Each 2-beat step is 4 104 flops = 2 beats x 4 lanes x 512 bits, area exactly as arithmetic predicts. Then time,
+same recipe, one build per depth (`make soc-build SOC_DEFS=-DSXRV_CFG_ST_FIFO=n`):
+
+| `ST_FIFO` | stream | dual | pipe | 1K length point | store / op | drain grants / store |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2 | 1 264 | 1 912 | 1 082 | 1 153 | 56.00 | **52** |
+| 4 | **1 216** | **1 816** | **1 046** | **1 117** | **44.00** | 1 |
+| 8 | 1 216 | 1 816 | 1 046 | 1 117 | 44.00 | 1 |
+
+**Four is the knee.** It is cycle-identical to eight on all four points and costs 82.5 kGE less, which is 6.9%
+of the 1 200 kGE execution ceiling. Two is 40 kGE cheaper again and 3-5% slower, and the mechanism is visible
+in the bucket: with two beats of buffer the drain port is granted 52 times per store instead of once, because
+the buffer can no longer be filled ahead of the burst - the store becomes limited by a one-word-per-cycle
+register-file read that a deeper buffer hides completely. `starve` and `wstall` stay zero at every depth, so
+this is not a bus effect.
+
+Two corrections follow.
+
+* **The shipped configuration was over-provisioned by 2x.** The depth now defaults to 4, which is the measured
+  knee; the default was 8, which no measurement had ever asked for. Verified by rebuilding at the default with
+  no override: 1 216 / 1 816 / 1 046 and 50 151 at 64K, `errors=0`, i.e. identical to the depth-8 binaries every
+  earlier section was measured on, so no earlier number in this report changes.
+* **The knob is a package parameter, not a config define, and the generator said so.** The first attempt put
+  `-DSXRV_CFG_ST_FIFO` next to `SXRV_CFG_ELEN` in `rtl/sxrv/sxrv_config.svh`, which is a *generated* file: `make
+  check` failed with "generated files are out of date" and the hand-edit was backed out. The depth lives in
+  `sxrv_pkg::ST_FIFO_BEATS` (a guarded `` `SXRV_ST_FIFO `` default) instead, which is where the other structural
+  parameters that the generator does not model already are. Recording it because the guard working is worth
+  more than the two minutes it cost.
+* **The ledger's `hblsu` row measures a shallower buffer than the SoC instantiates.** The committed measured
+  row is 183.7 kGE, which matches the depth-4 build (185.1) and not the depth-8 one (267.6) - the block flow
+  elaborates the unit at its own module default (`BEATS`), while the SoC was running `SXRV_CFG_ST_FIFO` at 8.
+  The two agree now, which is the useful outcome: the row being reported is the machine being built.
+
+The knob stays (`-DSXRV_CFG_ST_FIFO=n`, and `make ppa-asic --param ST_FIFO=n --no-merge` for the area side), so
+the depth sweep is one command per point rather than an edit. What this section does **not** say is that four is
+right for a machine with a longer memory latency: at the 110-cycle point of §15.75 the store is not the limit
+either, but a deeper buffer's benefit is a hidden-fill effect and should be re-measured if the write path ever
+becomes the critical one.

@@ -223,6 +223,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="yosys backend: oss-cad-suite on the host, or the IIC container")
     ap.add_argument("--from-logs", action="store_true",
                     help="re-parse ppa/logs/asic_* instead of re-synthesising")
+    ap.add_argument("--no-merge", action="store_true",
+                    help="do not write this run's rows into results/asic_ppa.csv (use with --param: an "
+                         "override is an experiment, and the committed CSV keeps the default geometry)")
     args = ap.parse_args(argv)
 
     toolchain = resolve_toolchain(args.toolchain)
@@ -276,6 +279,10 @@ def main(argv: list[str] | None = None) -> int:
                          "budget_row": budget_row, "caveat": caveat,
                          "status": "ok"})
 
+    if args.no_merge:
+        print("--no-merge: results/asic_ppa.csv left untouched")
+        bad = [r for r in rows if r["status"] != "ok"]
+        return 1 if bad else 0
     out_csv = RESULTS / "asic_ppa.csv"
     merged: dict[tuple[str, str, str], dict] = {}
     if out_csv.exists():

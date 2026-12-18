@@ -56,6 +56,10 @@ INC_DIRS   := +incdir+rtl/sxrv
 LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
               -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET $(INC_DIRS)
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
+# Extra -D for the SoC build only. Used by the store-buffer depth sweep in reports/15 section
+# 15.82, which needs the same recipe at several depths; empty means the RTL defaults.
+# Example: make soc-build SOC_DEFS=-DSXRV_ST_FIFO=2
+SOC_DEFS   ?=
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
@@ -343,7 +347,7 @@ soc-build: soc-target
 	@mkdir -p $(BUILD) $(TMPDIR)
 	CVA6_REPO_DIR=$(CURDIR)/$(CVA6_TREE) TARGET_CFG=sxrv_c64a6 \
 	  HPDCACHE_DIR=$(CURDIR)/$(CVA6_TREE)/core/cache_subsystem/hpdcache \
-	  $(VERILATOR) --binary --timing --assert -j 0 -Wno-fatal -DSXRV_CVXIF \
+	  $(VERILATOR) --binary --timing --assert -j 0 -Wno-fatal -DSXRV_CVXIF $(SOC_DEFS) \
 	  +incdir+rtl/sxrv +incdir+$(CVA6_TREE)/core/include \
 	  --Mdir $(BUILD)/obj_soc -o sim_soc --top-module tb_sxrv_soc \
 	  $(SOC_PKG) $(CVA6_TREE)/verilator_config.vlt soc/sxrv_c64a6/verilator.vlt \
