@@ -8637,3 +8637,83 @@ only other user is its own testbench, so that the first translation change canno
 run. B changes the vector path's architectural behaviour and is the point at which `make
 soc-smode` flips from pass to fail: the failure is the deliverable, and it should be recorded as
 one rather than treated as a regression.
+
+### 15.106 Stage A: the cache that authorises, not just translates
+
+§15.105 said the first piece is confined to a module whose only other user is its own bench, so
+that a translation change cannot break the SoC run. `sxrv_l2tlb` now carries an entry that a
+*decision* can be made from, and a bench that makes every decision the permission table lists.
+
+| what the entry gained | why it cannot be computed on the way out |
+| --- | --- |
+| `asid` (9 bits) plus `g` | two processes' identical virtual addresses are two translations; a hit that ignores ASID is a wrong answer, and the merge path has to match on ASID too or one process's fill answers the other's miss |
+| `perm` (R/W/X), `u`, `a`, `d` | the check is per *access*, not per page: a page can be readable and not writable, so it cannot be folded into the fill |
+| `size` (4 KiB / 2 MiB / 1 GiB) | the caller splits a burst where the page ends, and cannot know where that is from a PPN |
+| `fault_cause` (13 / 15) | the load/store distinction is a property of the access that faulted, so a single `fault` bit loses information the core needs for `mcause` |
+
+The lookup port gained the five things a check needs (`asid`, effective `priv`, `is_store`,
+`sum`, `mxr`) and lost `is_2m`: the caller no longer tells the cache how big the page is,
+because it does not know until it is told. The walker port gained `asid` for the same reason a
+fill must be tagged with it.
+
+#### 15.106.1 The choice that was not obvious: 2024 spec, Svade, no hypervisor
+
+The review fixed the spec version at 2024 and hypervisor out of scope, which settles three
+things that were otherwise judgement calls:
+
+* **Svade, not Svadu.** The cache faults when `A` is clear and when `D` is clear on a store; it
+does not set them.
+20240411 makes Svade mandatory unless Svadu is implemented, and §15.102.1 measured that the
+shared scalar core behaves the same way, so a vector path that updated `A`/`D` in hardware would
+be more permissive than its own core and would need a second PTE writer to memory.
+* **No `Svvptc`.** A PTE made valid is not observed without an `SFENCE.VMA`, which is what the
+current software
+model already assumes.
+* **No VMID, no G stage.** `RVH: 0` in the config, so the ASID is 9 bits and there is no second
+translation stage;
+the entry has one fewer dimension and the check is one pass.
+
+#### 15.106.2 Two bugs the new bench found in the new RTL, and one in the bench
+
+All three are worth recording because each one would have produced *plausible* results in a SoC
+run.
+
+**A set index cannot serve a megapage.** The cache indexed its sets with `vaddr[12 +: IDX_W]`,
+and a 2 MiB leaf fills one entry for 512 such indices. The bench's megapage check (`L31`) asks
+for an address 1 MiB into the page and got a *miss* - a silent 512-fold rewalk, not a wrong
+answer. The fix is structural: the array is now fully associative, which is also what CVA6's own
+TLB is, and replicating a large entry into every set it covers costs the same comparator count.
+`WAYS` now means "entries compared per lookup" rather than a partition. The cost is real and is
+a PPA item rather than a footnote: 64 entries x (52-bit tag + 9-bit ASID) is not a 1.6 GHz
+comparator tree, and the generator parameter is the lever.
+
+**An M-mode request would have been translated.** The cache takes the *effective* privilege
+after `MPRV`/`MPP`, so `priv = M` means "the caller should have bypassed me". The first version
+computed a permission check anyway, which for `priv = M` would have fallen into the S-mode arm
+and allowed an S page. It now returns cause 13/15 for such a request and counts it in
+`perf_m_req_o`: the request is a caller bug, and a counter is the only honest way to report a
+path that must not happen. `L33` checks the counter.
+
+**The bench withdrew requests before the accept edge.** The first version of the lookup task
+raised `req_valid`, waited one cycle and dropped it. While the port was idle that is a correct
+handshake by luck; when the port still held an unacknowledged response, the request was dropped
+and the *next* check read the previous one's answer. Four checks passed for the wrong reason
+before the megapage one exposed the pattern. The task now holds `req_valid` until `req_ready`
+and deasserts after the accept edge. This is the same class of error as §15.98.3's `go = 0`
+counter: a stimulus that cannot disagree with itself.
+
+#### 15.106.3 What the bench now checks, and what is still missing
+
+Thirty-three lookups (`L1`-`L33`, 55 checks in `tb_sxrv_periph`, up from 43) cover: the hit and
+miss paths, PTW priority and merging, every row of §15.105.2 (A clear, D clear, read-only store,
+execute-only load with and without `MXR`, S-access to a U page with and without `SUM`, U-access
+to an S page), ASID separation on both the hit and the merge paths, `SFENCE.VMA` by ASID
+(leaving global entries and other address spaces alone), by address, and with all ASIDs,
+megapage coverage in both directions, and the M-mode counter.
+
+Missing, and named rather than implied: a fill whose *walk* faults (the model always answers
+with a valid PTE, so the `ptw_rsp_fault_i` arm is unexercised); `A`/`D` set in hardware
+(§15.106.1 says they are not, so there is nothing to test); and the HOLSU's queue, which is
+stage D. Stage B is next: the HBLSU translates per page, splits its burst at the boundary, and
+raises 13/15 into the sequencer's existing fault path - at which point `make soc-smode` goes
+from passing to failing, which is the point.

@@ -94,10 +94,22 @@ module tb_sxrv_periph;
   // ---------------------------------------------------------------------------
   logic [2:0]           tlb_req_valid, tlb_req_ready, tlb_rsp_valid, tlb_rsp_ack, tlb_pending;
   logic [2:0][63:0]     tlb_vaddr;
-  logic [2:0]           tlb_is_2m;
+  logic [2:0][8:0]      tlb_asid;
+  logic [2:0][1:0]      tlb_priv;
+  logic [2:0]           tlb_is_store, tlb_sum, tlb_mxr;
   logic [2:0][43:0]     tlb_ppn;
+  logic [2:0][1:0]      tlb_size;
+  logic [2:0][3:0]      tlb_cause;
   logic [2:0]           tlb_fault;
-  logic                 tlb_ptw_valid, tlb_ptw_ready, tlb_ptw_is_2m;
+  logic                 tlb_sfence_valid, tlb_sfence_all, tlb_sfence_vaddr;
+  logic [8:0]           tlb_sfence_asid;
+  logic [63:0]          tlb_sfence_page;
+  logic [31:0]          tlb_perf_fault, tlb_perf_sfence, tlb_perf_mreq;
+  logic [8:0]           tlb_ptw_asid;
+  logic [2:0]           m_perm;
+  logic                 m_u, m_g, m_a, m_d;
+  logic [1:0]           m_size;
+  logic                 tlb_ptw_valid, tlb_ptw_ready;
   logic [63:0]          tlb_ptw_vaddr;
   logic                 tlb_ptw_rsp_valid;
   logic [43:0]          tlb_ptw_ppn;
@@ -112,23 +124,135 @@ module tb_sxrv_periph;
       .req_valid_i  (tlb_req_valid),
       .req_ready_o  (tlb_req_ready),
       .req_vaddr_i  (tlb_vaddr),
-      .req_is_2m_i  (tlb_is_2m),
+      .req_asid_i   (tlb_asid),
+      .req_priv_i   (tlb_priv),
+      .req_is_store_i(tlb_is_store),
+      .req_sum_i    (tlb_sum),
+      .req_mxr_i    (tlb_mxr),
       .rsp_valid_o  (tlb_rsp_valid),
       .rsp_ack_i    (tlb_rsp_ack),
       .rsp_ppn_o    (tlb_ppn),
+      .rsp_size_o   (tlb_size),
       .rsp_fault_o  (tlb_fault),
+      .rsp_cause_o  (tlb_cause),
       .ptw_valid_o  (tlb_ptw_valid),
       .ptw_ready_i  (tlb_ptw_ready),
       .ptw_vaddr_o  (tlb_ptw_vaddr),
-      .ptw_is_2m_o  (tlb_ptw_is_2m),
+      .ptw_asid_o   (tlb_ptw_asid),
       .ptw_rsp_valid_i(tlb_ptw_rsp_valid),
       .ptw_rsp_ppn_i(tlb_ptw_ppn),
+      .ptw_rsp_perm_i(m_perm),
+      .ptw_rsp_u_i  (m_u),
+      .ptw_rsp_g_i  (m_g),
+      .ptw_rsp_a_i  (m_a),
+      .ptw_rsp_d_i  (m_d),
+      .ptw_rsp_size_i(m_size),
       .ptw_rsp_fault_i(tlb_ptw_fault),
+      .sfence_valid_i(tlb_sfence_valid),
+      .sfence_asid_i(tlb_sfence_asid),
+      .sfence_all_asids_i(tlb_sfence_all),
+      .sfence_vaddr_i(tlb_sfence_vaddr),
+      .sfence_page_i(tlb_sfence_page),
       .pending_o    (tlb_pending),
       .perf_hit_o   (tlb_hits),
       .perf_miss_o  (tlb_misses),
-      .perf_fill_o  (tlb_fills)
+      .perf_fill_o  (tlb_fills),
+      .perf_fault_o (tlb_perf_fault),
+      .perf_sfence_o(tlb_perf_sfence),
+      .perf_m_req_o (tlb_perf_mreq)
   );
+
+  // The page-table model: PPN from bit 12 as before, and the attributes from bits
+  // [19:16] so that every page the checks above use keeps the permissive default.
+  //   0x0001_0000  A clear          Svade: any access faults
+  //   0x0002_0000  D clear          a store faults, a load is allowed
+  //   0x0003_0000  R only           a store faults
+  //   0x0004_0000  X only           a load needs MXR
+  //   0x0005_0000  U page           an S-mode access needs SUM, U-mode is allowed
+  //   0x0006_0000  G page           survives an ASID-specific fence
+  //   bit 30 set   a 2 MiB leaf     size = 1, so its neighbours are on the same page
+  function automatic void pte_of(input logic [63:0] page, output logic [43:0] ppn,
+                                 output logic [2:0] perm, output logic u, g, a, d,
+                                 output logic [1:0] size);
+    ppn  = page[12] ? 44'hB00 : 44'hA00;
+    perm = 3'b111;
+    u    = 1'b0;
+    g    = 1'b0;
+    a    = 1'b1;
+    d    = 1'b1;
+    size = 2'd0;
+    case (page[19:16])
+      4'd1:    a = 1'b0;
+      4'd2:    d = 1'b0;
+      4'd3:    perm = 3'b001;
+      4'd4:    perm = 3'b100;
+      4'd5:    u = 1'b1;
+      4'd6:    g = 1'b1;
+      default: ;
+    endcase
+    if (page[30]) begin
+      size = 2'd1;
+      ppn  = 44'(page[63:21]) << 9 | 44'hC00;
+    end
+  endfunction
+
+  logic [43:0] p_ppn;
+  logic [2:0]  p_perm;
+  logic        p_u, p_g, p_a, p_d;
+  logic [1:0]  p_size;
+
+  // Present one lookup on a port and let it complete, returning what the cache decided.
+  // The wait covers both arms: a hit answers the cycle after the request is accepted, a
+  // miss after the model's two-cycle walk.
+  task automatic tlb_lookup(input int port, input logic [63:0] va, input logic [8:0] asid,
+                            input logic [1:0] priv, input logic is_st, input logic sum_b,
+                            input logic mxr_b, output logic [3:0] cause,
+                            output logic [1:0] size);
+    int unsigned guard;
+    tlb_vaddr[port]     = va;
+    tlb_asid[port]      = asid;
+    tlb_priv[port]      = priv;
+    tlb_is_store[port]  = is_st;
+    tlb_sum[port]       = sum_b;
+    tlb_mxr[port]       = mxr_b;
+    // Hold the request until the cache actually takes it. Deasserting one cycle after
+    // raising it is enough while the port is idle and silently drops the lookup while a
+    // previous response is still unacknowledged, which is how the first version of these
+    // checks passed the wrong rows.
+    tlb_req_valid[port] = 1'b1;
+    guard = 0;
+    while (!tlb_req_ready[port] && guard < 40) begin
+      @(negedge clk);
+      guard++;
+    end
+    @(posedge clk);
+    #1;
+    tlb_req_valid[port] = 1'b0;
+    guard = 0;
+    while (!tlb_rsp_valid[port] && guard < 40) begin
+      @(negedge clk);
+      guard++;
+    end
+    cause = tlb_cause[port];
+    size  = tlb_size[port];
+    tlb_rsp_ack[port] = 1'b1;
+    @(posedge clk);
+    #1;
+    tlb_rsp_ack[port] = 1'b0;
+    @(negedge clk);
+  endtask
+
+  task automatic tlb_sfence(input logic all_asids, input logic [8:0] asid,
+                            input logic with_addr, input logic [63:0] page);
+    tlb_sfence_all   = all_asids;
+    tlb_sfence_asid  = asid;
+    tlb_sfence_vaddr = with_addr;
+    tlb_sfence_page  = page;
+    tlb_sfence_valid = 1'b1;
+    @(negedge clk);
+    tlb_sfence_valid = 1'b0;
+    @(negedge clk);
+  endtask
 
   // Simple page-table model: page 0x1000 -> ppn 0xA00, page 0x2000 -> 0xB00,
   // page 0x3000 -> 0xC00.
@@ -155,7 +279,14 @@ module tb_sxrv_periph;
       end else if (ptw_busy) begin
         ptw_busy          <= 1'b0;
         tlb_ptw_rsp_valid <= 1'b1;
-        tlb_ptw_ppn       <= ptw_page[12] ? 44'hB00 : 44'hA00;
+        pte_of(ptw_page, p_ppn, p_perm, p_u, p_g, p_a, p_d, p_size);
+        tlb_ptw_ppn       <= p_ppn;
+        m_perm            <= p_perm;
+        m_u               <= p_u;
+        m_g               <= p_g;
+        m_a               <= p_a;
+        m_d               <= p_d;
+        m_size            <= p_size;
         tlb_ptw_fault     <= 1'b0;
       end
     end
@@ -170,7 +301,10 @@ module tb_sxrv_periph;
     vt_lookup = 0; vt_vtype = 11'h0; vt_avl = 5'd0; vt_fill = 0;
     vt_fill_vtype = 11'h0; vt_fill_avl = 5'd0; vt_fill_vl = 64'd0; vt_flush = 0;
     sg_req = 0; sg_entries = 4'd0; sg_flush = 0;
-    tlb_req_valid = '0; tlb_vaddr = '0; tlb_is_2m = '0; tlb_rsp_ack = '0;
+    tlb_req_valid = '0; tlb_vaddr = '0; tlb_rsp_ack = '0;
+    tlb_asid = '0; tlb_priv = {{2'b01}, {2'b01}, {2'b01}}; tlb_is_store = '0; tlb_sum = '0; tlb_mxr = '0;
+    tlb_sfence_valid = 1'b0; tlb_sfence_asid = '0; tlb_sfence_all = 1'b0;
+    tlb_sfence_vaddr = 1'b0; tlb_sfence_page = '0;
 
     repeat (4) @(posedge clk);
     rst_n = 1'b1;
@@ -330,6 +464,103 @@ module tb_sxrv_periph;
     @(posedge clk);
     #1;
     tlb_rsp_ack[2] = 1'b0;
+
+    // ------------------------------------------------------- translation check
+    //
+    // The permission table of reports/15 section 15.105.2, row by row, plus the two
+    // things that make a translation cache worse than none when they are wrong: an ASID
+    // that does not separate two processes, and an SFENCE.VMA that either forgets a
+    // global mapping or keeps a stale one.
+    begin
+      logic [3:0] c;
+      logic [1:0] sz;
+      logic [31:0] misses_before;
+
+      // Svade: A clear faults on any access, D clear faults only on a store.
+      tlb_lookup(0, 64'h0000_0000_0001_0000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L10 A clear faults a load with cause 13", c == 4'd13);
+      tlb_lookup(0, 64'h0000_0000_0001_0000, 9'd0, 2'b01, 1'b1, 1'b0, 1'b0, c, sz);
+      check("L11 A clear faults a store with cause 15", c == 4'd15);
+      tlb_lookup(0, 64'h0000_0000_0002_0000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L12 D clear allows a load", c == 4'd0);
+      tlb_lookup(0, 64'h0000_0000_0002_0000, 9'd0, 2'b01, 1'b1, 1'b0, 1'b0, c, sz);
+      check("L13 D clear faults a store with cause 15", c == 4'd15);
+
+      // W and R are separate rights, and MXR is what lets a load use X.
+      tlb_lookup(0, 64'h0000_0000_0003_0000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L14 read-only page allows a load", c == 4'd0);
+      tlb_lookup(0, 64'h0000_0000_0003_0000, 9'd0, 2'b01, 1'b1, 1'b0, 1'b0, c, sz);
+      check("L15 read-only page faults a store", c == 4'd15);
+      tlb_lookup(0, 64'h0000_0000_0004_0000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L16 execute-only page faults a load without MXR", c == 4'd13);
+      tlb_lookup(0, 64'h0000_0000_0004_0000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b1, c, sz);
+      check("L17 MXR lets a load use an execute-only page", c == 4'd0);
+
+      // U pages: not for S without SUM, and not for M either when the caller resolves
+      // MPRV and passes the effective privilege.
+      tlb_lookup(0, 64'h0000_0000_0005_0000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L18 an S access to a U page faults without SUM", c == 4'd13);
+      tlb_lookup(0, 64'h0000_0000_0005_0000, 9'd0, 2'b01, 1'b0, 1'b1, 1'b0, c, sz);
+      check("L19 SUM lets an S access use a U page", c == 4'd0);
+      tlb_lookup(0, 64'h0000_0000_0005_0000, 9'd0, 2'b00, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L20 U mode may use its own page", c == 4'd0);
+      tlb_lookup(0, 64'h0000_0000_0004_0000, 9'd0, 2'b00, 1'b0, 1'b0, 1'b1, c, sz);
+      check("L21 U mode may not use an S page", c == 4'd13);
+
+      // ASID: the same virtual page in two address spaces is two translations.
+      misses_before = tlb_misses;
+      tlb_lookup(0, 64'h0000_0000_0000_7000, 9'd1, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L22 first ASID is a miss", tlb_misses == misses_before + 1);
+      tlb_lookup(0, 64'h0000_0000_0000_7000, 9'd2, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L23 second ASID does not hit the first ASID's entry", tlb_misses == misses_before + 2);
+      tlb_lookup(0, 64'h0000_0000_0000_7000, 9'd1, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L24 first ASID still hits", tlb_misses == misses_before + 2);
+
+      // SFENCE.VMA: selective by ASID, leaving global mappings alone, and total. ASID 3
+      // gets one global page and one ordinary page, so one fence has to do two different
+      // things to the same address space.
+      tlb_lookup(0, 64'h0000_0000_0006_0000, 9'd3, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      tlb_lookup(0, 64'h0000_0000_0008_0000, 9'd3, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      tlb_sfence(1'b0, 9'd3, 1'b0, 64'd0);
+      misses_before = tlb_misses;
+      tlb_lookup(0, 64'h0000_0000_0006_0000, 9'd3, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L25 a global entry survives an ASID-specific SFENCE.VMA",
+            tlb_misses == misses_before);
+      tlb_lookup(0, 64'h0000_0000_0008_0000, 9'd3, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L26 a non-global entry of the fenced ASID is gone",
+            tlb_misses == misses_before + 1);
+      // The same ASID-specific fence must leave another address space alone.
+      tlb_lookup(0, 64'h0000_0000_0000_7000, 9'd2, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      misses_before = tlb_misses;
+      tlb_sfence(1'b0, 9'd9, 1'b0, 64'd0);
+      tlb_lookup(0, 64'h0000_0000_0000_7000, 9'd2, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L27 an ASID fence spares other address spaces", tlb_misses == misses_before);
+      // A single-address fence, then the whole space.
+      tlb_sfence(1'b0, 9'd2, 1'b1, 64'h0000_0000_0000_7000);
+      tlb_lookup(0, 64'h0000_0000_0000_7000, 9'd2, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L28 an address fence drops that page", tlb_misses == misses_before + 1);
+      tlb_sfence(1'b1, 9'd0, 1'b0, 64'd0);
+      misses_before = tlb_misses;
+      tlb_lookup(0, 64'h0000_0000_0006_0000, 9'd3, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L29 an all-ASID fence drops global entries too",
+            tlb_misses == misses_before + 1);
+
+      // Page size: a 2 MiB leaf answers for every address inside it, and reports its size
+      // so that the caller can split a burst where the page actually ends.
+      tlb_lookup(0, 64'h0000_0000_4020_0000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L30 a megapage leaf reports size 1", sz == 2'd1);
+      misses_before = tlb_misses;
+      tlb_lookup(0, 64'h0000_0000_402f_f000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L31 an address inside the megapage hits it", tlb_misses == misses_before);
+      tlb_lookup(0, 64'h0000_0000_4040_0000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L32 an address past the megapage does not", tlb_misses == misses_before + 1);
+
+      // An M-mode request is the caller's bug; it is counted rather than translated.
+      misses_before = tlb_perf_mreq;
+      tlb_lookup(0, 64'h0000_0000_0000_7000, 9'd0, 2'b11, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L33 an M-mode request is reported, not translated",
+            tlb_perf_mreq == misses_before + 1);
+    end
 
     $display("---------------------------------------------");
     // ------------------------------------------------------- SEI element width
