@@ -2160,6 +2160,10 @@ module tb_sxrv_soc;
         end
       end
     end
+    $display("vfu: ops=%0d walk=%0d drain=%0d (%.02f / %.02f cycles an operation)",
+             i_vec.i_vfu.sim_ops, i_vec.i_vfu.sim_walk_cyc, i_vec.i_vfu.sim_drain_cyc,
+             (i_vec.i_vfu.sim_ops != 0) ? real'(i_vec.i_vfu.sim_walk_cyc) / real'(i_vec.i_vfu.sim_ops) : 0.0,
+             (i_vec.i_vfu.sim_ops != 0) ? real'(i_vec.i_vfu.sim_drain_cyc) / real'(i_vec.i_vfu.sim_ops) : 0.0);
     $display("satp: Sv39 %0d cycles from %0d (satp=%016h), vector ar bursts issued under it %0d",
              pr_satp_cyc, pr_satp_first, pr_satp_val, pr_satp_beat);
     $display("flush: dcache %0d cycles [%0d..%0d] ack=%0d, core port during it ar=%0d aw=%0d w=%0d",

@@ -7982,5 +7982,60 @@ operation contexts - the executing one and one being prepared - which is the sam
 asks for at four to eight entries, and it is the difference between this lane and an FMA with an initiation
 interval of one.
 
+> **Corrected by §15.97.** The "tail" in that sentence does not exist: the VFU's simulation counters show
+> `drain = 0` on every kernel, so an operation has nothing after its last element to overlap. The 7 cycles are at
+> the operation's *head* - the first element waits for operands that are only fetched once the operation is
+> accepted - so the queue has to be filled from the previous operation's walk, not its tail. The bound is
+> unchanged (71 -> 64 a walk, 673 -> 609 a strip).
+
 Neither is implemented in this section. Both have a bench: `make soc-indep` for the first (673 -> 609),
 `make soc-chain` for the second (716 -> 673).
+
+### 15.97 The 8 cycles are at the head of an operation, not its tail
+
+§15.96 left two candidate explanations for the 8 cycles an operation costs above its 64-cycle datapath: a
+*drain* (the last elements' FP results arriving after the walk) or a *head* (the first element waiting for its
+operands). The answer decides where the pipeline goes, and the VFU can count it: an operation is "walking" while
+a lane still has elements to issue and "draining" once every lane is done and the completion has not fired yet.
+Two simulation-only counters in `sxrv_vfu` (`ifndef SXRV_SYNTH`, printed as `vfu:` on every run) do that.
+
+#### 15.97.1 The measurement
+
+| kernel | ops | walk cycles | drain cycles | walk/op | drain/op | lane `bank` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `indep` (8 adds) | 32 | 2 272 | **0** | **71.00** | 0.00 | 0 |
+| `indep16` (16 adds) | 64 | 4 512 | **0** | **70.50** | 0.00 | 0 |
+| `chain` (8 adds, dependent) | 32 | 2 464 | **0** | **77.00** | 0.00 | 192 |
+
+**Drain is zero in every kernel.** An operation does not sit waiting for results after its last element; the
+lane's completion is exactly the last writeback, and there is no tail to overlap. The hypothesis I put in the
+previous section - that the next operation could start its operand reads during the current one's *tail* - is
+refuted by the hardware: there is no tail.
+
+So the 8 cycles are inside the walk: 64 elements take 71 cycles, i.e. an element every 1.11 cycles, with the
+last element issued and written in the same cycle the walk ends. The 7 surplus cycles are at the *head* of each
+operation - the first element's operands are not available when the walk starts, because the register file read
+for element 0 begins when the operation is accepted, and nothing fills that latency.
+
+The chain's 77.00 against the twin's 71.00 is the same 6 cycles a lane that §15.96 measured as bank denial
+(192 cycles over 32 operations), now visible per operation rather than as a total.
+
+#### 15.97.2 What this changes about the lever
+
+The lever is not "start the next operation during the current one's drain"; it is **fill the current
+operation's head with the previous operation's work** - i.e. an operand queue that begins fetching operation
+k+1's first elements while operation k is still walking, and a lane that can issue k+1's element 0 in the cycle
+k's last element writes. That is the review's four-to-eight-entry operand queue, and it is worth 7 of the 72
+cycles a marginal operation costs (9.7% of the marginal, 10.5% of the strip at K = 8, as §15.96 computed).
+
+The bank hash is the second-order item and it is now separable: 6 of the chain's 77 against 0 of the twin's 71.
+
+#### 15.97.3 What is not done, and why this section stops here
+
+No RTL is pipelined in this section. The change the measurement calls for is an operand queue plus a lane that
+can start an operation with its first operands already fetched, and that is a rewrite of `sxrv_lane`'s front end
+(1 016 lines, one operation context by construction) whose failure mode is a silent data hazard rather than a
+compile error. Doing it with a 9.7% bound and no per-element trace of where the head cycles go would be
+guessing with the project's most delicate module. The counters that produced this section are permanent, so the
+next attempt can be judged per operation instead of per run: `walk/op` must fall from 71 to 64 without `retire`
+moving, and `make soc-indep` must go from 673 to 609 a strip.

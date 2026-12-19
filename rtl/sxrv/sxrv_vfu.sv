@@ -317,6 +317,38 @@ module sxrv_vfu #(
   end
 
   assign perf_done_o = perf_q;
+
+`ifndef SXRV_SYNTH
+  // ---------------------------------------------------------------------------------------------
+  // Simulation-only: how much of an operation's life is the walk and how much is the drain
+  //
+  // An operation ends when its last lane's result queue empties, not when its last element is
+  // issued, so its lifetime is "walk" plus "drain". Section 15.96 measured 72 cycles a marginal
+  // operation against a 64-cycle datapath and could not say which of the two the 8 belonged to.
+  // These two counters answer that, and they cost nothing in synthesis because they are inside
+  // `ifndef SXRV_SYNTH`. The testbench prints them as `vfu: walk / drain`.
+  // ---------------------------------------------------------------------------------------------
+  int unsigned sim_walk_cyc;    // cycles of an operation spent with a lane still walking
+  int unsigned sim_drain_cyc;   // cycles of an operation spent with every lane done, waiting for done
+  int unsigned sim_ops;         // completed operations
+
+  logic sim_walking, sim_draining;
+  assign sim_walking  = busy_q && !(&(lane_done_q | ~lane_active_q));
+  assign sim_draining = busy_q && (&(lane_done_q | ~lane_active_q)) && !done_valid_o;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      sim_walk_cyc  <= 0;
+      sim_drain_cyc <= 0;
+      sim_ops       <= 0;
+    end else if (done_now) begin
+      sim_ops <= sim_ops + 1;
+    end else begin
+      if (sim_walking)  sim_walk_cyc  <= sim_walk_cyc + 1;
+      if (sim_draining) sim_drain_cyc <= sim_drain_cyc + 1;
+    end
+  end
+`endif
   always_comb begin
     perf_elems_o   = '0;
     perf_compute_o = '0;
