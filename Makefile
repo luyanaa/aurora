@@ -64,7 +64,7 @@ SOC_DEFS   ?=
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
-        soc-prog-satp soc-satp soc-prog-len soc-len soc-len-short \
+        soc-prog-satp soc-satp soc-prog-smode soc-smode soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
@@ -443,6 +443,17 @@ soc-prog-satp:
 
 soc-satp: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_stream_satp.hex +kernel=stream +osd=4
+
+# The matrix row the M-mode `soc-satp` image above cannot be (reports/15 section 15.100): supervisor mode,
+# Sv39, a page table that maps the text and the flag page and *not* the arrays. One scalar load and one
+# scalar store are aimed at an unmapped array page and must fault; the vector loop then uses the same
+# unmapped addresses and must still produce C = A + B. The second half is the witness and the first half
+# is what stops the witness from also being produced by a machine that cannot translate at all.
+soc-prog-smode:
+	@SRC_NAME=soc_stream SOC_CFLAGS="-DSMODE" ./scripts/build_soc_prog.sh soc_stream_smode
+
+soc-smode: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_stream_smode.hex +kernel=smode +osd=4
 
 # The first kernel that uses both memory units (reports/15 section 15.87): C[i] = A[idx[i]] + B[i], with
 # the offsets loaded unit-stride and the gather indexed, so the HBLSU and the HOLSU are both asked for

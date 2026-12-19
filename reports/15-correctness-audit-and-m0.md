@@ -8335,3 +8335,86 @@ request path is correct as written, the probe proves it, and the two cycles clas
 blamed for are the operation's start and its tail. Recorded as a correction to §15.99 and not as a new defect.
 
 That last sentence is the correction §15.99 needs, and it is recorded there rather than repeated here.
+
+### 15.102 The matrix row §15.100.1 asked for: supervisor mode, Sv39, an unmapped array
+
+§15.100 withdrew the `soc-satp` witness because it ran in machine mode, where a physical access
+is legal. The row that can be a witness is S-mode with an invalid PTE, and `make soc-smode` now
+builds it: one image (`-DSMODE` on `soc_stream.S`) that enters supervisor mode, sets Sv39
+against a page table that maps the program's own text page and its flag page and **nothing
+else**, then uses the arrays.
+
+| page | physical | mapped | holds |
+| --- | --- | --- | --- |
+| 0 | `0x8000_0000` | yes, V R W X A D | text, including both trap handlers |
+| 1 | `0x8000_1000` | yes, V R W X A D | `DONE`, `FAIL`, the fault record |
+| 2 | `0x8000_2000` | **no** | array A |
+| 4 | `0x8000_4000` | **no** | array B |
+| 6 | `0x8000_6000` | **no** | array C |
+| 9 | `0x8000_9000` | **no** | the scalar sentinel's word, moved into page 1 instead |
+
+The experiment has two halves, and neither is worth anything without the other. First two
+*scalar* accesses are aimed at pages 2 and 6 and must fault - a load page fault, then a store
+page fault - and the program records the causes it saw. Then the unchanged strip-mined loop runs
+`vle64`/`vle64`/`vfadd`/`vse64` on the same unmapped pages. The first half is the control: it
+says translation is live for the core, so a machine that cannot translate at all cannot pass
+this image by ignoring the table. The second half is the witness.
+
+| quantity | value |
+| --- | --- |
+| traps the program recorded | **2, causes 13 then 15** (`SSTAT = 0x0f0d02`) |
+| elements of C compared | 1 024, all equal to 3i |
+| whole run | 14 096 cycles, of which 4 112 the page-table flush and 5 357 the table's zeroing |
+| vector work | 4 operations, 312 walk cycles (78 each), 256 read beats and 128 write beats |
+
+So the two halves now disagree in exactly the way §15.94 said they would and could not show: the
+core takes a page fault on an unmapped page and the vector path reads and writes the same page
+anyway. The row "S-mode, Sv39, invalid PTE -> page fault" of §15.100.1 is measured for the
+scalar core and violated by the vector path, in the mode where the specification requires the
+translation.
+
+#### 15.102.1 Three things the image had to get right, and what getting each one wrong looked like
+
+The first three runs of this image failed, and each failure is a lesson about the machine rather
+than about the program. They are recorded because a report that only shows the fourth run would
+suggest the route was obvious.
+
+**The A and D bits.** The leaves were written `V | R | W | X` = `0x0F`. This core does not
+update `A` and `D` in hardware; it raises a page fault when `A` is clear and a store page fault
+when `D` is clear. So the first fetch after `satp` faulted with cause 12, which is delegated to
+supervisor mode, whose handler's own fetch faulted too - an unbreakable loop. From outside it
+looked exactly like a frontend hang: `fetch: issues = 15 690`, `itlb` miss cycles 121 052,
+`rewind = 11 005`, `csrw satp` never retiring, no trap recorded anywhere. Setting `A` and `D`
+(`0xCF`) fixed it. The general lesson: **a trap whose handler is itself unreachable is
+indistinguishable from a hang**, so a diagnostic that only counts retires cannot tell "trapped"
+from "stuck".
+
+**Delegation.** A page fault taken in S-mode is handled in M-mode unless `medeleg` has the bit,
+and `medeleg` resets to zero. The first version delegated only causes 13 and 15 and wrote
+`stvec`; the instruction page fault of the previous paragraph was therefore taken through
+`mtvec`, which was still reset to zero. The image now delegates 1, 5, 7, 12, 13 and 15, and
+points `mtvec` at a handler that records `mcause` in the failure word and stops rather than
+resuming into an exception the image did not plan for. Note that the fault *count* would have
+been identical either way - only the CSR file and the handler address differ - so an image that
+checks only the count is not checking the path.
+
+**The write-back cache and the walker.** The table entries are written by scalar stores, and the
+hardware page-table walker reads memory, not the D-cache. `fence rw, rw` does not make them
+visible; in this configuration `fence.i` flushes the D-cache and waits for the acknowledgement
+(§15.90). The instruction after it stalled **4 112 cycles** while 12 KiB of dirty table lines
+went out, which is the measured cost of making a page table visible in this SoC, and it is a
+cost a real operating system pays on every `sfence.vma` after a PTE update.
+
+Everything above is software, so none of it changes the RTL. What it changes is the status of
+the finding: §15.94.4's "the vector LSUs have no translation port" is now a measured
+architectural violation in the required privilege mode, not an inference from the source, and
+§15.100.2's ordering of the work - `priv`, `MPRV` and `MPP` before a page table - is unchanged.
+
+#### 15.102.2 What is still not a witness
+
+Five rows of §15.100.1 remain unbuilt, and each needs its own image: U-mode access to a
+supervisor page, `MPRV = 1` with `MPP = S`, a PMP denial, a *valid* mapping (the positive
+control that the vector path can also produce right answers through a translation that exists),
+and a read-only PTE store. Until the positive control exists, the strongest statement this
+section supports is "the vector path ignores a page table that the core honours", which is the
+whole of the current defect and none of the fix.

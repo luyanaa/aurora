@@ -84,6 +84,11 @@ module tb_sxrv_soc;
   localparam logic [63:0] DONE_ADDR = 64'h0000_0000_8000_1000;
   localparam logic [63:0] DONE_MAGIC = 64'h0000_0000_600D_1EAF;
   localparam logic [63:0] FAIL_ADDR = 64'h0000_0000_8000_1008;
+  // The supervisor-mode image's page-fault record (reports/15 section 15.100): low byte is how many
+  // traps the program took, then the first and second `scause`. The control is that the two faults
+  // the matrix requires - a load page fault (13) and a store page fault (15) - are what happened.
+  localparam logic [63:0] SSTAT_ADDR = 64'h0000_0000_8000_1010;
+  localparam logic [63:0] SSTAT_EXPECT = 64'h0000_0000_0000_0F0D_02;
   // The two result arrays the vector unit stores: A + B = 3 at DATA_ADDR + 0x800 and
   // A + 2B = 5 at DATA_ADDR + 0x200, eight elements each, written by vse64 and therefore in
   // memory with no cache in the way. These are what this testbench checks. A scalar copy of the
@@ -1913,9 +1918,9 @@ module tb_sxrv_soc;
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&
         (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather") &&
         (kernel_name != "chain") && (kernel_name != "indep") &&
-        (kernel_name != "indep16")) begin
+        (kernel_name != "indep16") && (kernel_name != "smode")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep)",
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode)",
                kernel_name);
     end
 
@@ -1927,7 +1932,7 @@ module tb_sxrv_soc;
     if (data_hex.len() != 0) preload(data_hex, DATA_ADDR);
     if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
         (kernel_name == "len") || (kernel_name == "chain") || (kernel_name == "indep") ||
-        (kernel_name == "indep16"))
+        (kernel_name == "indep16") || (kernel_name == "smode"))
       fill_stream_inputs();
     if (kernel_name == "gather") begin
       fill_gather_inputs();
@@ -1942,6 +1947,21 @@ module tb_sxrv_soc;
       // The dependent chain: K in-order adds that each read the register the previous one writes.
       chain_kernel = 1'b1;
       run_stream_kernel(1'b0, 1'b0);
+    end else if (kernel_name == "smode") begin
+      // Supervisor mode with Sv39 and a page table that maps the code and the flag page but not the
+      // arrays (reports/15 section 15.101's predecessor, 15.100). The program's own controls have
+      // already run by the time the array can be compared: it takes a load page fault on A and a
+      // store page fault on C through the *scalar* core, and then runs the vector loop on the same
+      // unmapped addresses. So the array comparison below is the witness - translation is live for
+      // the core and absent for the vector path - and SSTAT is the control that says the first half
+      // really happened rather than being skipped by a machine that faults on nothing.
+      run_stream_kernel(1'b0, 1'b0);
+      peek_addr = SSTAT_ADDR;
+      #1;
+      $display("smode: page faults as recorded by the program = %016h (expected %016h)",
+               peek_data, SSTAT_EXPECT);
+      chk("the scalar controls faulted: 2 traps, load page fault then store page fault",
+          peek_data == SSTAT_EXPECT);
     end else if ((kernel_name == "stream") || (kernel_name == "len") ||
                  (kernel_name == "indep") || (kernel_name == "indep16")) begin
       // The loop kernel announces itself by reaching its own trap: there is no single result
