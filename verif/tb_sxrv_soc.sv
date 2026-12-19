@@ -1630,6 +1630,59 @@ module tb_sxrv_soc;
     return (7 * e) % SN_ELEM;
   endfunction
 
+  // ---------------------------------------------------------------------------------------------
+  // What a line coalescer would buy on this index, computed from the index and nothing else
+  //
+  // The gather spends one 64-byte read beat per element, so 256 elements cost 256 beats whatever the
+  // element width is, and an 8-byte element uses an eighth of what it pays for. A coalescer that
+  // merged the elements sharing a line would pay one beat a line; this counts the lines. It is a
+  // bound on the best case, not a prediction: two elements of the same line can only share a beat if
+  // they are in the same strip and the unit can wait for the later of the two.
+  // ---------------------------------------------------------------------------------------------
+  task automatic report_gather_lines();
+    int unsigned per_line[int unsigned];
+    int unsigned strip_line[int unsigned];
+    int unsigned hist[9];
+    int unsigned strips, ln, k, maxk;
+    longint      bytes_useful, bytes_now, bytes_coal;
+    strips = SN_ELEM / SVL;
+    for (int unsigned h = 0; h < 9; h++) hist[h] = 0;
+    for (int unsigned e = 0; e < SN_ELEM; e++) begin
+      ln = int'((SA_ADDR + 64'(gather_index(e)) * 64'd8) >> 6);
+      if (per_line.exists(ln)) per_line[ln] = per_line[ln] + 1;
+      else                    per_line[ln] = 1;
+    end
+    foreach (per_line[ln]) begin
+      k = per_line[ln];
+      hist[(k > 8) ? 0 : k] = hist[(k > 8) ? 0 : k] + 1;
+    end
+    maxk = 0;
+    for (int unsigned e = 0; e < SN_ELEM; e++) begin
+      ln = int'((SA_ADDR + 64'(gather_index(e)) * 64'd8) >> 6);
+      if (per_line[ln] > maxk) maxk = per_line[ln];
+    end
+    $display("gather: %0d elements touch %0d distinct 64-byte lines of A, at most %0d elements each",
+             SN_ELEM, per_line.num(), maxk);
+    $display("gather: elements per line: 1:%0d 2:%0d 3:%0d 4:%0d 5:%0d 6:%0d 7:%0d 8:%0d 9+:%0d",
+             hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7], hist[8], hist[0]);
+    // Per strip, because that is the unit of scheduling: a coalescer cannot merge across strips.
+    for (int unsigned s = 0; s < strips; s++) begin
+      strip_line.delete();
+      for (int unsigned e = s * SVL; e < (s + 1) * SVL; e++) begin
+        ln = int'((SA_ADDR + 64'(gather_index(e)) * 64'd8) >> 6);
+        strip_line[ln] = 1;
+      end
+      $display("gather: strip %0d: %0d elements over %0d lines: %0d beats coalesced, %0d today",
+               s, SVL, strip_line.num(), strip_line.num() + SVL / 4, SVL + SVL / 4);
+    end
+    bytes_useful = longint'(SN_ELEM) * 8;
+    bytes_now    = longint'(SN_ELEM + SN_ELEM / 4) * 64;
+    bytes_coal   = longint'(per_line.num()) * 64 + longint'(SN_ELEM / 4) * 64;
+    $display("gather: useful %0d bytes of %0d transferred (%0d.%02d%%), coalesced %0d",
+             bytes_useful, bytes_now, (bytes_useful * 100) / bytes_now,
+             ((bytes_useful * 10000) / bytes_now) % 100, bytes_coal);
+  endtask
+
   // A[j] = j, B[i] = 1.0, idx[i] = 8 * gather_index(i). Three arrays instead of two, and the offsets
   // are the only input a unit-stride unit cannot produce.
   task automatic fill_gather_inputs();
@@ -1842,7 +1895,10 @@ module tb_sxrv_soc;
     if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
         (kernel_name == "len"))
       fill_stream_inputs();
-    if (kernel_name == "gather") fill_gather_inputs();
+    if (kernel_name == "gather") begin
+      fill_gather_inputs();
+      report_gather_lines();
+    end
     repeat (4) @(negedge clk);
     rst_n = 1'b1;
 

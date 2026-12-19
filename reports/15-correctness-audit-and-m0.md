@@ -7706,3 +7706,65 @@ Anything in this report before §15.92 that quotes a *total* cycle count for one
 right. That includes the differential counts (326/122 → 329/124 above), the length-fit slopes, the gather's
 "8x over-fetch", and every `elements/cycle` column. No conclusion in §15.76-§15.91 changes, because none of
 them was drawn from a constant.
+
+### 15.93 The gather's line locality: a coalescer would cut 320 beats to 192, and 10% of the bytes are useful
+
+§15.87 established that the gather pays a 64-byte read beat for an 8-byte element and concluded that the 8x
+over-fetch "is the whole of its cost". The second half of that is right and the first half is not the whole
+story: the index has *line* locality even though it has no element locality, and the amount of it can be
+counted without touching the RTL. The testbench now does that on every `+kernel=gather` run, from the index
+alone, before the kernel starts.
+
+#### 15.93.1 The measurement
+
+`idx[i] = (7i) mod 1024` as a byte offset into `A`, four strips of 256 elements:
+
+```
+gather: 1024 elements touch 128 distinct 64-byte lines of A, at most 8 elements each
+gather: elements per line: 1:0 2:0 3:0 4:0 5:0 6:0 7:0 8:128 9+:0
+gather: strip 0: 256 elements over 128 lines: 192 beats coalesced, 320 today
+gather: useful 8192 bytes of 81920 transferred (10.00%), coalesced 24576
+```
+
+Every one of `A`'s 128 lines is touched exactly eight times over the program, and each strip of 256 elements
+touches **all 128 of them, twice each**. So a coalescer that merged the elements of a line would spend one beat
+per line instead of one per element:
+
+| per strip | read beats | bytes moved | useful fraction |
+| --- | --- | --- | --- |
+| today (one beat per element) | 256 + 64 = **320** | 20 480 | 10% |
+| one beat per line | 128 + 64 = **192** | 12 288 | 17% |
+
+The 64 in both rows is the strip's two unit-stride loads (`idx` and `B`, 32 beats each). 320 / 192 = **1.67x
+fewer read beats**, and over the whole program 81 920 bytes become 24 576.
+
+This corrects the working assumption recorded with §15.87's plan - that this index has "no locality, so a
+coalescer would gain nothing here". It has no *element* locality (no two consecutive indices are adjacent, so a
+burst-per-element unit cannot help) but the array is 8 KiB and a strip reads all of it, which is exactly the
+case a line buffer is for.
+
+#### 15.93.2 What it would be worth, and why it is measured rather than built
+
+The gather is at 82% of its beat floor (§15.89.1), 392 cycles a strip for 256 elements, so a coalescer that
+achieved the floor would take 392 x 192/320 = **235 cycles a strip, 0.653 -> 1.09 elements per cycle**. That is
+the ceiling and it assumes the merged beats are as easy to schedule as the current ones, which they are not:
+they are 1.67x fewer but each one now has *two* destinations.
+
+The interface change that costs is on the write side, not the address side. Today the HOLSU's response path
+knows statically that beat *b* of element *e*'s burst belongs to element *e* - one lane, one slot. A coalesced
+beat carries eight consecutive elements of `A` and the two that were asked for sit at arbitrary offsets in it,
+so the write path needs (a) a byte-rotate of the beat against the requested offsets, (b) a per-element
+destination vector instead of a single lane/slot, and (c) a merge policy for lines that arrive out of order
+relative to the strip's element order. That is a change to `sxrv_holsu`'s completion path and to the VRF write
+port's address generation - the same path §15.90 found the mask unit will also need - and it is not something
+to begin from a beat-count bound alone.
+
+So the number is recorded and the RTL is not written in this section. What changed is that the case for the
+coalescer is now quantitative and this index is the demonstration: 1.67x on beats, 3.3x on bytes, with the
+whole of the cost in the scatter-back path rather than in the request path.
+
+One option that is *not* worth doing on this model, and it is worth saying because it is the obvious one:
+narrowing the read to eight bytes (`AxSIZE = 3`). It changes the bytes on the wire and not the number of
+requests, and this bench's memory model charges one beat per request whatever its size - so it would measure
+zero here. On a real DDR the request count is what costs, which is why the coalescer is the lever and the
+beat size is not.
