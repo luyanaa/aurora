@@ -8039,3 +8039,62 @@ compile error. Doing it with a 9.7% bound and no per-element trace of where the 
 guessing with the project's most delicate module. The counters that produced this section are permanent, so the
 next attempt can be judged per operation instead of per run: `walk/op` must fall from 71 to 64 without `retire`
 moving, and `make soc-indep` must go from 673 to 609 a strip.
+
+> **Corrected by §15.98.** The "head" here is 1.25 cycles, not 7: the lane's own head counter shows the first
+> element waits one cycle for its read. The 7 are 180 cycles of operand-missing (`wait_rd`) scattered through the
+> walk, 5.6 an operation, and `blocked = 0` says the launch gate never refuses. So the queue has to be a
+> **read-ahead pipeline** in the operand path - issue element *i+d*'s read while element *i* launches - rather
+> than a prefetch of the first operands.
+
+### 15.98 The 7 cycles are operand-read latency scattered through the walk, not a startup
+
+§15.97 put the 7 surplus cycles of a 64-element walk at the operation's "head". Two lane counters now split an
+operation's whole life instead of only its head (`head:` and `walk:` lines, printed on every run, both inside
+`ifndef SXRV_SYNTH`): the head counts cycles from `start_i` to the first element launched, and every busy cycle
+thereafter is classified as an element launched (`go`), operands present but not launched (`blocked`), or an
+operand still missing (`wait_rd`).
+
+#### 15.98.1 The measurement
+
+| kernel | ops | elements launched (`go`) | head | `wait_rd` | `blocked` | walk cycles |
+| --- | --- | --- | --- | --- | --- | --- |
+| `indep` | 32 | 2 048 | **1.25** | **180** (5.6/op) | **0** | 2 272 |
+| `indep16` | 64 | 4 096 | 1.12 | 340 (5.3/op) | **0** | 4 512 |
+| `chain` | 32 | 2 048 | 1.34 | 372 (11.6/op) | **0** | 2 464 |
+
+`go` is exactly the arithmetic - 2 048 elements for 32 operations of 64 - so every element that runs, runs in
+one cycle. Three things follow, and the first is a correction:
+
+**The head is 1.25 cycles, not 7.** The startup hypothesis of §15.97 is wrong: the first element waits one cycle
+for its register-file read and no more. The head can be at most 3 cycles (`max 3`) and averages 1.25.
+
+**`blocked` is exactly zero in all three kernels.** The launch gate never refuses an element whose operands are
+present: the FP input is never the limit, which also means the "FP in-flight" limit the review worried about is
+not binding at one element per cycle.
+
+**The 7 cycles are 180 cycles of `wait_rd` spread through the walk** - 5.6 an operation - plus the 1.25-cycle
+head and ~1.4 cycles of start/done bookkeeping the classifier does not count. So an operation stalls about six
+times for about one cycle each, wherever the read for the next element has not returned yet. That is a
+read-ahead depth problem, not a startup problem: the lane issues the read for element *i+1* too late to have it
+in the cycle element *i* retires.
+
+The chain doubles it (372 against 180) which is consistent with §15.96's bank figures from the other direction: a
+denied bank read is an operand that arrives late, and this classifier sees it as `wait_rd`.
+
+#### 15.98.2 What the queue has to be
+
+So the operand queue the review asks for is a **read-ahead pipeline in the lane's operand path**, not a startup
+prefetch and not a queue at the VFU boundary: issue the read for element *i+d* in the cycle element *i* is
+launched, with *d* deep enough to cover the register-file latency. `blocked = 0` says nothing else is needed at
+the launch end.
+
+Its bound is unchanged and now attributed: 5.6 cycles an operation on the independent kernel (7.9% of a
+71-cycle walk, 8.3% of the 72-cycle marginal cost) and 11.6 on the chain (15%).
+
+#### 15.98.3 What was learned from getting the counters wrong
+
+The first version of these counters was written inside the head's `else` branch and reported `go = 0` and
+`wait_rd = 40` - the head total, not the walk's. It was caught because `go = 0` is impossible when 2 048
+elements launched: a counter that cannot disagree with itself is worth less than one that can, and the fix was to
+classify every busy cycle in its own block rather than reuse the head's gate. Both versions are recorded here
+because the wrong one is what a plausible-looking instrumentation looks like.

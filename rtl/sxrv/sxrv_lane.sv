@@ -728,6 +728,87 @@ module sxrv_lane #(
   // the launch for an FP op. Nothing else may consume a completed element.
   assign element_done = all_here && ((!is_fp_op && wr0_en) || (is_fp_op && fp_valid));
 
+`ifndef SXRV_SYNTH
+  // ---------------------------------------------------------------------------------------------
+  // Simulation-only: what happens between `start_i` and the first element
+  //
+  // Section 15.97 localised the seven cycles an operation costs above its datapath to the *head* -
+  // the walk starts, and element 0 waits. This splits the head into the three states the lane can be
+  // in: no register-file request asserted yet (`no_req`), a request outstanding with operands still
+  // missing (`wait_rd`), and operands present but the element not launched (`ready`). Those three
+  // have different fixes - request generation, register-file latency, and the launch condition - and
+  // only the first two are expected to be non-zero.
+  // ---------------------------------------------------------------------------------------------
+  int unsigned sim_h_ops;      // operations whose head was measured
+  int unsigned sim_h_tot;      // total head cycles
+  int unsigned sim_h_noreq;    // of which: nothing requested
+  int unsigned sim_h_wait;     // of which: requested, operands not here
+  int unsigned sim_h_ready;    // of which: operands here, element not launched
+  int unsigned sim_h_max;      // longest head
+  int unsigned sim_h_cur, sim_h_cur_noreq, sim_h_cur_wait, sim_h_cur_ready;
+  logic        sim_h_active;
+
+  // Whole-operation accounting, not only the head: every busy cycle classified by the same predicate
+  // the launch uses. `go` is an element launched, `blocked` is operands present and the launch gate
+  // closed, `wait_rd` is an operand still missing.
+  int unsigned sim_i_go, sim_i_wait, sim_i_blocked;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      sim_h_ops      <= 0;
+      sim_h_tot      <= 0;
+      sim_h_noreq    <= 0;
+      sim_h_wait     <= 0;
+      sim_h_ready    <= 0;
+      sim_h_max      <= 0;
+      sim_h_cur      <= 0;
+      sim_h_cur_noreq<= 0;
+      sim_h_cur_wait <= 0;
+      sim_h_cur_ready<= 0;
+      sim_h_active   <= 1'b0;
+    end else if (flush_i) begin
+      sim_h_active   <= 1'b0;
+    end else if (start_i) begin
+      sim_h_active    <= 1'b1;
+      sim_h_cur       <= 0;
+      sim_h_cur_noreq <= 0;
+      sim_h_cur_wait  <= 0;
+      sim_h_cur_ready <= 0;
+    end else if (sim_h_active) begin
+      if (element_done) begin
+        sim_h_active <= 1'b0;
+        sim_h_ops    <= sim_h_ops + 1;
+        sim_h_tot    <= sim_h_tot + sim_h_cur;
+        sim_h_noreq  <= sim_h_noreq + sim_h_cur_noreq;
+        sim_h_wait   <= sim_h_wait + sim_h_cur_wait;
+        sim_h_ready  <= sim_h_ready + sim_h_cur_ready;
+        if (sim_h_cur > sim_h_max) sim_h_max <= sim_h_cur;
+      end else begin
+        sim_h_cur <= sim_h_cur + 1;
+        if ((req_q == '0) && (req == '0)) sim_h_cur_noreq <= sim_h_cur_noreq + 1;
+        else if (!all_here)              sim_h_cur_wait   <= sim_h_cur_wait + 1;
+        else                             sim_h_cur_ready  <= sim_h_cur_ready + 1;
+      end
+    end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      sim_i_go      <= 0;
+      sim_i_wait    <= 0;
+      sim_i_blocked <= 0;
+    end else if (flush_i) begin
+      sim_i_go      <= 0;
+      sim_i_wait    <= 0;
+      sim_i_blocked <= 0;
+    end else if (busy_o && !start_i) begin
+      if (element_done) sim_i_go      <= sim_i_go + 1;
+      else if (all_here) sim_i_blocked <= sim_i_blocked + 1;
+      else sim_i_wait    <= sim_i_wait + 1;
+    end
+  end
+`endif
+
   // -----------------------------------------------------------------------------
   // Control
   // -----------------------------------------------------------------------------
