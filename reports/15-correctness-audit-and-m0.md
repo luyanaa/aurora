@@ -8091,6 +8091,11 @@ the launch end.
 Its bound is unchanged and now attributed: 5.6 cycles an operation on the independent kernel (7.9% of a
 71-cycle walk, 8.3% of the 72-cycle marginal cost) and 11.6 on the chain (15%).
 
+> **Half-corrected by §15.99.** Splitting those cycles by whether a request was outstanding shows 172 of the
+> 180 on the independent kernel had **nothing asked at all** and only 8 were a late read, so a deeper read-ahead
+> recovers 8 there; on the chain 200 are genuine late reads, so it is the right lever for the chain and the wrong
+> one for the twin.
+
 #### 15.98.3 What was learned from getting the counters wrong
 
 The first version of these counters was written inside the head's `else` branch and reported `go = 0` and
@@ -8098,3 +8103,60 @@ The first version of these counters was written inside the head's `else` branch 
 elements launched: a counter that cannot disagree with itself is worth less than one that can, and the fix was to
 classify every busy cycle in its own block rather than reuse the head's gate. Both versions are recorded here
 because the wrong one is what a plausible-looking instrumentation looks like.
+
+### 15.99 The missing operands are mostly *not asked for*: 172 of 180 have no request outstanding
+
+§15.98 concluded that the walk's 5.6 lost cycles an operation were operand-read latency and prescribed a deeper
+read-ahead. One more classifier splits the operand-missing cycles by whether a request was outstanding at all:
+`wait_rd` (a read is in flight, its data late) and `noreq` (nothing asked this cycle). They have different owners,
+and on the independent kernel the answer is not the one §15.98 predicted.
+
+| kernel | `go` | `wait_rd` | `noreq` | `blocked` |
+| --- | --- | --- | --- | --- |
+| `indep` | 2 048 | **8** | **172** | 0 |
+| `chain` | 2 048 | **200** | **172** | 0 |
+
+**On `indep`, 172 of the 180 missing-operand cycles have no register-file request outstanding at all, and only 8
+are a late read.** So a deeper read-ahead pipeline would recover 8 cycles out of 180 on this kernel: the
+prescription in §15.98.2 is wrong for the independent case. Something in the *request generation* leaves a cycle
+empty roughly 5.4 times an operation while an operand it needs is missing.
+
+**On `chain`, the split is the other way round**: 200 cycles of genuine late reads against the same 172 of
+`noreq`. Its extra 192 cycles over the twin (measured as bank denial in §15.96) are exactly this - a denied read
+is a read whose data is late - so for the chain the read-ahead depth *is* the lever, and for `indep` it is not.
+
+The `noreq` count is the same 172 in both kernels, which is itself informative: it is independent of the
+dependencies and of the bank behaviour, so it is a property of the collector's request schedule rather than of
+the traffic.
+
+#### 15.99.1 What the code says, and what it does not settle
+
+`req_raw` is a combinational expression with two arms: the completion cycle asks for all ports (`issue_next`),
+and every other cycle asks only for the operands that are neither held nor arriving:
+
+```
+req_raw = issue_next ? {OP_PORTS{1'b1}}
+                     : ({OP_PORTS{collect_q}} & ~opv_q & ~rd_valid_vfu[OP_PORTS-1:0]);
+```
+
+Two mechanisms can leave it zero while an operand is missing, and this measurement cannot tell them apart:
+
+* the `~rd_valid_vfu` term masks a request for a port whose data is valid *this* cycle, while the capture term,
+  `opv_now = opv_q | (rd_valid_vfu & req_q)`, only accepts data for a port requested *last* cycle. A port whose
+  data arrives without having been requested last cycle is neither captured nor re-requested - a one-cycle hole
+  that this counter would see as `noreq`;
+* `collect_q` is high for the whole walk (it is only cleared at the last element), so the other arm - a
+  collector that is not collecting - is excluded by the code and does not need a probe.
+
+So the next probe is a single bit: was `rd_valid_vfu[p]` high while `req_q[p]` was low, on a `noreq` cycle. If it
+was, the capture predicate and the request predicate disagree about who owns a datum, and the fix is one line of
+the collector rather than a pipeline; if it was not, the hole is somewhere in `opv_q`'s update instead.
+
+#### 15.99.2 What is now known about the 10.5%
+
+The 64 cycles an eight-add strip loses above `97 + 8 x 64` decompose, for the independent kernel, into 172
+`noreq` cycles (~2.7% of the strip), 8 late reads, 40 head cycles and ~44 cycles of start/done bookkeeping over
+four strips. None of those is fixed by the operand queue §15.96 proposed, and three of them are smaller than the
+measurement noise of a single run. That is worth saying plainly: the operand queue the review asks for is
+justified by the *chain* (200 cycles of late reads, 15%), not by the independent kernel, whose loss is a
+one-cycle hole in its collector that a probe has not yet confirmed.

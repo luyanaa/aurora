@@ -2169,9 +2169,10 @@ module tb_sxrv_soc;
                 i_vec.i_vfu.gen_lane[0].i_lane.sim_h_ops) % 100 : 0,
              i_vec.i_vfu.gen_lane[0].i_lane.sim_h_noreq, i_vec.i_vfu.gen_lane[0].i_lane.sim_h_wait,
              i_vec.i_vfu.gen_lane[0].i_lane.sim_h_ready, i_vec.i_vfu.gen_lane[0].i_lane.sim_h_max);
-    $display("walk: go=%0d wait_rd=%0d blocked=%0d of %0d cycles",
+    $display("walk: go=%0d wait_rd=%0d blocked=%0d noreq=%0d of %0d cycles",
              i_vec.i_vfu.gen_lane[0].i_lane.sim_i_go, i_vec.i_vfu.gen_lane[0].i_lane.sim_i_wait,
-             i_vec.i_vfu.gen_lane[0].i_lane.sim_i_blocked, i_vec.i_vfu.sim_walk_cyc);
+             i_vec.i_vfu.gen_lane[0].i_lane.sim_i_blocked, i_vec.i_vfu.gen_lane[0].i_lane.sim_i_noreq,
+             i_vec.i_vfu.sim_walk_cyc);
     $display("vfu: ops=%0d walk=%0d drain=%0d (%.02f / %.02f cycles an operation)",
              i_vec.i_vfu.sim_ops, i_vec.i_vfu.sim_walk_cyc, i_vec.i_vfu.sim_drain_cyc,
              (i_vec.i_vfu.sim_ops != 0) ? real'(i_vec.i_vfu.sim_walk_cyc) / real'(i_vec.i_vfu.sim_ops) : 0.0,

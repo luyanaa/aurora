@@ -751,7 +751,7 @@ module sxrv_lane #(
   // Whole-operation accounting, not only the head: every busy cycle classified by the same predicate
   // the launch uses. `go` is an element launched, `blocked` is operands present and the launch gate
   // closed, `wait_rd` is an operand still missing.
-  int unsigned sim_i_go, sim_i_wait, sim_i_blocked;
+  int unsigned sim_i_go, sim_i_wait, sim_i_blocked, sim_i_noreq;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -797,13 +797,19 @@ module sxrv_lane #(
       sim_i_go      <= 0;
       sim_i_wait    <= 0;
       sim_i_blocked <= 0;
+      sim_i_noreq   <= 0;
     end else if (flush_i) begin
       sim_i_go      <= 0;
       sim_i_wait    <= 0;
       sim_i_blocked <= 0;
+      sim_i_noreq   <= 0;
     end else if (busy_o && !start_i) begin
       if (element_done) sim_i_go      <= sim_i_go + 1;
       else if (all_here) sim_i_blocked <= sim_i_blocked + 1;
+      // An operand is missing: either a request is outstanding and its data has not come back
+      // (`wait_rd`), or nothing was asked this cycle at all (`noreq`) - which points at the request
+      // generation rather than at the register file.
+      else if (req_q == '0) sim_i_noreq <= sim_i_noreq + 1;
       else sim_i_wait    <= sim_i_wait + 1;
     end
   end
