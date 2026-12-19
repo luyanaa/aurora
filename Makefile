@@ -63,7 +63,7 @@ SOC_DEFS   ?=
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
-        soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-len soc-len soc-len-short \
+        soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-satp soc-satp soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
@@ -407,6 +407,16 @@ soc-prog-pipe8:
 
 soc-pipe8: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_pipe8.hex +kernel=pipe +osd=4
+
+# The MMU witness of reports/15 section 15.94: the same `stream` program with `satp` set to Sv39 and no
+# page table. A machine that honours `satp` page-faults on the first access; this run shows what the
+# DUT does instead, and the `satp:` line counts the cycles the mode was on and the vector bursts
+# issued under it.
+soc-prog-satp:
+	@SRC_NAME=soc_stream SOC_CFLAGS="-DSET_SATP" ./scripts/build_soc_prog.sh soc_stream_satp
+
+soc-satp: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_stream_satp.hex +kernel=stream +osd=4
 
 # The first kernel that uses both memory units (reports/15 section 15.87): C[i] = A[idx[i]] + B[i], with
 # the offsets loaded unit-stride and the gather indexed, so the HBLSU and the HOLSU are both asked for

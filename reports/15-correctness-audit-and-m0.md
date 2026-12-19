@@ -7768,3 +7768,84 @@ narrowing the read to eight bytes (`AxSIZE = 3`). It changes the bytes on the wi
 requests, and this bench's memory model charges one beat per request whatever its size - so it would measure
 zero here. On a real DDR the request count is what costs, which is why the coalescer is the lever and the
 beat size is not.
+
+### 15.94 The vector path is physically addressed: `satp` is not consulted and the L2 TLB is a unit-test module
+
+The M0.1 list's last item is the memory-management path, and the review that set it said the core's memory path
+"is still mostly a physical-address pass-through". That is not an impression to argue about; it has a witness
+now, and this section records the witness, the inventory behind it, and the interfaces a fix has to add.
+
+#### 15.94.1 The inventory
+
+| piece | state |
+| --- | --- |
+| `rtl/sxrv/sxrv_l2tlb.sv` | 249 lines, three request ports (scalar core, HBLSU head/tail, HOLSU), one outstanding page fill with miss-merging onto it, PTW request/response, `flush_i`, hit/miss/fill counters. **Instantiated in exactly one place: `verif/tb_sxrv_periph.sv`.** Not in `sxrv_core`, not in `sxrv_backend`, not in the SoC. |
+| translation in the LSUs | none. `sxrv_hblsu` takes the operation's base address and puts it on `ARADDR`/`AWADDR`; `sxrv_holsu` adds the index register's element. Neither module has a translation, permission or `PMA`/`PMP` port - `grep -c tlb` is 0 in both. |
+| entry contents | tag and PPN. No ASID, no R/W/X/U bits, no global bit. `flush_i` drops the whole array. |
+| `satp`, `priv` | not an input to anything in `rtl/sxrv/`. The vector machine cannot tell whether the core is translating. |
+| vector `flush_i` domain | **already unified in shape.** Faults and kills drop everything in flight (`ar_stop`, `st_drop`, the kill latch, the HOLSU's own translation drop), and the HOLSU's comment at `sfence` says an `sfence` on `sxrv_l2tlb` "means the same thing". So the flush side of the unification is done: one domain, one granularity. The translation and permission side is not. |
+
+#### 15.94.2 The witness
+
+`make soc-satp` builds the `stream` program with `#ifdef SET_SATP`, so its prologue writes `satp = MODE 8 (Sv39),
+PPN 0x80000, ASID 0` - a page table that does not exist - and then runs the same four-strip loop. A machine
+that honours `satp` page-faults at the first access. What happens instead:
+
+```
+satp: Sv39 855 cycles from 285 (satp=8000000000080000), vector ar bursts issued under it 32
+kernel=stream cycles=1140 accepts=20 dispatches=16 dual=0 faults=0
+port: r_beats=256 w_beats=128 ...
+checks=7 errors=0
+```
+
+**855 cycles of Sv39, 32 vector read bursts, 256 read beats and 128 write beats issued under it, 0 faults, and
+the array comparison passes.** The vector path did not just tolerate the mode; it ignored it, and produced the
+right answer for the physical addresses it used. That is worse than faulting: a machine that refuses vector
+memory while `satp.MODE != Bare` is incomplete but legal, and one that silently uses the virtual address as a
+physical one can write another process's memory.
+
+The image is the regression this work will be judged by: **the day the translation port exists, `make soc-satp`
+must fault instead of passing**, and that flip is the test.
+
+#### 15.94.3 How much translation the vector path would actually ask for
+
+The demand is small and this is the useful part of the inventory, because it says the design problem is
+permissions and fault semantics, not TLB bandwidth:
+
+* the measured stream issues **32 read bursts for the whole program**, 8 a strip for 64 beats, because the
+  HBLSU splits a load into beat-runs and presents a burst's head and tail addresses as two lookups rather than
+  one per element;
+* a strip is 2 KiB of `A`, 2 KiB of `B`, 2 KiB of `C` - at 4 KiB pages at most two pages per array, so at most
+  8 pages a strip and every one of them a hit after the first strip;
+* the gather is the worst case in the report and it is 8 KiB of `A` (2 pages) plus `idx` and `B`: the same 8
+  pages a strip, 256 lookups if the HOLSU translated per element, 2 if it translates per page.
+
+An L2 TLB of `TLB_ENTRIES` entries with one outstanding fill is already far more than these kernels need. What
+it does not have is what an operating system needs.
+
+#### 15.94.4 The interfaces a fix adds, and what this section does not do
+
+Four gaps, in the order they block each other:
+
+1. **`satp`/`priv` out of CVA6.** `csr_regfile` already produces `satp_ppn_o`, `satp_asid_o` and `flush_tlb_o`
+   at the pipeline level; exporting them from the `cva6` module is a fifth overlay patch, the same mechanism as
+   `0001`-`0004`. Nothing in `deps/cva6` changes.
+2. **A translation port on each LSU** with the L2 TLB's own handshake (`req_valid`/`req_ready`/`rsp_valid`/
+   `rsp_ack`/`ppn`/`fault`), HBLSU on port 1 with its head/tail pair and HOLSU on port 2. The rule the HBLSU
+   already carries at a 4 KiB boundary - the address arithmetic is checked across one at `base = 0xEF00`, and a
+   beat never straddles a page - becomes the page rule: a burst may span a page only if both ends translate to
+   consecutive physical pages.
+3. **Protection metadata in the entries** - ASID, R/W/X/U, global - and a `PMA`/`PMP` window check in front of
+   the translation. Today an entry is a tag and a PPN, so a hit cannot fail, and a vector store cannot be
+   refused.
+4. **Fault restart for a memory operation.** The vector machine has a precise recovery for a VFU fault
+   (§15.60-§15.65); a memory fault needs the same transaction plus the guarantee that nothing reached memory,
+   which the store gate's commit rule already provides: a store is announced only after the commit grant, so a
+   fault before it is a fault with no side effect. The load side needs the outstanding-request drain the kill
+   path already does.
+
+**None of that RTL is in this section**, and the reason is the first item: the `satp`/`flush_tlb` export is a
+change to the interface between the two cores, and it has to be made together with the PTW-sharing decision -
+one walker for the whole core, which changes CVA6's MMU port list, or a private one for the vector unit, which
+duplicates a page-table walker. That is a design decision worth taking on its own, and the witness above is the
+argument for taking it: the current behaviour is not "no MMU", it is "an MMU that lies".

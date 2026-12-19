@@ -1352,6 +1352,32 @@ module tb_sxrv_soc;
   // or two dirty lines is a directory scan; a flush that moves thousands of beats is a write-back of
   // data the cache was holding, and the two have nothing in common as a cost model.
   int unsigned      pr_dc_aw, pr_dc_w, pr_dc_ar;
+  // ---------------------------------------------------------------------------------------------
+  // Is the MMU asking for translation while the vector path uses physical addresses? (section 15.94)
+  //
+  // `satp.MODE != Bare` is the machine saying every access goes through a page table. The vector
+  // LSUs have no translation port, so they use the virtual address as a physical one - silently. This
+  // counts the cycles the mode is on and the traffic issued while it was, so the deviation is
+  // measured on the run instead of being read off the source.
+  // ---------------------------------------------------------------------------------------------
+  logic             pr_satp_sv;
+  int unsigned      pr_satp_cyc, pr_satp_first, pr_satp_beat;
+  logic [63:0]      pr_satp_val;
+  assign pr_satp_sv  = i_core.i_cva6_pipeline.csr_regfile_i.satp_mode_is_sv;
+  assign pr_satp_val = i_core.i_cva6_pipeline.csr_regfile_i.satp_q;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      pr_satp_cyc   <= 0;
+      pr_satp_first <= 0;
+      pr_satp_beat  <= 0;
+    end else if (pr_satp_sv) begin
+      pr_satp_cyc <= pr_satp_cyc + 1;
+      if (pr_satp_first == 0) pr_satp_first <= cycles;
+      if (vec_arvalid && vec_arready) pr_satp_beat <= pr_satp_beat + 1;
+    end
+  end
+
   assign pr_dcflush = i_core.i_cva6_pipeline.dcache_flush_o;
   assign pr_dcack   = i_core.gen_cache_subsystem.i_cache_subsystem.dcache_flush_ack_o;
 
@@ -2121,6 +2147,8 @@ module tb_sxrv_soc;
         end
       end
     end
+    $display("satp: Sv39 %0d cycles from %0d (satp=%016h), vector ar bursts issued under it %0d",
+             pr_satp_cyc, pr_satp_first, pr_satp_val, pr_satp_beat);
     $display("flush: dcache %0d cycles [%0d..%0d] ack=%0d, core port during it ar=%0d aw=%0d w=%0d",
              pr_dcflush_cyc, pr_dcflush_first, pr_dcflush_last, pr_dcack_first, pr_dc_ar, pr_dc_aw,
              pr_dc_w);

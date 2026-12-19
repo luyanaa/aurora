@@ -65,6 +65,13 @@ _start:
     # used to need in a prelude of its own.
     li      t0, (3 << 13) | (3 << 9)
     csrs    mstatus, t0
+#ifdef SET_SATP
+    # Report 15 section 15.94: ask the machine for Sv39 paging *without* a page table. A machine that
+    # honours satp would page-fault on the first access; this image is how the DUT's silence on the
+    # subject is demonstrated rather than asserted. MODE = 8 (Sv39), PPN = 0x80000, ASID = 0.
+    li      t0, (8 << 60) | (0x80000 << 0)
+    csrw    satp, t0
+#endif
     # A scalar sentinel first: if this fails, nothing after it is measuring the vector unit.
     li      t0, SCRATCH
     li      t1, 0x1234ABCD5678
