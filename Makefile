@@ -63,7 +63,7 @@ SOC_DEFS   ?=
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
-        soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep \
+        soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
@@ -428,6 +428,15 @@ soc-prog-indep:
 
 soc-indep: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_indep.hex +kernel=indep +osd=4
+
+# Sixteen adds instead of eight (reports/15 section 15.96): a strip that costs exactly twice as much says
+# the per-operation cost is not being amortized, which is the difference between an operand-collector
+# problem and a missing op-level pipeline.
+soc-prog-indep16:
+	@./scripts/build_soc_prog.sh soc_indep16
+
+soc-indep16: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_indep16.hex +kernel=indep16 +osd=4
 
 soc-prog-satp:
 	@SRC_NAME=soc_stream SOC_CFLAGS="-DSET_SATP" ./scripts/build_soc_prog.sh soc_stream_satp

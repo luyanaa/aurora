@@ -7916,9 +7916,71 @@ strip above its 512-cycle floor, 20 cycles an operation, with 32 of those 161 sh
 collector preparing a two-operand operation and the FMA's own initiation, which is the M2 item the review called
 "the operand collector reads three operands when the instruction needs two".
 
+> **Corrected by §15.96.** The 512-cycle floor ignores the strip's fixed 97 cycles (two loads, one store, the
+> loop), so the headroom is 64 cycles - **10.5%, not 24%** - and a sixteen-add image shows the marginal cost per
+> operation is 72 cycles against a 64-cycle floor while the mean latency is 72.5: nothing overlaps, which is
+> op-seriality in the lane rather than the operand collector's operand count.
+
 #### 15.95.4 What this section does not do
 
 It does not change the VRF bank hash and it does not touch the operand collector. Both are now measured targets
 with a bound: a bank hash that removed the chain's 192 cycles would take the chain from 716 to 673 a strip
 (6%), and an operand collector that removed the twin's 161 would take both to 512 (24%). The second is four
 times the first and is the one the review asked for.
+
+### 15.96 The lane is op-serial: two points give `97 + 72K`, and that corrects §15.95's 24%
+
+§15.95 measured a strip of eight independent adds at 673 cycles and set it against a 512-cycle "floor" - 8
+operations x 64 elements per lane - and read the difference as per-operation overhead worth 24%. That was the
+wrong floor: a strip also contains two loads, a store and the loop's scalar work, and none of that is per
+operation. One more image separates the two.
+
+`soc_indep16.S` (`make soc-indep16`) is `soc_indep.S` with sixteen independent adds a strip instead of eight:
+the same two loads, the same one store, twice the arithmetic. Both images check `C = A + B = 3i`.
+
+| image | adds a strip | strip interval | run | compute ops | mean dispatch-to-completion |
+| --- | --- | --- | --- | --- | --- |
+| `indep` | 8 | **673** | 3 131 | 32 | 73.00 |
+| `indep16` | 16 | **1 249** | 5 435 | 64 | 72.50 |
+
+Two points, same program:
+
+```
+T(strip) = 97 + 72 K      (673 at K = 8, 1 249 at K = 16)
+```
+
+So a strip's fixed part is **97 cycles** (two loads of 64 beats, one store of 32, and the loop) and each
+operation costs **72 cycles** marginally, against a 64-cycle datapath floor: 12.5% over. The mean
+dispatch-to-completion latency is 72.5, *equal to the marginal cost*. That equality is the finding: **an
+operation occupies its lane for its whole latency and the next one does not start inside it.** A lane that
+overlapped two operations would show a marginal cost near 64 with a latency of 72 - the latency is what the
+completion counts, and it is what gates the next dispatch.
+
+#### 15.96.1 Correction to §15.95: the headroom is 10.5%, not 24%
+
+§15.95.3 and §15.95.4 compared 673 against `8 x 64 = 512` and called the remaining 161 cycles per-operation
+overhead, 24% of the strip. With the fixed 97 separated out, the achievable floor for eight adds is
+`97 + 8 x 64 = 609`, and the gap is **64 cycles, 10.5%**, which is the 8 per operation and nothing else. The
+24% figure was a per-strip cost charged to per-operation work, and the sentence in §15.95.3 that attributed the
+gap to "the operand collector preparing a two-operand operation" is wrong: the operand collector's share is at
+most the part of the 8 that is not the FMA's own pipeline depth, and the mechanism that turns 8 into a full
+serial cost is that nothing overlaps.
+
+What survives from §15.95 is the VRF half, which was measured on a paired control and does not depend on the
+floor: the dependent chain's extra 192 cycles per lane are bank denial and the independent twin has none.
+
+#### 15.96.2 The two levers, in the order the numbers put them
+
+| lever | worth | where |
+| --- | --- | --- |
+| op-level pipelining in the lane (start op k+1's operand read during op k's tail) | **10.5%** on both add kernels, more on shorter strips | `sxrv_lane`'s single-in-flight state |
+| a VRF bank hash that keeps two read streams apart | **6.4%** on the dependent chain, 0 on the independent twin | `sxrv_vrf`'s bank selection |
+| the operand collector reading one operand fewer | at most a few cycles of the 8, unmeasured | `sxrv_lane`'s collector |
+
+The first is the one to do next, and it is a smaller change than it sounds: it needs the lane to hold two
+operation contexts - the executing one and one being prepared - which is the same queue the review's FMA table
+asks for at four to eight entries, and it is the difference between this lane and an FMA with an initiation
+interval of one.
+
+Neither is implemented in this section. Both have a bench: `make soc-indep` for the first (673 -> 609),
+`make soc-chain` for the second (716 -> 673).

@@ -1912,7 +1912,8 @@ module tb_sxrv_soc;
     sttrace_en  = $test$plusargs("sttrace");
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&
         (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather") &&
-        (kernel_name != "chain") && (kernel_name != "indep")) begin
+        (kernel_name != "chain") && (kernel_name != "indep") &&
+        (kernel_name != "indep16")) begin
       errors++;
       $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep)",
                kernel_name);
@@ -1925,7 +1926,8 @@ module tb_sxrv_soc;
     preload(prog_hex, PROG_BASE);
     if (data_hex.len() != 0) preload(data_hex, DATA_ADDR);
     if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
-        (kernel_name == "len") || (kernel_name == "chain") || (kernel_name == "indep"))
+        (kernel_name == "len") || (kernel_name == "chain") || (kernel_name == "indep") ||
+        (kernel_name == "indep16"))
       fill_stream_inputs();
     if (kernel_name == "gather") begin
       fill_gather_inputs();
@@ -1941,7 +1943,7 @@ module tb_sxrv_soc;
       chain_kernel = 1'b1;
       run_stream_kernel(1'b0, 1'b0);
     end else if ((kernel_name == "stream") || (kernel_name == "len") ||
-                 (kernel_name == "indep")) begin
+                 (kernel_name == "indep") || (kernel_name == "indep16")) begin
       // The loop kernel announces itself by reaching its own trap: there is no single result
       // element to poll, and polling one would race the analogue of eleven strips.
       run_stream_kernel(1'b0, 1'b0);
