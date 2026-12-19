@@ -7849,3 +7849,76 @@ change to the interface between the two cores, and it has to be made together wi
 one walker for the whole core, which changes CVA6's MMU port list, or a private one for the vector unit, which
 duplicates a page-table walker. That is a design decision worth taking on its own, and the witness above is the
 argument for taking it: the current behaviour is not "no MMU", it is "an MMU that lies".
+
+### 15.95 The dependent chain is 6% slower than the independent one, and the difference is a VRF bank conflict
+
+Every kernel in this report until now overlaps independent work on purpose, which is why §15.86 found zero
+refused element reads: none of them ever asks for an element early. This section adds the two images that ask,
+and the control that makes the answer mean something.
+
+#### 15.95.1 The pair
+
+`soc_chain.S` (`make soc-chain`), four strips of 256 elements, each strip
+
+```
+v1 = A    v2 = B
+v1 = v1 + v2   x8        # each reads what the previous writes
+C  = v1
+```
+
+`soc_indep.S` (`make soc-indep`) is the same program with the same eight adds, the same two loads and the same
+store, except that the eight adds write eight different registers (`v3`-`v10`) and none reads another's
+destination. **Identical datapath work, identical traffic, one dependency.** The results differ and are both
+checked: `C = (1 + 2K) i = 17i` for the chain, `C = A + B = 3i` for the twin, on the same three arrays.
+
+#### 15.95.2 The measurement
+
+`+osd=4`, strip-completion intervals:
+
+| kernel | intervals | mean | run | lane `wait` | lane `bank` | lane `front` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `chain` | 737, 673, 737 | **716** | 3 323 | 221 | **192** | 8-20 |
+| `indep` | 673, 673, 673 | **673** | 3 131 | 32 | **0** | 8-20 |
+
+The datapath floor is 8 adds x 64 elements per lane = **512 cycles a strip**. So the twin runs at 76% of the
+floor and the chain at 71%, and **the dependency costs 6.4% of the strip**: 43 cycles over eight adds, 5.4 a
+dependent add.
+
+That is the first measured answer to the chaining question the review put at the top of the project. It is not
+"chaining is missing": if each add waited for the whole producer, the chain would cost eight times the
+producer-completion latency and the interval would be several times 673. The operations *are* overlapping
+element-wise.
+
+#### 15.95.3 Where the 6% goes: the register file, not the dependency logic
+
+The per-lane counters say it directly. The chain's extra 192 cycles per lane are **`bank`** - VRF bank denial -
+and the twin has none. Overlapping two operations by elements means both are reading the register file in the
+same cycle, one for the consumer's operand and one for the producer's next element, and that is a port
+contention the independent kernel never creates:
+
+| per lane, four strips | `retire` | `wait` | `bank` | `front` | `idle` |
+| --- | --- | --- | --- | --- | --- |
+| `chain` | 2 048 | 221 | **192** | 8-20 | 140 |
+| `indep` | 2 048 | 32 | **0** | 8-20 | 140 |
+
+`retire` is 2 048 in both, which is the arithmetic - 8 operations x 256 elements - so the datapath is doing the
+same work and the difference is where it stands still. `front` is 8-20 cycles a lane in *both*: the readiness
+frontier is not what limits either kernel, which is the same conclusion §15.86 reached from the other side.
+
+Two consequences:
+
+**The next lever for chaining is the VRF's bank hash, not the frontier logic.** A 6% loss that shows up entirely
+as bank denial under two simultaneous readers is the same mechanism §15.79 attacked for one reader; a hash that
+keeps two read streams apart is a smaller and better-targeted change than anything in the sequencer.
+
+**And the remaining 24% is per-operation overhead, not dependency.** Even the independent twin is 161 cycles a
+strip above its 512-cycle floor, 20 cycles an operation, with 32 of those 161 showing as `wait` - the operand
+collector preparing a two-operand operation and the FMA's own initiation, which is the M2 item the review called
+"the operand collector reads three operands when the instruction needs two".
+
+#### 15.95.4 What this section does not do
+
+It does not change the VRF bank hash and it does not touch the operand collector. Both are now measured targets
+with a bound: a bank hash that removed the chain's 192 cycles would take the chain from 716 to 673 a strip
+(6%), and an operand collector that removed the twin's 161 would take both to 512 (24%). The second is four
+times the first and is the one the review asked for.

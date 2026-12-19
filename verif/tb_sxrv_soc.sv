@@ -103,6 +103,7 @@ module tb_sxrv_soc;
   logic [63:0]   SD_ADDR;
   logic [63:0]   SI_ADDR;   // the gather's offset array (indexed load)
   int unsigned   SN_ELEM;
+  bit            chain_kernel;   // the dependent-chain image: A + K*B, checked as 17i
   int unsigned   SVL;
 
   localparam int unsigned LANES    = sxrv_pkg::SIM_LANES;
@@ -1768,7 +1769,10 @@ module tb_sxrv_soc;
       // The gather kernel's expectation is a *different* element of A for each output, and the index
       // is not monotonic: idx = (7 e) mod N. With A[j] = j and B[i] = 1.0 that is idx + 1.0, exact in
       // binary64 for every element here.
-      exp = gather ? $realtobits(real'(gather_index(e)) + 1.0) : $realtobits(3.0 * real'(e));
+      // The chain kernel accumulates K = 8 dependent adds of B onto A, so with A[i] = i and
+      // B[i] = 2i the result is (1 + 2K) i = 17 i.
+      exp = gather ? $realtobits(real'(gather_index(e)) + 1.0) :
+            (chain_kernel ? $realtobits(17.0 * real'(e)) : $realtobits(3.0 * real'(e)));
       if (peek_data !== exp) begin
         if (bad == 0) first_bad = e;
         bad_strips[(e / SVL) % 256] = 1'b1;
@@ -1907,9 +1911,11 @@ module tb_sxrv_soc;
     ld_trace_en = $test$plusargs("ldtrace");
     sttrace_en  = $test$plusargs("sttrace");
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&
-        (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather")) begin
+        (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather") &&
+        (kernel_name != "chain") && (kernel_name != "indep")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather)", kernel_name);
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep)",
+               kernel_name);
     end
 
     // Reset, preload, then release. Both images go in while the core is held in reset, so that no
@@ -1919,7 +1925,7 @@ module tb_sxrv_soc;
     preload(prog_hex, PROG_BASE);
     if (data_hex.len() != 0) preload(data_hex, DATA_ADDR);
     if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
-        (kernel_name == "len"))
+        (kernel_name == "len") || (kernel_name == "chain") || (kernel_name == "indep"))
       fill_stream_inputs();
     if (kernel_name == "gather") begin
       fill_gather_inputs();
@@ -1930,7 +1936,12 @@ module tb_sxrv_soc;
 
     if (kernel_name == "gather") begin
       run_stream_kernel(1'b0, 1'b1);
-    end else if ((kernel_name == "stream") || (kernel_name == "len")) begin
+    end else if (kernel_name == "chain") begin
+      // The dependent chain: K in-order adds that each read the register the previous one writes.
+      chain_kernel = 1'b1;
+      run_stream_kernel(1'b0, 1'b0);
+    end else if ((kernel_name == "stream") || (kernel_name == "len") ||
+                 (kernel_name == "indep")) begin
       // The loop kernel announces itself by reaching its own trap: there is no single result
       // element to poll, and polling one would race the analogue of eleven strips.
       run_stream_kernel(1'b0, 1'b0);

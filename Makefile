@@ -63,7 +63,8 @@ SOC_DEFS   ?=
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
-        soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-satp soc-satp soc-prog-len soc-len soc-len-short \
+        soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep \
+        soc-prog-satp soc-satp soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
@@ -412,6 +413,22 @@ soc-pipe8: soc-target soc-stale-check
 # page table. A machine that honours `satp` page-faults on the first access; this run shows what the
 # DUT does instead, and the `satp:` line counts the cycles the mode was on and the vector bursts
 # issued under it.
+# The dependent chain of reports/15 section 15.95: eight adds a strip, each reading the register the
+# previous one writes. Same three arrays as `stream`, so the `chain` kernel branch checks C = 17i.
+soc-prog-chain:
+	@./scripts/build_soc_prog.sh soc_chain
+
+soc-chain: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_chain.hex +kernel=chain +osd=4
+
+# The control for the chain: the same eight adds a strip into eight destinations, so the datapath work
+# is identical and no add reads what another writes. C = A + B = 3i, the expectation `stream` uses.
+soc-prog-indep:
+	@./scripts/build_soc_prog.sh soc_indep
+
+soc-indep: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_indep.hex +kernel=indep +osd=4
+
 soc-prog-satp:
 	@SRC_NAME=soc_stream SOC_CFLAGS="-DSET_SATP" ./scripts/build_soc_prog.sh soc_stream_satp
 
