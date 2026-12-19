@@ -7210,7 +7210,11 @@ the difference matters; the ratio and every conclusion here are unchanged.
 Three numbers carry the section.
 
 **1 024 of the 1 280 read beats are the gather.** Each gathered element is one 8-byte AXI read on a 64-byte
-bus, i.e. one full beat for one eighth of a beat's data. The gather needs 8 KiB and spends 64 KiB of bus
+bus, i.e. one full beat for one eighth of a beat's data.
+
+> **Corrected by §15.103.** The 8x is on **beat slots**, not on bytes: 1 024 beats move 8 KiB of requested data,
+> and the "64 KiB of bus time" two paragraphs down is the lane-bytes convention, not a byte count any memory
+> delivers. The gather needs 8 KiB and spends 64 KiB of bus
 time on it. That is not a model artefact: a size-3 read occupies a bus cycle whatever the width, so a
 scattered 8-byte access costs eight times the bandwidth of the data it returns, on any AXI interconnect.
 
@@ -7737,6 +7741,9 @@ per line instead of one per element:
 
 The 64 in both rows is the strip's two unit-stride loads (`idx` and `B`, 32 beats each). 320 / 192 = **1.67x
 fewer read beats**, and over the whole program 81 920 bytes become 24 576.
+
+> **Corrected by §15.103.** "bytes moved" here is `beats x 64`, the lane-bytes convention, and "useful fraction"
+> is the data channel's lane utilisation. It is not DRAM efficiency, which this bench cannot measure.
 
 This corrects the working assumption recorded with §15.87's plan - that this index has "no locality, so a
 coalescer would gain nothing here". It has no *element* locality (no two consecutive indices are adjacent, so a
@@ -8418,3 +8425,55 @@ control that the vector path can also produce right answers through a translatio
 and a read-only PTE store. Until the positive control exists, the strongest statement this
 section supports is "the vector path ignores a page table that the core honours", which is the
 whole of the current defect and none of the fix.
+
+### 15.103 Three different "over-fetch" numbers, and which of them this repository measures
+
+The review of §15.87 and §15.93 makes a fair point that deserves its own section rather than an edit: the report
+says "over-fetch" about three quantities that differ by a factor of eight, and only one of them is measured here.
+
+| # | quantity | what it is | what bounds it |
+| --- | --- | --- | --- |
+| 1 | requested useful bytes | `AxSIZE` x transfers: what the master asked for | address generation, element width |
+| 2 | beat slots occupied | transactions x beats, a beat taking one data-channel cycle whatever its width | bus width, transaction count |
+| 3 | DRAM physical bytes | what the controller reads, at the part's minimum burst | the DRAM part, the controller's scheduling |
+
+For the gather of §15.87, per 1 024 elements at one 8-byte element per transaction:
+
+| # | gather | unit-stride twin | ratio | measured here? |
+| --- | --- | --- | --- | --- |
+| 1 | 8 KiB | 8 KiB | 1.00x | derivable from `r_beats` and the burst shape |
+| 2 | **1 024 beat slots** | 128 | **8.00x** | **yes** - the bench's `r_beats` counter |
+| 3 | at least 32 KiB, possibly 64 KiB | at least 8 KiB | 4x to 8x | **no** - there is no DRAM model |
+
+#### 15.103.1 What the earlier sections should have said
+
+§15.87.2 wrote "the gather needs 8 KiB and spends 64 KiB of bus time on it". The first half is quantity 1 and the
+second is quantity 2 expressed in a byte unit, which asserts a byte count no memory delivers. The correct
+statement is that the gather occupies **1 024 beat slots to move 8 KiB of requested data** - 8.00x on quantity 2,
+a property of the protocol (a narrow transfer takes a beat whatever its size) and not of any particular memory.
+The 8x survives; the "64 KiB" does not.
+
+§15.93's table has a column headed "bytes moved" whose entries are `beats x 64 B` (20 480 and 12 288 a strip) and
+a "useful fraction" of 10% and 17%. Those are quantity 2 in byte units and the *lane utilisation* of the data
+channel. That is a legitimate quantity - it is what the wires carry - but it is not efficiency at the DRAM, where
+quantity 3 would be between 1.67x and 3.33x depending on the minimum burst. The coalescer's case is therefore
+**1.67x fewer beat slots and 3.33x fewer lane-bytes**, and the DRAM factor is not claimed.
+
+§15.93.3 argued that narrowing the read to `AxSIZE = 3` "would measure zero here". That is right for quantity 2
+and describes a change that does not exist for quantity 3, because the gather's size is already 3. Narrowing
+changes quantity 1 only for a master that requested more than it needed, which this one does not.
+
+#### 15.103.2 The rule for the rest of the report
+
+* `r_beats` and `w_beats` are beat slots. They are measured, and they are the only bus quantity this bench models:
+  `sxrv_soc_mem` charges one cycle per beat on a 512-bit channel and ignores `AxSIZE`.
+* A byte figure is the lane-bytes convention, `beats x 64`, and the sentence that uses it says so.
+* Any DRAM or HBM claim needs a model with a minimum burst, a bank policy and a refresh cost. This repository has
+  none, so §15.87's conclusion stands restated: the gather is beat-limited and latency-exposed, a coalescer's
+  bound is 1.67x on beat slots, and what that is worth on a real DRAM is an open measurement rather than a factor
+  this report can print.
+
+> **Corrected by §15.103.** §15.87.2's "spends 64 KiB of bus time" is 1 024 beat slots for 8 KiB of requested
+> data. §15.93's "bytes moved" is the lane-bytes convention and its "useful fraction" is lane utilisation, not
+> DRAM efficiency; "1.67x on beats, 3.3x on bytes" is one gain stated twice, the second being the first times the
+> bus width. §15.93.3 argued against a narrowing that the gather already has.
