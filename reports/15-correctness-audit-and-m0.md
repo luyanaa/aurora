@@ -8535,3 +8535,105 @@ figure falls towards its base (136 / 132 / 174) while `wait` stays at 8 latencie
 Nothing was changed in the RTL in this section: what changed is that the design item now has a
 trigger, a measured budget and a counter to check it against, which is what the review asked for
 and what §15.79 lacked when it concluded the opposite from a single low-latency point.
+
+### 15.105 The translation contract: one cache, one walker, two consumers, CVA6 as the authority
+
+§15.102 made the defect a measurement. Closing it is not a matter of adding a port to the LSUs:
+the reason the current tree has no translation on the vector path is that nothing owns it. This
+section fixes the ownership before any RTL is written, because the review's §5.3 is right that a
+second, parallel translation path would be worse than none - `sxrv_l2tlb` exists, is
+instantiated only in a unit testbench, and carries a tag and a PPN with no ASID, no permissions,
+no page size and no fault kind, which is enough to translate an address and not enough to
+*authorise* an access.
+
+**Ownership.** One cache (`sxrv_l2tlb`, extended), one walker, two consumers, and the scalar
+core as the authority on what the current access means:
+
+| role | who | why |
+| --- | --- | --- |
+| authority | CVA6: `priv`, `mstatus.MPRV`/`MPP`/`SUM`/`MXR`, `satp`, `sfence.vma` | these are already implemented once, in the scalar core, and a second copy would drift |
+| cache | `sxrv_l2tlb`, extended | it exists; a hit is one cycle and a miss is one walker request |
+| walker | one, `sxrv_ptw`, shared by both consumers | page-table formats must not be implemented twice |
+| consumers | HBLSU (unit-stride, per page), HOLSU (indexed, per element, own request queue) | the review's split: unit-stride translates per page and splits bursts, indexed gets a queue |
+
+`MPRV` is why the authority cannot be a constant: with `MPRV = 1` and `MPP = S`, a
+*machine-mode* program's data access is translated with supervisor permissions, and §15.100.1
+lists that row. So the LSUs need `priv`, `MPRV` and `MPP` **before** they need a page table,
+exactly as §15.100.2 said.
+
+#### 15.105.1 The lookup port, and what it has to carry
+
+The current port is `(vaddr, is_2m) -> (ppn, fault)`. Six things are missing, and each one is a
+case in the permission table below:
+
+| field | width | direction | why a translation needs it |
+| --- | --- | --- | --- |
+| `vpn` instead of `vaddr` | 52 | in | the cache answers pages; the offset never participates |
+| `asid` | `ASID_W` | in | two processes' pages coexist in the cache; without it a hit is a wrong answer |
+| `priv` | 2 | in | U, S and M have different rights; the caller passes the *effective* privilege after `MPRV` |
+| `is_store` | 1 | in | `W` is checked and `D` is required |
+| `sum`, `mxr` | 2 | in | the two bits that make `R`/`W`/`X` non-local |
+| `size` | 2 | out | a 2 MiB or 1 GiB page changes where the burst must split |
+| `perm`, `u`, `g`, `a`, `d` | 8 | out | what the check reads, and what `sfence` matches on |
+| `fault_cause` | 3 | out | 13 (load) or 15 (store) page fault, and the access-fault codes PMP will need |
+
+The width of the port does not change: three lookups a cycle, as today, so the HOLSU's queue and
+the HBLSU's prefetch of the next page can both ask in the cycle they need to.
+
+#### 15.105.2 The check, stated once
+
+The permission check is RISC-V's, and it belongs in the cache so that both consumers cannot
+disagree about it:
+
+| effective privilege | fetch (X) | load (R, or X if `MXR`) | store (W) |
+| --- | --- | --- | --- |
+| M, `MPRV = 0` | no translation | no translation | no translation |
+| M, `MPRV = 1`, `MPP = S` | as S | as S | as S |
+| S | `X` and not `U` | (`R` or (`MXR` and `X`)) and (not `U` or `SUM`) | `W` and not `U` |
+| U | `X` and `U` | (`R` or (`MXR` and `X`)) and `U` | `W` and `U` |
+
+plus `A` clear faults on any access and `D` clear faults on a store. That last rule is not the
+only legal choice - the architecture permits setting `A`/`D` in hardware - and it is chosen
+because **it is what the scalar core does**: §15.102.1 records that this CVA6 raises a page
+fault instead of setting `A`, and the image had to pre-set both bits. A vector path that updated
+`A`/`D` in hardware would (a) be more permissive than the core it shares a page table with, and
+(b) need a PTE write-back path, which is a second writer to memory with its own coherence and
+fault story. The consistent choice is the cheap one.
+
+#### 15.105.3 Faults arrive at the first element, which decides the microarchitecture
+
+RVV's fault semantics are element-precise: a faulting load leaves the destination elements below
+`vstart` written and the offending element not, and `vstart` names the element to resume at. A
+unit that translated per beat would discover the fault after it had already written earlier
+beats of the same burst - which is legal only if the whole burst is in one page (it is: 64 bytes
+cannot straddle 4 KiB) and only if the *check* is page-granular (it is not: `PMP` and
+`S`-versus-`U` can differ inside a page only for `PMP`, and PMP entries are at least
+4-byte-granular in practice).
+
+So the HBLSU's rule is: **translate the page before issuing anything for it, and split the burst
+at the page boundary.** That is a prefetch of the next page while the current one fills, not a
+check per beat. It is also why `size` has to come out of the cache: a 2 MiB page never splits,
+and pretending otherwise costs a comparison per burst.
+
+#### 15.105.4 The staging, and the regression each stage has to turn green
+
+| stage | what it changes | the check that must change state |
+| --- | --- | --- |
+| A | `sxrv_l2tlb` gains ASID, permissions, `size`, `A`/`D`, `fault_cause` and a selective `sfence`; its bench gains the permission table above | new directed checks in `tb_sxrv_periph`: each row of §15.105.2, plus `sfence` by ASID and by address |
+| B | the HBLSU translates per page, splits at the boundary, and raises 13/15 into the sequencer's existing fault path | `make soc-smode` must **start failing** - that is the correct new behaviour, and the pass becomes the bug |
+| C | overlay patch 0005 exports `priv`, `MPRV`, `MPP`, `MXR`, `SUM`, `ASID` and the `sfence` pulse; the walker fills the cache | `soc-smode` passes again, and the M/S/U by Bare/Sv39 matrix of §15.100.1 becomes runnable |
+| D | the HOLSU gets its own translation request queue, one lookup per gather element page | the gather kernel's `tlb_miss_cycles` becomes visible, and the coalescer bound of §15.103 is re-measured |
+
+Stage C is the one that needs CVA6 to change, and it is the reason the review's instruction to
+*share* matters: the alternative is a second implementation of `satp`, `MPRV`, `ASID`, `SUM`,
+`MXR` and `sfence.vma` inside Aurora, which would then have to agree with the core's forever. A
+5th overlay patch that exports seven signals and one pulse is smaller than that, and it fails
+loudly when CVA6 changes rather than silently.
+
+#### 15.105.5 What this section does not do
+
+It writes no RTL. Stage A is the next commit and it is deliberately confined to a module whose
+only other user is its own testbench, so that the first translation change cannot break the SoC
+run. B changes the vector path's architectural behaviour and is the point at which `make
+soc-smode` flips from pass to fail: the failure is the deliverable, and it should be recorded as
+one rather than treated as a regression.
