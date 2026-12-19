@@ -752,6 +752,18 @@ module sxrv_lane #(
   // the launch uses. `go` is an element launched, `blocked` is operands present and the launch gate
   // closed, `wait_rd` is an operand still missing.
   int unsigned sim_i_go, sim_i_wait, sim_i_blocked, sim_i_noreq;
+  // Of the `noreq` cycles: how many had a port offering data that this lane had not asked for. That is
+  // the one bit section 15.99 said would decide between the two candidate mechanisms.
+  int unsigned sim_i_stray;
+  int unsigned sim_i_nr_nocoll, sim_i_nr_part, sim_i_nr_acc, sim_i_nr_opv;
+  // Of the `nocoll` cycles - busy, nothing left to collect - which of the three conditions that hold
+  // `done_o` closed is the one that is open.
+  int unsigned sim_i_nc_fpq, sim_i_nc_hold, sim_i_nc_other;
+  // Of the `fp_queue` cycles: is the head ready and the write port refusing (`deny` - a bandwidth
+  // cost), or is the oldest result simply not back yet (`late` - a latency cost)?
+  int unsigned sim_i_nc_deny, sim_i_nc_late;
+  int unsigned sim_i_tail_max;   // deepest queue seen when an operation's last element completed
+  int unsigned sim_i_tail_sum;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -798,18 +810,63 @@ module sxrv_lane #(
       sim_i_wait    <= 0;
       sim_i_blocked <= 0;
       sim_i_noreq   <= 0;
+      sim_i_stray   <= 0;
+      sim_i_nr_nocoll <= 0;
+      sim_i_nc_fpq    <= 0;
+      sim_i_nc_hold   <= 0;
+      sim_i_nc_other  <= 0;
+      sim_i_nc_deny   <= 0;
+      sim_i_nc_late   <= 0;
+      sim_i_tail_max  <= 0;
+      sim_i_tail_sum  <= 0;
+      sim_i_nr_part   <= 0;
+      sim_i_nr_acc    <= 0;
+      sim_i_nr_opv    <= 0;
     end else if (flush_i) begin
       sim_i_go      <= 0;
       sim_i_wait    <= 0;
       sim_i_blocked <= 0;
       sim_i_noreq   <= 0;
+      sim_i_stray   <= 0;
+      sim_i_nr_nocoll <= 0;
+      sim_i_nc_fpq    <= 0;
+      sim_i_nc_hold   <= 0;
+      sim_i_nc_other  <= 0;
+      sim_i_nc_deny   <= 0;
+      sim_i_nc_late   <= 0;
+      sim_i_tail_max  <= 0;
+      sim_i_tail_sum  <= 0;
+      sim_i_nr_part   <= 0;
+      sim_i_nr_acc    <= 0;
+      sim_i_nr_opv    <= 0;
     end else if (busy_o && !start_i) begin
+      // The last element of an operation is the one that completes without a successor, so the
+      // queue depth recorded here is the work the operation still owes when its walk ends.
+      if (element_done && !issue_next) begin
+        sim_i_tail_sum <= sim_i_tail_sum + 32'(fp_q_cnt);
+        if (32'(fp_q_cnt) > sim_i_tail_max) sim_i_tail_max <= 32'(fp_q_cnt);
+      end
       if (element_done) sim_i_go      <= sim_i_go + 1;
       else if (all_here) sim_i_blocked <= sim_i_blocked + 1;
       // An operand is missing: either a request is outstanding and its data has not come back
       // (`wait_rd`), or nothing was asked this cycle at all (`noreq`) - which points at the request
       // generation rather than at the register file.
-      else if (req_q == '0) sim_i_noreq <= sim_i_noreq + 1;
+      else if (req_q == '0) begin
+        sim_i_noreq <= sim_i_noreq + 1;
+        if ((rd_valid_vfu[OP_PORTS-1:0] & ~req_q) != '0) sim_i_stray <= sim_i_stray + 1;
+        if (!collect_q) begin
+          sim_i_nr_nocoll <= sim_i_nr_nocoll + 1;
+          if (fp_q_cnt != '0) begin
+            sim_i_nc_fpq <= sim_i_nc_fpq + 1;
+            if (!fp_head_ready)   sim_i_nc_late <= sim_i_nc_late + 1;
+            else if (!wr0_ready)  sim_i_nc_deny <= sim_i_nc_deny + 1;
+          end
+          else if (hold_valid_q)    sim_i_nc_hold  <= sim_i_nc_hold + 1;
+          else                      sim_i_nc_other <= sim_i_nc_other + 1;
+        end else if (opv_q != '0)     sim_i_nr_opv    <= sim_i_nr_opv + 1;
+        else if (req == '0)           sim_i_nr_acc    <= sim_i_nr_acc + 1;
+        else                          sim_i_nr_part   <= sim_i_nr_part + 1;
+      end
       else sim_i_wait    <= sim_i_wait + 1;
     end
   end

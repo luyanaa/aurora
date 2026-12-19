@@ -7807,6 +7807,12 @@ physical one can write another process's memory.
 The image is the regression this work will be judged by: **the day the translation port exists, `make soc-satp`
 must fault instead of passing**, and that flip is the test.
 
+> **Corrected by §15.100: the witness was run in M-mode, where a physical access is legal.** Writing `satp` does
+> not require translation; with `MPRV = 0` and effective privilege M, every access is physical on a compliant
+> machine too. So this run demonstrates that the vector path does not *consult* `satp` (which the source confirms
+> independently - nothing in `rtl/sxrv/` reads it) but it is not, by itself, an architectural violation, and the
+> sentence above about "an MMU that lies" overstates it. The test that would be a violation is an S-mode one.
+
 #### 15.94.3 How much translation the vector path would actually ask for
 
 The demand is small and this is the useful part of the inventory, because it says the design problem is
@@ -8122,7 +8128,14 @@ prescription in §15.98.2 is wrong for the independent case. Something in the *r
 empty roughly 5.4 times an operation while an operand it needs is missing.
 
 **On `chain`, the split is the other way round**: 200 cycles of genuine late reads against the same 172 of
-`noreq`. Its extra 192 cycles over the twin (measured as bank denial in §15.96) are exactly this - a denied read
+`noreq`.
+
+> **Corrected by §15.101.** The probe §15.99.1 asked for was built and answers *neither* candidate: no port is ever
+> offered data it did not ask for (`stray = 0` in all six kernels), and the 172 cycles are the operation's **first
+> request** (32, one an operation) and its **result tail** (140, the results it still owes when its walk ends). So
+> the sentence below - "something in the *request generation* leaves a cycle empty" - is wrong about the owner:
+> there is no hole in the request path, and the read-ahead queue's lever is `wait_rd`, which on `indep` is 8 cycles.
+ Its extra 192 cycles over the twin (measured as bank denial in §15.96) are exactly this - a denied read
 is a read whose data is late - so for the chain the read-ahead depth *is* the lever, and for `indep` it is not.
 
 The `noreq` count is the same 172 in both kernels, which is itself informative: it is independent of the
@@ -8160,3 +8173,165 @@ four strips. None of those is fixed by the operand queue §15.96 proposed, and t
 measurement noise of a single run. That is worth saying plainly: the operand queue the review asks for is
 justified by the *chain* (200 cycles of late reads, 15%), not by the independent kernel, whose loss is a
 one-cycle hole in its collector that a probe has not yet confirmed.
+
+> **Corrected by §15.101.** There is no one-cycle hole: the mask and the capture agree by construction, and the
+> probe reports zero in every kernel. The conclusion that survives is the *conclusion*, and it survives for a
+> reason this section did not have: `indep` has almost no `wait_rd` (8 cycles), while the chain has 200.
+
+### 15.100 The `satp` witness was run in M-mode, where a physical access is legal
+
+§15.94.2 drew a strong conclusion from `make soc-satp` - "an MMU that lies" - and that conclusion does not follow
+from the experiment. The privileged specification makes the effective privilege, not the value of `satp`, decide
+whether an access is translated: a machine-mode access with `mstatus.MPRV = 0` is a physical access **even with
+`satp.MODE = Sv39`**. The SoC images never leave machine mode - they are a bare-metal program with no trap into S
+or U and no `mret` to get there, and the differential's Spike log confirms it, since every retire record in it
+carries privilege `3` (the field `check_commit_trace.py` documents as "the privilege mode").
+
+So the run measured is *architecturally permitted*. What it actually establishes is narrower and still worth
+having:
+
+* nothing in `rtl/sxrv/` reads `satp`, `priv` or `MPRV` - the vector LSUs have no translation port at all, which
+  is a statement about the hardware that the source settles without a simulation;
+* with `satp.MODE = Sv39` the vector path issued 32 read bursts and 128 write beats and none of the core's state
+  noticed, which shows the *absence* of a translation interface rather than a *violation* of one;
+* and it cannot be used as the regression for the fix, because a compliant machine would run that program to
+  completion as well.
+
+#### 15.100.1 The matrix the experiment has to become
+
+Whether a vector access should be translated depends on five things, and the single `+prog=soc_stream_satp`
+image varies one of them. The test that would be a violation needs S or U mode, and the matrix to build is:
+
+| privilege and configuration | expected |
+| --- | --- |
+| M-mode, Sv39, `MPRV = 0` | physical access - **what the current image measures** |
+| S-mode, Bare | physical access |
+| S-mode, Sv39, valid page table | translated correctly |
+| S-mode, Sv39, invalid PTE | page fault |
+| S-mode, Sv39, read-only PTE | store page fault |
+| U-mode, access to a supervisor page | page fault |
+| M-mode, `MPRV = 1`, `MPP = S` | translated with S permissions |
+| `PMP` deny | access fault |
+
+Getting to S-mode from a bare-metal image is a handful of instructions (`csrw mepc`, set `MPP = 01`, `mret`,
+plus a trap vector that records `mcause`), so the images can carry it. The MMU work item should be planned against
+this table and not against the M-mode run.
+
+#### 15.100.2 One design consequence, from the same mistake
+
+§15.94.4's second gap said the LSUs need a translation port; that stands. What does **not** stand is the
+corollary I wrote under it - "refuse vector memory while `satp.MODE != Bare`" - because a machine-mode program
+with `satp` set is a legal physical access, exactly as the run above is. A vector path that refused it would be
+wrong in the other direction. The decision has to be made on the **effective privilege and `MPRV`**, which means
+the LSUs need `priv`, `MPRV` and `MPP` from the core before they need a page table, and that is cheaper than the
+PTW question §15.94.4 deferred.
+
+### 15.101 The cycles with nothing asked are an operation's first request and its tail
+
+§15.99 left two candidate mechanisms for the `noreq` cycles and named a one-bit probe to decide between them: was
+`rd_valid_vfu[p]` high while `req_q[p]` was low, on a cycle with no request outstanding. The probe is now built -
+three counters in `sxrv_lane.sv`, all inside `ifndef SXRV_SYNTH` - and the answer is **neither**: the bit is zero in
+every kernel, and the 172 cycles turn out to be the operation's own start and its own tail.
+
+The probe asked one more question than §15.99 did: *where in the operation* the cycle falls. A busy cycle with no
+request outstanding can only be one of four things, and the counters now separate all four:
+
+| class | predicate | what it means |
+| --- | --- | --- |
+| `nocoll` | `!collect_q` | the walk is over, the operation is waiting to be declared done |
+| `partial_opv` | `collect_q`, some operands captured, `req_q = 0` | a captured operand was dropped |
+| `acc_gated` | `collect_q`, nothing captured, `req = 0` | only the accumulator was missing and the element did not need it |
+| `other` | `collect_q`, nothing captured, `req != 0` | this is the cycle the request is issued |
+
+#### 15.101.1 The measurement
+
+| kernel | `go` | `wait_rd` | `noreq` | of which `other` | of which `nocoll` | `partial` / `acc` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `stream` | 256 | 8 | 32 | 4 | 28 | 0 / 0 |
+| `dual` | 512 | 8 | 52 | 8 | 44 | 0 / 0 |
+| `pipe` | 256 | 30 | 29 | 6 | 23 | 0 / 0 |
+| `indep` | 2 048 | 8 | 172 | **32** | **140** | 0 / 0 |
+| `chain` | 2 048 | 200 | 172 | **32** | **140** | 0 / 0 |
+| `gather` | 256 | 768 | 20 | 4 | 16 | 0 / 0 |
+
+`other` is one per operation in five of the six kernels, and the operations counted by the lane are 4, 8, 4, 32, 32
+and 4. That is the first element's read: it cannot be issued earlier, because the lane does not know it has an
+operation until `start_i`, and `start_i` clears `req_q`. `pipe`'s six against four completed operations is the one
+number not explained here, and its own accounting points at why - `accepts = 17` against `dispatches = 16` says one
+operation was dispatched twice, and a killed operation's first request is counted too.
+
+So of the 172 cycles §15.99 attributed to the request schedule, **32 are the operation's first request and 140 are
+not in the request path at all**. `stray = 0`, `partial_opv = 0` and `acc_gated = 0` in every kernel: no operand was
+ever offered to a port that had not asked for it, no captured operand was dropped, and no element was ever left
+waiting on a gated accumulator.
+
+#### 15.101.2 Why the `~rd_valid_vfu` mask cannot be a hole
+
+The first mechanism §15.99.1 proposed was that `req_raw`'s `~rd_valid_vfu` term suppresses a request for a port
+whose data is valid in the same cycle, while the capture `opv_q <= opv_q | (rd_valid_vfu & req_q)` only accepts data
+for a port that was requested in *the previous* cycle. The source settles that: `req_q` is not an independent
+register, it is `req` delayed by one cycle, and `req` is only asserted for a port that is not captured and not
+valid - so a port's data can only be valid in a cycle in which that port was requested in the previous cycle,
+except when `req_q` was cleared. `req_q` is cleared in exactly two places, `start_i` and `flush_i`, and both also
+clear `collect_q`, so there is no element to capture for. The mask and the capture agree by construction, and the
+counter that would have disagreed reports zero 2 048 times.
+
+#### 15.101.3 The 140 are results the operation still owes
+
+All 140 `nocoll` cycles are cycles with a non-empty result queue (`hold = 0`, `other = 0` in every kernel), and the
+queue's depth at the moment the last element completes predicts them exactly:
+
+| kernel | result-queue cycles | results owed at the last element | deepest | write port denied | head not ready |
+| --- | --- | --- | --- | --- | --- |
+| `stream` | 28 | **28** | 7 | 0 | 0 |
+| `dual` | 44 | **44** | 7 | 0 | 0 |
+| `pipe` | 23 | 20 | 7 | 3 | 0 |
+| `indep` | 140 | **140** | 7 | 0 | 0 |
+| `chain` | 140 | 134 | 7 | 0 | 6 |
+| `gather` | 16 | 4 | 1 | 0 | 12 |
+
+Where the write port never refuses and the queue's head is always ready - `stream`, `dual`, `indep` - the identity is
+exact: **the post-walk cycles are the results still owed, one per cycle.** The deepest queue is 7, which is the
+result pipeline's occupancy, not the queue's capacity, and `deny = 0` says the VRF write port is not the limit. This
+is latency, and it is paid once per operation.
+
+The three kernels that deviate say why the identity is not universal: `pipe` and `chain` have a few `deny` and
+`late` cycles (an accumulator operand arriving late, in the chain's case the 192 cycles of bank denial §15.96
+measured), and `gather` has `late = 12` and a deepest queue of 1, because its results come from memory one at a
+time and the walk is not the constraint.
+
+#### 15.101.4 The operation budget, now closed
+
+With those terms named, an operation's cost has no residual left. For `indep`, 2 272 VFU cycles over 32 operations:
+
+| component | cycles an operation | share |
+| --- | --- | --- |
+| granules at one a cycle | 64.00 | 90.1% |
+| first element's read | 1.00 | 1.4% |
+| result pipeline tail | 4.375 | 6.2% |
+| late read | 0.25 | 0.4% |
+| accept and release bookkeeping | 1.375 | 1.9% |
+| **total** | **71.00** | |
+
+The chain's 77.00 closes the same way - 64.00 + 1.00 + 4.375 + 6.25 (its late reads) + 1.375 - so the difference
+between the two kernels is entirely `wait_rd`, which is what §15.99 said and what §15.96 could only infer from bank
+denial.
+
+#### 15.101.5 What this does to the two hardware proposals
+
+**The operand read-ahead queue, as scoped, is worth 8 cycles out of 2 272 on `indep`** (0.36%, one late read every
+four operations), because its lever is `wait_rd` and `indep` barely has any. It stays justified for the chain,
+where `wait_rd` is 200 cycles - 8.1% of that kernel - and where §15.99's 172 are now known not to include a hole.
+
+**The larger recoverable term is the result pipeline tail**: 4.375 cycles an operation, 6.2% of `indep`, 5.4% of
+`dual`, 7.4% of `stream` - and it cannot be removed by any amount of read-ahead, because the lane cannot declare
+itself done until its last result has been written. It is removed by letting the next operation's walk start while
+this one's results drain, which is the same mechanism §15.96 named when it called the lane *op-serial* from
+`T = 97 + 72K`. A second operation context in the lane, entered as soon as the walk ends, is therefore the highest
+value item the lane has - and it is a control change, not a wider datapath.
+
+The review's instruction was to fix the request-scheduling hole before building the queue. There is no hole: the
+request path is correct as written, the probe proves it, and the two cycles classes that a queue would have been
+blamed for are the operation's start and its tail. Recorded as a correction to §15.99 and not as a new defect.
+
+That last sentence is the correction §15.99 needs, and it is recorded there rather than repeated here.
