@@ -123,6 +123,12 @@ module sxrv_hblsu #(
     parameter int unsigned OUT_W      = 8,                         // outstanding counter
     parameter int unsigned SLOT_W     = (BEATS > 1) ? $clog2(BEATS) : 1,
     parameter int unsigned GRAN_BYTES = ELEM_BITS / 8,             // bytes of one granule
+    // AXI4 forbids a burst from crossing a 4 KiB boundary, and a lane window is LANE_BYTES
+    // wide, which is not a divisor of a page: a lane whose first beat sits at page offset
+    // 0xC00 asked for 2 KiB that spans the page end. PAGE_BEATS is how many beats a page
+    // holds, and the run the scan produces is clamped to what is left of the page.
+    parameter int unsigned PAGE_BYTES = 4096,
+    parameter int unsigned PAGE_BEATS = PAGE_BYTES / BUS_BYTES,
     // Mask geometry. The mask is one bit per element, packed, so a whole vector's mask is
     // LANES*2*ELEMS bits at the narrowest width and they all live in lane 0's slice (see
     // sxrv_mask_unit). MASK_WORDS is how many 64-bit granules of that slice the fetch reads.
@@ -420,10 +426,20 @@ module sxrv_hblsu #(
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
       automatic sxrv_pkg::sxrv_run_t r;
+      automatic int unsigned run_off, page_left, beats;
       r = sxrv_pkg::sxrv_mask_run(64'(beat_sel[l]), 8'(ld_scan[l]), 8'(op_beats[l]));
-      run_vld[l] = (r.len != 8'd0);
+      // Bytes into the page where this run would start, and the beats that fit before the
+      // page ends. Clamping is a limit and not a merge: `ld_scan` advances past the run
+      // that was issued, so the rest of the run is re-scanned and issued as its own burst
+      // against the next page, which is exactly the split the boundary requires.
+      run_off   = (int'(base_q[11:0]) + l * int'(LANE_BYTES)
+                   + int'(r.first) * int'(BUS_BYTES)) % int'(PAGE_BYTES);
+      page_left = (int'(PAGE_BYTES) - run_off) / int'(BUS_BYTES);
+      beats     = int'(r.len);
+      if (beats > page_left) beats = page_left;
+      run_vld[l] = (beats != 0);
       run_b0[l]  = SLOT_W'(r.first);
-      run_nb[l]  = CNT_W'(r.len);
+      run_nb[l]  = CNT_W'(beats);
     end
   end
 

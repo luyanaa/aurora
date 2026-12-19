@@ -121,6 +121,24 @@ module tb_hblsu_env #(
   int unsigned             ar_payload_moves;
   int unsigned             ar_stall_cycles;   // cycles the address channel actually waited
   logic                    ar_moves_clr;      // one driver per register: the test clears by pulse
+  // AXI4 forbids a burst crossing a 4 KiB boundary. This counts every burst that does, on
+  // either channel, so a regression is a number and not an argument. `ar_xpage`/`aw_xpage`
+  // are counted at the handshake, where the address and the length are final.
+  int unsigned ar_xpage, aw_xpage;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ar_xpage <= 0;
+      aw_xpage <= 0;
+    end else begin
+      if (arvalid && arready
+          && ((64'(araddr[11:0]) + (64'(arlen) + 64'd1) * 64'(AXI_DATA_W / 8)) > 64'd4096))
+        ar_xpage <= ar_xpage + 1;
+      if (awvalid && awready
+          && ((64'(awaddr[11:0]) + (64'(awlen) + 64'd1) * 64'(AXI_DATA_W / 8)) > 64'd4096))
+        aw_xpage <= aw_xpage + 1;
+    end
+  end
+
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       ar_wait_q           <= 1'b0;
@@ -427,6 +445,30 @@ module tb_hblsu_env #(
     return t;
   endfunction
 
+  // Beats a lane's window still fits before the 4 KiB page it starts in ends. A burst may
+  // not cross that boundary, so the run the unit issues is clipped here and the remainder
+  // becomes its own burst - which is why the burst count is a function of the base and not
+  // only of vl.
+  function automatic int unsigned beats_to_page_end(input logic [63:0] addr);
+    return (4096 - int'(addr[11:0])) / (AXI_DATA_W / 8);
+  endfunction
+
+  function automatic int unsigned vl_op_bursts_at(input logic [63:0] base, input int unsigned vl);
+    int unsigned t, left, cut;
+    t = 0;
+    for (int unsigned l = 0; l < LANES; l++) begin
+      left = vl_lane_beats(vl, l);
+      while (left != 0) begin
+        cut = beats_to_page_end(base + 64'(l * ELEMS * 8)
+                                + 64'(vl_lane_beats(vl, l) - left) * 64'(AXI_DATA_W / 8));
+        if (cut > left) cut = left;
+        left = left - cut;
+        t = t + 1;
+      end
+    end
+    return t;
+  endfunction
+
   function automatic int unsigned vl_op_bursts(input int unsigned vl);
     int unsigned t;
     t = 0;
@@ -549,6 +591,12 @@ module tb_hblsu_env #(
   // accumulated per accepted operation instead of assumed to be LANES * BEATS, so a short
   // operation is held to its own smaller budget and not excused from the check.
   int unsigned           axi_vl;
+  // Per-lane read cursors: with the page split a lane's window may take more than one burst,
+  // so the monitor tracks where each lane's next burst must start and how many beats it still
+  // owes, rather than assuming one burst per lane.
+  logic [LANES-1:0][8:0] ar_left;
+  logic [LANES-1:0][63:0] ar_next;
+  int unsigned           ar_split;
   int unsigned           w_owner;
   int unsigned           w_len [LANES];
   int unsigned           exp_r_beats, exp_w_beats, exp_ar_bursts, exp_aw_bursts;
@@ -566,8 +614,14 @@ module tb_hblsu_env #(
       for (int unsigned l = 0; l < LANES; l++) w_len[l] <= 0;
     end else if (req_valid && req_ready) begin
       axi_vl <= int'(req.vl);
+      for (int unsigned l = 0; l < LANES; l++) begin
+        ar_left[l] <= 9'(vl_lane_beats(int'(req.vl), l));
+        ar_next[l] <= req.rs1 + 64'(l * ELEMS * 8);
+      end
       if (req.op == sxrv_pkg::OP_VLD) begin
-        exp_ar_bursts <= exp_ar_bursts + vl_op_bursts(int'(req.vl));
+        // Split-aware: a lane window that straddles a page boundary owes two bursts, so the
+        // budget is a function of the base as well as of vl.
+        exp_ar_bursts <= exp_ar_bursts + vl_op_bursts_at(req.rs1, int'(req.vl));
         exp_r_beats   <= exp_r_beats + vl_op_beats(int'(req.vl));
       end else begin
         exp_aw_bursts <= exp_aw_bursts + vl_op_bursts(int'(req.vl));
@@ -590,6 +644,9 @@ module tb_hblsu_env #(
       axi_w_bad     <= 0;
       axi_b_bad     <= 0;
       rd_owed       <= '0;
+      ar_left       <= '0;
+      ar_next       <= '0;
+      ar_split      <= '0;
       wr_owed       <= 0;
       b_owed        <= '0;
       w_pos         <= '0;
@@ -597,13 +654,24 @@ module tb_hblsu_env #(
       // ---- reads
       if (arvalid && arready) begin
         axi_ar_bursts <= axi_ar_bursts + 1;
-        // The length must be this lane's own beat count, and a lane with no elements must
-        // not appear on the bus at all: there is no zero-length AXI burst.
-        if ((arlen != 8'(vl_lane_beats(axi_vl, int'(arid[$clog2(LANES)-1:0])) - 1)) ||
-            (arsize != 3'(6)) || (arburst != 2'b01))
-          axi_ar_bad <= axi_ar_bad + 1;
-        if (vl_lane_beats(axi_vl, int'(arid[$clog2(LANES)-1:0])) == 0)
-          axi_ar_bad <= axi_ar_bad + 1;
+        // The burst must start where this lane's cursor says, carry as many beats as the lane
+        // has left *up to the page end*, and never appear for a lane with no elements: there
+        // is no zero-length AXI burst.
+        begin
+          int unsigned k, want, left;
+          k    = int'(arid[$clog2(LANES)-1:0]);
+          left = int'(ar_left[k]);
+          want = beats_to_page_end(64'(araddr));
+          if (want > left) want = left;
+          if ((int'(arlen) + 1 != want) || (arsize != 3'(6)) || (arburst != 2'b01)
+              || (64'(araddr) != ar_next[k]))
+            axi_ar_bad <= axi_ar_bad + 1;
+          if (left == 0)
+            axi_ar_bad <= axi_ar_bad + 1;
+          if (want != left) ar_split <= ar_split + 1;
+          ar_left[k] <= 9'(left - want);
+          ar_next[k] <= 64'(araddr) + 64'(want) * 64'(AXI_DATA_W / 8);
+        end
         rd_owed[arid[$clog2(LANES)-1:0]] <=
             rd_owed[arid[$clog2(LANES)-1:0]] + 8'(arlen) + 8'(1);
       end
@@ -981,6 +1049,44 @@ module tb_hblsu_env #(
       // Re-poison for the next lane's pass.
       fill_vreg(VREG_C, 64'h5A5A_5A5A_0000_0000, 64'd1);
       clear_hits();
+    end
+
+    // ---- page-crossing split. Lane windows are LANE_BYTES apart, which is not a divisor of
+    // a page, so a window can straddle 4 KiB: with a base of 0x4E80 lane 1 owns
+    // 0x4F80..0x507F and its four beats would leave the page after two. AXI4 forbids that,
+    // so the run has to be clipped at the boundary and the remainder issued as its own burst
+    // against the next page - which is also what a translated address needs, because the two
+    // halves are different physical pages.
+    begin
+      logic [63:0]   px_base;
+      int unsigned   px_ar0, px_aw0, px_bad, px_checked, px_lane1_now;
+      bit            px_ok;
+      px_base = 64'h0000_0000_0000_4E80;
+      for (int unsigned e = 0; e < VL_ELEMS; e++)
+        for (int unsigned b = 0; b < 8; b++)
+          mem_poke_port(px_base + 64'(e) * 64'd8 + 64'(b),
+                        8'((64'h0000_0000_0000_4000 + 64'(e) * 64'd5) >> (8 * b)));
+      px_ar0 = ar_xpage;
+      px_aw0 = aw_xpage;
+      fill_vreg(VREG_C, 64'h0BAD_0BAD_0000_0000, 64'd0);
+      clear_hits();
+      run_op(1'b0, px_base, VREG_C, 12, px_ok);
+      check("page-crossing load completes once", px_ok);
+      check("page-crossing load issues no AR burst that leaves a 4 KiB page",
+            ar_xpage == px_ar0);
+      check("page-crossing load issues no AW burst that leaves a 4 KiB page",
+            aw_xpage == px_aw0);
+      compare_vreg(VREG_C, 64'h0000_0000_0000_4000, 64'd5, px_bad, px_checked);
+      check("page-crossing load returns every element byte-exact",
+            (px_bad == 0) && (px_checked == VL_ELEMS));
+      check_fill_hits("page-crossing load filled every element exactly once", VL_ELEMS);
+      // Four lanes, and exactly one of them had to be split: five bursts, thirty-two beats.
+      $display("  page-crossing: %0d AR bursts for %0d beats (a lane window is %0d bytes)",
+               meas_rbursts, meas_rbeats, ELEMS * 8);
+      check("page-crossing load splits one lane window into two bursts",
+            (meas_rbursts == vl_op_bursts_at(px_base, VL_ELEMS))
+            && (meas_rbursts == vl_op_bursts(VL_ELEMS) + 1)
+            && (meas_rbeats == vl_op_beats(VL_ELEMS)));
     end
 
     // ---- check 5: the AXI shape the unit promised to use.

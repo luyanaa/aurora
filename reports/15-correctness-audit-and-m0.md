@@ -8717,3 +8717,74 @@ with a valid PTE, so the `ptw_rsp_fault_i` arm is unexercised); `A`/`D` set in h
 stage D. Stage B is next: the HBLSU translates per page, splits its burst at the boundary, and
 raises 13/15 into the sequencer's existing fault path - at which point `make soc-smode` goes
 from passing to failing, which is the point.
+
+### 15.107 Stage B, first half: a burst may not leave its 4 KiB page
+
+§15.31.3 listed "a single burst crossing a page boundary" as an open item and never closed it,
+and §15.105 needs it before translation is possible: a translated burst cannot straddle a page,
+because the two halves are different physical pages. The HBLSU's runs were whatever the mask
+scan returned, and a lane window is `ELEMS x 8` = 256 bytes starting at `base + l x 256`, so a
+window can straddle a boundary - base `0x4E80` puts lane 1 at `0x4F80..0x507F`, four beats that
+leave the page after two. **AXI4 forbids that**, so the unit was protocol-illegal on any base
+whose lane windows do not align to a page, on every such operation since it was written.
+
+The fix is one clamp. `run_nb[l]` is limited to the beats left in the page:
+
+    run_off   = (base_q[11:0] + l * LANE_BYTES + r.first * BUS_BYTES) % 4096
+    page_left = (4096 - run_off) / BUS_BYTES
+    beats     = min(r.len, page_left)
+
+It is a limit and not a merge: `ld_scan` advances only past the beats that were issued, so the
+remainder is re-scanned and goes out as its own burst against the next page, which is exactly
+the split. No state was added, and the existing AR payload lock already covers the second burst.
+
+#### 15.107.1 The bench encoded the same bug it was supposed to catch
+
+Two of the HBLSU bench's own models asserted the illegal shape:
+
+* `axi_ar_bad` required `arlen == vl_lane_beats(vl, lane) - 1`, i.e. **one burst per lane, of
+the lane's full beat
+count** - which is the crossing burst;
+* `vl_op_bursts(vl)` counted one burst per lane with beats, and the traffic budget check
+compared against it.
+
+Both now take the base: the monitor keeps a per-lane cursor (`ar_left`, `ar_next`) and requires
+each burst to start at the cursor and carry `min(beats left, beats to page end)`;
+`vl_op_bursts_at(base, vl)` computes the split-aware budget. With the fix the RTL and the model
+agree exactly:
+
+| quantity | value |
+| --- | --- |
+| base | `0x4E80` (lane 1 straddles `0x5000`) |
+| AR bursts | **5** - four lanes, one of them split |
+| R beats | 16 (128 elements, 8 bytes each) |
+| bursts equal to one-burst-per-lane | no; one lane takes two |
+| AR or AW burst leaving a page | **0** across every test in the bench |
+
+New checks: six per latency configuration (completion, AR legality, AW legality, byte-exact
+data, one fill per element, and the split count), 18 in all; `make sim` is **1 174 checks / 0
+errors**.
+
+#### 15.107.2 Two halves of stage B that this is not
+
+**The store path still crosses.** `axi_awlen_o = op_beats[w_lane] - 1` issues a lane's whole
+window as one burst, so a store from base `0x4C00` (lane 0 at `0x4C00..0x4CFF`, lane 1 at
+`0x4D00`...) is legal, but one whose window straddles - base `0x4E80` again - is not. Splitting
+it needs a per-lane write cursor in a write FSM that currently carries a single `w_lane` and a
+fixed beat count, which is a change of shape rather than a clamp. The `aw_xpage` monitor is in
+place so the day the test is written the number is there; no test drives a straddling store yet,
+and this section does not claim otherwise.
+
+**Translation is not in yet.** This is the split, which translation needs; the PPN substitution,
+the per-page lookup and the 13/15 into the fault path are the other half, and they need
+`priv`/`MPRV`/`ASID` from stage C before the SoC can drive them at all.
+
+> **Corrected by §15.107.** §15.105.4 said stage B makes `make soc-smode` fail. That is wrong by
+one stage: the
+> split changes no architectural behaviour, so `soc-smode` is unaffected by this commit, and the
+flip happens when
+> the translation half lands *with* stage C's authority signals - because a vector LSU with no
+`priv`, `ASID` or
+> `satp` cannot decide whether to translate in the first place. The table's row for B should
+read "translate the
+> page, split the burst, raise 13/15" with the flip moved to C.
