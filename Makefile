@@ -64,7 +64,7 @@ SOC_DEFS   ?=
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
-        soc-prog-satp soc-satp soc-prog-smode soc-smode soc-prog-len soc-len soc-len-short \
+        soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
@@ -454,6 +454,16 @@ soc-prog-smode:
 
 soc-smode: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_stream_smode.hex +kernel=smode +osd=4
+
+# The memory latency sweep of reports/15 section 15.104, which is what decides whether a second load context
+# pays: the kernel cycles, the load operation's own wait, and the cycles a *ready* load spends behind another
+# load (the number a second context converts into overlap) against the cycles it spends behind a store (the
+# number Store Park was for). `+lat` is the memory model's read latency, per accepted address.
+soc-lat: soc-target soc-stale-check
+	@for lat in 0 28 110 250; do for k in stream dual pipe; do \
+	  $(SOC_BIN) +prog=verif/toolchain/golden/soc_$$k.hex +kernel=$$k +osd=4 +lat=$$lat \
+	    | grep -E "^(kernel=|load: head=|hblsu: ready-load)" | sed "s/^/[lat$$lat $$k] /"; \
+	done; done
 
 # The first kernel that uses both memory units (reports/15 section 15.87): C[i] = A[idx[i]] + B[i], with
 # the offsets loaded unit-stride and the gather indexed, so the HBLSU and the HOLSU are both asked for

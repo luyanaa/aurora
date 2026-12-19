@@ -8477,3 +8477,61 @@ changes quantity 1 only for a master that requested more than it needed, which t
 > data. §15.93's "bytes moved" is the lane-bytes convention and its "useful fraction" is lane utilisation, not
 > DRAM efficiency; "1.67x on beats, 3.3x on bytes" is one gain stated twice, the second being the first times the
 > bus width. §15.93.3 argued against a narrowing that the gather already has.
+
+### 15.104 The latency sweep reopens the second load context, and bounds it at four latencies
+
+The review's §4.1 says the earlier "a second load context is not worth it" conclusion holds only
+for the low-latency model, and asks for it to become a design item triggered by a latency sweep
+rather than a decision. `make soc-lat` now runs that sweep (stream, dual and pipe at 0, 28, 110
+and 250 cycles of read latency, four outstanding reads), and the machine reports the one number
+that decides the question: **cycles a load that is ready spends behind another load**, against
+the cycles it spends behind a store.
+
+| kernel | lat 0 | 28 | 110 | 250 | slope |
+| --- | --- | --- | --- | --- | --- |
+| `stream` cycles | 1 123 | 1 599 | 2 993 | 5 373 | 17.0 a latency |
+| `dual` cycles | 1 698 | 2 146 | 3 577 | 6 097 | 17.6 |
+| `pipe` cycles | 1 003 | 1 675 | 3 643 | 7 003 | 24.0 |
+| `stream` load `wait` | 0 | 200 | 856 | 1 976 | **8.00** |
+| `dual` load `wait` | 0 | 200 | 856 | 1 976 | **8.00** |
+| `pipe` load `wait` | 0 | 200 | 856 | 1 976 | **8.00** |
+| `stream` ready waits (behind a load / store) | 136 / 0 | 248 / 0 | 576 / 0 | 1 136 / 0 | **4.0** |
+| `dual` ready waits | 132 / 0 | 216 / 0 | 462 / 0 | 882 / 0 | **3.0** |
+| `pipe` ready waits | 174 / 88 | 314 / 88 | 724 / 88 | 1 424 / 88 | **5.0** |
+
+Three things follow, and all three are exact rather than fitted.
+
+**The load path exposes exactly one latency per operation.** The load operation's own wait is 8.00 cycles per
+cycle of latency in all three kernels, and every program has 8 loads: 8 x 250 = 2 000 against 1 976 measured, the
+24-cycle difference being the head that the previous load's beats already cover. So each load's start-up is fully
+exposed, once, and nothing in the load unit overlaps two of them.
+
+**The ready-load figure is an integer number of latencies plus a constant.** `stream` 4.0, `dual` 3.0, `pipe` 5.0
+latencies, with bases 136, 132 and 174. On `stream` 136 + 4 x 250 = 1 136; on `pipe` 174 + 5 x 250 = 1 424 behind
+a load plus the flat 88 behind a store, which is the 1 512 measured. The identity holds at every point of the
+sweep, and it is a second load context's whole addressable budget - larger than the kernel-level slope suggests
+because the bus is nearly idle while it happens (256 read beats over 5 373 cycles is 4.8% duty at lat 250).
+
+**Where a store park would have mattered, and how little.** A load waits behind a store for **0 cycles on `stream`
+and `dual` at every latency** and for a flat **88 on `pipe`**, independent of latency, because it is the store's 22
+beats and not its response time. That closes §15.64's debate with a number: the structure I built, measured and
+withdrew was chasing 88 cycles in the one kernel where it appears, while the structure the review proposed instead
+is worth five latencies.
+
+#### 15.104.1 The decision this makes, and its ceiling
+
+The item is triggered. On `stream` a second load context can convert at most `4 x lat` cycles -
+**18.6% of the run at 250 cycles, 14.7% at 110, 8.3% at 28** - and the same 4-latency budget is
+16.4% / 12.3% / 6.6% on `dual`. That is an upper bound and it assumes the two loads' beats
+interleave on one master, which the 4.8% read duty at lat 250 says is available.
+
+The ceiling is stated as a ceiling on purpose. The `ready-load waits` counter counts a load that
+*could* be admitted while another is in flight; a second context does not make the second load's
+data arrive sooner, it makes its *request* leave sooner, and the strip still needs both loads'
+64 beats before the `vfadd`. So the achievable fraction is the overlap of the two start-ups, not
+the whole of the wait, and the number to hold the implementation to is that the `behind a load`
+figure falls towards its base (136 / 132 / 174) while `wait` stays at 8 latencies.
+
+Nothing was changed in the RTL in this section: what changed is that the design item now has a
+trigger, a measured budget and a counter to check it against, which is what the review asked for
+and what §15.79 lacked when it concluded the opposite from a single low-latency point.
