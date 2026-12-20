@@ -31,7 +31,7 @@ SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
         rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv \
-        rtl/sxrv/sxrv_ptw.sv
+        rtl/sxrv/sxrv_ptw.sv rtl/sxrv/sxrv_xlate.sv
 EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv
 # The mask register's layout, shared by every consumer of a predicate.
 MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
@@ -97,6 +97,8 @@ lint:
 	  $(PKG) rtl/sxrv/sxrv_memctx.sv || exit 1
 	@echo "lint sxrv_ptw"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_ptw $(PKG) \
 	  rtl/sxrv/sxrv_ptw.sv || exit 1
+	@echo "lint sxrv_xlate"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_xlate $(PKG) \
+	  rtl/sxrv/sxrv_xlate.sv || exit 1
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
 
 sim:
@@ -116,6 +118,9 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_ptw --Mdir $(BUILD)/obj_ptw \
 	  -o sim_ptw $(PKG) rtl/sxrv/sxrv_ptw.sv verif/tb_sxrv_ptw.sv
 	./$(BUILD)/obj_ptw/sim_ptw
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_xlate --Mdir $(BUILD)/obj_xl \
+	  -o sim_xl $(PKG) rtl/sxrv/sxrv_xlate.sv verif/tb_sxrv_xlate.sv
+	./$(BUILD)/obj_xl/sim_xl
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mask_unit --Mdir $(BUILD)/obj_mask \
 	  -o sim_mask $(MSK) verif/tb_sxrv_mask_unit.sv
 	./$(BUILD)/obj_mask/sim_mask
@@ -156,6 +161,15 @@ sim-ptw:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_ptw --Mdir $(BUILD)/obj_ptw \
 	  -o sim_ptw $(PKG) rtl/sxrv/sxrv_ptw.sv verif/tb_sxrv_ptw.sv
 	./$(BUILD)/obj_ptw/sim_ptw
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_xlate --Mdir $(BUILD)/obj_xl \
+	  -o sim_xl $(PKG) rtl/sxrv/sxrv_xlate.sv verif/tb_sxrv_xlate.sv
+	./$(BUILD)/obj_xl/sim_xl
+
+sim-xl:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_xlate --Mdir $(BUILD)/obj_xl \
+	  -o sim_xl $(PKG) rtl/sxrv/sxrv_xlate.sv verif/tb_sxrv_xlate.sv
+	./$(BUILD)/obj_xl/sim_xl
 
 sim-geo:
 	@mkdir -p $(BUILD)

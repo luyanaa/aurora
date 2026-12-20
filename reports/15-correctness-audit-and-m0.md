@@ -9037,3 +9037,63 @@ substitution without the fault path would page-fault into an `illegal`; and doin
 the acceptance test for the whole of stage C: the image's vector loop uses pages the S-mode page
 table does not map, so a vector path that translates must fault, and today it produces the
 correct 1 024-element array instead.
+
+### 15.112 The translator both LSUs share: two pages, not one per burst
+
+§15.111 named `sxrv_hblsu` as the place the PPN substitution goes, and that is still true of the
+*addresses*. But the part that decides which pages an operation touches is identical for both
+LSUs, and it is smaller than it looks: a unit-stride operation covers `LANES*LANE_BYTES` bytes
+plus at most one element - 1 KiB at eight lanes, 256 B at four - so however long the vector is it
+touches **at most two 4 KiB pages**, and two lookups answer the whole operation.
+
+`sxrv_xlate` is that, and nothing else:
+
+| property | value |
+| --- | --- |
+| span | parameterised (`SPAN`, bytes minus one); the "two pages" argument holds while it is under a page |
+| lookups | at most two, and usually one: a 2 MiB or 1 GiB leaf answers for both ends and the second is skipped |
+| mapping | `(tag, mask, base)` per slot, `mask` from the leaf's own size; hit is `(addr & ~mask) == tag`, address is `base \| (addr & mask)` |
+| faults | cause 13 or 15 chosen by `is_store`, `tval` = the address whose page was looked up |
+| abort | `flush_i` in any state abandons the translation and produces no answer |
+
+The `mask` is the whole point of the module. A translator that concatenates the PPN with
+`addr[11:0]` is correct for 4 KiB and wrong for every megapage in the system, silently, because
+the value still looks like a plausible address: for a 2 MiB leaf the virtual bits `[20:12]` are
+part of the physical page offset. The bench's first version of that expectation was written wrong
+(`0x2C00_0050` where the answer is `0x2C10_0050`) and the RTL was right, which is the second time
+this report has recorded a superpage expectation being the thing that was broken (§15.110.1 was
+the first, with an unaligned PPN).
+
+#### 15.112.1 What the bench asked, and two things it changed in the module
+
+30 checks: one page, a span straddling a page boundary, a 2 MiB leaf, a 1 GiB leaf, a first-page
+fault, a second-page fault, and a flush mid-translation. Run: 11 lookups, 30 checks, 0 errors.
+
+| found | what it was |
+| --- | --- |
+| a fault on the first page reported the *far end* as `tval` | the state machine went on to the second lookup after a failing answer, so the address reported was one the operation would never have reached. A fault now ends the translation where it happened |
+| the span constant was off by one in three places in the bench | `1023` means "1 024 bytes", so a base 512 bytes before the page end does *not* straddle; two of the "straddle" checks and one "second-page fault" check were testing a single-page operation and passing or failing for the wrong reason |
+
+`make sim-xl` is 30 checks / 0 errors and `make check` is now **1 297 checks / 0 errors** - 1 267
+before this bench, and the difference is exactly its 30.
+
+`tval` is the address whose page was translated, not the element inside it: a page-granular
+translator cannot name the element without a second pass, and naming the page's own base would be
+an address the program never issued. That is a deliberate limitation and it is what RVV's `vstart`
+restart will need to be built on, not something it can skip.
+
+#### 15.112.2 What is left of the PPN substitution
+
+The module exists, is checked, and is in `PER` so `make lint` type-checks it; nothing instantiates
+it yet. Three steps remain, and they are the ones §15.111 listed:
+
+1. `sxrv_hblsu` drives `start_i` at accept, gates its run scan on `busy_o`/`done_o`, takes its
+   two AXI addresses from `paddr_o`, and turns `fault_o` into `done_o.fault` with `tval`. Its
+   address expression is already a function of `base_q`, the lane index and the run's first beat,
+   which is exactly the `addr_i` this module expects.
+2. The backend instantiates `sxrv_l2tlb` + `sxrv_ptw` + `sxrv_xlate` and drives `base_i` from the
+   operation, with patch 0005's authority (`sxrv_translate_o`, `sxrv_data_priv_o`,
+   `sxrv_satp_ppn_o`, `sxrv_asid_o`, `sxrv_sum_o`, `sxrv_mxr_o`, `sxrv_sfence_o`) wired into the
+   cache and the walker. That is the step that makes `make soc-smode` fail.
+3. The sequencer turns `done_o.fault` into cause 13/15 - it knows whether the operation is a load
+   or a store, which is where the cause belongs - and the SoC run becomes the acceptance test.
