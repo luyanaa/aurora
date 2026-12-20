@@ -8953,3 +8953,87 @@ It exports and observes; it does not translate. Three things are still owed, in 
 
 `make lint` 0 warnings, `make anchors` 6/6, `make gen-check` clean, `make soc-smode` 13 checks /
 0 errors, and the two M-mode images 11 / 0 each.
+
+### 15.110 Stage C, second half: the walker, and the four things its own bench found
+
+`sxrv_ptw` is the single Sv39 walker §15.105 ordered: the cache answers a lookup, this module
+fills it on a miss, and neither vector LSU walks a table itself. It decides nothing about the
+access - the permission check stays in `sxrv_l2tlb` because it is per *access* and not per page -
+and it does not set `A` or `D`, because this core implements Svade (§15.106.1) and a walker that
+set them would be more permissive than the scalar core it shares the table with, and would need
+a PTE write-back path.
+
+| property | value |
+| --- | --- |
+| formats | Sv39 only; a request presented while `satp.MODE != 8` is counted and refused, not walked |
+| levels | three, 9 bits of VPN each, 4 KiB granule |
+| per-PTE timing | four cycles: drive the address, hold it, interpret it, then descend or answer |
+| outstanding | one walk, one PTE read |
+| outputs | PPN, `R`/`W`/`X`, `U`, `G`, `A`, `D`, page size, and a structural fault |
+| faults | `V = 0` at any level, `W` without `R`, a misaligned superpage, a bus error on the read, a trunk PTE at the last level |
+
+The last row is worth naming because it is the one an implementation forgets: a *pointer* PTE at
+level 0 is neither a leaf nor a next table. The first version of this module returned a PPN from
+such an entry - `walk_bad` also required `!is_pointer`, so every branch was false and the state
+machine fell through to "answer" with whatever PPN the register held. A truncated page table is
+a malformed table, not a page.
+
+#### 15.110.1 What the bench asked, and what it caught
+
+`verif/tb_sxrv_ptw.sv` is 34 checks against the specification rather than against this state
+machine: the PTE address at each level, the sub-page bits a superpage inherits from the virtual
+address, the entries that must fault, and the two ways a walk can be abandoned. It has run
+11 walks, 23 PTE reads, 5 faults, 1 refusal and 1 flush.
+
+| found | where | what the failure looked like |
+| --- | --- | --- |
+| a trunk PTE at level 0 answered instead of faulting | RTL, `walk_bad` | "translated" with a PPN the table never named |
+| `flush` did not cancel a walk in `S_WAIT` | RTL, state decode | the request was abandoned only in `S_DECIDE`/`S_RESP`, so a flush during the memory wait was ignored and the walk continued after it |
+| the refusal counter counted cycles, not requests | RTL | a caller holding valid for three cycles was counted as three refused walks |
+| a 2 MiB leaf built with an unaligned PPN | bench | the *builder* was wrong: `0x12340` has non-zero low PPN bits, so the table described a malformed megapage and the walker was right to fault |
+| a ready-sampling loop that deadlocked against its own walk | bench | ready sampled after the accepting edge is zero by definition - the walker is busy with the walk the bench just started - so the first version waited 400 cycles for an answer to a request it had already made |
+| `last_addr` written from two processes | bench | the monitor captured the right word and the check read zero: an initial-block assignment beside an `always_ff` on the same variable is a second driver, and it silently won |
+
+The last two are bench defects and are recorded as such, because the difference between "the RTL
+is wrong" and "the bench cannot see the RTL" is the whole value of the exercise, and both looked
+identical from the pass/fail line.
+
+#### 15.110.2 What is still owed before the walker can be seen from a program
+
+The walker exists and is checked, and nothing outside its bench uses it yet. Three connections
+remain, in the order §15.109.3 gave them:
+
+1. `sxrv_l2tlb` + `sxrv_ptw` into the backend, with the authority of patch 0005 driving
+   `satp_ppn_i`, `mode_sv39_i`, the requested `ASID` and the `sfence` input. The lookup port
+   already carries every field the check needs; this is wiring, not design.
+2. The PPN substitution in `sxrv_hblsu` - the address it puts on the bus is `{ppn, offset}` and
+   not the virtual address - plus 13/15 into the sequencer's fault path. That is the step that
+   makes `make soc-smode` **fail**, and the failure is the deliverable.
+3. Stage D: the HOLSU's own request queue.
+
+`make sim-ptw` is 34 checks / 0 errors; the walker is in `PER`, so `make lint` type-checks it
+with the rest of the translation group. `make check` is **1 267 checks / 0 errors** - 1 233
+before this bench, and the difference is exactly the walker's 34 - with `make anchors` 6/6 and
+`5 patch(es) verified; deps/cva6 untouched`.
+
+The area ledger moved with it, and the direction is worth recording rather than hiding: the
+integration budget reads **552 kGE** (511 before §15.106's `sxrv_l2tlb` and this walker) and the
+execution budget **1 188 kGE** (1 182 before), against a 1 200 kGE execution ceiling. Both numbers
+are still the ledger's estimate and not a synthesis of either module; what is new is that two
+translation blocks are now inside the count instead of outside it.
+
+### 15.111 Where this leaves M1
+
+Two of the three pieces stage C needs are in: the authority is exported and measured (§15.109),
+and the walker exists and is checked against the specification (§15.110). The third is the
+connection - `sxrv_l2tlb` and `sxrv_ptw` between the vector LSUs and the bus, the PPN
+substitution in `sxrv_hblsu`, and 13/15 into the sequencer's fault path - and it is the only one
+of the three that changes what a *program* sees.
+
+The order matters, and it is the order the report has now set four times: connecting the cache
+without the PPN substitution would translate nothing and change nothing; connecting the
+substitution without the fault path would page-fault into an `illegal`; and doing either before
+`make soc-smode` is understood would make its pass/fail transition ambiguous. That transition is
+the acceptance test for the whole of stage C: the image's vector loop uses pages the S-mode page
+table does not map, so a vector path that translates must fault, and today it produces the
+correct 1 024-element array instead.

@@ -30,7 +30,8 @@ PKG  := rtl/sxrv/sxrv_pkg.sv
 SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
-        rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv
+        rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv \
+        rtl/sxrv/sxrv_ptw.sv
 EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv
 # The mask register's layout, shared by every consumer of a predicate.
 MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
@@ -94,6 +95,8 @@ lint:
 	  $(PKG) rtl/sxrv/sxrv_axi_ram.sv || exit 1
 	@echo "lint sxrv_memctx"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_memctx \
 	  $(PKG) rtl/sxrv/sxrv_memctx.sv || exit 1
+	@echo "lint sxrv_ptw"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_ptw $(PKG) \
+	  rtl/sxrv/sxrv_ptw.sv || exit 1
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
 
 sim:
@@ -110,6 +113,9 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_groupscore --Mdir $(BUILD)/obj_gsc \
 	  -o sim_gsc $(PKG) rtl/sxrv/sxrv_groupscore.sv verif/tb_sxrv_groupscore.sv
 	./$(BUILD)/obj_gsc/sim_gsc
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_ptw --Mdir $(BUILD)/obj_ptw \
+	  -o sim_ptw $(PKG) rtl/sxrv/sxrv_ptw.sv verif/tb_sxrv_ptw.sv
+	./$(BUILD)/obj_ptw/sim_ptw
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mask_unit --Mdir $(BUILD)/obj_mask \
 	  -o sim_mask $(MSK) verif/tb_sxrv_mask_unit.sv
 	./$(BUILD)/obj_mask/sim_mask
@@ -145,6 +151,12 @@ sim:
 # 2048-bit capacity per register in all three. Nothing else in the suite can distinguish a
 # datapath that follows the element width from one that has 64 baked in, because the two agree
 # at 64 - this is the only check that looks at a second width.
+sim-ptw:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_ptw --Mdir $(BUILD)/obj_ptw \
+	  -o sim_ptw $(PKG) rtl/sxrv/sxrv_ptw.sv verif/tb_sxrv_ptw.sv
+	./$(BUILD)/obj_ptw/sim_ptw
+
 sim-geo:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_geometry --Mdir $(BUILD)/obj_geo \
