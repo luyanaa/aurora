@@ -121,6 +121,62 @@ module tb_hblsu_env #(
   int unsigned             ar_payload_moves;
   int unsigned             ar_stall_cycles;   // cycles the address channel actually waited
   logic                    ar_moves_clr;      // one driver per register: the test clears by pulse
+  // The same stability rule on the two write channels, and a counter for the case the review's
+  // section 6 names explicitly: a B response accepted in the same cycle a new AW is announced. That
+  // coincidence is where a store loses track of which burst a response belongs to, and it happens
+  // on this unit whenever lane n's last beat lands while lane m's address goes out.
+  logic                    aw_wait_q, w_wait_q;
+  logic [AXI_ID_W-1:0]     aw_wait_id;
+  logic [31:0]             aw_wait_addr;
+  logic [7:0]              aw_wait_len;
+  logic [AXI_DATA_W-1:0]   w_wait_data;
+  logic [AXI_DATA_W/8-1:0] w_wait_strb;
+  logic                    w_wait_last;
+  int unsigned             aw_payload_moves, w_payload_moves;
+  int unsigned             aw_stall_cycles, w_stall_cycles, b_stall_cycles;
+  int unsigned             aw_b_same;
+  logic                    wr_moves_clr;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni || wr_moves_clr) begin
+      aw_wait_q        <= 1'b0;
+      w_wait_q         <= 1'b0;
+      aw_payload_moves <= 0;
+      w_payload_moves  <= 0;
+      aw_stall_cycles  <= 0;
+      w_stall_cycles   <= 0;
+      b_stall_cycles   <= 0;
+      aw_b_same        <= 0;
+    end else begin
+      if (awvalid && !awready) begin
+        aw_stall_cycles <= aw_stall_cycles + 1;
+        if (aw_wait_q && ((awid !== aw_wait_id) || (awaddr !== aw_wait_addr) ||
+                          (awlen !== aw_wait_len)))
+          aw_payload_moves <= aw_payload_moves + 1;
+        aw_wait_q <= 1'b1;
+      end else begin
+        aw_wait_q <= 1'b0;
+      end
+      if (wvalid && !wready) begin
+        w_stall_cycles <= w_stall_cycles + 1;
+        if (w_wait_q && ((wdata !== w_wait_data) || (wstrb !== w_wait_strb) ||
+                         (wlast !== w_wait_last)))
+          w_payload_moves <= w_payload_moves + 1;
+        w_wait_q <= 1'b1;
+      end else begin
+        w_wait_q <= 1'b0;
+      end
+      if (bvalid && b_hold) b_stall_cycles <= b_stall_cycles + 1;
+      if (awvalid && awready && bvalid_m && bready) aw_b_same <= aw_b_same + 1;
+      aw_wait_id   <= awid;
+      aw_wait_addr <= awaddr;
+      aw_wait_len  <= awlen;
+      w_wait_data  <= wdata;
+      w_wait_strb  <= wstrb;
+      w_wait_last  <= wlast;
+    end
+  end
+
   // AXI4 forbids a burst crossing a 4 KiB boundary. This counts every burst that does, on
   // either channel, so a regression is a number and not an argument. `ar_xpage`/`aw_xpage`
   // are counted at the handshake, where the address and the length are final.
@@ -216,6 +272,58 @@ module tb_hblsu_env #(
 
   logic [AXI_DATA_W-1:0]   rdata;
   logic                    awvalid, awready, wvalid, wready, wlast, bvalid, bready;
+  // The write channels get the same treatment as the read one: a slave that withholds AWREADY,
+  // WREADY or BREADY, and the model only sees a handshake the master was told about. The
+  // review's section 6 asks for random backpressure on all three because a store that moves its
+  // payload while it waits, or accepts a B it has already forgotten, passes a test where the
+  // slave answers immediately.
+  logic                    ram_awready, ram_wready, bvalid_m;
+  logic                    aw_hold, w_hold, b_hold;
+  int unsigned             aw_hold_period, aw_hold_cycles, aw_hold_cnt;
+  int unsigned             w_hold_period,  w_hold_cycles,  w_hold_cnt;
+  // The B channel is held with a self-timed response rather than a free-running mask: a response
+  // that appears while the mask happens to be low is not held at all, and four responses in a store
+  // made the "B really waited" check pass at two memory latencies and fail at the third. Here the
+  // stall starts when BVALID rises and lasts b_hold_len cycles, so every response waits.
+  int unsigned             b_hold_len;
+  int unsigned             b_dly_cnt;      // cycles the response in flight has been waiting
+
+  function automatic logic hold_now(input int unsigned cnt, input int unsigned period,
+                                    input int unsigned cycles);
+    return (period != 0) && (cnt >= (period - cycles));
+  endfunction
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      aw_hold_cnt <= 0;
+      w_hold_cnt  <= 0;
+      b_dly_cnt   <= 0;
+    end else begin
+      aw_hold_cnt <= (aw_hold_period == 0) ? 0
+                     : ((aw_hold_cnt == aw_hold_period - 1) ? 0 : aw_hold_cnt + 1);
+      w_hold_cnt  <= (w_hold_period == 0) ? 0
+                     : ((w_hold_cnt == w_hold_period - 1) ? 0 : w_hold_cnt + 1);
+      // Cycles this response has been waiting. Counting while BVALID is high, rather than starting a
+      // timer the cycle after it rises, is what makes the *first* cycle wait too: BREADY is already
+      // high when a response arrives, so an unheld first cycle is a response that was never held.
+      if (!bvalid)                       b_dly_cnt <= 0;
+      else if (b_dly_cnt != b_hold_len)  b_dly_cnt <= b_dly_cnt + 1;
+    end
+  end
+
+  assign aw_hold     = hold_now(aw_hold_cnt, aw_hold_period, aw_hold_cycles);
+  assign w_hold      = hold_now(w_hold_cnt,  w_hold_period,  w_hold_cycles);
+  assign b_hold      = (b_hold_len != 0) && bvalid && (b_dly_cnt < b_hold_len);
+  assign awready     = ram_awready && !aw_hold;
+  assign wready      = ram_wready  && !w_hold;
+  // B is the channel the slave drives, so a stall is the *slave* withholding BVALID rather than the
+  // master withholding BREADY. Both sides have to be masked by the same predicate: showing the
+  // master a BVALID it answers while the model still holds the response makes the unit credit a
+  // response the slave never delivered, which is how the first version of this test deadlocked a
+  // store with st_b_pend already zero.
+  assign bvalid_m    = bvalid && !b_hold;
+
+
   logic [AXI_DATA_W-1:0]   wdata;
   logic [AXI_DATA_W/8-1:0] wstrb;
   // Byte strobe of the fill port, one per lane. Declared with the port's own shape: a
@@ -407,7 +515,7 @@ module tb_hblsu_env #(
       .axi_wready_i   (wready),
       .axi_bid_i      (bid),
       .axi_bresp_i    (bresp),
-      .axi_bvalid_i   (bvalid),
+      .axi_bvalid_i   (bvalid_m),
       .axi_bready_o   (bready)
   );
 
@@ -438,17 +546,17 @@ module tb_hblsu_env #(
       .awlen_i  (awlen),
       .awsize_i (awsize),
       .awburst_i(awburst),
-      .awvalid_i(awvalid),
-      .awready_o(awready),
+      .awvalid_i(awvalid && awready),
+      .awready_o(ram_awready),
       .wdata_i  (wdata),
       .wstrb_i  (wstrb),
       .wlast_i  (wlast),
-      .wvalid_i (wvalid),
-      .wready_o (wready),
+      .wvalid_i (wvalid && wready),
+      .wready_o (ram_wready),
       .bid_o    (bid),
       .bresp_o  (bresp),
       .bvalid_o (bvalid),
-      .bready_i (bready),
+      .bready_i (bready && !b_hold),
       .tb_we_i  (ram_tb_we),
       .tb_addr_i(ram_tb_addr),
       .tb_data_i(ram_tb_data),
@@ -524,6 +632,12 @@ module tb_hblsu_env #(
     ram_tb_data = data;
     @(negedge clk_i);
     ram_tb_we   = 1'b0;
+  endtask
+
+  // One helper for every test that seeds a region: a loop of single-byte pokes reads as noise in
+  // eight places otherwise.
+  task automatic poison(input logic [63:0] addr, input int unsigned nbytes, input logic [7:0] b);
+    for (int unsigned i = 0; i < nbytes; i++) mem_poke_port(addr + 64'(i), b);
   endtask
 
   task automatic mem_peek_port(input logic [63:0] addr, output logic [7:0] data);
@@ -861,7 +975,7 @@ module tb_hblsu_env #(
         end
         w_pos <= w_pos + 8'(1);
       end
-      if (bvalid && bready) begin
+      if (bvalid_m && bready) begin
         axi_b_resps <= axi_b_resps + 1;
         if (!b_owed[bid[$clog2(LANES)-1:0]]) axi_b_bad <= axi_b_bad + 1;
         b_owed[bid[$clog2(LANES)-1:0]] <= 1'b0;
@@ -1223,6 +1337,13 @@ module tb_hblsu_env #(
     xlat_en    = 1'b0;
     xlat_asid  = 9'd0;
     xmap_clear();
+    // The write-channel stalls are off until a test arms them, so every earlier check still runs
+    // against a slave that answers immediately.
+    aw_hold_period = 0;
+    aw_hold_cycles = 0;
+    w_hold_period  = 0;
+    w_hold_cycles  = 0;
+    b_hold_len     = 0;
     n_stores   = 0;
     n_loads    = 0;
 
@@ -1373,6 +1494,7 @@ module tb_hblsu_env #(
     // beats to hide a stall behind, so latency 4 and latency 110 do not ask the same
     // question of the unit.
     vl_tail_test();
+    wr_backpressure_test();
     translate_test();
     run_done = 1'b1;
   endtask
@@ -1622,6 +1744,86 @@ module tb_hblsu_env #(
   endtask
 
   // ---------------------------------------------------------------------------
+  // Write-channel backpressure, and a kill with bursts already on the bus
+  //
+  // The review's section 6 lists four cases the read side already had: random AW/W/B backpressure, a
+  // B in the same cycle as a new AW, a flush with bursts outstanding, and a base that is not
+  // bus-aligned. The first three are here; the fourth is a refusal by construction (the unit
+  // requires a 64-byte-aligned burst address, which is stricter than RVV's element alignment and is
+  // recorded as a limitation rather than tested as a feature).
+  // ---------------------------------------------------------------------------
+  task automatic wr_backpressure_test();
+    bit ok;
+    int unsigned bad, checked, nbad;
+    localparam logic [63:0] WB = 64'h0000_0000_0000_7000;
+    localparam logic [63:0] WK = 64'h0000_0000_0000_8000;
+
+    // ---- every write channel stalls on its own period. A store that moves its payload while it
+    // waits, or that credits a beat it never landed, shows up as a byte that is not the source
+    // pattern - which is why the data check comes first and the stall counters second.
+    poison(WB, 1024, 8'hEE);
+    fill_vreg(VREG_C, 64'h0000_0000_0000_6600, 64'd3);
+    wr_moves_clr = 1'b1;
+    @(negedge clk_i);
+    wr_moves_clr = 1'b0;
+    aw_hold_period = 3;
+    aw_hold_cycles = 1;
+    w_hold_period  = 5;
+    w_hold_cycles  = 2;
+    b_hold_len     = 3;
+    run_op(1'b1, WB, VREG_C, 60, ok, VL_ELEMS);
+    aw_hold_period = 0;
+    w_hold_period  = 0;
+    b_hold_len     = 0;
+    check("AW/W/B backpressure: the store completes", ok);
+    compare_mem(WB, 64'h0000_0000_0000_6600, 64'd3, bad, checked);
+    check("AW/W/B backpressure: every byte is the source pattern",
+          (bad == 0) && (checked == 8 * VL_ELEMS));
+    check("AW/W/B backpressure: the AW payload holds while AWREADY is low", aw_payload_moves == 0);
+    check("AW/W/B backpressure: the W payload holds while WREADY is low", w_payload_moves == 0);
+    check("AW/W/B backpressure: all three channels really waited",
+          (aw_stall_cycles > 0) && (w_stall_cycles > 0) && (b_stall_cycles > 0));
+    // The unit's own accounting, not the bench's: one B per announced address, all collected.
+    check("AW/W/B backpressure: no B was left uncollected", i_dut.st_b_pend == '0);
+    // The coincidence the review's section 6 names - a response accepted in the same cycle a new
+    // address is announced - is *counted* rather than required, and that is a statement about this
+    // unit rather than a softer test: the write channel keeps one address phase in flight per lane
+    // and does not announce the next lane's until the current lane's WLAST, so while write bursts
+    // are outstanding an AW is offered for one or two cycles per lane and a B arrives LATENCY cycles
+    // after a WLAST. Stalling AWREADY for most of every three cycles, which this test does, still
+    // does not make the two land together. What the check can say is what matters: every response
+    // the slave held was collected exactly once (st_b_pend above), and the counter is here for the
+    // day the unit lets two address phases overlap.
+    $display("  NOTE [lat%0d] aw+b in one cycle=%0d (counted, not required)", LATENCY, aw_b_same);
+    $display("  NOTE [lat%0d] write backpressure: stalls aw=%0d w=%0d b=%0d", LATENCY,
+             aw_stall_cycles, w_stall_cycles, b_stall_cycles);
+    $display("  NOTE [lat%0d] payload moves aw=%0d w=%0d, aw+b in one cycle=%0d", LATENCY,
+             aw_payload_moves, w_payload_moves, aw_b_same);
+
+    // ---- a flush while this store's bursts are on the bus. A store that has announced an address
+    // must finish its beats - withdrawing them leaves the slave waiting for a beat nobody will send -
+    // so the operation completes, the bytes it did write are exact, and the unit is idle afterwards.
+    poison(WK, 1024, 8'hEE);
+    fill_vreg(VREG_C, 64'h0000_0000_0000_7700, 64'd5);
+    kill_delay = 3;
+    run_op(1'b1, WK, VREG_C, 61, ok, VL_ELEMS);
+    kill_delay = 0;                 // one armed kill, not one per operation from here on
+    check("a kill with write bursts outstanding still completes the store", ok);
+    check("and the unit returns to idle", i_dut.busy_q == 1'b0);
+    nbad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned g = 0; g < ELEMS; g++) begin
+        automatic logic [63:0] want = 64'h0000_0000_0000_7700 + 64'(l * ELEMS + g) * 64'd5;
+        for (int unsigned b = 0; b < 8; b++) begin
+          automatic logic [7:0] got;
+          mem_peek_port(WK + 64'((l * ELEMS + g) * 8) + 64'(b), got);
+          if ((got !== 8'hEE) && (got !== want[b*8 +: 8])) nbad = nbad + 1;
+        end
+      end
+    check("every written element is the source pattern and nothing else was touched", nbad == 0);
+  endtask
+
+  // ---------------------------------------------------------------------------
   // Translation
   //
   // What is tested is the unit's *use* of a mapping, not the cache: that it asks before it moves
@@ -1630,10 +1832,6 @@ module tb_hblsu_env #(
   // is neither - the last one being the case a beat-granular fast path gets wrong by default
   // (reports/15 section 15.117, and the review's sections 4.3 and 5.1).
   // ---------------------------------------------------------------------------
-  task automatic poison(input logic [63:0] addr, input int unsigned nbytes, input logic [7:0] b);
-    for (int unsigned i = 0; i < nbytes; i++) mem_poke_port(addr + 64'(i), b);
-  endtask
-
   task automatic translate_test();
     bit ok;
     int unsigned bad, checked, nbad;
@@ -1763,6 +1961,7 @@ module tb_hblsu_env #(
     xmap_set(0, 64'h0000_0000_0000_2000, 44'h0000_0000_0005, 2'b00, 4'd0);
     kill_delay = 1;
     run_op_x(1'b0, 64'h0000_0000_0000_2000, VREG_B, 10, 1'b0, ok);
+    kill_delay = 0;
     check("a kill during the translation drops the operation and completes it", ok);
     check("and the dropped operation moved no byte", (meas_rbursts == 0) && (meas_rbeats == 0));
     check("the unit is ready again after a kill it survived", req_ready == 1'b1);

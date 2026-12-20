@@ -9540,3 +9540,52 @@ build system instead: a file whose position in a list is load-bearing, and nothi
 **Measured.** `make overlay` verifies all five patches; `make soc-build` builds in 346 s from 288
 modules; the smoke kernel runs to completion at 578 cycles with `faults=0` and the authority line
 reporting `priv=- translate_cycles=0`, which is the M-mode picture the next step changes.
+
+### 15.119 §6: the write channels get the backpressure the read channel had
+
+The review's section 6 asks for four cases the read side already had: random AW/W/B backpressure, a
+B in the same cycle as a new AW, a flush with bursts outstanding, and a base that is not bus-aligned.
+Three of the four are now tested, and the fourth is a refusal rather than a feature.
+
+The knobs mirror the read side's: a free-running mask on AWREADY and WREADY, and for B - the channel
+the *slave* drives - the mask has to withhold BVALID from the master and BREADY from the slave with
+the same predicate. The first version did not, and it deadlocked a store: the master saw a BVALID it
+answered while the model still held the response, so the unit credited a response the slave had not
+delivered, `st_b_pend` reached zero, and the store waited for a cancellation that could not come. The
+symptom was a 20 000-cycle accept timeout in a *different* test 30 lines later, which is the shape
+most of this report's bench defects have had.
+
+The B stall also had to be self-timed. A free-running mask can miss a response entirely: with four
+responses in a store, "B really waited" passed at latencies 4 and 110 and failed at 28, because none
+of the four arrived during a masked cycle. Counting the cycles a response has waited *while BVALID is
+high* makes every response wait, and it has to count from the response's first cycle - BREADY is
+already high when a response arrives, so a timer that starts the cycle after would hold a response
+that had already been taken.
+
+**What could not be reached.** The coincidence the review names - a B accepted in the same cycle as a
+new AW - does not occur in this unit, with any stimulus tried: the write channel keeps one address
+phase in flight per lane and does not announce the next lane's until the current lane's WLAST, so
+while bursts are outstanding an AW is offered for one or two cycles per lane, and a B arrives
+`LATENCY` cycles after a WLAST. Stalling AWREADY for one cycle in three still does not align them, so
+the bench counts the coincidence and prints it rather than asserting it, and what it asserts instead
+is the property that matters: every response the slave held was collected exactly once
+(`st_b_pend == 0` after the store, which is the unit's own accounting and not the bench's). The
+counter is there for the day the unit lets two address phases overlap.
+
+**The flush case.** A kill three cycles into a store, with bursts already on the bus. A store that has
+announced an address must finish its beats - withdrawing them leaves the slave waiting for a beat
+nobody will send - so the test asserts the store completes, the unit returns to idle, and every
+element it wrote is the source pattern and every element it did not is still poison. That last part
+is the point: a killed store is allowed to write *some* of its elements, and the test does not require
+which.
+
+**The unaligned base.** Not tested, because it is refused: the unit requires a 64-byte-aligned burst
+address, which is stricter than RVV's element alignment, and the strict path that would relax it is
+the second engine §15.31.3 records. A test for a documented refusal would assert the refusal, and the
+refusal is already a `$fatal` plus a paragraph of comment.
+
+Measured: `tb_sxrv_hblsu` 341 → **368 checks, 0 errors** at both store-buffer depths, with the AW
+channel waiting up to 333 cycles per store at memory latency 110 and the W channel up to 446.
+`make check` exits 0 with no `FAIL` line; the twenty benches of this run report **2 659 checks**
+between them by the sum-of-every-total rule §15.117.3 defines (2 306 before, and the difference is
+the store-buffer unit's three runs of 27 new checks each).
