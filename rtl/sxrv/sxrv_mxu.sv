@@ -20,7 +20,7 @@
 //                                  tile is a schedule, not a predicate: see reports/16)
 //   24:22  fmt      MXF_*          0 tf32, 1 bf16, 2 fp16, 3 fp8, 4 int8; 5..7 reserved
 //   19:15  k        words per pass 1..8 (0 and 9..31 are not operations)
-//   11:7   tile     tile index     0 only for now: one accumulator tile is in silicon
+//   11:7   tile     residency mode bit 0 = load the tile, bit 1 = store it (see below)
 //
 // k is the number of 32-bit operand words the pass runs, i.e. the depth of the inner loop, and
 // it is *words*, not elements: one word is four FP8 products at one rounding (`sxrv_mx_pe`), so
@@ -41,7 +41,8 @@
 //   k == 0, k > 8            no operation to run
 //   fmt > 4                  reserved format
 //   vm == 0                  no masked form
-//   tile != 0                one tile in silicon
+//   tile > 3                 not a residency mode
+//   tile == 0                a K-block with no resident tile to accumulate into
 //   op != OP_VMMACC          a misrouted dispatch; the assert in `sxrv_backend` covers it too
 //
 // `vl == 0` is *not* a fault and *not* the block's "tail = 0 means all". vl = 0 is a legal
@@ -51,14 +52,40 @@
 // decode has a no-op path at all, and it is the trap this comment is here to keep visible.
 //
 // ---------------------------------------------------------------------------------------
-// The operand feed is not the streaming interface
+// Residency: the `tile` field is a mode, and the tile is the unit's state
 //
-// The accumulator array consumes A's column for step s and B's row for step s in the same
-// cycle, one 32-bit word per element: 2 x N words = 256 B at N = 32, every cycle of the pass,
-// with no gap and no handshake - the block cannot stall, because a stall in the middle of a
-// 32-deep k loop means the tile's shadow is held across it.
+// One `vmmacc` that loads, computes and stores is 64 cycles of tile movement for 8 cycles of
+// arithmetic at N = 32, k = 8 - 455 products per cycle against a peak of 4 096. The fix is not a
+// wider array; it is to stop moving the tile between the instructions of one GEMM. So the tile
+// field selects which halves of the pass touch the banked tile:
 //
-// Something has to buffer that, so this module owns a panel store: `a_panel_q[step]` and
+//   tile = 3   load, compute, store     one-shot: what a lone vmmacc has to do
+//   tile = 1   load, compute            acquire, then keep the tile resident
+//   tile = 0   compute                  a K-block of a GEMM that keeps accumulating
+//   tile = 2   compute, then store      the last K-block, or a drain
+//
+// A GEMM of N K-blocks then costs RM + N*k + RM instead of N*(RM + k + RM), and at k = 8 the
+// array is ~90% busy instead of 11%. What makes it safe is that the shadow is state with a
+// `valid` bit rather than an implicit scratch: a `reside` pass offered with no valid shadow is
+// an illegal instruction (the entries above), and a kill in the compute phase drops the shadow
+// while a kill in the store phase lets the store commit - so the banked tile only ever moves
+// old -> new atomically. `sxrv_mx_block`'s header has the argument; reports/16 section 16.8 has
+// the schedule that uses it.
+//
+// ---------------------------------------------------------------------------------------
+// The operand feed is a handshake, and the panel store is what feeds it
+//
+// The array consumes A's column for step s and B's row for step s in the same cycle, one 32-bit
+// word per element: 2 x N words = 256 B at N = 32, every cycle of the k loop. `sxrv_mx_block`
+// takes those as two independent valid/ready beats tagged with the step, so a feed may be late
+// on either and the array stalls rather than dropping a beat. This module answers them from a
+// panel store - `op_wr_*` writes one whole beat per step - which is always able to supply the
+// step the block asks for, so nothing here ever stalls. That is deliberate: it keeps a `vmmacc`
+// in the CPU from hanging while the streaming module does not exist, and it is what a real feed
+// (`sxrv_mx_feed`, reports/16 section 16.8) will replace, driving the same handshake from an
+// operand SRAM.
+//
+// The buffer is a panel store: `a_panel_q[step]` and
 // `b_panel_q[step]`, KMAX = 8 steps, written one whole panel beat at a time (an A column and a
 // B row together) and read combinationally at `step_o`. At N = 32 that is 2 x 8 x 32 x 32 bits =
 // 2 KiB of flops. It is a placeholder with a purpose: it is the *port* the streaming module has
@@ -165,6 +192,8 @@ module sxrv_mxu #(
   logic [3:0]          k_q;
   mx_fmt_e             fmt_q;
   logic [TB-1:0]       n_tail_q;
+  logic                load_q;
+  logic                store_q;
   logic [31:0]         perf_q;
 
   // ------------------------------------------------------------------ decode
@@ -173,7 +202,10 @@ module sxrv_mxu #(
   logic [4:0]  k_f;
   logic [2:0]  fmt_f;
   logic [4:0]  tile_f;
+  logic        tile_load_f;
+  logic        tile_store_f;
   logic        vm_f;
+  logic        shadow_valid;      // from the block: there is a resident accumulator
   logic        illegal_f;
   logic        noop_f;
   logic [TB-1:0] n_tail_f;
@@ -186,10 +218,17 @@ module sxrv_mxu #(
   // A predicate the decode cannot honour is an illegal instruction, not a silently different
   // operation: `uses_mask` is checked as well as vm, because the two come from different places
   // (the instruction and the decoder's idea of it) and they can only disagree by a bug.
+  // The tile field is the residency mode, not an index: bit 0 loads the accumulator before the
+  // pass, bit 1 stores it afterwards, so 3 = one-shot, 1 = acquire, 0 = reside, 2 = drain. A
+  // value past 3 is not a mode (and a *reside* pass with no resident tile is not an operation
+  // either - it would accumulate into whatever the last kill left in the shadow).
+  assign tile_load_f  = tile_f[0];
+  assign tile_store_f = tile_f[1];
+
   assign illegal_f = (disp_req_i.op != OP_VMMACC) ||
                      (k_f == 5'd0) || (k_f > 5'(KMAX)) ||
                      (fmt_f > 3'(MXF_INT8)) ||
-                     !vm_f || (tile_f != 5'd0) ||
+                     !vm_f || (tile_f > 5'd3) || (tile_f == 5'd0 && !shadow_valid) ||
                      disp_req_i.uses_mask;
 
   // vl is the column count of the pass. A vl past the tile is the whole tile, and vl = 0 is the
@@ -227,6 +266,16 @@ module sxrv_mxu #(
   logic [NB-1:0]      acc_rd_idx;
   logic [N-1:0][31:0] acc_rd_data;
 
+  // The panel store answers every beat the block asks for, tagged with the step the block is on:
+  // a written panel is what the feed last put there, an unwritten one is zero, and neither can
+  // stall the array. That is the property that keeps a `vmmacc` in the CPU from hanging while
+  // the feed is unconnected (`sxrv_backend` ties the write port off) and it is also why this is a
+  // store and not a FIFO: the schedule, not the buffer, decides when a panel is ready.
+  logic               mx_a_ready;
+  logic               mx_b_ready;
+  logic               mx_shadow_valid;
+  logic               mx_dirty;
+
   assign mx_start = (state_q == S_START);
   assign mx_a     = a_panel_q[mx_step];
   assign mx_b     = b_panel_q[mx_step];
@@ -242,14 +291,25 @@ module sxrv_mxu #(
       .start_i      (mx_start),
       .fmt_i        (fmt_q),
       .k_i          (k_q),
+      .load_i       (load_q),
+      .store_i      (store_q),
       // The M window is the whole tile until the descriptor lands; 0 is the block's "all".
       .m_tail_i     ('0),
       .n_tail_i     (n_tail_q),
       .busy_o       (mx_busy),
       .done_o       (mx_done),
       .step_o       (mx_step),
-      .a_i          (mx_a),
-      .b_i          (mx_b),
+      // The panel store drives the two beats as always-valid, tagged with `mx_step`, and lets
+      // the block's own ready decide. A real feed replaces these four assignments; the block's
+      // handshake is already the one it will use (A and B independent, a tag per beat).
+      .a_valid_i    (mx_busy),
+      .a_ready_o    (mx_a_ready),
+      .a_data_i     (mx_a),
+      .a_tag_i      (mx_step),
+      .b_valid_i    (mx_busy),
+      .b_ready_o    (mx_b_ready),
+      .b_data_i     (mx_b),
+      .b_tag_i      (mx_step),
       .acc_wr_en_o  (acc_wr_en),
       .acc_wr_row_o (acc_wr_row),
       .acc_wr_data_o(acc_wr_data),
@@ -263,9 +323,28 @@ module sxrv_mxu #(
       .tile_rd_en_i (tile_rd_en_i),
       .tile_rd_sel_i(tile_rd_sel_i),
       .tile_rd_idx_i(tile_rd_idx_i),
+      .shadow_valid_o(mx_shadow_valid),
+      .dirty_o      (mx_dirty),
       .tile_o       (tile_o),
       .perf_cycles_o(perf_cycles_o)
   );
+
+  // The residency state the decode needs at dispatch. `shadow_valid` is the block's, sampled
+  // combinationally: a *reside* pass is only legal if something is resident.
+  assign shadow_valid = mx_shadow_valid;
+
+  // `a_ready_o`/`b_ready_o` are the block's handshake and have no consumer here: the panel store
+  // is always able to supply the beat it is asked for, so it never withholds one and never needs
+  // to know that its beat was taken. A real feed uses them (they are what tells an SPM stream
+  // when to advance); declared as sinks rather than left as open pins.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic mx_a_ready_sink;
+  logic mx_b_ready_sink;
+  logic mx_dirty_sink;
+  /* verilator lint_on UNUSEDSIGNAL */
+  assign mx_a_ready_sink = mx_a_ready;
+  assign mx_b_ready_sink = mx_b_ready;
+  assign mx_dirty_sink   = mx_dirty;
 
   // The bank-conflict view of the tile port is `sxrv_mx_acc`'s own observation output: the acc
   // bench reads it, nothing here does. Declared as a sink rather than left as an open pin, which
@@ -294,7 +373,10 @@ module sxrv_mxu #(
   assign tile_rd_data_o = acc_rd_data;
 
   // ------------------------------------------------------------------ dispatch and completion
-  assign disp_ready_o = (state_q == S_IDLE);
+  // Ready needs the block to be idle as well as this sequencer: a kill that lands during the
+  // store leaves the block finishing its write-back (a store cannot be recalled), and a
+  // dispatch accepted in that window would overwrite the shadow underneath it.
+  assign disp_ready_o = (state_q == S_IDLE) && !mx_busy;
   assign busy_o       = (state_q != S_IDLE) || mx_busy;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -307,6 +389,8 @@ module sxrv_mxu #(
       k_q          <= 4'd1;
       fmt_q        <= MXF_FP8;
       n_tail_q     <= '0;
+      load_q       <= 1'b1;
+      store_q      <= 1'b1;
       perf_q       <= '0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
@@ -331,6 +415,8 @@ module sxrv_mxu #(
               k_q      <= 4'(k_f);
               fmt_q    <= mx_fmt_e'(fmt_f);
               n_tail_q <= n_tail_f;
+              load_q   <= tile_load_f;
+              store_q  <= tile_store_f;
               state_q  <= (illegal_f || noop_f) ? S_REPORT : S_START;
             end
           end

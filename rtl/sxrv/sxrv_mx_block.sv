@@ -25,24 +25,89 @@
 // pass: RN reads to load, RM writes to store. That is the two-level hybrid of reports/04 with
 // the pool behind the coordinate interface of `sxrv_mx_acc`.
 //
-// The load and the store are not free and the block does not pretend they are: a pass costs
-// RM + k + RM cycles, so a 32 x 32 FP8 pass with k = 8 costs 72 cycles for 32 x 32 x 8 x 4 =
-// 32 768 products - 455 products per cycle against a peak of 4 096. The tile is worth keeping
-// resident across k-steps, which is a property of the schedule and not of this module. The
-// sequencer makes the cost visible (`perf_cycles_o`) instead of hiding it.
+// ---------------------------------------------------------------------------------------
+// Residency: the tile is the unit's state, not the instruction's
 //
-// Sequencing, and what it deliberately does not do. One pass in flight; the operand feed is one
-// k-step at a time with the caller holding the data while `busy_o`; a tail (`m_tail_i`,
+// One `vmmacc` that loads, computes and stores costs RM + k + RN cycles for k of arithmetic: at
+// 32 x 32 with k = 8 that is 72 cycles for 32 768 products, 455 products per cycle against a
+// peak of 4 096. Every one of those 64 lost cycles is the same tile being written into the
+// shadow and back out again, so the fix is not a wider array - it is to stop moving the tile.
+//
+// `load_i` and `store_i` say whether *this* pass moves it. Four combinations, four schedules:
+//
+//   load store  what it is                          cost
+//   1    1      one-shot pass (what a lone vmmacc   RM + k + RN
+//               has to do)
+//   1    0      acquire: zero/load a tile, then      RM + k
+//               keep it resident
+//   0    0      reside: a K-block of a GEMM that     k
+//               neither loads nor stores
+//   0    1      drain: the last K-block, or a         k + RM
+//               shadow spilled out after a kill
+//
+// A GEMM of N K-blocks therefore costs RM + N*k + RM instead of N*(RM + k + RM): the arithmetic
+// goes from 11% of the time to ~100%, and the products per cycle from 455 to 4 096 at k = 8. The
+// shadow `valid` bit and the `dirty` bit carry the state between passes, because a `reside` pass
+// has no other way to know that the tile it is accumulating into is the one the last pass left.
+// A `reside` pass offered with no valid shadow is the caller's error and `shadow_valid_o` is
+// there for the caller to refuse it - the arithmetic cannot invent a tile, and loading one
+// would silently overwrite an accumulator the program still owns.
+//
+// `dirty_o` is the shadow's write-back obligation: the banked tile is stale from the moment a
+// pass computes without storing (or with a tail, which suppresses the write of the rows past
+// it). It is what a `.h` read has to check before it trusts `sxrv_mx_acc`, and it is a
+// one-flop answer to a question that is otherwise a correctness bug waiting for its first
+// consumer - see reports/16 section 16.8.
+//
+// ---------------------------------------------------------------------------------------
+// Atomicity: the store is the commit point
+//
+// The accumulator tile is architectural state, so a killed pass must not leave it half updated.
+// Two rules give that, and both are in the sequencer rather than in the caller:
+//
+//   * a kill before the store discards the pass. The shadow is dropped (`shadow_valid_o` falls)
+//     and the banked tile is never written, so the tile keeps the value it had before the
+//     instruction - not the products of a half-finished k loop;
+//   * a kill *during* the store does not stop it. The store is uninterruptible for exactly the
+//     reason a store buffer's commit is: rows already written cannot be recalled, so stopping
+//     half way is the one outcome that produces a mixture of the old and the new tile. `flush_i`
+//     is ignored while `state_q == S_STORE`, the drain runs to completion, and the completion is
+//     suppressed afterwards because the entry that would have been completed is the entry the
+//     kill already removed.
+//
+// The tile therefore only ever moves old -> new atomically. A subsequent pass that wants the
+// shadow must re-acquire it (`load_i`), because the killed pass's partial shadow was dropped.
+//
+// ---------------------------------------------------------------------------------------
+// The operand handshake
+//
+// A and B arrive as two independent beats with a step tag each, and neither is required to be in
+// the same cycle as the other:
+//
+//   input  a_valid_i, a_data_i, a_tag_i   output a_ready_o
+//   input  b_valid_i, b_data_i, b_tag_i   output b_ready_o
+//
+// A beat is consumed when its `valid` and its `ready` are both high, which is AXI's rule and not
+// an accident: a source is allowed to be late, to be early, or to hold a beat for many cycles.
+// `ready` does not depend on `valid` (so a source may assert valid combinationally), it depends
+// on the step (only the tag equal to `step_o` is consumed) and on the one-deep holding register
+// per operand (`a_have_q`, `b_have_q`), which is what lets B arrive three cycles before A: the
+// earlier beat is parked and the pass re-joins them. `step_fire` - the cycle the PE array
+// actually computes and the shadow changes - is the cycle both operands are present, whoever
+// arrived first. So the array stalls rather than dropping a beat, which is the only behaviour
+// that can be connected to a memory system that backpressures.
+//
+// A tag that does not match the current step is not consumed. That is a correctness rule, not a
+// buffering shortcut: the panel for step s must not land in the multiply of step s+1, and with
+// the tag checked at the point of use the feed can be a plain FIFO ordered by step.
+//
+// Sequencing, and what it deliberately does not do. One pass in flight; a tail (`m_tail_i`,
 // `n_tail_i`) suppresses the *write* of rows and columns past it while still computing them.
 // Each limit is a decision, not an oversight: a second shadow doubles the flop cost of the
-// block, and an operand prefetch needs the VRF port arbitration that this block does not own.
+// block, and an operand prefetch belongs to whoever owns the operands.
 //
 // Dispatch. The port list is standalone - no `sxrv_pkg::disp_req_t`, no VIQ index, no tag -
-// because this file is arithmetic and the thing that dispatches to it replaces `sxrv_fu_null`,
-// which is a different change. Wiring it to `FU_MXU` is an adapter with one register: `start_i`
-// from the dispatch valid, `busy_o` into the ready path, `done_o` into the completion valid,
-// `fmt_i` and `k_i` from the decoded instruction. Keeping the arithmetic free of the queue is
-// what lets it be verified on its own.
+// because this file is arithmetic and the thing that dispatches to it is `sxrv_mxu`.
 
 `ifndef SXRV_MX_BLOCK_SV
 `define SXRV_MX_BLOCK_SV
@@ -58,12 +123,20 @@ module sxrv_mx_block #(
 ) (
     input  logic                      clk_i,
     input  logic                      rst_ni,
+    // The kill. It discards a pass that has not stored yet, and it is ignored by a store that has
+    // started - see "Atomicity" in the header.
     input  logic                      flush_i,
     // ------------------------------------------------------------------ dispatch
     input  logic                      start_i,
     input  sxrv_mx_pkg::mx_fmt_e      fmt_i,
     // Inner depth actually used, 1..8. `vmmacc`'s k field: the number of words per pass.
     input  logic [3:0]                k_i,
+    // ---------------------------------------------------------------- residency control
+    // Whether this pass moves the accumulator tile. `load_i` = the shadow is loaded from the
+    // banked tile first; `store_i` = it is written back afterwards. Both 0 is a K-block of a
+    // GEMM that keeps accumulating in the shadow.
+    input  logic                      load_i,
+    input  logic                      store_i,
     // Tails: rows >= m_tail and columns >= n_tail keep their accumulator value. Zero means
     // "all of them", because a zero-length tile is not a tile.
     input  logic [$clog2(RM+1)-1:0]   m_tail_i,
@@ -71,9 +144,18 @@ module sxrv_mx_block #(
     output logic                      busy_o,
     output logic                      done_o,
     // ------------------------------------------------------------------ operand feed
-    output logic [3:0]                step_o,      // which k-step this cycle's operands are
-    input  logic [RM-1:0][31:0]       a_i,         // A's column for this step, element (r, step)
-    input  logic [RN-1:0][31:0]       b_i,         // B's row for this step, element (step, c)
+    // A's column for one k-step. `a_tag_i` is the step it belongs to; only a tag equal to
+    // `step_o` is consumed, and `a_ready_o` is high while that beat is wanted.
+    output logic [3:0]                step_o,
+    input  logic                      a_valid_i,
+    output logic                      a_ready_o,
+    input  logic [RM-1:0][31:0]       a_data_i,
+    input  logic [3:0]                a_tag_i,
+    // B's row for the same k-step, on its own handshake, so it may arrive in any cycle.
+    input  logic                      b_valid_i,
+    output logic                      b_ready_o,
+    input  logic [RN-1:0][31:0]       b_data_i,
+    input  logic [3:0]                b_tag_i,
     // ------------------------------------------------------------------ accumulator tile port
     // Exactly `sxrv_mx_acc`'s write and read ports, so the two compose without an adapter.
     output logic                      acc_wr_en_o,
@@ -87,10 +169,16 @@ module sxrv_mx_block #(
     // A read of the tile by whoever owns it while the block is idle: this is the `.h`/`.v`
     // path (`vld.acc`). The block drives the tile port while it is busy and passes the caller
     // through when it is not, so exactly one owner exists at any time and the tile needs no
-    // arbitration.
+    // arbitration. While `dirty_o` is high that read returns a stale row.
     input  logic                      tile_rd_en_i,
     input  logic                      tile_rd_sel_i,
     input  logic [IW-1:0]    tile_rd_idx_i,
+    // ------------------------------------------------------------------ residency state
+    // The shadow holds the accumulator the next `reside` pass will keep accumulating into.
+    output logic                      shadow_valid_o,
+    // The banked tile does not match the shadow: a pass computed without storing, or a tail
+    // suppressed part of the write-back.
+    output logic                      dirty_o,
     // ------------------------------------------------------------------ observation
     // The active shadow and the pass counter. The shadow is the tile between the load and the
     // store, which is what a bench has to see to check the arithmetic without reaching in.
@@ -120,11 +208,54 @@ module sxrv_mx_block #(
   logic [TB_ROW-1:0]             m_tail_q;
   logic [TB_COL-1:0]             n_tail_q;
   sxrv_mx_pkg::mx_fmt_e          fmt_q;
+  logic                          load_q;
+  logic                          store_q;
+  // The pass was killed. Set by `flush_i` in any state, cleared when a new pass starts, and the
+  // one thing that decides whether the completion is announced: a drain that finishes after a
+  // kill still updates the tile and still must not report done.
+  logic                          killed_q;
+  logic                          shadow_valid_q;
+  logic                          dirty_q;
 
   // The active tile: every element at once, wired to the PE array.
   logic [RM-1:0][RN-1:0][31:0]   shadow_q;
   logic [RM-1:0][RN-1:0][31:0]   pe_d;
   logic                          acc_rd_en_i_next;
+
+  // ------------------------------------------------------------------ the operand join
+  // One holding register per operand, because the two beats are allowed to arrive in different
+  // cycles. A beat that is the only one present is parked here; `step_fire` needs both.
+  logic [RM-1:0][31:0]           a_q;
+  logic [RN-1:0][31:0]           b_q;
+  logic                          a_have_q;
+  logic                          b_have_q;
+  logic [RM-1:0][31:0]           a_use;
+  logic [RN-1:0][31:0]           b_use;
+  logic                          a_tag_ok;
+  logic                          b_tag_ok;
+  logic                          a_ok;
+  logic                          b_ok;
+  logic                          step_fire;
+  logic                          capture_a;
+  logic                          capture_b;
+
+  assign a_tag_ok  = (a_tag_i == step_q);
+  assign b_tag_ok  = (b_tag_i == step_q);
+  assign a_ok      = a_have_q || (a_valid_i && a_tag_ok);
+  assign b_ok      = b_have_q || (b_valid_i && b_tag_ok);
+  // Both present: the PE array computes this cycle and the shadow changes. Whoever arrived
+  // first has been holding a beat in its register since then.
+  assign step_fire = (state_q == S_STEP) && a_ok && b_ok;
+  // Ready does not depend on valid: a source may assert `valid` combinationally, and a source
+  // that is late sees `ready` already high when it arrives.
+  assign a_ready_o = (state_q == S_STEP) && !a_have_q && a_tag_ok;
+  assign b_ready_o = (state_q == S_STEP) && !b_have_q && b_tag_ok;
+  // A beat that arrived alone is parked, and only one is parked per operand (a second beat for
+  // the same step would be a source that ignored `ready`).
+  assign capture_a = (state_q == S_STEP) && a_valid_i && a_tag_ok && !a_have_q && !step_fire;
+  assign capture_b = (state_q == S_STEP) && b_valid_i && b_tag_ok && !b_have_q && !step_fire;
+  assign a_use     = a_have_q ? a_q : a_data_i;
+  assign b_use     = b_have_q ? b_q : b_data_i;
 
   // ------------------------------------------------------------------ the array
   // One FEDP per accumulator element: its own A row element, its own B column element, and its
@@ -136,8 +267,8 @@ module sxrv_mx_block #(
           .EPW(EPW)
       ) i_pe (
           .fmt_i(fmt_q),
-          .a_i  (a_i[r]),
-          .b_i  (b_i[c]),
+          .a_i  (a_use[r]),
+          .b_i  (b_use[c]),
           .c_i  (shadow_q[r][c]),
           .d_o  (pe_d[r][c])
       );
@@ -145,12 +276,15 @@ module sxrv_mx_block #(
   end
 
   // ------------------------------------------------------------------ sequencing
-  assign busy_o       = (state_q != S_IDLE);
-  assign step_o       = step_q;
+  assign busy_o        = (state_q != S_IDLE);
+  assign step_o        = step_q;
+  assign shadow_valid_o = shadow_valid_q;
+  assign dirty_o        = dirty_q;
   // One owner of the tile port at a time. While the sequencer is busy it drives the port; in
   // S_IDLE the caller does, which is the `.h`/`.v` path. The start cycle is the one overlap:
-  // the sequencer must already be requesting row 0 there, so `start_i` wins over the caller.
-  assign acc_rd_idx_o = (state_q == S_IDLE && !start_i) ? tile_rd_idx_i
+  // the sequencer must already be requesting row 0 there, so `start_i` wins over the caller -
+  // and only when this pass actually loads, because a `reside` pass must not touch the tile.
+  assign acc_rd_idx_o = (state_q == S_IDLE && !(start_i && load_i)) ? tile_rd_idx_i
                       : ((state_q == S_IDLE) ? IB_IDX'(0) : acc_rd_idx_o_pad(row_q + IB_ROW'(1)));
 
   // The tile's read is registered (see `sxrv_mx_acc`), so the load is one request ahead of its
@@ -159,7 +293,7 @@ module sxrv_mx_block #(
   // that read and captured in the same cycle would capture the previous row's data and the
   // first row would be garbage - and a matrix unit that is one row off is worse than one that
   // is slow, which is why this is a comment and not a footnote.
-  assign acc_rd_en_i_next = ((state_q == S_IDLE) && start_i) ||
+  assign acc_rd_en_i_next = ((state_q == S_IDLE) && start_i && load_i) ||
                             ((state_q == S_LOAD) && (row_q != IB_ROW'(RM - 1)));
 
   // The tile's read index is one width for both directions in `sxrv_mx_acc` (a row and a column
@@ -180,33 +314,64 @@ module sxrv_mx_block #(
     return (int'(t) > int'(RN)) ? TB_COL'(RN) : t;
   endfunction
 
+  // A store that does not write every element leaves the banked tile disagreeing with the
+  // shadow, which is what `dirty_o` means.
+  logic store_partial;
+  assign store_partial = (int'(m_tail_q) < int'(RM)) || (int'(n_tail_q) < int'(RN));
+
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      state_q       <= S_IDLE;
-      row_q         <= '0;
-      step_q        <= '0;
-      k_q           <= 4'd1;
-      m_tail_q      <= '0;
-      n_tail_q      <= '0;
-      fmt_q         <= MXF_FP8;
-      done_o        <= 1'b0;
-      perf_cycles_o <= '0;
+      state_q        <= S_IDLE;
+      row_q          <= '0;
+      step_q         <= '0;
+      k_q            <= 4'd1;
+      m_tail_q       <= '0;
+      n_tail_q       <= '0;
+      fmt_q          <= MXF_FP8;
+      load_q         <= 1'b1;
+      store_q        <= 1'b1;
+      killed_q       <= 1'b0;
+      shadow_valid_q <= 1'b0;
+      dirty_q        <= 1'b0;
+      a_q            <= '0;
+      b_q            <= '0;
+      a_have_q       <= 1'b0;
+      b_have_q       <= 1'b0;
+      done_o         <= 1'b0;
+      perf_cycles_o  <= '0;
     end else begin
       done_o <= 1'b0;
       if (flush_i) begin
-        state_q <= S_IDLE;
+        // Any pass in flight is abandoned; a store that has started is not. The distinction is
+        // the whole of "Atomicity" in the header: rows already written cannot be recalled, so
+        // the drain is allowed to finish and the completion is suppressed afterwards.
+        killed_q <= 1'b1;
+        if (state_q != S_STORE) begin
+          if (state_q != S_IDLE) shadow_valid_q <= 1'b0;
+          state_q  <= S_IDLE;
+          a_have_q <= 1'b0;
+          b_have_q <= 1'b0;
+        end
       end else begin
         if (state_q != S_IDLE) perf_cycles_o <= perf_cycles_o + 32'd1;
         case (state_q)
           S_IDLE: begin
-            row_q  <= '0;
-            step_q <= '0;
+            row_q    <= '0;
+            step_q   <= '0;
+            a_have_q <= 1'b0;
+            b_have_q <= 1'b0;
             if (start_i) begin
               fmt_q    <= fmt_i;
               k_q      <= (k_i == 4'd0) ? 4'd1 : ((k_i > 4'd8) ? 4'd8 : k_i);
               m_tail_q <= clamp_row(m_tail_i);
               n_tail_q <= clamp_col(n_tail_i);
-              state_q  <= S_LOAD;
+              load_q   <= load_i;
+              store_q  <= store_i;
+              killed_q <= 1'b0;
+              // All four modes compute at least one k-step; whether the tile moves is what
+              // `load_i`/`store_i` decide, and a pure spill with no arithmetic is not one of
+              // them (it would be a fifth mode, and nothing needs it yet).
+              state_q <= load_i ? S_LOAD : S_STEP;
             end
           end
           S_LOAD: begin
@@ -214,36 +379,63 @@ module sxrv_mx_block #(
             for (int unsigned c = 0; c < RN; c++)
               shadow_q[row_q][c] <= acc_row_i[c];
             if (row_q == IB_ROW'(RM - 1)) begin
-              row_q   <= '0;
-              state_q <= S_STEP;
+              row_q          <= '0;
+              shadow_valid_q <= 1'b1;
+              dirty_q        <= 1'b0;
+              state_q        <= S_STEP;
             end else begin
               row_q <= row_q + IB_ROW'(1);
             end
           end
           S_STEP: begin
-            // One k-step per cycle: RM x RN fused dot products, all elements at once. An
-            // element past the tail keeps the value the load put in it - "tail undisturbed" for
-            // a tile with no mask register of its own, and the reason a column tail needs no
-            // separate write path: an element that was not updated stores back unchanged.
-            for (int unsigned r = 0; r < RM; r++)
-              for (int unsigned c = 0; c < RN; c++)
-                if (r < m_tail_q && c < n_tail_q) shadow_q[r][c] <= pe_d[r][c];
-            if (step_q + 4'd1 >= k_q) begin
-              step_q  <= '0;
-              row_q   <= '0;
-              state_q <= S_STORE;
+            // One k-step per fired beat pair: RM x RN fused dot products, all elements at once.
+            // An element past the tail keeps the value the load put in it - "tail undisturbed"
+            // for a tile with no mask register of its own, and the reason a column tail needs
+            // no separate write path: an element that was not updated stores back unchanged.
+            if (step_fire) begin
+              for (int unsigned r = 0; r < RM; r++)
+                for (int unsigned c = 0; c < RN; c++)
+                  if (r < m_tail_q && c < n_tail_q) shadow_q[r][c] <= pe_d[r][c];
+              a_have_q <= 1'b0;
+              b_have_q <= 1'b0;
+              if (step_q + 4'd1 >= k_q) begin
+                step_q <= '0;
+                row_q  <= '0;
+                if (store_q) begin
+                  state_q <= S_STORE;
+                end else begin
+                  // Kept resident: the banked tile is now stale by exactly this pass, and the
+                  // shadow is what the next K-block accumulates into.
+                  shadow_valid_q <= 1'b1;
+                  dirty_q        <= 1'b1;
+                  state_q        <= S_IDLE;
+                  done_o         <= !killed_q;
+                end
+              end else begin
+                step_q <= step_q + 4'd1;
+              end
             end else begin
-              step_q <= step_q + 4'd1;
+              if (capture_a) begin
+                a_q      <= a_data_i;
+                a_have_q <= 1'b1;
+              end
+              if (capture_b) begin
+                b_q      <= b_data_i;
+                b_have_q <= 1'b1;
+              end
             end
           end
           S_STORE: begin
             // Columns past the tail keep what the load put there; rows past it are not written
             // at all, which is what "tail undisturbed" has to mean for a tile with no mask
-            // register of its own.
+            // register of its own. Uninterruptible: see `flush_i` above.
             if (row_q == IB_ROW'(RM - 1)) begin
               row_q   <= '0;
               state_q <= S_IDLE;
-              done_o  <= 1'b1;
+              done_o  <= !killed_q;
+              // A partial write-back leaves the banked tile disagreeing with the shadow, so the
+              // shadow stays authoritative and is not dropped.
+              dirty_q <= store_partial;
             end else begin
               row_q <= row_q + IB_ROW'(1);
             end
@@ -255,9 +447,10 @@ module sxrv_mx_block #(
   end
 
   // Port strobes are a function of the state, so that the tile sees exactly the access pattern
-  // the sequencer describes: reads while loading, writes while storing.
-  assign acc_rd_en_o   = (state_q == S_IDLE) ? (start_i | tile_rd_en_i) : acc_rd_en_i_next;
-  assign acc_rd_sel_o  = (state_q == S_IDLE && !start_i) ? tile_rd_sel_i : 1'b0;
+  // the sequencer describes: reads while loading, writes while storing. The write strobe is not
+  // gated by `flush_i` - a store that has started must finish (header, "Atomicity").
+  assign acc_rd_en_o   = (state_q == S_IDLE) ? ((start_i && load_i) | tile_rd_en_i) : acc_rd_en_i_next;
+  assign acc_rd_sel_o  = (state_q == S_IDLE && !(start_i && load_i)) ? tile_rd_sel_i : 1'b0;
   assign acc_wr_en_o   = (state_q == S_STORE) && ({1'b0, row_q} < m_tail_q);
   assign acc_wr_row_o  = row_q;
   assign acc_wr_data_o = shadow_q[row_q];

@@ -23,12 +23,35 @@
 // own documentation says fp32 appears as an accumulator and never as an input. The output is
 // binary32 in every mode.
 //
-// FTZ. Denormal inputs are flushed to zero and a denormal result is flushed to zero. That is
-// not a corner cut for OCP MX: MXFP8/MXFP4 have no infinities and no denormals at all, and
-// binary32 output is the only place one could appear. Inputs are also assumed finite and in
-// range: an all-ones exponent is decoded as a normal number in the narrow formats, and the
-// output side saturates instead of producing an infinity. Both choices are restated in the
-// numerator of `verif/tb_sxrv_mx_pe.sv` rather than left to be discovered.
+// ---------------------------------------------------------------------------------------
+// Numerical semantics, stated rather than implied
+//
+// These are *unscaled element encodings*. There is no OCP MX block scale anywhere in this
+// datapath - no E8M0 exponent shared by 32 elements, no scale port on the operand interface,
+// nothing in `mx_elem_t` - so a 32-bit word is 1 x tf32, 2 x bf16, 2 x fp16, 4 x E4M3 or
+// 4 x int8 elements and nothing more. "MXFP8" is a *block format* (payload plus scale); what is
+// implemented here is the E4M3 element encoding that MXFP8 uses, without the block. The same
+// distinction is why MXFP4 is not implemented at all: E2M1 needs eight elements per word and a
+// different unpack, so it is a second format with its own rung on the ladder, not a flag.
+//
+// FTZ. An input with a zero exponent is flushed to zero, and so is a result that would be
+// subnormal. This is a deviation from IEEE 754 and from OCP MX, which encodes subnormals in
+// E4M3 (2^-6 x m/8) and in E2M1 (2^-1 x m/2) and relies on them at the bottom of its grid. It
+// is a deliberate microarchitecture choice - a subnormal path costs a shifter and a second
+// rounding case in every FEDP - but it is a choice, and a kernel that relies on the small end
+// of the MX grid will see it as a cliff at 2^-6 rather than as gradual underflow.
+//
+// NaN and infinity. There is no infinity: an all-ones exponent decodes as a normal number and
+// the output saturates instead of overflowing (binary32 is the only place an infinity could
+// appear). There is also no NaN *detection*: OCP's E4M3 reserves S.1111.111 for NaN, and here
+// that pattern decodes as a normal number with the maximum exponent, so a NaN that reaches the
+// array poisons the accumulator with a finite but wrong value rather than propagating. Software
+// must not feed one. Closing that is a `nan` bit in `mx_elem_t`, an OR across the array's terms
+// and a sticky NV flag through `done_t.flags` - a real change to the flag path, not a comment,
+// and it is listed as open in reports/16 section 16.8 rather than claimed here.
+//
+// Both choices are restated in the numerator of `verif/tb_sxrv_mx_pe.sv` rather than left to be
+// discovered.
 //
 // Significands. `mx_unpack` returns every format's significand left-aligned to MX_SIG_W, so a
 // product is always 22 bits with its binary point after bit 20 and one constant shift puts it
@@ -50,7 +73,7 @@ package sxrv_mx_pkg;
     MXF_TF32 = 3'd0,  //  1 per word, 1.8.10, low 13 bits ignored (tf32)
     MXF_BF16 = 3'd1,  //  2 per word, 1.8.7   (bfloat16, fpnew's FP16ALT)
     MXF_FP16 = 3'd2,  //  2 per word, 1.5.10  (binary16)
-    MXF_FP8  = 3'd3,  //  4 per word, 1.4.3   (E4M3, the MXFP8 element)
+    MXF_FP8  = 3'd3,  //  4 per word, 1.4.3   (the E4M3 element, unscaled: no MX block scale)
     MXF_INT8 = 3'd4   //  4 per word, signed two's complement
   } mx_fmt_e;
 

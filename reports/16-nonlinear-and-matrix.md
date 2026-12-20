@@ -489,17 +489,17 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 
 | file | lines | what it is |
 | --- | --- | --- |
-| `rtl/sxrv/sxrv_mx_pkg.sv` | 206 | the five input formats, the alignment window's arithmetic, and the result encoder |
+| `rtl/sxrv/sxrv_mx_pkg.sv` | 229 | the five input formats, the alignment window's arithmetic, and the result encoder |
 | `rtl/sxrv/sxrv_mx_pe.sv` | 209 | one FEDP: `C + Σ a·b` over a word, `KW` words deep, **one rounding** |
 | `rtl/sxrv/sxrv_mx_acc.sv` | 115 | one accumulator tile: `bank = r ^ c`, `index = r`, any row or column in one cycle |
-| `rtl/sxrv/sxrv_mx_block.sv` | 268 | the block: PE array, active shadow, load / k-step / store sequencer, tails |
-| `rtl/sxrv/sxrv_mxu.sv` | 379 | the function unit: `vmmacc.k32` decoded, the block behind it, the panel store, the completion |
+| `rtl/sxrv/sxrv_mx_block.sv` | 461 | the block: PE array, active shadow, load / k-step / store sequencer, tails |
+| `rtl/sxrv/sxrv_mxu.sv` | 465 | the function unit: `vmmacc.k32` decoded, the block behind it, the panel store, the completion |
 | `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
 | `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
-| `verif/tb_sxrv_mx_block.sv` | 282 | the pass, the accumulation, the tails, 72 checks |
-| `verif/tb_sxrv_mxu.sv` | 422 | the FU contract, the decode and its faults, `vl = 0`, the kill, 220 checks |
+| `verif/tb_sxrv_mx_block.sv` | 426 | the pass, the accumulation, the tails, backpressure, residency, 140 checks |
+| `verif/tb_sxrv_mxu.sv` | 512 | the FU contract, the decode and its faults, `vl = 0`, the kill, residency, 345 checks |
 
-`make sim-mx` runs all four: **503 checks, 0 errors**. `make lint` adds the five modules and a
+`make sim-mx` runs all four: **696 checks, 0 errors**. `make lint` adds the five modules and a
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — and is
 deliberately **outside** `make check` for the same reason `sim-fpu` is. `make drivers` sees 30
@@ -514,21 +514,31 @@ What the benches actually establish, in the terms §16.2.7 asked for:
   window's floor and vanish below it. Both are bit-exact comparisons, not tolerance checks;
 * the tile's **full row and full column are one cycle each and touch N distinct banks**, checked
   through a bank readout port rather than inferred from the data;
-* the pass is **`RM + k + RM` cycles** and accumulates in place, and a tail leaves the elements
-  past it exactly as the load found them;
+* a one-shot pass is **`RM + k + RM` cycles** and accumulates in place, a resident one is `k`,
+  and a tail leaves the elements past it exactly as the load found them;
 * the **function unit** answers a `disp_req_t` with exactly one completion, echoing `idx` and
-  `xid`, raising `cause = 2` with the instruction word in `tval` for the five encodings that are
-  not operations (`k = 0`, `k > 8`, `vm = 0`, a reserved `fmt`, `tile != 0`), treating `vl = 0`
-  as a legal no-op that touches nothing, and abandoning a killed pass whole — the tile keeps its
-  value because the block discards its shadow instead of storing it.
+  `xid`, raising `cause = 2` with the instruction word in `tval` for the six encodings that are
+  not operations (`k = 0`, `k > 8`, `vm = 0`, a reserved `fmt`, a `tile` field past 3, and a
+  `reside` pass with no resident tile), treating `vl = 0` as a legal no-op that touches nothing,
+  and abandoning a killed pass whole — the tile keeps its value because the block discards its
+  shadow instead of storing it, and a kill that lands *during* the store lets the store finish so
+  the tile moves old → new atomically rather than half way;
+* the **operand handshake** stalls instead of dropping a beat: A and B are separate valid/ready
+  pairs with a step tag each, a beat that arrives alone is parked, the k cursor does not move
+  until both are present, and a tag that is not the current step is never consumed;
+* the **resident accumulator** is measured, not assumed: `N + k` busy cycles for an acquire, `k`
+  for a K-block that neither loads nor stores, and the banked tile provably untouched across
+  three resident passes until the drain writes it (§16.8.1).
 
-Three limitations, stated where they matter rather than discovered later: one pass in flight (no
-second shadow, no operand prefetch), one operand word per element per cycle (so the FEDP's `KW`
-deep configuration is not used by the block), and a tail that is *not computed* rather than
-computed-and-masked. And the number that decides the next change: at 32 × 32 with one word per
-cycle, a `k = 8` FP8 pass is 72 cycles for 32 768 products — 455 products per cycle against the
-4 096 the array can do — so the next increment is **tile residency across k-steps**, not a wider
-array. That is the same conclusion §16.3.5 reaches from the other end.
+What used to be the headline limitation — a `vmmacc` that had to load and store its own tile, 72
+cycles for 8 cycles of arithmetic — is now a schedule choice: `tile` selects load/store, so a GEMM
+pays the two tile halves once and runs every K-block in `k` cycles (§16.7.5, §16.8.1). What is
+left, stated where it matters rather than discovered later: one pass in flight (no second shadow,
+no cross-instruction overlap), one operand word per element per cycle (so the FEDP's `KW` deep
+configuration is not used by the block), a tail that is *not computed* rather than
+computed-and-masked, no quadrant gating (an M = 1 pass still switches all 1 024 PEs), and the
+scale/FP4 gaps §16.8.5 lists. The next increment is the feed (§16.8.8), because the array is now
+fed by a placeholder store and the handshake that replaced it is already the one the feed drives.
 
 What is *not* wired, and why it is the next change rather than an omission. `sxrv_backend`
 instantiates the unit on the `FU_MXU` port, so the port, the router and the completion channel are
@@ -652,64 +662,245 @@ in plain row-major order; the XOR is invisible to it. The XOR only starts to mat
 move in one cycle (bank `r ^ c` and `r' ^ c` alias when `r ^ r'` is even), so the constraint on
 the DMA is "one tile row per beat", not "apply this permutation".
 
-### 16.7.5 The next two increments, and their interfaces
+### 16.7.5 The two increments, and what they became
 
-**Resident tiles (`vmmacc` with a keep flag).** The `tile` field, `inst[11:7]`, is currently
-decoded as "must be 0". Four of its values are free and one of them is the whole of §16.7.1:
+Both of the increments this section originally proposed are now in the RTL, and one of them is
+worth recording exactly as built rather than as sketched, because the encoding changed:
 
-| `tile` | meaning |
-| --- | --- |
-| 0 | load, compute, store — what `sxrv_mx_block` does today |
-| 1 | **keep**: load (if the shadow is not already valid), compute, do not store |
-| 2 | **resume**: do not load, compute, store |
-| 3 | **flush**: store the shadow, no arithmetic |
+| `inst[11:7]` | mode | what it does | cost at N = 32, k = 8 |
+| --- | --- | --- | --- |
+| bit 0 = 1 | **load** | the shadow is loaded from the banked tile first | +RM |
+| bit 1 = 1 | **store** | the shadow is written back afterwards | +RM |
+| 3 | one-shot | both: what a lone `vmmacc` has to do | 72 cycles |
+| 1 | acquire | load, compute, keep — the first K-block of a GEMM | 40 cycles |
+| 0 | reside | compute only — a middle K-block | **8 cycles** |
+| 2 | drain | compute, then store — the last K-block | 40 cycles |
 
-With `tile = 1` for every k-block of a GEMM but the last and `tile = 2` on the last, a pass is
-`k` cycles of arithmetic and nothing else: 4 096 products/cycle at 32 × 32 FP8, and the tile
-moves once per GEMM instead of once per instruction. The block needs one register (a `valid` bit
-on the shadow) and one change to its sequencer (skip S_LOAD / S_STORE); the unit needs nothing
-new, because the field is already in the instruction and already reaches it. This is the
-increment to build before the feed, exactly because it is cheaper and bigger.
+A GEMM of N K-blocks costs `RM + N*k + RM` instead of `N*(RM + k + RM)`; at k = 8 the array is
+~90% busy instead of 11%, and the products per cycle go from 455 to the 4 096 the array can
+already do. Two bits of an existing immediate, one `valid` bit on the shadow, one `dirty` bit for
+the write-back obligation — and the schedule's arithmetic is §16.8.1, measured.
 
-**The panel feed (`sxrv_mx_feed`).** The port the streaming module has to drive is the one
-`sxrv_mxu` already exposes:
+The operand port became a handshake rather than a beat, which is the other half of what this
+section asked for: `sxrv_mx_block` now takes A and B as two independent `valid`/`ready` pairs with
+a step tag each, so a source may be late, early, or hold a beat for many cycles, and the array
+stalls (k cursor frozen, tile held) instead of dropping it. The panel store inside `sxrv_mxu`
+answers that handshake with always-valid beats, which is what keeps an unconnected feed from
+turning a legal `vmmacc` into a hang; the module that replaces it — `sxrv_mx_feed`, §16.8.4 — drives
+the same interface from an operand SRAM.
+
+
+## 16.8 The streaming memory architecture
+
+Section 16.7 priced the array's operands and concluded that its binding constraint is its own tile
+traffic. This section is the other half of that answer — where the operands and the results come
+from — and it is also where the review's numbers are recorded, because they are bigger than one
+module and they decide several things that are not RTL yet.
+
+### 16.8.1 What residency is worth, measured
+
+`vmmacc`'s `tile` field is now a residency mode, and the two matrix benches measure it rather than
+argue about it. At the bench shape (N = 4, k = 3) the pass counter reports exactly `N + k` for an
+acquire and `k` for a resident K-block; projected at the die's 32 × 32 with k = 8:
+
+| schedule | cycles per K-block | tile traffic | products/cycle (FP8) |
+| --- | --- | --- | --- |
+| one-shot (`tile = 3`), k = 8 | 72 | 8 KiB per instruction | 455 |
+| acquire + 6 × reside + drain, k = 8 | (40 + 6×8 + 40)/8 = **16** | 8 KiB per GEMM | 2 048 |
+| the same over 64 K-blocks (K = 512) | (40 + 62×8 + 40)/64 = 9.0 | 8 KiB per GEMM | 3 641 |
+| the asymptote | k = 8 | 8 KiB per GEMM | 4 096 |
+
+The 9× is the asymptote, not the first GEMM: the two tile halves are a fixed `2 × RM` cost, so a
+GEMM of N K-blocks lands at `N·k / (2·RM + N·k)` of the peak — 50% at N = 8, 80% at N = 32, 89%
+at N = 64. That is the honest statement of the review's 9×, and it also says where the next
+multiplier is: not more K-blocks, but the 4 KiB C block living in the shadow across *outer*
+product iterations, which is what the 64 × 64 macroblock (§16.8.8) buys. And it cost two bits of
+an immediate, one `valid` bit on the shadow and one `dirty` bit. It also makes the array's feed duty cycle 100% instead of 11%, which
+is what turns the operand port from a burst into a sustained 256 B/cycle — the number the rest of
+this section has to serve.
+
+### 16.8.2 Three bandwidth domains, not one
+
+The review's §4 distinction is the design rule, and it is worth stating as a rule because the
+alternative — one number for "memory bandwidth" — is how tensor units end up with a 2 048-bit
+global NoC:
+
+| domain | target per tile | access model | who owns it |
+| --- | --- | --- | --- |
+| DRAM / NoC | 64–128 GB/s | burst DMA, long AXI4 bursts | the 2D DMA |
+| SPM / operand SRAM | 200–410 GB/s | banked streaming, one row per cycle | the feed |
+| PE operand edge | 409.6 GB/s (2 048 bit/cycle at 1.6 GHz) | A/B broadcast every cycle of the k loop | the array |
+| accumulator feedback | PE-local | register feedback, no fabric at all | the shadow |
+
+The middle two rows are the ones this project can get wrong. 2 048 bit/cycle at the *derated*
+1 408 MHz of `sxrv_config.svh` is 360 GB/s, not 409.6 — the review's figure is at its 1.6 GHz
+target, and the difference is exactly the 12% the clock derating takes. Both numbers are right;
+the RTL's budget is the smaller one. And the accumulator row is why §16.7.2's argument matters:
+C never crosses the PE edge.
+
+### 16.8.3 Operand buffers, and why the SPM is not one
+
+The review proposes a 2 × (2 × 16) KiB ping-pong pair of operand buffers, 8 banks of 128 bits,
+1 024-bit read, 128 B/cycle each, filled by the DMA and read by the array. Two of those are
+256 B/cycle, which is exactly the array's demand — and that is the point of them being separate
+from the 1 MiB per-tile SPM (§7.1/§7.2 of the review): capacity and port rate are different
+resources, and one SRAM asked for both gets neither.
+
+The earlier 16-bank × 256-bit × 800 MHz SPM figure is worth correcting here, because it is
+seductive: 16 × 32 B × 800 MHz = 409.6 GB/s, *exactly* the array's operand feed. A SPM built to
+that spec and wired straight to the array has nothing left for the DMA's refill, the RVV's loads
+or a bank conflict, and the first two are not optional. The review's profile table is the answer:
+
+| profile | SPM | operand buffers |
+| --- | --- | --- |
+| minimal | 256 KiB, 8–16 banks | 2 × 16 KiB |
+| balanced | 1 MiB, 16–32 banks | 2 × 32 KiB |
+| tensor-heavy | 1–2 MiB, 32 banks | 2 × 64 KiB |
+
+Capacity buys macro-tile reuse; the buffers buy a deterministic 256 B/cycle. Blocking at FP8 with
+a K-panel of 256 words, from the review's table: 32 × 32 needs 20 KiB (8 A + 8 B + 4 C), 64 × 64
+48 KiB, 128 × 128 128 KiB, 256 × 256 384 KiB — doubling A and B for double buffering takes the
+last one to ~512 KiB, which is why 1 MiB per tile is the interesting size and 256 KiB is the floor.
+
+### 16.8.4 Panel packing, the DMA, and the feed's port
+
+The access model is the review's §8 and it is the one decision in this section that changes an ISA
+contract rather than a buffer: **A must be K-major**. `A[:, k]` is a stride-`K` gather in
+row-major storage, and this project has measured what that costs (report 15's gather experiment:
+narrow transactions, over-fetch, outstanding-credit exhaustion). The 2D DMA already in the
+instruction map (`dma.2d`, `OP_DMA2D`) can transpose while it packs, so the operands arrive as
+
+```
+A_panel[k_word][m]   32 × 4 B = 128 B   contiguous
+B_panel[k_word][n]   32 × 4 B = 128 B   contiguous
+```
+
+and each is a naturally aligned 128 B burst — one operand-SRAM row, one AXI beat window. The MXU
+then understands no stride, no page boundary and no cache line: it consumes tagged beats. This is
+the same trade every tensor core makes (`ldmatrix.trans` exists for it), paid once per GEMM rather
+than per panel.
+
+The descriptor the DMA needs is the review's, and it is deliberately small enough to fit the
+existing `dma.2d` decode:
+
+```c
+struct mx_dma_desc {
+    uint64_t src, dst;
+    uint32_t rows, cols;
+    int32_t  src_stride, dst_stride;
+    uint16_t element_format, flags;
+    uint32_t completion_tag;
+};
+```
+
+with transpose, pack, zero_pad, scale_copy and multicast added as `flags` bits later. Address
+translation, 4 KiB splitting, PMP/PMA and fault handling are the HBLSU/HOLSU infrastructure, but
+the *execution* state machine is not: a DMA needs its own operation context and outstanding
+credits, and report 15's `dma.2d` section says the same thing from the other end.
+
+The module that will drive the array's handshake is `sxrv_mx_feed`, and because the block's port
+changed this turn (§16.7.5) its shape did too:
 
 ```systemverilog
 module sxrv_mx_feed #(N = 32, KMAX = 8) (
-    // the unit's side: one beat per k-step, A's column and B's row together
-    output logic                op_wr_en_o,
-    output logic [2:0]          op_wr_step_o,
-    output logic [N-1:0][31:0]  op_wr_a_o,
-    output logic [N-1:0][31:0]  op_wr_b_o,
-    // the scratchpad's side: one bank row per operand per cycle, tagged by step
-    output logic                spm_req_o,
-    input  logic                spm_gnt_i,
-    output logic [1:0]          spm_sel_o,      // 0 = A's panel, 1 = B's
-    output logic [2:0]          spm_step_o,
-    input  logic                spm_valid_i,
-    input  logic [N-1:0][31:0]  spm_data_i,
-    // the schedule's side: how deep the pass is, and whether it may start
-    input  logic                pass_start_i,
-    input  logic [3:0]          k_i,
+    // the array's side: one beat per operand per k-step, tagged, independently stalled
+    output logic                a_valid_o;
+    input  logic                a_ready_i;
+    output logic [N-1:0][31:0]  a_data_o;
+    output logic [3:0]          a_tag_o;
+    output logic                b_valid_o;
+    input  logic                b_ready_i;
+    output logic [N-1:0][31:0]  b_data_o;
+    output logic [3:0]          b_tag_o;
+    // the operand SRAM's side: one row per cycle, one operand at a time
+    output logic                spm_req_o;
+    input  logic                spm_gnt_i;
+    output logic                spm_sel_o;      // 0 = A's panel, 1 = B's
+    output logic [2:0]          spm_row_o;      // which K-word
+    input  logic                spm_valid_i;
+    input  logic [N-1:0][31:0]  spm_data_i;
+    // the schedule's side
+    input  logic                pass_start_i;
+    input  logic [3:0]          k_i;
     output logic                pass_ready_o
 );
 ```
 
-Two details of that sketch are decisions. First, the feed owns the *step tag*, because the panel
-store is indexed by step and the block walks steps in order — so the feed can fill panels 0..k-1
-before the pass starts (`pass_ready_o`) and the array never stalls. Second, if the scratchpad can
-only deliver **one** row per cycle, the unit's single wide beat has to split into two independent
-panel write ports (`op_wr_a_en/step/data` and `op_wr_b_en/step/data`); the panel store does not
-care, and the change is two port declarations on each side. That is the same reason the port was
-made a beat and not a handshake in the first place (§16.6): the rate is a schedule property, and
-the module that owns the schedule should own the buffer.
+Two details are decisions rather than shapes. **A and B have independent FIFOs** (the review's
+§2.2, and the reason the block's handshake is two pairs): two memory responses must never be
+required to arrive in the same cycle, and the tag is what lets a beat for step *s* wait while the
+other operand catches up. **The feed owns the step tag**, because the array's `step_o` is a
+request and the tag is the answer.
 
-**What is deliberately not proposed here:** a second shadow, an operand prefetch pipeline, or a
-per-pass DMA. Each is a real option and each costs more than the resident-tile change, which
-recovers 89% of the idle cycles for a dirty bit and two instruction bits. The order of work in
-§16.4 stands; this section only fixes *which* increment comes first and what its port looks like.
+### 16.8.5 Scale streaming, and what the numerics are not
 
-## 16.8 Sources
+Real MX splits a block into payload and a shared 8-bit exponent: 32 B of payload plus 1 B of
+scale for MXFP8, 16 + 1 for MXFP4 — 3.1% and 6.3% overhead, and neither 33 B nor 17 B is a
+sensible physical read granule. The review's answer is a sidecar scale SRAM: one scale covers
+eight k-word cycles at FP8 (four at FP4), so it is fetched once and latched per block, and the
+extra average bandwidth is 12.8 GB/s (MXFP8) or 25.6 GB/s (MXFP4) per MXU at full rate.
+
+None of that exists yet, and §16.6's format list does not pretend otherwise: the RTL implements
+**unscaled element encodings** — 1 × tf32, 2 × bf16, 2 × fp16, 4 × E4M3, 4 × int8 per word — with
+no scale port, no E8M0, no FP4 rung (E2M1 needs eight elements per word and a different unpack).
+Three numerical statements are now written down in `sxrv_mx_pkg.sv` where a kernel author will
+find them, because the previous comments claimed more than the hardware does:
+
+* **subnormals are flushed** on input and output. OCP MX encodes them in both E4M3 (2⁻⁶ · m/8) and
+  E2M1 (2⁻¹ · m/2) and relies on them at the bottom of its grid, so this is a visible cliff, not a
+  corner case;
+* **NaN is not detected**. OCP's E4M3 reserves S.1111.111 for it, and here that pattern decodes as
+  a normal number with the maximum exponent — a NaN poisons the accumulator with a finite wrong
+  value. Closing it is a `nan` bit in `mx_elem_t`, an OR across the array's terms and a sticky NV
+  through `done_t.flags`: a real change to the flag path, listed as open rather than claimed;
+* therefore the vocabulary is "E4M3 element, unscaled, FTZ", not "MXFP8-compliant". FTZ and
+  saturating output are legitimate microarchitecture choices; calling them OCP MX is not.
+
+### 16.8.6 Prefill and decode are different machines
+
+The review's §10 numbers are the argument: with M = 1 a 32 × 32 array has one productive row,
+3.125% utilization, and FP8 GEMV at batch 1 is ~2 FLOP/B, so 96 GB/s of DRAM buys ~192 GFLOPS.
+Decode therefore must not be the reason the array grows, and it is not: prefill and GEMM are the
+32 × 32 array's workload, batch-1 decode stays on the RVV datapath (or a packed dot-product
+mode), and the crossover is arithmetic intensity rather than marketing. The one hardware change
+this implies is **quadrant gating** — 8 × 8 or 16 × 16 physical quadrants with independent clock
+enable — because the current tail suppresses writes and nothing else, so the unused PEs still
+switch. That is a small, local change to `sxrv_mx_block`'s PE generate loop and a real one for
+energy on decode-shaped traffic.
+
+Workload → dataflow, from the review: GEMM output-stationary, prefill via macro-tile blocking,
+decode weight-streaming, GEMV partitioned/vector, attention QK Q-stationary and PV fused tiled,
+MoE descriptor DMA with prefetch.
+
+### 16.8.7 AXI clients, and one thing the array is not
+
+| master | interface | targets |
+| --- | --- | --- |
+| CVA6 | 64-bit AXI4 | LLC / DRAM |
+| HBLSU | 512-bit AXI4 | SPM / DRAM |
+| HOLSU | 128/256-bit AXI4 | SPM / DRAM |
+| tensor DMA | 512/1024-bit AXI4 | SPM / DRAM / remote |
+| MXU A stream | 1 024-bit native | A operand SRAM |
+| MXU B stream | 1 024-bit native | B operand SRAM |
+| MXU C drain | 1 024-bit native | accumulator / epilogue |
+
+**The MXU is not an AXI master.** Only its DMA is, and that is what keeps the AXI4 crossbar and
+FlooNoC of the memory work unchanged: the operand traffic never reaches the global fabric, so the
+NoC does not grow to 2 048 bits to serve it. The array's three native ports terminate on SRAM.
+
+### 16.8.8 The order of work this implies
+
+1. **`sxrv_mx_feed`** — the handshake exists and is checked; the feed is one buffer, two FIFOs and
+   a row request per operand, and it is what turns the panel store's placeholder into streaming.
+2. **Quadrant gating** — small, local, and the only energy answer for decode-shaped traffic.
+3. **Scale sidecar** — the format work's precondition: no MX rung means anything without it.
+4. **The 64 × 64 macroblock** — four tiles reusing the same A/B panels *sequentially*, with
+   residency per C tile; the review's warning is the design rule here, that A/B reuse must never
+   be paid for by swapping C between four 4 KiB contexts every k-step.
+5. **The FP4 rung** — an 8-element word, a 4-bit unpack with its own subnormals, and the doubled
+   product rate; last, because it changes the array's element width rather than its schedule.
+
+## 16.9 Sources
 
 | what | where | how read |
 | --- | --- | --- |

@@ -4,7 +4,7 @@
 // The matrix block, checked against a matmul computed in the bench.
 //
 // What this covers that the FEDP bench cannot. `tb_sxrv_mx_pe` proves one dot product; this
-// proves the four things the block adds around it:
+// proves the six things the block adds around it:
 //
 //   * the *order* of the pass - load the tile, run k steps, store the tile - which is where an
 //     off-by-one lives (the tile read is registered, so the load requests one row ahead);
@@ -13,7 +13,13 @@
 //   * that a second pass accumulates into what the first left, so `C += A . B` is a read-modify
 //     -write of the tile and not an overwrite;
 //   * that a tail suppresses the write of the rows and columns past it while still computing
-//     them, which is what "tail undisturbed" means without a mask register.
+//     them, which is what "tail undisturbed" means without a mask register;
+//   * that the operand handshake stalls rather than dropping a beat: A and B arrive on
+//     independent valid/ready pairs, one of them can be late by any number of cycles, and the k
+//     cursor does not move until both are present;
+//   * that a resident accumulator does not move: an acquire (load, no store) plus two K-blocks
+//     that neither load nor store leave the banked tile exactly as it was, and only the drain
+//     writes it - which is the 9x that reports/16 section 16.8 is about.
 //
 // The golden model is a plonking integer matmul in the bench: the integer format is exact, so
 // any mismatch is the block's and not the model's. The floating-point formats are checked
@@ -47,6 +53,13 @@ module tb_sxrv_mx_block;
   logic [3:0]         step;
   logic [RM-1:0][31:0] a_words;
   logic [RN-1:0][31:0] b_words;
+  // The operand handshake, one pair per operand, and the residency control.
+  logic               a_valid, b_valid;
+  logic               a_en, b_en;          // the bench's own stall lever
+  logic               a_ready, b_ready;
+  logic [3:0]         a_tag, b_tag;
+  logic               load, store;
+  logic               shadow_valid, dirty;
   // accumulator tile ports
   logic               acc_wr_en;
   logic [1:0]         acc_wr_row;
@@ -77,9 +90,17 @@ module tb_sxrv_mx_block;
       .n_tail_i     (n_tail),
       .busy_o       (busy),
       .done_o       (done),
+      .load_i       (load),
+      .store_i      (store),
       .step_o       (step),
-      .a_i          (a_words),
-      .b_i          (b_words),
+      .a_valid_i    (a_valid),
+      .a_ready_o    (a_ready),
+      .a_data_i     (a_words),
+      .a_tag_i      (a_tag),
+      .b_valid_i    (b_valid),
+      .b_ready_o    (b_ready),
+      .b_data_i     (b_words),
+      .b_tag_i      (b_tag),
       .acc_wr_en_o  (acc_wr_en),
       .acc_wr_row_o (acc_wr_row),
       .acc_wr_data_o(acc_wr_data),
@@ -91,6 +112,8 @@ module tb_sxrv_mx_block;
       .tile_rd_en_i (tile_rd_en),
       .tile_rd_sel_i(tile_rd_sel),
       .tile_rd_idx_i(tile_rd_idx),
+      .shadow_valid_o(shadow_valid),
+      .dirty_o      (dirty),
       .tile_o       (tile),
       .perf_cycles_o(perf_cycles)
   );
@@ -117,6 +140,16 @@ module tb_sxrv_mx_block;
   int unsigned checks;
   int unsigned errors;
 
+  task automatic check_bit(input string what, input logic got, input logic want);
+    checks = checks + 1;
+    if (got === want) begin
+      $display("PASS %s", what);
+    end else begin
+      errors = errors + 1;
+      $display("FAIL %s: got %b want %b", what, got, want);
+    end
+  endtask
+
   task automatic check_int(input string what, input int got, input int want);
     checks = checks + 1;
     if (got === want) begin
@@ -134,6 +167,8 @@ module tb_sxrv_mx_block;
   int signed a_mat [RM][KM];
   int signed b_mat [KM][RN];
   int signed c_mat [RM][RN];
+  int signed c_prev [RM][RN];
+  int signed got    [RM][RN];
 
   function automatic logic [31:0] pack4(input int signed v0, input int signed v1,
                                         input int signed v2, input int signed v3);
@@ -149,6 +184,13 @@ module tb_sxrv_mx_block;
       b_words[c] = pack4(b_mat[step[1:0]][c], 0, 0, 0);
   end
 
+  // The beats are offered with the step the block is on (`step_o`), which is the contract a feed
+  // has to meet; `a_en`/`b_en` let the bench withhold one of them and watch the k cursor wait.
+  assign a_valid = a_en;
+  assign b_valid = b_en;
+  assign a_tag   = step;
+  assign b_tag   = step;
+
   // A free-running clock, so that everything below can wait on an edge instead of driving
   // one: a bench that drives its own clock and also waits on edges deadlocks the moment the two
   // disagree, and the simulator reports it as the event queue emptying, not as an error.
@@ -158,28 +200,37 @@ module tb_sxrv_mx_block;
     @(negedge clk);
   endtask
 
-  // One pass, waited out, and the tile read back through the block's port.
-  task automatic run_pass(input int unsigned k);
+  // One pass, waited out, and the tile read back through the block's port. `ld`/`st` are the
+  // residency control: which halves of RM + k + RM this pass actually pays for.
+  task automatic run_pass_mode(input int unsigned k, input logic ld, input logic st);
     int unsigned cycles;
+    int unsigned want;
     cycles = 0;
+    want   = (ld ? RM : 0) + k + (st ? RM : 0);
     @(negedge clk);
     k_words = 4'(k);
+    load    = ld;
+    store   = st;
     start   = 1'b1;
     @(negedge clk);
     start = 1'b0;
-    while (!done && cycles < 200) begin
+    while (!done && cycles < 400) begin
       @(negedge clk);
       cycles = cycles + 1;
     end
     check_int("done arrived", int'(done), 1);
-    check_int("pass length = RM + k + RM", int'(cycles), int'(RM + k + RM));
+    check_int($sformatf("pass length load=%0d store=%0d", ld, st), int'(cycles), int'(want));
+  endtask
+
+  task automatic run_pass(input int unsigned k);
+    run_pass_mode(k, 1'b1, 1'b1);
   endtask
 
   // Read the tile back through the block's idle pass-through, which is the `.h` path a real
   // consumer uses: the block owns the tile port while it is busy and hands it to the caller when
   // it is not. One owner at a time, no force, and the bench exercises the same arbitration the
   // hardware has.
-  task automatic read_tile(input string tag);
+  task automatic read_tile;
     for (int unsigned r = 0; r < RM; r++) begin
       @(negedge clk);
       tile_rd_sel = 1'b0;
@@ -188,9 +239,21 @@ module tb_sxrv_mx_block;
       @(negedge clk);
       tile_rd_en  = 1'b0;
       for (int unsigned c = 0; c < RN; c++)
-        check_int($sformatf("%s r%0d c%0d", tag, r, c), int'($signed(acc_row[c])),
-                  c_mat[r][c]);
+        got[r][c] = int'($signed(acc_row[c]));
     end
+  endtask
+
+  task automatic expect_c(input string tag);
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        check_int($sformatf("%s r%0d c%0d", tag, r, c), got[r][c], c_mat[r][c]);
+  endtask
+
+  task automatic expect_prev(input string tag);
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        check_int($sformatf("%s r%0d c%0d untouched by the resident passes", tag, r, c),
+                  got[r][c], c_prev[r][c]);
   endtask
 
   initial begin
@@ -206,11 +269,18 @@ module tb_sxrv_mx_block;
     k_words = 4'd1;
     m_tail = '0;
     n_tail = '0;
+    a_en = 1'b1;
+    b_en = 1'b1;
+    load = 1'b1;
+    store = 1'b1;
     a_words = '0;
     b_words = '0;
     for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        c_mat[r][c] = 0;
+      for (int unsigned c = 0; c < RN; c++) begin
+        c_mat[r][c]  = 0;
+        c_prev[r][c] = 0;
+        got[r][c]    = 0;
+      end
     tick();
     rst_n = 1'b1;
     tick();
@@ -226,8 +296,11 @@ module tb_sxrv_mx_block;
 
     // ---- pass 1: C = 0 + A . B, all rows and columns
     for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        c_mat[r][c] = 0;
+      for (int unsigned c = 0; c < RN; c++) begin
+        c_mat[r][c]  = 0;
+        c_prev[r][c] = 0;
+        got[r][c]    = 0;
+      end
     // The tile starts at zero, so no write-back is needed for a zero tile: the bench writes it
     // anyway, because a tile that happens to be zero is not the same as a tile that is loaded.
     for (int unsigned r = 0; r < RM; r++) begin
@@ -245,7 +318,8 @@ module tb_sxrv_mx_block;
       for (int unsigned c = 0; c < RN; c++)
         for (int unsigned s = 0; s < KM; s++)
           c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    read_tile("pass1");
+    read_tile();
+    expect_c("pass1");
 
     // ---- pass 2: the same product again, so C is accumulated and not overwritten
     run_pass(KM);
@@ -253,14 +327,16 @@ module tb_sxrv_mx_block;
       for (int unsigned c = 0; c < RN; c++)
         for (int unsigned s = 0; s < KM; s++)
           c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    read_tile("pass2");
+    read_tile();
+    expect_c("pass2");
 
     // ---- a short k: only the first word of the operands
     run_pass(1);
     for (int unsigned r = 0; r < RM; r++)
       for (int unsigned c = 0; c < RN; c++)
         c_mat[r][c] = c_mat[r][c] + a_mat[r][0] * b_mat[0][c];
-    read_tile("k=1");
+    read_tile();
+    expect_c("k=1");
 
     // ---- a tail: rows 2 and 3, columns 2 and 3 must keep what they had
     m_tail = 3'd2;
@@ -270,9 +346,77 @@ module tb_sxrv_mx_block;
       for (int unsigned c = 0; c < 2; c++)
         for (int unsigned s = 0; s < KM; s++)
           c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    read_tile("tail");
+    read_tile();
+    expect_c("tail");
     m_tail = '0;
     n_tail = '0;
+
+    // ---- backpressure: withhold one operand and watch the k cursor wait instead of the beat
+    //      being dropped. B is late by three cycles on the second step; the pass must take
+    //      exactly three cycles longer and produce exactly the same tile.
+    @(negedge clk);
+    k_words = 4'(KM);
+    start   = 1'b1;
+    @(negedge clk);
+    start = 1'b0;
+    // let the load run out and the first step fire normally
+    wait (step == 4'd1);
+    @(negedge clk);
+    b_en = 1'b0;
+    repeat (3) begin
+      @(negedge clk);
+      check_int("B late: the k cursor does not advance without its beat", int'(step), 1);
+      // A arrived first and was parked, so it is no longer asked for; B is still wanted, and a
+      // ready that stayed low because valid is low would be the AXI violation this checks for.
+      check_bit("B late: A has been parked and is not asked for again", a_ready, 1'b0);
+      check_bit("B late: B is still wanted", b_ready, 1'b1);
+    end
+    b_en = 1'b1;
+    while (!done) @(negedge clk);
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    read_tile();
+    expect_c("backpressure");
+    a_en = 1'b1;
+    b_en = 1'b1;
+
+    // ---- residency: an acquire plus two K-blocks must not move the banked tile at all.
+    //      This is the whole point of the four modes: the tile is the unit's state, and only a
+    //      drain writes it.
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        c_prev[r][c] = c_mat[r][c];
+    run_pass_mode(KM, 1'b1, 1'b0);            // acquire
+    check_bit("residency: the shadow is valid after an acquire", shadow_valid, 1'b1);
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    run_pass_mode(KM, 1'b0, 1'b0);            // K-block
+    check_bit("residency: two K-blocks leave the tile dirty", dirty, 1'b1);
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    run_pass_mode(KM, 1'b0, 1'b0);            // K-block
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    // The banked tile is stale: three passes of products have not touched it.
+    read_tile();
+    expect_prev("residency (stale)");
+    run_pass_mode(KM, 1'b0, 1'b1);            // drain
+    // Every mode computes, so the drain adds one more K-block and then writes the tile.
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    check_bit("residency: the drain clears the dirty bit", dirty, 1'b0);
+    read_tile();
+    expect_c("residency (drained)");
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mx_block: %0d failure(s)", errors);

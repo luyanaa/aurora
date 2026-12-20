@@ -45,6 +45,11 @@ module tb_sxrv_mxu;
   // rather than assumed: the bench fails if either drifts, which is how it caught the three.
   localparam int unsigned PASS_CYCLES = N + KM + N;
   localparam int unsigned OP_CYCLES   = PASS_CYCLES + 3;
+  // The same three stages around a pass that does not pay for one of its tile halves: an
+  // acquire loads but does not store, a K-block does neither, a drain only stores.
+  localparam int unsigned OP_ACQUIRE  = N + KM + 3;
+  localparam int unsigned OP_RESIDE   = KM + 3;
+  localparam int unsigned OP_DRAIN    = KM + N + 3;
 
   localparam int unsigned IB  = $clog2(N);
 
@@ -270,6 +275,8 @@ module tb_sxrv_mxu;
 
   int unsigned cyc0;
   int unsigned cyc1;
+  int unsigned cycle_guard;
+  int unsigned spurious;
 
   initial begin
     checks     = 0;
@@ -301,6 +308,13 @@ module tb_sxrv_mxu;
     check_bit("D1 not busy after reset", busy, 1'b0);
     check_int("D1 no completions yet", longint'(perf_done), 0);
 
+    // ---------------------------------------------------------------- D1b no tile to reside in
+    // A K-block that neither loads nor stores needs a resident accumulator. At reset there is
+    // none, and accumulating into whatever the shadow happens to hold is not an outcome a
+    // decode may choose, so it is an illegal instruction with the word in tval.
+    run_op("D1b reside with no resident tile", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 2),
+           1'b1, 20, 0);
+
     // The operands. No zero rows or columns, so a transposed or shifted product cannot pass by
     // accident, and both signs, so an unsigned unpack cannot pass either.
     for (int unsigned r = 0; r < N; r++)
@@ -315,7 +329,7 @@ module tb_sxrv_mxu;
     // ---------------------------------------------------------------- D2 a real pass
     // The tile is zero after reset, so the first pass is C = 0 + A . B without a load.
     cyc0 = int'(perf_cycles);
-    run_op("D2 pass 1", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 3), 1'b0, 200,
+    run_op("D2 pass 1", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 3), 1'b0, 200,
            int'(OP_CYCLES));
     cyc1 = int'(perf_cycles);
     check_int("D2 the pass counter agrees with the pass length",
@@ -327,7 +341,7 @@ module tb_sxrv_mxu;
 
     // A second pass accumulates into the tile: `vmmacc` is a read-modify-write of the
     // accumulator, which is the whole reason it is one instruction and not a load-add-store.
-    run_op("D3 pass 2", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 4), 1'b0, 200,
+    run_op("D3 pass 2", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 4), 1'b0, 200,
            int'(OP_CYCLES));
     golden_add(KM);
     read_tile();
@@ -336,7 +350,7 @@ module tb_sxrv_mxu;
 
     // k = 1: one panel only. Proves the pass consumes exactly k panels and not the whole store,
     // which is the difference between a k loop and a fixed-depth multiply.
-    run_op("D4 k=1", mk_req(5'd1, 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 5), 1'b0, 200,
+    run_op("D4 k=1", mk_req(5'd1, 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 5), 1'b0, 200,
            int'(N + 1 + N + 3));
     golden_add(1);
     read_tile();
@@ -345,7 +359,7 @@ module tb_sxrv_mxu;
 
     // vl = 2: columns 2 and 3 keep their accumulator values, and - the point of the check - the
     // pass runs at all. vl = 0 below is the encoding that must not.
-    run_op("D5 vl=2", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'd2, 6), 1'b0, 200, 0);
+    run_op("D5 vl=2", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'd2, 6), 1'b0, 200, 0);
     for (int unsigned r = 0; r < N; r++)
       for (int unsigned c = 0; c < 2; c++)
         for (int unsigned s = 0; s < KM; s++)
@@ -359,7 +373,7 @@ module tb_sxrv_mxu;
     // A legal configuration with nothing to do: completes without a fault and touches nothing.
     // If this ever reached the block, n_tail = 0 would mean "every column" and the tile would
     // be overwritten by the products of whatever the panels last held.
-    run_op("D6 vl=0", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'd0, 7), 1'b0, 20, 0);
+    run_op("D6 vl=0", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'd0, 7), 1'b0, 20, 0);
     read_tile();
     expect_keep("D6 vl=0");
 
@@ -372,7 +386,8 @@ module tb_sxrv_mxu;
     run_op("D7 vm=0",  mk_req(5'(KM), 3'(MXF_INT8), 1'b0, 5'd0, 64'(N), 11), 1'b1, 20, 0);
     run_op("D7 fmt=5", mk_req(5'(KM), 3'd5, 1'b1, 5'd0, 64'(N), 12), 1'b1, 20, 0);
     run_op("D7 fmt=7", mk_req(5'(KM), 3'd7, 1'b1, 5'd0, 64'(N), 13), 1'b1, 20, 0);
-    run_op("D7 tile=1", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd1, 64'(N), 14), 1'b1, 20, 0);
+    // The tile field is the residency mode, so 4..31 are not modes at all.
+    run_op("D7 tile=4", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd4, 64'(N), 14), 1'b1, 20, 0);
     // A fault must not disturb the tile: a decoder that started the pass and then faulted would
     // have written the products of a half-loaded panel store over the accumulator.
     read_tile();
@@ -386,7 +401,7 @@ module tb_sxrv_mxu;
     // A pass is accepted and killed mid-flight. The completion must not arrive (the sequencer
     // has already dropped the entry), and the tile must be exactly what it was: the block
     // discards its shadow rather than storing it, so half a dot product cannot escape.
-    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 15));
+    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 15));
     @(negedge clk);
     @(negedge clk);
     check_bit("D8 busy mid-pass", busy, 1'b1);
@@ -401,11 +416,86 @@ module tb_sxrv_mxu;
     expect_keep("D8 after the kill");
     // The unit takes work again, which is the whole point of the kill being a state and not a
     // dead end.
-    run_op("D8 after the kill", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 16),
+    run_op("D8 after the kill", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 16),
            1'b0, 200, int'(OP_CYCLES));
     golden_add(KM);
     read_tile();
     expect_tile("D8 the pass after the kill");
+    snapshot();
+
+    // ---------------------------------------------------------------- E1 a resident accumulator
+    // Three instructions, one tile: the acquire loads it and keeps it, the K-block neither
+    // loads nor stores, the drain writes it. The banked tile must not move until the drain, and
+    // each pass must cost what its mode says rather than RM + k + RM.
+    cyc0 = int'(perf_cycles);
+    run_op("E1 acquire", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd1, 64'(N), 20), 1'b0, 200,
+           int'(OP_ACQUIRE));
+    golden_add(KM);
+    read_tile();
+    expect_keep("E1 after the acquire");
+    run_op("E1 K-block", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 21), 1'b0, 200,
+           int'(OP_RESIDE));
+    golden_add(KM);
+    read_tile();
+    expect_keep("E1 after a resident K-block");
+    // Three instructions for one tile movement: 8 + 8 + 40 cycles at N = 32 would be 56 against
+    // 3 x 72 for the one-shot schedule, and the difference is entirely the tile.
+    cyc1 = int'(perf_cycles);
+    // The block's own pass counter, so no launch/report overhead: the acquire paid N + k and the
+    // K-block paid k. At N = 32 that is 40 and 8 against 72 and 72 for two one-shot passes.
+    check_int("E1 resident passes cost k, not RM + k + RM",
+              longint'(cyc1) - longint'(cyc0), (longint'(N) + longint'(KM)) + longint'(KM));
+    run_op("E1 drain", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd2, 64'(N), 22), 1'b0, 200,
+           int'(OP_DRAIN));
+    golden_add(KM);
+    read_tile();
+    expect_tile("E1 after the drain");
+    snapshot();
+
+    // ---------------------------------------------------------------- E2 a kill during the drain
+    // The store is the commit point, so a kill that lands while it runs must not stop it: rows
+    // already written cannot be recalled, and stopping half way is the one outcome that leaves
+    // the tile half old and half new. The drain finishes, the completion is suppressed, and the
+    // tile holds the whole new value.
+    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd2, 64'(N), 23));
+    cycle_guard = 0;
+    while (i_dut.i_block.state_q != 2'd3 && cycle_guard < 100) begin
+      @(negedge clk);
+      cycle_guard = cycle_guard + 1;
+    end
+    check_int("E2 the pass reached its store", longint'(i_dut.i_block.state_q), 3);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    spurious = 0;
+    repeat (N + 8) begin
+      @(negedge clk);
+      if (done_valid) spurious = spurious + 1;
+      if (cycle_guard < 100) cycle_guard = cycle_guard + 1;
+    end
+    check_int("E2 a killed drain reports no completion", longint'(spurious), 0);
+    check_bit("E2 the unit takes work again after the drain", disp_ready, 1'b1);
+    // The drain wrote the products of its own k steps before the kill, so the tile is exactly
+    // what the same pass without a kill would have left: old + one more K-block.
+    golden_add(KM);
+    read_tile();
+    expect_tile("E2 the tile after a killed drain");
+    snapshot();
+
+    // A killed *drain* commits, so the shadow it finished writing equals the tile and residency
+    // may continue from it. (A kill during the compute phase is the other case - D8 - and there
+    // the shadow is dropped, because a partial k loop is not a tile.) Both are checked here
+    // because they are two different answers to the same question, and a program in a trap
+    // handler needs the hardware's state to be defined either way.
+    run_op("E2 a killed drain leaves a usable shadow",
+           mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 24), 1'b0, 200, int'(OP_RESIDE));
+    golden_add(KM);
+    run_op("E2 drain it again", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd2, 64'(N), 25), 1'b0, 200,
+           int'(OP_DRAIN));
+    golden_add(KM);
+    read_tile();
+    expect_tile("E2 the tile after the last drain");
+    snapshot();
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mxu: %0d failure(s)", errors);
