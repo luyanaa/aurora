@@ -98,7 +98,13 @@ module sxrv_ptw #(
     S_WAIT,    // hold it until the memory answers
     S_DECIDE,  // interpret the latched PTE
     S_NEXT,    // descend to the next level
-    S_RESP     // hold the answer until the cache takes it
+    S_RESP,    // hold the answer until the cache takes it
+    // A flush does not cancel a PTE read the memory has already accepted: an AXI read has no
+    // recall, so the response is coming whether or not this module still wants it. Returning to
+    // S_IDLE immediately would let a *new* walk start and then be answered by the old read's
+    // data, which is a translation of the address space the flush just abandoned. The drain
+    // state exists so that "I have an accepted read outstanding" is a state and not a comment.
+    S_KILL_DR
   } state_e;
 
   state_e state, state_n;
@@ -198,8 +204,17 @@ module sxrv_ptw #(
   // cannot be the same instruction, and cancelling there would lose a request the cache
   // believes it has made.
   logic flush_now, take_req, leaf_taken, descend, walk_bad, bus_error_q;
+  // A PTE read the memory accepted and has not yet answered. Set by the address handshake and
+  // cleared by the data, so it is the one fact that decides whether a flush can return straight
+  // to S_IDLE or has to wait.
+  logic mem_out_q;
 
   assign flush_now  = flush_i && !take_req;
+  // The handshake and the flush in the same cycle: the read is accepted, so the flush is a drain
+  // and not a cancel. `mem_out_q` is set at that edge, which is what makes the ordering explicit
+  // rather than accidental.
+  logic mem_accept;
+  assign mem_accept = (state == S_REQ) && mem_ready_i;
   assign take_req   = (state == S_IDLE) && req_valid_i && mode_sv39_i;
   assign leaf_taken = (state == S_DECIDE) && !pte_bad && is_leaf && !bus_error_q;
   assign descend    = (state == S_DECIDE) && !pte_bad && is_pointer && (level_q != 2'd0);
@@ -220,7 +235,13 @@ module sxrv_ptw #(
 
   always_comb begin
     state_n = state;
-    if (flush_now && (state != S_IDLE)) state_n = S_IDLE;
+    // `mem_accept` and not just `mem_out_q`: a flush that lands in the very cycle the PTE address
+    // is accepted is the case this arm has to get right, and `mem_out_q` is still clear at that
+    // edge because the handshake it is set by happens at the same edge. Using the register alone
+    // made the walker go idle with a read in flight, which is precisely the hole the drain state
+    // exists to close - the bench hit it on the first run.
+    if (flush_now && (state != S_IDLE) && (state != S_KILL_DR))
+      state_n = (mem_out_q || mem_accept) ? S_KILL_DR : S_IDLE;
     else unique case (state)
       S_IDLE:   if (take_req)     state_n = S_REQ;
       S_REQ:    if (mem_ready_i)  state_n = S_WAIT;
@@ -234,6 +255,7 @@ module sxrv_ptw #(
       end
       S_NEXT:   state_n = S_REQ;
       S_RESP:   if (rsp_ready_i || flush_now) state_n = S_IDLE;
+      S_KILL_DR: state_n = mem_rvalid_i ? S_IDLE : S_KILL_DR;
       default:  state_n = S_IDLE;
     endcase
   end
@@ -254,6 +276,7 @@ module sxrv_ptw #(
       rsp_d_q     <= 1'b0;
       rsp_size_q  <= 2'b00;
       rsp_fault_q <= 1'b0;
+      mem_out_q   <= 1'b0;
       walks_q     <= '0;
       ptes_q      <= '0;
       faults_q    <= '0;
@@ -263,7 +286,14 @@ module sxrv_ptw #(
     end else begin
       state <= state_n;
 
-      if (flush_now && (state != S_IDLE)) flushed_q <= flushed_q + 1'b1;
+      // The outstanding-read flag, in one place: set by an accepted address, cleared by the data
+      // or by the end of the drain.
+      if (mem_accept) mem_out_q <= 1'b1;
+      else if (((state == S_WAIT) && mem_rvalid_i) || ((state == S_KILL_DR) && mem_rvalid_i))
+        mem_out_q <= 1'b0;
+
+      if (flush_now && (state != S_IDLE) && (state != S_KILL_DR))
+        flushed_q <= flushed_q + 1'b1;
       // One increment per presented request, not per cycle it is held: a caller that holds
       // valid for three cycles has made one request, and a counter that says three would be
       // read as three refused walks.
@@ -327,9 +357,13 @@ module sxrv_ptw #(
   assign rsp_fault_o = rsp_fault_q;
   assign rsp_asid_o  = asid_q;
 
+  // No new walk while a killed read is outstanding: the read's data would be interpreted as the
+  // new walk's first PTE.
   assign req_ready_o = (state == S_IDLE) & mode_sv39_i;
   assign mem_valid_o = (state == S_REQ);
   assign mem_addr_o  = pte_addr;
+  // A drain is not busy in the sense the caller cares about (it will produce no answer), but it
+  // is not idle either: a second request must not be accepted until the old read is gone.
   assign busy_o      = (state != S_IDLE);
 
   assign perf_walks_o   = walks_q;

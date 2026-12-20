@@ -399,20 +399,37 @@ module tb_sxrv_ptw;
     // response that arrives after the cache was cleared would fill it with a translation of
     // an address space that no longer exists.
     build_tables(1'b1, 1'b1);
-    read_latency = 6;
+    // A long read latency on purpose: the flush has to land while the PTE read is genuinely
+    // outstanding, and with a short latency the answer can already be in the walker by the time
+    // the flush arrives - in which case there is nothing to drain and a check on `busy` is
+    // measuring the bench's timing rather than the protocol.
+    read_latency = 20;
     @(negedge clk);
     req_valid = 1'b1;
     req_vaddr = VA_4K;
     for (int unsigned w = 0; (w < 8) && !busy; w++) @(posedge clk);
     req_valid = 1'b0;
     chk("flush: the walk really did start", busy);
+    // The first PTE read has been accepted and the memory is holding it. A flush here cannot
+    // cancel it - the response is coming - so the walker must drain rather than go idle, or the
+    // next walk's first PTE would be that stale word (reports/15 section 15.113).
     flush = 1'b1;
     @(posedge clk);
     flush = 1'b0;
-    repeat (10) @(posedge clk);
-    chk("flush mid-walk: no response", !rsp_valid);
-    chk("flush mid-walk: not busy afterwards", !busy);
-    chk("flush mid-walk: counted", perf_flush != 32'd0);
+    @(posedge clk);
+    chk("flush mid-read: the walker drains instead of going idle", busy);
+    // And no new walk may be accepted while the killed read is outstanding.
+    @(negedge clk);
+    req_valid = 1'b1;
+    req_vaddr = VA_4K;
+    @(negedge clk);
+    chk("flush mid-read: no new walk is accepted during the drain", !req_ready);
+    @(posedge clk);
+    req_valid = 1'b0;
+    repeat (30) @(posedge clk);
+    chk("flush mid-read: idle once the read is drained", !busy);
+    chk("flush mid-read: no response was produced", !rsp_valid);
+    chk("flush mid-read: counted", perf_flush != 32'd0);
     read_latency = 2;
 
     // The walker is usable again immediately after the flush.

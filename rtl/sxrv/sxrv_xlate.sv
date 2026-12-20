@@ -28,10 +28,7 @@
 module sxrv_xlate #(
     parameter int unsigned PPN_W  = 44,
     parameter int unsigned ASID_W = 9,
-    // Bytes an operation covers, minus one. The shipped unit-stride window is four lanes of
-    // 256 B; the parameter exists because a generator configuration moves it, and the
-    // "at most two pages" argument is only true while SPAN is smaller than a 4 KiB page.
-    parameter logic [63:0] SPAN   = 64'd1023
+    parameter int unsigned PAGE_BYTES = 4096
 ) (
     input  logic              clk_i,
     input  logic              rst_ni,
@@ -39,8 +36,15 @@ module sxrv_xlate #(
     // The caller is being flushed by the same event.
     input  logic              flush_i,
     // ---------------------------------------------------------------- the operation
-    input  logic              start_i,       // one pulse; base_i is valid on this cycle
+    input  logic              start_i,       // one pulse; the three fields below are valid
+    // The *actual* range this operation will touch, not a fixed window: `base_i` is its first
+    // address, `last_i` the last one, and `has_access_i` says whether it touches memory at all.
+    // A fixed span is a bug with a schedule - `vl = 0` must fault nothing, a short `vl` must not
+    // fault on bytes past its end, and a masked-off tail must not fault on a page it never
+    // reaches (reports/15 section 15.113).
     input  logic [63:0]       base_i,
+    input  logic [63:0]       last_i,
+    input  logic              has_access_i,
     input  logic              is_store_i,    // decides the fault cause and nothing else
     input  logic [ASID_W-1:0] asid_i,
     output logic              busy_o,
@@ -53,6 +57,10 @@ module sxrv_xlate #(
     input  logic [63:0]       addr_i,
     output logic [63:0]       paddr_o,
     output logic              mapped_o,
+    // Operations whose range was longer than one page. Two slots cannot cover those, so a
+    // caller that presents a whole `LMUL = 8` vector instead of a lane window would get a hole in
+    // the middle - `mapped_o` catches it at the address, this counter catches it at the source.
+    output logic [31:0]       span_err_o,
     // ---------------------------------------------------------------- lookup port
     output logic              lk_valid_o,
     input  logic              lk_ready_i,
@@ -89,7 +97,9 @@ module sxrv_xlate #(
   state_e state, state_n;
 
   logic [63:0]       base_q;
-  logic [63:0]       last_q;      // base_q + SPAN: everything the operation can touch
+  logic [63:0]       last_q;      // the last address the operation will touch
+  logic              has_q;
+  logic [63:0]       span_err_q;  // operations whose range is longer than a page
   logic              is_store_q;
   logic [ASID_W-1:0] asid_q;
   logic [63:0]       want_q;      // the address the lookup in flight is for
@@ -109,7 +119,7 @@ module sxrv_xlate #(
 
   assign hit0 = vld[0] && ((addr_i & ~mask[0]) == tag[0]);
   assign hit1 = vld[1] && ((addr_i & ~mask[1]) == tag[1]);
-  assign mapped  = hit0 || hit1;
+  assign mapped  = has_q && (hit0 || hit1);
   assign mapped_o = mapped;
   // A superpage's virtual page-index bits are part of the physical offset, which is what the
   // mask supplies. Concatenating the PPN with addr_i[11:0] alone is the classic bug here.
@@ -141,7 +151,7 @@ module sxrv_xlate #(
   always_comb begin
     state_n = state;
     case (state)
-      S_IDLE:  if (start_i)         state_n = S_REQ0;
+      S_IDLE:  if (start_i)         state_n = has_access_i ? S_REQ0 : S_DONE;
       S_REQ0:  if (lk_ready_i)      state_n = S_WAIT0;
       // A fault ends the translation where it happened: asking for the far end of an operation
       // whose first page is not mapped would report the second address as the faulting one.
@@ -162,6 +172,8 @@ module sxrv_xlate #(
       base_q        <= '0;
       last_q        <= '0;
       is_store_q    <= 1'b0;
+      has_q         <= 1'b0;
+      span_err_q    <= '0;
       asid_q        <= '0;
       want_q        <= '0;
       fault_q       <= 1'b0;
@@ -177,7 +189,13 @@ module sxrv_xlate #(
       // against them would be a mapping nobody asked for this time.
       if (start_i && (state == S_IDLE)) begin
         base_q        <= base_i;
-        last_q        <= base_i + SPAN;
+        last_q        <= last_i;
+        has_q         <= has_access_i;
+        // A range longer than a page cannot be covered by two slots, and the ways to get that
+        // wrong are a silent hole (an address in the middle maps to nothing) and a silent
+        // over-translation. The hole is what the counter watches; `mapped_o` is what stops a
+        // caller from using an address that was never translated.
+        if ((last_i - base_i) >= 64'(PAGE_BYTES)) span_err_q <= span_err_q + 1'b1;
         is_store_q    <= is_store_i;
         asid_q        <= asid_i;
         want_q        <= base_i;
@@ -204,12 +222,16 @@ module sxrv_xlate #(
     end
   end
 
+  // Nothing was translated, so nothing maps: a caller that starts an operation with no accesses
+  // and then uses `paddr_o` gets a zero address and `mapped_o` low, not a stale page from the
+  // previous operation.
   assign busy_o             = (state == S_REQ0) || (state == S_WAIT0) ||
                               (state == S_REQ1) || (state == S_WAIT1);
   assign done_o             = (state == S_DONE) && !flush_i;
   assign fault_o            = (state == S_DONE) && fault_q;
   assign fault_vaddr_o      = fault_vaddr_q;
   assign fault_cause_o      = is_store_q ? 4'd15 : 4'd13;
+  assign span_err_o         = 32'(span_err_q[31:0]);
 
 endmodule
 

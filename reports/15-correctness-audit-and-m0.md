@@ -9097,3 +9097,81 @@ it yet. Three steps remain, and they are the ones §15.111 listed:
    cache and the walker. That is the step that makes `make soc-smode` fail.
 3. The sequencer turns `done_o.fault` into cause 13/15 - it knows whether the operation is a load
    or a store, which is where the cause belongs - and the SoC run becomes the acceptance test.
+
+### 15.113 The review's P0s against the two modules from §15.110 and §15.112
+
+Two of the review's findings landed on modules this report wrote one and two sections ago, and
+both were real. This section closes them, records the decision that changes the next milestone,
+and states plainly which of the remaining findings are not fixed.
+
+#### 15.113.1 The plan changes: dual operation context, not an operand collector redesign
+
+Accepted. The redesign of the operand collector is withdrawn and replaced by **two operation
+contexts over one execution datapath**: no second FMA, no extra lane, only the removal of the
+rule that the next operation's operand walk waits for the previous operation's last writebacks.
+The implementation constraint that comes with it is the one that makes it survivable under a
+multi-cycle FPU: every result-queue entry carries **its own** destination physical register,
+operation id, element index and epoch, and the lane consults none of those from "the current
+context". That is a strictly better plan than what it replaces, for a reason worth writing down:
+the operand-collector redesign bought issue slots, which the lane already has, while the context
+pair buys *overlap with the memory and FPU latency this machine actually spends its cycles on*.
+
+The budget from §15.104 stands and is the reason this is worth the hardware: at the measured
+8.00 cycles of load wait per cycle of latency, a second context is bounded at 4 x latency, which
+is 0% at 0 cycles, 7.0% at 28, 14.7% at 110 and 18.6% at 250.
+
+#### 15.113.2 §5.1, `sxrv_xlate`'s fixed `SPAN`: a bug with a schedule
+
+The module had `parameter logic [63:0] SPAN = 1023` and computed `last_q <= base_i + SPAN`. Every
+row of the review's table follows from that one line being wrong:
+
+| case | with a fixed span | now |
+| --- | --- | --- |
+| `vl = 0` | translates bytes that are not accessed, so a fault on a page the instruction never touches | `has_access_i = 0` → done with **no lookup and no fault** |
+| short `vl` | range past the end of the access | `last_i` is the operation's own last address |
+| mask all zero | same as `vl = 0` | same |
+| masked-off second page | faults on a page no active element reaches | the mask decides `last_i`, so the page is not requested |
+| `LMUL > 1`, `VLEN = 16384` | 2 KiB per register and 16 KiB at LMUL 8, against 1 KiB assumed | **not covered** - see below |
+
+The interface is now `base_i`, `last_i`, `has_access_i`, and a range longer than one page is
+*counted* (`span_err_o`) rather than half-translated: two slots cannot cover 16 KiB, and the
+honest thing is to make the mistake visible at the source as well as at the address. That last
+point is the limitation to state rather than hide: `sxrv_xlate` is a **lane-window translator**,
+not a whole-instruction translation engine. The HBLSU must present one lane's window (at most
+`LANE_BYTES` plus an element, 2 KiB at VLEN 16384 and eight lanes) and call it per lane; a caller
+that presents an LMUL-8 vector gets `span_err_o` incremented and a hole in the middle that
+`mapped_o` refuses to hide. A real RVV translation engine needs a page-demand stream, which is
+stage D's job, not this module's.
+
+#### 15.113.3 §5.2, the walker's flush: the bench found the same-cycle case I did not
+
+The review called it a static risk. It was a live hole on the first run. `flush_i` used to send
+the walker straight to `S_IDLE`, and a PTE read that the memory had already accepted would then
+be interpreted as the *next* walk's first level - a translation of the address space the flush
+abandoned.
+
+The fix is `S_KILL_DR`: an accepted read must return before the walker is idle, `req_ready_o`
+stays low meanwhile, and the data is discarded.
+
+The review also asked about "flush and request handshake in the same cycle", and that is exactly
+where the first version of the fix failed: it tested `mem_out_q`, the register, which is still
+clear at the edge where the handshake happens, so the walker went to `S_IDLE` with a read in
+flight and left the flag set. The arm now tests `mem_out_q || mem_accept`, and the bench checks
+all four properties: the drain is visible, no new walk is accepted during it, no response is
+produced, and the walk after it translates to its own leaf. Walker bench 34 → 36 checks.
+
+#### 15.113.4 What this section does *not* fix
+
+Named so the next section cannot claim them:
+
+| finding | state | why it is not in this commit |
+| --- | --- | --- |
+| §5.3 canonical VA, reserved PTE bits, `Svnapot`/`Svpbmt`, non-leaf reserved fields, `G` propagation, PPN width | **open** | the canonical check belongs *before* the TLB lookup, so it is a change to `sxrv_l2tlb`'s port and its bench, not to the walker alone |
+| §5.4 page fault vs access fault (5/7 against 13/15) | **open** | it needs a fault *class* carried PTW → TLB → `xlate` → LSU → retirement; `sxrv_xlate` still derives 13/15 from `is_store_q`, which is now the only place it can be got wrong |
+| §5.5 fault metadata (`element_index`, `operation_id`, `epoch`) and `vstart` restart | **open** | it needs the sequencer's operation id and epoch, which do not exist until the dual-context work lands |
+| §6 AXI tests (random AW/W/B backpressure, B in the same cycle as a new AW, flush with bursts outstanding, unaligned base) | **open** | bench work in `tb_sxrv_hblsu`, independent of the above |
+| §7 fully associative TLB cost | **open, and a real question** | 64 entries x 3 ports is up to 192 parallel tag comparisons; the DSE table (8 / 16 / 32 / 64, set-associative plus superpage CAM, per-LSU L0) is the right next experiment, and a long-vector workload that touches a handful of pages per operation is exactly the case where 64 entries is *not* obviously needed |
+
+`make sim-ptw` 36 checks / 0 errors, `make sim-xl` 34 checks / 0 errors, `make check`
+**1 303 checks / 0 errors** (1 297 before: two more in the walker's bench and four in the
+translator's).

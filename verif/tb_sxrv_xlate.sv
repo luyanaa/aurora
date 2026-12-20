@@ -35,8 +35,9 @@ module tb_sxrv_xlate;
   // ---------------------------------------------------------------------------
   // DUT
   // ---------------------------------------------------------------------------
-  logic              flush, start, is_store;
-  logic [63:0]       base;
+  logic              flush, start, is_store, has_access;
+  logic [63:0]       base, last;
+  logic [31:0]       span_err;
   logic [ASID_W-1:0] asid;
   logic              busy, done, fault, mapped;
   logic [63:0]       fault_vaddr, addr, paddr;
@@ -44,14 +45,15 @@ module tb_sxrv_xlate;
 
   sxrv_xlate #(
       .PPN_W (PPN_W),
-      .ASID_W(ASID_W),
-      .SPAN  (64'd1023)
+      .ASID_W(ASID_W)
   ) dut (
       .clk_i        (clk),
       .rst_ni       (rst_n),
       .flush_i      (flush),
       .start_i      (start),
       .base_i       (base),
+      .last_i       (last),
+      .has_access_i (has_access),
       .is_store_i   (is_store),
       .asid_i       (asid),
       .busy_o       (busy),
@@ -62,6 +64,7 @@ module tb_sxrv_xlate;
       .addr_i       (addr),
       .paddr_o      (paddr),
       .mapped_o     (mapped),
+      .span_err_o   (span_err),
       .lk_valid_o   (lk_valid),
       .lk_ready_i   (lk_ready),
       .lk_vaddr_o   (lk_vaddr),
@@ -137,9 +140,11 @@ module tb_sxrv_xlate;
   // Start an operation and wait for done_o. Valid is held until the module is busy, sampled
   // after a rising edge: a one-cycle pulse assigned at a posedge races the design's own clocked
   // process, which is the mistake that cost a bench on the walker (reports/15 section 15.110.1).
-  task automatic run_op(input logic [63:0] b, input bit st);
-    base      = b;
-    is_store  = st;
+  task automatic run_op(input logic [63:0] b, input logic [63:0] l, input bit has, input bit st);
+    base       = b;
+    last       = l;
+    has_access = has;
+    is_store   = st;
     got_lookups = lookups;
     @(negedge clk);
     start = 1'b1;
@@ -182,6 +187,8 @@ module tb_sxrv_xlate;
     start = 1'b0;
     is_store = 1'b0;
     base = '0;
+    last = '0;
+    has_access = 1'b1;
     asid = '0;
     addr = '0;
     lookups = 0;
@@ -199,7 +206,7 @@ module tb_sxrv_xlate;
     map_ppn[52'h80001]  = 44'h00_2A001;
     map_size[52'h80001] = 2'b00;
     // 0x8000_0000 + 0x300 = page 0x80000; span 1 023 bytes ends at 0x8000_03FF, same page.
-    run_op(64'h0000_0000_8000_0300, 1'b0);
+    run_op(64'h0000_0000_8000_0300, 64'h0000_0000_8000_06FF, 1'b1, 1'b0);
     chk("4 KiB: no fault", !got_fault);
     chk("4 KiB: one lookup answers the whole span", got_lookups == 1);
     addr = 64'h0000_0000_8000_0300; #1;
@@ -209,6 +216,20 @@ module tb_sxrv_xlate;
     chk("4 KiB: the far byte maps to the same page", mapped && (paddr == 64'h0000_0000_2A00_03FF));
     expect_maps(64'h0000_0000_8000_0300, 64'h0000_0000_8000_06FF);
 
+    // ------------------------------------------------------------- no access at all
+    // `vl = 0`, or a mask of all zeroes: nothing is translated, nothing faults, and a caller that
+    // uses the mapping anyway gets `mapped_o` low rather than the previous operation's page.
+    run_op(64'h0000_0000_8000_0300, 64'h0000_0000_8000_0300, 1'b0, 1'b0);
+    chk("no access: no fault", !got_fault);
+    chk("no access: no lookup at all", got_lookups == 0);
+    addr = 64'h0000_0000_8000_0300; #1;
+    chk("no access: nothing maps", !mapped);
+
+    // A range longer than one page is what a whole LMUL = 8 vector would be; two slots cannot
+    // cover it, so it is counted rather than silently half-translated.
+    run_op(64'h0000_0000_8000_0000, 64'h0000_0000_8000_4FFF, 1'b1, 1'b0);
+    chk("wide range: counted as a span error", span_err == 32'd1);
+
     // ------------------------------------------------------------- straddling a page
     // base at page offset 0x300 with a 1 KiB span ends at 0x700, still one page; this one starts
     // at 0xC00 so it covers 0xC00..0xFFF and then 0x000..0x0FF of the next page.
@@ -217,7 +238,7 @@ module tb_sxrv_xlate;
     // just before") or a wrong page key would silently contradict.
     map_ppn[52'h80001]  = 44'h00_2B000;
     map_size[52'h80001] = 2'b00;
-    run_op(64'h0000_0000_8000_0E00, 1'b0);
+    run_op(64'h0000_0000_8000_0E00, 64'h0000_0000_8000_11FF, 1'b1, 1'b0);
     chk("straddle: no fault", !got_fault);
     chk("straddle: two lookups", got_lookups == 2);
     chk("straddle: the last lookup was for the second page",
@@ -233,7 +254,7 @@ module tb_sxrv_xlate;
     // bits [20:12] are part of the physical page offset, so the mapping must OR them in.
     map_ppn[52'h80100]  = 44'h00_2C000;   // PPN with the low nine bits clear
     map_size[52'h80100] = 2'b01;          // 2 MiB, tag 0x8000_0000
-    run_op(64'h0000_0000_8010_0050, 1'b0);
+    run_op(64'h0000_0000_8010_0050, 64'h0000_0000_8010_0450, 1'b1, 1'b0);
     chk("2 MiB: no fault", !got_fault);
     chk("2 MiB: one lookup, the leaf covers the span", got_lookups == 1);
     addr = 64'h0000_0000_8010_0050; #1;
@@ -251,7 +272,7 @@ module tb_sxrv_xlate;
     // ------------------------------------------------------------- a 1 GiB leaf
     map_ppn[52'hC0000]  = 44'h00_40000;
     map_size[52'hC0000] = 2'b10;
-    run_op(64'h0000_0000_C000_0100, 1'b0);
+    run_op(64'h0000_0000_C000_0100, 64'h0000_0000_C000_0500, 1'b1, 1'b0);
     chk("1 GiB: no fault and one lookup", !got_fault && (got_lookups == 1));
     addr = 64'h0000_0000_C123_4568; #1;
     chk("1 GiB: virtual bits [29:12] reach the physical offset",
@@ -259,7 +280,7 @@ module tb_sxrv_xlate;
 
     // ------------------------------------------------------------- a fault
     map_fault[52'h80300] = 1'b1;
-    run_op(64'h0000_0000_8030_0000, 1'b1);
+    run_op(64'h0000_0000_8030_0000, 64'h0000_0000_8030_03FF, 1'b1, 1'b1);
     chk("fault: reported", got_fault);
     chk("fault: a store's cause is 15", got_cause == 4'd15);
     // tval is the address the lookup was for, which is the operation's base for a first-page
@@ -272,17 +293,17 @@ module tb_sxrv_xlate;
     addr = 64'h0000_0000_8030_0000; #1;
     chk("fault: nothing maps", !mapped);
     // A load's cause is 13.
-    run_op(64'h0000_0000_8030_0000, 1'b0);
+    run_op(64'h0000_0000_8030_0000, 64'h0000_0000_8030_03FF, 1'b1, 1'b0);
     chk("fault: a load's cause is 13", got_fault && (got_cause == 4'd13));
 
     // A fault on the *second* page reports that page, not the first.
     map_ppn[52'h80410]  = 44'h00_2D000;
     map_size[52'h80410] = 2'b00;
     map_fault[52'h80411] = 1'b1;
-    run_op(64'h0000_0000_8041_0E00, 1'b0);
+    run_op(64'h0000_0000_8041_0E00, 64'h0000_0000_8041_11FF, 1'b1, 1'b0);
     chk("second-page fault: reported", got_fault);
     chk("second-page fault: tval is the far end of the operation",
-        got_fault_vaddr == (64'h0000_0000_8041_0E00 + 64'd1023));
+        got_fault_vaddr == 64'h0000_0000_8041_11FF);
 
     // ------------------------------------------------------------- flush
     // A flush mid-translation must produce no answer at all, and must leave the module usable.
@@ -290,6 +311,8 @@ module tb_sxrv_xlate;
     map_size[52'h80500] = 2'b00;
     @(negedge clk);
     base = 64'h0000_0000_8050_0000;
+    last = 64'h0000_0000_8050_03FF;
+    has_access = 1'b1;
     is_store = 1'b0;
     start = 1'b1;
     for (int unsigned w = 0; (w < 8) && !busy; w++) @(posedge clk);
@@ -302,7 +325,7 @@ module tb_sxrv_xlate;
     repeat (6) @(posedge clk);
     chk("flush: no answer", !done && !busy);
     // Usable immediately afterwards.
-    run_op(64'h0000_0000_8050_0100, 1'b0);
+    run_op(64'h0000_0000_8050_0100, 64'h0000_0000_8050_04FF, 1'b1, 1'b0);
     chk("flush: the next operation still translates", !got_fault);
     addr = 64'h0000_0000_8050_0100; #1;
     chk("flush: and maps to the new page", mapped && (paddr == 64'h0000_0000_2E00_0100));
