@@ -299,14 +299,19 @@ tc-encodings:
 # machine without them must still be able to run the unit suite.
 CVA6_TREE ?= build/cva6/tree
 
+# Deterministic, not incremental: `core/` is restored to upstream and every patch is applied in
+# name order. The two patches that write `core/cva6.sv` sit in the same port list, so a tree where
+# the later one was applied by hand cannot be "already applied" - `git apply --reverse --check`
+# compares three lines of context and the earlier patch's own added lines now sit between them.
+# That check used to print a spurious error for 0004 whenever 0005 was present, and a spurious
+# error next to a real one is worse than no check. Restoring `core/` first costs a second, makes
+# the result independent of how the tree was left, and turns any real failure into a hard stop.
 soc-target:
 	@test -d $(CVA6_TREE)/.git || { echo "missing $(CVA6_TREE): run 'make regress-cva6-prepare'"; exit 2; }
+	@git -C $(CVA6_TREE) checkout -- core/ 2>/dev/null || true
 	@for p in overlay/patches/*.patch; do \
-	  if git -C $(CVA6_TREE) apply --reverse --check "$$PWD/$$p" >/dev/null 2>&1; then \
-	    echo "already applied $$p"; \
-	  else \
-	    git -C $(CVA6_TREE) apply -p1 "$$PWD/$$p" && echo "applied $$p"; \
-	  fi; \
+	  git -C $(CVA6_TREE) apply -p1 "$$PWD/$$p" || { echo "FAILED $$p"; exit 1; }; \
+	  echo "applied $$p"; \
 	done
 	@python3 scripts/install_soc_target.py --tree $(CVA6_TREE)
 

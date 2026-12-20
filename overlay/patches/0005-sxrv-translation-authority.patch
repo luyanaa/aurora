@@ -1,0 +1,246 @@
+# 0005 -- core/csr_regfile.sv + core/cva6_pipeline.sv + core/cva6.sv: the translation authority
+#
+# Exports the privilege state the vector memory path must obey instead of re-deriving:
+# current privilege, the *effective* data-access privilege (MPRV and MPP applied), whether
+# data translation is on, the satp root PPN, ASID, SUM, MXR, MPRV, MPP, and the sfence.vma
+# pulse. Ten signals and no logic: every one is already a net inside cva6_pipeline, which is
+# the whole point - satp, MPRV, ASID, SUM, MXR and sfence.vma are implemented once, in the
+# scalar core, and a second implementation inside Aurora would have to agree with the first
+# forever. The review asked for sharing; this is the smallest form of it.
+#
+# Every added line sits inside `ifdef SXRV_CVXIF, so a build without the define is upstream
+# verbatim. Apply with `git apply -p1` after 0004: it does not depend on 0001-0004 (no
+# overlapping hunks), but the Makefile applies them in name order and cva6.sv's port list is
+# where 0004 also writes, so the order keeps the context lines stable in a printed diff.
+#
+# Why sxrv_data_priv_o and sxrv_priv_o are both exported
+# ------------------------------------------------------
+# A vector load or store is a data access, so the privilege that applies to it is
+# `ld_st_priv_lvl_csr_ex` - the level after MPRV selects MPP - and not `priv_lvl`. That is
+# RISC-V's rule and it is the row reports/15 section 15.100.1 lists: with MPRV=1 and MPP=S a
+# machine-mode program's data accesses are translated with supervisor permissions. Exporting
+# only `priv_lvl` would give a vector LSU the wrong answer in exactly the mode a kernel uses
+# to touch user memory, and it would be a wrong answer that no M-mode test can see. Both are
+# on the port list so that the choice is visible at the point of use rather than inferred.
+#
+# Why the sfence pulse is not selective
+# -------------------------------------
+# `sfence.vma` takes rs1 (a virtual address) and rs2 (an ASID); the vector TLB can use both
+# and its bench does (reports/15 section 15.106). CVA6's commit stage does not retain them -
+# it takes the fence as a whole-TLB flush - so the pulse exported here is the only form of the
+# event the core has, and the vector side flushes everything. That is coarser than the ISA
+# requires and never wrong. Making it selective would mean exporting the fence's operands
+# from the EX stage, where they exist, and then the ordering between that value and the pulse
+# becomes a new invariant to prove; not worth it for a 64-entry cache.
+#
+# Why sxrv_translate_o needs no machine-mode gate
+# ------------------------------------------------
+# csr_regfile already derives en_translation_o as `satp.MODE == MODE_SV && priv_lvl != M`, and
+# the MPRV arm sets en_ld_st_translation when `mprv && MPP != M` and satp is Sv39. So the one
+# bit that is exported means "this data access is translated" and not "satp is on" - which is
+# the difference section 15.102 measured on this core, and the reason a vector LSU must not
+# treat satp.MODE != Bare as "translate" (a rule the review's section 5.2 warns about from the
+# other direction: the M-mode accesses would then be wrongly rejected).
+#
+# What this patch does not do
+# ---------------------------
+# It adds no walker, no translation and no fault path. It makes the authority *available*;
+# reports/15 section 15.109 records what was observed once it was, and the walker that
+# consumes it is the next step.
+diff --git a/core/csr_regfile.sv b/core/csr_regfile.sv
+--- a/core/csr_regfile.sv
++++ b/core/csr_regfile.sv
+@@ -70,6 +70,21 @@
+     output logic [CVA6Cfg.VLEN-1:0] trap_vector_base_o,
+     // Current privilege level the CPU is in - EX_STAGE
+     output riscv::priv_lvl_t priv_lvl_o,
++`ifdef SXRV_CVXIF
++    // -----------------------------------------------------------------------------
++    // SX-RV: the two mstatus fields the vector memory path needs and that the ones
++    // below do not already fold in (overlay/patches/0005-sxrv-translation-authority.patch).
++    //
++    // ld_st_priv_lvl_o and en_ld_st_translation_o are the *effective* data-access view
++    // - MPRV is already applied - and they are what the vector LSUs must obey, because
++    // a vector load is a data access like any other. These two exist for a different
++    // reason: MPRV and MPP are the architectural bits a differential test has to read
++    // back, and folding them into one privilege level is not invertible. mprv_o is the
++    // post-debug-mode bit, so a diff against Spike's mstatus sees what the core uses.
++    // -----------------------------------------------------------------------------
++    output logic mprv_o,
++    output riscv::priv_lvl_t mstatus_mpp_o,
++`endif
+     // Data Endian mode
+     output logic mbe_o,
+     // Current virtualization mode state the CPU is in - EX_STAGE
+@@ -3040,6 +3055,11 @@
+   // MPRV with MPV=1 gives a VS-level or VU-level access. With MPP=M, the access is an
+   // M-level access with no translation, also when MPV=1.
+   assign mprv_v = CVA6Cfg.RVH && mprv && mstatus_q.mpv && (mstatus_q.mpp != riscv::PRIV_LVL_M);
++`ifdef SXRV_CVXIF
++  // SX-RV: exported rather than recomputed outside (overlay/patches/0005).
++  assign mprv_o = mprv;
++  assign mstatus_mpp_o = mstatus_q.mpp;
++`endif
+   assign debug_mode_o = debug_mode;
+   assign single_step_o = CVA6Cfg.DebugEn ? dcsr_q.step : 1'b0;
+   assign mcountinhibit_o = {{29 - MHPMCounterNum{1'b0}}, mcountinhibit_q};
+diff --git a/core/cva6_pipeline.sv b/core/cva6_pipeline.sv
+--- a/core/cva6_pipeline.sv
++++ b/core/cva6_pipeline.sv
+@@ -153,7 +153,39 @@
+     input logic dcache_wbuffer_not_ni_i,
+     // DCLS
+     input dcls_common_modules_data_t dcls_from_common_i,
+-    output dcls_common_modules_ctrl_t dcls_to_common_o
++    output dcls_common_modules_ctrl_t dcls_to_common_o,
++`ifdef SXRV_CVXIF
++    // -----------------------------------------------------------------------------
++    // SX-RV: the translation authority, passed up one level
++    // (overlay/patches/0005-sxrv-translation-authority.patch)
++    //
++    // Nothing here is state and nothing here is logic that does not already exist: every
++    // one of these nine is a net the CSR file or the commit stage already drives inside
++    // this module, and the patch only carries them to the port list so that cva6.sv - one
++    // level up, where the shim lives - can hand them to the vector memory path. The
++    // authority itself stays where the review said it must: one implementation, in the
++    // scalar core, and the vector side reads it rather than deriving its own.
++    //
++    // The pair that matters for correctness is (data_priv, translate): a vector store
++    // issued with MPRV=1/MPP=S while the hart is in M-mode must be translated with S
++    // permissions, so the LSU has to be told the *effective* privilege and not the
++    // current one. Both are exported; a consumer that uses priv_o for a data access is
++    // wrong and the two names are meant to make that visible.
++    // -----------------------------------------------------------------------------
++    output riscv::priv_lvl_t sxrv_priv_o,
++    output riscv::priv_lvl_t sxrv_data_priv_o,
++    output logic sxrv_translate_o,
++    output logic [CVA6Cfg.PPNW-1:0] sxrv_satp_ppn_o,
++    output logic [CVA6Cfg.ASID_WIDTH-1:0] sxrv_asid_o,
++    output logic sxrv_sum_o,
++    output logic sxrv_mxr_o,
++    output logic sxrv_mprv_o,
++    output riscv::priv_lvl_t sxrv_mpp_o,
++    // The fence pulse. The cache it drives is small and fully associative, and commit_stage
++    // does not retain the fence's rs1/rs2, so the vector side takes every sfence.vma as a
++    // whole-cache flush: coarser than the architecture requires, never wrong.
++    output logic sxrv_sfence_o
++`endif
+ );
+ 
+   localparam type rvfi_probes_instr_t = `RVFI_PROBES_INSTR_T(CVA6Cfg);
+@@ -475,6 +507,11 @@
+   logic vmxr_csr_ex;
+   logic [CVA6Cfg.PPNW-1:0] satp_ppn_csr_ex;
+   logic [CVA6Cfg.ASID_WIDTH-1:0] asid_csr_ex;
++`ifdef SXRV_CVXIF
++  // SX-RV: mstatus.MPRV and .MPP, straight from the CSR file (overlay/patches/0005).
++  logic mprv_csr_ex;
++  riscv::priv_lvl_t mpp_csr_ex;
++`endif
+   logic [CVA6Cfg.PPNW-1:0] vsatp_ppn_csr_ex;
+   logic [CVA6Cfg.ASID_WIDTH-1:0] vs_asid_csr_ex;
+   logic [CVA6Cfg.PPNW-1:0] hgatp_ppn_csr_ex;
+@@ -1138,6 +1175,10 @@
+       .eret_o                             (eret),
+       .trap_vector_base_o                 (trap_vector_base_commit_pcgen),
+       .priv_lvl_o                         (priv_lvl),
++`ifdef SXRV_CVXIF
++      .mprv_o                             (mprv_csr_ex),
++      .mstatus_mpp_o                      (mpp_csr_ex),
++`endif
+       .mbe_o                              (mbe),
+       .v_o                                (v),
+       .fs_o                               (fs),
+@@ -1530,4 +1571,34 @@
+ 
+   );
+ 
++`ifdef SXRV_CVXIF
++  // ---------------------------------------------------------------------------------
++  // SX-RV: the authority, at the boundary (overlay/patches/0005)
++  //
++  // Plain assigns, so the vector LSUs see the same cycle the scalar core does and there
++  // is no second copy of any of it to drift. `priv_lvl` and `ld_st_priv_lvl_csr_ex` are
++  // the two privilege levels CVA6 itself uses: the first is where the hart is, the second
++  // is the one a data access must be checked against, which differs from it exactly when
++  // MPRV=1 and MPP is less privileged.
++  //
++  // sxrv_translate_o needs no extra gate for machine mode, and that is worth writing down
++  // because it is the one place where the vector side could have got it wrong: csr_regfile
++  // derives en_translation_o as `satp.MODE == MODE_SV && priv_lvl != M`, so writing Sv39
++  // satp from M-mode does not turn translation on for M-mode data accesses, which is the
++  // row of the table in reports/15 section 15.100.1 that section 15.102 measured. The
++  // MPRV case is folded in the same way, by the `mprv && mpp != M` arm above. So one bit
++  // reaches the vector LSU and it means "this data access is translated", not "satp is on".
++  // ---------------------------------------------------------------------------------
++  assign sxrv_priv_o      = priv_lvl;
++  assign sxrv_data_priv_o = ld_st_priv_lvl_csr_ex;
++  assign sxrv_translate_o = en_ld_st_translation_csr_ex;
++  assign sxrv_satp_ppn_o  = satp_ppn_csr_ex;
++  assign sxrv_asid_o      = asid_csr_ex;
++  assign sxrv_sum_o       = sum_csr_ex;
++  assign sxrv_mxr_o       = mxr_csr_ex;
++  assign sxrv_mprv_o      = mprv_csr_ex;
++  assign sxrv_mpp_o       = mpp_csr_ex;
++  assign sxrv_sfence_o    = sfence_vma_commit_controller;
++`endif
++
+ endmodule  // ariane
+diff --git a/core/cva6.sv b/core/cva6.sv
+--- a/core/cva6.sv
++++ b/core/cva6.sv
+@@ -70,6 +70,32 @@
+     input logic debug_req_i,
+     // Probes to build RVFI, can be left open when not used - RVFI
+     output rvfi_probes_t rvfi_probes_o,
++`ifdef SXRV_CVXIF
++    // ---------------------------------------------------------------------------------
++    // the translation authority, exported by
++    // overlay/patches/0005-sxrv-translation-authority.patch
++    //
++    // These are the scalar core's own privilege state, carried out unchanged: the vector
++    // memory path does not implement satp, MPRV, MPP, ASID, SUM, MXR or sfence.vma, it
++    // reads them. sxrv_data_priv_o is the privilege a *data* access is checked against
++    // (MPRV and MPP applied) and is not the same net as sxrv_priv_o; a vector LSU that
++    // uses sxrv_priv_o for a store is wrong, and the two names are here to say so.
++    // sxrv_translate_o is en_ld_st_translation: MPRV-aware and M-mode-aware already, because
++    // csr_regfile builds en_translation_o from `satp.MODE == SV && priv != M`. It means "this
++    // data access is translated", not "satp is on", and no consumer needs to re-derive that.
++    // sxrv_sfence_o is a one-cycle pulse, taken as a whole-cache flush on the vector side.
++    // ---------------------------------------------------------------------------------
++    output riscv::priv_lvl_t                        sxrv_priv_o,
++    output riscv::priv_lvl_t                        sxrv_data_priv_o,
++    output logic                                    sxrv_translate_o,
++    output logic [CVA6Cfg.PPNW-1:0]                 sxrv_satp_ppn_o,
++    output logic [CVA6Cfg.ASID_WIDTH-1:0]           sxrv_asid_o,
++    output logic                                    sxrv_sum_o,
++    output logic                                    sxrv_mxr_o,
++    output logic                                    sxrv_mprv_o,
++    output riscv::priv_lvl_t                        sxrv_mpp_o,
++    output logic                                    sxrv_sfence_o,
++`endif
+     // CVXIF request - SUBSYSTEM
+     output cvxif_req_t cvxif_req_o,
+     // CVXIF response - SUBSYSTEM
+@@ -501,6 +527,21 @@
+       .dcache_wbuffer_not_ni_i(wbuffer_not_ni),
+       .dcls_from_common_i,
+       .dcls_to_common_o
++`ifdef SXRV_CVXIF
++      ,
++      // overlay/patches/0005-sxrv-translation-authority.patch: the scalar core's own
++      // privilege state, handed to the vector memory path rather than re-implemented there.
++      .sxrv_priv_o     (sxrv_priv_o),
++      .sxrv_data_priv_o(sxrv_data_priv_o),
++      .sxrv_translate_o(sxrv_translate_o),
++      .sxrv_satp_ppn_o (sxrv_satp_ppn_o),
++      .sxrv_asid_o     (sxrv_asid_o),
++      .sxrv_sum_o      (sxrv_sum_o),
++      .sxrv_mxr_o      (sxrv_mxr_o),
++      .sxrv_mprv_o     (sxrv_mprv_o),
++      .sxrv_mpp_o      (sxrv_mpp_o),
++      .sxrv_sfence_o   (sxrv_sfence_o)
++`endif
+   );
+ 
+ 

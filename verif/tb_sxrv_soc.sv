@@ -155,6 +155,30 @@ module tb_sxrv_soc;
 
   logic vec_flush;
 
+`ifdef SXRV_CVXIF
+  // ---------------------------------------------------------------------------
+  // The translation authority CVA6 exports (overlay/patches/0005)
+  // ---------------------------------------------------------------------------
+  // These ten are the scalar core's own privilege state, carried out of cva6 unchanged. The
+  // bench does not translate anything with them yet - the walker is the next step - but it
+  // does check the two wiring invariants that a wrong implementation would break, and it
+  // records what the three images actually do to them, because "soc-satp writes satp and
+  // nothing changes" was the observation reports/15 section 15.102 could only make about the
+  // *vector* path. Here it is made about the core's own output.
+  riscv::priv_lvl_t        auth_priv, auth_data_priv, auth_mpp;
+  logic                    auth_translate, auth_sum, auth_mxr, auth_mprv, auth_sfence;
+  logic [CVA6Cfg.PPNW-1:0] auth_satp_ppn;
+  logic [CVA6Cfg.ASID_WIDTH-1:0] auth_asid;
+  int unsigned             auth_priv_bad;        // data_priv != (MPRV ? MPP : priv)
+  int unsigned             auth_mmode_translate; // translation on for an M-mode access
+  int unsigned             auth_sfence_pulses;
+  int unsigned             auth_translate_cycles;
+  int unsigned             auth_priv_events;
+  riscv::priv_lvl_t        auth_last_priv;
+  string                   auth_priv_log;        // M>S>U..., one letter per transition
+  logic [CVA6Cfg.PPNW-1:0] auth_last_ppn;
+`endif
+
   cva6 #(
       .CVA6Cfg      (CVA6Cfg),
       .rvfi_probes_t(rvfi_probes_t),
@@ -203,7 +227,18 @@ module tb_sxrv_soc;
       .sxrv_free_pr_o    (vec_free_pr),
       .sxrv_perf_accept_o(vec_perf_accept),
       .sxrv_perf_dispatch_o(vec_perf_dispatch),
-      .sxrv_perf_dual_o  (vec_perf_dual)
+      .sxrv_perf_dual_o  (vec_perf_dual),
+      // overlay/patches/0005: the scalar core's privilege state, read-only on this side.
+      .sxrv_priv_o       (auth_priv),
+      .sxrv_data_priv_o  (auth_data_priv),
+      .sxrv_translate_o  (auth_translate),
+      .sxrv_satp_ppn_o   (auth_satp_ppn),
+      .sxrv_asid_o       (auth_asid),
+      .sxrv_sum_o        (auth_sum),
+      .sxrv_mxr_o        (auth_mxr),
+      .sxrv_mprv_o       (auth_mprv),
+      .sxrv_mpp_o        (auth_mpp),
+      .sxrv_sfence_o     (auth_sfence)
 `endif
   );
 
@@ -1620,6 +1655,62 @@ module tb_sxrv_soc;
     end
   end
 
+`ifdef SXRV_CVXIF
+  // ---------------------------------------------------------------------------
+  // The authority monitor (overlay/patches/0005)
+  // ---------------------------------------------------------------------------
+  // Two invariants and one history. The invariants are wiring statements that hold in every
+  // cycle of every image, so they cost nothing to check and cannot pass by accident:
+  //
+  //   1. the effective data privilege is MPP when MPRV selects it and the current privilege
+  //      otherwise. This is the bit a vector store's permission check rides on, and getting it
+  //      wrong is invisible in M-mode, which is where every other test in this repository runs.
+  //   2. translation is never on for an access whose effective privilege is M. That is the
+  //      section 15.102 row, and the failure mode is the opposite direction of the review's
+  //      section 5.2 one:
+  //      a machine-mode vector access refused because satp happened to be non-Bare.
+  //
+  // The history is what the three images do to the signals, printed with the numbers, because
+  // "soc-satp passes" and "satp was written and translation stayed off" are the same verdict
+  // and very different facts.
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      auth_priv_bad         <= 0;
+      auth_mmode_translate  <= 0;
+      auth_sfence_pulses    <= 0;
+      auth_translate_cycles <= 0;
+      auth_priv_events      <= 0;
+      auth_last_priv        <= riscv::PRIV_LVL_M;
+      auth_last_ppn         <= '0;
+      auth_priv_log         <= "";
+    end else begin
+      if (auth_data_priv != (auth_mprv ? auth_mpp : auth_priv)) auth_priv_bad <= auth_priv_bad + 1;
+      if (auth_translate && (auth_data_priv == riscv::PRIV_LVL_M))
+        auth_mmode_translate <= auth_mmode_translate + 1;
+      if (auth_sfence) auth_sfence_pulses <= auth_sfence_pulses + 1;
+      if (auth_translate) auth_translate_cycles <= auth_translate_cycles + 1;
+      if (auth_priv != auth_last_priv) begin
+        auth_priv_events <= auth_priv_events + 1;
+        auth_last_priv   <= auth_priv;
+        auth_priv_log    <= {auth_priv_log, (auth_priv == riscv::PRIV_LVL_M) ? "M" :
+                             (auth_priv == riscv::PRIV_LVL_S) ? "S" : "U"};
+        $display("[%0d] authority: priv %s -> %s, translate=%0b asid=%0d", cycles,
+                 (auth_last_priv == riscv::PRIV_LVL_M) ? "M" :
+                 (auth_last_priv == riscv::PRIV_LVL_S) ? "S" : "U",
+                 (auth_priv == riscv::PRIV_LVL_M) ? "M" :
+                 (auth_priv == riscv::PRIV_LVL_S) ? "S" : "U", auth_translate, auth_asid);
+      end
+      if (auth_satp_ppn != auth_last_ppn) begin
+        auth_last_ppn <= auth_satp_ppn;
+        $display("[%0d] authority: satp.PPN=%09h mprv=%0b mpp=%s sum=%0b mxr=%0b", cycles,
+                 auth_satp_ppn, auth_mprv,
+                 (auth_mpp == riscv::PRIV_LVL_M) ? "M" :
+                 (auth_mpp == riscv::PRIV_LVL_S) ? "S" : "U", auth_sum, auth_mxr);
+      end
+    end
+  end
+`endif
+
   task automatic chk(input string what, input bit ok);
     checks++;
     if (!ok) begin
@@ -2039,6 +2130,34 @@ module tb_sxrv_soc;
     // the accept, and the shim's hold cycle is exactly a cycle where the first is true and the
     // second is not.
     chk_empty_free_list();
+
+`ifdef SXRV_CVXIF
+    // The authority (overlay/patches/0005). Both invariants hold in every cycle of every image,
+    // so they are checked unconditionally; the third check is the image's own expectation.
+    chk("authority: data_priv is MPRV ? MPP : priv in every cycle", auth_priv_bad == 0);
+    chk("authority: translation never on for an M-mode access", auth_mmode_translate == 0);
+    if (kernel_name == "smode") begin
+      // The image writes satp and drops to S-mode, so translation has to come on for its data
+      // accesses and the sfence.vma it issues has to reach the port. Before patch 0005 neither
+      // signal existed outside the core; if this fails the export is wired to the wrong net.
+      chk("authority: the smode image turns data translation on", auth_translate_cycles > 0);
+      chk("authority: the smode image reaches S-mode", auth_priv_log != "");
+      chk("authority: the smode image's sfence.vma reaches the port", auth_sfence_pulses > 0);
+    end
+    if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
+        (kernel_name == "gather") || (kernel_name == "smoke")) begin
+      // These run in M-mode with satp.Bare, so translation must stay off for the whole run and
+      // the effective data privilege must stay M: that is what makes "the vector path ignored
+      // translation" a defect rather than a design choice, at least for this image.
+      chk("authority: an M-mode Bare image never translates", auth_translate_cycles == 0);
+      chk("authority: an M-mode Bare image keeps data_priv = M", auth_priv_events == 0);
+    end
+    $display("authority: priv=%s translate_cycles=%0d sfence=%0d satp_ppn=%09h mprv=%0b",
+             (auth_priv_log == "") ? "-" : auth_priv_log, auth_translate_cycles,
+             auth_sfence_pulses, auth_satp_ppn, auth_mprv);
+    if (auth_priv_bad != 0)
+      $display("  FAIL authority: data_priv disagreed with MPRV/MPP in %0d cycles", auth_priv_bad);
+`endif
     // The program's own trap is a one-instruction loop, so "it is done" is "the same PC has
     // retired fifty times in a row", not "nothing retired for a while" - the loop commits.
     chk("the program reached its trap loop", same_pc_count > 50);

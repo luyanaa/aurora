@@ -8864,3 +8864,92 @@ path an authority - `priv`, `MPRV`/`MPP`, `ASID` and the `satp` validity - and t
 fourth section in a row
 that has had to say so, which is itself the argument for doing C before B's last piece rather
 than after.
+
+### 15.109 Stage C, first half: the core exports its own privilege state
+
+§15.108 ended by saying the same sentence for the fourth section running - that the PPN
+substitution cannot be observed until the core exports an authority - so this section stops
+deferring it. Overlay patch **0005** carries ten signals out of `cva6` and adds no logic:
+
+| port | source inside the core | why the vector path needs it |
+| --- | --- | --- |
+| `sxrv_priv_o` | `priv_lvl` | the level the hart is *in*; only diagnostics and the trap path use it |
+| `sxrv_data_priv_o` | `ld_st_priv_lvl_csr_ex` | the level a **data** access is checked against, i.e. after `MPRV` selects `MPP` |
+| `sxrv_translate_o` | `en_ld_st_translation_csr_ex` | one bit: "this data access is translated", not "satp is on" |
+| `sxrv_satp_ppn_o` | `satp_ppn_csr_ex` | the root of the walk |
+| `sxrv_asid_o` | `asid_csr_ex` | two processes' identical VPNs are two translations |
+| `sxrv_sum_o`, `sxrv_mxr_o` | `sum_csr_ex`, `mxr_csr_ex` | the two bits that make `R`/`W`/`X` non-local |
+| `sxrv_mprv_o`, `sxrv_mpp_o` | `mprv`, `mstatus_q.mpp` | exported for the differential; not invertible from the folded pair |
+| `sxrv_sfence_o` | `sfence_vma_commit_controller` | the pulse that must invalidate the vector cache |
+
+The patch touches three files - `csr_regfile.sv` for the two `mstatus` bits that are not already
+an output, `cva6_pipeline.sv` for the port list, `cva6.sv` for the boundary - and every added
+line is inside `` `ifdef SXRV_CVXIF ``, so a build without the define is upstream verbatim. It
+is not a second implementation of anything: each assign reads a net that already exists.
+
+#### 15.109.1 The decision inside the patch: `data_priv`, not `priv`
+
+The one place where a plausible implementation is wrong is which privilege level to export, and
+it is wrong in a way no test in this repository would see, because every test but `soc-smode`
+runs in machine mode. RISC-V says that with `MPRV = 1` a data access is performed with the
+privilege in `MPP`; that is exactly the configuration a kernel uses to touch user memory
+(§15.100.1, the row the reviewer asked to be made runnable). A vector LSU handed `priv_lvl`
+would be told M and would translate nothing, so `vle64` under `MPRV`/`MPP=S` would read a
+*physical* address that the program believes is virtual. So both are exported, `sxrv_priv_o` for
+the trap path and `sxrv_data_priv_o` for the check, and the names are chosen so that the wrong
+choice is visible at the point of use.
+
+`translate` needed no extra gate for machine mode, and that is worth recording because it is the
+mirror image of the same mistake: `csr_regfile` already derives
+`en_translation_o = satp.MODE == MODE_SV && priv_lvl != M`, and the `MPRV` arm adds
+`mprv && MPP != M && satp` in the same expression. So one bit means "translated" and a consumer
+that re-derives it from `satp.MODE != Bare` would refuse legal M-mode vector accesses - which is
+precisely what the reviewer's §5.2 warned about in the other direction.
+
+#### 15.109.2 What the port list now proves, measured
+
+The bench grew a passive monitor (`authority:` lines, five directed checks) that states two
+invariants in every cycle of every image and records what each image does to the signals. Both
+invariants are wiring statements, not data checks, so they cannot pass by accident:
+
+1. `data_priv == (MPRV ? MPP : priv)` - the value a permission check rides on;
+2. translation is never on for an access whose effective privilege is M.
+
+| image | privilege | `translate_cycles` | `sfence` | `satp.PPN` seen at the port | checks |
+| --- | --- | --- | --- | --- | --- |
+| `soc-stream` (M, Bare) | M throughout | 0 | 0 | `0` | 11 / 0 |
+| `soc-satp` (M, writes Sv39 satp at cycle 285) | M throughout | **0** | 0 | `0x80000` | 11 / 0 |
+| `soc-smode` (M → S, satp written in S at 13024) | M→S at 12997 | **1 071** | 1 | `0x8000c` | 13 / 0 |
+
+The middle row is the one worth reading twice. §15.102 wrote Sv39 into `satp` from machine mode
+and observed that the vector loop still ran, and could only report that the *vector* path
+ignored it - the scalar half of the witness was an argument about privilege levels in prose.
+Now the same image shows the core's own `satp.PPN` reaching the port as `0x80000` while
+`translate` stays 0 for every cycle, which is not "translation is missing", it is
+"translation is correctly off for an M-mode data access". The two rows together also show the
+third thing §15.102 could not: `sfence.vma` in the S-mode image reaches the boundary as a pulse
+(once), so a vector cache can be invalidated by the program rather than by nothing.
+
+The wiring is checked statically as well: `make soc-target` now **restores `core/` and re-applies
+all five patches in name order** instead of the previous "already applied?" test. Both `0004` and
+`0005` write `cva6.sv`'s port list, so a tree where `0005` had been applied by hand made
+`git apply --reverse --check` fail for `0004` and print an error that looked exactly like a real
+one. A spurious error next to a real one is worse than no check: the loop now hard-fails on the
+first patch that does not apply, and prints `applied` for each.
+
+#### 15.109.3 What this half of stage C does not do
+
+It exports and observes; it does not translate. Three things are still owed, in this order:
+
+1. `sxrv_ptw`, the single Sv39 walker, so that a miss in the extended `sxrv_l2tlb` can be
+   answered. Until it exists the cache can only be filled by a testbench, which is why stage A
+   is bench-only.
+2. The PPN substitution in `sxrv_hblsu` plus 13/15 into the sequencer's fault path (stage B's
+   last piece). This is the step that makes `make soc-smode` **fail** - and the failure is the
+   deliverable, because the smode image's vector loop uses unmapped addresses and a vector path
+   that translates must page-fault there. The current pass at 13 checks / 0 errors is the bug
+   stage C is defined to remove.
+3. Stage D: the HOLSU's own request queue, one page lookup per gather element.
+
+`make lint` 0 warnings, `make anchors` 6/6, `make gen-check` clean, `make soc-smode` 13 checks /
+0 errors, and the two M-mode images 11 / 0 each.
