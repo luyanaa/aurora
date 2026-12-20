@@ -52,6 +52,7 @@ module tb_sxrv_ptw;
   logic              rsp_u, rsp_g, rsp_a, rsp_d;
   logic [1:0]        rsp_size;
   logic              rsp_fault;
+  logic [63:0]       rsp_vaddr;
   logic [ASID_W-1:0] rsp_asid;
   logic              mem_valid, mem_ready;
   logic [63:0]       mem_addr;
@@ -84,6 +85,7 @@ module tb_sxrv_ptw;
       .rsp_d_o      (rsp_d),
       .rsp_size_o   (rsp_size),
       .rsp_fault_o  (rsp_fault),
+      .rsp_vaddr_o  (rsp_vaddr),
       .rsp_asid_o   (rsp_asid),
       .mem_valid_o  (mem_valid),
       .mem_ready_i  (mem_ready),
@@ -190,6 +192,7 @@ module tb_sxrv_ptw;
   logic              got_u, got_g, got_a, got_d, got_fault;
   logic [1:0]        got_size;
   logic [ASID_W-1:0] got_asid;
+  logic [63:0]       got_vaddr;
   int unsigned       got_cycles;
   int unsigned       pte_before;
   int unsigned       walks_before;
@@ -227,6 +230,7 @@ module tb_sxrv_ptw;
     got_size  = rsp_size;
     got_fault = rsp_fault;
     got_asid  = rsp_asid;
+    got_vaddr = rsp_vaddr;
     rsp_ready = 1'b1;
     @(posedge clk);
     rsp_ready = 1'b0;
@@ -372,6 +376,52 @@ module tb_sxrv_ptw;
     // ppn = {pte_ppn[43:18], vaddr[29:12]}.
     chk("1 GiB: sub-page bits come from the virtual address",
         got_ppn == {PPN_1G[43:18], VA_1G[29:12]});
+
+    // ---------------------------------------------------------------- reserved bits
+    // This core implements neither Svnapot nor Svpbmt, so both encodings are reserved and must
+    // fault rather than be ignored: ignoring N maps 4 KiB where the program asked for 64 KiB,
+    // and ignoring a non-zero PBMT ignores a cache-attribute request.
+    build_tables(1'b1, 1'b1);
+    mem[paddr(PPN_L0, 0)] = pte(PPN_LEAF, 1'b1, 1'b1, 1'b0, 1'b0, 1'b0, 1'b1, 1'b1, 1'b1) |
+                            64'h8000_0000_0000_0000;   // N set (Svnapot)
+    walk(VA_4K, 9'd0);
+    chk("N set with Svnapot unimplemented: fault", got_fault);
+
+    build_tables(1'b1, 1'b1);
+    mem[paddr(PPN_L0, 0)] = pte(PPN_LEAF, 1'b1, 1'b1, 1'b0, 1'b0, 1'b0, 1'b1, 1'b1, 1'b1) |
+                            64'h2000_0000_0000_0000;   // PBMT = 01 (Svpbmt)
+    walk(VA_4K, 9'd0);
+    chk("PBMT non-zero with Svpbmt unimplemented: fault", got_fault);
+
+    // A reserved bit in a *non-leaf* entry is the same fault, and U/A/D on a non-leaf are
+    // reserved too - a table that sets them describes something that is not a page table.
+    build_tables(1'b1, 1'b1);
+    mem[paddr(PPN_L1, 0)] = ptr(PPN_L0) | 64'h0000_0000_0000_0010;   // U on a pointer
+    walk(VA_4K, 9'd0);
+    chk("U set on a non-leaf PTE: fault", got_fault);
+
+    // ---------------------------------------------------------------- canonical form
+    // Sv39 canonical: bits 63:39 must repeat bit 38. 0x0000_0080_0000_0000 has bit 39 set and bit
+    // 38 clear, so it is not canonical; its low 39 bits would alias onto 0 if the check were
+    // missing, which is the failure mode that matters - a wrong page, not a fault.
+    build_tables(1'b1, 1'b1);
+    pte_before    = perf_pte;
+    walks_before  = perf_faults;
+    walk(64'h0000_0080_0000_0000, 9'd0);
+    chk("non-canonical address: fault", got_fault);
+    // Refused at the request, so with no PTE read at all: a walk's worth of latency saved and,
+    // more to the point, no bus transaction for an address the ISA says cannot exist.
+    chk("non-canonical address: counted, and no PTE was read for it",
+        (perf_faults - walks_before) == 32'd1 && (perf_pte == pte_before));
+    chk("non-canonical address: tval names it", got_vaddr == 64'h0000_0080_0000_0000);
+
+    // ---------------------------------------------------------------- G propagation
+    // A non-leaf G makes every page below it global. Reading only the leaf's own bit would leave
+    // these pages non-global, and an ASID-specific sfence would then evict a kernel's direct map.
+    build_tables(1'b1, 1'b1);
+    mem[paddr(PPN_L1, 0)] = ptr(PPN_L0) | 64'h0000_0000_0000_0020;   // G on the pointer
+    walk(VA_4K, 9'd0);
+    chk("G on a non-leaf PTE propagates to the leaf's answer", !got_fault && got_g);
 
     // ---------------------------------------------------------------- bus error
     build_tables(1'b1, 1'b1);

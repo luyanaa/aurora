@@ -201,6 +201,21 @@ module sxrv_l2tlb #(
   assign req_ready_o = ~pend & ~rsp_valid;
 
   // ---------------------------------------------------------------------------
+  // Sv39 canonical form, checked before the lookup
+  // ---------------------------------------------------------------------------
+  // Bits 63:39 must repeat bit 38. This has to be decided *before* the array is consulted, and
+  // that is the whole point of putting it here rather than in the walker: a non-canonical address
+  // whose low 39 bits happen to match a cached translation would otherwise hit, and the process
+  // would read or write a page it never named. The walker checks the same thing on the address it
+  // is given (reports/15 section 15.114), so a caller that bypasses the cache is covered too; the
+  // duplication is deliberate because a security check in one of two paths is not a check.
+  logic [2:0] noncanonical;
+  always_comb begin
+    for (int unsigned p = 0; p < 3; p++)
+      noncanonical[p] = (req_vaddr_i[p][63:39] != {25{req_vaddr_i[p][38]}});
+  end
+
+  // ---------------------------------------------------------------------------
   // Acceptance
   // ---------------------------------------------------------------------------
   logic [2:0] accept;
@@ -297,7 +312,13 @@ module sxrv_l2tlb #(
       for (int unsigned p = 0; p < 3; p++) begin
         if (accept[p]) begin
           if (req_priv_i[p] == 2'b11) perf_m_req <= perf_m_req + 32'd1;
-          if (hit[p]) begin
+          if (noncanonical[p]) begin
+            // A page fault of the access's own kind, and nothing is filled: the cache must not
+            // learn a translation for an address the ISA says cannot exist.
+            rsp_valid[p] <= 1'b1;
+            rsp_cause[p] <= req_is_store_i[p] ? 4'd15 : 4'd13;
+            perf_fault   <= perf_fault + 32'd1;
+          end else if (hit[p]) begin
             rsp_valid[p] <= 1'b1;
             rsp_ppn[p]   <= hit_ppn[p];
             rsp_size[p]  <= hit_size[p];

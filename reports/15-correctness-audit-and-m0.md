@@ -9175,3 +9175,72 @@ Named so the next section cannot claim them:
 `make sim-ptw` 36 checks / 0 errors, `make sim-xl` 34 checks / 0 errors, `make check`
 **1 303 checks / 0 errors** (1 297 before: two more in the walker's bench and four in the
 translator's).
+
+### 15.114 §5.3: the canonical check belongs before the lookup, and it was not
+
+The review's §5.3 is the sharpest of the remaining findings, because the failure mode is not a
+wrong fault - it is a *hit*. Sv39 requires bits 63:39 of a virtual address to repeat bit 38. An
+implementation that only masks the low 39 bits (which is what a tag comparison does) will let a
+non-canonical address alias onto a canonical one, and if that canonical page is in the cache the
+access succeeds against a page the program never named.
+
+So the check is in two places, on purpose:
+
+| where | what it protects |
+| --- | --- |
+| `sxrv_l2tlb`, at request acceptance **before** the array is consulted | a cached translation must not answer a non-canonical address. This is the one that matters |
+| `sxrv_ptw`, at request acceptance **before** the first PTE read | a caller that bypasses the cache, and no bus transaction for an address that cannot exist |
+
+Both refuse with cause 13 or 15, chosen by whether the access is a store, and neither fills
+anything: a faulting lookup must not teach the cache a translation. That last property is its own
+bench check (L36), because it is the difference between a fault and a slow leak.
+
+The walker's copy is not redundant with the cache's, and the reason is the second half of the
+review's sentence: "canonical 检查应当在 TLB hit 和 miss 之前". A miss is exactly the path where the
+walker runs, so a check only in the cache would leave the walk itself unprotected against the
+address it is about to use.
+
+#### 15.114.1 The reserved bits, and why "not implemented" means "fault"
+
+The same section of the review lists what else the walker must refuse. All of it is now in one
+`pte_bad` expression, which is the only place a PTE is judged:
+
+| field | rule | why it cannot be ignored |
+| --- | --- | --- |
+| `N` (bit 63) | must be 0, Svnapot not implemented | ignoring it maps 4 KiB where the program asked for a contiguous 64 KiB run |
+| PBMT (bits 62:61) | must be 0, Svpbmt not implemented | a cache-attribute request the process may be relying on |
+| bits 60:54 | must be 0, reserved | a future extension's encodings are reserved *now* |
+| `U`/`A`/`D` on a non-leaf | must be 0 | only a leaf defines them; a table that sets them is not a page table |
+| `G` on a non-leaf | **propagates**, not refused | a kernel's global direct map marks the *upper* entries, not every leaf |
+
+`G` is the interesting row because it is the one case where the correct answer is to carry a bit
+down rather than to fault: a non-leaf PTE with `G` set makes every page below it global, so the
+walker accumulates it on the way down and ORs it into the answer. Reading only the leaf's own bit
+would leave those pages non-global, and then an ASID-specific `sfence.vma` would evict a mapping
+that must survive it - the same failure the cache's bench (L25) already tests from the other side.
+
+#### 15.114.2 Measured
+
+| bench | before | now |
+| --- | --- | --- |
+| `tb_sxrv_ptw` | 36 | **43** - N, PBMT, non-leaf `U`, non-canonical (fault, no PTE read, `tval`), `G` propagation |
+| `tb_sxrv_periph` (L34-L36) | 55 | **58** - non-canonical faults instead of hitting, cause 15 for a store, and nothing is filled |
+
+The walker also grew `rsp_vaddr_o`, the address the walk was for: for a fault that is the faulting
+virtual address, which is the `tval` the sequencer's fault channel needs and which the walker
+previously kept to itself.
+
+`make check` is **1 313 checks / 0 errors** - 1 303 before, and the difference is the seven new
+walker checks and the three in the cache's bench.
+
+Two of the new walker checks failed on their first run for reasons worth recording. The
+non-canonical test initially asserted "counted as a fault" against a cumulative counter, which
+would have passed for the wrong reason; it is now a delta *and* a "no PTE was read" - and that
+second half failed, which is how the walker's check was found to be running after the first PTE
+read rather than before it. The fix is not cosmetic: it removes one memory round trip from every
+faulting address.
+
+**Still open from §15.113.4:** the fault *class* (§5.4 - a page-walk access fault is 5/7, not
+13/15, and it needs to travel PTW → TLB → `xlate` → LSU → retirement), the fault metadata and
+`vstart` (§5.5), the AXI backpressure tests (§6), and the fully associative TLB cost question
+(§7).

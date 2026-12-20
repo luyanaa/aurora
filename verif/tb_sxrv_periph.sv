@@ -560,6 +560,24 @@ module tb_sxrv_periph;
       tlb_lookup(0, 64'h0000_0000_0000_7000, 9'd0, 2'b11, 1'b0, 1'b0, 1'b0, c, sz);
       check("L33 an M-mode request is reported, not translated",
             tlb_perf_mreq == misses_before + 1);
+
+      // L34/L35: Sv39 canonical form, decided before the array is consulted.
+      //
+      // The page at 0x0000_0000_0000_8000 is in the cache by now. A non-canonical address whose
+      // low 39 bits are the same page must fault instead of hitting it: if the check were after
+      // the lookup, or missing, the process would read or write a page it never named. The second
+      // check is the positive control - the canonical sign-extended form of the *same* low bits
+      // must be a different page, not a fault and not the same entry.
+      tlb_lookup(0, 64'h0000_0000_0000_8000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      tlb_lookup(0, 64'h0000_0080_0000_8000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L34 a non-canonical address faults instead of hitting", c == 4'd13);
+      misses_before = tlb_misses;
+      tlb_lookup(0, 64'h0000_0080_0000_8000, 9'd0, 2'b01, 1'b1, 1'b0, 1'b0, c, sz);
+      check("L35 the same address as a store is cause 15", c == 4'd15);
+      // The faulting lookup must not have filled anything: the canonical page still hits.
+      misses_before = tlb_misses;
+      tlb_lookup(0, 64'h0000_0000_0000_8000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L36 a non-canonical request fills nothing", tlb_misses == misses_before);
     end
 
     $display("---------------------------------------------");

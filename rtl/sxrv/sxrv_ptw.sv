@@ -72,6 +72,9 @@ module sxrv_ptw #(
     output logic              rsp_d_o,
     output logic [1:0]        rsp_size_o,      // 00 4 KiB, 01 2 MiB, 10 1 GiB
     output logic              rsp_fault_o,
+    // The address the walk was for. For a fault this is the faulting virtual address, which is
+    // what the sequencer puts in the fault channel's `tval`.
+    output logic [63:0]       rsp_vaddr_o,
     output logic [ASID_W-1:0] rsp_asid_o,
     // ---------------------------------------------------------------- PTE read port
     output logic              mem_valid_o,
@@ -122,6 +125,10 @@ module sxrv_ptw #(
   logic [PPN_W-1:0]  rsp_ppn_q;
   logic [2:0]        rsp_perm_q;
   logic              rsp_u_q, rsp_g_q, rsp_a_q, rsp_d_q;
+  // G accumulates on the way down: a non-leaf PTE with G set makes every page below it global,
+  // which is what a kernel's global direct map relies on. Reading only the leaf's own bit would
+  // leave those pages non-global, and an ASID-specific sfence would then evict them.
+  logic              g_acc_q;
   logic [1:0]        rsp_size_q;
   logic              rsp_fault_q;
 
@@ -171,9 +178,41 @@ module sxrv_ptw #(
   // address. A non-zero field is a malformed table, not a page: fault rather than guess.
   assign misaligned = ((level_q == 2'd1) && (p_ppn[8:0]  != '0)) ||
                       ((level_q == 2'd2) && (p_ppn[17:0] != '0));
+  // ---------------------------------------------------------------------------
+  // The extension bits this core does not implement
+  // ---------------------------------------------------------------------------
+  // A PTE may carry Svnapot's N, Svpbmt's PBMT, or a bit a future extension will define. An
+  // implementation that does not implement the extension must treat *its* encodings as reserved
+  // and fault, not ignore them: silently ignoring N would map one 4 KiB page where the process
+  // asked for a 64 KiB napot page, and ignoring a non-zero PBMT would ignore a cache-attribute
+  // request whose effect the process may be relying on. This core implements neither (section
+  // 15.106.1: 2024 privileged, Svade, no Svvptc, and the two cache-extension decisions are the
+  // same kind of "not implemented, therefore reserved"), so both fault.
+  logic p_n, pbmt_nz, rsv_nz;
+  assign p_n        = pte_q[63];
+  assign pbmt_nz    = |pte_q[62:61];
+  assign rsv_nz     = |pte_q[60:54];
+  // A non-leaf PTE's U, A and D are reserved and must be zero; only a leaf defines them.
+  logic nonleaf_rsv;
+  assign nonleaf_rsv = is_pointer & (p_u | p_a | p_d);
+
   // Everything that is decided from the PTE alone, in one place so the bench can be read
   // against the specification rather than against the state machine.
-  assign pte_bad    = (p_v == 1'b0) | leaf_bad | (is_leaf & misaligned);
+  assign pte_bad    = (p_v == 1'b0) | leaf_bad | (is_leaf & misaligned) |
+                      p_n | pbmt_nz | rsv_nz | nonleaf_rsv;
+
+  // Sv39 canonical form: bits 63:39 must repeat bit 38. A non-canonical address must fault - and
+  // fault as a page fault of the access's own kind - because the alternative is that it aliases
+  // onto whatever the upper bits happen to be truncated to. The TLB checks this before its own
+  // lookup (section 15.114); this copy exists because the walker is also reachable on its own and
+  // a check that only one of the two does is a check that will be forgotten.
+  logic va_noncanonical;
+  assign va_noncanonical = (vaddr_q[63:39] != {25{vaddr_q[38]}});
+  // The same test on the *incoming* request, because a non-canonical address must be refused
+  // before the first PTE is fetched: reading memory for an address the ISA says cannot exist is a
+  // bus transaction nobody needs, and it delays the fault by a walk's worth of latency.
+  logic req_noncanonical;
+  assign req_noncanonical = (req_vaddr_i[63:39] != {25{req_vaddr_i[38]}});
 
   // The physical page, with the sub-page bits taken from the virtual address for a superpage.
   logic [PPN_W-1:0] ppn_leaf;
@@ -223,7 +262,7 @@ module sxrv_ptw #(
   // a truncated tree, and the run that produced it wrote a pointer where a page belonged. It
   // must fault rather than return a PPN nobody asked for.
   assign walk_bad   = (state == S_DECIDE) &&
-                      (pte_bad | bus_error_q | (is_pointer && (level_q == 2'd0)));
+                      (pte_bad | bus_error_q | va_noncanonical | (is_pointer && (level_q == 2'd0)));
 
   // The bus error arrives with the read, so it is latched and interpreted one cycle later with
   // the PTE - a response that carried an error is not a valid entry whatever its data says.
@@ -243,7 +282,7 @@ module sxrv_ptw #(
     if (flush_now && (state != S_IDLE) && (state != S_KILL_DR))
       state_n = (mem_out_q || mem_accept) ? S_KILL_DR : S_IDLE;
     else unique case (state)
-      S_IDLE:   if (take_req)     state_n = S_REQ;
+      S_IDLE:   if (take_req)     state_n = req_noncanonical ? S_RESP : S_REQ;
       S_REQ:    if (mem_ready_i)  state_n = S_WAIT;
       S_WAIT:   if (mem_rvalid_i) state_n = S_DECIDE;
       S_DECIDE: begin
@@ -272,6 +311,7 @@ module sxrv_ptw #(
       rsp_perm_q  <= '0;
       rsp_u_q     <= 1'b0;
       rsp_g_q     <= 1'b0;
+      g_acc_q     <= 1'b0;
       rsp_a_q     <= 1'b0;
       rsp_d_q     <= 1'b0;
       rsp_size_q  <= 2'b00;
@@ -310,8 +350,12 @@ module sxrv_ptw #(
             asid_q      <= req_asid_i;
             level_q     <= 2'd2;
             table_q     <= satp_ppn_i;
-            rsp_fault_q <= 1'b0;
+            g_acc_q     <= 1'b0;
             walks_q     <= walks_q + 1'b1;
+            // A non-canonical request is answered with a fault and no memory traffic; a
+            // canonical one starts with a clean fault flag.
+            rsp_fault_q <= req_noncanonical;
+            if (req_noncanonical) faults_q <= faults_q + 1'b1;
           end
         end
         S_REQ: begin
@@ -326,7 +370,7 @@ module sxrv_ptw #(
               rsp_ppn_q   <= ppn_leaf;
               rsp_perm_q  <= {p_r, p_w, p_x};
               rsp_u_q     <= p_u;
-              rsp_g_q     <= p_g;
+              rsp_g_q     <= p_g | g_acc_q;
               rsp_a_q     <= p_a;
               rsp_d_q     <= p_d;
               rsp_size_q  <= size_of_level;
@@ -340,6 +384,7 @@ module sxrv_ptw #(
         S_NEXT: begin
           level_q <= level_q - 1'b1;
           table_q <= p_ppn;
+          g_acc_q <= g_acc_q | p_g;
         end
         default: ;
       endcase
@@ -356,6 +401,7 @@ module sxrv_ptw #(
   assign rsp_size_o  = rsp_size_q;
   assign rsp_fault_o = rsp_fault_q;
   assign rsp_asid_o  = asid_q;
+  assign rsp_vaddr_o = vaddr_q;
 
   // No new walk while a killed read is outstanding: the read's data would be interpreted as the
   // new walk's first PTE.
