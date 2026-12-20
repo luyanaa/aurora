@@ -940,8 +940,17 @@ module sxrv_hblsu #(
   // ---------------------------------------------------------------------------
   // Store datapath: drain reads, beat assembly, AW/W arbitration, B collection
   // ---------------------------------------------------------------------------
-  logic [LANES-1:0]            st_aw_done;
-  logic [LANES-1:0]            st_b_done;
+  logic [LANES-1:0]            st_aw_done;      // the lane has issued its last address phase
+  // A lane's window may straddle a page and an AXI burst may not, so one lane can owe more than
+  // one address phase. `st_aw_beats` is how many beats the addresses issued so far cover: the
+  // arbiter offers the lane again until it reaches `op_beats`. `w_chunk_q` is the beat count of
+  // the chunk in flight, so the data phase knows where its own WLAST is without re-deriving it
+  // from a cursor that has already moved.
+  logic [LANES-1:0][CNT_W-1:0] st_aw_beats;
+  logic [CNT_W-1:0]            w_chunk_q;
+  // One B per address phase, so a split lane is owed two: a flag would let the second response
+  // arrive after the operation had already been declared done.
+  logic [LANES-1:0][CNT_W-1:0] st_b_pend;
   logic [LANES-1:0][CNT_W-1:0] st_rd_num;                    // beats pushed to the fifo
   logic [LANES-1:0][CNT_W-1:0] st_iss_beat;                   // beat being addressed
   logic [LANES-1:0][CNT_W-1:0] st_cap_beat;                  // its beat
@@ -1008,16 +1017,31 @@ module sxrv_hblsu #(
       k = (int'(w_rr) + int'(i) - 1) % LANES;
       // Same rule as the AR arbiter: a lane with zero beats has no address phase, so it
       // is not eligible and it also is not owed a B response (see st_lane_done).
-      if (st_active_q && st_go_q && !st_aw_done[LANE_W'(k)] && (op_beats[LANE_W'(k)] != '0)) begin
+      if (st_active_q && st_go_q && (st_aw_beats[LANE_W'(k)] < op_beats[LANE_W'(k)])) begin
         w_gnt_any = 1'b1;
         w_gnt     = LANE_W'(k);
       end
     end
   end
 
+  // The chunk the next address phase may carry: whatever the lane still owes, clipped to the
+  // page it starts in. The same rule the read side applies to a run, and what makes a straddling
+  // store two bursts instead of one illegal one.
+  logic [CNT_W-1:0] w_chunk_c;
+  always_comb begin
+    automatic int unsigned off, left, beats;
+    off   = (int'(base_q[11:0]) + int'(w_lane) * int'(LANE_BYTES)
+             + int'(st_aw_beats[w_lane]) * int'(BUS_BYTES)) % int'(PAGE_BYTES);
+    left  = (int'(PAGE_BYTES) - off) / int'(BUS_BYTES);
+    beats = int'(op_beats[w_lane]) - int'(st_aw_beats[w_lane]);
+    if (beats > left) beats = left;
+    w_chunk_c = CNT_W'(beats);
+  end
+
   assign axi_awid_o    = AXI_ID_W'(w_lane);
-  assign axi_awaddr_o  = 32'(base_q + (64'(w_lane) * 64'(LANE_BYTES)));
-  assign axi_awlen_o   = 8'(op_beats[w_lane] - CNT_W'(1));
+  assign axi_awaddr_o  = 32'(base_q + (64'(w_lane) * 64'(LANE_BYTES))
+                             + 64'(st_aw_beats[w_lane]) * 64'(BUS_BYTES));
+  assign axi_awlen_o   = 8'(w_chunk_c - CNT_W'(1));
   assign axi_awsize_o  = 3'(SIZE_LOG);
   assign axi_awburst_o = 2'b01;                                     // INCR
   // The grant is locked in w_lane for the whole burst, so the AW of the next lane
@@ -1079,8 +1103,7 @@ module sxrv_hblsu #(
   assign axi_wstrb_o = ((w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) ?
                         wstrb_last : wstrb_full) & wstrb_m;
   assign axi_wvalid_o = (w_state == W_DATA) && (st_cnt[w_lane] != '0) && st_go_q;
-  assign axi_wlast_o  = (w_state == W_DATA) &&
-                        (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1)));
+  assign axi_wlast_o  = (w_state == W_DATA) && (w_beat == BEAT_W'(w_chunk_q - CNT_W'(1)));
 
   assign aw_fire = axi_awvalid_o && axi_awready_i;
   assign w_fire  = axi_wvalid_o && axi_wready_i;
@@ -1088,7 +1111,7 @@ module sxrv_hblsu #(
   // B channel: one response per AW, so a response is only legal for a lane whose AW was
   // accepted and whose response is still missing.
   assign b_lane      = axi_bid_i[LANE_W-1:0];
-  assign axi_bready_o = st_active_q && (|(st_aw_done & ~st_b_done));
+  assign axi_bready_o = st_active_q && (|st_b_pend);
   assign b_fire      = axi_bvalid_i && axi_bready_o;
 
   // ---------------------------------------------------------------------------
@@ -1134,7 +1157,8 @@ module sxrv_hblsu #(
       // immediately, and it owes no B response because it never issued an AW, which is
       // what lets vl = 0 complete on the cycle after it is accepted.
       st_lane_done[l] = (st_rd_num[l] == op_beats[l]) && (st_cnt[l] == '0) &&
-                        ((op_beats[l] == '0) || st_b_done[l]);
+                        ((op_beats[l] == '0) ||
+                         (st_aw_done[l] && (st_b_pend[l] == '0)));
     end
   end
 
@@ -1501,8 +1525,10 @@ module sxrv_hblsu #(
   // ---------------------------------------------------------------------------
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      st_aw_done <= '0;
-      st_b_done  <= '0;
+      st_aw_done  <= '0;
+      st_aw_beats <= '0;
+      st_b_pend   <= '0;
+      w_chunk_q   <= '0;
       st_rd_num  <= '0;
       st_iss_beat<= '0;
       st_cap_beat <= '0;
@@ -1515,8 +1541,10 @@ module sxrv_hblsu #(
       w_rr       <= '0;
       w_beat     <= '0;
     end else if (st_clr) begin
-      st_aw_done <= '0;
-      st_b_done  <= '0;
+      st_aw_done  <= '0;
+      st_aw_beats <= '0;
+      st_b_pend   <= '0;
+      w_chunk_q   <= '0;
       st_rd_num  <= '0;
       st_iss_beat<= '0;
       st_cap_beat <= '0;
@@ -1562,15 +1590,19 @@ module sxrv_hblsu #(
         end
         W_AW: begin
           if (aw_fire) begin
-            st_aw_done[w_lane] <= 1'b1;
-            w_rr               <= LANE_W'((int'(w_lane) + 1) % LANES);
-            w_beat             <= '0;
-            w_state            <= W_DATA;
+            w_chunk_q           <= w_chunk_c;
+            st_aw_beats[w_lane] <= st_aw_beats[w_lane] + w_chunk_c;
+            st_b_pend[w_lane]   <= st_b_pend[w_lane] + CNT_W'(1);
+            if ((st_aw_beats[w_lane] + w_chunk_c) == op_beats[w_lane])
+              st_aw_done[w_lane] <= 1'b1;
+            w_rr                <= LANE_W'((int'(w_lane) + 1) % LANES);
+            w_beat              <= '0;
+            w_state             <= W_DATA;
           end
         end
         W_DATA: begin
           if (w_fire) begin
-            if (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) begin
+            if (w_beat == BEAT_W'(w_chunk_q - CNT_W'(1))) begin
               // Straight into the next address phase rather than through W_IDLE: the arbiter's
               // answer for the next lane is available here already, because w_gnt looks at
               // st_aw_done and op_beats and this lane's st_aw_done was set when its own address was
@@ -1593,7 +1625,7 @@ module sxrv_hblsu #(
       endcase
       // B channel: tag the response by ID so out-of-order responses would still land
       // on the right lane.
-      if (b_fire) st_b_done[b_lane] <= 1'b1;
+      if (b_fire) st_b_pend[b_lane] <= st_b_pend[b_lane] - CNT_W'(1);
     end
   end
 
@@ -1743,13 +1775,16 @@ module sxrv_hblsu #(
       if (axi_rresp_i !== 2'b00) $fatal(1, "sxrv_hblsu: read error response");
     end
     if (w_fire) begin
-      if (!(st_active_q && st_aw_done[w_lane] && (st_cnt[w_lane] != '0)))
+      // A beat is legal while the lane's *chunk* is open, which is a stricter condition than the
+      // lane's last address phase having been issued: the whole point of the split is that the
+      // lane is not done addressing when its first WLAST goes out.
+      if (!(st_active_q && (st_b_pend[w_lane] != '0) && (st_cnt[w_lane] != '0)))
         $fatal(1, "sxrv_hblsu: W beat accepted without a matching AW");
-      if (axi_wlast_o !== (w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))))
-        $fatal(1, "sxrv_hblsu: WLAST does not fall on the last beat of the burst");
+      if (axi_wlast_o !== (w_beat == BEAT_W'(w_chunk_q - CNT_W'(1))))
+        $fatal(1, "sxrv_hblsu: WLAST does not fall on the last beat of the chunk");
     end
     if (b_fire) begin
-      if (!(st_active_q && st_aw_done[b_lane] && !st_b_done[b_lane]))
+      if (!(st_active_q && (st_b_pend[b_lane] != '0)))
         $fatal(1, "sxrv_hblsu: B response without a matching AW");
       if (axi_bresp_i !== 2'b00) $fatal(1, "sxrv_hblsu: write error response");
     end
@@ -1774,10 +1809,11 @@ module sxrv_hblsu #(
     end
     if (aw_fire) begin
       if ((axi_awsize_o !== 3'(SIZE_LOG)) || (axi_awburst_o !== 2'b01) ||
-          (axi_awlen_o !== 8'(op_beats[w_lane] - CNT_W'(1))))
-        $fatal(1, "sxrv_hblsu: AW payload is not this lane's burst shape");
-      if (64'(axi_awaddr_o) != (base_q + 64'(w_lane) * 64'(LANE_BYTES)))
-        $fatal(1, "sxrv_hblsu: AW address is not base + lane * LANE_BYTES");
+          (axi_awlen_o !== 8'(w_chunk_c - CNT_W'(1))))
+        $fatal(1, "sxrv_hblsu: AW payload is not the chunk's shape");
+      if (64'(axi_awaddr_o) != (base_q + 64'(w_lane) * 64'(LANE_BYTES)
+                                + 64'(st_aw_beats[w_lane]) * 64'(BUS_BYTES)))
+        $fatal(1, "sxrv_hblsu: AW address is not the chunk's start");
       if (op_beats[w_lane] == '0)
         $fatal(1, "sxrv_hblsu: AW issued for a lane with no elements");
     end

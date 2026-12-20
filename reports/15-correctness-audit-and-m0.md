@@ -8788,3 +8788,79 @@ flip happens when
 > `satp` cannot decide whether to translate in the first place. The table's row for B should
 read "translate the
 > page, split the burst, raise 13/15" with the flip moved to C.
+
+### 15.108 Stage B, second half: the store splits too, and pays one B per address phase
+
+§15.107.2 named the store path as still crossing a page and said the fix was "a change of shape
+rather than a
+clamp", because the write engine carried one `w_lane` and a fixed `op_beats[w_lane]` for the
+whole lane window. The
+shape change is small once the chunk is named: a per-lane *cursor* over the beats its address
+phases have covered
+(`st_aw_beats`), a chunk length recomputed from that cursor and clipped to the page, and then
+the existing
+`W_AW → W_DATA → W_AW` loop does the split for free.
+
+    w_chunk_c = min(op_beats - st_aw_beats, beats to page end at base + lane*LANE_BYTES + st_aw_beats*64)
+    AWADDR    = base + lane*LANE_BYTES + st_aw_beats*64
+    AWLEN     = w_chunk_c - 1
+    WLAST     = (w_beat == w_chunk_q - 1)
+
+The arbiter offers a lane again while `st_aw_beats < op_beats`, which is the old `!st_aw_done`
+condition generalised;
+`st_aw_done` is now set only when the last chunk is issued, so `st_lane_done` still means what
+it said.
+
+#### 15.108.1 One B per address phase, which a flag could not express
+
+`st_b_done[l]` was a single bit, so a lane that issued two address phases would have declared
+itself done on the
+first response and let the second arrive after the operation retired. It is now `st_b_pend[l]`,
+a counter: +1 at
+each `aw_fire`, -1 at each `b_fire`, and `axi_bready_o` is the OR of the counters. That is the
+same class of error
+as §15.1's `count` overwrite and §15.70's fifo accounting - a one-bit flag standing in for a
+number - and it would
+have been invisible until a split store's *second* response landed late.
+
+Three internal assertions had to learn the chunk, and each one is a check that was previously
+true by construction:
+
+| assertion | old condition | why it had to change |
+| --- | --- | --- |
+| AW payload | `arlen == op_beats - 1` | the burst is now the chunk, not the window |
+| AW address | `addr == base + lane * LANE_BYTES` | the second chunk starts mid-window |
+| W beat / WLAST | the lane's last address phase had been issued | the lane is not done addressing when its first WLAST goes out |
+
+#### 15.108.2 The bench had the same one-burst assumption on the write side
+
+`axi_aw_bad` required `awlen == vl_lane_beats - 1` and `exp_b_resps` counted one response per
+lane, so the write
+monitor now mirrors the read one: a per-lane `aw_left`/`aw_next` cursor, `vl_op_bursts_at` for
+the address-phase
+budget and for the B budget. The directed test stores to the same straddling base with a full
+mask:
+
+| quantity | value |
+| --- | --- |
+| base | `0x8000_4E80` (lane 1 straddles `0x8000_5000`) |
+| AW bursts | **5** - four lanes, one split |
+| W beats | 16 |
+| B responses | **5**, one per address phase rather than one per lane |
+| AW burst leaving a page | **0** |
+| data | every element byte-exact, tail untouched |
+
+`make sim` is **1 210 checks / 0 errors** and `make check` 1 233 / 0. Both address channels now have a page-crossing
+counter that no test can
+silently pass, which is the property that matters: the number that would have caught the
+original bug three hundred
+sections ago is a monitor, not a test.
+
+#### 15.108.3 What stage B still owes
+
+The PPN substitution and the 13/15 into the sequencer's fault path. Neither can be observed
+until stage C gives the
+path an authority - `priv`, `MPRV`/`MPP`, `ASID` and the `satp` validity - and this is the
+fourth section in a row
+that has had to say so, which is itself the argument for doing C before B's last piece rather
+than after.

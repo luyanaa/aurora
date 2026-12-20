@@ -596,7 +596,9 @@ module tb_hblsu_env #(
   // owes, rather than assuming one burst per lane.
   logic [LANES-1:0][8:0] ar_left;
   logic [LANES-1:0][63:0] ar_next;
-  int unsigned           ar_split;
+  logic [LANES-1:0][8:0] aw_left;
+  logic [LANES-1:0][63:0] aw_next;
+  int unsigned           ar_split, aw_split;
   int unsigned           w_owner;
   int unsigned           w_len [LANES];
   int unsigned           exp_r_beats, exp_w_beats, exp_ar_bursts, exp_aw_bursts;
@@ -617,6 +619,8 @@ module tb_hblsu_env #(
       for (int unsigned l = 0; l < LANES; l++) begin
         ar_left[l] <= 9'(vl_lane_beats(int'(req.vl), l));
         ar_next[l] <= req.rs1 + 64'(l * ELEMS * 8);
+        aw_left[l] <= 9'(vl_lane_beats(int'(req.vl), l));
+        aw_next[l] <= req.rs1 + 64'(l * ELEMS * 8);
       end
       if (req.op == sxrv_pkg::OP_VLD) begin
         // Split-aware: a lane window that straddles a page boundary owes two bursts, so the
@@ -624,9 +628,10 @@ module tb_hblsu_env #(
         exp_ar_bursts <= exp_ar_bursts + vl_op_bursts_at(req.rs1, int'(req.vl));
         exp_r_beats   <= exp_r_beats + vl_op_beats(int'(req.vl));
       end else begin
-        exp_aw_bursts <= exp_aw_bursts + vl_op_bursts(int'(req.vl));
+        exp_aw_bursts <= exp_aw_bursts + vl_op_bursts_at(req.rs1, int'(req.vl));
         exp_w_beats   <= exp_w_beats + vl_op_beats(int'(req.vl));
-        exp_b_resps   <= exp_b_resps + vl_op_bursts(int'(req.vl));
+        // One B per address phase, so the split shows up here as well.
+        exp_b_resps   <= exp_b_resps + vl_op_bursts_at(req.rs1, int'(req.vl));
       end
     end
   end
@@ -646,7 +651,10 @@ module tb_hblsu_env #(
       rd_owed       <= '0;
       ar_left       <= '0;
       ar_next       <= '0;
+      aw_left       <= '0;
+      aw_next       <= '0;
       ar_split      <= '0;
+      aw_split      <= '0;
       wr_owed       <= 0;
       b_owed        <= '0;
       w_pos         <= '0;
@@ -689,11 +697,23 @@ module tb_hblsu_env #(
       // ---- writes
       if (awvalid && awready) begin
         axi_aw_bursts <= axi_aw_bursts + 1;
-        if ((awlen != 8'(vl_lane_beats(axi_vl, int'(awid[$clog2(LANES)-1:0])) - 1)) ||
-            (awsize != 3'(6)) || (awburst != 2'b01))
-          axi_aw_bad <= axi_aw_bad + 1;
-        if (vl_lane_beats(axi_vl, int'(awid[$clog2(LANES)-1:0])) == 0)
-          axi_aw_bad <= axi_aw_bad + 1;
+        // Same rule as the read side: the write path splits a lane window at the page too, so
+        // one lane may owe two address phases and the monitor tracks where each one starts.
+        begin
+          int unsigned k, want, left;
+          k    = int'(awid[$clog2(LANES)-1:0]);
+          left = int'(aw_left[k]);
+          want = beats_to_page_end(64'(awaddr));
+          if (want > left) want = left;
+          if ((int'(awlen) + 1 != want) || (awsize != 3'(6)) || (awburst != 2'b01)
+              || (64'(awaddr) != aw_next[k]))
+            axi_aw_bad <= axi_aw_bad + 1;
+          if (left == 0)
+            axi_aw_bad <= axi_aw_bad + 1;
+          if (want != left) aw_split <= aw_split + 1;
+          aw_left[k] <= 9'(left - want);
+          aw_next[k] <= 64'(awaddr) + 64'(want) * 64'(AXI_DATA_W / 8);
+        end
         if ((awvalid && awready) && (wvalid && wready)) axi_w_bad <= axi_w_bad + 1;
         wr_owed <= wr_owed + 32'(awlen) + 32'(1);
         b_owed[awid[$clog2(LANES)-1:0]] <= 1'b1;
@@ -832,11 +852,14 @@ module tb_hblsu_env #(
                i_dut.st_cap_vld, i_dut.st_iss_beat[0], i_dut.st_iss_beat[1],
                i_dut.st_iss_beat[2], i_dut.st_iss_beat[3],
                i_dut.st_rd_num[0], i_dut.st_rd_num[1], i_dut.st_rd_num[2], i_dut.st_rd_num[3]);
-      $display("  STUCK st: dren=%b ptr=%0d/%0d,%0d/%0d,%0d/%0d,%0d/%0d awdone=%b bdone=%b wstate=%0d wlane=%0d dvalid=%b",
+      $display("  STUCK st: dren=%b ptr=%0d/%0d,%0d/%0d,%0d/%0d,%0d/%0d awdone=%b awb=%0d,%0d,%0d,%0d bpend=%0d,%0d,%0d,%0d wstate=%0d wlane=%0d dvalid=%b",
                i_dut.st_dr_en, i_dut.st_wr_ptr[0], i_dut.st_rd_ptr[0], i_dut.st_wr_ptr[1],
                i_dut.st_rd_ptr[1], i_dut.st_wr_ptr[2], i_dut.st_rd_ptr[2], i_dut.st_wr_ptr[3],
-               i_dut.st_rd_ptr[3], i_dut.st_aw_done, i_dut.st_b_done, i_dut.w_state,
-               i_dut.w_lane, drain_valid);
+               i_dut.st_rd_ptr[3], i_dut.st_aw_done,
+               i_dut.st_aw_beats[0], i_dut.st_aw_beats[1], i_dut.st_aw_beats[2],
+               i_dut.st_aw_beats[3],
+               i_dut.st_b_pend[0], i_dut.st_b_pend[1], i_dut.st_b_pend[2], i_dut.st_b_pend[3],
+               i_dut.w_state, i_dut.w_lane, drain_valid);
       $display("  STUCK st: drain_en=%b dpvalid=%b beff=%0d,%0d,%0d,%0d",
                drain_en, drain_valid, i_dut.op_beats[0], i_dut.op_beats[1],
                i_dut.op_beats[2], i_dut.op_beats[3]);
@@ -1059,9 +1082,9 @@ module tb_hblsu_env #(
     // halves are different physical pages.
     begin
       logic [63:0]   px_base;
-      int unsigned   px_ar0, px_aw0, px_bad, px_checked, px_lane1_now;
+      int unsigned   px_ar0, px_aw0, px_bad, px_checked, px_tail;
       bit            px_ok;
-      px_base = 64'h0000_0000_0000_4E80;
+      px_base = 64'h0000_0000_8000_4E80;   // inside the model's RAM, and straddling 0x8000_5000
       for (int unsigned e = 0; e < VL_ELEMS; e++)
         for (int unsigned b = 0; b < 8; b++)
           mem_poke_port(px_base + 64'(e) * 64'd8 + 64'(b),
@@ -1087,6 +1110,28 @@ module tb_hblsu_env #(
             (meas_rbursts == vl_op_bursts_at(px_base, VL_ELEMS))
             && (meas_rbursts == vl_op_bursts(VL_ELEMS) + 1)
             && (meas_rbeats == vl_op_beats(VL_ELEMS)));
+
+      // The same base as a store. The write path issued one address phase per lane, so a
+      // straddling lane's single AW covered a burst that left the page. The split needs two
+      // address phases from that lane, two B responses to match them, and WLAST on both.
+      for (int unsigned i2 = 0; i2 < REGION_BYTES; i2++) mem_poke_port(px_base + 64'(i2), 8'hEE);
+      region_snapshot(px_base);
+      px_aw0 = aw_xpage;
+      fill_vreg(VREG_A, 64'h0000_0000_0000_5000, 64'd7);
+      run_op(1'b1, px_base, VREG_A, 13, px_ok);
+      check("page-crossing store completes once", px_ok);
+      check("page-crossing store issues no AW burst that leaves a 4 KiB page",
+            aw_xpage == px_aw0);
+      compare_region(px_base, VL_ELEMS, 64'h0000_0000_0000_5000, 64'd7, px_bad, px_tail,
+                     px_checked);
+      check("page-crossing store wrote every element byte-exact",
+            (px_bad == 0) && (px_checked == REGION_BYTES));
+      $display("  page-crossing store: %0d AW bursts, %0d W beats, %0d B responses",
+               meas_wbursts, meas_wbeats, meas_bresps);
+      check("page-crossing store is one address phase per chunk, and one B for each",
+            (meas_wbursts == vl_op_bursts_at(px_base, VL_ELEMS))
+            && (meas_wbeats == vl_op_beats(VL_ELEMS))
+            && (meas_bresps == meas_wbursts));
     end
 
     // ---- check 5: the AXI shape the unit promised to use.
