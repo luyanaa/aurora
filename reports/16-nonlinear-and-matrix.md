@@ -980,7 +980,8 @@ overlap and are worth writing down because the code now carries a comment each:
   arithmetic and the strobe pipe;
 * the kill rule: a kill during the descriptor fetch abandons (nothing written, nothing completed),
   a kill during the body does not (a presented write cannot be recalled, so the copy finishes and
-  sets its tag - the same argument `sxrv_mx_block` makes for its store).
+  sets its tag - the same argument `sxrv_mx_block` makes for its store). The *first* half of that
+  rule did not survive a memory with latency; §16.10.3 has the correction and the reason.
 
 ### 16.9.4 What is still missing, and the cost of each
 
@@ -990,7 +991,8 @@ overlap and are worth writing down because the code now carries a comment each:
   before the operand SRAM exists would be guessing at the tile size.
 * **No burst packing, no 4 KiB page splitting, no PMP/PMA.** Those are iDMA's *legalizer*
   (`idma_legalizer_page_splitter`), and they belong to whichever bus master this unit ends up
-  behind. The channel ports are deliberately the pre-legalizer form.
+  behind. The channel ports are deliberately the pre-legalizer form. (Bursts and page splitting
+  have since landed as a port around this engine - §16.10; PMP/PMA has not.)
 * **No scale plane.** iDMA's `idma_otf_mxdequant`/`mxquant` are the reference, and one detail there
   is independent confirmation of §16.8.5: its MX support is **E5M2 and E4M3 with E2M1 reserved**,
   i.e. the same conclusion this report reached from the format side - FP4 is a separate rung, not a
@@ -1002,7 +1004,124 @@ overlap and are worth writing down because the code now carries a comment each:
   backend's single AXI4 master has to grow a third user or the DMA has to get its own port
   (§16.8.7 argues for its own, which is why the engine stops at a beat channel).
 
-## 16.10 Sources
+## 16.10 The port: the burst, the page, and the drain
+
+The engine of §16.9 stopped at a beat channel on purpose, and one bench of it said so. A beat
+channel is the right contract for a hidden memory and the wrong one for a bus: on AXI4 it costs one
+address handshake per 32 bytes, an `araddr` that changes under a stalled `arvalid` is illegal, a
+burst may not cross a 4 KiB page, and - the one that changes the *design* and not just the port -
+`bvalid` arrives after the write it answers and may say the write failed. So the unit is now two
+modules with iDMA's own split: `sxrv_dma` is the descriptor frontend and the two-stride midend,
+`sxrv_dma_axi` is the legalizer and the master, and it instantiates the engine so the two cannot
+disagree about anything.
+
+### 16.10.1 What the port is
+
+A queue of read *addresses* (not data: a beat the engine asked for is a beat the caller's buffer has
+already made room for), a buffer of write beats (they have to be held, because `awlen` is part of the
+address channel and a burst's length cannot be corrected once its first data beat is out), and two
+handshake registers. A run is a maximal prefix of a queue that is consecutive beats inside one page;
+it is issued as one INCR burst when its length is known.
+
+The length is known when the queue is full or when the source has stopped asking. The second test
+costs one cycle at the end of every run and is not avoidable: an AXI burst names its own length up
+front, so a master that issues as it goes has to guess, and guessing wrong is a protocol violation
+in one direction and a stall in the other.
+
+### 16.10.2 The three rules, and where each is decided
+
+| rule | where | why not elsewhere |
+| --- | --- | --- |
+| a burst does not cross a 4 KiB page | when the run is formed, by comparing each queued address's page with the first's | iDMA splits a crossing request in two; ours never forms one, so the splitter has nothing to split |
+| a burst's length is known before `arvalid` | the run is closed by *absence* of a new request | the only other option is `awlen` that understates the data, which the slave will flag |
+| the first beat is aligned to the beat size | the **descriptor** check, via `ALIGNW = BYTES` in the engine | a copy that starts inside a beat must be realigned in a buffer, and a buffer is the next module, not a flag |
+
+That third row is the interesting one, because it moves a rule from the port to the frontend. An
+address 0xA04 is a legal 4-byte element address and an illegal 32-byte beat address; the engine now
+rejects it while that is still free - before a single byte is written - rather than the port
+discovering it in the middle of a stream. `deps/iDMA` pays the other price: `idma_otf_transpose`
+holds the tile in two banks so a fill and a drain overlap, and its cost is the buffer (one beat per
+cycle with both banks, half that with one). Both are correct; ours is cheaper and refuses work its
+successor will accept.
+
+### 16.10.3 Completion is acknowledgement
+
+The engine's first cut ended a transfer on the cycle the last write was *accepted*, which is true of
+a beat channel and false of a bus: the response is later, and it can be an error. So the descriptor
+now ends in a drain state that waits for `mem_idle_i` - "every beat I gave you is acknowledged" -
+and `mem_err_i` turns that end into a fault instead of a `done`. The trap point does not move: a
+program that waits on `dma.wait(tag)` is told, and a program that does not is not waiting.
+
+Three consequences, each of which the bench forced rather than predicted:
+
+* **A kill during the fetch no longer abandons it.** The beats are already on the channel; a fetch
+  dropped mid-flight leaves a return that the *next* descriptor would have swallowed as its first
+  beat, and the unit had no way to tell them apart. The fetch now completes into the descriptor
+  register and the transfer is dropped there, which is the last cycle in which dropping is free:
+  nothing written, no tag set. Against a combinational memory the two rules are indistinguishable,
+  which is exactly why the first cut's version passed its own bench.
+* **A tag is a level, so software must retire it.** `done`/`fault` are per-tag bits cleared by the
+  acknowledge, which is what lets `dma.wait` come long after the copy - and means a tag reused
+  before its completion is acknowledged is indistinguishable from a new one. Documented in the
+  header, not enforced in RTL, because the check would be a comparison against a tag that is only
+  known after the descriptor has been fetched.
+* **The drain costs one cycle per descriptor.** Paid without argument.
+
+### 16.10.4 What it measures, and the four defects it found
+
+`make sim-dma-axi` - **43 checks, 0 errors, 620 cycles** for ten transfers including a 2 KiB
+four-row panel pack: **33 read and 34 write address handshakes for 169 and 160 data beats**, i.e.
+5.1 read beats per transaction where the beat channel would have spent 169. A 4 x 256 B panel with a
+512-byte source pitch is **4 AR + 4 AW for 64 beats**; the same panel with a strided destination is
+also 4 + 4, because the rows no longer touch and each row is its own burst; a row that starts 32
+bytes before a page boundary is 1 + 7 beats in **two** bursts, which is the only legal way to do it.
+
+The slave checks the rules rather than trusting them - `arsize`, `arburst`, alignment, the page, and
+`rlast`/`wlast` against the beat count - and `make sim-dma-axi`'s ledger is `no AXI4 protocol
+violations`. Four defects came out of writing this, three in the port and one in the slave, and they
+are all the same defect wearing different clothes:
+
+* a write beat accepted on the cycle another was sent was **shifted away** and the queue's count was
+  written twice, so the later statement won and the beat vanished;
+* a held `arvalid` accepted on a cycle that also accepted a request fell through a `case`'s
+  `default`, so the count stopped matching the queue - a defect that only appears when the bus is
+  slow enough to hold an address, which is why the backpressure group found it and the plain ones
+  did not;
+* `wb_cnt_q` was incremented and decremented in one cycle for a burst that was both starting and
+  being answered; the decrement won, an acknowledgement stayed owed forever, `mem_idle` never rose
+  and the unit sat in its drain - a hang with every other counter idle, which is how the state dump
+  identified it;
+* the slave's own response queue had the same shape and lost a response.
+
+The name of the family is already in `reports/15` twice: two assignments to one signal in one
+`always_ff`, and the second silently wins. Every counter and every queue in these two modules is now
+written as a **net** - one statement whose value is the sum of this cycle's deltas, or a shift with
+the newly accepted entry stored *after* it at the index the shift leaves behind - and the two places
+where that is not obvious carry a comment saying so.
+
+The bench also had two wrong expectations worth recording, because both are the kind a bench can
+hold for a long time: a panel pack is a **de-interleave**, not a `memcpy`, so a flat comparison over
+the whole destination fails on every row but the first; and a 16 KiB memory model wraps addresses, so
+a destination at 0x9000 was aliasing the source at 0x1000 and a copy that clobbered its own input
+still looked like a copy. Both are now checked row by row against a 64 KiB model.
+
+### 16.10.5 What is still missing
+
+* **Realignment.** Unaligned streams are refused, not rotated (§16.10.2). The next module if a
+  producer needs one is iDMA's otf transpose shape: two banks and a barrel shift.
+* **More than one burst in flight per direction.** The read side issues its next AR the cycle after
+  `rlast`, so its latency hides behind the write side's work; the write side counts unacknowledged
+  bursts but buffers one. A second bank and a second queue buy nothing until the engine's elastic
+  buffer is deeper than `MAXB`, and the two are meant to be set to the same number.
+* **The transpose itself.** Unchanged from §16.9.4, and still buffer-sized.
+* **The scale plane.** Unchanged: a second address generator, one beat per 32 elements.
+* **PMP/PMA and cache attributes.** Belongs to the fabric; the port presents the same signal set as
+  the project's existing AXI master, which has never driven one.
+* **Wiring.** Still the first item of §16.8.8. The port is what the third AXI client needed, so what
+  is left is the sequencer side: `dma_done_i`/`dma_fault_i` into `sxrv_viq`/`sxrv_sequencer`, a
+  `dma.wait` that can trap, and `FU_DMA` answered by `sxrv_dma_axi` instead of a null.
+
+## 16.11 Sources
 
 | what | where | how read |
 | --- | --- | --- |
@@ -1011,5 +1130,7 @@ overlap and are worth writing down because the code now carries a comment each:
 | the PWL trainer and the configs | `deps/flex-sfu/algo_eval/` | source |
 | Zvt: shape, ISA, accumulator, retire | `deps/coralnpu/hdl/verilog/rvv/{design/Zvt/*,inc/rvv_backend_define.svh}`, `hdl/chisel/src/coralnpu/rvv/{VmeInstruction,RvvDecode}.scala`, `tests/isg/gen/zvt_constraints.py` | source |
 | TCU: shape, formats, FEDP, area | `deps/vortex/hw/rtl/tcu/*`, `ci/baselines/synthesis/*/tensor.json`, `docs/designs/tensor_core_*.md` | source |
+| descriptor/inst split, the n-D midend, the page splitter, the otf transpose buffers, MX quant/dequant | `deps/iDMA` v0.7.4: `src/frontend/{desc64,inst64,reg}`, `src/midend/idma_nd_midend.sv`, `src/backend/idma_legalizer_page_splitter.sv`, `src/backend/idma_otf_{transpose,mxquant,mxdequant}.sv` | source |
+| the AXI4 burst rules the port is held to (alignment, `arlen`, INCR, the 4 KiB boundary) | ARM IHI 0022 (AMBA AXI) §A3.4, §A4.1 | specification |
 | Aurora's own decisions being revised or upheld | [`04`](04-memory-matrix-and-prefill.md) §9, [`13`](13-phase1-rtl.md), [`15`](15-correctness-audit-and-m0.md) §15.96 | this repository |
 | the 8-cycle per-operation cost | `reports/15` §15.96, two-point fit `T = 97 + 72K` | measured |

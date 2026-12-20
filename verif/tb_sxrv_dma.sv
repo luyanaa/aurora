@@ -59,11 +59,17 @@ module tb_sxrv_dma;
   logic [7:0]           dma_ack;
   logic [31:0]          perf_bytes;
   logic [31:0]          perf_ops;
+  // The memory-side interlock. A byte-channel memory has nothing to acknowledge, so the bench ties
+  // `mem_idle` high by default and lowers it in one group to prove the drain actually waits; a
+  // response error is something only the bench can inject.
+  logic                 mem_idle;
+  logic                 mem_err;
 
   sxrv_dma #(
       .BYTES (BYTES),
       .FIFO  (FIFO),
-      .ADDR_W(ADDR_W)
+      .ADDR_W(ADDR_W),
+      .ALIGNW(8)
   ) i_dut (
       .clk_i          (clk),
       .rst_ni         (rst_n),
@@ -82,6 +88,8 @@ module tb_sxrv_dma;
       .wr_addr_o      (wr_addr),
       .wr_data_o      (wr_data),
       .wr_strb_o      (wr_strb),
+      .mem_idle_i     (mem_idle),
+      .mem_err_i      (mem_err),
       .dma_done_o     (dma_done),
       .dma_fault_o    (dma_fault),
       .dma_ack_i      (dma_ack),
@@ -258,6 +266,7 @@ module tb_sxrv_dma;
 
   int unsigned dbase;
   int unsigned i;
+  int unsigned po;
 
   initial begin
     checks      = 0;
@@ -268,6 +277,8 @@ module tb_sxrv_dma;
     start_valid = 1'b0;
     desc_addr   = '0;
     dma_ack     = '0;
+    mem_idle    = 1'b1;
+    mem_err     = 1'b0;
     bp_en       = 1'b0;
     for (int unsigned k = 0; k < MEM; k++) mem[k] = 8'hAA;
     repeat (4) @(negedge clk);
@@ -383,6 +394,14 @@ module tb_sxrv_dma;
     wait_tag("G unaligned", 6, 100);
     check_bit("G an element-misaligned source is a fault", dma_fault[6], 1'b1);
 
+    // The port's alignment, which is stricter than the element's: 0xA04 is a legal 4-byte element
+    // address and an illegal beat address, and it has to be rejected here - before the first beat
+    // - or the port would have to realign a stream it cannot buffer.
+    make_desc(dbase, 64'hA04, 64'hC00, 32'd32, 32'd32, 16'd1, 16'd3, 3'd2, 5'd0, 3'd6);
+    start_at(ADDR_W'(dbase));
+    wait_tag("G beat alignment", 6, 100);
+    check_bit("G a source that straddles a beat is a fault", dma_fault[6], 1'b1);
+
     make_desc(dbase, 64'hA00, 64'hC00, 32'd32, 32'd32, 16'd1, 16'd8, 3'd0, 5'd0, 3'd6);
     put8(dbase + 31, 8'h01);                                                            // reserved
     start_at(ADDR_W'(dbase));
@@ -440,6 +459,59 @@ module tb_sxrv_dma;
     @(negedge clk);
     dma_ack[1] = 1'b0;
     check_bit("I done clears", dma_done[1], 1'b0);
+
+    // ---------------------------------------------------------------- J: completion is ack
+    // A write is done when the memory says it took it, not when it took the beat. Holding
+    // `mem_idle` low is a memory that has acknowledged nothing: every byte of the copy is already
+    // in place and the descriptor must still be busy, because a bus is allowed to answer late.
+    po = int'(perf_ops);
+    // Tag 5 was used by group E and never acknowledged, which is legal - the bitmap is a level and
+    // the wait that consumes it may come long after - but it makes a stale bit look like a new
+    // completion, so it is retired here before J reads it.
+    dma_ack[5] = 1'b1;
+    @(negedge clk);
+    dma_ack[5] = 1'b0;
+    check_bit("J a retired tag is clear", dma_done[5], 1'b0);
+    for (i = 0; i < 64; i++) mem['h1400 + i] = 8'hAA;
+    for (i = 0; i < 128; i++) mem['h1600 + i] = 8'h40 + i[7:0];
+    dbase = 'h440;
+    make_desc(dbase, 64'h1600, 64'h1400, 32'd32, 32'd32, 16'd4, 16'd8, 3'd0, 5'd0, 3'd5);
+    mem_idle = 1'b0;
+    start_at(ADDR_W'(dbase));
+    while (int'(perf_ops) == int'(po)) @(negedge clk);
+    repeat (4) @(negedge clk);
+    check_bit("J the tag is still clear two cycles past the last beat", dma_done[5], 1'b0);
+    check_bit("J every beat presented, nothing acknowledged: still busy", busy, 1'b1);
+    check_bit("J ... so the tag is not set", dma_done[5], 1'b0);
+    check_bit("J ... while the bytes are already in memory", mem['h1400] == 8'h40, 1'b1);
+    check_bit("J ... and the last row is written too", mem['h1460] == 8'hA0, 1'b1);
+    mem_idle = 1'b1;
+    wait_tag("J drain", 5, 50);
+    check_bit("J the drain completes when the memory answers", dma_done[5], 1'b1);
+    check_bit("J the drain is not a fault", dma_fault[5], 1'b0);
+    @(negedge clk);
+    dma_ack[5] = 1'b1;
+    @(negedge clk);
+    dma_ack[5] = 1'b0;
+
+    // A response error does not stop the copy - the beats it names are already written - but it is
+    // what the completion has to report, or a program waits on a copy that quietly went wrong.
+    for (i = 0; i < 64; i++) mem['h1800 + i] = 8'hAA;
+    dbase = 'h460;
+    make_desc(dbase, 64'h1600, 64'h1800, 32'd32, 32'd32, 16'd4, 16'd8, 3'd0, 5'd0, 3'd5);
+    start_at(ADDR_W'(dbase));
+    while (!wr_valid) @(negedge clk);
+    mem_err = 1'b1;
+    @(negedge clk);
+    mem_err = 1'b0;
+    wait_tag("J error", 5, 400);
+    check_bit("J an error is a fault", dma_fault[5], 1'b1);
+    check_bit("J an error is not a done", dma_done[5], 1'b0);
+    check_bit("J the copy finishes past the error", mem['h1860] == 8'hA0, 1'b1);
+    @(negedge clk);
+    dma_ack[5] = 1'b1;
+    @(negedge clk);
+    dma_ack[5] = 1'b0;
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_dma: %0d failure(s)", errors);

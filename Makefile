@@ -42,10 +42,14 @@ MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 # is where their own benches live.
 MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
         rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv
-# The 2D DMA. Not behind FU_DMA yet: `sxrv_backend` still answers that port with a fault, and the
-# tag bitmap the unit exports has to reach the sequencer's `dma_done_i` (which `sxrv_core` ties to
-# zero) before `dma.wait` can mean anything. `sim-dma` is where it is reached meanwhile.
+# The 2D DMA: the engine and the AXI4 port built around it (reports/16 sections 16.9 and 16.10).
+# Not behind FU_DMA yet: `sxrv_backend` still answers that port with a fault, and the tag bitmap the
+# unit exports has to reach the sequencer's `dma_done_i` (which `sxrv_core` ties to zero) before
+# `dma.wait` can mean anything. `sim-dma` and `sim-dma-axi` are where it is reached meanwhile.
 DMA  := $(PKG) rtl/sxrv/sxrv_dma.sv
+# The engine plus its bus port. Both targets take the engine; only the port's own bench needs the
+# wrapper, which is why there are two variables rather than one target with a longer file list.
+DMAX := $(DMA) rtl/sxrv/sxrv_dma_axi.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
@@ -81,7 +85,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma mx-elab \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi mx-elab \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -121,6 +125,7 @@ lint:
 	@echo "lint sxrv_mxu 4x4"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mxu \
 	  -GN=4 $(MX) || exit 1
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
+	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
 
 sim:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -230,6 +235,16 @@ sim-dma:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma --Mdir $(BUILD)/obj_dma \
 	  -o sim_dma $(DMA) verif/tb_sxrv_dma.sv
 	./$(BUILD)/obj_dma/sim_dma
+
+# The DMA through its AXI4 port: the port is instantiated with the engine inside it, so this runs
+# the whole path - descriptor fetch, address generation, burst formation, page splitting, the write
+# responses and the drain - against a slave that checks the four rules a burst can break instead of
+# assuming them, and counts the address-channel handshakes the packing is measured by.
+sim-dma-axi:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_axi --Mdir $(BUILD)/obj_dma_axi \
+	  -o sim_dma_axi $(DMAX) verif/tb_sxrv_dma_axi.sv
+	./$(BUILD)/obj_dma_axi/sim_dma_axi
 
 # The 32 x 32 shape of the block, which is the one reports/04 sizes and the one `sim-mx`
 # deliberately does not build: it is 493 MB of generated C++ and 70 s of Verilator, and a bench
@@ -357,7 +372,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint drivers sim sim-geo sim-diff sim-mx sim-dma area anchors overlay gen-check tc-encodings
+check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi area anchors overlay gen-check tc-encodings
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

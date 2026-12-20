@@ -67,12 +67,25 @@
 // retiring wait is expected to pulse. Wiring those three into the sequencer is a separate change,
 // because it also decides what a faulted transfer does to the instruction that waits on it.
 //
+// Completion is *acknowledgement*, not acceptance. A beat channel can call a write done the cycle
+// it takes it; a bus cannot, because a write response arrives later and can be an error. So the
+// descriptor ends in a drain that waits for `mem_idle_i`, and a response error anywhere in the
+// transfer (`mem_err_i`) turns that completion into a fault instead of a `done`. The trap point
+// stays `dma.wait` either way: a program never waits on a copy that went wrong and is not told.
+//
 // Kill rule. A kill is not a reason to stop a transfer that has started: writes already presented
 // to a memory cannot be recalled, so abandoning the copy half way would leave a panel that is half
-// old and half new - the same argument `sxrv_mx_block` makes for its store. A kill before the body
-// (during the descriptor fetch, which is read-only) does abandon: nothing has been written. A kill
-// after it is recorded nowhere, and the transfer completes and sets its tag, so a program that
-// survives the trap can still wait for it.
+// old and half new - the same argument `sxrv_mx_block` makes for its store. The descriptor fetch is
+// therefore *finished* rather than abandoned: it is one read, the beats are already in flight, and
+// a fetch dropped mid-flight leaves a beat that the next descriptor would have to swallow. The
+// fetch completes into the descriptor register and the transfer is dropped there, which is the
+// first cycle in which dropping costs nothing - nothing has been written and no tag has been set.
+// A kill after the body has started is recorded nowhere: the copy finishes and sets its tag, so a
+// program that survives the trap can still wait for it.
+//
+// Tags are a completion bitmap, not a queue, which puts one rule on software: a tag must not be
+// reused until its previous completion has been acknowledged, because a bit that is still set is
+// indistinguishable from a bit that a new transfer set.
 
 `ifndef SXRV_DMA_SV
 `define SXRV_DMA_SV
@@ -87,6 +100,13 @@ module sxrv_dma #(
     // read latency when the write side is the slower one, which is the usual case.
     parameter int unsigned FIFO   = 4,
     parameter int unsigned ADDR_W = 64,
+    // Required alignment of the descriptor's two addresses, in bytes. One means "whatever the
+    // element width allows", which is what a byte-addressable bench wants; a bus wants its beat
+    // width, because an AXI burst's first beat must be aligned to the beat size and a copy that
+    // started one byte into a beat would have to be realigned in a buffer rather than on the wire.
+    // `sxrv_dma_axi` sets this to its own `BYTES`, so the requirement is a property of the port
+    // rather than a rule the descriptor writer has to remember.
+    parameter int unsigned ALIGNW = 1,
     // The descriptor is 32 bytes and is fetched in BYTES-wide beats.
     localparam int unsigned DBYTES = (BYTES > 32) ? 32 : BYTES
 ) (
@@ -117,6 +137,14 @@ module sxrv_dma #(
     // Byte strobes: the last beat of a row is partial whenever the row length is not a multiple
     // of the beat, and a write that ignored that would corrupt the row after it.
     output logic [BYTES-1:0]        wr_strb_o,
+    // ------------------------------------------------------------------ memory-side interlock
+    // Every beat this transfer wrote has been acknowledged. A byte-channel memory has nothing to
+    // acknowledge and ties this high; a bus cannot, because a write response arrives later than
+    // the write it answers and can hold an error.
+    input  logic                    mem_idle_i,
+    // A response error somewhere in this transfer. It does not stop the copy - beats already
+    // written cannot be recalled - but it makes the completion a fault.
+    input  logic                    mem_err_i,
     // ------------------------------------------------------------------ completion
     output logic [NTAGS-1:0]        dma_done_o,
     output logic [NTAGS-1:0]        dma_fault_o,
@@ -139,7 +167,8 @@ module sxrv_dma #(
   typedef enum logic [1:0] {
     S_IDLE  = 2'd0,
     S_DESC  = 2'd1,   // fetch the 32-byte descriptor
-    S_BODY  = 2'd2    // the rows
+    S_BODY  = 2'd2,   // the rows
+    S_DRAIN = 2'd3    // every beat presented; wait for the memory to have taken them
   } state_e;
 
   state_e                       state_q;
@@ -205,16 +234,22 @@ module sxrv_dma #(
   //   * a reserved field set - forward compatibility, not decoration: a future field that lands
   //     in `flags` must not be silently ignored by an old unit;
   //   * an element format past 32 bytes, or an address that is not element-aligned;
+  //   * an address that is not aligned to `ALIGNW`, the port's alignment. It is stricter than the
+  //     element's because a copy that starts inside a beat has to be realigned in a buffer rather
+  //     than put on a wire, and a descriptor is rejected while that is still free;
   //   * whether the addresses are mapped is the bus's answer, not the generator's: this unit
   //     faults on what it can see, and a response error is the channel's business.
   function automatic logic desc_ok_f(input logic [255:0] d);
     logic [2:0]             e;
     logic [ADDR_W-1:0]      mask;
-    e    = d[226:224];
-    mask = (ADDR_W'(1) << e) - ADDR_W'(1);
+    logic [ADDR_W-1:0]      amask;
+    e     = d[226:224];
+    mask  = (ADDR_W'(1) << e) - ADDR_W'(1);
+    amask = (ADDR_W'(1) << $clog2(ALIGNW)) - ADDR_W'(1);   // ALIGNW = 1 gives zero, i.e. no rule
     return (d[207:192] != 16'd0) && (d[223:208] != 16'd0) && (e <= 3'd5) &&
            (d[255:248] == '0) && (d[239:232] == '0) &&
-           ((d[63:0] & mask) == '0) && ((d[127:64] & mask) == '0);
+           ((d[63:0] & mask) == '0) && ((d[127:64] & mask) == '0) &&
+           ((d[63:0] & amask) == '0) && ((d[127:64] & amask) == '0);
   endfunction
 
   // ------------------------------------------------------------------ channel issue
@@ -280,11 +315,19 @@ module sxrv_dma #(
   // fault and a copy report the same way.
   logic done_pulse, fault_pulse, last_beat_of_row, last_row;
 
+  // A response error is sticky for the transfer: the beats it refers to have already been written,
+  // so the copy runs to the end and the error is what the completion reports.
+  logic                          err_q, err_now, killed_q;
+
+  assign err_now = err_q | mem_err_i;
+
   assign last_beat_of_row = (wbeat_q == (beats_row_q - BW'(1)));
   assign last_row         = (wrow_q == (BW'(rows_q) - BW'(1)));
-  assign done_pulse       = (state_q == S_BODY) && wr_pop && last_beat_of_row && last_row;
-  assign fault_pulse      = (state_q == S_DESC) && (dbeat_q == 2'(NDB - 1)) && rd_data_valid_i &&
-                            !desc_ok_f(desc_next);
+  // The transfer ends in the drain, not on the last write: an accepted write is not a written one.
+  assign done_pulse       = (state_q == S_DRAIN) && mem_idle_i && !err_now;
+  assign fault_pulse      = ((state_q == S_DESC) && (dbeat_q == 2'(NDB - 1)) && rd_data_valid_i &&
+                             (!desc_ok_f(desc_next) || err_now)) ||
+                            ((state_q == S_DRAIN) && mem_idle_i && err_now);
 
   // Which tag a completion belongs to: a copy's from the latch, a fault's from the descriptor
   // still being assembled, because `tag_q` has not been written yet in the cycle the fault is
@@ -339,13 +382,15 @@ module sxrv_dma #(
       inflight_q  <= '0;
       perf_b_q    <= '0;
       perf_o_q    <= '0;
+      err_q       <= 1'b0;
+      killed_q    <= 1'b0;
     end else begin
-      // A kill abandons a descriptor fetch - it is read-only - and is ignored once the body runs:
-      // a presented write cannot be recalled, so the copy finishes and sets its tag.
-      if (flush_i && (state_q == S_DESC)) begin
-        state_q <= S_IDLE;
-        desc_q  <= '0;
-      end else begin
+      // A kill during the fetch does not abandon it: the beats are already on the channel, and a
+      // fetch dropped mid-flight would leave one for the next descriptor to swallow. It is
+      // remembered instead, and the transfer is dropped where dropping is free - with the
+      // descriptor in hand and nothing yet written.
+      if (flush_i && (state_q == S_DESC)) killed_q <= 1'b1;
+      if (mem_err_i) err_q <= 1'b1;
         case (state_q)
           S_IDLE: begin
             if (start_valid_i && start_ready_o) begin
@@ -383,7 +428,16 @@ module sxrv_dma #(
                 rd_ptr_q    <= '0;
                 wr_ptr_q    <= '0;
                 desc_q      <= '0;
-                state_q     <= desc_ok_f(desc_next) ? S_BODY : S_IDLE;
+                // A killed fetch stops here: the descriptor is in hand and nothing has been
+                // written, which is the last cycle in which dropping the transfer is free.
+                state_q     <= (killed_q || err_now || !desc_ok_f(desc_next)) ? S_IDLE : S_BODY;
+                // The two sticky flags belong to *this* descriptor, so they are dropped with it
+                // when it is dropped - otherwise a descriptor that was rejected for one would
+                // reject the next one for the same reason it no longer has.
+                if (killed_q || err_now || !desc_ok_f(desc_next)) begin
+                  killed_q <= 1'b0;
+                  err_q    <= 1'b0;
+                end
               end else begin
                 dbeat_q <= dbeat_q + 2'd1;
               end
@@ -427,7 +481,7 @@ module sxrv_dma #(
                 wbeat_q <= '0;
                 if (last_row) begin
                   perf_o_q <= perf_o_q + 32'd1;
-                  state_q  <= S_IDLE;
+                  state_q  <= S_DRAIN;
                 end else begin
                   wrow_q <= wrow_q + BW'(1);
                 end
@@ -441,11 +495,20 @@ module sxrv_dma #(
             else if (wr_pop && !rd_return)
               fifo_cnt_q <= fifo_cnt_q - CNT'(1);
           end
+          S_DRAIN: begin
+            // Every beat has been presented; `mem_idle_i` is the memory saying it has taken them.
+            // Nothing to fetch and nothing to present, so the only thing left is the wait - which
+            // is what turns "the last write was accepted" into "the copy is done".
+            if (mem_idle_i) begin
+              state_q  <= S_IDLE;
+              killed_q <= 1'b0;
+              err_q    <= 1'b0;
+            end
+          end
           default: state_q <= S_IDLE;
         endcase
-      end
-    end
   end
+end
 
   assign perf_bytes_o = perf_b_q;
   assign perf_ops_o   = perf_o_q;
@@ -458,6 +521,8 @@ module sxrv_dma #(
       $fatal(1, "sxrv_dma: a %0d-byte beat cannot assemble a 32-byte descriptor", BYTES);
     if (FIFO < 1)
       $fatal(1, "sxrv_dma: FIFO must be at least one beat");
+    if ((ALIGNW == 0) || ((ALIGNW & (ALIGNW - 1)) != 0))
+      $fatal(1, "sxrv_dma: ALIGNW = %0d is not a power of two", ALIGNW);
     if (NTAGS != 8)
       $fatal(1, "sxrv_dma: the tag field is three bits and NTAGS = %0d", NTAGS);
   end
