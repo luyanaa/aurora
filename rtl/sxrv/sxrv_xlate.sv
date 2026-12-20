@@ -70,7 +70,10 @@ module sxrv_xlate #(
     output logic              rsp_ack_o,
     input  logic [PPN_W-1:0]  rsp_ppn_i,
     input  logic [1:0]        rsp_size_i,    // 00 4 KiB, 01 2 MiB, 10 1 GiB
-    input  logic              rsp_fault_i
+    // The exact cause, not a fault bit: the cache is the only side that knows whether the failure
+    // was a page fault (13/15) or an access fault (5/7), and re-deriving it here from `is_store`
+    // would erase that distinction at the last hop before retirement (reports/15 section 15.115).
+    input  logic [3:0]        rsp_cause_i
 );
 
   localparam int unsigned SLOTS = 2;
@@ -105,6 +108,7 @@ module sxrv_xlate #(
   logic [63:0]       want_q;      // the address the lookup in flight is for
   logic [63:0]       fault_vaddr_q;
   logic              fault_q;
+  logic [3:0]        cause_q;
 
   logic [SLOTS-1:0][63:0]      tag;
   logic [SLOTS-1:0][63:0]      mask;
@@ -133,7 +137,7 @@ module sxrv_xlate #(
   logic last_hit, last_hit_fill, covered;
   assign last_hit      = (vld[0] && ((last_q & ~mask[0]) == tag[0])) ||
                          (vld[1] && ((last_q & ~mask[1]) == tag[1]));
-  assign last_hit_fill = rsp_valid_i && !rsp_fault_i &&
+  assign last_hit_fill = rsp_valid_i && (rsp_cause_i == 4'd0) &&
                          ((last_q & ~off_mask(rsp_size_i)) == (want_q & ~off_mask(rsp_size_i)));
   assign covered       = last_hit || ((state == S_WAIT0) && last_hit_fill);
 
@@ -155,7 +159,7 @@ module sxrv_xlate #(
       S_REQ0:  if (lk_ready_i)      state_n = S_WAIT0;
       // A fault ends the translation where it happened: asking for the far end of an operation
       // whose first page is not mapped would report the second address as the faulting one.
-      S_WAIT0: if (rsp_valid_i)     state_n = (rsp_fault_i || covered) ? S_DONE : S_REQ1;
+      S_WAIT0: if (rsp_valid_i)     state_n = ((rsp_cause_i != 4'd0) || covered) ? S_DONE : S_REQ1;
       S_REQ1:  if (lk_ready_i)      state_n = S_WAIT1;
       S_WAIT1: if (rsp_valid_i)     state_n = S_DONE;
       S_DONE:                       state_n = S_IDLE;
@@ -177,6 +181,7 @@ module sxrv_xlate #(
       asid_q        <= '0;
       want_q        <= '0;
       fault_q       <= 1'b0;
+      cause_q       <= 4'd0;
       fault_vaddr_q <= '0;
       tag           <= '0;
       mask          <= '0;
@@ -208,11 +213,12 @@ module sxrv_xlate #(
         // The next lookup, if the answer did not cover the span, is for the far end. Setting it
         // here and not in S_REQ1 is what keeps the address stable while the request is offered.
         want_q <= last_q;
-        if (rsp_fault_i) begin
+        if (rsp_cause_i != 4'd0) begin
           fault_q       <= 1'b1;
+          cause_q       <= rsp_cause_i;
           fault_vaddr_q <= want_q;
         end
-        if (!rsp_fault_i) begin
+        if (rsp_cause_i == 4'd0) begin
           tag[fill_slot]   <= want_q & ~off_mask(rsp_size_i);
           mask[fill_slot]  <= off_mask(rsp_size_i);
           pbase[fill_slot] <= {{(64 - PPN_W - 12){1'b0}}, rsp_ppn_i, 12'b0};
@@ -230,7 +236,7 @@ module sxrv_xlate #(
   assign done_o             = (state == S_DONE) && !flush_i;
   assign fault_o            = (state == S_DONE) && fault_q;
   assign fault_vaddr_o      = fault_vaddr_q;
-  assign fault_cause_o      = is_store_q ? 4'd15 : 4'd13;
+  assign fault_cause_o      = cause_q;
   assign span_err_o         = 32'(span_err_q[31:0]);
 
 endmodule

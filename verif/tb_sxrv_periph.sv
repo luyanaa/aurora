@@ -114,6 +114,13 @@ module tb_sxrv_periph;
   logic                 tlb_ptw_rsp_valid;
   logic [43:0]          tlb_ptw_ppn;
   logic                 tlb_ptw_fault;
+  sxrv_pkg::sxrv_fclass_t tlb_ptw_fclass;
+  // The walk-fault arm, forced from the stimulus. It has to be a *flag the model reads* rather than
+  // an assignment to tlb_ptw_fault from the initial block: that register already has an owner, and
+  // a second driver silently lost the next clock edge (the same mistake cost a run on the walker
+  // bench in section 15.110.1).
+  bit                     ptw_fault_force;
+  sxrv_pkg::sxrv_fclass_t ptw_fault_class;
   logic [31:0]          tlb_hits, tlb_misses, tlb_fills;
   int unsigned          ptw_handshakes;
 
@@ -148,6 +155,7 @@ module tb_sxrv_periph;
       .ptw_rsp_d_i  (m_d),
       .ptw_rsp_size_i(m_size),
       .ptw_rsp_fault_i(tlb_ptw_fault),
+      .ptw_rsp_fclass_i(tlb_ptw_fclass),
       .sfence_valid_i(tlb_sfence_valid),
       .sfence_asid_i(tlb_sfence_asid),
       .sfence_all_asids_i(tlb_sfence_all),
@@ -270,6 +278,7 @@ module tb_sxrv_periph;
       ptw_busy          <= 1'b0;
       tlb_ptw_ppn       <= '0;
       tlb_ptw_fault     <= 1'b0;
+      tlb_ptw_fclass    <= sxrv_pkg::SXRV_FC_NONE;
     end else begin
       tlb_ptw_rsp_valid <= 1'b0;
       if (tlb_ptw_valid && tlb_ptw_ready) begin
@@ -287,7 +296,8 @@ module tb_sxrv_periph;
         m_a               <= p_a;
         m_d               <= p_d;
         m_size            <= p_size;
-        tlb_ptw_fault     <= 1'b0;
+        tlb_ptw_fault     <= ptw_fault_force;
+        tlb_ptw_fclass    <= ptw_fault_force ? ptw_fault_class : sxrv_pkg::SXRV_FC_NONE;
       end
     end
   end
@@ -574,6 +584,23 @@ module tb_sxrv_periph;
       misses_before = tlb_misses;
       tlb_lookup(0, 64'h0000_0080_0000_8000, 9'd0, 2'b01, 1'b1, 1'b0, 1'b0, c, sz);
       check("L35 the same address as a store is cause 15", c == 4'd15);
+      // L37/L38: the walker's *class* decides between a page fault and an access fault.
+      //
+      // A PTE that says no is 13/15; a PTE read the bus could not answer is 5/7, because the walk
+      // never saw a PTE and there is no mapping for the access to disagree with. Driving the two
+      // through the same port is what proves the cache carries the class instead of re-deriving
+      // it from is_store (reports/15 section 15.115).
+      ptw_fault_force = 1'b1;
+      ptw_fault_class = sxrv_pkg::SXRV_FC_PAGE;
+      tlb_lookup(0, 64'h0000_0000_00A0_0000, 9'd4, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L37 a walk that failed as a page fault is cause 13", c == 4'd13);
+      ptw_fault_class = sxrv_pkg::SXRV_FC_ACCESS;
+      tlb_lookup(0, 64'h0000_0000_00B0_0000, 9'd4, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);
+      check("L38 the same walk as an access fault is cause 5", c == 4'd5);
+      tlb_lookup(0, 64'h0000_0000_00B0_0000, 9'd4, 2'b01, 1'b1, 1'b0, 1'b0, c, sz);
+      check("L39 and cause 7 for a store", c == 4'd7);
+      ptw_fault_force = 1'b0;
+
       // The faulting lookup must not have filled anything: the canonical page still hits.
       misses_before = tlb_misses;
       tlb_lookup(0, 64'h0000_0000_0000_8000, 9'd0, 2'b01, 1'b0, 1'b0, 1'b0, c, sz);

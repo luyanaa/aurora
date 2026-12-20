@@ -53,6 +53,7 @@ module tb_sxrv_ptw;
   logic [1:0]        rsp_size;
   logic              rsp_fault;
   logic [63:0]       rsp_vaddr;
+  sxrv_pkg::sxrv_fclass_t rsp_fclass;
   logic [ASID_W-1:0] rsp_asid;
   logic              mem_valid, mem_ready;
   logic [63:0]       mem_addr;
@@ -85,6 +86,7 @@ module tb_sxrv_ptw;
       .rsp_d_o      (rsp_d),
       .rsp_size_o   (rsp_size),
       .rsp_fault_o  (rsp_fault),
+      .rsp_fclass_o (rsp_fclass),
       .rsp_vaddr_o  (rsp_vaddr),
       .rsp_asid_o   (rsp_asid),
       .mem_valid_o  (mem_valid),
@@ -193,6 +195,7 @@ module tb_sxrv_ptw;
   logic [1:0]        got_size;
   logic [ASID_W-1:0] got_asid;
   logic [63:0]       got_vaddr;
+  sxrv_pkg::sxrv_fclass_t got_fclass;
   int unsigned       got_cycles;
   int unsigned       pte_before;
   int unsigned       walks_before;
@@ -231,6 +234,7 @@ module tb_sxrv_ptw;
     got_fault = rsp_fault;
     got_asid  = rsp_asid;
     got_vaddr = rsp_vaddr;
+    got_fclass = rsp_fclass;
     rsp_ready = 1'b1;
     @(posedge clk);
     rsp_ready = 1'b0;
@@ -344,6 +348,7 @@ module tb_sxrv_ptw;
     pte_before = perf_pte;
     walk(VA_4K, 9'd0);
     chk("V clear at the root: fault", got_fault);
+    chk("V clear at the root: class is page", got_fclass == sxrv_pkg::SXRV_FC_PAGE);
     chk("V clear at the root: one PTE read, no descent", (perf_pte - pte_before) == 32'd1);
     chk("V clear: counted as a fault", perf_faults != 32'd0);
 
@@ -409,6 +414,7 @@ module tb_sxrv_ptw;
     walks_before  = perf_faults;
     walk(64'h0000_0080_0000_0000, 9'd0);
     chk("non-canonical address: fault", got_fault);
+    chk("non-canonical address: class is page", got_fclass == sxrv_pkg::SXRV_FC_PAGE);
     // Refused at the request, so with no PTE read at all: a walk's worth of latency saved and,
     // more to the point, no bus transaction for an address the ISA says cannot exist.
     chk("non-canonical address: counted, and no PTE was read for it",
@@ -428,6 +434,10 @@ module tb_sxrv_ptw;
     inject_error = 1'b1;
     walk(VA_4K, 9'd0);
     chk("a PTE read that errors: fault", got_fault);
+    // An errored PTE read is an *access* fault, not a page fault: the walk never saw a PTE, so
+    // there is no mapping for the access to disagree with. 5/7 in mcause, not 13/15.
+    chk("a PTE read that errors: class is access, not page",
+        got_fclass == sxrv_pkg::SXRV_FC_ACCESS);
     // The error is on the first read, so the walk stops there rather than descending into
     // whatever the failed word happens to contain.
     chk("a PTE read that errors: no descent", perf_pte == perf_pte);

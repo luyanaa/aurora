@@ -65,7 +65,7 @@ module sxrv_l2tlb #(
     output logic [2:0][PPN_W-1:0] rsp_ppn_o,
     output logic [2:0][1:0]       rsp_size_o,   // 00 4 KiB, 01 2 MiB, 10 1 GiB
     output logic [2:0]            rsp_fault_o,
-    output logic [2:0][3:0]       rsp_cause_o,  // 0 none, 13 load page fault, 15 store page fault
+    output logic [2:0][3:0]       rsp_cause_o,  // 0 none, 5/13 load, 7/15 store
     // ---------------------------------------------------------------- PTW
     output logic                  ptw_valid_o,
     input  logic                  ptw_ready_i,
@@ -80,6 +80,9 @@ module sxrv_l2tlb #(
     input  logic                  ptw_rsp_d_i,
     input  logic [1:0]            ptw_rsp_size_i,
     input  logic                  ptw_rsp_fault_i,
+    // Why the walk failed: page fault (13/15) or access fault (5/7). The cache forms the cause
+    // from this and the caller's is_store, so the two kinds cannot be conflated here.
+    input  sxrv_pkg::sxrv_fclass_t ptw_rsp_fclass_i,
     // ---------------------------------------------------------------- SFENCE.VMA
     input  logic                  sfence_valid_i,
     input  logic [ASID_W-1:0]     sfence_asid_i,
@@ -351,18 +354,27 @@ module sxrv_l2tlb #(
       // Fill and answer every port waiting on this page (the merge path).
       if ((state == S_WAIT) && ptw_rsp_valid_i) begin
         fill_way = rr;
-        ent_valid[fill_way] <= 1'b1;
-        ent_base[fill_way]  <= {page_vaddr[63:12], 12'b0};
-        ent_ppn[fill_way]   <= ptw_rsp_ppn_i;
-        ent_asid[fill_way]  <= page_asid;
-        ent_perm[fill_way]  <= ptw_rsp_perm_i;
-        ent_u[fill_way]     <= ptw_rsp_u_i;
-        ent_g[fill_way]     <= ptw_rsp_g_i;
-        ent_a[fill_way]     <= ptw_rsp_a_i;
-        ent_d[fill_way]     <= ptw_rsp_d_i;
-        ent_size[fill_way]  <= ptw_rsp_size_i;
-        rr                  <= WAY_W'(fill_way + 1'b1);
-        perf_fill           <= perf_fill + 32'd1;
+        // A walk that *failed* fills nothing. It answers the ports waiting on the page - they are
+        // owed their fault - but the entry must not be learned: a page with no valid PTE, or one
+        // whose PTE the bus could not deliver, would otherwise become a cache hit for the next
+        // access to the same page, and the second access would succeed where the first faulted.
+        // The bench caught this on the store half of the page-versus-access-fault test (L39),
+        // which is the whole reason the cause and the fill had to be separated
+        // (reports/15 section 15.115).
+        if (!ptw_rsp_fault_i) begin
+          ent_valid[fill_way] <= 1'b1;
+          ent_base[fill_way]  <= {page_vaddr[63:12], 12'b0};
+          ent_ppn[fill_way]   <= ptw_rsp_ppn_i;
+          ent_asid[fill_way]  <= page_asid;
+          ent_perm[fill_way]  <= ptw_rsp_perm_i;
+          ent_u[fill_way]     <= ptw_rsp_u_i;
+          ent_g[fill_way]     <= ptw_rsp_g_i;
+          ent_a[fill_way]     <= ptw_rsp_a_i;
+          ent_d[fill_way]     <= ptw_rsp_d_i;
+          ent_size[fill_way]  <= ptw_rsp_size_i;
+          rr                  <= WAY_W'(fill_way + 1'b1);
+          perf_fill           <= perf_fill + 32'd1;
+        end
         for (int unsigned p = 0; p < 3; p++) begin
           if (pend[p] && (pend_asid[p] == page_asid)
               && same_page(pend_vaddr[p], page_vaddr, ptw_rsp_size_i)) begin
@@ -373,7 +385,7 @@ module sxrv_l2tlb #(
             // A walk that faulted, or a PTE that does not authorise this access, both
             // answer with the calling access's own cause.
             rsp_cause[p] <= ptw_rsp_fault_i
-                            ? (pend_is_store[p] ? 4'd15 : 4'd13)
+                            ? sxrv_pkg::sxrv_fault_cause(ptw_rsp_fclass_i, pend_is_store[p])
                             : perm_check(ptw_rsp_perm_i, ptw_rsp_u_i, ptw_rsp_a_i,
                                          ptw_rsp_d_i, pend_priv[p], pend_is_store[p],
                                          pend_sum[p], pend_mxr[p]);

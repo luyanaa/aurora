@@ -9244,3 +9244,63 @@ faulting address.
 13/15, and it needs to travel PTW → TLB → `xlate` → LSU → retirement), the fault metadata and
 `vstart` (§5.5), the AXI backpressure tests (§6), and the fully associative TLB cost question
 (§7).
+
+### 15.115 §5.4: a page fault and an access fault are different answers
+
+The review's §5.4 is right, and the mistake it names was in three modules rather than one. Two
+things stop an access and they are **not** interchangeable in `mcause`:
+
+| class | cause (load / store) | what happened |
+| --- | --- | --- |
+| page fault | 13 / 15 | the mapping says no: `V` clear, `W` without `R`, a misaligned superpage, reserved bits, a permission failure, or Svade `A`/`D` |
+| access fault | 5 / 7 | the machinery could not read the mapping: a PTE read the bus errored, a page-walk PMP/PMA violation |
+
+The distinction is *where it is decided*, not where it is used: only the walker sees a PTE read
+error, and only the LSU knows whether the access is a store. It therefore has to travel, and the
+type for it is now in the package rather than a bit in one module:
+
+| module | before | now |
+| --- | --- | --- |
+| `sxrv_pkg` | nothing | `sxrv_fclass_t` (`NONE` / `PAGE` / `ACCESS`) and `sxrv_fault_cause(cls, is_store)` → 0/13/15 or 0/5/7 |
+| `sxrv_ptw` | `rsp_fault_o` | `+ rsp_fclass_o`: a bus error on a PTE read is `ACCESS`, everything else it refuses is `PAGE` |
+| `sxrv_l2tlb` | `ptw_rsp_fault_i` → `is_store ? 15 : 13` | `ptw_rsp_fclass_i` → `sxrv_fault_cause(...)`, so `rsp_cause_o` can now be 5 or 7 as well as 13 or 15 |
+| `sxrv_xlate` | `rsp_fault_i`, and `fault_cause_o = is_store_q ? 15 : 13` | `rsp_cause_i` (4 bits) forwarded verbatim: the last hop before retirement no longer re-derives anything |
+
+The `xlate` row is the one the review singled out, and the reason is worth stating: re-deriving the
+cause from `is_store` there is not a small duplication, it is a *lossy* one. By the time the fault
+reaches the translator the class exists only in the cache's answer, so a translator that rebuilds
+it from the operation kind will turn every walk access fault into a page fault - and nothing
+downstream can tell.
+
+#### 15.115.1 The defect the new tests found: a faulting walk filled the cache
+
+The store half of the page-versus-access test (L39) failed on the first run, and for a reason that
+had nothing to do with the class: the TLB filled its entry **before** checking whether the walk had
+succeeded. A faulting walk therefore answered its waiting ports with the right fault and, in the
+same cycle, learned an entry for the page - with the permission bits of a PTE that either does not
+exist or could not be read, and the canonical `A`/`D` bits the model happened to drive. The next
+access to that page *hit*, so the second access succeeded where the first had faulted.
+
+That is a security-relevant bug and it was invisible until two lookups to the same page were
+compared with different outcomes. The fill is now gated on `!ptw_rsp_fault_i`; the ports waiting on
+the page are still owed their fault, so the answer is unchanged and only the learning stops.
+
+#### 15.115.2 Measured
+
+| bench | before | now |
+| --- | --- | --- |
+| `tb_sxrv_ptw` | 43 | **46** - the class on a PTE-read error (`ACCESS`), on a bad PTE and on a non-canonical address (`PAGE`) |
+| `tb_sxrv_periph` | 58 | **61** - L37 page fault → 13, L38 access fault → 5, L39 the same as a store → 7 |
+| `tb_sxrv_xlate` | 34 | **35** - an incoming cause of 5 arrives as 5, not 13 |
+
+The bench also had to learn the lesson the walker's bench learned in §15.110.1, in the same shape:
+the forced walk fault was first written as an assignment to `tlb_ptw_fault` from the stimulus, which
+is a second driver on a register the model owns, and it was silently overwritten on the next clock
+edge - all three checks failed together. It is now a flag the model *reads* (`ptw_fault_force`), and
+the failure mode is written down here so the third copy of this mistake is the one that gets avoided.
+
+`make check` is **1 320 checks / 0 errors** - 1 313 before, and the difference is three in the
+walker's bench, three in the cache's and one in the translator's.
+
+**Still open:** §5.5 fault metadata (`element_index`, `operation_id`, `epoch`) and `vstart`, §6 AXI
+backpressure tests, §7 fully associative TLB cost.

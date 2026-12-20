@@ -1,0 +1,494 @@
+# 16 — Non-linear primitives and the matrix extension: what to fuse, what to borrow
+
+**Status.** Proposal. No RTL, no generator change and no instruction is added by this chapter; the
+additions it argues for are listed in §16.4 with the files they would touch. Everything quoted from
+a dependency is at the pinned commit in `deps/README.md`; everything quantified for Aurora is
+labelled with one of the five confidence labels of [`00-baseline.md`](00-baseline.md).
+
+**Question.** Two non-linear artefacts arrived with the pinned dependencies and one with the
+literature: `deps/flex-sfu` (a non-uniform piecewise-linear LUT engine), and the DATE 2027 RVV
+extension of *Quantization-Aware Non-Linear Primitives* (arXiv:2612.21969v1, 14 Dec 2026, Cammarata
+et al., ETH Zurich / Bologna), which encodes seven primitives as self-contained `OP-V` instructions
+with no CSR and no coefficient memory. The chapter asks what of each survives contact with Aurora's
+lane, and then asks the same question of the two matrix extensions in `deps/`: coralnpu's **Zvt** and
+vortex's **TCU**.
+
+**Answers, in one line each.** For the SFU: keep the paper's *interface* and flex-sfu's *device*,
+join them by specifying an **error budget instead of an algorithm**, and build the paper's method
+first — not because it is faster (it is not much faster: §16.2.6 predicts 1.0–1.3× on `exp` against
+well-scheduled software) but because it is three times cheaper than the LUT and needs no
+per-function state. For the matrix unit: **vortex's TCU is the better datapath reference, coralnpu's
+Zvt is the better architecture reference**, and neither one's accumulator is usable, because both
+derive the tile shape from something Aurora does not have — Zvt from `VLEN`, the TCU from
+`NUM_THREADS` (§16.3).
+
+---
+
+## 16.1 The two non-linear artefacts, as they actually are
+
+### 16.1.1 The DATE 2027 extension
+
+Seven primitives, one instruction each, encoded in the **standard** `OP-V` space rather than in a
+custom major opcode (arXiv:2612.21969v1 §III-A, Table II): `funct6 = 010011` (`VFUNARY1`),
+`funct3 = 001`, `vm` per element, `vs2` the source, `vd` the destination, and **`vs1` as the function
+selector**:
+
+| instruction | `vs1` | algorithm (paper Table I) | micro-ops |
+| --- | --- | --- | --- |
+| `vfexp.v` | `01001` | Schraudolph: `float(⌊B + A·x⌋)` | mul, f→i, i-add, reinterpret |
+| `vfcosh.v` | `11000` | two Schraudolph exps summed, `B` biased by −2^m | ≈ 2× exp |
+| `vfrsqrt.v` | `10101` | Quake III seed + 2 Newton–Raphson | shift, i-sub, 3–4 FMA |
+| `vfrec.v` | `11100` | modified Quake III + 1–2 Newton–Raphson | i-sub, reinterpret, 2–3 FMA |
+| `vfsin.v` | `01101` | range reduction + Chebyshev on `[−π/4, π/4]`, quadrant from `k & 3` | mul, round, FNMA, 2–3 FMA |
+| `vfcos.v` | `01100` | same FSM, `k` offset by one | as above |
+| `vftanh.v` | `11101` | degree-2 Chebyshev on `[−2, 2]`, clamp to ±1 outside | 2–3 FMA, compare, select |
+
+The load-bearing part is not the instruction list; it is the **precision criterion** (§II-A):
+
+```
+ε_total ≈ ε_P + ε_Q,   ε_P = 2^−P,   ε_Q = 2^−Q
+a primitive meets the target when P > Q,  Q = bits of the *storage* format
+```
+
+`Q` is 3 for INT4, 7 for INT8, 4 for FP8 E4M3, 3 for FP8 E5M2. So the required accuracy of the
+*compute* format is set by the format the result is stored in, and at INT4 that is **three bits**.
+This is why the algorithms are as cheap as they are: Schraudolph's exp is a multiply, a float→int
+conversion and an integer add, and it is *sufficient* at 3–4 bits and insufficient at 24. The paper
+then measures where each algorithm misses the target (Table III): `exp`/`cosh` never reach the 7 bits
+INT8 asks for, at any input; `sin`/`cos` hold on `[−π, π]` for FP8 and INT4 and not for INT8;
+`rec`/`rsqrt` hold over their whole valid domain for every format; `tanh` holds everywhere for FP8 and
+INT4 and misses at INT8 over part of the domain — the fetched copy of Table III is garbled at exactly
+that row, so the threshold is not quoted here.
+
+Integration (§III-B/§III-C) is into Spatz: the VAU carries one small FSM per instruction (`sin` and
+`cos` share one), the FSMs drive operand-select and operation-select muxes into the **existing**
+FPnew opgroups (FMA, COMP, CONV, integer), a per-lane register holds the Horner accumulator, the
+reduced argument, the Newton iterate or the quadrant index, and 11 constants per format are hardwired
+(704 bits total). Bottoms-up that is **25 kGE per FPU**, 2.4 pJ/Op at 12 nm, and 1.05–3.45× over a
+hand-tuned RVV software baseline (largest for `sin`/`cos`, whose software form is range reduction +
+two polynomials + quadrant select + sign fix).
+
+Two things the paper does not have. It assumes the FPU already carries CONV, COMP and integer ops —
+its 25 kGE is *control* only. And it fixes the function set: there is no table, so a new activation
+is a new encoding, and `SiLU`, `GELU`, `sigmoid`, `softmax`'s exponential and RMSNorm's rsqrt are
+either compositions of the seven or absent.
+
+### 16.1.2 flex-sfu
+
+A composite-LUT device (`deps/flex-sfu`, `hw/src/rtl/sfu_top.sv`): an **address-decoding unit** is a
+binary tree of comparators, `log2(CLUT_DEPTH)` levels deep, each level reading a breakpoint out of a
+ranges memory (`adu_node.sv`, `mem_bank`); its output is an index into a bank of **CLUTs**, each
+holding `N_COEFF = 2` coefficients per interval, and the result is `y = a·x + b` — one multiply-add.
+The defaults are `N_CLUT = 32`, `CLUT_DEPTH = 4`, `N_COEFF = 2`, which partitions the domain into
+**128 pieces in two non-uniform levels** (32 sub-ranges chosen by the tree, 4 uniform intervals inside
+each), and `N_CLUSTERS = N_CLUT/SFU_SIMD_RATIO = 8` 32-bit clusters, i.e. a 256-bit vector-unit port
+carrying 8 FP32, 16 FP16 or 32 INT8 elements per cycle (`sfu_top.sv` parameters; `sfu_pkg.sv`).
+
+Three properties matter for the fusion:
+
+* **It is fully pipelined at one element per cluster per cycle**, with a fixed 4–5-cycle latency, and
+  it is *function-agnostic*: the function is data, not control. `SiLU`, `GELU`, `Mish`, `hardswish`
+  and the derivatives of all of them are in `algo_eval/configs/`.
+* **The function is loaded through the same port as the data.** `instr_type_t.op_type` is
+  `STORE_CLUT_COEFF` / `STORE_ADU_RANGES` / `COMPUTE` (`sfu_pkg.sv`), and the coefficients and
+  breakpoints arrive on `data_i` a cycle at a time while `busy_o` blocks
+  (`control_unit.sv`). That is the interface the paper objects to — *"memory instructions to load
+  pre-computed breakpoints and CSR-based instructions to trigger the desired operation, requiring
+  instruction setup and overhead proportional to the number of supported partitions"* — and the
+  objection is correct about the interface and wrong about the cost, if the table is loaded once per
+  model rather than once per call.
+* **The breakpoints are 8-bit keys.** `MIN_DATAWIDTH = 8` is the ranges-memory width and for FP32 the
+  comparator uses the high byte (`comparator.sv`, `data_int = {sign, data_i[30:24], …}`). The
+  partition is therefore quantised to 256 classes per level. Fine against a 3–4-bit target, marginal
+  at INT8, and not a path to FP32 accuracy — which is the same statement the paper's own criterion
+  makes from the other side.
+
+Of cost, the repository states nothing: `hw/src` has no synthesis flow and no area, power, latency or
+throughput table. The numbers this project uses for it (`sfu_kge_per_lane = 35`,
+`generator/engine/blocks.py`) are **assumed**, ours, and unmeasured.
+
+### 16.1.3 Why they are not competitors
+
+The paper contributes an **interface plus an error criterion**; flex-sfu contributes an
+**approximation device plus a table format**. Every property the paper claims — self-contained,
+CSR-free, mask-respecting, typed by `vtype`, transferable across functions — is an interface
+property that a LUT device can satisfy if it is told to. Every property flex-sfu has — one
+multiply-add per element regardless of function, arbitrary user-trained functions, 3–4 bits of
+accuracy — is a device property that the paper's microcode does not have. Fusing them means keeping
+flex-sfu's device and replacing its interface, and the mechanism that makes that possible is §16.2.1.
+
+---
+
+## 16.2 The fusion
+
+### 16.2.1 Specify the error budget, not the algorithm
+
+`README.md` says every custom opcode is CSR-gated with a software fallback. For `vsfu` the better rule
+is a **bound**, because that is what lets a chip ship either implementation and a compiler target
+both:
+
+> For `vsfu.<f>` at element format `F`, over the documented domain `D(f, F)`:
+> `|f̃(x) − f(x)| ≤ 2^−P · |f(x)| + 2^−A` for every `x ∈ D`, with `P` and `A` published per
+> `(f, F)` and `P` chosen from the storage format the caller names.
+
+Three consequences follow, and they are the whole design:
+
+1. **Two implementations are conformant.** The microcode sequence (§16.2.3, path A) and the LUT
+   engine (path B) both meet a 3–4-bit bound; neither is "the" implementation, so a small die can
+   carry A and a Prefill die can carry both.
+2. **The differential test checks a bound, not a bit pattern.** Bit-exactness is unavailable anyway:
+   mpmath is the reference, and two conformant implementations disagree in the last bits by
+   construction.
+3. **The software fallback is the third implementation**, and it is the one that exists on day one.
+
+This is also the answer to "what should the compiler emit": not a specific algorithm, but the
+instruction plus the format, with the domain the model guarantees.
+
+### 16.2.2 The instruction
+
+`vsfu` already exists in the map and nowhere else: `C0_VSFU = 3'd4`, custom-0 (`0x0B`), `funct3 = 100`
+(`rtl/sxrv/sxrv_pkg.sv:420`, decoded at `:813`), dispatched to `FU_SFU = 3'd2` (`:313`), and behind
+that port sits `sxrv_fu_null`, which accepts the operation and completes it with `done.fault = 1`
+(`rtl/sxrv/sxrv_fu_null.sv`). No document defines its sub-opcodes. This section does.
+
+**Encoding.** `0x0B`, `funct3 = 100`, `funct6` = sub-operation (64 slots, all unused today because the
+custom-0 decode cases on `funct3` alone and never reads `funct6`), `vm` as in RVV, `vs2` = source,
+`vd` = destination, `rs1` = scalar operand for the ops that need one.
+
+| `funct6` | mnemonic | note |
+| --- | --- | --- |
+| `000000` | `vsfu.exp` | paper's `vfexp` |
+| `000001` | `vsfu.exp2` | the `exp2` the MXU epilogue actually wants |
+| `000010` | `vsfu.log2` | ditto, for softmax's denominator |
+| `000011` | `vsfu.rcp` | **not** `vrec` — `vrec` is Aurora's recurrence (`OP_VREC`) |
+| `000100` | `vsfu.rsqrt` | RMSNorm |
+| `000101` | `vsfu.sin` | paper's `vfsin` |
+| `000110` | `vsfu.cos` | paper's `vfcos` |
+| `000111` | `vsfu.tanh` | paper's `vftanh` |
+| `001000` | `vsfu.cosh` | paper's `vfcosh` |
+| `001001` | `vsfu.sigmoid` | composition, one FSM, kept for the table path's benefit |
+| `001010` | `vsfu.silu` | `x·sigmoid(x)` |
+| `001011` | `vsfu.gelu` | tanh approximation, or the erf form if `erf` lands |
+| `001100` | `vsfu.tbl.sel` | `rs1[3:0]` selects the resident table; LUT path only |
+| `001101` | `vsfu.tbl.load` | starts a table transfer from a descriptor; see below |
+| `001110`–`111111` | — | illegal encoding, `tval = instr` |
+
+**Two front doors, optionally.** The paper's seven sit in the standard `VFUNARY1` space with `vs1`
+as the selector. Accepting those rows as decode aliases costs seven rows in `sxrv_pkg`'s decode and
+buys binaries built for Spatz, plus a Spike-side check for the alias (Spike cannot see a custom
+major opcode at all). Recommendation: **one home — custom-0** — and the alias only when a compiler
+backend that emits the paper's encoding actually lands. Two encodings for one operation is a cost
+paid by every future reader of the map, and the project has no toolchain that needs it yet.
+
+**Masking is a prerequisite, not a detail.** `sxrv_lane_decode` rejects `vm = 0`; the comment at
+`rtl/sxrv/sxrv_pkg.sv:967` says so explicitly (*"no masked form is implemented"*). The paper's
+instructions are per-element maskable, and so must `vsfu` be, or the bound holds only for whole
+vectors and the compiler has to materialise a select around the tail. The mask unit already produces
+a per-granule predicate for memory operations; extending it to the arithmetic path is the first task
+in §16.4, ahead of any SFU datapath.
+
+**Formats.** The paper needs FP32, BF16 and FP16. Aurora's lane takes `fmt = 0` (binary64) and
+`fmt = 2` (two packed binary32) and nothing else (`rtl/sxrv/sxrv_lane.sv:573`), and `vtype` with
+SEW 8 or 16 sets `vill` (`sxrv_pkg.sv:976`–`984`). So SEW 32 is the first target — two elements per
+granule through the batch-32 path, where the bit-level algorithms need an integer add (present:
+`LOP_ADD`) and a shift (absent). SEW 16 is a later step and §16.2.5 argues it is the most valuable
+one.
+
+**Illegal-encoding rules.** `funct6` outside the table: illegal at decode, not a unit fault.
+`vtype` with SEW 64: legal, one element per granule, but only for the ops whose bound is published at
+binary64 — today none, so `vsfu` at SEW 64 is illegal with `tval`. This keeps the "fault with a
+`tval`" habit `sxrv_fu_null` established and makes the map self-describing.
+
+### 16.2.3 Two implementations behind the instruction
+
+**Path A — a sequenced VFU.** The paper's method, restructured for a *lane array* instead of one
+FPU: a single micro-sequencer in `sxrv_vfu` drives **all eight lanes** in lockstep with the same
+micro-op, because the lanes are already SIMD and block-interleaved (`sxrv_vfu.sv`: *"lane L owns
+elements `[L·ELEMS, (L+1)·ELEMS)`"*). Each micro-op is an ordinary lane operation —
+`LOP_FFMA`, `LOP_FADD`, `LOP_FMUL`, `LOP_ADD`, `LOP_AND/OR/XOR` today, plus four the lane lacks:
+float→int with round/trunc, int→float, integer shift, and FP compare/select. Intermediates live in a
+four-register per-lane file (Horner accumulator, reduced argument, Newton iterate, quadrant index)
+and never touch the VRF. This is strictly better than eight copies of the paper's per-lane FSM: one
+FSM, one constant ROM, eight datapaths.
+
+**Path B — the LUT engine.** flex-sfu's device behind the same instruction: per-lane ADU tree + CLUT
++ multiply-add, `N_CLUT = 32` → eight FP32 clusters (32 INT8/FP8), one element per cluster per
+cycle, function selected by the resident table and switched by `vsfu.tbl.sel`. State per resident
+function: `32 × 8 × 2 × 4 B = 2 KiB` of coefficients plus `32 × 7 × 4 B ≈ 0.9 KiB` of breakpoints
+(**derived** from the flex-sfu parameters, not quoted from it). Loaded per model, not per call —
+`vsfu.tbl.load` takes a descriptor and lets the 2D tile DMA do the transfer, which is the one place
+the fusion genuinely improves on both parents: neither the paper's CSR-free form nor flex-sfu's
+memory-instruction form has to be the load path when the instruction map already defines a 2D DMA with
+8 completion tags (`OP_DMA2D`, `OP_DMA_WAIT`, `sxrv_pkg.sv`) — and when that DMA itself lands, the
+table transfer is the same descriptor mechanism as a weight tile.
+
+### 16.2.4 What Aurora pays, against the paper's 25 kGE
+
+The paper's 25 kGE per FPU is control **because Spatz's FPnew already has CONV, COMP and integer
+opgroups**. Aurora's wrapper does not: `sxrv_fp_fma.sv` states it is *"restricted to scalar FP64 +
+FP32 fused multiply-add (add / sub / mul / fma). Division, square root, non-compute and conversion"*
+are excluded (`:5`–`6`), and `op_i` is two bits (`:71`). The honest port is therefore:
+
+| item | path A (sequenced VFU) | path B (LUT engine) | label |
+| --- | --- | --- | --- |
+| micro-sequencer + decode (shared by 8 lanes) | 25 | — | published (paper) |
+| constant ROM, 11 × 3 formats | ~0.3 | — | derived (704 bits × 6 GE/bit) |
+| per-lane intermediate file, 4 × 64 b | 8 × 1.2 = 9.2 | — | derived |
+| new lane ops: f↔i, shift, compare/select, batch-32 | 8 × 5–8 = 40–64 | — | **assumed** |
+| ADU + CLUT + FMA, 8 clusters | — | 8 × 35 = 280 | assumed (report 04's per-lane figure) |
+| tree reduction / online softmax | — | 40 | assumed (report 04) |
+| coefficient + breakpoint store, 4 functions | — | ~12 KiB SRAM | derived |
+| **total per core** | **75–100 kGE** | **320 kGE** | |
+
+So: a literal port of the paper to eight lanes costs **200 kGE** (8 × 25), the restructured one costs
+**75–100**, report 04's four-lane LUT SFU costs **180**, and a full eight-lane LUT SFU costs **320**.
+The paper's headline number is not the number Aurora pays, in either direction, and the reason is that
+the port is not a copy: it moves the control from per-lane to per-VFU and it has to add the
+conversion datapath that Spatz already had.
+
+**Throughput.** Path A yields `8/k` elements per cycle per core for a `k`-micro-op primitive (1.3 at
+`k = 6`); path B yields `8` (32 packed at INT8). Path B is `k×` faster for `k×` the area. That is the
+entire trade, and it is a factor of three to six.
+
+### 16.2.5 The format gap is the biggest single lever
+
+Four BF16 elements fit a 64-bit granule, so a `4 × bf16` format would quadruple per-lane throughput
+relative to binary64 and double it relative to `2 × binary32` — for the SFU *and* for every ordinary
+arithmetic operation — and it is exactly the format the paper's criterion is written for. It is also
+already in the dependency: `cvfpu`'s FPnew carries `FP16`, `FP8` (E5M2) and `FP16ALT` = bfloat16
+(`deps/cva6/core/cvfpu/src/fpnew_pkg.sv:25`–`27`, `:43`–`45`). What is missing is (a) the wrapper's
+feature configuration and format mux, and (b) an element walk that carries four elements per granule
+— the lane has `epg2` (two elements at SEW 32) and no `epg4`. Cost of (a) is **assumed** at 10–20% of
+the FMA, and it must be measured with `make ppa-cores` before it enters the generator.
+
+Ordering recommendation: `vsfu` at SEW 32 on `binary32` first; `epg4` + bf16 second; FP8 storage
+formats only when the MXU's FP8 rail lands.
+
+### 16.2.6 What the op-serial lane does to the speedup
+
+§15.96 measured a strip as `T = 97 + 72K`: a 64-granule floor plus **8 cycles of fill/drain per
+operation**, with no overlap between consecutive operations (that run had four lanes, VL = 256, and
+therefore 64 elements — 64 granules at SEW 64 — per lane per operation). At eight lanes and VL = 256,
+one SEW-32 operation is 16 granules per lane, so it costs `16 + 8 = 24` cycles instead of 16 — a
+**50%** fixed cost.
+
+That number is the whole story, and it cuts against the paper's headline. Path A runs `k` passes over
+the vector, so at VL 256/SEW 32 it costs `k × 24` cycles — **exactly what `k` well-scheduled software
+instructions cost**, because the lane's fill/drain is per pass either way. What the sequenced unit
+saves is not cycles but: four `VIQ` entries per primitive, the rename/scoreboard traffic and the
+completion slots, the VRF allocation for intermediates, and the spills that a chain with more than
+about four live values would force. At VL 256 with 32 architectural registers those spills mostly do
+not happen; on Spatz, where the paper measures, LMUL = 4 caps the software form and they do. The
+honest expectation for Aurora is therefore **1.0–1.3× for `exp`/`rsqrt`/`rcp`**, and up to about 2×
+for `sin`/`cos`, whose software form needs range reduction, two polynomials, a quadrant select and a
+sign fix, and does exhaust registers. Path A's case is **area and ISA**, not throughput.
+
+Two consequences worth recording:
+
+* **The mechanism that would deliver the paper's speedup is pipelining, not the instruction.** If the
+  lane started micro-op `k+1` on granule `i` while micro-op `k` is still in its pipe — §15.96's
+  op-level pipelining lever, applied *inside* a unit — then `k` would cost one fill, not `k`, and the
+  sequenced SFU would approach 8 elements per cycle per core for any primitive. The SFU is the
+  longest dependent chain the machine has, so it is where that lever is worth most: 10.5% on
+  independent adds, up to `k×` here.
+* **Path B does not need it.** Its `k` is one by construction, so 320 kGE buys the throughput that
+  path A would need a pipeline change to reach — and buys it for functions path A cannot express at
+  all, since the table is trained, not encoded.
+
+### 16.2.7 Verification contract
+
+* **Golden vectors** from `mpmath` (or Python's `decimal` at high precision) per `(function, format,
+  domain endpoint, domain interior)`, compared against the published bound, not against bits.
+* **Path B against its own trainer**: `deps/flex-sfu/algo_eval/pwl.py` already fits non-uniform PWL
+  and reports MSE/MAE per breakpoint count; a quantised-key model of its ADU (8-bit boundaries) can
+  be evaluated *offline, with no RTL*, to answer open question 4 below.
+* **Spike cannot help** with a custom major opcode. It can with the `VFUNARY1` alias, which is the
+  second argument for the alias and the only argument that survives the cost.
+* **Count the checks, in the style of every other bench here** — twelve primitives × the supported
+  formats × domain endpoints, plus the illegal-encoding rows, and a `make sim-...` target that runs it.
+* **Do not claim task-level accuracy.** The paper earns its <1% on RoBERTa/DeiT-Tiny/Qwen2-0.5B by
+  patching models; this repository has no model harness and should state the primitive-level bound
+  only.
+
+---
+
+## 16.3 The matrix extension: coralnpu's Zvt or vortex's TCU
+
+### 16.3.1 The two designs side by side
+
+| | **Zvt** (`deps/coralnpu`, `hdl/verilog/rvv/design/Zvt/`, 5 312 lines) | **TCU** (`deps/vortex`, `hw/rtl/tcu/`, 5 568 lines) |
+| --- | --- | --- |
+| shape | `TE × TE × KMAX`, `TE = VLEN/8` (= 16; only `VLEN_128` is built) | derived at compile time from `NUM_THREADS`: `TC_M×TC_N×TC_K`; WMMA tile = `NT × 8` |
+| `K` | `32/SEW`, i.e. 4 (INT8), 2 (INT16/BF16), 1 (FP32) | `TC_K` words, `2·TC_K` under `FEDP2K`; elements = `32/bits` per word |
+| formats | INT8, INT16, BF16, FP32 | 14: fp32/tf32/fp16/bf16/fp8/bf8, MXFP8/MXBF8/MXFP4/**NVFP4**/**LNSF4**, i32/i8/u8/i4/u4 |
+| accumulator | 4 KB of per-byte `edff`, 16 tiles × 256 B, 4 usable | **the FP register file**: `NRC` = 8/16/32 `f` registers per warp |
+| operand source | VRF, read by the RVV dispatcher, 4 uops per instruction | A from registers or an A buffer, B from registers or the shared B buffer |
+| accumulator ports | 256 B/cycle read **and** write, flat mux | register-file read/writeback |
+| ISA | 19 instructions; `OP-VE 0x77` for matmul; **tile descriptor (TSS) in `rs1`**; `mtype` CSR 0xc23 | 3 instructions, `custom-0` `funct7 = 2`; **`f0..f31` fixed fragment map**; tile geometry is a build constant |
+| control | `mstatus.MS` WARL gate, per-block retire FIFO, tile-write sets dirty | synchronous macro-op, `fu_lock` over a warpgroup, micro-op expansion, no fence |
+| MAC/cycle | 256 INT8 / 128 INT16-BF16 / 64 FP32 per unit | 128 fp16 / 256 fp8 / 512 fp4 per block (gated config), up to 4 096 fp4 (NT=64) |
+| stated cost | **none** (no area, power, fmax or utilisation; the benchmark asserts cycles > 0) | 75 147 µm², 730 k cells, 384 mW, fmax 1 122 MHz at ASAP7/1 GHz; 768 DSP, 0 BRAM on Xilinx |
+| weaknesses | dead `zvt_acc.sv` that cannot elaborate; no auto area flow includes ZVT at all; docs contradict the decoder on tile count | no swizzle, no double buffering, no fp32 *input*, no fp64, one shared LMEM port for `Q+1` masters |
+
+### 16.3.2 The two structural facts that decide it
+
+**Fact 1 — Zvt's shape is a function of `VLEN`.** `TE = VLEN/8` (`hdl/verilog/rvv/inc/rvv_backend_define.svh:208`),
+`NUM_PE = TE²·COMPRATIO`, `NUM_SUBTILE = TE²/16`, `ZVT_LMUL = 32·TE/VLEN` — and only `VLEN_128` is ever
+defined (`flags.bzl:46`). At Aurora's `VLEN = 16384` that same expression gives a **2048-element tile
+edge**. Zvt is an extension for machines whose whole matrix row fits in a register; the RVV 1.0
+constraint this project took on in Chapter 1 is that *nothing* may be a function of `VLEN`
+(`README.md`: "VLEN-agnostic"). The TCU's shape is equally non-transferable in the other direction:
+it is a compile-time constant derived from `NUM_THREADS`, so a kernel must be rebuilt for a machine
+whose tile size changes. Aurora's `OP_VMMACC` already carries `k` **in the encoding**
+(`inst[19:15]`, per the field-level map in [`15`](15-correctness-audit-and-m0.md) §"Field-level map,
+as built") — that is the only one of the three answers that is both VLEN-agnostic and needs no
+recompilation.
+
+**Fact 2 — neither accumulator is 04's accumulator.** Zvt is 32 768 enable-flops with a flat
+combinational read mux (`zvt_mt_reg.sv`), 256 B/cycle each way, no banking, no swizzle: at eight
+32×32 tiles that would be 16 KB and 131 072 flops. The TCU's accumulator *is* the register file, and
+`NRC = 32` means 32 f-registers — the entire scalar FP file — live across the K loop. Aurora's
+decision in [§9 of report 04](04-memory-matrix-and-prefill.md) (eight 4 KB tiles, 32 banks of 1 KB
+1R1W SRAM XOR-interleaved by `bank_id(r,c) = (r ⊕ c) mod 32`, plus a 4 KB DFF shadow, `.h` and `.v`
+both single-cycle) is not negotiable, and the arithmetic that makes it necessary is worth restating at
+`VLEN = 16384`: one 32×32 FP32 tile is 4 KB = **exactly two architectural vector registers**, so
+eight of them are 16 of 32 registers — *half the VRF*, even in the configuration where a tile is
+cheapest. The TCU's model is worse than that: 100% of the scalar FP file.
+
+### 16.3.3 What to take, file by file
+
+**Take — vortex.**
+1. `hw/rtl/tcu/tfr/` (16 files, 3 790 lines). A precision-sliced fused fixed-point dot product:
+   products exact, every term truncated into a window of 2 integer + `ALIGN_BITS` fraction bits below
+   the largest exponent, summed exactly in `ACC_SIG_W = ALIGN_BITS + 2 + ⌈log2(2N+1)⌉ + 1` bits, one
+   rounding per dot product, **4–6 cycles** where an IEEE tree costs 16/35/53. This is 04's "absorb
+   the element doubling into the MAC reduction tree's inner depth" with the numerics already solved,
+   and it has no SIMT dependency beyond a `vld_mask` port.
+2. `VX_tcu_pkg.sv:242`–`350`. The 5-bit format id with width/exponent/significand *derived*, and the
+   MX block-size/stride helpers — more formats than 04 lists, including UE4M3 at 16 elements and an
+   LNS8 log-domain scale.
+3. `VX_tcu_meta.sv` + `VX_tcu_mx_scale.sv`. Metadata in one warp-indexed SRAM read combinationally in
+   the issue cycle, tracked by two scoreboard bits instead of a fence. This is the physical form of
+   04's "128-byte E8M0 scale register file beside the MXU".
+4. The **landing-queue pattern** (`VX_tcu_core.sv:222`–`300`, `:748`–`800`): a credit counter reserves
+   a landing slot at admission, a header FIFO rides beside the array, completions park or bypass. It
+   exists because a stall reaching every pipeline register would not close timing, and its critical
+   path is a multiplier rather than a control net. A 32×32 array has exactly that problem.
+5. `sw/common/fedp.h` + `hw/unittest/tcu_fedp/` — a bit-exact software model and a stage-tracing
+   differential bench. As *verification*, not RTL.
+
+**Take — coralnpu.**
+1. **The tile descriptor and the retire contract** (`zvt_ctrl.sv`, `rvv_backend.svh:637`–`808`,
+   `zvt.sv:268`–`300`): one row or one column per instruction, tile + pattern + index packed into a
+   scalar word in `rs1`. That is the worked precedent for `vld.acc.h/.v`, `vst.acc` and
+   `vrgather.acc`, and the per-block retire FIFO is the worked precedent for "a tile write is a
+   retirement-visible event" (`mstatus.MS` going dirty). Aurora has no equivalent anywhere.
+2. `zvt_pe_mulbulk_int_lane.sv` (243 lines): an int8 dot-4 / int16 dot-2 with explicit compressor
+   trees, as the integer-only PE slice when TFR is too much for a small die.
+3. `tests/isg/gen/zvt_constraints.py` (1 328 lines): a complete instruction-level *state model* —
+   epoch legality, tile punning offsets, definedness shadow. The pattern transfers to any shape and is
+   the most reusable artifact in the dependency.
+4. Its honest negative result: the repository documents, with a dedicated test
+   (`vme_scalar_tile_stall_test.S`), that packing a tile index into `rd` makes the scalar scoreboard
+   stall on a register that is not a register. Aurora's `vmmacc` carries `k` in a field
+   (`inst[19:15]`) rather than in `rd`, and the same rule must hold when a tile operand is defined:
+   a tile index is not a GPR number.
+
+**Take — neither.** The operand feed (Zvt reads four VRF groups through the dispatcher; the TCU
+arbitrates `Q+1` masters onto one bank-parallel LMEM port, A-first), the accumulator, the
+`f0..f31` fragment map, the warpgroup lockstep, the 256 KB shared-memory descriptor, and Zvt's
+single-slot LSU tile path at ~11.6 B/cycle. 04's answer to each of these is a *different* design —
+2×2 macroblock broadcast latch, SPM→MXU B-port bypass, 8 tags of 2D DMA — and none of it can be
+copied from either.
+
+### 16.3.4 Recommendation
+
+Keep [04 §9](04-memory-matrix-and-prefill.md)'s `vmmacc.k32` + eight swizzled tiles + `k` in the
+encoding, and populate it as follows:
+
+* **array numerics**: TFR's fixed-point slice with one rounding per dot, `ALIGN_BITS` per format,
+  MX/NVFP4/LNSF4 scale injection — the k-ladder 1 → 2 → 4 → 8 that 04 already specifies is TFR's own
+  ladder, so the fit is exact rather than approximate;
+* **integer-only variant** (if a small die needs one): the Zvt int8 dot-4 PE slice;
+* **control and architectural visibility**: Zvt's TSS descriptor + per-block retire, adapted from a
+  16×16/`VLEN`-derived shape to `vmmacc`'s encoded one;
+* **timing discipline**: the TCU's landing queue.
+
+That is a defensible answer to "which is better": **the TCU is better where arithmetic is hard
+(numerics, format breadth, the reduction tree, the landing queue), Zvt is better where an RVV machine
+is hard (a tile descriptor an RVV decoder can carry, retirement, an epoch).** Neither is an MXU;
+both are a PE plus a control shell, and the shell of each is shaped by a machine Aurora is not.
+
+### 16.3.5 The part neither design has
+
+The hard part of 04's MXU is not the multiply. It is (a) single-cycle `.h` **and** `.v` access to
+eight tiles at 32 banks — the XOR swizzle, which the TCU explicitly does not do ("no bank-conflict
+swizzling of shared memory") and Zvt does not do (no banks at all); (b) the arbitration between the
+B-port bypass, the 2×2 macroblock latch and the VFU's concurrent reads against the same 256 B/cycle
+VRF budget; and (c) the epilogue overlap — 32-element-window dynamic quantisation inside `vst.acc`,
+which is precisely the "non-GEMM operator" the SFU chapter is about. Both dependencies avoid all
+three by being small. Whichever way §16.3.4 is read, **the design work is still ours**, and the two
+dependencies shorten it by a PE and a numerics library, not by an MXU.
+
+---
+
+## 16.4 What changes in this repository, when it changes
+
+Nothing above is implemented. The list is what a Phase-2 change would touch, in the order the
+dependency graph forces:
+
+1. **`vm = 0` for arithmetic** (`rtl/sxrv/sxrv_lane.sv`, `sxrv_pkg.sv:967`). Prerequisite for any
+   claim about `vsfu` semantics. The mask unit already computes the per-granule predicate.
+2. **`vsfu` sub-decode** (`sxrv_pkg.sv`: `C0_VSFU` gains a `funct6` case; the illegal rows above),
+   and `sxrv_fu_null` stays behind `FU_SFU` unchanged until a datapath exists — the fault-with-`tval`
+   contract is already right.
+3. **The four lane ops** (float↔int, shift, compare/select) through `lane_op_e` and
+   `sxrv_fp_fma.sv`'s format mux, with `fpnew`'s CONV feature enabled. Measure before believing:
+   `make ppa-cores` for the area, `make sim-fpu` for the semantics.
+4. **The micro-sequencer in `sxrv_vfu`** (path A), with the per-lane intermediate file and one shared
+   constant ROM.
+5. **`epg4` + `FP16ALT`** (path A's format step, §16.2.5) — the single largest throughput item on the
+   list, and it is not SFU-specific.
+6. **Path B** only if a measured kernel is SFU-bound: ADU + CLUT per lane, table load through
+   `OP_DMA2D`, `vsfu.tbl.sel`.
+7. **Generator** (`generator/engine/blocks.py`, `PrefillAccelConfig`): split `sfu_kge_per_lane = 35`
+   into `sfu_seq_kge = 25` (per core), `sfu_lane_ops_kge = 5–8` (per lane), `sfu_lut_kge_per_lane =
+   35`, `sfu_coeff_kbit = 25`, and add the mode switch, so that reports 04's 0.48 mm² SFU line can be
+   regenerated for whichever mode is chosen. `mxu_*` is unchanged.
+8. **`reports/15`'s instruction map** gains the `vsfu` sub-op table (this chapter is its source).
+9. **`deps/README.md`** gains two named verification references: `hw/unittest/tcu_fedp` (the
+   bit-exact differential pattern) and `tests/isg/gen/zvt_constraints.py` (the instruction-level state
+   model pattern). Both are read-only and neither enters a build.
+
+## 16.5 Open questions, and what would falsify this
+
+1. **Is anything SFU-bound today?** No. All three of `FU_SFU`, `FU_MXU`, `FU_DMA` are null units that
+   fault. The cheapest decisive experiment is *not* RTL: write `exp` and `silu` in RVV against the
+   existing SoC path, measure them with the §15.96 method, and compare against §16.2.6's prediction of
+   1.0–1.3× — which is to say, test whether a *sequenced unit* would buy anything at all. If the
+   software form needs no spills and no more than four live values, path A's case reduces to area and
+   instruction count, and the 75 kGE should be spent only after the epilogue's real mix is known.
+2. **Does `FP16ALT` close timing in the lane at 1.41 GHz?** Unmeasured; `make ppa-cores` answers it,
+   and until it does, §16.2.5's 10–20% is an assumption.
+3. **Are 8-bit ADU keys enough at FP8/INT4?** Answerable offline by quantising flex-sfu's own
+   `algo_eval` fit to 256 boundary classes per level. If yes, path B is viable for exactly the storage
+   formats Aurora targets; if no, path B is viable only for FP16/BF16 and loses its reason.
+4. **Should the first `vsfu` target be FP32 at all?** The paper's own criterion says MXFP4 (2–3 bits)
+   and FP8 E4M3 (4 bits) are where approximations are free and where the epilogue actually runs.
+   Chapter 04's Prefill increment is an FP8/MXFP4 MXU whose epilogue is softmax, RMSNorm and
+   quantisation. That argues for `vsfu` at SEW 16 **before** SEW 32 — which inverts §16.2.5's order
+   and is a better plan if the MXU lands before the format work does.
+5. **Alias or not** (§16.2.2): decide when a compiler backend that emits the paper's `VFUNARY1` rows
+   exists. The cost of being wrong is seven decode rows.
+
+## 16.6 Sources
+
+| what | where | how read |
+| --- | --- | --- |
+| the seven primitives, the `P > Q` criterion, the encodings, 25 kGE, 2.4 pJ/Op, 1.05–3.45× | arXiv:2612.21969v1 (14 Dec 2026), §I–§IV, Tables I–IV | full text via arXiv HTML; §IV-D and §V were truncated in the fetched copy, so Fig. 2's per-primitive numbers are **not** quoted here |
+| the LUT engine, its ports, its table protocol, its 8-bit comparator keys | `deps/flex-sfu/hw/src/rtl/{sfu_top,control_unit,adu_top,adu_node,comparator,ltc_top}.sv`, `hw/src/pkg/sfu_pkg.sv` | source |
+| the PWL trainer and the configs | `deps/flex-sfu/algo_eval/` | source |
+| Zvt: shape, ISA, accumulator, retire | `deps/coralnpu/hdl/verilog/rvv/{design/Zvt/*,inc/rvv_backend_define.svh}`, `hdl/chisel/src/coralnpu/rvv/{VmeInstruction,RvvDecode}.scala`, `tests/isg/gen/zvt_constraints.py` | source |
+| TCU: shape, formats, FEDP, area | `deps/vortex/hw/rtl/tcu/*`, `ci/baselines/synthesis/*/tensor.json`, `docs/designs/tensor_core_*.md` | source |
+| Aurora's own decisions being revised or upheld | [`04`](04-memory-matrix-and-prefill.md) §9, [`13`](13-phase1-rtl.md), [`15`](15-correctness-audit-and-m0.md) §15.96 | this repository |
+| the 8-cycle per-operation cost | `reports/15` §15.96, two-point fit `T = 97 + 72K` | measured |

@@ -73,10 +73,11 @@ module tb_sxrv_xlate;
       .rsp_ack_o    (rsp_ack),
       .rsp_ppn_i    (rsp_ppn),
       .rsp_size_i   (rsp_size),
-      .rsp_fault_i  (rsp_fault)
+      .rsp_cause_i  (rsp_cause)
   );
 
-  logic            lk_valid, lk_ready, rsp_valid, rsp_ack, rsp_fault;
+  logic            lk_valid, lk_ready, rsp_valid, rsp_ack;
+  logic [3:0]      rsp_cause;
   logic [63:0]     lk_vaddr;
   logic [ASID_W-1:0] lk_asid;
   logic [PPN_W-1:0] rsp_ppn;
@@ -87,7 +88,9 @@ module tb_sxrv_xlate;
   // ---------------------------------------------------------------------------
   logic [43:0] map_ppn  [logic [51:0]];
   logic [1:0]  map_size [logic [51:0]];
-  bit          map_fault[logic [51:0]];
+  // Per-page cause rather than a fault bit: 13/15 for a page fault, 5/7 for an access fault, so a
+  // test can assert that the translator *forwards* the class instead of re-deriving it.
+  logic [3:0]  map_cause[logic [51:0]];
   int unsigned lookups;
   logic [63:0] last_lk;
   int unsigned latency = 3;
@@ -99,7 +102,7 @@ module tb_sxrv_xlate;
       rsp_valid <= 1'b0;
       rsp_ppn   <= '0;
       rsp_size  <= 2'b00;
-      rsp_fault <= 1'b0;
+      rsp_cause <= 4'd0;
       pend      <= 1'b0;
       timer     <= 0;
       lk_ready  <= 1'b1;
@@ -115,7 +118,7 @@ module tb_sxrv_xlate;
         if (timer == 0) begin
           pend       <= 1'b0;
           rsp_valid  <= 1'b1;
-          rsp_fault  <= map_fault.exists(lk_vaddr[63:12]) ? map_fault[lk_vaddr[63:12]] : 1'b0;
+          rsp_cause  <= map_cause.exists(lk_vaddr[63:12]) ? map_cause[lk_vaddr[63:12]] : 4'd0;
           rsp_ppn    <= map_ppn.exists(lk_vaddr[63:12]) ? map_ppn[lk_vaddr[63:12]] : 44'h0;
           rsp_size   <= map_size.exists(lk_vaddr[63:12]) ? map_size[lk_vaddr[63:12]] : 2'b00;
           lk_ready   <= 1'b1;
@@ -192,7 +195,7 @@ module tb_sxrv_xlate;
     asid = '0;
     addr = '0;
     lookups = 0;
-    map_fault.delete();
+    map_cause.delete();
     map_ppn.delete();
     map_size.delete();
     rst_n = 1'b0;
@@ -279,10 +282,10 @@ module tb_sxrv_xlate;
         mapped && (paddr == 64'h0000_0000_4123_4568));
 
     // ------------------------------------------------------------- a fault
-    map_fault[52'h80300] = 1'b1;
+    map_cause[52'h80300] = 4'd13;
     run_op(64'h0000_0000_8030_0000, 64'h0000_0000_8030_03FF, 1'b1, 1'b1);
     chk("fault: reported", got_fault);
-    chk("fault: a store's cause is 15", got_cause == 4'd15);
+    chk("fault: the cache's cause is forwarded, 13 for the load", got_cause == 4'd13);
     // tval is the address the lookup was for, which is the operation's base for a first-page
     // fault. A page-granular translator cannot name the element inside the page without a second
     // pass, and naming the page's own base would be an address the program never issued.
@@ -295,11 +298,17 @@ module tb_sxrv_xlate;
     // A load's cause is 13.
     run_op(64'h0000_0000_8030_0000, 64'h0000_0000_8030_03FF, 1'b1, 1'b0);
     chk("fault: a load's cause is 13", got_fault && (got_cause == 4'd13));
+    // An access fault from the walk (5/7) must arrive at the caller as 5/7, not as 13/15: this is
+    // the last hop before retirement, and re-deriving the cause here from is_store is exactly the
+    // mistake the review asked to have removed.
+    map_cause[52'h80600] = 4'd5;
+    run_op(64'h0000_0000_8060_0000, 64'h0000_0000_8060_03FF, 1'b1, 1'b0);
+    chk("access fault: forwarded as cause 5, not 13", got_fault && (got_cause == 4'd5));
 
     // A fault on the *second* page reports that page, not the first.
     map_ppn[52'h80410]  = 44'h00_2D000;
     map_size[52'h80410] = 2'b00;
-    map_fault[52'h80411] = 1'b1;
+    map_cause[52'h80411] = 4'd13;
     run_op(64'h0000_0000_8041_0E00, 64'h0000_0000_8041_11FF, 1'b1, 1'b0);
     chk("second-page fault: reported", got_fault);
     chk("second-page fault: tval is the far end of the operation",

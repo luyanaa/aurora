@@ -1079,6 +1079,32 @@ package sxrv_pkg;
     logic [7:0] len;      // 0 = nothing selected at or after `from`
   } sxrv_run_t;
 
+  // ---------------------------------------------------------------------------
+  // The class of a translation fault
+  // ---------------------------------------------------------------------------
+  // RISC-V separates two things that both stop an access, and they are not interchangeable in
+  // `mcause`: a *page* fault (13 load, 15 store) is "the mapping says no", an *access* fault (5
+  // load, 7 store) is "the machinery could not read the mapping". A page-walk PMP or PMA violation,
+  // or a bus error on a PTE read, is the second kind: the walk never got to see a PTE, so no
+  // permission decision exists to disagree with. The distinction has to be carried from wherever it
+  // is decided (the walker, or the bus response) to wherever the cause is formed (retirement),
+  // which is why it is a type here and not a bit in one module.
+  typedef enum logic [1:0] {
+    SXRV_FC_NONE   = 2'd0,   // no fault
+    SXRV_FC_PAGE   = 2'd1,   // page fault: bad PTE, permission, Svade A/D
+    SXRV_FC_ACCESS = 2'd2    // access fault: walk PMP/PMA violation, PTE read error
+  } sxrv_fclass_t;
+
+  function automatic logic [3:0] sxrv_fault_cause(input sxrv_fclass_t cls, input logic is_store);
+    case (cls)
+      SXRV_FC_PAGE:   sxrv_fault_cause = is_store ? 4'd15 : 4'd13;
+      SXRV_FC_ACCESS: sxrv_fault_cause = is_store ? 4'd7  : 4'd5;
+      default:        sxrv_fault_cause = 4'd0;
+    endcase
+  endfunction
+
+  // The cause that reaches `mcause`. Loads are 5/13, stores 7/15: one bit apart in each case,
+  // which is why the caller passes `is_store` rather than picking a number.
   // First run of set bits at or after `from`, over the first `nbeats` entries of the selection
   // bitmap. Reads at beat granularity on purpose: a beat is 64 bytes, so it cannot straddle a page,
   // and reading only the beats that hold a selected granule is what keeps a masked access from

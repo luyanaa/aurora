@@ -72,6 +72,10 @@ module sxrv_ptw #(
     output logic              rsp_d_o,
     output logic [1:0]        rsp_size_o,      // 00 4 KiB, 01 2 MiB, 10 1 GiB
     output logic              rsp_fault_o,
+    // Why it faulted. A PTE read that came back an error is an *access* fault (5/7): the walk never
+    // saw a PTE, so there is no mapping for the access to disagree with. Everything else this
+    // module refuses is a page fault (13/15) - see sxrv_pkg::sxrv_fault_cause.
+    output sxrv_pkg::sxrv_fclass_t rsp_fclass_o,
     // The address the walk was for. For a fault this is the faulting virtual address, which is
     // what the sequencer puts in the fault channel's `tval`.
     output logic [63:0]       rsp_vaddr_o,
@@ -130,7 +134,8 @@ module sxrv_ptw #(
   // leave those pages non-global, and an ASID-specific sfence would then evict them.
   logic              g_acc_q;
   logic [1:0]        rsp_size_q;
-  logic              rsp_fault_q;
+  logic                     rsp_fault_q;
+  sxrv_pkg::sxrv_fclass_t   rsp_fclass_q;
 
   logic [CNT_W-1:0]  walks_q, ptes_q, faults_q, refused_q, flushed_q;
   logic              refuse_seen_q;
@@ -316,6 +321,7 @@ module sxrv_ptw #(
       rsp_d_q     <= 1'b0;
       rsp_size_q  <= 2'b00;
       rsp_fault_q <= 1'b0;
+      rsp_fclass_q <= sxrv_pkg::SXRV_FC_NONE;
       mem_out_q   <= 1'b0;
       walks_q     <= '0;
       ptes_q      <= '0;
@@ -355,6 +361,7 @@ module sxrv_ptw #(
             // A non-canonical request is answered with a fault and no memory traffic; a
             // canonical one starts with a clean fault flag.
             rsp_fault_q <= req_noncanonical;
+            rsp_fclass_q <= req_noncanonical ? sxrv_pkg::SXRV_FC_PAGE : sxrv_pkg::SXRV_FC_NONE;
             if (req_noncanonical) faults_q <= faults_q + 1'b1;
           end
         end
@@ -376,8 +383,11 @@ module sxrv_ptw #(
               rsp_size_q  <= size_of_level;
               rsp_fault_q <= 1'b0;
             end else if (walk_bad) begin
-              rsp_fault_q <= 1'b1;
-              faults_q    <= faults_q + 1'b1;
+              rsp_fault_q  <= 1'b1;
+              // A read that errored never produced a PTE, so this is an access fault; a PTE that
+              // is present and unusable is a page fault.
+              rsp_fclass_q <= bus_error_q ? sxrv_pkg::SXRV_FC_ACCESS : sxrv_pkg::SXRV_FC_PAGE;
+              faults_q     <= faults_q + 1'b1;
             end
           end
         end
@@ -400,6 +410,7 @@ module sxrv_ptw #(
   assign rsp_d_o     = rsp_d_q;
   assign rsp_size_o  = rsp_size_q;
   assign rsp_fault_o = rsp_fault_q;
+  assign rsp_fclass_o = rsp_fclass_q;
   assign rsp_asid_o  = asid_q;
   assign rsp_vaddr_o = vaddr_q;
 
