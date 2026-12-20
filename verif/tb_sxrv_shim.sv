@@ -190,6 +190,7 @@ module tb_sxrv_shim;
   logic                             fault_valid;
   logic [sxrv_pkg::ID_W-1:0]        fault_id;
   logic [63:0]                      fault_tval;
+  logic [3:0]        fault_cause;
 
   sxrv_cvxif_shim #(
       .DISP_PORTS    (sxrv_pkg::DISP_PORTS),
@@ -219,6 +220,7 @@ module tb_sxrv_shim;
       .fault_valid_o  (fault_valid),
       .fault_id_o     (fault_id),
       .fault_tval_o   (fault_tval),
+      .fault_cause_o  (fault_cause),
       .busy_o         (busy),
       .empty_o        (empty),
       .count_o        (count),

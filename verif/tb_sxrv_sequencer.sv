@@ -57,6 +57,7 @@ module tb_sxrv_sequencer;
   logic             fault_valid;
   logic [ID_W-1:0]  fault_id;
   logic [63:0]      fault_tval;
+  logic [3:0]       fault_cause;
 
   logic [DISP_PORTS-1:0] disp_valid, disp_ready, disp_fire;
   disp_req_t        disp_req [DISP_PORTS];
@@ -106,6 +107,7 @@ module tb_sxrv_sequencer;
       .flush_o           (seq_flush),
       .fault_id_o        (fault_id),
       .fault_tval_o      (fault_tval),
+      .fault_cause_o     (fault_cause),
       .disp_valid_o      (disp_valid),
       .disp_ready_i      (disp_ready),
       .disp_req_o        (disp_req),
@@ -197,16 +199,19 @@ module tb_sxrv_sequencer;
   int unsigned flush_cycles;
   logic [7:0] fault_id_seen;
   logic [63:0] fault_tval_seen;
+  logic [3:0]  fault_cause_seen;
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       saw_fault     <= 1'b0;
       fault_id_seen <= '0;
       fault_tval_seen <= '0;
+      fault_cause_seen <= 4'd0;
       flush_cycles  <= 0;
     end else if (fault_valid) begin
       saw_fault     <= 1'b1;
       fault_id_seen <= 8'(fault_id);
       fault_tval_seen <= fault_tval;
+      fault_cause_seen <= fault_cause;
     end
     if (rst_n && seq_flush) flush_cycles <= flush_cycles + 1;
   end
@@ -1053,6 +1058,10 @@ module tb_sxrv_sequencer;
     check("T16 the vill fault is attributed to its own id", fault_id_seen == 8'd208);
     check("T16 the vill fault carries the instruction word",
           fault_tval_seen[31:0] == INSTR_VALU[3]);
+    // The cause travels with the fault: an operation refused before dispatch is an illegal
+    // instruction (2), not a page fault. Without the cause the SoC would know that something
+    // faulted and not what, which is the whole point of section 15.116.
+    check("T16 the vill fault reports cause 2 (illegal)", fault_cause_seen == 4'd2);
 
     // vsetvli x0, x0 asks to *keep* vl - the idiom a strip-mining loop uses to change vtype without
     // disturbing the element count it just computed. rs1 = x0 with a real rd is the VLMAX case, so

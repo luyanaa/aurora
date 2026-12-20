@@ -53,6 +53,8 @@ module sxrv_viq #(
     output logic [4:0]              retire_flags_o,   // FP flags of the retiring instruction
     output logic                    retire_fault_o,
     output logic [63:0]             retire_tval_o,
+    // The cause the unit reported for this entry's fault (0 when it reported none).
+    output logic [3:0]              retire_cause_o,
     // Store commit: the head is a store that has not completed, so its data may be written. The name
     // is the contract - a store's side effect is not undoable, so it may only be taken when no entry
     // older than it can still fault or be squashed. That is exactly "it is the head and it has not
@@ -79,6 +81,7 @@ module sxrv_viq #(
   logic [4:0]           result_flags [DEPTH];
   logic                 result_fault [DEPTH];
   logic [63:0]          result_tval [DEPTH];
+  logic [3:0]           result_cause [DEPTH];
 
   logic [IDX_W-1:0]     head;
   logic [CNT_W-1:0]     count;
@@ -378,6 +381,7 @@ module sxrv_viq #(
   assign commit_xid_o     = ent[head].xid;
   assign retire_flags_o   = result_flags[head];
   assign retire_tval_o  = result_tval[head];
+  assign retire_cause_o = result_cause[head];
 
   // ---------------------------------------------------------------------------
   // Sequential
@@ -399,6 +403,7 @@ module sxrv_viq #(
         result_flags[i] <= '0;
         result_fault[i] <= 1'b0;
         result_tval[i] <= '0;
+        result_cause[i] <= 4'd0;
       end
     end else if (flush_i) begin
       head          <= '0;
@@ -427,6 +432,7 @@ module sxrv_viq #(
           result_flags[done_i[f].idx] <= done_i[f].flags;
           result_fault[done_i[f].idx] <= done_i[f].fault;
           result_tval[done_i[f].idx]  <= done_i[f].tval;
+          result_cause[done_i[f].idx] <= done_i[f].cause;
         end
       end
 

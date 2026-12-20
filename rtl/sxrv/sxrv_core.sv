@@ -79,6 +79,7 @@ module sxrv_core #(
     output logic                        fault_valid_o,
     output logic [sxrv_pkg::ID_W-1:0]   fault_id_o,
     output logic [63:0]                 fault_tval_o,
+    output logic [3:0]                  fault_cause_o,
     // ------------------------------------------------------------- AXI4 master
     output logic [AXI_ID_W-1:0]         axi_arid_o,
     output logic [31:0]                 axi_araddr_o,
@@ -201,6 +202,7 @@ module sxrv_core #(
       .fault_valid_o  (fault_valid_o),
       .fault_id_o     (fault_id_o),
       .fault_tval_o   (fault_tval_o),
+      .fault_cause_o  (fault_cause_o),
       .flush_o        (seq_kill),
       .arch_bm_o      (seq_arch_bm),
       .st_commit_valid_o(st_commit_valid),

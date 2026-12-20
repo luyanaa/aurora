@@ -73,6 +73,10 @@ module sxrv_sequencer #(
     output logic                        fault_valid_o,
     output logic [sxrv_pkg::ID_W-1:0]   fault_id_o,
     output logic [63:0]                 fault_tval_o,
+    // The cause the unit reported (0 none, 2 illegal, 5/7 access, 13/15 page). It travels with the
+    // fault rather than being reconstructed at retirement, because only the unit knows whether the
+    // walk failed (5/7) or the mapping refused (13/15) - see reports/15 section 15.116.
+    output logic [3:0]                  fault_cause_o,
     // ---------------------------------------------------------------- dispatch
     output logic [DISP_PORTS-1:0]       disp_valid_o,
     input  logic [DISP_PORTS-1:0]       disp_ready_i,
@@ -149,6 +153,7 @@ module sxrv_sequencer #(
   // integration decide where it lands, instead of keeping a second copy that can disagree.
   logic [4:0]           fflags_q;
   logic [63:0]          retire_tval;
+  logic [3:0]           retire_cause;
   logic                 retire_ack;
   logic                 retire_fire;
 
@@ -464,6 +469,7 @@ module sxrv_sequencer #(
       .retire_fault_o (retire_fault),
       .retire_flags_o (retire_flags),
       .retire_tval_o  (retire_tval),
+      .retire_cause_o (retire_cause),
       .commit_valid_o (commit_valid),
       .commit_idx_o   (commit_idx),
       .commit_xid_o   (commit_xid),
@@ -491,6 +497,11 @@ module sxrv_sequencer #(
   // An immediate fault has no unit to report a tval, so the instruction word is the tval - the same
   // value a unit fault carries, which is what makes the two indistinguishable to software.
   assign fault_tval_o   = retire_entry.fault_imm ? {32'h0, retire_entry.instr} : retire_tval;
+  // An immediate fault (the decoder's, or a unit's own admission) is an illegal instruction unless
+  // the unit said otherwise; a fault raised by the unit's completion carries its own cause.
+  assign fault_cause_o  = retire_entry.fault_imm
+                          ? 4'd2
+                          : (retire_cause != 4'd0 ? retire_cause : 4'd13);
 
   assign fflags_o       = fflags_q;
 

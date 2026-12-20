@@ -68,6 +68,9 @@ module sxrv_fu_null #(
         done_o.xid   <= xid_q;
         done_o.data  <= '0;
         done_o.fault <= FAULT_ON_USE;
+        // An unimplemented operation is an illegal instruction (2), not a page fault: the fault
+        // channel carries the cause so that the two can never be confused at retirement.
+        done_o.cause <= FAULT_ON_USE ? 4'd2 : 4'd0;
         done_o.tval  <= FAULT_ON_USE ? {32'h0, instr_q} : '0;
         perf_q       <= perf_q + 32'd1;
       end

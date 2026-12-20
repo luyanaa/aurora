@@ -75,6 +75,10 @@ module sxrv_cvxif_shim #(
     output logic                      fault_valid_o,
     output logic [sxrv_pkg::ID_W-1:0] fault_id_o,
     output logic [63:0]               fault_tval_o,
+    // The cause the faulting unit reported (0/2/5/7/13/15). A precise vector fault has no encoding
+    // on the CV-X-IF result channel, so the cause has to be a port like the valid and the tval it
+    // belongs with - otherwise the SoC would know that something faulted and not why.
+    output logic [3:0]                fault_cause_o,
 
     // ------------------------------------------------------------------ status
     output logic                      busy_o,
@@ -212,6 +216,7 @@ module sxrv_cvxif_shim #(
       .fault_valid_o     (fault_valid_o),
       .fault_id_o        (fault_id_o),
       .fault_tval_o      (fault_tval_o),
+      .fault_cause_o     (fault_cause_o),
       .disp_valid_o      (disp_valid_o),
       .disp_ready_i      (disp_ready_i),
       .disp_req_o        (disp_req_o),

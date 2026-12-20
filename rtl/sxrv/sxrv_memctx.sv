@@ -189,6 +189,7 @@ module sxrv_memctx (
     park_done.fault = 1'b0;
     park_done.flags = '0;
     park_done.tval  = '0;
+    park_done.cause = 4'd0;
     // One completion per cycle, and the engine's wins: a kill that lands on the same cycle as a real
     // completion must not relabel it. The parked store's own kill is emitted on a later cycle, which
     // the queue is in no hurry about.

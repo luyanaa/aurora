@@ -80,7 +80,7 @@
 // | 0x0B custom-0  | 101           |                               | vld.acc      | OP_VLD_ACC| HBLSU |
 // | 0x0B custom-0  | 110           |                               | vst.acc      | OP_VST_ACC| HBLSU |
 // | 0x0B custom-0  | 111           |                               | fence.v      | OP_FENCE_V| -     |
-// | 0x2B custom-1  | 000           | k in [19:15]                  | vmmacc.k32   | OP_VMMACC | MXU   |
+// | 0x2B custom-1  | 000           | k in [19:15], fmt in [24:22], vm in [25], tile in [11:7] | vmmacc.k32   | OP_VMMACC | MXU   |
 // | 0x2B custom-1  | 001           |                               | dma.2d       | OP_DMA2D  | DMA   |
 // | 0x2B custom-1  | 010           | tag = inst[17:15]             | dma.wait     | OP_DMA_WAIT|-    |
 // | 0x2B custom-1  | 011           |                               | vrgather.acc | OP_VGATHER| HOLSU |
@@ -92,6 +92,14 @@
 //     encodings this project emits, and ignore-on-decode otherwise.
 //   * dma.wait's tag is carved out of the rs1 field (inst[17:15]), so a tag is three
 //     bits and rs1[4:3] are unused.
+//   * vmmacc.k32's four fields are carved out of the same real estate the R-type would
+//     use: k is the rs1 field (inst[19:15]), fmt is the low three bits of rs2
+//     (inst[24:22], so rs2[1:0] are unused), vm is inst[25] and the tile index is the rd
+//     field (inst[11:7]). None of the four is a register operand: a matrix operation's
+//     shape is immediate, which is what lets it be decided at dispatch instead of at
+//     issue. The decode deliberately carries none of them - `sxrv_mxu` re-reads
+//     `disp_req_t.instr`, because a shape that the queue does not need is a shape the
+//     queue should not store (reports/16 section 16.5).
 //   * vrgather.acc reuses OP_VGATHER because it is the same unit and the same memory
 //     ordering class as an indexed load; decoded_t.writes_vreg tells the two apart
 //     (a gather allocates a vector register, an accumulator gather does not).
@@ -565,6 +573,11 @@ package sxrv_pkg;
     logic [IDX_W-1:0] idx;
     logic [63:0] data;         // scalar writeback value when wb is set
     logic        fault;        // precise fault detected before commit
+    // What kind of fault, as an `mcause` value (0 none, 5/7 access, 13/15 page, 2 illegal). A unit
+    // that detects a fault is the only one that knows which, and the sequencer is the only one that
+    // knows whether the instruction writes an x-register, so the two facts are carried separately
+    // and combined at retirement rather than guessed at either end. Reports/15 section 15.116.
+    logic [3:0]  cause;
     // {NV, DZ, OF, UF, NX} raised by the elements of this instruction. Sticky in the core's
     // accumulator until software clears it; a unit that raises none drives zeros.
     logic [4:0]  flags;
@@ -842,6 +855,10 @@ package sxrv_pkg;
               d.op          = OP_VMMACC;
               d.fu          = FU_MXU;
               d.writes_vreg = 1'b0;   // accumulates into a tile
+              // k (inst[19:15]), fmt (inst[24:22]), vm and the tile index (inst[11:7]) are
+              // *not* decoded here: they are read by `sxrv_mxu` off `disp_req_t.instr`, and a
+              // malformed one is that unit's illegal-instruction fault, not the decoder's. The
+              // difference matters, because only the unit knows that k = 0 is not a pass.
             end
             C1_DMA2D: begin
               d.valid = 1'b1;

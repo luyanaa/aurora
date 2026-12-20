@@ -142,7 +142,7 @@ SX operations, moved out of the standard space:
 | `0x0B` custom-0 | `101` | `vld.acc` | `OP_VLD_ACC` | HBLSU |
 | `0x0B` custom-0 | `110` | `vst.acc` | `OP_VST_ACC` | HBLSU |
 | `0x0B` custom-0 | `111` | `fence.v` | `OP_FENCE_V` | — (retires in the queue) |
-| `0x2B` custom-1 | `000` | `vmmacc.k32` (`k` in `[19:15]`) | `OP_VMMACC` | MXU |
+| `0x2B` custom-1 | `000` | `vmmacc.k32` (`k` in `[19:15]`, `fmt` in `[24:22]`, `vm` in `[25]`, tile index in `[11:7]` — see [`16`](16-nonlinear-and-matrix.md) §16.6) | `OP_VMMACC` | MXU |
 | `0x2B` custom-1 | `001` | `dma.2d` | `OP_DMA2D` | DMA |
 | `0x2B` custom-1 | `010` | `dma.wait` (`tag = inst[17:15]`) | `OP_DMA_WAIT` | — (waits on the DMA bitmap) |
 | `0x2B` custom-1 | `011` | `vrgather.acc` | `OP_VGATHER` | HOLSU |
@@ -9304,3 +9304,54 @@ walker's bench, three in the cache's and one in the translator's.
 
 **Still open:** §5.5 fault metadata (`element_index`, `operation_id`, `epoch`) and `vstart`, §6 AXI
 backpressure tests, §7 fully associative TLB cost.
+
+### 15.116 §5.5, first piece: the fault channel says *what* faulted
+
+§5.5 asks for four fields in the fault metadata: `cause`, the faulting virtual address,
+`element_index`, and the operation id and epoch. The last three need the operation identity that
+the dual-context work introduces (§15.113.1), so this section takes the one that does not, and
+takes it end to end because a cause that stops at a module boundary is not a cause.
+
+`done_t` gained `logic [3:0] cause`, and every hop that already carried `tval` now carries it too:
+
+| module | what it does with it |
+| --- | --- |
+| unit (`sxrv_fu_null`, and later the LSUs) | sets it: an unimplemented operation is 2 (illegal), a translate fault will be 13/15, a walk or bus error 5/7 |
+| `sxrv_viq` | stores it per entry beside `result_tval`, so it survives the queue |
+| `sxrv_sequencer` | `fault_cause_o`: `fault_imm` → 2, else the unit's cause, and 13 only if a unit faulted without saying why |
+| `sxrv_core`, `sxrv_cvxif_shim` | pass it out, next to the `fault_valid`/`fault_id`/`fault_tval` it belongs with |
+
+The sequencer's rule is worth stating because it is a policy and not a wire: `fault_imm` (an
+operation refused before dispatch - `vill`, an unimplemented encoding) is **2 (illegal
+instruction)**, not a page fault. The previous code had no field at all, so every fault looked
+alike; the honest default when a unit reports `fault` with `cause = 0` is 13, because that is the
+only fault a unit can raise without knowing why.
+
+#### 15.116.1 Two things this exposed, both of the same kind
+
+Adding a field to `done_t` broke two things that no test had been asked about, and both were
+found by tooling rather than by reasoning:
+
+- **`make lint` refused the tree**: `sxrv_memctx` builds a `done_t` field by field, so the new
+  four bits were undriven (`park_done[88:85]`). A struct with a partial driver is exactly what
+  `-Werror` is for, and the fix is one line (`park_done.cause = 4'd0`) - but the lesson is that
+  adding a field to a struct that is constructed by hand is a tree-wide edit, not a local one.
+- **The sequencer bench measured a one-bit cause**: the declaration I added never landed because
+  the anchor text had different whitespace, so Verilator created an *implicit 1-bit wire* for
+  `fault_cause` and the check read bit 0 of a value that is 2. The test failed with "cause is
+  wrong" while the RTL was right. This is the third time in five sections that a bench-side
+  declaration lost silently (§15.110.1 two drivers, §15.115.2 a second driven register, here an
+  implicit net); the pattern is that a *new* signal in a bench has no compile-time existence check
+  unless it is declared and used at the same width.
+
+#### 15.116.2 Measured
+
+`tb_sxrv_sequencer` 167 → **168** checks: T16 now asserts that the `vill` fault reports cause 2
+rather than merely that it faults. `tb_sxrv_shim` connects the new port so the passthrough is
+compiled and driven rather than left open.
+
+**Still owed from §5.5:** `element_index` (which is the `vstart` value a restart needs), and
+`operation_id`/`epoch`, which have no source until the dual-context work lands. The CVA6 overlay
+port for the cause (`sxrv_fault_cause_o`, patch 0004's territory) is the next mechanical step and
+is deliberately not in this commit: it changes the SoC build, and the cause reaches the boundary
+already.
