@@ -890,8 +890,9 @@ NoC does not grow to 2 048 bits to serve it. The array's three native ports term
 
 ### 16.8.8 The order of work this implies
 
-1. **`sxrv_mx_feed`** — the handshake exists and is checked; the feed is one buffer, two FIFOs and
-   a row request per operand, and it is what turns the panel store's placeholder into streaming.
+1. **`sxrv_mx_feed`** — the handshake exists and is checked, and so is the engine that fills it
+   (§16.9): the feed is one buffer, two FIFOs and a row request per operand, and it is what turns
+   the panel store's placeholder into streaming.
 2. **Quadrant gating** — small, local, and the only energy answer for decode-shaped traffic.
 3. **Scale sidecar** — the format work's precondition: no MX rung means anything without it.
 4. **The 64 × 64 macroblock** — four tiles reusing the same A/B panels *sequentially*, with
@@ -900,7 +901,108 @@ NoC does not grow to 2 048 bits to serve it. The array's three native ports term
 5. **The FP4 rung** — an 8-element word, a 4-bit unpack with its own subnormals, and the doubled
    product rate; last, because it changes the array's element width rather than its schedule.
 
-## 16.9 Sources
+## 16.9 The DMA, first cut
+
+§16.8.4 said the operands want a descriptor-driven engine rather than a gather, and this section is
+that engine as built: `rtl/sxrv/sxrv_dma.sv`, 468 lines, and `verif/tb_sxrv_dma.sv`, 454 lines and 217
+checks. It is not behind `FU_DMA` yet - that wiring is the last subsection - but the address
+generator, the two channels and the completion protocol are real and tested.
+
+### 16.9.1 The descriptor
+
+32 bytes in memory, fetched by the unit itself through its own read channel, little-endian:
+
+| byte | field | note |
+| --- | --- | --- |
+| 0..7 | `src` | the first row's start |
+| 8..15 | `dst` | |
+| 16..19 | `src_stride` | bytes added per row |
+| 20..23 | `dst_stride` | independent of the source pitch, which is the whole point |
+| 24..25 | `rows` | 0 is a fault |
+| 26..27 | `cols` | in *elements*, 0 is a fault |
+| 28 | `elem_fmt` | 0 = 1 B … 5 = 32 B, so a row is `cols << elem_fmt` bytes |
+| 29 | `flags` | reserved, must be zero |
+| 30 | `tag` | the `dma.wait` tag this transfer completes |
+| 31 | reserved | must be zero |
+
+A transfer copies `rows` rows of `cols` elements, from `src + r·src_stride` to `dst + r·dst_stride`,
+in `BYTES`-byte beats with byte strobes on the last partial beat. That is the entire address model,
+and it covers the three cases this project needs: panel packing (contiguous destination, strided
+source), a tile load (the reverse), and `memcpy` (both strides equal to the row length).
+
+The descriptor layout is §16.8.4's, which is the review's, and the split between "descriptor" and
+"instruction" is `deps/iDMA`'s: that unit carries `{src, dst, length, options}` in a 64-byte request
+and layers an n-dimensional extension of `{reps, src_strides, dst_strides, scale_strides}` on top
+for 2D and 3D work. Ours is the 2D case with two strides and no options word, because `reps` beyond
+two dimensions and the cache/prot/QoS attributes belong to a bus this unit does not own yet.
+
+### 16.9.2 What the channels are, and why they are asymmetric
+
+The read side is an address handshake plus a **separate data return** (`rd_data_valid_i`), because
+every memory this unit will talk to has read latency; the write side is a single
+valid/ready-with-strobes, because a write is done when it is accepted. That asymmetry is what an
+AXI4 read and write channel reduce to once bursts are someone else's problem, and it is also what
+makes the elastic buffer meaningful: the read side may run `FIFO` beats ahead, and the buffer's
+occupancy counts **beats still in flight** as well as beats held, or a burst of accepts would
+overrun it by exactly the memory's latency.
+
+Two bugs the bench found in that accounting, both of which are the kind that only show up under
+overlap and are worth writing down because the code now carries a comment each:
+
+* an accepted read and a returned read in the same cycle must leave the in-flight tally unchanged,
+  not decrement it (two assignments in one `always_ff`, the later wins, and the tally drifts up by
+  the number of overlapping cycles until the read side believes the buffer is full and the write
+  side has nothing left to drain - a deadlock, not a corruption);
+* a fault raised in the cycle the last descriptor beat returns must use the tag **from the
+  descriptor being assembled**, not the latched one, because the latch is written at the same edge.
+  The first version charged the *previous* transfer's tag with the fault, which is a program
+  waiting on the wrong bit.
+
+### 16.9.3 The bench, and what it establishes
+
+`make sim-dma` - **217 checks, 0 errors**. What each group is for:
+
+* the descriptor fetch: 32 bytes in `BYTES`-wide beats, assembled low beat first, from an address
+  that need not be beat-aligned (a unit that assembled them high-first, or demanded alignment,
+  would still copy *a* descriptor);
+* three rows with a source pitch of 32 and a destination pitch of 16 - one pitch for both passes a
+  `memcpy` and fails this;
+* a five-byte row in an eight-byte beat, with the destination pre-filled: the strobes are the only
+  thing keeping byte 5 from being overwritten by whatever the source lane held;
+* the panel case: four 32-byte source rows gathered into a contiguous 32-byte destination;
+* `elem_fmt = 2` (four-byte elements), so `cols` is elements and not bytes;
+* two tags live at once, and an acknowledge that clears its own bit and no other;
+* six descriptors that are not operations (no rows, no columns, a 64-byte element, a reserved flag,
+  an element-misaligned address, a reserved byte) - each sets its fault bit, not its done bit, and
+  writes nothing, because a fault that looked like a completion would let a `dma.wait` pass and the
+  consumer read a panel that was never written;
+* both channels gated by an LFSR for a whole transfer, which is what exercises the occupancy
+  arithmetic and the strobe pipe;
+* the kill rule: a kill during the descriptor fetch abandons (nothing written, nothing completed),
+  a kill during the body does not (a presented write cannot be recalled, so the copy finishes and
+  sets its tag - the same argument `sxrv_mx_block` makes for its store).
+
+### 16.9.4 What is still missing, and the cost of each
+
+* **No transpose.** `deps/iDMA` is the reference for a reason: `idma_otf_transpose` needs a tile
+  buffer with two banks so a fill and a drain overlap, one beat per cycle with both banks and half
+  that with one. A transposing copy is therefore a buffer-sized addition, not a mux, and doing it
+  before the operand SRAM exists would be guessing at the tile size.
+* **No burst packing, no 4 KiB page splitting, no PMP/PMA.** Those are iDMA's *legalizer*
+  (`idma_legalizer_page_splitter`), and they belong to whichever bus master this unit ends up
+  behind. The channel ports are deliberately the pre-legalizer form.
+* **No scale plane.** iDMA's `idma_otf_mxdequant`/`mxquant` are the reference, and one detail there
+  is independent confirmation of §16.8.5: its MX support is **E5M2 and E4M3 with E2M1 reserved**,
+  i.e. the same conclusion this report reached from the format side - FP4 is a separate rung, not a
+  flag. The scale plane is a second address generator with one beat per 32 elements.
+* **Not wired to an instruction.** `FU_DMA` is still answered by `sxrv_fu_null`, and three things
+  have to meet before it is not: the unit's `dma_done_o`/`dma_fault_o`/`dma_ack_i` must reach the
+  sequencer's `dma_done_i` (which `sxrv_core` ties to zero today, so a `dma.wait` never passes),
+  the wait must be able to *trap* on `dma_fault_o[tag]` with the cause the bus gave, and the
+  backend's single AXI4 master has to grow a third user or the DMA has to get its own port
+  (§16.8.7 argues for its own, which is why the engine stops at a beat channel).
+
+## 16.10 Sources
 
 | what | where | how read |
 | --- | --- | --- |

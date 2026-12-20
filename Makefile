@@ -42,6 +42,10 @@ MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 # is where their own benches live.
 MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
         rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv
+# The 2D DMA. Not behind FU_DMA yet: `sxrv_backend` still answers that port with a fault, and the
+# tag bitmap the unit exports has to reach the sequencer's `dma_done_i` (which `sxrv_core` ties to
+# zero) before `dma.wait` can mean anything. `sim-dma` is where it is reached meanwhile.
+DMA  := $(PKG) rtl/sxrv/sxrv_dma.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
@@ -77,7 +81,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx mx-elab \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma mx-elab \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -116,6 +120,7 @@ lint:
 	  -GRM=4 -GRN=4 $(MX) || exit 1
 	@echo "lint sxrv_mxu 4x4"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mxu \
 	  -GN=4 $(MX) || exit 1
+	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 
 sim:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -216,6 +221,15 @@ sim-mx:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mxu --Mdir $(BUILD)/obj_mxu \
 	  -o sim_mxu $(MX) verif/tb_sxrv_mxu.sv
 	./$(BUILD)/obj_mxu/sim_mxu
+
+# The 2D DMA against a byte-addressable memory model: the descriptor fetch, the two strides, the
+# partial last beat's strobes, the per-tag completion bitmap, six faulting descriptors, and both
+# channels backpressured at once.
+sim-dma:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma --Mdir $(BUILD)/obj_dma \
+	  -o sim_dma $(DMA) verif/tb_sxrv_dma.sv
+	./$(BUILD)/obj_dma/sim_dma
 
 # The 32 x 32 shape of the block, which is the one reports/04 sizes and the one `sim-mx`
 # deliberately does not build: it is 493 MB of generated C++ and 70 s of Verilator, and a bench
@@ -343,7 +357,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint drivers sim sim-geo sim-diff sim-mx area anchors overlay gen-check tc-encodings
+check: lint drivers sim sim-geo sim-diff sim-mx sim-dma area anchors overlay gen-check tc-encodings
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips
