@@ -36,15 +36,19 @@ EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane
 # The mask register's layout, shared by every consumer of a predicate.
 MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 # The matrix unit: formats and alignment, the fused dot product, the accumulator tile and the
-# block that sequences them. Not behind FU_MXU yet - `sxrv_fu_null` still answers that port -
-# so nothing here is in `$(CORE)` and `make check` reaches it through `sim-mx` only.
+# block that sequences them, and the FU adapter that decodes `vmmacc.k32` onto the block.
+# `sxrv_mxu` is in `$(CORE)` because `sxrv_backend` instantiates it on the FU_MXU port, so every
+# core-level target builds it; the pieces below it are reached through `sim-mx` as well, which
+# is where their own benches live.
 MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
-        rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_block.sv
+        rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
+        rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
+        rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
         rtl/sxrv/sxrv_backend.sv rtl/sxrv/sxrv_core.sv
 
@@ -110,6 +114,8 @@ lint:
 	done
 	@echo "lint sxrv_mx_block 4x4"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_block \
 	  -GRM=4 -GRN=4 $(MX) || exit 1
+	@echo "lint sxrv_mxu 4x4"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mxu \
+	  -GN=4 $(MX) || exit 1
 
 sim:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -207,6 +213,9 @@ sim-mx:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_block --Mdir $(BUILD)/obj_mx_block \
 	  -o sim_mx_block $(MX) verif/tb_sxrv_mx_block.sv
 	./$(BUILD)/obj_mx_block/sim_mx_block
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mxu --Mdir $(BUILD)/obj_mxu \
+	  -o sim_mxu $(MX) verif/tb_sxrv_mxu.sv
+	./$(BUILD)/obj_mxu/sim_mxu
 
 # The 32 x 32 shape of the block, which is the one reports/04 sizes and the one `sim-mx`
 # deliberately does not build: it is 493 MB of generated C++ and 70 s of Verilator, and a bench
@@ -214,8 +223,10 @@ sim-mx:
 # buys is the one thing a 4 x 4 instance cannot say: that the tile the report sizes elaborates,
 # all 1 024 FEDPs of it.
 mx-elab:
-	 "lint sxrv_mx_block 32x32 (the tile reports/04 sizes)"
+	@echo "lint sxrv_mx_block 32x32 (the tile reports/04 sizes)"
 	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_block $(MX)
+	@echo "lint sxrv_mxu 32x32 (the unit, with the 32-wide panel store)"
+	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mxu $(MX)
 
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs

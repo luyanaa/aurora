@@ -1,0 +1,422 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// The matrix unit as a function unit: `vmmacc.k32` in, a tile out, and the two contracts in
+// between.
+//
+// What this covers that the block bench cannot. `tb_sxrv_mx_block` drives the block's own
+// ports, so it can only check a block that is already told what to do. This bench drives the
+// *instruction*: a `disp_req_t` appears on the port, and what comes back is the completion the
+// sequencer will turn into a retire or a trap. Five things follow from that and all of them are
+// checked here:
+//
+//   * the dispatch/completion handshake - ready while idle, not ready during a pass, one and
+//     exactly one completion per operation, `idx`/`xid` echoed, `perf_done_o` counting them;
+//   * the decode, including the four ways `vmmacc` is not an operation (k = 0, k > 8, vm = 0,
+//     a reserved format, a tile index that is not 0) and the cause it reports (2, illegal);
+//   * that `vl = 0` is a no-op and *not* the block's "n_tail = 0 means every column". That is
+//     the single most dangerous encoding in the map: a vl = 0 that reached the block would
+//     overwrite the whole tile with the products of stale panels;
+//   * that the panel feed is the interface a streaming module will drive - one beat per k-step,
+//     A's column and B's row together - and that the pass consumes exactly k of them;
+//   * that a kill abandons the pass whole. Half a dot product is not an intermediate state.
+//
+// The golden model is exact integer arithmetic: int8 at four elements per word is the one
+// format where the unit's answer can be computed in the bench without arguing about rounding,
+// and the rounding itself is the FEDP bench's subject (161 checks there).
+//
+// Shape: 4 x 4 tile, k = 3 words, two elements per word used. 4 x 4 x 3 x 2 = 96 products a
+// pass, and a pass costs RM + k + RM = 11 cycles, which the bench measures rather than quotes.
+
+`timescale 1ns/1ps
+
+module tb_sxrv_mxu;
+
+  import sxrv_pkg::*;
+  import sxrv_mx_pkg::*;
+
+  localparam int unsigned N   = 4;      // tile rows and columns
+  localparam int unsigned EPW = 4;      // elements per word the array is built for
+  localparam int unsigned KM  = 3;      // words a pass
+  localparam int unsigned EW  = 2;      // elements per word this bench actually populates
+  // The block's pass - N loads, k steps, N stores - and what one *operation* costs from the
+  // accepting edge to its completion: that pass plus the three cycles around it, which are the
+  // start hand-off, the block's registered done and the unit's registered completion. Measured
+  // rather than assumed: the bench fails if either drifts, which is how it caught the three.
+  localparam int unsigned PASS_CYCLES = N + KM + N;
+  localparam int unsigned OP_CYCLES   = PASS_CYCLES + 3;
+
+  localparam int unsigned IB  = $clog2(N);
+
+  logic               clk;
+  logic               rst_n;
+  logic               flush;
+  logic               disp_valid;
+  logic               disp_ready;
+  sxrv_pkg::disp_req_t disp_req;
+  logic               done_valid;
+  sxrv_pkg::done_t    done;
+  logic [31:0]        perf_done;
+  logic               op_wr_en;
+  logic [2:0]         op_wr_step;
+  logic [N-1:0][31:0] op_wr_a;
+  logic [N-1:0][31:0] op_wr_b;
+  logic               tile_rd_en;
+  logic               tile_rd_sel;
+  logic [IB-1:0]      tile_rd_idx;
+  logic [N-1:0][31:0] tile_rd_data;
+  logic               busy;
+  logic [N-1:0][N-1:0][31:0] tile;
+  logic [31:0]        perf_cycles;
+
+  sxrv_mxu #(
+      .N  (N),
+      .EPW(EPW)
+  ) i_dut (
+      .clk_i          (clk),
+      .rst_ni         (rst_n),
+      .flush_i        (flush),
+      .disp_valid_i   (disp_valid),
+      .disp_ready_o   (disp_ready),
+      .disp_req_i     (disp_req),
+      .done_valid_o   (done_valid),
+      .done_o         (done),
+      .perf_done_o    (perf_done),
+      .op_wr_en_i     (op_wr_en),
+      .op_wr_step_i   (op_wr_step),
+      .op_wr_a_i      (op_wr_a),
+      .op_wr_b_i      (op_wr_b),
+      .tile_rd_en_i   (tile_rd_en),
+      .tile_rd_sel_i  (tile_rd_sel),
+      .tile_rd_idx_i  (tile_rd_idx),
+      .tile_rd_data_o (tile_rd_data),
+      .busy_o         (busy),
+      .tile_o         (tile),
+      .perf_cycles_o  (perf_cycles)
+  );
+
+  int unsigned checks;
+  int unsigned errors;
+
+  task automatic check_int(input string what, input longint got, input longint want);
+    checks = checks + 1;
+    if (got === want) begin
+      $display("PASS %s", what);
+    end else begin
+      errors = errors + 1;
+      $display("FAIL %s: got %0d want %0d", what, got, want);
+    end
+  endtask
+
+  task automatic check_bit(input string what, input logic got, input logic want);
+    checks = checks + 1;
+    if (got === want) begin
+      $display("PASS %s", what);
+    end else begin
+      errors = errors + 1;
+      $display("FAIL %s: got %b want %b", what, got, want);
+    end
+  endtask
+
+  // ------------------------------------------------------------------ the instruction
+  // | 31:26 funct6 | 25 vm | 24:22 fmt | 21:20 - | 19:15 k | 14:12 f3 | 11:7 tile | 6:0 0x2B |
+  function automatic logic [31:0] enc_vmmacc(input logic [4:0] k, input logic [2:0] fmt,
+                                             input logic vm, input logic [4:0] tile);
+    return {6'd0, vm, fmt, 2'd0, k, 3'd0, tile, 7'h2B};
+  endfunction
+
+  function automatic sxrv_pkg::disp_req_t mk_req(input logic [4:0] k, input logic [2:0] fmt,
+                                                  input logic vm, input logic [4:0] tile,
+                                                  input logic [63:0] vl, input int unsigned idx);
+    sxrv_pkg::disp_req_t r;
+    r            = '0;
+    r.idx        = idx[IDX_W-1:0];
+    r.instr      = enc_vmmacc(k, fmt, vm, tile);
+    r.fu         = sxrv_pkg::FU_MXU;
+    r.op         = sxrv_pkg::OP_VMMACC;
+    r.vl         = vl;
+    r.vtype      = '0;
+    r.xid        = XID_W'(16'h5A5A);
+    r.writes_vreg = 0;
+    return r;
+  endfunction
+
+  // ------------------------------------------------------------------ the operands
+  // A[r][j] and B[j][c] as signed bytes, EW of them per word, the rest of the word zero. The
+  // step the word belongs to is j / EW, so the panel index *is* the k-step and a pass that
+  // consumed the wrong panel would compute the wrong product rather than a shifted one.
+  int signed a_mat [N][KM*EW];
+  int signed b_mat [KM*EW][N];
+  int signed c_mat [N][N];
+  int signed tile_got [N][N];
+  int signed tile_keep [N][N];
+
+  function automatic logic [31:0] pack4(input int signed v0, input int signed v1,
+                                        input int signed v2, input int signed v3);
+    return {8'(v3), 8'(v2), 8'(v1), 8'(v0)};
+  endfunction
+
+  task automatic load_panels;
+    for (int unsigned s = 0; s < KM; s++) begin
+      @(negedge clk);
+      op_wr_en   = 1'b1;
+      op_wr_step = 3'(s);
+      for (int unsigned r = 0; r < N; r++)
+        op_wr_a[r] = pack4(a_mat[r][s*EW], a_mat[r][s*EW + 1], 0, 0);
+      for (int unsigned c = 0; c < N; c++)
+        op_wr_b[c] = pack4(b_mat[s*EW][c], b_mat[s*EW + 1][c], 0, 0);
+      @(negedge clk);
+      op_wr_en = 1'b0;
+    end
+  endtask
+
+  // A free-running clock, so that every wait below is on an edge the bench does not own.
+  always #1 clk = ~clk;
+
+  // ------------------------------------------------------------------ the handshake
+  task automatic dispatch(input sxrv_pkg::disp_req_t req);
+    int unsigned guard;
+    guard      = 0;
+    disp_req   = req;
+    disp_valid = 1'b1;
+    while (!disp_ready) begin
+      @(negedge clk);
+      guard = guard + 1;
+      if (guard > 200) $fatal(1, "tb_sxrv_mxu: the unit never became ready");
+    end
+    // The accepting edge is the posedge in front of this negedge; valid stays up through it and
+    // drops here, so what the unit saw was exactly one operation.
+    @(negedge clk);
+    disp_valid = 1'b0;
+  endtask
+
+  // Wait for the completion, and return the number of cycles it took from the accept.
+  task automatic wait_done(input string what, input int unsigned max_cycles,
+                           output int unsigned cycles);
+    cycles = 0;
+    while (!done_valid) begin
+      @(negedge clk);
+      cycles = cycles + 1;
+      if (cycles > max_cycles)
+        $fatal(1, "tb_sxrv_mxu: %s never completed (%0d cycles)", what, cycles);
+    end
+  endtask
+
+  // The tile, read back through the unit's readback port. One read request, one cycle of
+  // latency (the banked tile registers its output), one row at a time.
+  task automatic read_tile;
+    for (int unsigned r = 0; r < N; r++) begin
+      @(negedge clk);
+      tile_rd_sel = 1'b0;
+      tile_rd_idx = IB'(r);
+      tile_rd_en  = 1'b1;
+      @(negedge clk);
+      tile_rd_en  = 1'b0;
+      for (int unsigned c = 0; c < N; c++)
+        tile_got[r][c] = int'($signed(tile_rd_data[c]));
+    end
+  endtask
+
+  task automatic expect_tile(input string tag);
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        check_int($sformatf("%s r%0d c%0d", tag, r, c), longint'(tile_got[r][c]),
+                  longint'(c_mat[r][c]));
+  endtask
+
+  task automatic expect_keep(input string tag);
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        check_int($sformatf("%s r%0d c%0d held", tag, r, c), longint'(tile_got[r][c]),
+                  longint'(tile_keep[r][c]));
+  endtask
+
+  task automatic snapshot;
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        tile_keep[r][c] = tile_got[r][c];
+  endtask
+
+  task automatic golden_add(input int unsigned words);
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        for (int unsigned s = 0; s < words; s++)
+          for (int unsigned j = 0; j < EW; j++)
+            c_mat[r][c] = c_mat[r][c] + a_mat[r][s*EW + j] * b_mat[s*EW + j][c];
+  endtask
+
+  // One operation, end to end: dispatch, wait, and check the completion against what was asked
+  // for. `exp_fault` decides which of the two contracts is being checked.
+  task automatic run_op(input string what, input sxrv_pkg::disp_req_t req,
+                        input logic exp_fault, input int unsigned max_cycles,
+                        input int unsigned exp_cycles);
+    int unsigned cycles;
+    int unsigned done_before;
+    done_before = int'(perf_done);
+    dispatch(req);
+    wait_done(what, max_cycles, cycles);
+    check_bit($sformatf("%s fault", what), done.fault, exp_fault);
+    check_int($sformatf("%s cause", what), longint'(done.cause), exp_fault ? 2 : 0);
+    check_int($sformatf("%s idx echoed", what), longint'(done.idx), longint'(req.idx));
+    check_int($sformatf("%s xid echoed", what), longint'(done.xid), longint'(req.xid));
+    check_int($sformatf("%s tval", what), longint'(done.tval),
+              exp_fault ? longint'({32'h0, req.instr}) : 0);
+    check_int($sformatf("%s perf_done counts it", what), longint'(perf_done),
+              longint'(done_before) + 1);
+    if (exp_cycles != 0)
+      check_int($sformatf("%s pass length = RM + k + RM", what), longint'(cycles),
+                longint'(exp_cycles));
+  endtask
+
+  int unsigned cyc0;
+  int unsigned cyc1;
+
+  initial begin
+    checks     = 0;
+    errors     = 0;
+    clk        = 1'b0;
+    rst_n      = 1'b0;
+    flush      = 1'b0;
+    disp_valid = 1'b0;
+    disp_req   = '0;
+    op_wr_en   = 1'b0;
+    op_wr_step = 3'd0;
+    op_wr_a    = '0;
+    op_wr_b    = '0;
+    tile_rd_en = 1'b0;
+    tile_rd_sel = 1'b0;
+    tile_rd_idx = '0;
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++) begin
+        c_mat[r][c]     = 0;
+        tile_got[r][c]  = 0;
+        tile_keep[r][c] = 0;
+      end
+    @(negedge clk);
+    rst_n = 1'b1;
+    @(negedge clk);
+
+    // ---------------------------------------------------------------- D1 after reset
+    check_bit("D1 ready after reset", disp_ready, 1'b1);
+    check_bit("D1 not busy after reset", busy, 1'b0);
+    check_int("D1 no completions yet", longint'(perf_done), 0);
+
+    // The operands. No zero rows or columns, so a transposed or shifted product cannot pass by
+    // accident, and both signs, so an unsigned unpack cannot pass either.
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned j = 0; j < KM*EW; j++)
+        a_mat[r][j] = int'(r) - int'(j) + 1;
+    for (int unsigned j = 0; j < KM*EW; j++)
+      for (int unsigned c = 0; c < N; c++)
+        b_mat[j][c] = int'(c) * 2 - int'(j);
+    load_panels();
+    @(negedge clk);
+
+    // ---------------------------------------------------------------- D2 a real pass
+    // The tile is zero after reset, so the first pass is C = 0 + A . B without a load.
+    cyc0 = int'(perf_cycles);
+    run_op("D2 pass 1", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 3), 1'b0, 200,
+           int'(OP_CYCLES));
+    cyc1 = int'(perf_cycles);
+    check_int("D2 the pass counter agrees with the pass length",
+              longint'(cyc1) - longint'(cyc0), longint'(PASS_CYCLES));
+    golden_add(KM);
+    read_tile();
+    expect_tile("D2 pass 1");
+    snapshot();
+
+    // A second pass accumulates into the tile: `vmmacc` is a read-modify-write of the
+    // accumulator, which is the whole reason it is one instruction and not a load-add-store.
+    run_op("D3 pass 2", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 4), 1'b0, 200,
+           int'(OP_CYCLES));
+    golden_add(KM);
+    read_tile();
+    expect_tile("D3 pass 2 (accumulated)");
+    snapshot();
+
+    // k = 1: one panel only. Proves the pass consumes exactly k panels and not the whole store,
+    // which is the difference between a k loop and a fixed-depth multiply.
+    run_op("D4 k=1", mk_req(5'd1, 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 5), 1'b0, 200,
+           int'(N + 1 + N + 3));
+    golden_add(1);
+    read_tile();
+    expect_tile("D4 k=1");
+    snapshot();
+
+    // vl = 2: columns 2 and 3 keep their accumulator values, and - the point of the check - the
+    // pass runs at all. vl = 0 below is the encoding that must not.
+    run_op("D5 vl=2", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'd2, 6), 1'b0, 200, 0);
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < 2; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          for (int unsigned j = 0; j < EW; j++)
+            c_mat[r][c] = c_mat[r][c] + a_mat[r][s*EW + j] * b_mat[s*EW + j][c];
+    read_tile();
+    expect_tile("D5 vl=2 (two columns)");
+    snapshot();
+
+    // ---------------------------------------------------------------- D6 vl = 0
+    // A legal configuration with nothing to do: completes without a fault and touches nothing.
+    // If this ever reached the block, n_tail = 0 would mean "every column" and the tile would
+    // be overwritten by the products of whatever the panels last held.
+    run_op("D6 vl=0", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'd0, 7), 1'b0, 20, 0);
+    read_tile();
+    expect_keep("D6 vl=0");
+
+    // ---------------------------------------------------------------- D7 illegal encodings
+    // Five ways to not be an operation, all of them a precise fault with the instruction word so
+    // the trap handler can see what it was told to execute.
+    run_op("D7 k=0",   mk_req(5'd0,  3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 8),  1'b1, 20, 0);
+    run_op("D7 k=9",   mk_req(5'd9,  3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 9),  1'b1, 20, 0);
+    run_op("D7 k=31",  mk_req(5'd31, 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 10), 1'b1, 20, 0);
+    run_op("D7 vm=0",  mk_req(5'(KM), 3'(MXF_INT8), 1'b0, 5'd0, 64'(N), 11), 1'b1, 20, 0);
+    run_op("D7 fmt=5", mk_req(5'(KM), 3'd5, 1'b1, 5'd0, 64'(N), 12), 1'b1, 20, 0);
+    run_op("D7 fmt=7", mk_req(5'(KM), 3'd7, 1'b1, 5'd0, 64'(N), 13), 1'b1, 20, 0);
+    run_op("D7 tile=1", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd1, 64'(N), 14), 1'b1, 20, 0);
+    // A fault must not disturb the tile: a decoder that started the pass and then faulted would
+    // have written the products of a half-loaded panel store over the accumulator.
+    read_tile();
+    expect_keep("D7 after the faults");
+    // ... and the unit is idle again, ready for the next operation, which is the property the
+    // sequencer depends on after a trap recovery.
+    check_bit("D7 ready after the faults", disp_ready, 1'b1);
+    check_bit("D7 not busy after the faults", busy, 1'b0);
+
+    // ---------------------------------------------------------------- D8 the kill
+    // A pass is accepted and killed mid-flight. The completion must not arrive (the sequencer
+    // has already dropped the entry), and the tile must be exactly what it was: the block
+    // discards its shadow rather than storing it, so half a dot product cannot escape.
+    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 15));
+    @(negedge clk);
+    @(negedge clk);
+    check_bit("D8 busy mid-pass", busy, 1'b1);
+    check_bit("D8 not ready mid-pass", disp_ready, 1'b0);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    @(negedge clk);
+    check_bit("D8 no completion from a killed pass", done_valid, 1'b0);
+    check_bit("D8 idle after the kill", busy, 1'b0);
+    read_tile();
+    expect_keep("D8 after the kill");
+    // The unit takes work again, which is the whole point of the kill being a state and not a
+    // dead end.
+    run_op("D8 after the kill", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 16),
+           1'b0, 200, int'(OP_CYCLES));
+    golden_add(KM);
+    read_tile();
+    expect_tile("D8 the pass after the kill");
+
+    $display("checks=%0d errors=%0d", checks, errors);
+    if (errors != 0) $fatal(1, "tb_sxrv_mxu: %0d failure(s)", errors);
+    $finish;
+  end
+
+  // A pass that never completes is a hang, and a hang in a bench reads as a tool problem. This
+  // turns it into a failure with a name.
+  initial begin
+    #200000;
+    $fatal(1, "tb_sxrv_mxu: watchdog (checks=%0d errors=%0d)", checks, errors);
+  end
+
+endmodule

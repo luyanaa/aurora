@@ -48,7 +48,16 @@ module sxrv_backend #(
     // section 15.88). LANES*HOLSU_OUTSTANDING is the unit's whole credit pool.
     parameter int unsigned HOLSU_OUTSTANDING = 4,
     parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
-    parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU
+    parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU,
+    // The matrix unit's tile, rows and columns. 8 here and 32 in the die: a 32 x 32 array is
+    // 1 024 FEDPs and 493 MB of generated C++, which every bench in `make sim` would pay for a
+    // unit no test yet exercises arithmetically. The shape is the block's parameter, so the two
+    // ends are the same RTL - `make mx-elab` builds the 32 x 32 and `make sim-mx` the small one
+    // (reports/16 section 16.6). Raising this is one line at the instantiation.
+    parameter int unsigned MX_N       = 8,
+    // Elements per word the array is built for: 4 is FP8/INT8, and a format that packs fewer
+    // per word (bf16 at 2, tf32 at 1) leaves the spare slots zeroed by the unpack.
+    parameter int unsigned MX_EPW     = 4
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -553,17 +562,84 @@ module sxrv_backend #(
   assign axi_bready_o  = mem_sel_holsu ? holsu_axi_bready  : hb_axi_bready;
 
   // ---------------------------------------------------------------------------
-  // Reserved units: MXU, SFU, DMA, PERM and the unassigned encodings
+  // Units: the matrix unit, and the reserved slots (SFU, DMA, PERM and the encodings nothing
+  // claims yet)
   //
-  // They accept the operation and complete it with a fault, which the sequencer converts into
-  // a precise trap. Phase 2 replaces each instance with its unit and nothing else changes: the
-  // port router already names them, the completion channels already exist.
+  // The reserved slots accept the operation and complete it with a fault, which the sequencer
+  // converts into a precise trap. The MXU is the first of them to be real: it decodes
+  // `vmmacc.k32` and computes it, and everything around this instantiation - the port router,
+  // the completion channel, the queue - was already there when it was a null, which is the
+  // whole point of having built it that way.
   // ---------------------------------------------------------------------------
-  logic [31:0] null_done [NUM_FU];
+  // Per-unit completion counters, the `perf_done_o` of every slot. None of them has a consumer in
+  // the backend yet - the perf channel counts the VFU's own - so the array is an observation
+  // surface for a bench reading into the hierarchy rather than a signal the backend uses.
+  logic [31:0] fu_done [NUM_FU];
+  // The matrix unit's operand feed, which is the honest stubbed part: the panels are written by
+  // whoever owns the operands (a VRF read port, an SPM bank row or a gather), and no such
+  // owner exists in this build, so nothing is written and the panels stay zero. A legal
+  // `vmmacc` therefore runs a full pass over an all-zero A and B, which computes C += 0 and
+  // leaves the tile alone - and the tile is unreachable (`vld.acc` is HBLSU's and faults
+  // there), so no wrong answer can escape. Reports/16 section 16.7 prices the feed and names
+  // the module that will drive it.
+  logic                      mxu_op_wr_en;
+  logic [2:0]                mxu_op_wr_step;
+  logic [MX_N-1:0][31:0]     mxu_op_wr_a;
+  logic [MX_N-1:0][31:0]     mxu_op_wr_b;
+
+  assign mxu_op_wr_en   = 1'b0;
+  assign mxu_op_wr_step = 3'd0;
+  assign mxu_op_wr_a    = '0;
+  assign mxu_op_wr_b    = '0;
+
+  // The matrix unit's observation ports - the tile readback, its busy flag, the active shadow and
+  // its pass counter. None of them has a consumer in the backend: `perf_done_o` is what the perf
+  // channel counts, and everything else belongs to a bench or to a future `.h`/`.v` consumer.
+  // Declared as sinks rather than left as open pins, because PINCONNECTEMPTY is right - an
+  // unconnected output is a signal nobody is listening to.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [MX_N-1:0][31:0]        mxu_tile_rd_sink;
+  logic                         mxu_busy_sink;
+  logic [MX_N-1:0][MX_N-1:0][31:0] mxu_tile_sink;
+  logic [31:0]                  mxu_cycles_sink;
+  /* verilator lint_on UNUSEDSIGNAL */
 
   for (genvar f = 0; f < NUM_FU; f++) begin : gen_reserved
-    if ((f != int'(sxrv_pkg::FU_VFU)) && (f != int'(sxrv_pkg::FU_HBLSU)) &&
-        (f != int'(sxrv_pkg::FU_HOLSU))) begin : gen_null
+    if (f == int'(sxrv_pkg::FU_MXU)) begin : gen_mxu
+      sxrv_mxu #(
+          .N  (MX_N),
+          .EPW(MX_EPW)
+      ) u_mxu (
+          .clk_i          (clk_i),
+          .rst_ni         (rst_ni),
+          .flush_i        (kill),
+          .disp_valid_i   (unit_valid[f]),
+          .disp_ready_o   (unit_ready[f]),
+          .disp_req_i     (unit_req[f]),
+          .done_valid_o   (done_valid_o[f]),
+          .done_o         (done_o[f]),
+          .perf_done_o    (fu_done[f]),
+          // The streaming feed, not yet connected (see above).
+          .op_wr_en_i     (mxu_op_wr_en),
+          .op_wr_step_i   (mxu_op_wr_step),
+          .op_wr_a_i      (mxu_op_wr_a),
+          .op_wr_b_i      (mxu_op_wr_b),
+          // The tile's `.h`/`.v` path. `vld.acc` decodes to `FU_HBLSU`, so nobody in this build
+          // reads the tile; the port is tied off rather than left dangling so that the day the
+          // load-store unit owns it, the connection is a name and not a redesign.
+          .tile_rd_en_i   (1'b0),
+          .tile_rd_sel_i  (1'b0),
+          .tile_rd_idx_i  ('0),
+          .tile_rd_data_o (mxu_tile_rd_sink),
+          .busy_o         (mxu_busy_sink),
+          .tile_o         (mxu_tile_sink),
+          .perf_cycles_o  (mxu_cycles_sink)
+      );
+    end else if ((f != int'(sxrv_pkg::FU_VFU)) && (f != int'(sxrv_pkg::FU_HBLSU)) &&
+                 (f != int'(sxrv_pkg::FU_HOLSU)) &&
+                 // Belt and braces: the branch above owns FU_MXU, and a reader should not have to
+                 // reason about which of two overlapping conditions a generate picks.
+                 (f != int'(sxrv_pkg::FU_MXU))) begin : gen_null
       sxrv_fu_null #(
           .FAULT_ON_USE (1'b1)
       ) u_null (
@@ -575,7 +651,7 @@ module sxrv_backend #(
           .disp_req_i   (unit_req[f]),
           .done_valid_o (done_valid_o[f]),
           .done_o       (done_o[f]),
-          .perf_done_o  (null_done[f])
+          .perf_done_o  (fu_done[f])
       );
     end
   end

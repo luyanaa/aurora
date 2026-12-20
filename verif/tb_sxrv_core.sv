@@ -19,7 +19,7 @@
 //   T2  C = A + B                       integer add through the memory path
 //   T3  Z = X*Y + Z                     the DAXPY-shaped kernel, FP64 fused multiply-add
 //   T4  C = A + B with vl = 40          a short VFU operation must not touch the tail
-//   T5  vmmacc.k32                       a reserved unit must raise a precise fault
+//   T5  vmmacc.k32                       a malformed matrix op must raise a precise fault
 //   T6  vadd, fence.v, vadd              the barrier orders them and both results are right
 //   T7  two independent operations       the two dispatch ports must be used together
 //   T9  vgather of 128 permuted addresses  the indexed path, through the same AXI port
@@ -416,7 +416,12 @@ module tb_sxrv_core;
     return {f6, 1'b1, vs2, vs1, sxrv_pkg::F3_OPFVV, vd, sxrv_pkg::OPC_OP_V};
   endfunction
 
-  // vmmacc.k32: custom-1, funct3 = 000, k in [19:15].
+  // vmmacc.k32: custom-1, funct3 = 000, k in [19:15], fmt in [24:22], vm = inst[25].
+  // The encoding below is deliberately *not* an operation: k = 32 truncates to 0 (no words to
+  // run) and vm = 0 (the masked form, which the unit does not implement). Since the matrix unit
+  // became real - `sxrv_mxu` answers FU_MXU now, not `sxrv_fu_null` - this test checks the
+  // unit's own illegal-instruction path rather than a placeholder's, which is a better test than
+  // the one it replaced and needs no change of its own (reports/16 section 16.6).
   function automatic logic [31:0] enc_mmacc(input logic [4:0] vd, input logic [5:0] k);
     return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, k[4:0], sxrv_pkg::C1_VMMACC, vd,
             sxrv_pkg::OPC_CUSTOM1};
@@ -965,7 +970,10 @@ module tb_sxrv_core;
             fault_cnt == after_mode);
     end
 
-    // -------------------------------------------------------- T5 reserved unit faults
+    // ------------------------------------------------- T5 the matrix unit's fault path
+    // A unit that is implemented still has to reject what it does not implement, with the
+    // instruction word in tval and the right transaction id: that is what makes the trap
+    // handler's job possible and what this test has always been about.
     fault_base = fault_cnt;
     issue(enc_mmacc(5'd8, 6'd32), 8'd30, 64'd0, 64'(VL4));
     wait_idle(20000);
