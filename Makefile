@@ -35,6 +35,11 @@ PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
 EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv
 # The mask register's layout, shared by every consumer of a predicate.
 MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
+# The matrix unit: formats and alignment, the fused dot product, the accumulator tile and the
+# block that sequences them. Not behind FU_MXU yet - `sxrv_fu_null` still answers that port -
+# so nothing here is in `$(CORE)` and `make check` reaches it through `sim-mx` only.
+MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
+        rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_block.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
@@ -68,7 +73,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx mx-elab \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -100,6 +105,11 @@ lint:
 	@echo "lint sxrv_xlate"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_xlate $(PKG) \
 	  rtl/sxrv/sxrv_xlate.sv || exit 1
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
+	@for top in sxrv_mx_pe sxrv_mx_acc; do \
+	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top $(MX) || exit 1; \
+	done
+	@echo "lint sxrv_mx_block 4x4"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_block \
+	  -GRM=4 -GRN=4 $(MX) || exit 1
 
 sim:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -180,6 +190,32 @@ sim-geo:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_banks --Mdir $(BUILD)/obj_banks \
 	  -o sim_banks $(PKG) rtl/sxrv/sxrv_vrf.sv verif/tb_sxrv_vrf_banks.sv
 	./$(BUILD)/obj_banks/sim_banks
+
+# The matrix unit, three benches in the order the datapath is built: the fused dot product
+# against exact integer arithmetic, the accumulator tile's row and column mapping and its banks,
+# and the block that sequences load / k steps / store around them. The dot product is first
+# because everything above it assumes one rounding per pass, and a rounding bug found at the
+# top of a 32x32 array is found in the wrong module.
+sim-mx:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_pe --Mdir $(BUILD)/obj_mx_pe \
+	  -o sim_mx_pe $(MX) verif/tb_sxrv_mx_pe.sv
+	./$(BUILD)/obj_mx_pe/sim_mx_pe
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_acc --Mdir $(BUILD)/obj_mx_acc \
+	  -o sim_mx_acc $(PKG) rtl/sxrv/sxrv_mx_acc.sv verif/tb_sxrv_mx_acc.sv
+	./$(BUILD)/obj_mx_acc/sim_mx_acc
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_block --Mdir $(BUILD)/obj_mx_block \
+	  -o sim_mx_block $(MX) verif/tb_sxrv_mx_block.sv
+	./$(BUILD)/obj_mx_block/sim_mx_block
+
+# The 32 x 32 shape of the block, which is the one reports/04 sizes and the one `sim-mx`
+# deliberately does not build: it is 493 MB of generated C++ and 70 s of Verilator, and a bench
+# that slow belongs where a bench that slow already is - outside `check`, like `sim-fpu`. What it
+# buys is the one thing a 4 x 4 instance cannot say: that the tile the report sizes elaborates,
+# all 1 024 FEDPs of it.
+mx-elab:
+	 "lint sxrv_mx_block 32x32 (the tile reports/04 sizes)"
+	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_block $(MX)
 
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs
@@ -296,7 +332,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint drivers sim sim-geo sim-diff area anchors overlay gen-check tc-encodings
+check: lint drivers sim sim-geo sim-diff sim-mx area anchors overlay gen-check tc-encodings
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

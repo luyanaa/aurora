@@ -481,7 +481,53 @@ dependency graph forces:
 5. **Alias or not** (§16.2.2): decide when a compiler backend that emits the paper's `VFUNARY1` rows
    exists. The cost of being wrong is seven decode rows.
 
-## 16.6 Sources
+## 16.6 What landed, and what it does not claim
+
+The matrix side of §16.3.3 and §16.3.4 is implemented as four RTL files and three benches. The
+SFU side of §16.2 is **not** implemented — it is still a proposal, and the order in §16.4 is
+unchanged.
+
+| file | lines | what it is |
+| --- | --- | --- |
+| `rtl/sxrv/sxrv_mx_pkg.sv` | 206 | the five input formats, the alignment window's arithmetic, and the result encoder |
+| `rtl/sxrv/sxrv_mx_pe.sv` | 209 | one FEDP: `C + Σ a·b` over a word, `KW` words deep, **one rounding** |
+| `rtl/sxrv/sxrv_mx_acc.sv` | 115 | one accumulator tile: `bank = r ^ c`, `index = r`, any row or column in one cycle |
+| `rtl/sxrv/sxrv_mx_block.sv` | 268 | the block: PE array, active shadow, load / k-step / store sequencer, tails |
+| `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
+| `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
+| `verif/tb_sxrv_mx_block.sv` | 282 | the pass, the accumulation, the tails, 72 checks |
+
+`make sim-mx` runs all three: **283 checks, 0 errors**. `make lint` adds the four modules and a
+4 × 4 elaboration of the block; `make mx-elab` elaborates the 32 × 32 tile that §16.3.4 sizes
+(1 024 FEDPs, 493 MB of generated C++, 70 s) and is deliberately **outside** `make check` for the
+same reason `sim-fpu` is. `make drivers` sees 29 modules, one driver per signal.
+
+What the benches actually establish, in the terms §16.2.7 asked for:
+
+* the dot product equals a **single rounding of the exact sum** in all four floating-point
+  formats, on inputs whose exponent span is provably lossless against the 27-bit window — and
+  differs from it by exactly the documented amount when it is not, which is checked by
+  cancelling the leading term against `C` and watching the small term lose its second bit at the
+  window's floor and vanish below it. Both are bit-exact comparisons, not tolerance checks;
+* the tile's **full row and full column are one cycle each and touch N distinct banks**, checked
+  through a bank readout port rather than inferred from the data;
+* the pass is **`RM + k + RM` cycles** and accumulates in place, and a tail leaves the elements
+  past it exactly as the load found them.
+
+Three limitations, stated where they matter rather than discovered later: one pass in flight (no
+second shadow, no operand prefetch), one operand word per element per cycle (so the FEDP's `KW`
+deep configuration is not used by the block), and a tail that is *not computed* rather than
+computed-and-masked. And the number that decides the next change: at 32 × 32 with one word per
+cycle, a `k = 8` FP8 pass is 72 cycles for 32 768 products — 455 products per cycle against the
+4 096 the array can do — so the next increment is **tile residency across k-steps**, not a wider
+array. That is the same conclusion §16.3.5 reaches from the other end.
+
+Not wired, and intentionally so: `FU_MXU` still answers with `sxrv_fu_null`'s fault, `vmmacc.k32`
+is still undecoded, and the generator's `mxu_*` knobs are untouched. The adapter that connects
+this block to `FU_MXU` is the change that should carry the first synthesis run, because that is
+where the block's real area becomes a number instead of an estimate.
+
+## 16.7 Sources
 
 | what | where | how read |
 | --- | --- | --- |

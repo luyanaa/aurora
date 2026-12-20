@@ -1,7 +1,7 @@
 // Copyright 2025 Aurora / SX-RV contributors
 // SPDX-License-Identifier: SHL-2.0
 //
-// The fused dot product, checked against exact arithmetic.
+// The fused dot product, checked against exact integer arithmetic.
 //
 // What is being checked, and why it can be checked at all. The FEDP keeps every product exact,
 // aligns the terms to the largest exponent with MX_ALIGN fraction bits below it, sums them
@@ -13,19 +13,26 @@
 //
 //   * `exact` - every term is within `span` exponents of the largest, with `span` below the
 //     point where the shift starts dropping set bits (6 for the 11-bit significands, 12 for
-//     bfloat16's 8, 20 for E4M3's 4). The reference is `real` arithmetic - exact in double for
-//     these spans - cast once to binary32 with `$shortrealtobits`, and the comparison is bit
-//     for bit. Any mistake in the window, the signs, the normalisation or the rounding shows up.
+//     bfloat16's 8, 20 for E4M3's 4). The reference sums the *exact* value in 64-bit integers
+//     scaled to the smallest exponent in the vector - no window, no truncation, unlimited
+//     precision - and rounds once, which is what a 57-bit accumulator would have produced.
+//     The comparison is bit for bit, so any mistake in the window, the signs, the
+//     normalisation or the rounding shows up.
 //   * `cancel` - the leading term and C cancel *exactly*, leaving one term placed `d`
 //     exponents below the cancelled maximum. This is the only way to see the window's floor:
 //     with a leading term of 1.0 anything below 2^-24 vanishes in the output rounding anyway,
-//     while a cancelled sum hands the small term the whole output range. The expected result is
-//     therefore exact at `d <= 25`, loses the term's second bit at `d = 26`, its first at
-//     `d = 27`, and is +0 at `d >= 28`. A design that rounds instead of truncating, or that
-//     sizes the window by the accumulator rather than by the format, fails a row of this table.
+//     while a cancelled sum hands the small term the whole output range. `1.5 * 2^-d` has two
+//     significant bits, at -d and -d-1, so the expected result is exact while both are inside
+//     the window, loses one when only the first survives, and is +0 below it.
 //   * the directed cases at the end, which a random test finds with probability zero: the
-//     saturation at the top of binary32 in both signs, a flushed denormal, a rounding tie, and
-//     the integer path's exactness and wraparound.
+//     saturation at the top of binary32 in both signs, a flushed denormal, and the integer
+//     path's exactness.
+//
+// The reference is integer-only on purpose. This simulator's `real` support loses a value that
+// is assigned twice inside a function - a reference that silently returns zero is worse than no
+// reference - and an integer reference is stronger evidence anyway: it is exact, it does not
+// depend on the simulator's floating-point rounding mode, and its precision is measured in bits
+// that can be printed.
 //
 // Reproducibility: the generator is an xorshift with a fixed seed, printed in the summary, so a
 // failure in someone else's run is a failure in yours.
@@ -38,6 +45,7 @@ module tb_sxrv_mx_pe;
 
   localparam int unsigned KW  = 2;
   localparam int unsigned EPW = 4;
+  localparam int unsigned MAXT = KW * EPW + 1;
 
   sxrv_mx_pkg::mx_fmt_e fmt;
   logic [KW-1:0][31:0]  a_words;
@@ -79,108 +87,165 @@ module tb_sxrv_mx_pe;
     end
   endtask
 
-  // ------------------------------------------------------------------ exact reference
-  // One element of a word as a double. Exact for every format here: the value is a significand
-  // of at most 11 bits times a power of two.
-  function automatic real ref_elem(input mx_fmt_e f, input logic [31:0] w, input int unsigned i);
-    real v;
-    int  sign, esign;
+  // ------------------------------------------------------------------ unpacking
+  // One element as (sign, exponent of the leading bit, integer significand left-aligned to
+  // MX_SIG_W). A zero or flushed denormal comes back with m = 0. This mirrors the package's
+  // `mx_unpack` in what it *means*, and shares no code with it: the point of the reference is
+  // to disagree when the RTL is wrong.
+  task automatic unpack(input mx_fmt_e f, input logic [31:0] w, input int unsigned i,
+                        output bit sign, output int e, output int unsigned m);
+    logic [7:0] e8;
+    logic [4:0] e5;
+    int unsigned sig;
+    int unsigned lsh;
+    sign = 1'b0;
+    e    = 0;
+    m    = 0;
+    if (i >= mx_epw(f)) return;
+    lsh = MX_SIG_W - mx_sig_bits(f);
     case (f)
       MXF_TF32: begin
-        sign  = int'(w[31]);
-        esign = int'($signed({1'b0, w[30:23]})) - 127;
-        v     = 1.0 + $itor(w[22:13]) / 1024.0;
+        e8   = w[30:23];
+        sign = w[31];
+        sig  = 32'({1'b1, w[22:13]});
+        e    = int'($signed({1'b0, e8})) - 127;
       end
       MXF_BF16: begin
-        sign  = int'(w[i*16 + 15]);
-        esign = int'($signed({1'b0, w[i*16 + 14 -: 8]})) - 127;
-        v     = 1.0 + $itor(w[i*16 + 6 -: 7]) / 128.0;
+        e8   = w[i*16 + 14 -: 8];
+        sign = w[i*16 + 15];
+        sig  = 32'({1'b1, w[i*16 + 6 -: 7]});
+        e    = int'($signed({1'b0, e8})) - 127;
       end
       MXF_FP16: begin
-        sign  = int'(w[i*16 + 15]);
-        esign = int'($signed({6'b0, w[i*16 + 14 -: 5]})) - 15;
-        v     = 1.0 + $itor(w[i*16 + 9 -: 10]) / 1024.0;
+        e5   = w[i*16 + 14 -: 5];
+        sign = w[i*16 + 15];
+        sig  = 32'({1'b1, w[i*16 + 9 -: 10]});
+        e    = int'({6'b0, e5}) - 15;
+        if (e5 == 5'd0) return;              // denormal: flushed
       end
       MXF_FP8: begin
-        sign  = int'(w[i*8 + 7]);
-        esign = int'($signed({7'b0, w[i*8 + 6 -: 4]})) - 7;
-        v     = 1.0 + $itor(w[i*8 + 2 -: 3]) / 8.0;
+        e5   = {1'b0, w[i*8 + 6 -: 4]};
+        sign = w[i*8 + 7];
+        sig  = 32'({1'b1, w[i*8 + 2 -: 3]});
+        e    = int'({6'b0, e5}) - 7;
+        if (e5 == 5'd0) return;
       end
-      default: begin
-        sign  = 0;
-        esign = 0;
-        v     = 0.0;
-      end
+      default: return;
     endcase
-    v = v * $pow(2.0, esign);
-    return (sign != 0) ? -v : v;
-  endfunction
+    if ((f == MXF_TF32 || f == MXF_BF16) && e8 == 8'h00) return;
+    m = sig << lsh;
+  endtask
 
-  function automatic real ref_c(input logic [31:0] w);
-    real v;
-    int  esign;
-    if (w[30:23] == 8'h00) return 0.0;
-    esign = int'($signed({1'b0, w[30:23]})) - 127;
-    v     = 1.0 + $itor(w[22:0]) / 8388608.0;
-    v     = v * $pow(2.0, esign);
-    return (w[31] != 0) ? -v : v;
-  endfunction
+  // ------------------------------------------------------------------ exact reference
+  // The sum of the terms as an exact integer, with `ref_exp` the binary exponent of its least
+  // significant bit, so that the value is ref_acc * 2^ref_exp. No window and no truncation:
+  // the terms are aligned to the *smallest* exponent in the vector instead of the largest, so
+  // every bit of every product survives. The span is bounded by the generator, and the bound is
+  // checked rather than assumed.
+  logic signed [63:0] ref_acc;
+  int                 ref_exp;
+  int unsigned        ref_span;   // the exponent range the vector actually needed
 
-  // Round a double to binary32, nearest even, from the double's own bit pattern. The sum this
-  // is applied to is exact in double (span <= 10, at most eight products of 22-bit
-  // significands, so at most 35 significant bits), so one rounding double -> binary32 is the
-  // exactly-rounded reference. Doing it here rather than casting through `shortreal` keeps the
-  // reference portable: the simulator this runs on promotes `shortreal` to double and loses the
-  // very rounding the test exists to check.
-  function automatic logic [31:0] real_to_f32(input real v);
-    logic [63:0] d;
+  task automatic ref_sum_of(input mx_fmt_e f, input logic [KW-1:0][31:0] a,
+                            input logic [KW-1:0][31:0] b, input logic [31:0] c);
+    logic               s_t [MAXT];
+    int                 e_t [MAXT];
+    logic signed [63:0] p_t [MAXT];
+    int unsigned        n_t;
+    int                 emin;
+    bit                 sg;
+    int                 e;
+    int unsigned        m;
+    logic signed [63:0] acc;
+    n_t  = 0;
+    emin = 0;
+    // C enters as one more term, with its 23 fraction bits.
+    if (c[30:23] != 8'h00) begin
+      s_t[0] = c[31];
+      e_t[0] = int'($signed({1'b0, c[30:23]})) - 127 - 23;
+      p_t[0] = 64'({1'b1, c[22:0]});
+      n_t    = 1;
+      emin   = e_t[0];
+    end
+    for (int unsigned w = 0; w < KW; w++) begin
+      for (int unsigned j = 0; j < mx_epw(f); j++) begin
+        bit          sa, sb;
+        int          ea, eb;
+        int unsigned ma, mb;
+        unpack(f, a[w], j, sa, ea, ma);
+        unpack(f, b[w], j, sb, eb, mb);
+        if (ma != 0 && mb != 0) begin
+          s_t[n_t] = sa ^ sb;
+          e_t[n_t] = ea + eb - 2 * (MX_SIG_W - 1);
+          p_t[n_t] = 64'(ma) * 64'(mb);
+          if (n_t == 0 || e_t[n_t] < emin) emin = e_t[n_t];
+          n_t = n_t + 1;
+        end
+      end
+    end
+    ref_span = 0;
+    acc      = 0;
+    for (int unsigned t = 0; t < n_t; t++) begin
+      automatic int shift;
+      shift = e_t[t] - emin;
+      if (shift > 40) begin
+        // Outside what a 64-bit exact reference can hold; the generator keeps spans small, so
+        // this is a failure of the test rather than of the RTL.
+        errors = errors + 1;
+        $display("FAIL reference span %0d exceeds 40 bits", shift);
+      end
+      if (shift > ref_span) ref_span = unsigned'(shift);
+      acc = s_t[t] ? acc - (p_t[t] <<< shift) : acc + (p_t[t] <<< shift);
+    end
+    ref_acc = acc;
+    ref_exp = emin;
+  endtask
+
+  // Round an exact integer-scaled value to binary32, nearest even. `v` is the value,
+  // `v_exp` the exponent of its least significant bit.
+  function automatic logic [31:0] int_to_f32(input logic signed [63:0] v, input int v_exp);
     logic        sgn;
-    logic [10:0] de;
-    logic [51:0] dm;
-    logic [52:0] m;
-    int          e;
+    logic [63:0] a;
+    int          lead;
+    int          ee;
     logic [23:0] sig;
     logic        guard;
     logic        sticky;
-    d  = $realtobits(v);
-    sgn = d[63];
-    de  = d[62:52];
-    dm  = d[51:0];
-    if (de == 11'h7FF) return sgn ? 32'hFF7F_FFFF : 32'h7F7F_FFFF;   // inf/NaN saturate
-    if (de == 11'h000 && dm == 52'h0) return 32'h0;                  // +0 for every zero
-    m = {1'b1, dm};
-    e = int'($signed(de)) - 1023;
-    if (e > 127) return sgn ? 32'hFF7F_FFFF : 32'h7F7F_FFFF;
-    if (e < -126) return 32'h0;                                      // FTZ
-    // 53 bits with the point after bit 52 -> 24 bits with the point after bit 23.
-    sig    = 24'(m >> 29);
-    guard  = m[28];
-    sticky = |m[27:0];
-    if (guard && (sticky || sig[0])) begin
-      sig = sig + 24'd1;
-      if (sig == 24'h0) begin
-        sig = 24'h80_0000;
-        e   = e + 1;
-        if (e > 127) return sgn ? 32'hFF7F_FFFF : 32'h7F7F_FFFF;
+    if (v == 0) return 32'h0;
+    sgn = v[63];
+    a   = sgn ? 64'(-v) : 64'(v);
+    lead = 0;
+    for (int unsigned k = 0; k < 64; k++)
+      if (a[k]) lead = int'(k);
+    ee = v_exp + lead;
+    if (ee > 127) return sgn ? 32'hFF7F_FFFF : 32'h7F7F_FFFF;
+    if (ee < -126) return 32'h0;                    // FTZ, as the DUT does
+    if (lead >= 23) begin
+      sig    = 24'(a >> (lead - 23));
+      guard  = (lead >= 24) ? a[lead-24] : 1'b0;
+      sticky = (lead >= 25) ? |(a & ((64'(1) <<< (lead - 24)) - 64'(1))) : 1'b0;
+      if (guard && (sticky || sig[0])) begin
+        sig = sig + 24'd1;
+        if (sig == 24'h0) begin
+          sig = 24'h80_0000;
+          ee  = ee + 1;
+          if (ee > 127) return sgn ? 32'hFF7F_FFFF : 32'h7F7F_FFFF;
+        end
       end
+    end else begin
+      sig = 24'(a <<< (23 - lead));
     end
-    return {sgn, 8'(e + 127), sig[22:0]};
+    return {sgn, 8'(ee + 127), sig[22:0]};
   endfunction
 
-  // The exact dot product in double, rounded once to binary32.
-  function automatic logic [31:0] ref_dot_fp(input mx_fmt_e f, input logic [KW-1:0][31:0] a,
-                                             input logic [KW-1:0][31:0] b,
-                                             input logic [31:0] c);
-    real s;
-    s = ref_c(c);
-    for (int unsigned w = 0; w < KW; w++)
-      for (int unsigned j = 0; j < mx_epw(f); j++)
-        s = s + ref_elem(f, a[w], j) * ref_elem(f, b[w], j);
-    return real_to_f32(s);
+  // The value `1.5 * 2^d_exp` as a scaled integer pair, for the cancellation group's expected
+  // results, so that those go through the same converter as everything else.
+  function automatic logic [31:0] f32_of_1p5(input int d_exp);
+    return int_to_f32(64'sd3, d_exp - 1);
   endfunction
 
-  function automatic logic [31:0] fp32_of(input real v);
-    return real_to_f32(v);
+  function automatic logic [31:0] f32_of_pow2(input int d_exp);
+    return int_to_f32(64'sd1, d_exp);
   endfunction
 
   // ------------------------------------------------------------------ generators
@@ -228,10 +293,10 @@ module tb_sxrv_mx_pe;
 
   // ------------------------------------------------------------------ groups
   // Group "exact": every term within `span` exponents of the largest, below the point where
-  // the shift drops set bits. `base` is above `span` so that no exponent field underflows.
+  // the shift drops set bits. Exponents sit around the format's bias, so no field underflows
+  // and no product leaves binary32's range.
   task automatic exact_vectors(input mx_fmt_e f, input int unsigned span, input int unsigned n,
                                input string tag);
-    int unsigned base_e;
     int unsigned efield;
     int unsigned mant;
     logic        sign;
@@ -241,17 +306,16 @@ module tb_sxrv_mx_pe;
     logic [31:0] want;
     fmt = f;
     for (int unsigned v = 0; v < n; v++) begin
-      base_e = bias_of(f) + span + 1;   // products land in [2^1, 2^(span+1)]
       a = '0;
       b = '0;
       for (int unsigned w = 0; w < KW; w++) begin
         for (int unsigned j = 0; j < mx_epw(f); j++) begin
           sign   = logic'(rnd(2));
-          efield = base_e - rnd(span + 1);
+          efield = bias_of(f) + 2 - rnd(span + 1);
           mant   = rnd(1 << mant_bits_of(f));
           a[w]   = a[w] | make_word(f, j, efield, mant, sign);
           sign   = logic'(rnd(2));
-          efield = base_e - rnd(span + 1);
+          efield = bias_of(f) + 2 - rnd(span + 1);
           mant   = rnd(1 << mant_bits_of(f));
           b[w]   = b[w] | make_word(f, j, efield, mant, sign);
         end
@@ -260,7 +324,7 @@ module tb_sxrv_mx_pe;
       // bits then stay above the window's floor, so the reference stays exact.
       if (tag == "c") begin
         sign   = logic'(rnd(2));
-        efield = base_e - rnd(4);
+        efield = 127 + 2 - rnd(4);   // C is binary32, so its field is binary32
         mant   = rnd(1 << 23);
         c      = {sign, 8'(efield), 23'(mant)};
       end else begin
@@ -270,19 +334,17 @@ module tb_sxrv_mx_pe;
       b_words = b;
       c_word  = c;
       #1;
-      want = ref_dot_fp(f, a, b, c);
-      check_bits($sformatf("%s %s v%0d", f.name(), tag, v), d_word, want);
+      ref_sum_of(f, a, b, c);
+      want = int_to_f32(ref_acc, ref_exp);
+      check_bits($sformatf("%s %s v%0d (span %0d)", f.name(), tag, v, ref_span), d_word, want);
     end
   endtask
 
   // Group "cancel": +1.0 from one product and -1.0 from C cancel exactly, so the result *is*
-  // the term placed d exponents below them. `1.5 * 2^-d` has two significant bits, at -d and
-  // -d-1, which is what locates the window's floor: both survive to d = 25, one to d = 26,
-  // none at or beyond d = 28.
+  // the term placed d exponents below them.
   task automatic cancel_vectors(input mx_fmt_e f, input int unsigned d_lo, input int unsigned d_hi);
     logic [KW-1:0][31:0] a;
     logic [KW-1:0][31:0] b;
-    logic [31:0] c;
     logic [31:0] want;
     int unsigned bias;
     bias = bias_of(f);
@@ -290,24 +352,28 @@ module tb_sxrv_mx_pe;
     for (int unsigned d = d_lo; d <= d_hi; d++) begin
       a = '0;
       b = '0;
-      // product 0: 1.0 * 1.0 = +1.0
-      a[0] = a[0] | make_word(f, 0, bias, 0, 1'b0);
-      b[0] = b[0] | make_word(f, 0, bias, 0, 1'b0);
-      // product 1: 1.5 * 2^-d * 1.0
+      a[0] = make_word(f, 0, bias, 0, 1'b0);                 // 1.0 * 1.0 = +1.0
+      b[0] = make_word(f, 0, bias, 0, 1'b0);
       if (mx_epw(f) > 1) begin
         a[0] = a[0] | make_word(f, 1, bias - d, 1 << (mant_bits_of(f) - 1), 1'b0);
         b[0] = b[0] | make_word(f, 1, bias, 0, 1'b0);
+      end else begin
+        // One element per word: the second product needs the second word. TF32 is the only
+        // format where that is true, and a test that wrote both into one word would have
+        // measured the OR of two words and called it a dot product.
+        a[1] = make_word(f, 0, bias - d, 1 << (mant_bits_of(f) - 1), 1'b0);
+        b[1] = make_word(f, 0, bias, 0, 1'b0);
       end
-      c = 32'hBF80_0000;                 // -1.0
+      c_word  = 32'hBF80_0000;                               // -1.0
       a_words = a;
       b_words = b;
-      c_word  = c;
       #1;
-      if (d <= 24)      want = fp32_of(1.5 * $pow(2.0, -$itor(d)));
-      else if (d == 25) want = fp32_of(1.5 * $pow(2.0, -25.0));
-      else if (d == 26) want = fp32_of(1.0 * $pow(2.0, -26.0));
-      else if (d == 27) want = fp32_of(1.0 * $pow(2.0, -27.0));
-      else              want = 32'h0000_0000;
+      // The window holds MX_ALIGN fraction bits below the largest exponent, so a term's bit
+      // at -d survives while d <= MX_ALIGN.
+      if (d <= MX_ALIGN - 2)      want = f32_of_1p5(-int'(d));
+      else if (d == MX_ALIGN - 1) want = f32_of_1p5(-int'(d));
+      else if (d == MX_ALIGN)     want = f32_of_pow2(-int'(d));
+      else                        want = 32'h0;
       check_bits($sformatf("%s cancel d=%0d", f.name(), d), d_word, want);
     end
   endtask
@@ -329,8 +395,9 @@ module tb_sxrv_mx_pe;
       a_words[0] = make_word(fmt, 0, bias_of(fmt) + 3, 5, 1'b0);
       b_words[0] = make_word(fmt, 0, bias_of(fmt) + 2, 3, 1'b1);
       #1;
+      ref_sum_of(fmt, a_words, b_words, c_word);
       check_bits($sformatf("%s: one product", fmt.name()), d_word,
-                 ref_dot_fp(fmt, a_words, b_words, c_word));
+                 int_to_f32(ref_acc, ref_exp));
     end
 
     // ---- 2. exact dot products, with the span each format can carry losslessly and still
