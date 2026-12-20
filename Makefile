@@ -420,9 +420,12 @@ soc-target:
 # The file list is CVA6's own, plus the SX-RV sources it cannot know about. TARGET_CFG is what
 # core/Flist.cva6 reads to find config/target/<cfg>/rtl_cfg_pkg.sv, so it has to be exported
 # rather than passed as an argument.
-# sxrv_pkg.sv goes first, before CVA6's own file list: core/cva6.sv references it in its port
+# The packages go first, before CVA6's own file list: core/cva6.sv references sxrv_pkg in its port
 # declaration, and Verilator wants a package declared before the file that uses it (PKGNODECL).
-SOC_PKG  := rtl/sxrv/sxrv_pkg.sv
+# sxrv_mx_pkg is here rather than left to the wildcard for the same reason the wildcard cannot be
+# trusted with it: `sxrv_mx_block.sv` sorts before `sxrv_mx_pkg.sv`, so the block was compiled first
+# and the whole SoC stopped with PKGNODECL. The order of an unordered list is not an interface.
+SOC_PKG  := rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_mx_pkg.sv
 SOC_SRCS := $(filter-out $(SOC_PKG),$(wildcard rtl/sxrv/*.sv)) overlay/sxrv_cvxif_shim.sv \
             verif/sxrv_soc_mem.sv verif/tb_sxrv_soc.sv
 

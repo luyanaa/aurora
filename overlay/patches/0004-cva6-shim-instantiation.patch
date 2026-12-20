@@ -63,11 +63,15 @@
 #     The two dispatch ports. disp_fire_o is exported next to disp_valid_o because it is
 #     the pulse a unit uses to start an operation; deriving it as valid&&ready at the unit
 #     would duplicate the handshake and drift from it.
-# sxrv_fault_valid_o, sxrv_fault_id_o, sxrv_fault_tval_o
+# sxrv_fault_valid_o, sxrv_fault_id_o, sxrv_fault_tval_o,
+# sxrv_fault_cause_o, sxrv_fault_vstart_o
 #     The precise-fault channel. A precise fault has no encoding on the CV-X-IF result
 #     channel, so it leaves through here; the B3 commit gate that consumes it is Phase 2.
-#     These three ports are what makes a vector fault observable at all in the meantime,
+#     These ports are what makes a vector fault observable at all in the meantime,
 #     and a fault nobody can see becomes a hang.
+#     cause and vstart joined tval in reports/15 section 15.117: a fault a handler cannot
+#     classify (mcause) or resume (vstart) is not a fault it can act on, and both are known
+#     at the unit that raised it, nowhere else.
 # sxrv_empty_o
 #     Quiescence, which a context switch or a fence has to test before it may reuse the
 #     vector state. sxrv_busy_o is its complement and is deliberately not exported - one
@@ -118,7 +122,7 @@
 diff --git a/core/cva6.sv b/core/cva6.sv
 --- a/core/cva6.sv
 +++ b/core/cva6.sv
-@@ -74,6 +74,48 @@
+@@ -74,6 +74,50 @@
      output cvxif_req_t cvxif_req_o,
      // CVXIF response - SUBSYSTEM
      input cvxif_resp_t cvxif_resp_i,
@@ -156,6 +160,8 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +    output logic                                    sxrv_fault_valid_o,
 +    output logic [sxrv_pkg::ID_W-1:0]                sxrv_fault_id_o,
 +    output logic [63:0]                             sxrv_fault_tval_o,
++    output logic [3:0]                              sxrv_fault_cause_o,
++    output logic [15:0]                             sxrv_fault_vstart_o,
 +    // status and counters
 +    output logic                                    sxrv_empty_o,
 +    output logic [4:0]                              sxrv_count_o,
@@ -167,7 +173,7 @@ diff --git a/core/cva6.sv b/core/cva6.sv
      // noc request, can be AXI or OpenPiton - SUBSYSTEM
      output noc_req_t noc_req_o,
      // noc response, can be AXI or OpenPiton - SUBSYSTEM
-@@ -246,6 +288,125 @@
+@@ -246,6 +290,127 @@
    // Pipeline
    // -------------------
  
@@ -279,6 +285,8 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +      .fault_valid_o  (sxrv_fault_valid_o),
 +      .fault_id_o     (sxrv_fault_id_o),
 +      .fault_tval_o   (sxrv_fault_tval_o),
++      .fault_cause_o  (sxrv_fault_cause_o),
++      .fault_vstart_o (sxrv_fault_vstart_o),
 +      // status and counters
 +      .busy_o         (),  // complement of empty_o, not exported; see the port list
 +      .empty_o        (sxrv_empty_o),
@@ -293,7 +301,7 @@ diff --git a/core/cva6.sv b/core/cva6.sv
    cva6_pipeline #(
        // CVA6 config
        .CVA6Cfg                   (CVA6Cfg),
-@@ -293,7 +454,14 @@
+@@ -293,7 +458,14 @@
        .debug_req_i(debug_req_i),
        .rvfi_probes_o(rvfi_probes_o),
        .cvxif_req_o(cvxif_req_o),

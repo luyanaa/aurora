@@ -9506,3 +9506,37 @@ The translator's placement is deliberate and worth recording: it lives *inside* 
 range is the LSU's own, and the same choice is wrong for the cache. Two translators means two
 questions, which is fine because they are asked about different ranges; two caches would be two
 answers to the same question, which is not.
+
+### 15.118 The fault channel leaves the SoC, and a latent ordering assumption gives way
+
+§15.116 put the cause on `done_t` and §15.117 put `vstart` beside it; both stopped at
+`sxrv_core`'s ports. Patch 0004 is what makes the vector side observable from outside CVA6 at all,
+so this is where they belong, next to the `sxrv_fault_tval_o` they describe:
+
+```
+sxrv_fault_valid_o, sxrv_fault_id_o, sxrv_fault_tval_o,
+sxrv_fault_cause_o, sxrv_fault_vstart_o
+```
+
+A fault a handler cannot classify (`mcause`) or resume (`vstart`) is not a fault it can act on, and
+both are known at the unit that raised it and nowhere else - which is the same argument §15.116 made
+for the cause alone. The patch is edited by hand, so the hunk headers were re-derived rather than
+guessed: two lines in the port list and two in the instantiation move the three hunk headers by
++2, +4 and +4 respectively, and `make overlay` is the check that the arithmetic is right.
+
+**The SoC did not build, and not because of this.** `make soc-build` stops in
+`sxrv_mx_block.sv` with `PKGNODECL`: `SOC_SRCS` is `$(wildcard rtl/sxrv/*.sv)` with exactly one file
+pulled out to the front, and `sxrv_mx_pkg.sv` is not it. The wildcard sorts by name, `mx_block` comes
+before `mx_pkg`, and Verilator refuses a package used before it is declared - so the moment the matrix
+unit reached `sxrv_backend` the whole SoC stopped. Nothing about that is specific to the MXU: a
+package in a wildcard list is an ordering assumption, and the fix is to name both packages in
+`SOC_PKG` rather than to trust `sort`.
+
+Two things worth recording. It was found here and not by the check suite, because `make check` has no
+`soc-build` target - the SoC needs the CVA6 tree materialised, which the sim benches deliberately do
+not. And the failure is exactly the class of defect this report keeps finding in benches, in the
+build system instead: a file whose position in a list is load-bearing, and nothing that says so.
+
+**Measured.** `make overlay` verifies all five patches; `make soc-build` builds in 346 s from 288
+modules; the smoke kernel runs to completion at 578 cycles with `faults=0` and the authority line
+reporting `priv=- translate_cycles=0`, which is the M-mode picture the next step changes.
