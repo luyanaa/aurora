@@ -79,6 +79,7 @@ module sxrv_cvxif_shim #(
     // on the CV-X-IF result channel, so the cause has to be a port like the valid and the tval it
     // belongs with - otherwise the SoC would know that something faulted and not why.
     output logic [3:0]                fault_cause_o,
+    output logic [15:0]               fault_vstart_o,
 
     // ------------------------------------------------------------------ status
     output logic                      busy_o,
@@ -217,6 +218,7 @@ module sxrv_cvxif_shim #(
       .fault_id_o        (fault_id_o),
       .fault_tval_o      (fault_tval_o),
       .fault_cause_o     (fault_cause_o),
+      .fault_vstart_o    (fault_vstart_o),
       .disp_valid_o      (disp_valid_o),
       .disp_ready_i      (disp_ready_i),
       .disp_req_o        (disp_req_o),

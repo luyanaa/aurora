@@ -582,6 +582,12 @@ package sxrv_pkg;
     // accumulator until software clears it; a unit that raises none drives zeros.
     logic [4:0]  flags;
     logic [63:0] tval;
+    // The element a restart must resume at, which is what `vstart` will be set to when this fault
+    // becomes a trap. A unit that faults before it has moved anything reports zero, and one that
+    // faults mid-operation reports the first element it did *not* complete - reporting zero there
+    // would re-execute every element the operation had already moved, and for a store that is a
+    // second write to memory. Reports/15 section 15.117.
+    logic [15:0] vstart;
     logic [XID_W-1:0] xid;     // must match the live entry's transaction id
   } done_t;
 

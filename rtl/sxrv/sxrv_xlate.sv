@@ -66,6 +66,11 @@ module sxrv_xlate #(
     input  logic              lk_ready_i,
     output logic [63:0]       lk_vaddr_o,
     output logic [ASID_W-1:0] lk_asid_o,
+    // The direction of the access, because the cache is the only side that can decide whether a
+    // write-less leaf is a permission failure, and the cause it reports depends on it (a load page
+    // fault is 13 and a store page fault is 15). Without this the port is unusable for a real
+    // translation cache: it would have to guess the direction from the address it was given.
+    output logic              lk_is_store_o,
     input  logic              rsp_valid_i,
     output logic              rsp_ack_o,
     input  logic [PPN_W-1:0]  rsp_ppn_i,
@@ -147,6 +152,7 @@ module sxrv_xlate #(
   assign lk_valid_o = (state == S_REQ0) || (state == S_REQ1);
   assign lk_vaddr_o = want_q;
   assign lk_asid_o  = asid_q;
+  assign lk_is_store_o = is_store_q;
   assign rsp_ack_o  = ((state == S_WAIT0) || (state == S_WAIT1)) && rsp_valid_i;
 
   logic fill_slot;   // which slot a response lands in

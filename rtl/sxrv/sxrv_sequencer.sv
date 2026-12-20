@@ -77,6 +77,9 @@ module sxrv_sequencer #(
     // fault rather than being reconstructed at retirement, because only the unit knows whether the
     // walk failed (5/7) or the mapping refused (13/15) - see reports/15 section 15.116.
     output logic [3:0]                  fault_cause_o,
+    // vstart: the element a restart must resume at. Zero for a fault raised before the operation
+    // moved anything, which is every fault except a memory unit's late one.
+    output logic [15:0]                 fault_vstart_o,
     // ---------------------------------------------------------------- dispatch
     output logic [DISP_PORTS-1:0]       disp_valid_o,
     input  logic [DISP_PORTS-1:0]       disp_ready_i,
@@ -154,6 +157,7 @@ module sxrv_sequencer #(
   logic [4:0]           fflags_q;
   logic [63:0]          retire_tval;
   logic [3:0]           retire_cause;
+  logic [15:0]          retire_vstart;
   logic                 retire_ack;
   logic                 retire_fire;
 
@@ -469,6 +473,7 @@ module sxrv_sequencer #(
       .retire_fault_o (retire_fault),
       .retire_flags_o (retire_flags),
       .retire_tval_o  (retire_tval),
+      .retire_vstart_o(retire_vstart),
       .retire_cause_o (retire_cause),
       .commit_valid_o (commit_valid),
       .commit_idx_o   (commit_idx),
@@ -502,6 +507,9 @@ module sxrv_sequencer #(
   assign fault_cause_o  = retire_entry.fault_imm
                           ? 4'd2
                           : (retire_cause != 4'd0 ? retire_cause : 4'd13);
+  // vstart is the unit's, not the sequencer's: only the unit knows which element it stopped at, and
+  // an immediate fault stopped before element zero.
+  assign fault_vstart_o = retire_entry.fault_imm ? 16'd0 : retire_vstart;
 
   assign fflags_o       = fflags_q;
 

@@ -223,6 +223,118 @@ module tb_hblsu_env #(
   // would read zero, which is exactly what a strobe-ignoring model hides.
   logic [LANES-1:0][63:0]  fill_be;
 
+  // ---------------------------------------------------------------------------
+  // A four-entry page table, and a responder one cycle behind the request
+  //
+  // A model rather than the real cache, on purpose: what is under test here is the *unit's* use of
+  // a translation - when it asks, what it substitutes, and what it does when the answer is a fault -
+  // and the cache has its own bench. One cycle of latency is enough to make the unit wait, which is
+  // the state that has to be reachable for the wait to be tested at all.
+  // ---------------------------------------------------------------------------
+  localparam int unsigned XN = 4;
+
+  logic        xlat_en;
+  logic [8:0]  xlat_asid;
+  logic        xlk_valid, xlk_ready;
+  logic [63:0] xlk_vaddr;
+  logic [8:0]  xlk_asid;
+  logic        xlk_is_store;
+  logic        rsp_valid, rsp_ack;
+  logic [43:0] rsp_ppn;
+  logic [1:0]  rsp_size;
+  logic [3:0]  rsp_cause;
+
+  logic        xt_vld   [XN];
+  logic [63:0] xt_tag   [XN];      // virtual page base, already masked
+  logic [43:0] xt_ppn   [XN];
+  logic [1:0]  xt_size  [XN];
+  logic [3:0]  xt_cause [XN];      // 0 = mapped, otherwise the cause the cache would report
+
+  function automatic logic [63:0] xt_mask(input logic [1:0] size);
+    case (size)
+      2'b00:   xt_mask = 64'h0000_0000_0000_0FFF;
+      2'b01:   xt_mask = 64'h0000_0000_001F_FFFF;
+      default: xt_mask = 64'h0000_0000_3FFF_FFFF;
+    endcase
+  endfunction
+
+  // The physical address this table gives for a virtual one. Used by the responder and by the bus
+  // checker, so the two cannot disagree about what the unit was supposed to present.
+  function automatic logic [63:0] xt_paddr(input logic [63:0] vaddr);
+    logic [63:0] m;
+    bit          found;
+    xt_paddr = vaddr;
+    found    = 1'b0;
+    for (int unsigned i = 0; i < XN; i++) begin
+      m = xt_mask(xt_size[i]);
+      if (!found && xt_vld[i] && (xt_cause[i] == 4'd0) && ((vaddr & ~m) == xt_tag[i])) begin
+        xt_paddr = (64'(xt_ppn[i]) << 12) | (vaddr & m);
+        found    = 1'b1;
+      end
+    end
+  endfunction
+
+  // What the bus should carry for a virtual address: the mapping when translation is on, the
+  // address itself when it is off.
+  function automatic logic [63:0] xt_bus(input logic [63:0] vaddr);
+    return xlat_en ? xt_paddr(vaddr) : vaddr;
+  endfunction
+
+  logic [43:0] rsp_ppn_c;
+  logic [1:0]  rsp_size_c;
+  logic [3:0]  rsp_cause_c;
+
+  always_comb begin
+    // A miss is a page fault on the side the access is on, which is what a cache reports when the
+    // walk finds no valid leaf: 13 for a load, 15 for a store.
+    rsp_ppn_c   = 44'd0;
+    rsp_size_c  = 2'b00;
+    rsp_cause_c = xlk_is_store ? 4'd15 : 4'd13;
+    for (int unsigned i = 0; i < XN; i++)
+      if (xt_vld[i] && ((xlk_vaddr & ~xt_mask(xt_size[i])) == xt_tag[i])) begin
+        rsp_ppn_c   = xt_ppn[i];
+        rsp_size_c  = xt_size[i];
+        rsp_cause_c = xt_cause[i];
+      end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      rsp_valid <= 1'b0;
+      rsp_ppn   <= '0;
+      rsp_size  <= '0;
+      rsp_cause <= 4'd0;
+    end else begin
+      if (rsp_ack) rsp_valid <= 1'b0;
+      if (xlk_valid && xlk_ready) begin
+        rsp_valid <= 1'b1;
+        rsp_ppn   <= rsp_ppn_c;
+        rsp_size  <= rsp_size_c;
+        rsp_cause <= rsp_cause_c;
+      end
+    end
+  end
+
+  assign xlk_ready = 1'b1;
+
+  // The ASID of the last lookup, so the test can prove the context reached the cache rather than
+  // being dropped on the way.
+  // Lookups the operation in flight has asked for. Reset by the accept and not by the test: a
+  // counter a test also assigns to has two drivers, and the fourth instance of that mistake in this
+  // file is one too many (see reports/15 section 15.117.1).
+  int unsigned xlk_n;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)                     xlk_n <= 0;
+    else if (req_valid && req_ready) xlk_n <= 0;
+    else if (xlk_valid && xlk_ready) xlk_n <= xlk_n + 1;
+  end
+
+  logic [8:0] asid_seen;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)            asid_seen <= '0;
+    else if (xlk_valid)     asid_seen <= xlk_asid;
+  end
+
   sxrv_hblsu #(
       .LANES      (LANES),
       .ELEMS      (ELEMS),
@@ -238,6 +350,18 @@ module tb_hblsu_env #(
       .st_commit_valid_i(st_commit_valid),
       .st_commit_idx_i(st_commit_idx),
       .st_commit_xid_i(st_commit_xid),
+      .xlat_en_i      (xlat_en),
+      .xlat_asid_i    (xlat_asid),
+      .xlk_valid_o    (xlk_valid),
+      .xlk_ready_i    (xlk_ready),
+      .xlk_vaddr_o    (xlk_vaddr),
+      .xlk_asid_o     (xlk_asid),
+      .xlk_is_store_o (xlk_is_store),
+      .xlk_rsp_valid_i(rsp_valid),
+      .xlk_rsp_ack_o  (rsp_ack),
+      .xlk_rsp_ppn_i  (rsp_ppn),
+      .xlk_rsp_size_i (rsp_size),
+      .xlk_rsp_cause_i(rsp_cause),
       .req_valid_i    (req_valid),
       .req_ready_o    (req_ready),
       .req_i          (req),
@@ -669,16 +793,19 @@ module tb_hblsu_env #(
           int unsigned k, want, left;
           k    = int'(arid[$clog2(LANES)-1:0]);
           left = int'(ar_left[k]);
-          want = beats_to_page_end(64'(araddr));
+          want = beats_to_page_end(ar_next[k]);
           if (want > left) want = left;
+          // The expectation is kept in virtual space and mapped here, so the check is about the
+          // substitution as much as about the shape: a unit that translated the wrong page would
+          // still present a well-formed burst, just not this one.
           if ((int'(arlen) + 1 != want) || (arsize != 3'(6)) || (arburst != 2'b01)
-              || (64'(araddr) != ar_next[k]))
+              || (64'(araddr) != xt_bus(ar_next[k])))
             axi_ar_bad <= axi_ar_bad + 1;
           if (left == 0)
             axi_ar_bad <= axi_ar_bad + 1;
           if (want != left) ar_split <= ar_split + 1;
           ar_left[k] <= 9'(left - want);
-          ar_next[k] <= 64'(araddr) + 64'(want) * 64'(AXI_DATA_W / 8);
+          ar_next[k] <= ar_next[k] + 64'(want) * 64'(AXI_DATA_W / 8);
         end
         rd_owed[arid[$clog2(LANES)-1:0]] <=
             rd_owed[arid[$clog2(LANES)-1:0]] + 8'(arlen) + 8'(1);
@@ -703,16 +830,16 @@ module tb_hblsu_env #(
           int unsigned k, want, left;
           k    = int'(awid[$clog2(LANES)-1:0]);
           left = int'(aw_left[k]);
-          want = beats_to_page_end(64'(awaddr));
+          want = beats_to_page_end(aw_next[k]);
           if (want > left) want = left;
           if ((int'(awlen) + 1 != want) || (awsize != 3'(6)) || (awburst != 2'b01)
-              || (64'(awaddr) != aw_next[k]))
+              || (64'(awaddr) != xt_bus(aw_next[k])))
             axi_aw_bad <= axi_aw_bad + 1;
           if (left == 0)
             axi_aw_bad <= axi_aw_bad + 1;
           if (want != left) aw_split <= aw_split + 1;
           aw_left[k] <= 9'(left - want);
-          aw_next[k] <= 64'(awaddr) + 64'(want) * 64'(AXI_DATA_W / 8);
+          aw_next[k] <= aw_next[k] + 64'(want) * 64'(AXI_DATA_W / 8);
         end
         if ((awvalid && awready) && (wvalid && wready)) axi_w_bad <= axi_w_bad + 1;
         wr_owed <= wr_owed + 32'(awlen) + 32'(1);
@@ -911,6 +1038,89 @@ module tb_hblsu_env #(
              meas_rbeats, meas_wbeats, meas_rbursts, meas_wbursts, meas_bresps);
   endtask
 
+  // A variant of run_op that expects a fault instead of refusing one, and records the completion so
+  // the test can read what the unit said: the cause, the address and the restart element.
+  sxrv_pkg::done_t last_done;
+
+  task automatic run_op_x(input bit is_store, input logic [63:0] base, input int unsigned vreg,
+                          input int unsigned idx, input bit exp_fault, output bit ok,
+                          input int unsigned vl = VL_ELEMS,
+                          input bit masked = 1'b0, input int unsigned mask_reg = 0,
+                          input bit vma = 1'b1);
+    bit acc, quiet;
+    int unsigned c0, rb0, wb0, ra0, wa0, ba0;
+    ok  = 1'b0;
+    c0  = cyc;
+    rb0 = axi_r_beats;
+    wb0 = axi_w_beats;
+    ra0 = axi_ar_bursts;
+    wa0 = axi_aw_bursts;
+    ba0 = axi_b_resps;
+    @(negedge clk_i);
+    drive_req(is_store, base, vreg, idx, vl, 1'b1, 0, 1'b0, masked, mask_reg, vma);
+    wait_accept(acc);
+    for (int unsigned n = 0; n < DONE_BUDGET; n++) begin
+      if (done_valid) begin
+        op_busy   = 1'b0;
+        last_done = done;
+        ok        = (done.idx == sxrv_pkg::IDX_W'(idx))
+                    && (done.xid == sxrv_pkg::XID_W'(req_xid))
+                    && (done.fault == exp_fault);
+        if (!ok)
+          $display("FAIL [lat%0d] completion: idx=%0d xid=%0d fault=%0b expected fault=%0b",
+                   LATENCY, done.idx, done.xid, done.fault, exp_fault);
+        break;
+      end
+      @(negedge clk_i);
+    end
+    quiet = 1'b1;
+    repeat (3) begin
+      @(negedge clk_i);
+      if (done_valid) quiet = 1'b0;
+    end
+    ok = ok && quiet && acc;
+    req_xid = req_xid + 1;
+    meas_cycles  = cyc - c0;
+    meas_rbeats  = axi_r_beats - rb0;
+    meas_wbeats  = axi_w_beats - wb0;
+    meas_rbursts = axi_ar_bursts - ra0;
+    meas_wbursts = axi_aw_bursts - wa0;
+    meas_bresps  = axi_b_resps - ba0;
+    if (is_store) begin
+      n_stores = n_stores + 1;
+      $display("MEAS [lat%0d] store vl=%0d vbase=%h fault=%0b cause=%0d vstart=%0d tval=%h aw=%0d",
+               LATENCY, vl, base, last_done.fault, last_done.cause, last_done.vstart,
+               last_done.tval, meas_wbursts);
+    end else begin
+      n_loads = n_loads + 1;
+      $display("MEAS [lat%0d] load  vl=%0d vbase=%h fault=%0b cause=%0d vstart=%0d tval=%h ar=%0d",
+               LATENCY, vl, base, last_done.fault, last_done.cause, last_done.vstart,
+               last_done.tval, meas_rbursts);
+      $display("MEAS [lat%0d]   lookups=%0d", LATENCY, xlk_n);
+    end
+  endtask
+
+  // The page table the unit is given. `xmap_clear` leaves every entry invalid, which the responder
+  // reports as a page fault - the state a translation unit must survive.
+  task automatic xmap_clear();
+    for (int unsigned i = 0; i < XN; i++) begin
+      xt_vld[i]   = 1'b0;
+      xt_tag[i]   = '0;
+      xt_ppn[i]   = '0;
+      xt_size[i]  = 2'b00;
+      xt_cause[i] = 4'd0;
+    end
+  endtask
+
+  task automatic xmap_set(input int unsigned e, input logic [63:0] vbase, input logic [43:0] ppn,
+                          input logic [1:0] size, input logic [3:0] cause);
+    xt_vld[e]   = 1'b1;
+    xt_tag[e]   = vbase & ~xt_mask(size);
+    xt_ppn[e]   = ppn;
+    xt_size[e]  = size;
+    xt_cause[e] = cause;
+  endtask
+
   // ---------------------------------------------------------------------------
   // VRF / memory data helpers
   // ---------------------------------------------------------------------------
@@ -1007,6 +1217,12 @@ module tb_hblsu_env #(
     req_valid  = 1'b0;
     req        = '0;
     req_xid    = 0;
+    // Translation is off for every test that predates it, which is what makes those tests
+    // statements about the same RTL: with `xlat_en` low the unit does not ask, does not substitute
+    // and behaves exactly as it did before it could translate.
+    xlat_en    = 1'b0;
+    xlat_asid  = 9'd0;
+    xmap_clear();
     n_stores   = 0;
     n_loads    = 0;
 
@@ -1157,6 +1373,7 @@ module tb_hblsu_env #(
     // beats to hide a stall behind, so latency 4 and latency 110 do not ask the same
     // question of the unit.
     vl_tail_test();
+    translate_test();
     run_done = 1'b1;
   endtask
 
@@ -1402,6 +1619,158 @@ module tb_hblsu_env #(
           (axi_r_beats == exp_r_beats) && (axi_w_beats == exp_w_beats) &&
           (axi_ar_bursts == exp_ar_bursts) && (axi_aw_bursts == exp_aw_bursts) &&
           (axi_b_resps == exp_b_resps));
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Translation
+  //
+  // What is tested is the unit's *use* of a mapping, not the cache: that it asks before it moves
+  // anything, that the bus carries the physical address and the payload keeps the virtual offsets,
+  // that a page it never obtained is a fault rather than an access, and that a page nothing touches
+  // is neither - the last one being the case a beat-granular fast path gets wrong by default
+  // (reports/15 section 15.117, and the review's sections 4.3 and 5.1).
+  // ---------------------------------------------------------------------------
+  task automatic poison(input logic [63:0] addr, input int unsigned nbytes, input logic [7:0] b);
+    for (int unsigned i = 0; i < nbytes; i++) mem_poke_port(addr + 64'(i), b);
+  endtask
+
+  task automatic translate_test();
+    bit ok;
+    int unsigned bad, checked, nbad;
+    logic [63:0] ev;
+
+    xlat_en   = 1'b1;
+    xlat_asid = 9'h01A;
+
+    // ---- a store through a mapping: the bytes land on the physical page and the virtual one is
+    // not written. A unit that ignored the translation would pass the first half of this and fail
+    // the second, which is why both are checked.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_A000, 44'h0000_0000_000D, 2'b00, 4'd0);
+    poison(64'hA000, 1024, 8'hEE);
+    poison(64'hD000, 1024, 8'hEE);
+    fill_vreg(VREG_A, 64'h0000_0000_0000_2100, 64'd3);
+    run_op_x(1'b1, 64'h0000_0000_0000_A000, VREG_A, 0, 1'b0, ok);
+    check("a store through a mapping completes without a fault", ok);
+    compare_mem(64'hD000, 64'h0000_0000_0000_2100, 64'd3, bad, checked);
+    check("the stored bytes land at the physical page", (bad == 0) && (checked == 8 * VL_ELEMS));
+    nbad = 0;
+    for (int unsigned i = 0; i < 64; i++) begin
+      automatic logic [7:0] b;
+      mem_peek_port(64'hA000 + 64'(i), b);
+      if (b !== 8'hEE) nbad = nbad + 1;
+    end
+    check("the virtual page is not written", nbad == 0);
+    check("the store asked once for one page", xlk_n == 1);
+    check("the context reaches the cache", asid_seen == 9'h01A);
+
+    // ---- the load side of the same mapping, and its address on the bus. The bus checker compares
+    // every AR against this table, so a burst issued with an untranslated address fails here.
+    fill_vreg(VREG_B, 64'hFFFF_FFFF_0000_0000, 64'd1);
+    run_op_x(1'b0, 64'h0000_0000_0000_A000, VREG_B, 1, 1'b0, ok);
+    check("a load through a mapping completes without a fault", ok);
+    compare_vreg(VREG_B, 64'h0000_0000_0000_2100, 64'd3, bad, checked);
+    check("the load reads the physical page", (bad == 0) && (checked == VL_ELEMS));
+    check("every burst of a translated operation carries the physical address", axi_ar_bad == 0);
+
+    // ---- nothing mapped: the operation is refused where it would have started, with the cause its
+    // own direction implies and no traffic at all.
+    xmap_clear();
+    run_op_x(1'b1, 64'h0000_0000_0000_C000, VREG_A, 2, 1'b1, ok);
+    check("a store to an unmapped page faults at accept", ok);
+    check("a store fault on a missing mapping is cause 15", last_done.cause == 4'd15);
+    check("the fault address is the operation's base", last_done.tval == 64'hC000);
+    check("a fault before the transfer restarts at element 0", last_done.vstart == 16'd0);
+    check("an unmapped store writes nothing", (meas_wbursts == 0) && (meas_wbeats == 0));
+
+    run_op_x(1'b0, 64'h0000_0000_0000_C000, VREG_B, 3, 1'b1, ok);
+    check("a load fault on a missing mapping is cause 13", ok && (last_done.cause == 4'd13));
+    check("an unmapped load reads nothing", (meas_rbursts == 0) && (meas_rbeats == 0));
+
+    // ---- the cache's cause survives: an access fault is 7/5, not 15/13. It is the same channel, so
+    // a unit that re-derived the cause from its own direction would show up right here.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_E000, 44'h0000_0000_0000, 2'b00, 4'd7);
+    run_op_x(1'b1, 64'h0000_0000_0000_E000, VREG_A, 4, 1'b1, ok);
+    check("a walk access fault is reported as cause 7, not as a page fault",
+          ok && (last_done.cause == 4'd7));
+    xmap_set(0, 64'h0000_0000_0000_E000, 44'h0000_0000_0000, 2'b00, 4'd5);
+    run_op_x(1'b0, 64'h0000_0000_0000_E000, VREG_B, 5, 1'b1, ok);
+    check("and a load-side one as cause 5", ok && (last_done.cause == 4'd5));
+
+    // ---- a vector that reaches into a second page it never obtained. The first page's beats go
+    // out, the second page's do not, and the completion says where to resume: the element index
+    // that the faulting address names. With block interleaving element e lives at base + 8e, so
+    // vstart = (tval - base) / 8 is an independent statement about the same number.
+    // vl = 24 keeps the operation inside one lane, so the order in which the lanes are arbitrated -
+    // which depends on where the round-robin pointer was left by the tests before - cannot change
+    // what this checks. 24 elements at 0x3F80 run five beats past the page end: beats 0 and 1 are in
+    // the mapped page and are transferred, beat 2 is the first address nothing mapped.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_3000, 44'h0000_0000_000E, 2'b00, 4'd0);
+    fill_vreg(VREG_B, 64'h1111_2222_3333_0000, 64'd1);
+    run_op_x(1'b0, 64'h0000_0000_0000_3F80, VREG_B, 6, 1'b1, ok, 24);
+    check("a load reaching an unmapped second page faults", ok);
+    check("the second-page fault is cause 13", last_done.cause == 4'd13);
+    check("the fault address is the first beat of the unmapped page",
+          last_done.tval == 64'h0000_0000_0000_4000);
+    check("vstart is the element that address names", last_done.vstart == 16'd16);
+    check("the unmapped page is never addressed", axi_ar_bad == 0);
+    check("the mapped page's beats did go out, page-clipped",
+          (meas_rbursts == 1) && (meas_rbeats == 2));
+    check("a spanning operation asks twice", xlk_n == 2);
+
+    // ---- the same operation with a mask that clears everything past the first page. The review's
+    // section 4.3 requirement: a masked-off element must not raise the fault its address would
+    // raise. Nothing addresses the second page, so nothing faults, and the transfer is the two
+    // beats the sixteen selected elements live in.
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) vrf_mem[l][0][e] = '0;
+    vrf_mem[0][0][0] = 64'h0000_0000_0000_FFFF;      // elements 0..15, all in the first page
+    // The mask is only meaningful because the operation is 24 elements long: elements 16..23 are
+    // the ones in the unmapped page, and they are exactly the ones v0 clears.
+    run_op_x(1'b0, 64'h0000_0000_0000_3F80, VREG_C, 7, 1'b0, ok, 24, 1'b1, 0, 1'b1);
+    check("a mask that clears the second page does not fault on it", ok);
+    check("and no burst is issued for it", (meas_rbursts == 1) && (meas_rbeats == 2));
+
+    // ---- a superpage answers for both 4 KiB pages of a spanning operation, so one lookup replaces
+    // two - and its virtual page-index bits [20:12] belong to the physical address, which is the
+    // substitution a translator that concatenated only [11:0] would get wrong.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_0000, 44'h0000_0000_0300, 2'b01, 4'd0);
+    poison(64'h0000_0000_0030_0000, 1024, 8'hEE);
+    fill_vreg(VREG_D, 64'h0000_0000_0000_4400, 64'd5);
+    run_op_x(1'b1, 64'h0000_0000_0010_0000, VREG_D, 8, 1'b0, ok);
+    check("a store through a 2 MiB mapping completes", ok);
+    check("a superpage answers a spanning operation in one lookup", xlk_n == 1);
+    compare_mem(64'h0000_0000_0030_0000, 64'h0000_0000_0000_4400, 64'd5, bad, checked);
+    check("the page-index bits come from the virtual address, the page number from the mapping",
+          (bad == 0) && (checked == 8 * VL_ELEMS));
+    check("every burst of the superpage operation carries a physical address", axi_aw_bad == 0);
+
+    // ---- vl = 0 moves nothing, so it translates nothing and cannot fault on a page it never
+    // touches - even with nothing mapped anywhere.
+    xmap_clear();
+    run_op_x(1'b0, 64'h0000_0000_0000_F000, VREG_B, 9, 1'b0, ok, 0);
+    check("vl = 0 with nothing mapped completes without a fault", ok);
+    check("vl = 0 with nothing mapped moves no bytes", meas_rbursts == 0);
+    check("vl = 0 with nothing mapped translates nothing", xlk_n == 0);
+
+    // ---- a kill while the mapping is on its way. Nothing has been announced, so the operation is
+    // dropped rather than quiesced, and the drop must complete: the translator abandons its lookup
+    // on the same flush, so waiting for the answer would wait for ever.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_2000, 44'h0000_0000_0005, 2'b00, 4'd0);
+    kill_delay = 1;
+    run_op_x(1'b0, 64'h0000_0000_0000_2000, VREG_B, 10, 1'b0, ok);
+    check("a kill during the translation drops the operation and completes it", ok);
+    check("and the dropped operation moved no byte", (meas_rbursts == 0) && (meas_rbeats == 0));
+    check("the unit is ready again after a kill it survived", req_ready == 1'b1);
+
+    // Leave the unit as every earlier test found it.
+    xlat_en   = 1'b0;
+    xlat_asid = 9'd0;
+    xmap_clear();
   endtask
 
   // ---------------------------------------------------------------------------

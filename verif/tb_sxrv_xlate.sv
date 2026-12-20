@@ -69,6 +69,7 @@ module tb_sxrv_xlate;
       .lk_ready_i   (lk_ready),
       .lk_vaddr_o   (lk_vaddr),
       .lk_asid_o    (lk_asid),
+      .lk_is_store_o(lk_is_store),
       .rsp_valid_i  (rsp_valid),
       .rsp_ack_o    (rsp_ack),
       .rsp_ppn_i    (rsp_ppn),
@@ -80,6 +81,7 @@ module tb_sxrv_xlate;
   logic [3:0]      rsp_cause;
   logic [63:0]     lk_vaddr;
   logic [ASID_W-1:0] lk_asid;
+  logic              lk_is_store;
   logic [PPN_W-1:0] rsp_ppn;
   logic [1:0]      rsp_size;
 

@@ -387,6 +387,16 @@ module sxrv_backend #(
   // the unit whose request the lanes answered.
   assign lane_drain_ready = lane_drain_ready_vfu;
 
+  // The HBLSU's translation port, tied off (see the note at the instantiation). Declared rather
+  // than left open because a missing pin is a warning here and an unconnected port is a bug later.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic        hb_xlk_valid;
+  logic [63:0] hb_xlk_vaddr;
+  logic [8:0]  hb_xlk_asid;
+  logic        hb_xlk_is_store;
+  logic        hb_xlk_ack;
+  /* verilator lint_on UNUSEDSIGNAL */
+
   // ---------------------------------------------------------------------------
   // FU_HBLSU: unit-stride load and store
   // ---------------------------------------------------------------------------
@@ -407,6 +417,23 @@ module sxrv_backend #(
       .st_commit_valid_i(st_commit_valid_i),
       .st_commit_idx_i(st_commit_idx_i),
       .st_commit_xid_i(st_commit_xid_i),
+      // Translation is built into the unit and switched off here: the next stage of the memory plan
+      // (reports/15 section 15.118) connects this lookup port to the shared L2 TLB and drives
+      // `xlat_en_i` from the effective privilege and `satp`, which is the wiring the CVA6 overlay
+      // already exports. Until then the unit presents physical addresses, exactly as it did before
+      // it could translate, and the port answers nothing.
+      .xlat_en_i    (1'b0),
+      .xlat_asid_i  (9'd0),
+      .xlk_valid_o  (hb_xlk_valid),
+      .xlk_ready_i  (1'b0),
+      .xlk_vaddr_o  (hb_xlk_vaddr),
+      .xlk_asid_o   (hb_xlk_asid),
+      .xlk_is_store_o(hb_xlk_is_store),
+      .xlk_rsp_valid_i(1'b0),
+      .xlk_rsp_ack_o(hb_xlk_ack),
+      .xlk_rsp_ppn_i(44'd0),
+      .xlk_rsp_size_i(2'd0),
+      .xlk_rsp_cause_i(4'd0),
       .req_valid_i  (unit_valid[int'(sxrv_pkg::FU_HBLSU)]),
       .req_ready_o  (hblsu_ready),
       .req_i        (unit_req[int'(sxrv_pkg::FU_HBLSU)]),

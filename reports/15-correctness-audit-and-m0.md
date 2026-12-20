@@ -9302,8 +9302,11 @@ the failure mode is written down here so the third copy of this mistake is the o
 `make check` is **1 320 checks / 0 errors** - 1 313 before, and the difference is three in the
 walker's bench, three in the cache's and one in the translator's.
 
-**Still open:** §5.5 fault metadata (`element_index`, `operation_id`, `epoch`) and `vstart`, §6 AXI
-backpressure tests, §7 fully associative TLB cost.
+**Still open:** §5.5 fault metadata (`operation_id`, `epoch`), §6 AXI backpressure tests, §7 fully
+associative TLB cost.
+
+> **Corrected by §15.117:** `vstart` and the element index are no longer open; the memory unit
+> produces both.
 
 ### 15.116 §5.5, first piece: the fault channel says *what* faulted
 
@@ -9355,3 +9358,151 @@ compiled and driven rather than left open.
 port for the cause (`sxrv_fault_cause_o`, patch 0004's territory) is the next mechanical step and
 is deliberately not in this commit: it changes the SoC build, and the cause reaches the boundary
 already.
+
+> **Corrected by §15.117:** `element_index`/`vstart` is no longer owed - the memory unit is the
+> source it was missing, and it now reports where a restart resumes. `operation_id`/`epoch` are still
+> owed, and the CVA6 overlay port for the cause is still the next mechanical step.
+
+### 15.117 The load/store unit translates, and a fault says which element to restart at
+
+The translation chain had three parts and no user. `sxrv_ptw` walks Sv39 (§15.110), `sxrv_l2tlb`
+checks and caches (§15.114, §15.115), `sxrv_xlate` decides which pages an operation touches
+(§15.113) - and nothing in the core instantiated any of them. The result was a memory unit that
+could not be given a virtual address and a fault channel that could not say where a restart should
+resume. This section connects the first and finishes the second.
+
+#### 15.117.1 One bit of state, and a fault decided at the burst rather than at the accept
+
+The unit asks `sxrv_xlate` for the mapping of its range when it accepts an operation and presents
+physical addresses from `paddr_o`, so neither datapath knows translation exists: the read and write
+adders compute the virtual address they always computed, and one multiplexer replaces the page
+number. The state that gates the datapaths is `xl_map_q`, "the translator's slots describe *this*
+operation", and the datapaths start when both it and the mask phase are done - whichever finishes
+last does the start, so an operation cannot be started twice.
+
+The decision this section had to get right is *when* an unmapped page is a fault. It is not at the
+accept. A unit-stride operation covers at most `LANES * LANE_BYTES` bytes, which is 2 KiB at the
+simulation geometry and less than a page, so it touches at most two pages - but touching is not
+accessing. A mask can clear every element in the second page, `vl` can end before it, and RVV says an
+element that is masked off or past `vl` must not raise the fault its address would raise. Refusing
+the operation at accept would therefore fault vectors that are perfectly legal, and the review's
+section 4.3 is the statement of that rule.
+
+So both pages are translated, a failure on the *far* page is only recorded, and the fault is taken
+at the one point where the unit knows an access is real: the cycle a burst is about to be offered.
+The check is one comparison per burst, `!xl_mapped` at the address the arbiter chose, and it is in
+the issue path rather than in a state. A mask that clears the far page produces no burst in it and
+therefore no fault, which is the case the bench now checks and the case a beat-granular fast path
+gets wrong by default.
+
+What the fault then reports is three things, and they are three because a restart needs all three:
+
+| field | source | why it is not derived elsewhere |
+| --- | --- | --- |
+| `cause` | the cache's own class, or 13/15 from the operation's direction if the answer was a plain "no mapping" | only the cache knows whether a leaf was missing (13/15) or unreadable (5/7) |
+| `tval` | the address the burst would have used, or the address the walk faulted on | it is the faulting virtual address, not the range's end |
+| `vstart` | the `(lane, beat)` of the refused burst, folded by the block-interleave arithmetic | a restart at element 0 would re-execute and, for a store, rewrite what already landed |
+
+`vstart` is the third field §5.5 asked for, and it is the one that had no source before this: with
+block interleaving lane `l` owns elements `[l*ELEMS, (l+1)*ELEMS)` at SEW 64 and
+`[l*2*ELEMS, ...)` at SEW 32, so the element index of a burst is
+`l*ELEMS + beat*EPB` or `l*2*ELEMS + beat*2*EPB`, and the unit computes exactly that. The bench
+checks it twice over: once against the value it expects, and once as the independent relation
+`vstart == (tval - base) / 8`, which holds because element `i` of a unit-stride vector lives at
+`base + 8i`.
+
+`operation_id` and `epoch` from §5.5 are still absent, and for the reason §15.116 gave: there is no
+per-operation identity to carry until the two-context work introduces one. `vstart` is now a
+`done_t` field beside `cause` and `tval`, carried by `sxrv_viq` per entry and published by
+`sxrv_sequencer` as `fault_vstart_o`.
+
+#### 15.117.2 Two defects the connection found, and one interface that was unusable
+
+**The lookup port could not be used by a cache.** `sxrv_xlate`'s lookup carried the address and the
+ASID. A real cache cannot answer from those: whether a write-less leaf is a permission failure
+depends on whether the access is a store, and so does the cause it reports - 13 for a load, 15 for a
+store. The port now carries `lk_is_store_o`, taken from the operation's own direction. This is not a
+bench convenience: the L2 cache's request port already has `req_is_store_i`, and there was nothing
+to connect to it. Finding it here, while making the bench's miss behaviour honest, is the argument
+for writing the model of an interface before writing the integration.
+
+**A fault cleared the operation but not the write FSM's state.** `st_unmapped` was
+`(w_state == W_AW) && xl_map_on && !xl_mapped`. Nothing clears `w_state` when an operation faults -
+it leaves `W_AW` on an `aw_fire` and on nothing else - so after one faulted store the unit kept
+asking the translator about a store that no longer existed, and faulted the *next* operation with a
+store's address. The symptom was a load that faulted at `0x4080` while its own base was `0x3F80`:
+a load does not compute `0x4080` at all. The guard is `st_active_q`, which is not redundant with the
+state because the state outlives the operation; the write FSM also gained a `!st_active_q` escape to
+`W_IDLE`, so a future path that clears an operation mid-address cannot wedge it either.
+
+A third, smaller one: the unit's own width mismatch reported a fault with `cause = 0`, which the
+sequencer turns into 13. A width that disagrees with `vtype` is an illegal instruction (2), and now
+says so.
+
+#### 15.117.3 The bench, and the fourth instance of the same mistake
+
+The bench gains a four-entry page table and a responder one cycle behind the request, so the unit's
+wait is reachable, and it gains 31 checks. The 295 that came before run with `xlat_en_i` low: with
+translation off the unit does not ask, does not substitute, and behaves exactly as it did, which is
+what keeps those checks statements about the same RTL rather than about a previous version. The bus
+checker was changed to keep its expectations in *virtual* space and map them through the same table,
+so every burst of every earlier test is now also a statement that the substitution is the identity
+when translation is off, and the right page when it is on.
+
+The new checks, by what they would catch:
+
+| check | what a failure would mean |
+| --- | --- |
+| a store through a mapping lands on the physical page, and the virtual page is still poison | the unit translated its addresses or did not |
+| a load through a mapping reads the physical page | the read path was not connected |
+| every AR/AW of a translated operation carries the physical address | the substitution reached one channel only |
+| an unmapped first page faults at accept, cause 15, tval = base, `vstart = 0`, zero traffic | a refused operation touched memory anyway |
+| a walk access fault keeps cause 7 (store) and 5 (load) | the cause was re-derived at the last hop |
+| a load reaching an unmapped second page faults at `0x4000` with `vstart = 16`, one page-clipped burst issued | the fast path crossed the page it had no mapping for |
+| a mask that clears the second page does not fault, one burst, two beats | the fault was decided from the range rather than from the access |
+| a 2 MiB leaf answers a spanning operation in **one** lookup, and its `[20:12]` bits come from the virtual address | the second lookup or the mask formula was wrong |
+| `vl = 0` with nothing mapped translates nothing and faults nothing | a zero-length operation asked a question it had no need for |
+
+#### 15.117.4 The fifth instance, and the check that catches it
+
+`xl_cause_q` got a reset in the main FSM's reset block as well as in the small process that owns it,
+and `make drivers` refused the tree: *"`xl_cause_q` is assigned with <= in 2 always_ff blocks"*. That
+is the same defect the review's section 3.1 found in the mask engine, in its cheapest possible form
+(both assignments wrote the same value, so nothing would have broken in simulation), which is
+exactly why the check is worth having: a register with two owners is invisible until the day the two
+owners disagree.
+
+The counter that makes "one lookup instead of two" checkable was itself the fourth instance of a
+mistake this report has recorded three times already (§15.110.1 two drivers, §15.115.2 a second
+driven register, §15.116.1 an implicit 1-bit net): `xlk_n` was assigned by the test *and* by a clock
+process, so the test's reset was silently overwritten and the check failed while the RTL was right.
+It is now reset by the accept and by nothing else. The pattern is stable enough to name: a *new*
+signal in this bench has no compile-time existence check, so it is declared, driven by one process
+only, and read at the width it was declared.
+
+Measured: `tb_sxrv_hblsu` 305 → **341 checks, 0 errors**, at memory latencies 4, 28 and 110 and at
+all three store-buffer depths the `make check` target builds (4, 2 and 8).
+
+`make check` passes end to end: exit 0, no `FAIL` line, every bench reporting 0 errors. The eighteen
+benches report **2 306 checks in total**, which is the sum of their own totals and counts the
+store-buffer unit three times because the target builds it at three depths.
+
+That number is not the one §15.115 quoted (**1 320**), and the difference is not a regression: the
+earlier figure was the sum of a *narrower* list, and I cannot reproduce its convention from this
+tree - the same arithmetic over the previous tree gives 2 198. From here the rule is the sum of every
+`checks=` line the targets print, stated with the definition, because a total whose convention lives
+only in a previous paragraph is a number that cannot be checked.
+
+#### 15.117.5 What this does not do
+
+The translator is instantiated in the HBLSU and **not yet connected to a cache**: `sxrv_backend`
+drives `xlat_en_i` low and leaves the lookup port tied off, with a comment naming the step. That
+step is the next one, and it is the one that makes `make soc-smode` *fail* - a translated vector
+access against a page table the kernel set up - which is the deliverable and not a regression. The
+HOLSU's translation queue is after it, and the two together are what make the memory path usable
+outside M-mode.
+
+The translator's placement is deliberate and worth recording: it lives *inside* the LSU because the
+range is the LSU's own, and the same choice is wrong for the cache. Two translators means two
+questions, which is fine because they are asked about different ranges; two caches would be two
+answers to the same question, which is not.

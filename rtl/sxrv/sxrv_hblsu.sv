@@ -159,6 +159,24 @@ module sxrv_hblsu #(
     input  logic        st_commit_valid_i,
     input  logic [sxrv_pkg::IDX_W-1:0] st_commit_idx_i,
     input  logic [sxrv_pkg::XID_W-1:0] st_commit_xid_i,
+    // ------------------------------------------------------------------ address translation
+    // The unit translates its own ranges and presents physical addresses; the lookup port is the
+    // caller's, because the TLB is shared with the other LSU and with the fetch path. With
+    // `xlat_en_i` low - M-mode, or `satp` in Bare - no lookup happens, no address is substituted and
+    // the unit behaves exactly as it did before translation existed, which is what keeps every
+    // earlier test a statement about the same RTL.
+    input  logic                 xlat_en_i,
+    input  logic [8:0]           xlat_asid_i,
+    output logic                 xlk_valid_o,
+    input  logic                 xlk_ready_i,
+    output logic [63:0]          xlk_vaddr_o,
+    output logic [8:0]           xlk_asid_o,
+    output logic                 xlk_is_store_o,
+    input  logic                 xlk_rsp_valid_i,
+    output logic                 xlk_rsp_ack_o,
+    input  logic [43:0]          xlk_rsp_ppn_i,
+    input  logic [1:0]           xlk_rsp_size_i,
+    input  logic [3:0]           xlk_rsp_cause_i,
     // dispatch from the sequencer: one operation at a time, ready when idle
     input  logic                 req_valid_i,
     output logic                 req_ready_o,
@@ -355,6 +373,97 @@ module sxrv_hblsu #(
   logic             op_is_st;
   assign op_is_ld = (req_i.op == sxrv_pkg::OP_VLD);
   assign op_is_st = (req_i.op == sxrv_pkg::OP_VST);
+
+  // ---------------------------------------------------------------------------
+  // Translation, and why the fault is not decided at accept
+  //
+  // The unit asks `sxrv_xlate` for the mapping of the range it is about to touch and presents
+  // physical addresses from `paddr_o`, so both bus channels carry translated addresses and neither
+  // datapath knows translation exists. The state that matters is one bit: `xl_map_q` says the
+  // mapping in the translator's slots describes *this* operation, and until it is set the datapaths
+  // do not start - which is the whole of the "wait for the mapping" logic.
+  //
+  // What a fault does **not** do is refuse the operation at accept. A unit-stride operation covers
+  // at most LANES*LANE_BYTES bytes, which is less than a page at this geometry, so it touches at
+  // most two pages - but *touching* is not the same as *accessing*: a mask can clear every element
+  // in the second page, `vl` can end before it, and RVV says a masked-off or past-`vl` element must
+  // not raise the fault its address would raise (reports/15 section 15.117, and the review's
+  // section 4.3 for the general rule). So the second page is translated too, and its failure is
+  // merely recorded: the operation proceeds and faults only if a burst is actually about to address
+  // the unmapped page. The check that enforces it is one comparison per burst, `!xl_mapped` at the
+  // address being offered, and it is in the issue path rather than in a state, so a masked-off page
+  // cannot fault no matter which of the two pages it is.
+  //
+  // A fault here is a *late* fault on a store: the beats of the earlier pages have already been
+  // written. That is allowed - RVV lets a store trap with some elements done, and `vstart` is
+  // exactly the escape hatch - which is why the fault reports where it happened and not merely that
+  // it happened.
+  // ---------------------------------------------------------------------------
+  logic             xlat_needed_q;  // this operation asked for a mapping
+  logic             xl_map_q;       // the slots describe this operation and may be used
+  logic             xl_busy;
+  logic             xl_done;
+  logic             xl_fault;
+  logic             xl_mapped;      // the address presented on xl_addr is mapped
+  logic [63:0]      xl_paddr;
+  logic [63:0]      xl_fault_vaddr;
+  logic [3:0]       xl_fault_cause;
+  logic [31:0]      xl_span_err;
+  logic [63:0]      xl_addr;
+  logic             xl_map_on;
+  logic [63:0]      ld_ar_vaddr;    // the address the read datapath wants
+  logic [63:0]      st_aw_vaddr;    // the address the write datapath wants
+  logic [3:0]       xl_cause_q;     // what an unmapped page means for this operation
+
+  // Before the mapping is ready the address presented to the translator is the operation's base:
+  // that is what decides whether the operation can start at all. After it, it is the address a
+  // datapath is about to use, which is what decides whether *that* burst may go out.
+  assign xl_addr  = xl_map_q ? (op_ld_q ? ld_ar_vaddr : st_aw_vaddr) : base_q;
+  assign xl_map_on = xlat_en_i && xl_map_q;
+
+  // The read datapath may offer this address: either translation is off, or the page it lands in
+  // was mapped. `ar_lock_q` is excluded because a locked payload was checked when it was offered.
+  logic ld_unmapped;
+  logic st_unmapped;
+  logic [15:0] ld_fault_elem;
+  logic [15:0] st_fault_elem;
+
+  // Which element a fault belongs to: the first element of the burst that could not be issued.
+  // Block interleaving puts lane l's elements at l*ELEMS + [0, ELEMS) when a granule is an element,
+  // and at l*2*ELEMS + [0, 2*ELEMS) when two elements share one (SEW 32). A restart from the start
+  // of the offending burst re-does nothing the operation had not already finished, because the
+  // bursts before it are the ones that have completed.
+  function automatic logic [15:0] burst_elem(input logic [LANE_W-1:0] lane, input int unsigned beat,
+                                             input logic sew32);
+    automatic int unsigned base_first = sew32 ? 2*ELEMS : ELEMS;
+    automatic int unsigned per_beat  = sew32 ? 2*EPB   : EPB;
+    return 16'(int'(lane) * base_first + beat * per_beat);
+  endfunction
+
+  // An accepted operation has to ask for a mapping: it moves elements, translation is on, and
+  // `vl` is not zero. Everything else - `vl = 0`, a width mismatch, an operation this unit does not
+  // perform - moves nothing, so it has nothing to translate and must not fault on a page it will
+  // never touch.
+  logic xlat_go;
+  assign xlat_go = xlat_en_i && (op_is_ld || op_is_st) && (req_i.vl != 64'd0);
+
+  // The mapping is not in yet. The two datapaths are gated on this being low, and the mask phase
+  // hands over to them only once it is.
+  logic xlat_wait;
+  assign xlat_wait = xlat_needed_q && !xl_map_q;
+
+  // The translator answered: either the operation's first page is reachable and the datapaths may
+  // start, or nothing is reachable and the operation faults where it would have started.
+  // Gated on `busy_q` because a flush abandons the lookup and the translator can still answer for
+  // it on the way out: without the gate the answer would start a datapath for an operation that no
+  // longer exists.
+  logic xl_ok_now;
+  logic xl_fail_now;
+  assign xl_ok_now   = busy_q && xl_done && xl_mapped;
+  assign xl_fail_now = busy_q && xl_done && !xl_mapped;
+
+  logic xl_start;
+  assign xl_start = accept && xlat_go;
 
   // ---------------------------------------------------------------------------
   // AXI handshakes, used by both datapaths and by the simulation checks
@@ -574,17 +683,26 @@ module sxrv_hblsu #(
   assign ld_ar_gnt_one = LANES'(1) << ld_ar_eff;
 
   assign axi_arid_o    = AXI_ID_W'(ld_ar_eff);
-  assign axi_araddr_o  = ar_lock_q
-                         ? ar_h_addr_q
-                         : 32'(base_q + (64'(ld_ar_gnt) * 64'(LANE_BYTES)) +
-                               (64'(run_b0[ld_ar_gnt]) * 64'(EPB) * 64'(GRAN_BYTES)));
+  // The virtual address the arbiter chose, and then the physical one the bus carries. Two
+  // statements rather than one nested expression, because the second is a *substitution*: the beat
+  // offsets are computed in virtual space - that is what the caller's base names - and the page
+  // number is replaced, which is the only part of an address a translation changes.
+  assign ld_ar_vaddr   = base_q + (64'(ld_ar_gnt) * 64'(LANE_BYTES)) +
+                         (64'(run_b0[ld_ar_gnt]) * 64'(EPB) * 64'(GRAN_BYTES));
+  assign axi_araddr_o  = ar_lock_q ? ar_h_addr_q
+                                   : 32'(xl_map_on ? xl_paddr : ld_ar_vaddr);
   assign axi_arlen_o   = ar_lock_q ? ar_h_len_q : 8'(run_nb[ld_ar_gnt] - CNT_W'(1));
   assign axi_arsize_o  = 3'(SIZE_LOG);
   assign axi_arburst_o = 2'b01;                                     // INCR
+  // A burst whose page was not mapped does not go out: it faults the operation instead, and the
+  // element it would have started at becomes the restart point. `!ar_lock_q` because a locked
+  // payload was checked when it was offered.
+  assign ld_unmapped   = ld_active_q && xl_map_on && ld_ar_any && !ar_lock_q && !xl_mapped;
+  assign ld_fault_elem = burst_elem(ld_ar_gnt, int'(run_b0[ld_ar_gnt]), sew32_q);
   // Read credit guard: the outstanding counter is what makes OUTSTANDING a real limit rather than a
   // comment, so raising the parameter later does not need a new arbiter. A locked address is past the
   // gate already - it was offered when the credit was available.
-  assign axi_arvalid_o = ld_active_q &&
+  assign axi_arvalid_o = ld_active_q && !ld_unmapped &&
                          (ar_lock_q || (!ar_stop && ld_ar_any && (rd_out < OUT_W'(OUTSTANDING))));
 
   assign ar_fire = axi_arvalid_o && axi_arready_i;
@@ -1039,14 +1157,24 @@ module sxrv_hblsu #(
   end
 
   assign axi_awid_o    = AXI_ID_W'(w_lane);
-  assign axi_awaddr_o  = 32'(base_q + (64'(w_lane) * 64'(LANE_BYTES))
-                             + 64'(st_aw_beats[w_lane]) * 64'(BUS_BYTES));
+  assign st_aw_vaddr   = base_q + (64'(w_lane) * 64'(LANE_BYTES))
+                         + 64'(st_aw_beats[w_lane]) * 64'(BUS_BYTES);
+  assign axi_awaddr_o  = 32'(xl_map_on ? xl_paddr : st_aw_vaddr);
   assign axi_awlen_o   = 8'(w_chunk_c - CNT_W'(1));
   assign axi_awsize_o  = 3'(SIZE_LOG);
   assign axi_awburst_o = 2'b01;                                     // INCR
+  // The same rule as the read side, and for the same reason: a page that was not mapped is not
+  // written, it faults. A store that reaches this point having written earlier pages has written
+  // them - that is what `vstart` is for.
+  // `st_active_q` is not redundant with the state: a fault clears the operation but not the write
+  // FSM's state, so a unit that tested the state alone would keep asking the translator about a
+  // store that no longer exists and fault the *next* load with a store's address. That is exactly
+  // how this line was found - by a load that faulted at an address it never computed.
+  assign st_unmapped   = st_active_q && (w_state == W_AW) && xl_map_on && !xl_mapped;
+  assign st_fault_elem = burst_elem(w_lane, int'(st_aw_beats[w_lane]), sew32_q);
   // The grant is locked in w_lane for the whole burst, so the AW of the next lane
   // cannot appear until this lane's WLAST: W beats of one burst never interleave.
-  assign axi_awvalid_o = (w_state == W_AW);
+  assign axi_awvalid_o = (w_state == W_AW) && !st_unmapped;
 
   // W channel: one lane's burst at a time, so WLAST and the B it announces belong to
   // exactly one address.
@@ -1195,12 +1323,17 @@ module sxrv_hblsu #(
       acc_q        <= '0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
+      xlat_needed_q <= 1'b0;
+      xl_map_q      <= 1'b0;
+      // `xl_cause_q` is not reset here: it has its own clock process, and a register with two
+      // drivers is the defect `make drivers` exists to refuse (reports/15 section 15.117.5).
     end else begin
       // One pulse, one transaction: the pulse is the only completion this unit emits.
       done_valid_o   <= 1'b0;
       done_o.data    <= '0;
       done_o.fault   <= 1'b0;
       done_o.tval    <= '0;
+      done_o.vstart  <= '0;
       if (accept && !width_ok) begin
         // Two reasons to refuse an operation at accept. The instruction says how wide its elements
         // are and vtype says what SEW is; RVV requires them to agree, and a unit that ignored the
@@ -1213,6 +1346,9 @@ module sxrv_hblsu #(
         done_o.idx   <= req_i.idx;
         done_o.xid   <= req_i.xid;
         done_o.fault <= 1'b1;
+        // Illegal instruction, not a page fault: the sequencer turns a fault with cause 0 into 13,
+        // which would describe a mismatched element width as a missing page.
+        done_o.cause <= 4'd2;
         done_o.tval  <= {32'h0, req_i.instr};
         // Nothing follows this operation into the datapath: it completes in this cycle.
       end else if (accept && flush_i) begin
@@ -1283,9 +1419,14 @@ module sxrv_hblsu #(
         masked_q    <= req_i.uses_mask;
         mask_reg_q  <= REG_W'(req_i.pr_mask);
         op_ld_q     <= op_is_ld;
+        // The mapping is asked for here and the datapaths wait for it. `xlat_go` is the same test
+        // the translator's start pulse uses, evaluated from the request in this cycle, so the two
+        // cannot disagree about whether this operation needs a mapping.
+        xlat_needed_q <= xlat_go;
+        xl_map_q      <= 1'b0;
         mk_active_q <= req_i.uses_mask && (op_is_ld || op_is_st);
-        ld_active_q <= op_is_ld && !req_i.uses_mask;
-        st_active_q <= op_is_st && !req_i.uses_mask;
+        ld_active_q <= op_is_ld && !req_i.uses_mask && !xlat_go;
+        st_active_q <= op_is_st && !req_i.uses_mask && !xlat_go;
         if (flush_i || !(op_is_ld || op_is_st)) begin
           // Nothing starts. Two cases, and the same answer for both: an operation that is not a
           // unit-stride move would never start here at all, and an operation accepted in the very
@@ -1305,6 +1446,62 @@ module sxrv_hblsu #(
           done_o.idx   <= req_i.idx;
           done_o.xid   <= req_i.xid;
         end
+      end else if (xl_fail_now) begin
+        // The translator answered and the operation cannot start: its own first page is not
+        // reachable. The mask phase, if it is running, has not moved anything yet, so the operation
+        // is refused the way the width check refuses one - in the cycle the unit learns it cannot
+        // proceed, with a completion the queue turns into a trap.
+        busy_q       <= 1'b0;
+        ld_active_q  <= 1'b0;
+        st_active_q  <= 1'b0;
+        mk_active_q  <= 1'b0;
+        xl_map_q     <= 1'b0;
+        xlat_needed_q <= 1'b0;
+        done_valid_o <= 1'b1;
+        done_o.idx   <= idx_q;
+        done_o.xid   <= xid_q;
+        done_o.fault <= 1'b1;
+        done_o.cause <= xl_fault ? xl_fault_cause : xl_cause_q;
+        done_o.tval  <= xl_fault ? xl_fault_vaddr : base_q;
+        done_o.vstart <= '0;
+      end else if (ld_unmapped || st_unmapped) begin
+        // A burst would have addressed a page the operation never obtained. Everything before this
+        // burst has been transferred - for a store, written - and `vstart` says where to resume.
+        busy_q       <= 1'b0;
+        ld_active_q  <= 1'b0;
+        st_active_q  <= 1'b0;
+        mk_active_q  <= 1'b0;
+        xl_map_q     <= 1'b0;
+        xlat_needed_q <= 1'b0;
+        done_valid_o <= 1'b1;
+        done_o.idx   <= idx_q;
+        done_o.xid   <= xid_q;
+        done_o.fault <= 1'b1;
+        done_o.cause <= xl_cause_q;
+        done_o.tval  <= op_ld_q ? ld_ar_vaddr : st_aw_vaddr;
+        done_o.vstart <= op_ld_q ? ld_fault_elem : st_fault_elem;
+      end else if (xl_ok_now) begin
+        // The mapping is in and at least its first page is reachable. The datapaths start here
+        // unless the mask phase is still running, in which case its completion starts them.
+        xl_map_q    <= 1'b1;
+        mk_active_q <= mk_active_q && !mk_done;
+        ld_active_q <= op_ld_q && (!mk_active_q || mk_done);
+        st_active_q <= !op_ld_q && (!mk_active_q || mk_done);
+      end else if (flush_i && busy_q && xlat_wait) begin
+        // A kill while the mapping is still on its way. Nothing has been announced and no byte has
+        // moved, so the operation is dropped rather than quiesced - and it *must* be dropped: the
+        // translator abandons its lookup on the same flush, so no answer will ever arrive, and the
+        // quiesce path (`ld_kill_done`) is keyed on a datapath that never started. Without this
+        // branch the unit stayed busy for ever, which is the one failure a kill must never cause.
+        xlat_needed_q <= 1'b0;
+        xl_map_q      <= 1'b0;
+        busy_q        <= 1'b0;
+        ld_active_q   <= 1'b0;
+        st_active_q   <= 1'b0;
+        mk_active_q   <= 1'b0;
+        done_valid_o  <= 1'b1;
+        done_o.idx    <= idx_q;
+        done_o.xid    <= xid_q;
       end else if (mk_active_q && flush_i) begin
         // Killed during the mask phase: nothing has been transferred and no address has been
         // announced, so the operation can simply be dropped rather than quiesced.
@@ -1328,10 +1525,12 @@ module sxrv_hblsu #(
         done_o.idx   <= idx_q;
         done_o.xid   <= xid_q;
       end else if (mk_done) begin
-        // The mask is in: the transfer this unit was accepted for starts now.
+        // The mask is in: the transfer this unit was accepted for starts now - unless the mapping is
+        // still on its way, in which case the translator's answer starts it instead. Two engines and
+        // one hand-off, so the operation cannot start twice: whichever finishes last does the start.
         mk_active_q <= 1'b0;
-        ld_active_q <= op_ld_q;
-        st_active_q <= !op_ld_q;
+        ld_active_q <= op_ld_q && !xlat_wait;
+        st_active_q <= !op_ld_q && !xlat_wait;
       end else if (ld_kill_done) begin
         // The last accepted burst has closed: the operation retires without having written a
         // granule. The queue drops this completion by its incarnation tag.
@@ -1349,6 +1548,20 @@ module sxrv_hblsu #(
         done_o.xid   <= xid_q;
       end
     end
+  end
+
+  // ---------------------------------------------------------------------------
+  // What an unmapped page means for this operation
+  //
+  // Decided once, when the translation answers: if the walk or the bus failed, the cache said which
+  // way (5/7 page-walk access fault, 13/15 page fault) and that survives; if the answer was a plain
+  // "no mapping", the operation's own direction decides, because that is the distinction the ISA
+  // draws - a load page fault is 13 and a store page fault is 15.
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)                xl_cause_q <= 4'd0;
+    else if (accept)            xl_cause_q <= op_is_st ? 4'(15) : 4'(13);
+    else if (xl_done && xl_fault) xl_cause_q <= xl_fault_cause;
   end
 
   // ---------------------------------------------------------------------------
@@ -1589,7 +1802,12 @@ module sxrv_hblsu #(
           end
         end
         W_AW: begin
-          if (aw_fire) begin
+          // A fault or a drop can clear the operation while its address is still pending here.
+          // Nothing has been announced, so the write FSM returns to idle rather than waiting for a
+          // handshake that belongs to an operation nobody owns any more.
+          if (!st_active_q) begin
+            w_state <= W_IDLE;
+          end else if (aw_fire) begin
             w_chunk_q           <= w_chunk_c;
             st_aw_beats[w_lane] <= st_aw_beats[w_lane] + w_chunk_c;
             st_b_pend[w_lane]   <= st_b_pend[w_lane] + CNT_W'(1);
@@ -1628,6 +1846,63 @@ module sxrv_hblsu #(
       if (b_fire) st_b_pend[b_lane] <= st_b_pend[b_lane] - CNT_W'(1);
     end
   end
+
+  // ---------------------------------------------------------------------------
+  // The translator
+  //
+  // Instantiated here rather than shared at the core because the range it is asked about is this
+  // unit's own range: the two LSUs translate independently and a translation in flight for one must
+  // not be overwritten by the other. The lookup port leaves the unit so the *cache* can be shared,
+  // which is the part that must be shared - two copies of a TLB would be two answers to one
+  // question.
+  //
+  // The last address of the range is what `vl` says, not the lane geometry: a vector that ends in
+  // the first page must not fault on the second. `has_access_i` carries `vl != 0` separately
+  // because a zero-length operation translates nothing at all.
+  // ---------------------------------------------------------------------------
+  logic [63:0] xl_last;
+  always_comb begin
+    // `vl` elements of G_BE bytes each, less the last byte. Cast to 64 bits first: the product is
+    // wider than 32 bits at the largest geometry, and a 32-bit product would wrap a long vector's
+    // range onto its own base.
+    xl_last = req_i.rs1 + (req_i.vl * 64'(G_BE)) - 64'(1);
+    if (req_i.vl == 64'd0) xl_last = req_i.rs1;
+  end
+
+  sxrv_xlate #(
+      .PPN_W     (44),
+      .ASID_W    (9),
+      .PAGE_BYTES (PAGE_BYTES)
+  ) i_xlate (
+      .clk_i           (clk_i),
+      .rst_ni          (rst_ni),
+      .flush_i         (flush_i),
+      .start_i         (xl_start),
+      .base_i          (req_i.rs1),
+      .last_i          (xl_last),
+      .has_access_i    (req_i.vl != 64'd0),
+      .is_store_i      (op_is_st),
+      .asid_i          (xlat_asid_i),
+      .busy_o          (xl_busy),
+      .done_o          (xl_done),
+      .fault_o         (xl_fault),
+      .fault_vaddr_o   (xl_fault_vaddr),
+      .fault_cause_o   (xl_fault_cause),
+      .addr_i          (xl_addr),
+      .paddr_o         (xl_paddr),
+      .mapped_o        (xl_mapped),
+      .span_err_o      (xl_span_err),
+      .lk_valid_o      (xlk_valid_o),
+      .lk_ready_i      (xlk_ready_i),
+      .lk_vaddr_o      (xlk_vaddr_o),
+      .lk_asid_o       (xlk_asid_o),
+      .lk_is_store_o   (xlk_is_store_o),
+      .rsp_valid_i     (xlk_rsp_valid_i),
+      .rsp_ack_o       (xlk_rsp_ack_o),
+      .rsp_ppn_i       (xlk_rsp_ppn_i),
+      .rsp_size_i      (xlk_rsp_size_i),
+      .rsp_cause_i     (xlk_rsp_cause_i)
+  );
 
   // ---------------------------------------------------------------------------
   // Simulation-only contract checks
@@ -1789,12 +2064,20 @@ module sxrv_hblsu #(
       if (axi_bresp_i !== 2'b00) $fatal(1, "sxrv_hblsu: write error response");
     end
     if (ar_fire) begin
+      automatic logic [63:0] ar_v;
+      ar_v = base_q + 64'(ld_ar_eff) * 64'(LANE_BYTES) +
+             64'(run_b0[ld_ar_eff]) * 64'(EPB) * 64'(GRAN_BYTES);
       if ((axi_arsize_o !== 3'(SIZE_LOG)) || (axi_arburst_o !== 2'b01) ||
           (axi_arlen_o !== 8'(run_nb[ld_ar_eff] - CNT_W'(1))))
         $fatal(1, "sxrv_hblsu: AR payload is not the announced run's shape");
-      if (64'(axi_araddr_o) != (base_q + 64'(ld_ar_eff) * 64'(LANE_BYTES) +
-                               64'(run_b0[ld_ar_eff]) * 64'(EPB) * 64'(GRAN_BYTES)))
+      if (xl_map_on) begin
+        // A translation replaces the page number and nothing else: an address that moved inside its
+        // page would be reading memory the datapath never computed.
+        if (axi_araddr_o[11:0] !== ar_v[11:0])
+          $fatal(1, "sxrv_hblsu: a translated AR address moved inside its page");
+      end else if (64'(axi_araddr_o) != ar_v) begin
         $fatal(1, "sxrv_hblsu: AR address is not the announced run's address");
+      end
       // The property the masked load exists for: every beat a burst touches holds at least one
       // granule the mask selects, so an element v0 clears is never the reason for an access. A mask
       // that selects nothing anywhere reaches here with no run at all, and then no AR is issued.
@@ -1808,11 +2091,15 @@ module sxrv_hblsu #(
         $fatal(1, "sxrv_hblsu: masked AR for a lane with nothing selected");
     end
     if (aw_fire) begin
+      automatic logic [63:0] aw_v;
+      aw_v = base_q + 64'(w_lane) * 64'(LANE_BYTES)
+             + 64'(st_aw_beats[w_lane]) * 64'(BUS_BYTES);
       if ((axi_awsize_o !== 3'(SIZE_LOG)) || (axi_awburst_o !== 2'b01) ||
           (axi_awlen_o !== 8'(w_chunk_c - CNT_W'(1))))
         $fatal(1, "sxrv_hblsu: AW payload is not the chunk's shape");
-      if (64'(axi_awaddr_o) != (base_q + 64'(w_lane) * 64'(LANE_BYTES)
-                                + 64'(st_aw_beats[w_lane]) * 64'(BUS_BYTES)))
+      if (xl_map_on && (axi_awaddr_o[11:0] !== aw_v[11:0]))
+        $fatal(1, "sxrv_hblsu: a translated AW address moved inside its page");
+      if (!xl_map_on && (64'(axi_awaddr_o) != aw_v))
         $fatal(1, "sxrv_hblsu: AW address is not the chunk's start");
       if (op_beats[w_lane] == '0)
         $fatal(1, "sxrv_hblsu: AW issued for a lane with no elements");
