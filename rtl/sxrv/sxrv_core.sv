@@ -111,6 +111,44 @@ module sxrv_core #(
     input  logic [1:0]                  axi_bresp_i,
     input  logic                        axi_bvalid_i,
     output logic                        axi_bready_o,
+    // ------------------------------------------------------------- AXI4 master 2: the DMA
+    // The copy engine's own port, for the reason in `sxrv_backend`: a copy outlives the instruction
+    // that launched it, so its traffic cannot be a share of a channel whose owner is "the busy
+    // unit". A core that does not have a DMA client can leave these inputs tied off; the outputs
+    // are then idle at zero.
+    output logic [AXI_ID_W-1:0]         dma_arid_o,
+    output logic [31:0]                 dma_araddr_o,
+    output logic [7:0]                  dma_arlen_o,
+    output logic [2:0]                  dma_arsize_o,
+    output logic [1:0]                  dma_arburst_o,
+    output logic                        dma_arvalid_o,
+    input  logic                        dma_arready_i,
+    input  logic [AXI_ID_W-1:0]         dma_rid_i,
+    input  logic [AXI_DATA_W-1:0]       dma_rdata_i,
+    input  logic [1:0]                  dma_rresp_i,
+    input  logic                        dma_rlast_i,
+    input  logic                        dma_rvalid_i,
+    output logic                        dma_rready_o,
+    output logic [AXI_ID_W-1:0]         dma_awid_o,
+    output logic [31:0]                 dma_awaddr_o,
+    output logic [7:0]                  dma_awlen_o,
+    output logic [2:0]                  dma_awsize_o,
+    output logic [1:0]                  dma_awburst_o,
+    output logic                        dma_awvalid_o,
+    input  logic                        dma_awready_i,
+    output logic [AXI_DATA_W-1:0]       dma_wdata_o,
+    output logic [AXI_DATA_W/8-1:0]     dma_wstrb_o,
+    output logic                        dma_wlast_o,
+    output logic                        dma_wvalid_o,
+    input  logic                        dma_wready_i,
+    input  logic [AXI_ID_W-1:0]         dma_bid_i,
+    input  logic [1:0]                  dma_bresp_i,
+    input  logic                        dma_bvalid_i,
+    output logic                        dma_bready_o,
+    // The completion bitmap, exported so that a system with several DMA instances or a debug
+    // interface can observe it. `dma.wait` reads it inside the queue.
+    output logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_o,
+    output logic [sxrv_pkg::DMA_TAGS-1:0] dma_fault_o,
     // ------------------------------------------------------------- status
     output logic                        busy_o,
     // Rounding mode for FP vector operations: the scalar `frm` CSR, supplied as a side band by
@@ -161,6 +199,11 @@ module sxrv_core #(
 
   // Store commit, routed to both memory units. Only one of them can be busy at a time, so both see the
   // same grant and each latches it only if it names the operation it holds.
+  // The DMA's completion bitmap and its retirement: the unit sets a bit, the queue's `dma.wait`
+  // consumes it. Both are levels, so an instruction that waits long after the copy still sees it.
+  logic [sxrv_pkg::DMA_TAGS-1:0]            dma_done, dma_fault, dma_kind, dma_ack;
+  assign dma_done_o  = dma_done;
+  assign dma_fault_o = dma_fault;
   logic                                     st_commit_valid;
   logic [sxrv_pkg::IDX_W-1:0]               st_commit_idx;
   logic [sxrv_pkg::XID_W-1:0]               st_commit_xid;
@@ -216,7 +259,10 @@ module sxrv_core #(
       .disp_fire_o    (disp_fire),
       .done_valid_i   (done_valid),
       .done_i         (done),
-      .dma_done_i     ('0),
+      .dma_done_i     (dma_done),
+      .dma_fault_i    (dma_fault),
+      .dma_kind_i     (dma_kind),
+      .dma_ack_o      (dma_ack),
       .busy_o         (busy_o),
       .fflags_o       (fflags_o),
       .fflags_clear_i (fflags_clear_i),
@@ -289,6 +335,39 @@ module sxrv_core #(
       .axi_bresp_i       (axi_bresp_i),
       .axi_bvalid_i      (axi_bvalid_i),
       .axi_bready_o      (axi_bready_o),
+      .dma_arid_o        (dma_arid_o),
+      .dma_araddr_o      (dma_araddr_o),
+      .dma_arlen_o       (dma_arlen_o),
+      .dma_arsize_o      (dma_arsize_o),
+      .dma_arburst_o     (dma_arburst_o),
+      .dma_arvalid_o     (dma_arvalid_o),
+      .dma_arready_i     (dma_arready_i),
+      .dma_rid_i         (dma_rid_i),
+      .dma_rdata_i       (dma_rdata_i),
+      .dma_rresp_i       (dma_rresp_i),
+      .dma_rlast_i       (dma_rlast_i),
+      .dma_rvalid_i      (dma_rvalid_i),
+      .dma_rready_o      (dma_rready_o),
+      .dma_awid_o        (dma_awid_o),
+      .dma_awaddr_o      (dma_awaddr_o),
+      .dma_awlen_o       (dma_awlen_o),
+      .dma_awsize_o      (dma_awsize_o),
+      .dma_awburst_o     (dma_awburst_o),
+      .dma_awvalid_o     (dma_awvalid_o),
+      .dma_awready_i     (dma_awready_i),
+      .dma_wdata_o       (dma_wdata_o),
+      .dma_wstrb_o       (dma_wstrb_o),
+      .dma_wlast_o       (dma_wlast_o),
+      .dma_wvalid_o      (dma_wvalid_o),
+      .dma_wready_i      (dma_wready_i),
+      .dma_bid_i         (dma_bid_i),
+      .dma_bresp_i       (dma_bresp_i),
+      .dma_bvalid_i      (dma_bvalid_i),
+      .dma_bready_o      (dma_bready_o),
+      .dma_done_o        (dma_done),
+      .dma_fault_o       (dma_fault),
+      .dma_kind_o        (dma_kind),
+      .dma_ack_i         (dma_ack),
       .frm_i             (frm_i),
       .perf_elem_o       (perf_elem_o),
       .perf_compute_o    (perf_compute_o),

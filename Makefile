@@ -58,6 +58,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
         rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
+        rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_axi.sv \
         rtl/sxrv/sxrv_backend.sv rtl/sxrv/sxrv_core.sv
 
 # The cvfpu sources of the pinned CVA6 dependency supply the correctly rounded FP64/FP32

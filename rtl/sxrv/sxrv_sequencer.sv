@@ -89,6 +89,9 @@ module sxrv_sequencer #(
     input  logic [NUM_FU-1:0]           done_valid_i,
     input  sxrv_pkg::done_t             done_i [NUM_FU],
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_i,
+    input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_fault_i,
+    input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_kind_i,
+    output logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_o,
     // ---------------------------------------------------------------- status
     // FP exception flags accumulated since the last clear, {NV, DZ, OF, UF, NX}, sticky. RVV
     // keeps these in the scalar `fflags` CSR, which the integrated machine owns: the vector side
@@ -466,6 +469,9 @@ module sxrv_sequencer #(
       .done_valid_i   (done_valid_i),
       .done_i         (done_i),
       .dma_done_i     (dma_done_i),
+      .dma_fault_i    (dma_fault_i),
+      .dma_kind_i     (dma_kind_i),
+      .dma_ack_o      (dma_ack_o),
       .retire_valid_o (retire_valid),
       .retire_ack_i   (retire_ack),
       .retire_entry_o (retire_entry),

@@ -85,6 +85,7 @@ module sxrv_dma_axi #(
     // ------------------------------------------------------------------ completion
     output logic [NTAGS-1:0]        dma_done_o,
     output logic [NTAGS-1:0]        dma_fault_o,
+    output logic [NTAGS-1:0]        dma_kind_o,
     input  logic [NTAGS-1:0]        dma_ack_i,
     // ------------------------------------------------------------------ AXI4 master, read address
     output logic [AXI_ID_W-1:0]     axi_arid_o,
@@ -177,6 +178,7 @@ module sxrv_dma_axi #(
       .mem_err_i      (d_mem_err),
       .dma_done_o     (dma_done_o),
       .dma_fault_o    (dma_fault_o),
+      .dma_kind_o     (dma_kind_o),
       .dma_ack_i      (dma_ack_i),
       .perf_bytes_o   (perf_bytes_o),
       .perf_ops_o     (perf_ops_o)
@@ -454,9 +456,9 @@ module sxrv_dma_axi #(
       if (axi_awvalid_o && (axi_awaddr_o[SH-1:0] != '0))
         $error("sxrv_dma_axi: unaligned AW address %h", axi_awaddr_o);
       // A burst must not cross a 4 KiB page: its first and last beat have to be in the same one.
-      if (axi_arvalid_o && (((axi_araddr_o & 64'hFFF) + 64'(axi_arlen_o) * 64'(BYTES)) >= 64'h1000))
+      if (axi_arvalid_o && (((64'(axi_araddr_o) & 64'hFFF) + 64'(axi_arlen_o) * 64'(BYTES)) >= 64'h1000))
         $error("sxrv_dma_axi: AR burst crosses a 4 KiB page at %h len %0d", axi_araddr_o, axi_arlen_o);
-      if (axi_awvalid_o && (((axi_awaddr_o & 64'hFFF) + 64'(axi_awlen_o) * 64'(BYTES)) >= 64'h1000))
+      if (axi_awvalid_o && (((64'(axi_awaddr_o) & 64'hFFF) + 64'(axi_awlen_o) * 64'(BYTES)) >= 64'h1000))
         $error("sxrv_dma_axi: AW burst crosses a 4 KiB page at %h len %0d", axi_awaddr_o, axi_awlen_o);
     end
   end

@@ -1121,7 +1121,83 @@ still looked like a copy. Both are now checked row by row against a 64 KiB model
   is left is the sequencer side: `dma_done_i`/`dma_fault_i` into `sxrv_viq`/`sxrv_sequencer`, a
   `dma.wait` that can trap, and `FU_DMA` answered by `sxrv_dma_axi` instead of a null.
 
-## 16.11 Sources
+## 16.11 The wait: `dma.2d`, `dma.wait` and the bitmap between them
+
+§16.10.5 ended with the one item that was not a module: nothing was wired to an instruction, so a
+copy engine that had been measured from a bench could not be reached from a program. This is that
+wiring, and it turned out to be mostly a design statement rather than plumbing.
+
+### 16.11.1 Two instructions, and why the split is the whole idea
+
+`dma.2d rs1` takes a descriptor address as an *operand* - it is not a field of the instruction - and
+then it is over: the instruction completes the cycle the engine accepts the descriptor. The copy
+runs for however long it runs, on a bus of its own, while the core keeps issuing. `dma.wait tag`
+is what orders anything: it enters the queue like any other instruction and does not retire until
+the completion bitmap has the bit.
+
+That is a launch/complete split, and its cost is exactly the tag namespace the ISA already had:
+three bits in the `rs1` field, eight levels, cleared by the wait that consumes them. The
+alternative - a blocking copy instruction - would hold a dispatch slot for the whole transfer and
+make the engine's own concurrency pointless.
+
+### 16.11.2 The wait does not dispatch, and the old gate was wrong
+
+The VIQ already had the bit test, as a *candidate* filter: an entry stayed ineligible until
+`dma_done_i[tag]` was set and then dispatched to a unit. There is no unit. `OP_DMA_WAIT` decodes
+with `fu = FU_NONE`, so the only reason the defect was invisible is that `sxrv_core` tied
+`dma_done_i` to zero and the instruction could never get that far. A `dma.wait` is now the third
+instruction the queue completes at its own head, next to `fence.v` and `vsetvl`, for the same
+reason: it has nothing to dispatch to.
+
+The trap point had to move with it. A faulted transfer reports at the wait, so the *wait* is where
+the fault is latched - into the entry, on the cycle it completes, because by retirement the bitmap
+may already have moved to a different transfer. Two causes, because they are not the same bug in
+software:
+
+| what failed | cause | what software should do |
+| --- | --- | --- |
+| the descriptor could not be honoured (no rows, no columns, an element past 32 B, a reserved field, an address inside a beat) | 2, illegal instruction | fix the descriptor; **nothing was read and nothing was written** |
+| a beat of a started transfer was refused by the bus | 7, store/AMO access fault | the destination may hold a partial copy |
+
+`tval` carries the **tag**, which is the only identifying information a wait holds - it has no
+address of its own, and the alternative is to invent one. The fault's *kind* is a per-tag bit the
+engine already knows: it raises a fault from two places, and only the drain is a bus error.
+
+### 16.11.3 A second AXI master, not a third user of the first
+
+The backend's single master is a mux whose owner is "whichever unit is busy", and that is sound
+because every other unit is dispatched and answers within its own operation. A copy is not
+dispatched for its beats and outlives its instruction, so a mux that switched owner mid-burst would
+corrupt both streams - and holding dispatch while a copy is in flight would deadlock the very wait
+that ends it. So `sxrv_dma_axi` gets its own port, `sxrv_backend` and `sxrv_core` export it, and the
+width is the core's `AXI_DATA_W` rather than the 512-bit operand feed (§16.8.7): the fabric sees two
+masters of the same width, and the operand path's 2048 bits never enter the SoC.
+
+The completion bitmap crosses the same boundary in the other direction: the unit sets a bit, the
+queue's wait consumes it, and the acknowledge returns to the unit. The core exports `dma_done_o`
+and `dma_fault_o` for observation; `dma_kind` and the acknowledge stay inside, because the only
+consumer of either is the queue.
+
+### 16.11.4 What it establishes
+
+`tb_sxrv_core` T11, with the engine's own memory next to the vector unit's:
+
+* a four-row 128-byte panel pack launched by `dma.2d` and ordered by `dma.wait` - the destination
+  compared row by row against the strided source, so a row at the wrong offset fails;
+* the wait really waited: every cycle the completion bit was clear while the queue was non-empty is
+  counted, and the count is required to be non-zero;
+* the wait consumed the bit, so a tag can be reused - checked by reusing tag 2 for the fault case;
+* a refused descriptor traps at the wait with cause 2 and `tval` = the tag, and the wait still
+  consumes the fault bit.
+
+What this does not yet claim, and the order the review puts it in: the wait is the only ordering
+primitive, so software that issues two copies and waits for the second has no way to say so; the
+tag namespace is the bitmap rather than a context, so eight tags are eight completions and one
+descriptor at a time; and the panel store behind the matrix unit is still written by
+`op_wr_en_i` rather than by a DMA with ownership, which is the next piece and the one that makes
+the copy engine feed something.
+
+## 16.12 Sources
 
 | what | where | how read |
 | --- | --- | --- |

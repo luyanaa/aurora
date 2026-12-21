@@ -226,6 +226,13 @@ module sxrv_cvxif_shim #(
       .done_valid_i      (done_valid_i),
       .done_i            (done_i),
       .dma_done_i        (dma_done_i),
+      // The shim has no DMA unit of its own: the SoC's copy engine (when it has one) lives in the
+      // backend, and the two signals that describe *how* a transfer failed have no source here. They
+      // are tied rather than left floating, because an `x` on the wait's completion condition is a
+      // trap that happens or not depending on the day.
+      .dma_fault_i       ('0),
+      .dma_kind_i        ('0),
+      .dma_ack_o         (),
       .st_commit_valid_o (st_commit_valid_o),
       .st_commit_idx_o   (st_commit_idx_o),
       .st_commit_xid_o   (st_commit_xid_o),

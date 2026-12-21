@@ -45,6 +45,14 @@ module sxrv_viq #(
     input  sxrv_pkg::done_t         done_i [sxrv_pkg::NUM_FU],
     // DMA completion bitmap
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_i,
+    // A transfer that failed, and what it was: 0 = the descriptor was refused before any traffic,
+    // 1 = the memory refused a beat after the copy had started. Both trap at the wait and with
+    // different causes, because the two are not the same bug in software.
+    input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_fault_i,
+    input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_kind_i,
+    // Retires the tag: the wait consuming a completion is what clears the level, so a tag can be
+    // reused once its wait has retired and not before (reports/16 section 16.10.3).
+    output logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_o,
     // Retire
     output logic                    retire_valid_o,
     input  logic                    retire_ack_i,
@@ -185,14 +193,15 @@ module sxrv_viq #(
       // not a barrier. Its configuration is already in the CSR file's speculative copy by the time
       // the next instruction is pushed, so the entry behind it reads the vl it establishes, and
       // reports/15 section 15.73 measured the barrier at 38% of `stream`.
-      if (ent[i].is_fence || ent[i].is_vsetvl) cand[i] = 1'b0;
+      // A dma.wait joins them: it has no unit to dispatch to, it is not a barrier, and the queue is
+      // what waits. The old gate here held it out of the candidates until `dma_done_i` was set and
+      // then let it dispatch - to an FU slot it does not have (reports/16 section 16.11.2).
+      if (ent[i].is_fence || ent[i].is_vsetvl || ent[i].is_dmawait) cand[i] = 1'b0;
       if (ent[i].fault_imm) cand[i] = 1'b0;
       // Barrier: younger entries wait for the oldest live fence. Ages are unique within
       // the window [head, head+count), so this compares exactly - no wrap, no window
       // argument, and every fence in the queue is represented, not just the first.
       if (cand[i] && barrier_valid && (age[i] > barrier_age)) cand[i] = 1'b0;
-      // dma.wait(tag)
-      if (cand[i] && ent[i].is_dmawait && !dma_done_i[ent[i].dma_tag]) cand[i] = 1'b0;
       // A store is dispatched only when it is the head of the queue.
       //
       // The mechanism, which this note used to say was unknown (reports/15 sections 15.44.1 and 15.46),
@@ -464,6 +473,26 @@ module sxrv_viq #(
       // completes the same way - it has no unit to report it - but it sets no barrier.
       if (ent[head].valid && (ent[head].is_fence || ent[head].is_vsetvl) && !completed[head])
         completed[head] <= 1'b1;
+      // dma.wait(tag) is the third: it completes at the head, and only when the transfer it names
+      // has finished or failed. Which of the two decides the trap, so the fault is latched into the
+      // entry here rather than derived again at retirement - by then the bitmap may have moved.
+      if (ent[head].valid && ent[head].is_dmawait && !completed[head] &&
+          (dma_done_i[ent[head].dma_tag] || dma_fault_i[ent[head].dma_tag])) begin
+        completed[head]    <= 1'b1;
+        result_fault[head] <= dma_fault_i[ent[head].dma_tag];
+        // 2 = illegal instruction (the descriptor was refused, so nothing was accessed), 7 = store
+        // or AMO access fault (the bus refused a beat of a copy that had already written some of
+        // its destination). A wait that succeeded reports status zero in its result register.
+        result_cause[head] <= dma_kind_i[ent[head].dma_tag] ? 4'd7 : 4'd2;
+        // The tag is the only identifying information a wait has: it holds no address of its own.
+        result_tval[head]  <= 64'(ent[head].dma_tag);
+      end
+      // The acknowledge is the wait consuming its completion, so it is one pulse and it happens on
+      // the cycle the entry becomes complete - retire needs one more cycle and a flush may cancel it.
+      dma_ack_o <= '0;
+      if (ent[head].valid && ent[head].is_dmawait && !completed[head] &&
+          (dma_done_i[ent[head].dma_tag] || dma_fault_i[ent[head].dma_tag]))
+        dma_ack_o[ent[head].dma_tag] <= 1'b1;
       if (ent[head].valid && ent[head].fault_imm && !completed[head]) completed[head] <= 1'b1;
 
       // Accept

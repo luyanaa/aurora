@@ -115,6 +115,10 @@ module tb_sxrv_sequencer;
       .done_valid_i      (done_valid),
       .done_i            (done),
       .dma_done_i        (dma_done),
+      // No copy engine behind this bench: the completion bitmap is driven by the test itself.
+      .dma_fault_i       ('0),
+      .dma_kind_i        ('0),
+      .dma_ack_o         (),
       .st_commit_valid_o (st_commit_valid),
       .st_commit_idx_o   (st_commit_idx),
       .st_commit_xid_o   (st_commit_xid),

@@ -106,6 +106,49 @@ module sxrv_backend #(
     input  logic [1:0]                  axi_bresp_i,
     input  logic                        axi_bvalid_i,
     output logic                        axi_bready_o,
+    // ------------------------------------------------------------- AXI4 master 2: the DMA's own port
+    // A second master, not a third user of the first. Every other unit in this file is dispatched
+    // and answers in the cycle its operation ends, which is what lets one channel be a mux whose
+    // owner is "whichever unit is busy". A copy is not that: it outlives the instruction that
+    // started it, it is not dispatched for its beats, and a mux that switched mid-burst would
+    // corrupt both streams. Reports/16 section 16.8.7 prices the two options and this is the one it
+    // argues for - the fabric sees two masters and the width of the operand feed never enters it.
+    output logic [AXI_ID_W-1:0]         dma_arid_o,
+    output logic [31:0]                 dma_araddr_o,
+    output logic [7:0]                  dma_arlen_o,
+    output logic [2:0]                  dma_arsize_o,
+    output logic [1:0]                  dma_arburst_o,
+    output logic                        dma_arvalid_o,
+    input  logic                        dma_arready_i,
+    input  logic [AXI_ID_W-1:0]         dma_rid_i,
+    input  logic [AXI_DATA_W-1:0]       dma_rdata_i,
+    input  logic [1:0]                  dma_rresp_i,
+    input  logic                        dma_rlast_i,
+    input  logic                        dma_rvalid_i,
+    output logic                        dma_rready_o,
+    output logic [AXI_ID_W-1:0]         dma_awid_o,
+    output logic [31:0]                 dma_awaddr_o,
+    output logic [7:0]                  dma_awlen_o,
+    output logic [2:0]                  dma_awsize_o,
+    output logic [1:0]                  dma_awburst_o,
+    output logic                        dma_awvalid_o,
+    input  logic                        dma_awready_i,
+    output logic [AXI_DATA_W-1:0]       dma_wdata_o,
+    output logic [AXI_DATA_W/8-1:0]     dma_wstrb_o,
+    output logic                        dma_wlast_o,
+    output logic                        dma_wvalid_o,
+    input  logic                        dma_wready_i,
+    input  logic [AXI_ID_W-1:0]         dma_bid_i,
+    input  logic [1:0]                  dma_bresp_i,
+    input  logic                        dma_bvalid_i,
+    output logic                        dma_bready_o,
+    // The completion bitmap and its retirement, which belong to the queue and not to the unit: a
+    // `dma.wait` is an instruction whose whole behaviour is this handshake, and the queue is where
+    // an instruction waits (reports/16 section 16.11).
+    output logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_o,
+    output logic [sxrv_pkg::DMA_TAGS-1:0] dma_fault_o,
+    output logic [sxrv_pkg::DMA_TAGS-1:0] dma_kind_o,
+    input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_i,
     // Rounding mode for FP vector operations: the scalar `frm` CSR, supplied as a side band.
     // The vector unit does not own the CSR and must not cache it.
     input  logic [2:0]                  frm_i,
@@ -662,11 +705,108 @@ module sxrv_backend #(
           .tile_o         (mxu_tile_sink),
           .perf_cycles_o  (mxu_cycles_sink)
       );
+    end else if (f == int'(sxrv_pkg::FU_DMA)) begin : gen_dma
+      // The copy engine and its port. `dma.2d` is a *launch*: the instruction completes when the
+      // descriptor has been accepted, and the copy runs for however long it runs. That is why the
+      // completion channel here is the start handshake and not the end of the copy - the end is the
+      // bitmap, which `dma.wait` reads.
+      logic                 dma_start;
+      // Observation ports without a consumer in this build: the busy flag restates `unit_ready`,
+      // and the three counters belong to a perf channel that has not been widened to the DMA.
+      /* verilator lint_off UNUSEDSIGNAL */
+      logic                 dma_busy;
+      logic [31:0]          dma_bytes, dma_ops, dma_tx;
+      /* verilator lint_on UNUSEDSIGNAL */
+
+      assign dma_start = unit_valid[f] && unit_ready[f];
+
+      // A unit's completion is a pulse with the index and the transaction id of the operation it
+      // finished; the launch's is the cycle the descriptor was taken. The record is built in
+      // registers and *assigned* to the port, because every other branch of this generate drives
+      // its slice from a module instance: a procedural drive of the same vector next to a
+      // continuous one is the mix Verilator rejects, and it is right to.
+      logic            dma_done_vld;
+      sxrv_pkg::done_t dma_done_rec;
+
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          dma_done_vld      <= 1'b0;
+          dma_done_rec      <= '0;
+        end else begin
+          dma_done_vld      <= dma_start && !kill;
+          dma_done_rec.idx  <= unit_req[f].idx;
+          dma_done_rec.xid  <= unit_req[f].xid;
+          dma_done_rec.data <= '0;
+          dma_done_rec.fault<= 1'b0;
+          dma_done_rec.cause<= 4'd0;
+          dma_done_rec.flags<= '0;
+          dma_done_rec.tval <= '0;
+        end
+      end
+
+      assign done_valid_o[f] = dma_done_vld;
+      assign done_o[f]       = dma_done_rec;
+
+      sxrv_dma_axi #(
+          .BYTES  (AXI_DATA_W / 8),
+          .NTAGS  (sxrv_pkg::DMA_TAGS),
+          .FIFO   (4),
+          .ADDR_W (32),
+          .AXI_ID_W(AXI_ID_W),
+          // The burst is the engine's elastic buffer: a generator cannot ask for more beats than
+          // the buffer that authorises them, so the two numbers are the same one.
+          .MAXB   (4)
+      ) u_dma (
+          .clk_i          (clk_i),
+          .rst_ni         (rst_ni),
+          .flush_i        (kill),
+          .start_valid_i  (unit_valid[f]),
+          .start_ready_o  (unit_ready[f]),
+          .desc_addr_i    (unit_req[f].rs1[31:0]),
+          .busy_o         (dma_busy),
+          .dma_done_o     (dma_done_o),
+          .dma_fault_o    (dma_fault_o),
+          .dma_kind_o     (dma_kind_o),
+          .dma_ack_i      (dma_ack_i),
+          .axi_arid_o     (dma_arid_o),
+          .axi_araddr_o   (dma_araddr_o),
+          .axi_arlen_o    (dma_arlen_o),
+          .axi_arsize_o   (dma_arsize_o),
+          .axi_arburst_o  (dma_arburst_o),
+          .axi_arvalid_o  (dma_arvalid_o),
+          .axi_arready_i  (dma_arready_i),
+          .axi_rid_i      (dma_rid_i),
+          .axi_rdata_i    (dma_rdata_i),
+          .axi_rresp_i    (dma_rresp_i),
+          .axi_rlast_i    (dma_rlast_i),
+          .axi_rvalid_i   (dma_rvalid_i),
+          .axi_rready_o   (dma_rready_o),
+          .axi_awid_o     (dma_awid_o),
+          .axi_awaddr_o   (dma_awaddr_o),
+          .axi_awlen_o    (dma_awlen_o),
+          .axi_awsize_o   (dma_awsize_o),
+          .axi_awburst_o  (dma_awburst_o),
+          .axi_awvalid_o  (dma_awvalid_o),
+          .axi_awready_i  (dma_awready_i),
+          .axi_wdata_o    (dma_wdata_o),
+          .axi_wstrb_o    (dma_wstrb_o),
+          .axi_wlast_o    (dma_wlast_o),
+          .axi_wvalid_o   (dma_wvalid_o),
+          .axi_wready_i   (dma_wready_i),
+          .axi_bid_i      (dma_bid_i),
+          .axi_bresp_i    (dma_bresp_i),
+          .axi_bvalid_i   (dma_bvalid_i),
+          .axi_bready_o   (dma_bready_o),
+          .perf_bytes_o   (dma_bytes),
+          .perf_ops_o     (dma_ops),
+          .perf_tx_o      (dma_tx)
+      );
     end else if ((f != int'(sxrv_pkg::FU_VFU)) && (f != int'(sxrv_pkg::FU_HBLSU)) &&
                  (f != int'(sxrv_pkg::FU_HOLSU)) &&
                  // Belt and braces: the branch above owns FU_MXU, and a reader should not have to
                  // reason about which of two overlapping conditions a generate picks.
-                 (f != int'(sxrv_pkg::FU_MXU))) begin : gen_null
+                 (f != int'(sxrv_pkg::FU_MXU)) &&
+                 (f != int'(sxrv_pkg::FU_DMA))) begin : gen_null
       sxrv_fu_null #(
           .FAULT_ON_USE (1'b1)
       ) u_null (

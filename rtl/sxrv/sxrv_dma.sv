@@ -148,6 +148,12 @@ module sxrv_dma #(
     // ------------------------------------------------------------------ completion
     output logic [NTAGS-1:0]        dma_done_o,
     output logic [NTAGS-1:0]        dma_fault_o,
+    // What a fault was, for the instruction that waits on it. A descriptor that could not be
+    // honoured is *not* a memory access: nothing was read and nothing was written, and reporting it
+    // as an access fault would send software looking for a page that was never touched. One bit per
+    // tag, meaningful only while `dma_fault_o` is set: 0 = the descriptor was refused, 1 = the
+    // memory refused a beat of a transfer that had already started.
+    output logic [NTAGS-1:0]        dma_kind_o,
     // One pulse per retiring `dma.wait(tag)`: the bit is a level and the wait is what consumes it.
     input  logic [NTAGS-1:0]        dma_ack_i,
     // ------------------------------------------------------------------ observation
@@ -248,8 +254,8 @@ module sxrv_dma #(
     amask = (ADDR_W'(1) << $clog2(ALIGNW)) - ADDR_W'(1);   // ALIGNW = 1 gives zero, i.e. no rule
     return (d[207:192] != 16'd0) && (d[223:208] != 16'd0) && (e <= 3'd5) &&
            (d[255:248] == '0) && (d[239:232] == '0) &&
-           ((d[63:0] & mask) == '0) && ((d[127:64] & mask) == '0) &&
-           ((d[63:0] & amask) == '0) && ((d[127:64] & amask) == '0);
+           ((d[63:0] & 64'(mask)) == '0) && ((d[127:64] & 64'(mask)) == '0) &&
+           ((d[63:0] & 64'(amask)) == '0) && ((d[127:64] & 64'(amask)) == '0);
   endfunction
 
   // ------------------------------------------------------------------ channel issue
@@ -340,16 +346,23 @@ module sxrv_dma #(
     if (!rst_ni) begin
       dma_done_o  <= '0;
       dma_fault_o <= '0;
+      dma_kind_o  <= '0;
     end else begin
       for (int unsigned t = 0; t < NTAGS; t++) begin
         if (done_pulse && (done_tag == 3'(t)))
           dma_done_o[t] <= 1'b1;
         else if (dma_ack_i[t])
           dma_done_o[t] <= 1'b0;
-        if (fault_pulse && (done_tag == 3'(t)))
+        if (fault_pulse && (done_tag == 3'(t))) begin
           dma_fault_o[t] <= 1'b1;
-        else if (dma_ack_i[t])
+          // The drain is the only place a *bus* error becomes a fault: it is where the responses
+          // land. A fault raised during the descriptor fetch, or on a descriptor that could not be
+          // honoured, is the other kind and wrote nothing.
+          dma_kind_o[t]  <= (state_q == S_DRAIN);
+        end else if (dma_ack_i[t]) begin
           dma_fault_o[t] <= 1'b0;
+          dma_kind_o[t]  <= 1'b0;
+        end
       end
     end
   end
@@ -411,8 +424,8 @@ module sxrv_dma #(
               if (dbeat_q == 2'(NDB - 1)) begin
                 // The last beat completes the descriptor, so the whole transfer can be latched
                 // and validated here rather than in a state of its own.
-                src_q       <= desc_next[63:0];
-                dst_q       <= desc_next[127:64];
+                src_q       <= ADDR_W'(desc_next[63:0]);
+                dst_q       <= ADDR_W'(desc_next[127:64]);
                 sstr_q      <= desc_next[159:128];
                 dstr_q      <= desc_next[191:160];
                 rows_q      <= desc_next[207:192];

@@ -103,6 +103,24 @@ module tb_sxrv_core;
   logic              awvalid, awready, wvalid, wready, wlast, bvalid, bready;
   logic [AXI_W-1:0]  wdata;
   logic [AXI_W/8-1:0] wstrb;
+
+  // The DMA's own AXI4 master and its memory. Two ports and two models rather than one shared
+  // fabric, because this bench is about the instruction path and not about arbitration: what it has
+  // to show is that a copy runs to completion while the core does nothing, that `dma.wait` is what
+  // orders it, and that a refused descriptor traps at the wait.
+  logic [AXI_ID-1:0] dma_arid, dma_awid, dma_rid, dma_bid;
+  logic [31:0]       dma_araddr, dma_awaddr;
+  logic [7:0]        dma_arlen, dma_awlen;
+  logic [2:0]        dma_arsize, dma_awsize;
+  logic [1:0]        dma_arburst, dma_awburst, dma_rresp, dma_bresp;
+  logic              dma_arvalid, dma_arready, dma_rvalid, dma_rready, dma_rlast;
+  logic              dma_awvalid, dma_awready, dma_wvalid, dma_wready, dma_wlast, dma_bvalid, dma_bready;
+  logic [AXI_W-1:0]  dma_rdata, dma_wdata;
+  logic [AXI_W/8-1:0] dma_wstrb;
+  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done, dma_fault;
+  logic        dma_ram_we;
+  logic [31:0] dma_ram_addr;
+  logic [7:0]  dma_ram_wdata, dma_ram_rdata;
   logic [2:0]        frm = 3'b000;    // rounding mode side band, as the overlay will drive it
   logic [4:0]        fflags;          // sticky FP flags out of the sequencer
   logic              fflags_clear;    // software's fflags write, pulsed by T4c
@@ -166,6 +184,37 @@ module tb_sxrv_core;
       .axi_bresp_i     (bresp),
       .axi_bvalid_i    (bvalid),
       .axi_bready_o    (bready),
+      .dma_arid_o      (dma_arid),
+      .dma_araddr_o    (dma_araddr),
+      .dma_arlen_o     (dma_arlen),
+      .dma_arsize_o    (dma_arsize),
+      .dma_arburst_o   (dma_arburst),
+      .dma_arvalid_o   (dma_arvalid),
+      .dma_arready_i   (dma_arready),
+      .dma_rid_i       (dma_rid),
+      .dma_rdata_i     (dma_rdata),
+      .dma_rresp_i     (dma_rresp),
+      .dma_rlast_i     (dma_rlast),
+      .dma_rvalid_i    (dma_rvalid),
+      .dma_rready_o    (dma_rready),
+      .dma_awid_o      (dma_awid),
+      .dma_awaddr_o    (dma_awaddr),
+      .dma_awlen_o     (dma_awlen),
+      .dma_awsize_o    (dma_awsize),
+      .dma_awburst_o   (dma_awburst),
+      .dma_awvalid_o   (dma_awvalid),
+      .dma_awready_i   (dma_awready),
+      .dma_wdata_o     (dma_wdata),
+      .dma_wstrb_o     (dma_wstrb),
+      .dma_wlast_o     (dma_wlast),
+      .dma_wvalid_o    (dma_wvalid),
+      .dma_wready_i    (dma_wready),
+      .dma_bid_i       (dma_bid),
+      .dma_bresp_i     (dma_bresp),
+      .dma_bvalid_i    (dma_bvalid),
+      .dma_bready_o    (dma_bready),
+      .dma_done_o      (dma_done),
+      .dma_fault_o     (dma_fault),
       .busy_o          (busy),
       .frm_i           (frm),
       .fflags_o        (fflags),
@@ -180,6 +229,53 @@ module tb_sxrv_core;
       .perf_elem_o     (perf_elem),
       .perf_compute_o  (perf_compute),
       .perf_stall_o    (perf_stall)
+  );
+
+  // The DMA's memory: the same model as the vector master's, at base zero, because the engine's
+  // address space here is a bare 32-bit one and a descriptor at 0x8000_0100 would only make the
+  // test harder to read.
+  sxrv_axi_ram #(
+      .DATA_W   (AXI_W),
+      .ID_W     (AXI_ID),
+      .LATENCY  (4),
+      .MEM_BYTES(65536),
+      .BASE_ADDR(32'h0)
+  ) i_ram_dma (
+      .clk_i     (clk),
+      .rst_ni    (rst_n),
+      .arid_i    (dma_arid),
+      .araddr_i  (dma_araddr),
+      .arlen_i   (dma_arlen),
+      .arsize_i  (dma_arsize),
+      .arburst_i (dma_arburst),
+      .arvalid_i (dma_arvalid),
+      .arready_o (dma_arready),
+      .rid_o     (dma_rid),
+      .rdata_o   (dma_rdata),
+      .rresp_o   (dma_rresp),
+      .rlast_o   (dma_rlast),
+      .rvalid_o  (dma_rvalid),
+      .rready_i  (dma_rready),
+      .awid_i    (dma_awid),
+      .awaddr_i  (dma_awaddr),
+      .awlen_i   (dma_awlen),
+      .awsize_i  (dma_awsize),
+      .awburst_i (dma_awburst),
+      .awvalid_i (dma_awvalid),
+      .awready_o (dma_awready),
+      .wdata_i   (dma_wdata),
+      .wstrb_i   (dma_wstrb),
+      .wlast_i   (dma_wlast),
+      .wvalid_i  (dma_wvalid),
+      .wready_o  (dma_wready),
+      .bid_o     (dma_bid),
+      .bresp_o   (dma_bresp),
+      .bvalid_o  (dma_bvalid),
+      .bready_i  (dma_bready),
+      .tb_we_i   (dma_ram_we),
+      .tb_addr_i (dma_ram_addr),
+      .tb_data_i (dma_ram_wdata),
+      .tb_rdata_o(dma_ram_rdata)
   );
 
   sxrv_axi_ram #(
@@ -301,6 +397,17 @@ module tb_sxrv_core;
       .axi_bresp_i     (bresp8),
       .axi_bvalid_i    (bvalid8),
       .axi_bready_o    (bready8),
+      // No DMA client in the eight-lane proof: it exists to show the parameter reaches the
+      // datapath, and the copy engine's port is tied idle for that reason.
+      .dma_arid_o      (), .dma_araddr_o  (), .dma_arlen_o  (), .dma_arsize_o  (),
+      .dma_arburst_o   (), .dma_arvalid_o (), .dma_arready_i (1'b0),
+      .dma_rid_i       ('0), .dma_rdata_i  ('0), .dma_rresp_i (2'b00), .dma_rlast_i (1'b0),
+      .dma_rvalid_i    (1'b0), .dma_rready_o (),
+      .dma_awid_o      (), .dma_awaddr_o  (), .dma_awlen_o   (), .dma_awsize_o  (),
+      .dma_awburst_o   (), .dma_awvalid_o (), .dma_awready_i (1'b0),
+      .dma_wdata_o     (), .dma_wstrb_o   (), .dma_wlast_o   (), .dma_wvalid_o  (),
+      .dma_wready_i    (1'b0), .dma_bid_i  ('0), .dma_bresp_i (2'b00), .dma_bvalid_i (1'b0),
+      .dma_bready_o    (), .dma_done_o    (), .dma_fault_o   (),
       .busy_o          (),
       .frm_i           (3'b000),
       .fflags_o        (),
@@ -444,6 +551,71 @@ module tb_sxrv_core;
   logic [31:0] ram_addr, ram8_addr;
   logic [7:0]  ram_wdata, ram8_wdata;
   logic [7:0]  ram_rdata, ram8_rdata;
+
+  // The DMA's memory through its own byte port. Same shape as `poke64`, different store.
+  task automatic poke8dma(input int unsigned addr, input logic [7:0] data);
+    @(negedge clk);
+    dma_ram_we    = 1'b1;
+    dma_ram_addr  = addr;
+    dma_ram_wdata = data;
+  endtask
+
+  task automatic poke_end_dma();
+    @(negedge clk);
+    dma_ram_we = 1'b0;
+    @(negedge clk);
+  endtask
+
+  task automatic poke64dma(input int unsigned addr, input logic [63:0] data);
+    for (int unsigned b = 0; b < 8; b++)
+      poke8dma(addr + b, data[b*8 +: 8]);
+    poke_end_dma();
+  endtask
+
+  task automatic peek64dma(input int unsigned addr, output logic [63:0] data);
+    for (int unsigned b = 0; b < 8; b++) begin
+      @(negedge clk);
+      dma_ram_addr = addr + b;
+      @(negedge clk);
+      data[b*8 +: 8] = dma_ram_rdata;
+    end
+  endtask
+
+  // The 32-byte descriptor, field by field, exactly as `sxrv_dma`'s header table lays it out.
+  task automatic make_desc_dma(input int unsigned a, input logic [63:0] src, input logic [63:0] dst,
+                               input logic [31:0] sstr, input logic [31:0] dstr,
+                               input logic [15:0] rows, input logic [15:0] cols,
+                               input logic [2:0] elem, input logic [2:0] tag);
+    poke64dma(a,      src);
+    poke64dma(a + 8,  dst);
+    // bytes 16..23: the source stride and then the destination stride, four bytes each
+    poke64dma(a + 16, {dstr, sstr});
+    // bytes 24..31: rows, cols, elem, flags, tag, reserved - eight bits each, which is why the
+    // three-bit tag is widened before it is concatenated: a 59-bit concatenation is legal, and it
+    // silently shifts every field after it.
+    poke64dma(a + 24, {8'd0, {5'd0, tag}, 8'd0, {5'd0, elem}, cols, rows});
+  endtask
+
+  // The byte pattern the copy test uses: eight bytes that depend on the row *and* the offset, so a
+  // row written at the wrong destination or shifted by a beat is visible rather than plausible.
+  function automatic logic [63:0] dpat(input int unsigned r, input int unsigned j);
+    logic [63:0] v;
+    for (int unsigned b = 0; b < 8; b++)
+      v[b*8 +: 8] = 8'((r * 131 + j + b) & 8'hFF);
+    return v;
+  endfunction
+
+  // dma.2d rs1: custom-1, funct3 = 001. The descriptor address is an operand, not a field.
+  function automatic logic [31:0] enc_dma2d(input logic [4:0] rs1);
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, rs1, sxrv_pkg::C1_DMA2D, 5'b0,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  // dma.wait(tag): custom-1, funct3 = 010, tag in the rs1 field.
+  function automatic logic [31:0] enc_dmawait(input logic [2:0] tag, input logic [4:0] rd);
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, tag, sxrv_pkg::C1_DMA_WAIT, rd,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
 
   task automatic poke64(input int unsigned addr, input logic [63:0] data);
     for (int unsigned b = 0; b < 8; b++) begin
@@ -1208,6 +1380,72 @@ module tb_sxrv_core;
         issue(enc_vld32(5'd5, 5'd0), 8'd65, 64'(32'h1000), 64'd8, vt32_here);
         wait_idle(2000);
         check("T10 the matching 32-bit load does not fault", fault_cnt == fc0);
+      end
+    end
+
+
+    // ------------------------------------------------------------ T11 dma.2d and dma.wait
+    // The whole point of the two instructions: a copy is *launched* and something else waits for
+    // it. The copy engine is a unit, so `dma.2d` occupies a dispatch slot for exactly one cycle -
+    // the cycle its descriptor is accepted - and the traffic that follows does not go through the
+    // dispatch path at all. `dma.wait(tag)` then sits at the head of the queue until the engine's
+    // completion bitmap has the bit, which is the only ordering the two instructions have.
+    //
+    // The data is four 128-byte rows with a 256-byte source pitch, written to a packed destination:
+    // the A-panel shape from reports/16, which is why the copy engine exists at all.
+    begin
+      logic [63:0] rowv;
+      int unsigned waited;
+      int unsigned fc0;
+      bit          ok;
+      bit          saw;
+      ok = 1'b1;
+      // source: 4 rows of 128 bytes at 0x100 + r*256, each byte distinct enough to catch a
+      // misplaced row rather than only a misplaced byte
+      for (int unsigned r = 0; r < 4; r++)
+        for (int unsigned j = 0; j < 128; j += 8)
+          poke64dma(32'h100 + r*256 + j, dpat(r, j));
+      make_desc_dma(32'h0, 64'h100, 64'h800, 32'd256, 32'd128, 16'd4, 16'd128, 3'd0, 3'd1);
+      fc0 = fault_cnt;
+      issue(enc_dma2d(5'd0), 8'd70, 64'h0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd71, 64'd0, 64'd0, 64'h0);
+      // How long the wait was *observably* waiting: every cycle the completion bit was still clear
+      // while the queue was not empty is a cycle the copy's result was being ordered.
+      waited = 0;
+      saw = 1'b0;
+      for (int unsigned n = 0; n < 4000; n++) begin
+        @(negedge clk);
+        if (!empty && !dma_done[1]) waited++;
+        if (dma_done[1]) saw = 1'b1;
+        if (empty) n = 4000;
+      end
+      wait_idle(4000);
+      check("T11 the copy and the wait both retired", empty && !busy);
+      check("T11 the wait really waited on the bitmap", waited > 0);
+      check("T11 the completion was set and then consumed", saw && (dma_done[1] === 1'b0));
+      check("T11 neither instruction faulted", fault_cnt == fc0);
+      for (int unsigned r = 0; r < 4; r++)
+        for (int unsigned j = 0; j < 128; j += 8) begin
+          peek64dma(32'h800 + r*128 + j, rowv);
+          if (rowv !== dpat(r, j)) begin
+            ok = 1'b0;
+            if (j == 0 && r < 2) $display("  T11 row %0d got %h", r, rowv);
+          end
+        end
+      check("T11 the packed destination matches the strided source", ok);
+
+      // A descriptor the engine refuses is a fault at the wait, not a copy: nothing is written and
+      // the cause is illegal instruction, because no memory was touched.
+      begin
+        int unsigned fc1;
+        fc1 = fault_cnt;
+        make_desc_dma(32'h40, 64'h100, 64'h800, 32'd256, 32'd128, 16'd0, 16'd128, 3'd0, 3'd2);
+        issue(enc_dma2d(5'd0), 8'd72, 64'h40, 64'd0, 64'h0);
+        issue(enc_dmawait(3'd2, 5'd0), 8'd73, 64'd0, 64'd0, 64'h0);
+        wait_idle(4000);
+        check("T11 a refused descriptor traps at the wait", fault_cnt > fc1);
+        check("T11 ... with the tag as its tval", last_fault_tval[2:0] === 3'd2);
+        check("T11 ... and the wait consumed the fault bit", dma_fault[2] === 1'b0);
       end
     end
 
