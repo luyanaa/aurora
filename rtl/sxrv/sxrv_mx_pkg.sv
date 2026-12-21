@@ -224,6 +224,42 @@ package sxrv_mx_pkg;
     return r;
   endfunction
 
+  // ---------------------------------------------------------------------------------------
+  // Where an accumulator's committed value lives
+  // ---------------------------------------------------------------------------------------
+  // The matrix unit holds accumulator state in two places at once - eight banked tiles in SRAM and
+  // the PE-local shadow the array feeds from - and there is a third thing that is not state at all:
+  // the partial sums of the pass in flight. They are three different lifetimes and they cannot share
+  // one destructively updated store:
+  //
+  //   * the current pass's intermediate value  - rewritten on every k-step, worthless after it;
+  //   * an already retired resident pass's sum - must survive the *next* instruction, including a
+  //     squash of that next instruction;
+  //   * the next pass's source                - read at dispatch, so it must be whichever of the two
+  //     above is the committed one.
+  //
+  // `mx_loc_e` is the smallest thing that can name the committed one without a physical-tile RAT:
+  // an accumulator is either in its SRAM home or in one of the two shadow slots. With two slots the
+  // working version of the pass in flight is always the one its committed version is *not* in, so a
+  // commit is a pointer update rather than a 4 KiB copy, and a squash is the loss of a slot nobody
+  // had published yet.
+  //
+  // A physical-tile RAT (architectural id -> physical id -> location) is the general form and it is
+  // what a multi-context MXU will need. It is not what this needs: with one pass in flight and two
+  // locations the table *is* the identity plus one bit of location, and an allocator over two slots
+  // would be more machinery than state. Reports/16 section 16.19 states what would have to change.
+  typedef enum logic [1:0] {
+    MXLOC_SRAM    = 2'd0,   // the banked tile is the committed version
+    MXLOC_SHADOW0 = 2'd1,   // shadow slot 0 holds it, and SRAM is stale
+    MXLOC_SHADOW1 = 2'd2    // shadow slot 1
+  } mx_loc_e;
+
+  typedef struct packed {
+    logic      valid;   // the accumulator has an architectural value
+    logic      dirty;   // the source the location names is newer than the banked tile
+    mx_loc_e   loc;
+  } mx_tile_map_t;
+
 endpackage
 
 `endif // SXRV_MX_PKG_SV

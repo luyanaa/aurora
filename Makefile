@@ -42,7 +42,7 @@ MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 # is where their own benches live.
 MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
         rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv \
-        rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv
+        rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv
 # The operand store on its own: panels of A or B with an owner, a length and an epoch
 # (reports/16 section 16.15).
 MXO  := $(PKG) rtl/sxrv/sxrv_mx_operand.sv
@@ -136,6 +136,8 @@ lint:
 	@echo "lint sxrv_mx_operand"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_operand $(MXO) || exit 1
 	@echo "lint sxrv_mx_acc_pool"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_acc_pool \
 	  $(PKG) rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_acc_pool.sv || exit 1
+	@echo "lint sxrv_mx_tilemap"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_tilemap \
+	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_tilemap.sv || exit 1
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
 	@echo "lint sxrv_dma_pack"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_pack $(PACK) || exit 1
@@ -239,6 +241,10 @@ sim-mx:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_operand --Mdir $(BUILD)/obj_mx_operand \
 	  -o sim_mx_operand $(MXO) verif/tb_sxrv_mx_operand.sv
 	./$(BUILD)/obj_mx_operand/sim_mx_operand
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_tilemap --Mdir $(BUILD)/obj_tilemap \
+	  -o sim_tilemap $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_tilemap.sv \
+	  verif/tb_sxrv_mx_tilemap.sv
+	./$(BUILD)/obj_tilemap/sim_tilemap
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mxu --Mdir $(BUILD)/obj_mxu \
 	  -o sim_mxu $(MX) verif/tb_sxrv_mxu.sv
 	./$(BUILD)/obj_mxu/sim_mxu

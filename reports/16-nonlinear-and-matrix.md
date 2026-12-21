@@ -1754,7 +1754,176 @@ core-level test below exists to catch.
 
 `make mx-elab` still lints the 32 x 32 shape, and `make lint` is clean.
 
-## 16.19 Sources
+## 16.19 The invariant: a committed version always exists
+
+The last section gave the accumulator tile write a commit grant, and that closes the path where a
+*store* was made permanent before it was safe. It does not close the one that matters more, and this
+section is about the difference:
+
+    I0  vmmacc acc0, load = 1, store = 0    acquire, keep it resident
+    I1  vmmacc acc0, load = 0, store = 0    continue it in the shadow
+    I2  vmmacc acc0, load = 0, store = 1    drain it
+
+I0 retires. I1 runs and is squashed. Nothing in that sequence stores, so no gate on a store is
+consulted - and yet I0's result, which the machine had already made architectural, is gone: I1
+overwrote the shadow on its first k-step, and the kill then dropped the shadow it had overwritten. The
+sentence to keep is not "a younger instruction must not commit early" but **an older retired
+instruction's state must not be destroyed by a younger one**, and the rule that follows is an
+invariant rather than a gate:
+
+> For every architectural accumulator, at every instant, a complete and recoverable committed
+> version exists somewhere.
+
+A squash may therefore lose arithmetic. It may never lose state.
+
+### 16.19.1 Three roles, one storage, and why that is the bug
+
+The single `shadow_q` was doing three jobs with three lifetimes, and one destructively updated
+register bank cannot serve all of them:
+
+| role | lifetime | what may destroy it |
+| --- | --- | --- |
+| the pass's intermediate sums | one k-step | the next k-step |
+| a retired resident pass's result | across instructions | **nothing** - it is architectural |
+| the next pass's source operand | read at dispatch | the pass that reads it |
+
+The middle row is the one that was missing. Every design that keeps the third and the first in one
+place is forced to choose, per cycle, between "the recurrence's feedback" and "a value a trap may have
+to restore", and there is no cycle where both are the same register.
+
+`load = 0` is not "do not store"; it is "do not *materialize* now", and it commits exactly like a store
+does. A retired accumulator may live only in a PE-local shadow, as a dirty line may live only in a
+write-back cache, provided two things hold: a squash will not overwrite it, and the hardware can write
+it back when something else needs the room.
+
+### 16.19.2 Two slots, and where the second copy is not paid
+
+Two PE-local slots are enough for one pass in flight: the committed version is in one, the working
+version is in the other, and a commit is a pointer update rather than a 4 KiB copy.
+
+The copy does not appear anywhere else either, and that is the part worth stating carefully: a pass
+that continues a resident accumulator does **not** first copy the committed tile into the working
+one. The FEDP already reads an accumulator operand (`c_i`) and produces `pe_d`; the first k-step reads
+it from the committed slot and writes the working slot, and every later step feeds back from the
+working slot. The first-step write also has to copy the element when it is outside the M/N tail
+(`active_element` false), or the tail elements of the destination would keep whatever that slot held
+before - which is exactly the way tail-undisturbed turns into tail-rotten.
+
+With that, a resident pass costs its k steps and nothing else:
+
+| schedule | cycles per resident pass, FP8, k = 8 |
+| --- | --- |
+| one shadow, write-back and reload around it | 72 |
+| two shadows, separate copy stage | 9 |
+| two shadows, first-step source select | **8** |
+
+The cost is storage: one more 32 x 32 x 32-bit tile. At the Sky130 DFF calibration this repository
+already uses (5.33 GE/bit) that is 32 768 bits, about 175 kGE; eight slots would be 229 376 bits and
+1.2 MGE, which is why the count is a decision and not a knob. It is also why the number of shadow slots
+and the number of *interleaved contexts* for hiding FEDP latency must not be confused: four contexts,
+each able to hold an unpublished version, is four committed plus four speculative slots, not four.
+
+### 16.19.3 `sxrv_mx_tilemap`: eight accumulators, two slots, one pending version
+
+The bookkeeping is its own module, because allocation, publication, rollback and eviction are a state
+machine with a small interface and no arithmetic, and a shadow bug that hides behind a correct dot
+product takes a kernel and a debugger to find. `verif/tb_sxrv_mx_tilemap.sv` proves it without a
+single FEDP.
+
+The state is the location table of the review's §7, cut down to what one pass in flight needs:
+
+```systemverilog
+mx_tile_map_t map_q [8];   // {valid, dirty, loc}  loc in {SRAM, SHADOW0, SHADOW1}
+logic         slot_hold_q [2];   // a slot is held by a committed version or by the pass in flight
+tile_pend_t   pend_q;            // one pass: {acc_id, dst_slot, src, store, idx, xid, ready}
+```
+
+and the protocol is four events with one handshake that can stall:
+
+* **start** - `valid`/`ready`. The module answers where the base is (`base_shadow_o`/`base_slot_o`, or
+  SRAM), allocates `dst_slot_o` (never a slot holding a committed version), and claims it immediately,
+  because the block writes into it from the first k-step.
+* **done** - the working version is complete. It is *not* architectural.
+* **commit** - `(idx, xid)` name the instruction; the mapping changes and the accumulator's previous
+  slot is released in the same cycle.
+* **kill** - the pending version and its slot are dropped. The mapping does not move.
+* **evict** - `evict_valid_o` names a *committed* version that must go home before a start can be
+  allocated; the caller drains it and pulses `evict_ack_i`. A kill does not cancel it, because a
+  committed version going home is not speculative state.
+
+Two properties are checked structurally rather than argued for. A commit that names a pending version
+which has not reported done is a simulation `$fatal`, not a publish - a version that is still being
+computed is the one thing that must never become architectural. And every held slot must be named by
+the mapping that holds it (or be the pass in flight's destination): a slot marked occupied by an
+accumulator that the mapping does not place there is the leak that shows up, ten thousand cycles later,
+as a unit that cannot be allocated twice in a row.
+
+### 16.19.4 Residency stops being a legality property
+
+The old decoder refused `load = 0` unless the shadow held that accumulator. It is a defensible rule
+and it is the wrong freeze: it makes a program's legality depend on which shadow the microarchitecture
+happened to keep, and it becomes untenable the moment there is an eviction, an OS context switch or a
+second execution context.
+
+The tile map can say the useful thing instead. A pass that did not ask to acquire and finds its
+accumulator in SRAM is a **reload** (`auto_reload_o`), not an illegal instruction: the base is the
+banked tile and the caller reads it. `load` keeps its meaning as "this pass re-acquires the
+accumulator", and `store` keeps its meaning as "materialize it", and neither is a commit.
+
+Wiring that through changes `sxrv_mxu`'s illegal-instruction rule and therefore two existing test
+vectors (`D1b` and `E5`), which is why it lands with the integration rather than here: a test vector
+is an ISA statement, and an ISA statement should change in the commit that changes the ISA.
+
+### 16.19.5 What the bench establishes
+
+**`tb_sxrv_mx_tilemap`, 123 checks.** The four scenarios the review names, each as a sequence:
+
+* **T3 (§2.1)** - I0 commits into slot 0; I1 reads slot 0 and accumulates in slot 1; the squash drops
+  I1 and the mapping still says slot 0. The evidence that the committed version survived is not the
+  mapping but the *next* pass: it still reads slot 0, which a mapping that survived onto a recycled
+  slot could not answer.
+* **T4** - the same with the squash after `done`: a complete-but-unpublished version is still not
+  architectural, and a commit arriving afterwards for that `(idx, xid)` publishes nothing.
+* **T5 (§2.2, §7.2)** - two accumulators resident, then a third pass that needs the second one's slot:
+  the start is refused, `evict_valid_o` names acc1, a kill does not cancel it, the ack sends acc1 home,
+  and the waiting start is accepted with the base it always had and the slot the write-back freed.
+  acc0's mapping never moved, which is the check that one accumulator's eviction is not another's.
+* **T6** - a store pass publishes SRAM and releases *both* slots; two cold acquires follow with no
+  write-back, one into each slot.
+* **T7/T8/T10** - the zeroed acquire reads no base; a `done` or a `commit` naming another instruction
+  changes nothing; a `load = 0` pass on a cold accumulator reports a reload instead of faulting.
+* **T9** - 7 publications, 5 rollbacks, 3 write-backs, each counted.
+
+`make drivers` reports 36 modules with one driver per signal, `make lint` is clean including the new
+top, and `make sim-mx` runs the new bench in sequence with the rest of the matrix unit's.
+
+### 16.19.6 What is not done here, and the order it has to happen in
+
+The tile map is the bookkeeping; the storage it describes does not exist yet. Three steps remain, and
+they have to go in this order because each is the other's test:
+
+1. **`sxrv_mx_block`: two slots, first-step forwarding.** The PE array reads `c_i` from
+   `src_slot_i` on the first k-step and from `dst_slot_i` afterwards, writing `dst_slot_i`, with the
+   non-participating elements copied on the first write. This is the change that makes the committed
+   version safe *in storage*, and it is where the 8-versus-9 cycle claim is measured rather than
+   asserted.
+2. **`sxrv_mxu`: the pending version and the retire commit.** Today `done` and a kill are the unit's
+   only exits, and there is no retire commit to give the tile map: the sequencer's `st_commit_valid_o`
+   is the *pre*-retire grant a store needs, not the post-retire publication an accumulator needs. The
+   sequencer has to export one (`retire_fire && op == OP_VMMACC`), and the unit must keep the pending
+   version alive between its done and that signal. The deadlock to avoid is named in the review's §6
+   and it is real: the unit cannot wait for retirement to send done, because the queue cannot retire
+   until it has.
+3. **The decoder's residency rule**, per §16.19.4, with the two test vectors that state the old rule
+   rewritten to state the new one.
+
+The DMA has the same shape of problem for its launch (§11.2 of the review): `dma.2d` completes when the
+descriptor is accepted and the copy keeps writing afterwards, so a speculative launch is a side effect
+that no squash can undo. It needs the same pre-retire permission a store gets, at launch rather than at
+completion - one line of the same mechanism, and the `dma.wait` regression (T8) is worth fixing before
+it is built on.
+
+## 16.20 Sources
 
 | what | where | how read |
 | --- | --- | --- |
