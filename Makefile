@@ -50,6 +50,9 @@ DMA  := $(PKG) rtl/sxrv/sxrv_dma.sv
 # The engine plus its bus port. Both targets take the engine; only the port's own bench needs the
 # wrapper, which is why there are two variables rather than one target with a longer file list.
 DMAX := $(DMA) rtl/sxrv/sxrv_dma_axi.sv
+# The tile transposer, which sits between the engine's write channel and its port when a descriptor
+# asks for one (reports/16 section 16.12).
+PACK := $(PKG) rtl/sxrv/sxrv_dma_pack.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
@@ -86,7 +89,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi mx-elab \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi sim-dma-pack mx-elab \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -127,6 +130,7 @@ lint:
 	  -GN=4 $(MX) || exit 1
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
+	@echo "lint sxrv_dma_pack"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_pack $(PACK) || exit 1
 
 sim:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -246,6 +250,16 @@ sim-dma-axi:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_axi --Mdir $(BUILD)/obj_dma_axi \
 	  -o sim_dma_axi $(DMAX) verif/tb_sxrv_dma_axi.sv
 	./$(BUILD)/obj_dma_axi/sim_dma_axi
+
+# The pack engine against a strided slab: the transpose is compared byte for byte against the
+# transpose the bench computes, the second bank is shown to overlap the fill of the next tile with
+# the drain of this one, a stalled drain is shown to stall the fill rather than overwrite a bank,
+# and a kill is shown to drop a tile that was never visible.
+sim-dma-pack:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_pack --Mdir $(BUILD)/obj_dma_pack \
+	  -o sim_dma_pack $(PACK) verif/tb_sxrv_dma_pack.sv
+	./$(BUILD)/obj_dma_pack/sim_dma_pack
 
 # The 32 x 32 shape of the block, which is the one reports/04 sizes and the one `sim-mx`
 # deliberately does not build: it is 493 MB of generated C++ and 70 s of Verilator, and a bench
@@ -373,7 +387,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi area anchors overlay gen-check tc-encodings
+check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack area anchors overlay gen-check tc-encodings
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

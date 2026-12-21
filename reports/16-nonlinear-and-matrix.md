@@ -1197,7 +1197,83 @@ descriptor at a time; and the panel store behind the matrix unit is still writte
 `op_wr_en_i` rather than by a DMA with ownership, which is the next piece and the one that makes
 the copy engine feed something.
 
-## 16.12 Sources
+## 16.12 The pack engine: the transpose a descriptor cannot express
+
+§16.10.5 ended with two modules that were not there and one that was not wired. The first of them is
+the one without which the rest of the operand path cannot start, and it is a direct consequence of
+§16.10.2's alignment rule rather than of the copy engine being short of a feature.
+
+### 16.12.1 Why two strides are not a transpose
+
+`src(r, c) = src0 + r*S_s + c*E` says the *row* is contiguous and only the pitch between rows
+varies. That describes a strided copy, a submatrix extraction and packing contiguous rows into a
+panel - and it cannot describe a transpose, because a transpose is a statement about which direction
+is contiguous. The operand the matrix unit wants is the case in point: for FP8 with K = 1024, one
+operand beat is **32 rows each contributing four consecutive bytes**, so the source row is a
+four-byte fragment and the destination row is 128 bytes assembled from 32 different fragments. A
+descriptor with two strides can name the fragments or the panel, never both - and forcing it through
+the copy engine also breaks its alignment rule, because a four-byte fragment is not a beat and
+`ALIGNW = BYTES` refuses it *by design* (§16.10.2: a copy that starts inside a beat must be
+realigned in a buffer, not on a wire).
+
+So the answer is the buffer, which is the conclusion `deps/iDMA` reaches too: its
+`idma_otf_transpose` is a tile buffer with two banks so that a fill and a drain overlap - one beat
+per cycle with both, half that with one. `sxrv_dma_pack` is that shape at one geometry:
+
+| | shape | bytes |
+| --- | --- | --- |
+| in | `ROWS` rows of `WORDS*4` bytes, `S_s` apart | 32 x 32 B = 1 KiB |
+| out | `WORDS` rows of `ROWS*4` bytes, contiguous | 8 x 128 B = 1 KiB |
+
+so `in[r][4w .. 4w+3]` becomes `out[w][4r .. 4r+3]`. The staging is 2 KiB rather than 1 KiB because
+the second bank is what makes the fill of the next tile free, and that is a measured claim rather
+than a hope: §16.12.2's group C counts the input beats accepted *while the drain was presenting a
+beat*, which is only possible with two banks.
+
+Three consequences worth stating, because two of them are not features but constraints:
+
+* **The pack can recall.** A tile is not visible to anyone until it is drained, so a kill drops it -
+  nothing has been presented to a memory. That makes the pack the one place in the copy path where a
+  half-done operation really is undone instead of finished (contrast §16.9's kill rule, which has to
+  finish).
+* **The geometry is exact.** `row_bytes` must equal `WORDS*4` and `ROWS*4` must be a whole number of
+  beats. Padding a short row with zeros is `zero_pad` in the descriptor's flag list (§16.8.4), and
+  inferring it here would be inventing data.
+* **Its destination rows are adjacent.** A panel's rows are, by construction. A destination that is
+  interleaved needs a second stride, which is the next descriptor field and not a parameter.
+
+### 16.12.2 What the bench establishes
+
+`make sim-dma-pack` - **16 checks, 0 errors, 266 beats for 8 tiles**. Every tile is compared byte
+for byte against the transpose the *bench* computes from the source pattern, never against a second
+copy of the same arithmetic, and the source pitch is 48 bytes against a 32-byte row so the rows are
+not adjacent and a stride bug cannot cancel itself out:
+
+* one tile, the transpose exact over 1 KiB, and the bytes *between* the source rows never reaching
+  the destination - which is what says the fill used the pitch;
+* three tiles back to back: both bases advance, so tile 1 and tile 2 land on their own tiles;
+* the second bank, counted as above;
+* 100 cycles of a drain that takes nothing, after which the fill has stalled rather than overwritten
+  a bank and the data is still exact;
+* a kill mid-fill: nothing emitted at either end of the destination, and the module idle.
+
+The bench also caught two defects in itself, which is worth recording because both are the kind a
+bench can carry for a long time: its five groups shared 16 KiB, so group B's *source* ran into its
+own destination (three tiles at a 48-byte pitch is 4608 bytes) and group E's destination aliased
+group A's. Both presented as wrong bytes, and the first thing to look at was the RTL.
+
+### 16.12.3 What is not wired yet
+
+The module is standalone, exactly as the copy engine was for its first two commits: `dma.2d` does
+not route its write channel through a pack yet. The shapes of that change are known and small, and
+one of them is an ISA decision rather than plumbing: the *mode* has to travel in the descriptor, the
+obvious home is `flags[0]`, and `flags` is currently "must be zero" *because an old unit must not
+silently ignore a field it does not implement* (§16.9.1). Making `flags[0]` mean "transpose" is
+therefore a promise, not a switch: a unit without a pack must reject the bit, and a descriptor's row
+geometry must be validated against the tile's before the first beat - which is the same "fault while
+it is still free" rule the alignment check already follows.
+
+## 16.13 Sources
 
 | what | where | how read |
 | --- | --- | --- |
