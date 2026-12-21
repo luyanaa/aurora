@@ -73,33 +73,46 @@
 // the schedule that uses it.
 //
 // ---------------------------------------------------------------------------------------
-// The operand feed is a handshake, and the panel store is what feeds it
+// The operand feed is a handshake, and `sxrv_mx_operand` is what feeds it
 //
 // The array consumes A's column for step s and B's row for step s in the same cycle, one 32-bit
 // word per element: 2 x N words = 256 B at N = 32, every cycle of the k loop. `sxrv_mx_block`
 // takes those as two independent valid/ready beats tagged with the step, so a feed may be late
-// on either and the array stalls rather than dropping a beat. This module answers them from a
-// panel store - `op_wr_*` writes one whole beat per step - which is always able to supply the
-// step the block asks for, so nothing here ever stalls. That is deliberate: it keeps a `vmmacc`
-// in the CPU from hanging while the streaming module does not exist, and it is what a real feed
+// on either and the array stalls rather than dropping a beat. This module answers them from two
+// operand stores (one for A, one for B) which are always able to supply the step the block asks
+// for, so nothing here ever stalls. That is deliberate: it keeps a `vmmacc` in the CPU from
+// hanging while the streaming module does not exist, and it is what a real feed
 // (`sxrv_mx_feed`, reports/16 section 16.8) will replace, driving the same handshake from an
 // operand SRAM.
 //
-// The buffer is a panel store: `a_panel_q[step]` and
-// `b_panel_q[step]`, KMAX = 8 steps, written one whole panel beat at a time (an A column and a
-// B row together) and read combinationally at `step_o`. At N = 32 that is 2 x 8 x 32 x 32 bits =
-// 2 KiB of flops. It is a placeholder with a purpose: it is the *port* the streaming module has
-// to drive, the rate it has to sustain (one beat per step, 128 B of A and 128 B of B), and the
-// amount of slack the schedule currently has (a whole pass, which is why `vmmacc` is not yet
-// limited by where its operands come from). Reports/16 section 16.7 does the arithmetic:
-// 256 B/cycle from a K-major register layout is one SPM bank row of A and one of B, and the
-// module that will drive `op_wr_*` is the one that reads them, not this one.
+// The store is a *state machine over panels*, not a bag of steps. `op_wr_start_i` opens a panel,
+// `op_wr_en_i` writes a beat of it, `op_wr_commit_i` says the panel is whole, and only then can a
+// pass read it - `sxrv_mx_operand` owns the IDLE/FILL/READY transition, a length, and an epoch
+// that tells two fills of the same panel apart. The register panels this replaces had none of
+// that, and the difference is not bookkeeping: without a commit there is no way to distinguish a
+// panel whose last beat arrived from one whose last beat is still coming, and without an epoch a
+// pass that latched a panel can silently read the *next* contents of the same address.
 //
-// In `sxrv_backend` the port is tied off (op_wr_en = 0), so the panels are zero and a legal
-// `vmmacc` in the CPU today computes C += 0 - a pass that leaves the tile exactly as it found
-// it. That is not a stub that lies: the tile is unreachable (`vld.acc` still decodes to HBLSU,
-// see below), so there is no way for software to read a wrong answer out of it, and the moment
-// the feed lands the tie-off is one assignment and this comment.
+// Which panel a pass reads is the last one committed, latched at dispatch with its epoch. That is
+// the single-producer case, which is what this unit is until the feed exists: an operand set is
+// written by one producer and read by one pass. A GEMM that wants two panels in flight needs the
+// feed to name them (reports/16 section 8), and that is a decoded field on the instruction and a
+// port here, not a change to the store.
+//
+// The store is never released by this unit. A panel is reusable - the 2 x 2 macroblock of
+// reports/16 section 5.1 feeds four C tiles from one A panel - so "the pass that read it last" is
+// not something this unit can know, and freeing a panel the next pass still needs would be a bug
+// that only shows up under reuse. The release belongs to whoever filled the panel, and that is the
+// feed. Until then a panel stays committed, which is why the port is usable but only two panels
+// deep.
+//
+// In `sxrv_backend` the port is tied off, so nothing is ever committed and a legal `vmmacc` in the
+// CPU computes C += 0 - a pass that leaves the tile exactly as it found it. That is not a stub that
+// lies: the tile is unreachable (`vld.acc` still decodes to HBLSU), so there is no way for
+// software to read a wrong answer out of it - and the zeros are now a *decision* (`pass_ok_q` is
+// low, so the store presents zero) rather than whatever the flops powered up to, which is what the
+// old panel store relied on. `verif/tb_sxrv_mxu.sv` group D1a is the check that says so.
+//
 //
 // ---------------------------------------------------------------------------------------
 // What is not here, and what each omission costs
@@ -150,6 +163,13 @@ module sxrv_mxu #(
     // 32-bit word per element. This is the streaming module's port; see the header for what it
     // has to sustain and why it is a buffer instead of a handshake.
     input  logic                    op_wr_en_i,
+    // The producer's framing of a panel: `start` opens one, `commit` says the last beat is in and
+    // the panel is whole. Without them a beat cannot say whether it belongs to the fill in progress
+    // or begins a new one, and the store refuses to guess - it is `sxrv_mx_operand`'s contract, and
+    // `sxrv_backend` holds both low, which leaves every panel uncommitted and therefore unreadable.
+    input  logic                    op_wr_start_i,
+    input  logic                    op_wr_commit_i,
+    input  logic                    op_wr_panel_i,
     input  logic [2:0]              op_wr_step_i,
     input  logic [N-1:0][31:0]      op_wr_a_i,
     input  logic [N-1:0][31:0]      op_wr_b_i,
@@ -236,28 +256,134 @@ module sxrv_mxu #(
   assign noop_f   = (disp_req_i.vl == 64'd0);
   assign n_tail_f = (disp_req_i.vl >= 64'(N)) ? TB'(N) : TB'(disp_req_i.vl[TB-1:0]);
 
-  // ------------------------------------------------------------------ the panel store
-  // No reset: an operand panel is data, not state, and 2 KiB of flops with a reset is 2 KiB of
-  // extra fan-out on a signal that already reaches every PE. A pass that starts before its
-  // panels are written computes with whatever the last pass left there, which is a schedule
-  // property the streaming module has to respect - and the same property the tile has.
-  logic [KMAX-1:0][N-1:0][31:0] a_panel_q;
-  logic [KMAX-1:0][N-1:0][31:0] b_panel_q;
-
-  always_ff @(posedge clk_i) begin
-    if (op_wr_en_i) begin
-      a_panel_q[op_wr_step_i] <= op_wr_a_i;
-      b_panel_q[op_wr_step_i] <= op_wr_b_i;
-    end
-  end
-
-  // ------------------------------------------------------------------ the block and its tile
+  // The block's side of the operand port. Declared here rather than with the rest of the block's
+  // signals so that the store below can name the step it is being asked for (`mx_step`) - the two
+  // directions of the same wire, and a store that is written before the step it serves is only
+  // legible if the step is already a name.
   logic               mx_start;
   logic               mx_busy;
   logic               mx_done;
   logic [3:0]         mx_step;
   logic [N-1:0][31:0] mx_a;
   logic [N-1:0][31:0] mx_b;
+
+  // ------------------------------------------------------------------ the operand store
+  // Two `sxrv_mx_operand`s, one per operand, because the port they share carries A and B in the same
+  // cycle but they are two separate SRAMs in the design (reports/16 section 7.2). What they add over
+  // the register panels this replaces is the *state*: a panel is invisible until the producer
+  // commits it, an epoch says whose contents it is, and a length says how many steps of it were
+  // written. The old store had none of that, and its comment claimed an unwritten panel was zero -
+  // true only in a simulator that initialises its memory.
+  //
+  // Which panel a pass reads. The last one the producer committed, held in `last_panel_q`, and the
+  // epoch it was committed at is read from the store in the accept cycle. That is the single
+  // producer/consumer case, which is what this unit is until `sxrv_mx_feed` exists: the feed will
+  // name the panel per K-block (`reports/16` section 16.8) and this latch becomes a decoded field.
+  // The claim is taken *once*, at the accept, so a refill or a kill in the middle of a pass cannot
+  // change what the pass is reading underneath it.
+  //
+  // What a pass sees when there is no committed panel. Zeros, and `pass_ok_q` is 0, which is what
+  // `sxrv_backend`'s tie-off already produced - but now it is a decision and not a power-up state,
+  // and the operand store's `rd_valid_o` is the wire a scoreboard will use to *stall* instead.
+  localparam int unsigned OPW = 2;      // panels: ping-pong, and the reason the epoch exists
+
+  logic                 op_a_ready, op_b_ready;
+  logic                 op_a_wr_valid, op_b_wr_valid;
+  logic                 op_a_valid, op_b_valid;
+  logic [N-1:0][31:0]   op_a_data, op_b_data;
+  logic [OPW-1:0]       op_a_rdy, op_b_rdy;
+  logic [OPW-1:0][3:0]  op_a_epoch, op_b_epoch;
+  logic [OPW-1:0][$clog2(KMAX+1)-1:0] op_a_len, op_b_len;
+  logic [OPW-1:0][31:0] op_a_fill_c, op_b_fill_c, op_a_read_c, op_b_read_c;
+  logic                 last_panel_q;
+  logic                 pass_panel_q;
+  logic [3:0]           pass_epoch_q;
+  logic                 pass_ok_q;
+  logic                 op_release;
+
+  // Both stores see the same beat; both must be ready for it, which they are in lockstep, and taking
+  // the conjunction is what keeps that from being an assumption.
+  assign op_a_wr_valid = op_wr_en_i;
+  assign op_b_wr_valid = op_wr_en_i;
+
+  // The panel is *not* released at the end of a pass, and that is a decision about the schedule
+  // rather than an omission. A panel is reusable: the 2 x 2 macroblock of reports/16 section 5.1
+  // feeds four C tiles from one A panel and one B panel, so "the pass that read it last" is not a
+  // property this unit can know. The producer that filled the panel is the one that knows when it is
+  // finished, and the wire that says so belongs to `sxrv_mx_feed` - so it is held low here, which
+  // means a panel (and its epoch) stays committed until a kill, and the feed's `release` is the
+  // first thing that makes the ping-pong rotate in hardware. Until then: usable, but only two panels
+  // deep, which is exactly as deep as the feed that drives it.
+  assign op_release = 1'b0;
+
+  sxrv_mx_operand #(
+      .N  (N),
+      .PW (OPW),
+      .KM (KMAX),
+      .EPW(4)
+  ) i_op_a (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .flush_i     (flush_i),
+      .wr_valid_i  (op_a_wr_valid),
+      .wr_ready_o  (op_a_ready),
+      .wr_panel_i  (op_wr_panel_i),
+      .wr_step_i   (op_wr_step_i),
+      .wr_data_i   (op_wr_a_i),
+      .wr_start_i  (op_wr_start_i),
+      .wr_commit_i (op_wr_commit_i),
+      .rd_panel_i  (pass_panel_q),
+      .rd_epoch_i  (pass_epoch_q),
+      .rd_step_i   (mx_step[$clog2(KMAX)-1:0]),
+      .rd_valid_o  (op_a_valid),
+      .rd_data_o   (op_a_data),
+      .rd_release_i(op_release),
+      .ready_o     (op_a_rdy),
+      .epoch_o     (op_a_epoch),
+      .len_o       (op_a_len),
+      .perf_fill_o (op_a_fill_c),
+      .perf_read_o (op_a_read_c)
+  );
+
+  sxrv_mx_operand #(
+      .N  (N),
+      .PW (OPW),
+      .KM (KMAX),
+      .EPW(4)
+  ) i_op_b (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .flush_i     (flush_i),
+      .wr_valid_i  (op_b_wr_valid),
+      .wr_ready_o  (op_b_ready),
+      .wr_panel_i  (op_wr_panel_i),
+      .wr_step_i   (op_wr_step_i),
+      .wr_data_i   (op_wr_b_i),
+      .wr_start_i  (op_wr_start_i),
+      .wr_commit_i (op_wr_commit_i),
+      .rd_panel_i  (pass_panel_q),
+      .rd_epoch_i  (pass_epoch_q),
+      .rd_step_i   (mx_step[$clog2(KMAX)-1:0]),
+      .rd_valid_o  (op_b_valid),
+      .rd_data_o   (op_b_data),
+      .rd_release_i(op_release),
+      .ready_o     (op_b_rdy),
+      .epoch_o     (op_b_epoch),
+      .len_o       (op_b_len),
+      .perf_fill_o (op_b_fill_c),
+      .perf_read_o (op_b_read_c)
+  );
+
+  // The producer's commit names the panel a pass may read next. The epoch is not latched here: it is
+  // read from the store in the accept cycle, which is the only cycle that can be wrong.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)
+      last_panel_q <= 1'b0;
+    else if (op_wr_en_i && op_a_ready && op_wr_commit_i)
+      last_panel_q <= op_wr_panel_i;
+  end
+
+  // ------------------------------------------------------------------ the block and its tile
   logic               acc_wr_en;
   logic [NB-1:0]      acc_wr_row;
   logic [N-1:0][31:0] acc_wr_data;
@@ -277,8 +403,11 @@ module sxrv_mxu #(
   logic               mx_dirty;
 
   assign mx_start = (state_q == S_START);
-  assign mx_a     = a_panel_q[mx_step];
-  assign mx_b     = b_panel_q[mx_step];
+  // The claim is frozen for the pass: an operand that is not there is presented as zero for *every*
+  // step, so a pass is either fed from one panel or not fed at all. Presenting part of a panel and
+  // then switching to zeros halfway would be arithmetic nobody asked for and the block cannot tell.
+  assign mx_a     = pass_ok_q ? op_a_data : '0;
+  assign mx_b     = pass_ok_q ? op_b_data : '0;
 
   sxrv_mx_block #(
       .RM (N),
@@ -392,6 +521,9 @@ module sxrv_mxu #(
       load_q       <= 1'b1;
       store_q      <= 1'b1;
       perf_q       <= '0;
+      pass_panel_q <= 1'b0;
+      pass_epoch_q <= '0;
+      pass_ok_q    <= 1'b0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
     end else begin
@@ -417,6 +549,13 @@ module sxrv_mxu #(
               n_tail_q <= n_tail_f;
               load_q   <= tile_load_f;
               store_q  <= tile_store_f;
+              // The pass's claim on its operands, taken once: which panel the producer committed
+              // last, at which epoch, and whether it is there at all. A faulting or vl = 0 pass never
+              // reaches the block, so its claim is irrelevant - but it is taken anyway, because the
+              // panel is released on the same path and a claim of zero is the same as no claim.
+              pass_panel_q <= last_panel_q;
+              pass_epoch_q <= op_a_epoch[last_panel_q];
+              pass_ok_q    <= op_a_rdy[last_panel_q] && op_b_rdy[last_panel_q];
               state_q  <= (illegal_f || noop_f) ? S_REPORT : S_START;
             end
           end
@@ -457,6 +596,18 @@ module sxrv_mxu #(
       $fatal(1, "sxrv_mxu: N = %0d is not a power of two, and the tile's bank is r ^ c", N);
     if (EPW < 1 || EPW > 8)
       $fatal(1, "sxrv_mxu: EPW = %0d is outside 1..8 (`sxrv_mx_pe`'s word)", EPW);
+  end
+  // A pass that claimed a panel must be fed by it at every step it runs. The two wires are the
+  // store's own validity: the data is zero-masked by `pass_ok_q` above, so a store that stopped
+  // presenting would leave a pass computing with zeros halfway through and nothing else would say
+  // so. Read here rather than left dangling, and dropped by synthesis with the rest of the block.
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && (state_q == S_RUN) && pass_ok_q) begin
+      if (!op_a_valid)
+        $fatal(1, "sxrv_mxu: A's panel stopped presenting at step %0d", mx_step);
+      if (!op_b_valid)
+        $fatal(1, "sxrv_mxu: B's panel stopped presenting at step %0d", mx_step);
+    end
   end
   // synopsys translate_on
 

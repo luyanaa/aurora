@@ -1336,7 +1336,133 @@ which is also what makes the lint rule satisfiable without a waiver.
 (16) are unchanged, `make drivers` still reports 33 modules with one driver per signal, and
 `make lint` is clean.
 
-## 16.14 Sources
+## 16.15 The operand store: a panel with an owner
+
+The matrix unit's operand feed was, until this section, a register array with a comment. `a_panel_q`
+and `b_panel_q` held eight steps each, written whenever `op_wr_en_i` was high, read combinationally
+at whatever step the array was on, and never reset. The comment said an unwritten panel "is zero".
+
+That sentence was the defect. The array is not reset - deliberately, the comment says, because 2 KiB
+of flops with a reset is fan-out the PE array can do without - so on silicon an unwritten panel is
+whatever the flops powered up to, and the zero the comment promises comes from the *simulator*
+initialising its memory. Two things follow, and both survive a whole test suite:
+
+* a `vmmacc` that runs before its operands were ever written computes with that garbage and
+  completes with `fault = 0`, so the only witness is a wrong number in the tile;
+* the buffer has no notion of *whose* panel it holds. A producer that fills panel 0 while a pass is
+  reading panel 0, a kill that lands between a fill and its use, a panel belonging to the previous
+  instruction - none of these had anywhere to be wrong. The data was simply there.
+
+### 16.15.1 The state is the design
+
+`rtl/sxrv/sxrv_mx_operand.sv` is a panel store with three states per panel and one contract:
+**a panel is invisible until its producer commits it**. The commit is the producer's statement that
+the whole panel is there, not that the last beat landed - the same rule as the transposer's
+(§16.12) and the DMA's `done` (§16.13.1), and for the same reason: a beat accepted is not a beat
+delivered.
+
+| state | meaning | who may touch it |
+| --- | --- | --- |
+| `IDLE` | nothing to present | the producer, with `wr_start_i` |
+| `FILL` | beats arriving | the producer only |
+| `READY` | committed at an epoch, with a length | a claimant whose epoch matches |
+
+`rd_valid_o` is the conjunction of four separate conditions, and each is a failure a bench can
+stage: the panel is `READY`; the epoch matches the claim; the step is inside what was written
+(`len_o`, taken from the commit's own step); and the step exists at all. `rd_data_o` is **zero** when
+any of them fails - zero as a *presentation*, not as the array's contents, which is why the two wires
+are separate. The array itself still has no reset and needs none: nothing can read a cell under a
+panel that is not `READY`, and `READY` is reset.
+
+The epoch is what makes a ping-pong safe. `epoch_q[p]` increments at every commit, so a claimant that
+latched `{panel, epoch}` when it began cannot read the *next* contents of the same panel address by
+accident - the mistake a two-bank buffer without an epoch makes silently, because the panel id, the
+step and the array all look right. `EPW = 4` wraps after sixteen fills, which is four times the
+distance between a claim and its release; the wrap is silent, so it is the first parameter to look at
+when a panel appears empty. The release is epoch-checked too, and that one is not pedantry: a stale
+claimant that released would free a panel it never held, and the producer would then fill a panel a
+live pass is still reading.
+
+A kill drops the panel being *filled* and keeps the committed ones. A committed panel is data that
+was delivered, so a kill of the consumer's pass is not a reason to re-fetch it - the asymmetry is the
+same one the transposer makes, and group G of the bench is the check.
+
+### 16.15.2 Cost, and the shape the design actually wants
+
+Storage is flops here, and the ports are the design rather than the cell: one write port, one
+combinational read port, addressed by `{panel, step}` - one beat of one 32-bit word per element,
+128 B at N = 32. A real SRAM macro would make the read registered and move the prefetch into the
+feed, which is a change of *feed* and not of this interface.
+
+| shape | `PW` | `KM` | per operand | both |
+| --- | --- | --- | --- | --- |
+| the unit today | 2 | 8 | 2 KiB | 4 KiB |
+| the streaming target (§7.2) | 2 | 512 | 32 KiB | 64 KiB |
+
+`KM = 512` is a parameter and not a redesign - but a parameter that must not be set before there is
+an SRAM macro to set it with, since 64 KiB of flops is four times the accumulator tile and the
+argument for it is bandwidth, not area.
+
+### 16.15.3 What the unit does with it
+
+`sxrv_mxu` instantiates two of them, one per operand (two SRAMs in the design, §7.2), and:
+
+* **the claim is taken once, at dispatch** - which panel, which epoch, and whether the panel is there
+  at all (`pass_ok_q`). A refill or a kill in the middle of a pass cannot change what that pass is
+  reading underneath it;
+* **which panel** is the last one the producer committed. That is the single-producer case, which is
+  what this unit is until `sxrv_mx_feed` exists; the feed will name the panel per K-block, and that
+  is a decoded field and a port rather than a change to the store;
+* **no committed panel presents zeros**, for every step of the pass, and `pass_ok_q` is low. That is
+  the same `C += 0` `sxrv_backend`'s tie-off produced before, but now it is a decision rather than a
+  power-up state - and the operand store's `rd_valid_o` is the wire a scoreboard will use to *stall*
+  instead of pretending;
+* **the unit never releases a panel.** A panel is reusable: the 2 x 2 macroblock of §5.1 feeds four C
+  tiles from one A panel and one B panel, so "the pass that read it last" is not something the array
+  can know. The release belongs to whoever filled the panel - the feed - and until it exists a panel
+  stays committed, which makes the port usable but only two panels deep.
+
+`sim-only`: the unit asserts at every running step that a claimed panel is still *presenting*. The
+data is zero-masked, so a store that stopped presenting halfway would leave a pass computing with
+zeros and nothing else would say so.
+
+### 16.15.4 What the benches establish
+
+`make sim-mx` now builds a fourth bench, `verif/tb_sxrv_mx_operand.sv`: **39 checks, 0 errors** over
+eight groups, all staged from the consumer's side where possible:
+
+* a fresh store presents nothing at every panel and every step - the reset defect, and a check that
+  could not have been written against the store it replaces;
+* a fill in progress is invisible, then exact over the whole panel after its commit, with `len_o` at
+  the commit's step, so a three-step panel presents three steps and not eight;
+* a stale claim reads nothing after the panel is refilled, and the current claim reads the new
+  contents - the epoch, which is the only thing that distinguishes them;
+* ping-pong: filling one panel leaves the other's contents identical, over a full panel;
+* a release returns the panel, a second release is a no-op, and a one-beat panel commits at the next
+  epoch;
+* a kill drops the fill and keeps the committed panel, after which the panel opens again from step 0;
+* `ready_o`/`len_o`/`epoch_o` agree with `rd_valid_o` at every step and panel - the scoreboard's
+  view is the contract, and it is checked as one.
+
+`verif/tb_sxrv_mxu.sv` grew by one group (D1a) and is **368 checks, 0 errors**: a pass with no
+committed panel completes without fault and leaves the tile exactly as it found it, which is the
+tie-off path the CPU actually runs today.
+
+Two of the three defects the enlargement found were in the bench, and both are worth keeping because
+they are the same mistake in different clothes:
+
+* the beat task read `wr_ready_o` in the same time step it drove the request. The value is
+  combinational in the DUT's state, so it was still the value from *before* the drive - a stale zero -
+  and the task then waited for a beat that had already landed. The fix is a delta settle before every
+  look at a combinational output, and the fact that a whole group passed before the hang is the
+  warning;
+* the read counter was checked against the bench's own count of reads while the bench read eight
+  steps inside one cycle. The module counts *cycles on which a beat was presented*, because that is
+  what it drives; a bench that reads in zero time is not modelling the port. The counter is now
+  checked as an increment over a stretch the bench controls, and the read itself takes a cycle - which
+  is what the array does.
+
+## 16.16 Sources
 
 | what | where | how read |
 | --- | --- | --- |

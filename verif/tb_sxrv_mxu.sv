@@ -63,6 +63,9 @@ module tb_sxrv_mxu;
   sxrv_pkg::done_t    done;
   logic [31:0]        perf_done;
   logic               op_wr_en;
+  logic               op_wr_start;
+  logic               op_wr_commit;
+  logic               op_wr_panel;
   logic [2:0]         op_wr_step;
   logic [N-1:0][31:0] op_wr_a;
   logic [N-1:0][31:0] op_wr_b;
@@ -88,6 +91,9 @@ module tb_sxrv_mxu;
       .done_o         (done),
       .perf_done_o    (perf_done),
       .op_wr_en_i     (op_wr_en),
+      .op_wr_start_i  (op_wr_start),
+      .op_wr_commit_i (op_wr_commit),
+      .op_wr_panel_i  (op_wr_panel),
       .op_wr_step_i   (op_wr_step),
       .op_wr_a_i      (op_wr_a),
       .op_wr_b_i      (op_wr_b),
@@ -161,17 +167,25 @@ module tb_sxrv_mxu;
     return {8'(v3), 8'(v2), 8'(v1), 8'(v0)};
   endfunction
 
-  task automatic load_panels;
+  // One panel, framed the way the store requires: `start` on the first beat and `commit` on the
+  // last, which is what makes the panel readable at all. The panel id alternates so that a pass
+  // reading "the last one committed" is checked against a *choice* and not against a constant.
+  task automatic load_panels(input logic p = 1'b0);
     for (int unsigned s = 0; s < KM; s++) begin
       @(negedge clk);
-      op_wr_en   = 1'b1;
+      op_wr_en     = 1'b1;
+      op_wr_panel  = p;
+      op_wr_start  = (s == 0);
+      op_wr_commit = (s == KM - 1);
       op_wr_step = 3'(s);
       for (int unsigned r = 0; r < N; r++)
         op_wr_a[r] = pack4(a_mat[r][s*EW], a_mat[r][s*EW + 1], 0, 0);
       for (int unsigned c = 0; c < N; c++)
         op_wr_b[c] = pack4(b_mat[s*EW][c], b_mat[s*EW + 1][c], 0, 0);
       @(negedge clk);
-      op_wr_en = 1'b0;
+      op_wr_en     = 1'b0;
+      op_wr_start  = 1'b0;
+      op_wr_commit = 1'b0;
     end
   endtask
 
@@ -286,8 +300,11 @@ module tb_sxrv_mxu;
     flush      = 1'b0;
     disp_valid = 1'b0;
     disp_req   = '0;
-    op_wr_en   = 1'b0;
-    op_wr_step = 3'd0;
+    op_wr_en     = 1'b0;
+    op_wr_start  = 1'b0;
+    op_wr_commit = 1'b0;
+    op_wr_panel  = 1'b0;
+    op_wr_step   = 3'd0;
     op_wr_a    = '0;
     op_wr_b    = '0;
     tile_rd_en = 1'b0;
@@ -314,6 +331,20 @@ module tb_sxrv_mxu;
     // decode may choose, so it is an illegal instruction with the word in tval.
     run_op("D1b reside with no resident tile", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 2),
            1'b1, 20, 0);
+
+    // ---------------------------------------------------------------- D1a no panel committed
+    // The producer's port is a panel protocol, not a bag of beats: a beat belongs to a fill, and a
+    // fill becomes readable at its commit. So with the port tied off - which is what `sxrv_backend`
+    // does - there is no committed panel, and this pass must run on *presented zeros*: it completes
+    // with no fault and leaves the tile as it found it. That is the same "C += 0" the register panel
+    // store used to produce by accident, and it is worth a check of its own because the whole
+    // streaming integration depends on the difference between "zero because nobody wrote it" and
+    // "zero because the store says there is nothing to present".
+    run_op("D1a a pass with no committed panel", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 1),
+           1'b0, 200, int'(OP_CYCLES));
+    read_tile();
+    expect_tile("D1a the tile is unchanged by a pass with no operands");
+    snapshot();
 
     // The operands. No zero rows or columns, so a transposed or shifted product cannot pass by
     // accident, and both signs, so an unsigned unpack cannot pass either.

@@ -22,3 +22,6 @@
 [submodule "deps/FlooNoC"]
 	path = deps/FlooNoC
 	url = https://github.com/pulp-platform/FlooNoC.git
+[submodule "deps/YuQuan"]
+	path = deps/YuQuan
+	url = https://github.com/OpenXiangShan/YuQuan

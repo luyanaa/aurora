@@ -41,7 +41,11 @@ MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 # core-level target builds it; the pieces below it are reached through `sim-mx` as well, which
 # is where their own benches live.
 MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
-        rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv
+        rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_operand.sv rtl/sxrv/sxrv_mx_block.sv \
+        rtl/sxrv/sxrv_mxu.sv
+# The operand store on its own: panels of A or B with an owner, a length and an epoch
+# (reports/16 section 16.15).
+MXO  := $(PKG) rtl/sxrv/sxrv_mx_operand.sv
 # The 2D DMA: the engine and the AXI4 port built around it (reports/16 sections 16.9 and 16.10).
 # Not behind FU_DMA yet: `sxrv_backend` still answers that port with a fault, and the tag bitmap the
 # unit exports has to reach the sequencer's `dma_done_i` (which `sxrv_core` ties to zero) before
@@ -59,7 +63,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
-        rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv \
+        rtl/sxrv/sxrv_mx_operand.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
         rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_axi.sv \
         rtl/sxrv/sxrv_backend.sv rtl/sxrv/sxrv_core.sv
@@ -128,6 +132,7 @@ lint:
 	  -GRM=4 -GRN=4 $(MX) || exit 1
 	@echo "lint sxrv_mxu 4x4"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mxu \
 	  -GN=4 $(MX) || exit 1
+	@echo "lint sxrv_mx_operand"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_operand $(MXO) || exit 1
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
 	@echo "lint sxrv_dma_pack"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_pack $(PACK) || exit 1
@@ -228,6 +233,9 @@ sim-mx:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_block --Mdir $(BUILD)/obj_mx_block \
 	  -o sim_mx_block $(MX) verif/tb_sxrv_mx_block.sv
 	./$(BUILD)/obj_mx_block/sim_mx_block
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_operand --Mdir $(BUILD)/obj_mx_operand \
+	  -o sim_mx_operand $(MXO) verif/tb_sxrv_mx_operand.sv
+	./$(BUILD)/obj_mx_operand/sim_mx_operand
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mxu --Mdir $(BUILD)/obj_mxu \
 	  -o sim_mxu $(MX) verif/tb_sxrv_mxu.sv
 	./$(BUILD)/obj_mxu/sim_mxu

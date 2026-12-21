@@ -653,12 +653,18 @@ module sxrv_backend #(
   // there), so no wrong answer can escape. Reports/16 section 16.7 prices the feed and names
   // the module that will drive it.
   logic                      mxu_op_wr_en;
+  logic                      mxu_op_wr_start;
+  logic                      mxu_op_wr_commit;
+  logic                      mxu_op_wr_panel;
   logic [2:0]                mxu_op_wr_step;
   logic [MX_N-1:0][31:0]     mxu_op_wr_a;
   logic [MX_N-1:0][31:0]     mxu_op_wr_b;
 
-  assign mxu_op_wr_en   = 1'b0;
-  assign mxu_op_wr_step = 3'd0;
+  assign mxu_op_wr_en     = 1'b0;
+  assign mxu_op_wr_start  = 1'b0;
+  assign mxu_op_wr_commit = 1'b0;
+  assign mxu_op_wr_panel  = 1'b0;
+  assign mxu_op_wr_step   = 3'd0;
   assign mxu_op_wr_a    = '0;
   assign mxu_op_wr_b    = '0;
 
@@ -691,6 +697,9 @@ module sxrv_backend #(
           .perf_done_o    (fu_done[f]),
           // The streaming feed, not yet connected (see above).
           .op_wr_en_i     (mxu_op_wr_en),
+          .op_wr_start_i  (mxu_op_wr_start),
+          .op_wr_commit_i (mxu_op_wr_commit),
+          .op_wr_panel_i  (mxu_op_wr_panel),
           .op_wr_step_i   (mxu_op_wr_step),
           .op_wr_a_i      (mxu_op_wr_a),
           .op_wr_b_i      (mxu_op_wr_b),
