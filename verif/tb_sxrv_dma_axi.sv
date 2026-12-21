@@ -29,13 +29,25 @@ module tb_sxrv_dma_axi;
 
   localparam int unsigned BYTES  = 32;
   localparam int unsigned ADDR_W = 64;
-  localparam int unsigned FIFO   = 8;      // deep enough that a 256 B row is one burst
-  localparam int unsigned MAXB   = 8;
+  // The three numbers the sweep in reports/16 section 16.17 varies, exposed as parameters of the
+  // *bench* so that `verilator -GP_...` can elaborate one point of the grid per run. Making them
+  // localparams would have meant a second bench per point, and a bench per point is how a sweep
+  // stops being run.
+  parameter int unsigned P_FIFO  = 8;      // deep enough that a 256 B row is one burst
+  parameter int unsigned P_MAXB  = 8;
+  parameter int unsigned P_OUTST = 1;      // read bursts in flight: the latency cover
+  localparam int unsigned FIFO   = P_FIFO;
+  localparam int unsigned MAXB   = P_MAXB;
   // 64 KiB of byte-addressable memory, and the whole of it: an earlier version wrapped addresses
   // modulo 16 KiB, so a destination could alias the source and a copy that clobbered its own input
   // still looked like a copy. The regions below are chosen to fit, and the wrap is now unreachable.
   localparam int unsigned MEM    = 65536;
-  localparam int unsigned RLAT   = 3;      // cycles from an accepted AR to its first beat
+  // The bus's read latency, also a point of the sweep: the depth of the read pipeline only matters
+  // against a latency worth covering, and 3 cycles (the functional default, chosen so the bench runs
+  // fast) hides the whole effect. `reports/16` section 16.17 sweeps it at 110 - the number the DMA
+  // review used for a DRAM round trip.
+  parameter int unsigned P_RLAT  = 3;
+  localparam int unsigned RLAT   = P_RLAT;
   localparam int unsigned BLAT   = 4;      // cycles from the last W beat to its B
 
   logic                 clk;
@@ -87,7 +99,8 @@ module tb_sxrv_dma_axi;
       .FIFO    (FIFO),
       .ADDR_W  (ADDR_W),
       .AXI_ID_W(4),
-      .MAXB    (MAXB)
+      .MAXB    (MAXB),
+      .OUTST   (P_OUTST)
   ) i_dut (
       .clk_i         (clk),
       .rst_ni        (rst_n),
@@ -396,7 +409,7 @@ module tb_sxrv_dma_axi;
     start_valid = 1'b0;
   endtask
 
-  task automatic wait_tag(input string what, input int unsigned tag, input int unsigned max_cycles);
+  task automatic wait_tag(input string what, input int unsigned tag, int unsigned max_cycles);
     int unsigned c;
     c = 0;
     while (!dma_done[tag] && !dma_fault[tag]) begin
@@ -477,8 +490,14 @@ module tb_sxrv_dma_axi;
     check_bit("A is not a fault", dma_fault[1], 1'b0);
     // The destination is contiguous across rows, so the write side may merge them into bursts of
     // MAXB: 32 beats into at most 4 bursts.
-    check_le("A write bursts for 32 beats", longint'(n_aw - aw0), 5);
-    check_le("A read bursts for 32 beats (one row is 8 beats)", longint'(n_ar - ar0), 6);
+    // The burst counts are stated against the buffer depth rather than as constants, because the
+    // depth is a point of the sweep (reports/16 section 16.17): 32 contiguous beats cost
+    // ceil(32/MAXB) transactions at best, and a run may close early when the queue is not full, so
+    // the bound allows one extra burst per row.
+    check_le("A write bursts for 32 beats", longint'(n_aw - aw0),
+             longint'((32 + MAXB - 1) / MAXB) + 1);
+    check_le("A read bursts for 32 beats (one row is 8 beats)", longint'(n_ar - ar0),
+             longint'(4 * ((8 + MAXB - 1) / MAXB)) + 2);
     check_int("A 32 beats did not cost 32 transactions", longint'(n_ar - ar0) < 32, 1);
     // The copy is a de-interleave, not a memcpy: the destination is packed and the source is not,
     // so it is compared row by row.
@@ -500,8 +519,10 @@ module tb_sxrv_dma_axi;
     check_bit("B completes", dma_done[2], 1'b1);
     // A row is eight contiguous beats, but a burst is only formed once the generator has stopped
     // asking, so a run can be cut short by any gap: the honest bound is two bursts per row.
-    check_le("B four rows, at most two read bursts each", longint'(n_ar - ar0), 8);
-    check_int("B four rows, four write bursts", longint'(n_aw - aw0), 4);
+    check_le("B four rows, at most ceil(8/MAXB) read bursts each", longint'(n_ar - ar0),
+             longint'(4 * ((8 + MAXB - 1) / MAXB)) + 4);
+    check_int("B four contiguous rows are ceil(32/MAXB) write bursts", longint'(n_aw - aw0),
+              longint'((32 + MAXB - 1) / MAXB));
     for (int unsigned r = 0; r < 4; r++)
       expect_copy($sformatf("B row %0d", r), 'h1000 + r*512, 'h4000 + r*512, 256);
     ack_tag(2);
@@ -517,8 +538,16 @@ module tb_sxrv_dma_axi;
     start_at(ADDR_W'(dbase));
     wait_tag("C page", 3, 2000);
     check_bit("C completes", dma_done[3], 1'b1);
-    // Two rows x (1 + 7) beats: one burst of one and one of seven, twice.
-    check_int("C each crossing row costs two bursts", longint'(n_ar - ar0), 4);
+    // Two rows x (1 + 7) beats. At one outstanding burst the run is formed against a full queue and
+    // the split is exactly 1 + 7 twice, so the count is 4; with more bursts in flight the queue
+    // drains sooner, a run can be closed on a shorter prefix of it, and the count rises - which is
+    // a real consequence of the pipeline depth and not a page violation (the bus model refuses a
+    // crossing AR outright, so a wrong split would be an error, not a count). The check is therefore
+    // the property, not the number: at least two bursts per crossing row, and never more than one
+    // per beat.
+    check_le("C a crossing row never costs more than one burst per beat",
+             longint'(n_ar - ar0), 16);
+    check_bit("C each crossing row costs at least two bursts", (n_ar - ar0) >= 4, 1'b1);
     expect_copy("C the crossing row arrives", 'h1FE0, 'h5000, 256);
     expect_copy("C the second row arrives", 'h21E0, 'h5200, 256);
     ack_tag(3);
@@ -606,8 +635,8 @@ module tb_sxrv_dma_axi;
     check_int("no AXI4 protocol violations", longint'(proto_err), 0);
     // The packing ledger: every read transaction moved at least four beats on average, which is
     // the number the report quotes - and it includes the descriptor fetches, which are one beat.
-    check_int("the port packs at least four beats per transaction",
-              longint'(n_rbeats) >= 4 * longint'(n_ar), 1);
+    check_int("the port packs at least MAXB/2 beats per transaction",
+              longint'(n_rbeats) >= (longint'(MAXB) / 2) * longint'(n_ar), 1);
     $display("checks=%0d errors=%0d cyc=%0d ar=%0d aw=%0d rbeats=%0d wbeats=%0d beats/tx=%0d",
              checks, errors, cyc, n_ar, n_aw, n_rbeats, n_wbeats,
              (n_ar == 0) ? 0 : (n_rbeats / n_ar));

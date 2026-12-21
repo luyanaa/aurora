@@ -93,7 +93,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi sim-dma-pack mx-elab \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -263,6 +263,31 @@ sim-dma-axi:
 # transpose the bench computes, the second bank is shown to overlap the fill of the next tile with
 # the drain of this one, a stalled drain is shown to stall the fill rather than overwrite a bank,
 # and a kill is shown to drop a tile that was never visible.
+# The DMA's three-dimensional design space, one elaboration per point: outstanding read bursts,
+# burst length (the inner buffer's depth, which caps a run), and the bus latency the pipeline is
+# supposed to cover (reports/16 section 16.17). Nothing here is a check - the bench's own checks run
+# at every point, so a point that does not print is a point the design does not support - and the
+# target is deliberately not part of `check`, because nine elaborations is minutes.
+DMA_SWEEP_OUTST := 1 2 4
+DMA_SWEEP_MAXB  := 8 16
+DMA_SWEEP_RLAT  := 3
+dma-sweep:
+	@mkdir -p $(BUILD)
+	@printf '%-6s %-6s %-6s %-8s %-8s %-8s\n' outst maxb rlat cycles rbeats beats/tx
+	@for o in $(DMA_SWEEP_OUTST); do \
+	  for m in $(DMA_SWEEP_MAXB); do \
+	    $(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_axi \
+	      --Mdir $(BUILD)/obj_dma_sweep_$${o}_$${m} -o sim \
+	      -GP_OUTST=$$o -GP_MAXB=$$m -GP_FIFO=$$m -GP_RLAT=$(DMA_SWEEP_RLAT) \
+	      $(DMAX) verif/tb_sxrv_dma_axi.sv >/dev/null 2>&1 || { echo "build failed at outst=$$o maxb=$$m"; exit 1; }; \
+	    line=$$($(BUILD)/obj_dma_sweep_$${o}_$${m}/sim | grep '^checks=' | tail -1); \
+	    cyc=$$(echo "$$line" | sed -n 's/.*cyc=\([0-9]*\).*/\1/p'); \
+	    rb=$$(echo "$$line" | sed -n 's/.*rbeats=\([0-9]*\).*/\1/p'); \
+	    bptx=$$(echo "$$line" | sed -n 's/.*beats\/tx=\([0-9]*\).*/\1/p'); \
+	    printf '%-6s %-6s %-6s %-8s %-8s %-8s\n' $$o $$m $(DMA_SWEEP_RLAT) $$cyc $$rb $$bptx; \
+	  done; \
+	done
+
 sim-dma-pack:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_pack --Mdir $(BUILD)/obj_dma_pack \

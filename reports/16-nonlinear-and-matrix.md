@@ -1462,7 +1462,99 @@ they are the same mistake in different clothes:
   checked as an increment over a stretch the bench controls, and the read itself takes a cycle - which
   is what the array does.
 
-## 16.16 Sources
+## 16.16 The read pipeline is a parameter: outstanding bursts, burst length, and what the sweep says
+
+§4.3 of the review computed what one outstanding read burst costs: at 110 cycles of latency and an
+8-beat burst, one AR in flight leaves the bus at `8/(110+8)` = **6.8%** of its bandwidth, regardless
+of how wide it is. The port had exactly one, because `ar_busy_q` tracked "a burst is outstanding" and
+`ar_go` was gated on it. This section makes the depth a number.
+
+### 16.16.1 What changed in the port
+
+`OUTST` (default 1) is the number of read bursts the bus may hold at once. One ID and one order means
+the bus must answer in issue order, so the only state a deeper pipeline needs is **a ring of the
+outstanding bursts' lengths** plus the head's remaining count - the data path is untouched:
+
+```
+ar_fire  -> olen[tail] = arlen+1        (tail = head + outstanding, masked)
+r_got    -> r_left--                    (the head's remaining count)
+r_pop    -> head = next, r_left = the next burst's length (or 0 when the ring empties)
+```
+
+Three details are where the bugs were, and all three are the same class - a value that must cross a
+cycle boundary and cannot be read out of a register in the cycle it is written:
+
+* a push and a pop in the same cycle must load `r_left` from `ar_take`, not from the ring: a register
+  read cannot see the write, so the ring advances to a length of zero and the copy hangs;
+* a pop that empties the ring must load zero, not the stale slot the head just left;
+* the ring's index must **wrap by mask**, not by truncation: at `OUTST = 1` every index is 0, and
+  `head + 1` truncated to one bit is 1, which is outside the array.
+
+The first two produced a hang at `OUTST = 2` that the functional bench caught immediately, and the
+third produced one at `OUTST = 1` - which is the case worth noting, because a parameter's *default*
+elaboration is the one that has to keep working and the one that gets tested last.
+
+`d_mem_idle` gained the honest term: nothing outstanding, not just nothing queued. Without it a copy
+could report `done` while an issued burst was still in the bus - the same defect as §16.13.1's
+`done_pulse`, in a different unit.
+
+### 16.16.2 The bench cannot yet see the difference, and that is a finding
+
+The AXI bench's bus model accepts an AR only after the previous burst's last beat (`arready =
+!ar_busy`). This was tried: the model was rewritten as a depth-4 queue of outstanding reads with
+per-entry latency, served in order. It worked at `RLAT = 3` and **made no measurable difference**,
+because at every depth the design issues one burst, waits for the generator to refill the request
+queue, and issues the next - the *supply* is the limit, not the pipeline. At `RLAT = 110` the deeper
+points then did not complete inside the bench's wait budgets at all, for the reason in the next
+subsection. The rewrite was reverted rather than kept as an unexercised second model: a model that
+does not change any number is a liability with a comment on it.
+
+So the honest statement is the weaker one, and it is worth more: **the depth is implemented, verified
+at 1/2/4/8 against the same 44 checks, and this bench cannot measure its benefit yet.** The next
+change is not a deeper model; it is the run-formation rule.
+
+### 16.16.3 The sweep
+
+`make dma-sweep` elaborates one point per run - the bench's three numbers are `parameter`s, so
+`verilator -GP_...` picks the point without a second bench:
+
+```
+$ make dma-sweep
+outst  maxb   rlat   cycles   rbeats   beats/tx
+1      8      3      620      169      5
+1      16     3      646      169      5
+2      8      3      613      169      4
+2      16     3      635      169      5
+4      8      3      613      169      4
+4      16     3      635      169      5
+```
+
+Every point passes the same 44 checks, which is the first thing the target establishes: the depth is
+a performance knob, not a correctness one, and the grid proves it six times. `OUTST = 1` to `2` is
+worth 7 cycles and nothing after that, and `MAXB = 16` is *slower* at depth 1 (646 vs 620) because the
+port waits for the queue to fill before it names a burst - a longer burst to wait for.
+
+What the table does **not** show, and why, is the part worth recording:
+
+* **at `RLAT = 3` there is nothing to cover.** The latency axis is the one that matters, and this
+  bench's default is 3 cycles because the functional suite is run constantly and 110 would multiply
+  every group's runtime. The sweep therefore varies the axis it cannot see.
+* **at `RLAT = 110` the design is not limited by `OUTST` at all.** One point of that grid does run
+  (`OUTST = 1` with `RLAT = 110`: 3796 cycles, all 44 checks),
+  and deeper points do not complete inside the bench's wait budgets. The reason is `ar_settled`: a
+  burst is only named once the request queue is **full** or the generator stops asking, so at every
+  depth the read side issues one burst, waits for the generator to refill eight requests, and issues
+  the next. The pipeline depth is real and correct; the *supply* is the limit. That is the next
+  change, and it is not a bigger `OUTST`: it is `ar_settled` forming a burst on a partial queue with
+  an explicit "no more coming" from the generator, or a deeper request supply in `sxrv_dma`.
+
+So the honest summary of the three-dimensional design space at this point: **burst length is bounded
+by the inner buffer (`MAXB = FIFO`), outstanding depth is implemented and verified, and neither is
+measurable in this bench until the run-formation rule stops requiring a full queue.** The review's
+6.8% is therefore still the design's ceiling at `OUTST = 1` - not because the port cannot go deeper,
+but because the queue in front of it cannot fill faster than a burst drains.
+
+## 16.17 Sources
 
 | what | where | how read |
 | --- | --- | --- |

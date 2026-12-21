@@ -71,7 +71,15 @@ module sxrv_dma_axi #(
     parameter int unsigned ADDR_W = 64,
     parameter int unsigned AXI_ID_W = 4,
     // Burst cap. Equal to FIFO by default, and an assertion below refuses more than the AXI4 limit.
-    parameter int unsigned MAXB   = FIFO
+    parameter int unsigned MAXB   = FIFO,
+    // Read bursts the bus may hold at once: the depth of the latency cover, and the one number in
+    // this file that is a *bandwidth* decision rather than a correctness one. One outstanding burst
+    // costs `latency + burst` cycles per `burst` beats, so the ceiling on a copy is
+    // `burst/(latency + burst)` of the bus - 6.8% at 110 cycles and 8 beats. A second AR in flight
+    // roughly doubles that and a fourth doubles it again, which is why this is a parameter and the
+    // sweep in reports/16 section 16.17 is a loop over it. It is a power of two, because the
+    // outstanding-length queue is addressed by a mask.
+    parameter int unsigned OUTST  = 1
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -132,6 +140,12 @@ module sxrv_dma_axi #(
   import sxrv_pkg::*;
 
   localparam int unsigned CNTW = $clog2(MAXB + 1);
+  localparam int unsigned OUW  = (OUTST < 2) ? 1 : $clog2(OUTST + 1);
+  localparam int unsigned OIW  = (OUTST < 2) ? 1 : $clog2(OUTST);
+  // The ring's index wrap. Written as a mask rather than left to truncation, because truncation
+  // keeps the low bits and what is wanted is a wrap: at OUTST = 1 every index must be 0, and
+  // `ohead + 1` truncated to one bit is 1, which is outside the array.
+  localparam int unsigned OMSK = OUTST - 1;
   localparam int unsigned SH   = (BYTES < 2) ? 0 : $clog2(BYTES);
   localparam int unsigned IDW  = AXI_ID_W;
 
@@ -190,8 +204,31 @@ module sxrv_dma_axi #(
   // and the response goes straight back to it. That is why nothing here can overflow.
   logic [MAXB-1:0][ADDR_W-1:0] rq_addr_q;
   logic [CNTW-1:0]             rq_cnt_q;
-  logic                        ar_busy_q;   // a burst is outstanding (accepted, not yet `rlast`)
-  logic [CNTW-1:0]             r_left_q;    // beats still owed by it
+  logic [CNTW-1:0]             r_left_q;    // beats still owed by the *head* burst
+  // The outstanding bursts' lengths, in the order the bus will return them. Reads carry one ID, and
+  // one ID means the bus must answer in issue order, so a ring of lengths is the whole state a
+  // deeper pipeline needs: the data path is unaffected, and `r_left_q` is the head of this ring.
+  logic [OUTST-1:0][CNTW-1:0]  olen_q;
+  logic [OUW-1:0]              ocnt_q;      // bursts issued and not yet answered
+  logic [OIW-1:0]              ohead_q;     // the ring's head, i.e. the burst being read
+  logic [OIW-1:0]              o_tail;      // where the next burst's length goes: head + outstanding
+  logic [OIW-1:0]              o_next;      // the head after a pop
+  assign o_tail = (ohead_q + OUW'(ocnt_q)) & OIW'(OMSK);
+  assign o_next = (ohead_q + 1'b1)            & OIW'(OMSK);
+  // The length of the burst *behind* the head, or zero when there is none. Selected by the count
+  // rather than written as `ocnt > 1 ? olen[o_next] : 0` so that the OUTST = 1 elaboration has no
+  // comparison against a constant it cannot satisfy - `lint` refuses that shape, and it is right to:
+  // the ring has one entry, so the second entry must come from a parameter-bounded loop.
+  logic [CNTW-1:0] o_nlen;
+  // The entry *behind the head*, which exists once two bursts are outstanding, and zero otherwise.
+  // Built with a generate so that the OUTST = 1 elaboration contains no comparison against a range
+  // it cannot reach - `lint` refuses that shape, and it is right to.
+  if (OUTST > 1) begin : gen_nlen
+    always_comb
+      o_nlen = (OUW'(ocnt_q) > OUW'(1)) ? olen_q[(ohead_q + OIW'(1)) & OIW'(OMSK)] : '0;
+  end else begin : gen_nlen_one
+    assign o_nlen = '0;
+  end
 
   logic                        r_acc;       // this cycle accepts a request
   assign r_acc      = d_rd_valid && d_rd_ready;
@@ -232,7 +269,13 @@ module sxrv_dma_axi #(
   logic [CNTW-1:0]   ar_take;
 
   assign ar_settled = (rq_cnt_q == CNTW'(MAXB)) || !r_acc;
-  assign ar_go      = !ar_busy_q && !ar_hold_q && (rq_cnt_q != '0) && ar_settled;
+  // Room for one more outstanding burst. A burst that completes this cycle frees its slot *and* its
+  // length is read this cycle, so the test is netted against the pop rather than left one cycle
+  // pessimistic - at OUTST = 1 that is the difference between a back-to-back and a two-cycle gap
+  // between bursts, which is most of what the sweep measures.
+  logic ar_room;
+  assign ar_room    = (ocnt_q < OUW'(OUTST)) || (r_pop && (ocnt_q != '0));
+  assign ar_go      = ar_room && !ar_hold_q && (rq_cnt_q != '0) && ar_settled;
   assign ar_take    = ar_hold_q ? ar_len_q : r_run;
 
   assign axi_arvalid_o = ar_go || ar_hold_q;
@@ -246,9 +289,12 @@ module sxrv_dma_axi #(
 
   // Read data. The inner unit pushes what it is given, so this side never has to hold a beat: the
   // beats of a burst are exactly the requests it made, in the order it made them.
-  logic r_got;
+  logic r_got, r_pop;
   assign axi_rready_o = (r_left_q != '0);
   assign r_got        = axi_rvalid_i && axi_rready_o;
+  // The last beat of the head burst: the ring advances and `r_left_q` becomes the next burst's
+  // length, which is what lets an answer arrive the cycle after the previous burst's `rlast`.
+  assign r_pop        = r_got && (r_left_q == CNTW'(1));
   assign d_rd_dvalid  = r_got;
   assign d_rd_data    = axi_rdata_i;
 
@@ -304,7 +350,7 @@ module sxrv_dma_axi #(
   // ------------------------------------------------------------------ the interlock
   // "Nothing of mine is still in the memory": no request queued or unanswered on the read side, no
   // beat buffered or undrained on the write side, no burst the bus has not answered.
-  assign d_mem_idle = (rq_cnt_q == '0) && !ar_busy_q && !ar_hold_q && (r_left_q == '0) &&
+  assign d_mem_idle = (rq_cnt_q == '0) && (ocnt_q == '0) && !ar_hold_q && (r_left_q == '0) &&
                       (wq_cnt_q == '0) && !aw_busy_q && !aw_hold_q && (wb_cnt_q == '0);
   // Errors are pulses. The unit latches one into its own transfer and reports it at the end, so a
   // port that met an error does not have to keep a per-transfer flag of its own.
@@ -318,7 +364,9 @@ module sxrv_dma_axi #(
     if (!rst_ni) begin
       rq_addr_q  <= '0;
       rq_cnt_q   <= '0;
-      ar_busy_q  <= 1'b0;
+      olen_q     <= '0;
+      ocnt_q     <= '0;
+      ohead_q    <= '0;
       r_left_q   <= '0;
       ar_addr_q  <= '0;
       ar_len_q   <= '0;
@@ -352,13 +400,32 @@ module sxrv_dma_axi #(
           else
             rq_addr_q[i] <= '0;
         end
-        ar_busy_q <= 1'b1;
-        r_left_q  <= ar_take;
-        tx_q      <= tx_q + 32'd1;
-      end else if (r_got) begin
-        r_left_q <= r_left_q - CNTW'(1);
-        if (r_left_q == CNTW'(1)) ar_busy_q <= 1'b0;
+        // The burst joins the ring at the tail. Its length is *not* loaded into `r_left_q` here
+        // unless nothing is outstanding: a later burst's beats are owed when the one in front of it
+        // pops.
+        olen_q[o_tail] <= ar_take;
+        tx_q <= tx_q + 32'd1;
       end
+      // The head's remaining count. Three cases, and the bypass is the one that matters: a pop on
+      // the same cycle as a push must load the burst that is being pushed, because a register read
+      // of `olen_q` cannot see a write from the same cycle. Without it the ring advances to a length
+      // of zero, the next burst's beats are never counted down, and the copy hangs - which is
+      // exactly what the first version of this did at OUTST = 2.
+      if (r_got) begin
+        if (r_pop) begin
+          if (ar_fire && (o_tail == o_next))
+            r_left_q <= ar_take;      // the burst issued this cycle is next in line
+          else
+            r_left_q <= o_nlen;       // the next burst's length, or zero if the ring is empty
+        end else begin
+          r_left_q <= r_left_q - CNTW'(1);
+        end
+      end else if (ar_fire && (ocnt_q == '0)) begin
+        r_left_q <= ar_take;
+      end
+      if (r_pop) ohead_q <= o_next;
+      if (r_pop && !ar_fire)      ocnt_q <= ocnt_q - OUW'(1);
+      else if (ar_fire && !r_pop) ocnt_q <= ocnt_q + OUW'(1);
       // Accept after the shift, at the tail the shift leaves behind.
       if (r_acc) rq_addr_q[rq_cnt_q - (ar_fire ? ar_take : '0)] <= d_rd_addr;
       if (ar_go && !axi_arready_i) begin

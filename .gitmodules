@@ -25,3 +25,12 @@
 [submodule "deps/YuQuan"]
 	path = deps/YuQuan
 	url = https://github.com/OpenXiangShan/YuQuan
+[submodule "deps/UberDDR3"]
+	path = deps/UberDDR3
+	url = https://github.com/AngeloJacobo/UberDDR3
+[submodule "deps/OpenHBM"]
+	path = deps/OpenHBM
+	url = https://github.com/Netie-AI/OpenHBM
+[submodule "deps/HBMController"]
+	path = deps/HBMController
+	url = https://github.com/HiSA-Team/HBMController
