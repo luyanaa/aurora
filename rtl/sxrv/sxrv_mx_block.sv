@@ -206,11 +206,16 @@ module sxrv_mx_block #(
     input  logic [2:0]                acc_id_i,
     input  logic                      zero_i,
     // The tile map's answer: the base is in `src_slot_i` (skip the load and read it on the first
-    // k-step); the working version goes to `dst_slot_i`. `spill_i` writes `src_slot_i` back to
+    // k-step); the working version goes to `dst_slot_i`. `preserve_base_i` is the cold-store
+    // case: before computing or storing, copy the old SRAM tile into `src_slot_i` so the old
+    // committed version survives until retirement, then compute from that copy. `base_saved_o`
+    // says the copy is complete and the map may name it. `spill_i` writes `src_slot_i` back to
     // the banked tile with no arithmetic (eviction drain).
     input  logic                      base_shadow_i,
     input  logic [$clog2(NSLOT)-1:0]  src_slot_i,
     input  logic [$clog2(NSLOT)-1:0]  dst_slot_i,
+    input  logic                      preserve_base_i,
+    output logic                      base_saved_o,
     input  logic                      spill_i,
     // Tails: rows >= m_tail and columns >= n_tail keep their accumulator value. Zero means
     // "all of them", because a zero-length tile is not a tile.
@@ -267,7 +272,13 @@ module sxrv_mx_block #(
     // working slot, and the pass counter.
     output logic [((RM > RN) ? RM : RN)-1:0][31:0] shadow_rd_data_o,
     output logic [RM-1:0][RN-1:0][31:0] tile_o,
-    output logic [31:0]               perf_cycles_o
+    output logic [31:0]               perf_cycles_o,
+    // Observation counters for the cost model: FEDP-active cycles (a k-step actually fired),
+    // cycles spent in S_STEP waiting for an operand beat, and cycles parked in S_GATE waiting
+    // for the commit grant. Auto-reloads are counted by `sxrv_mx_tilemap` (`perf_reload_o`).
+    output logic [31:0]               perf_fedp_active_o,
+    output logic [31:0]               perf_operand_stall_o,
+    output logic [31:0]               perf_retire_wait_o
 );
 
   import sxrv_mx_pkg::*;
@@ -289,7 +300,8 @@ module sxrv_mx_block #(
     S_LOAD  = 3'd1,
     S_STEP  = 3'd2,
     S_STORE = 3'd3,
-    S_GATE  = 3'd4
+    S_GATE  = 3'd4,
+    S_COPY  = 3'd5
   } state_e;
 
   state_e                        state_q;
@@ -390,9 +402,14 @@ module sxrv_mx_block #(
   // and only when this pass actually loads the banked tile, because a resident/zero/spill pass
   // must not touch it on the start cycle.
   assign load_start = (state_q == S_IDLE) && start_i && load_i && !zero_i && !base_shadow_i &&
-                      !spill_i;
+                      !spill_i && !preserve_base_i;
+  // A cold store copies the old SRAM home into the preserve slot before it computes or overwrites
+  // anything. The copy uses the same one-request-ahead schedule as S_LOAD, so the first copy
+  // cycle captures a valid row 0.
+  logic copy_start;
+  assign copy_start = (state_q == S_IDLE) && start_i && preserve_base_i && !spill_i;
 
-  assign acc_rd_idx_o = (state_q == S_IDLE && !load_start) ? tile_rd_idx_i
+  assign acc_rd_idx_o = (state_q == S_IDLE && !(load_start || copy_start)) ? tile_rd_idx_i
                       : ((state_q == S_IDLE) ? IB_IDX'(0) : acc_rd_idx_o_pad(row_q + IB_ROW'(1)));
 
   // The tile's read is registered (see `sxrv_mx_acc`), so the load is one request ahead of its
@@ -401,8 +418,9 @@ module sxrv_mx_block #(
   // that read and captured in the same cycle would capture the previous row's data and the
   // first row would be garbage - and a matrix unit that is one row off is worse than one that
   // is slow, which is why this is a comment and not a footnote.
-  assign acc_rd_en_i_next = load_start ||
-                            ((state_q == S_LOAD) && (row_q != IB_ROW'(RM - 1)));
+  assign acc_rd_en_i_next = load_start || copy_start ||
+                            (((state_q == S_LOAD) || (state_q == S_COPY)) &&
+                             (row_q != IB_ROW'(RM - 1)));
 
   // The tile's read index is one width for both directions in `sxrv_mx_acc` (a row and a column
   // share the port), so a narrow row cursor has to be zero-extended rather than resized.
@@ -451,9 +469,16 @@ module sxrv_mx_block #(
       b_have_q       <= 1'b0;
       done_o         <= 1'b0;
       perf_cycles_o  <= '0;
+      perf_fedp_active_o   <= '0;
+      perf_operand_stall_o <= '0;
+      perf_retire_wait_o   <= '0;
     end else begin
       done_o <= 1'b0;
       if (state_q != S_IDLE) perf_cycles_o <= perf_cycles_o + 32'd1;
+      if (step_fire) perf_fedp_active_o <= perf_fedp_active_o + 32'd1;
+      if ((state_q == S_STEP) && !step_fire)
+        perf_operand_stall_o <= perf_operand_stall_o + 32'd1;
+      if (state_q == S_GATE) perf_retire_wait_o <= perf_retire_wait_o + 32'd1;
       if (flush_i) begin
         // Any pass in flight is abandoned; a store (or a spill) that has started is not. The
         // distinction is the whole of "Atomicity" in the header: rows already written cannot be
@@ -484,7 +509,10 @@ module sxrv_mx_block #(
               acc_id_q      <= acc_id_i;
               base_slot_q   <= src_slot_i;
               work_slot_q   <= spill_i ? src_slot_i : dst_slot_i;
-              base_shadow_q <= base_shadow_i && !zero_i && !spill_i;
+              // A preserve pass reads the old committed tile from the copy it is about to make, so
+              // its first k-step forwards from `base_slot_q` exactly like a resident base shadow.
+              // A zeroed pass still has no base to read; the copy is only for rollback.
+              base_shadow_q <= (base_shadow_i || preserve_base_i) && !zero_i && !spill_i;
               first_step_q  <= 1'b1;
               spill_q       <= spill_i;
               killed_q      <= 1'b0;
@@ -492,6 +520,15 @@ module sxrv_mx_block #(
               // the fifth, spill, writes a committed slot home with no arithmetic at all.
               if (spill_i) begin
                 state_q <= S_STORE;
+              end else if (preserve_base_i) begin
+                // Cold store: copy the old SRAM home into the preserve slot first, then compute
+                // from that copy (or from zero) and overwrite SRAM only after the map has been
+                // told the old committed version is recoverable there.
+                if (zero_i) begin
+                  for (int unsigned r = 0; r < RM; r++)
+                    for (int unsigned c = 0; c < RN; c++) slot_q[dst_slot_i][r][c] <= '0;
+                end
+                state_q <= S_COPY;
               end else if (zero_i) begin
                 // A zeroed acquire is the one path that does *not* spend RM cycles on the tile:
                 // the destination is cleared in the start cycle and the pass goes straight to
@@ -515,6 +552,19 @@ module sxrv_mx_block #(
             // One row of the tile per cycle into the destination slot.
             for (int unsigned c = 0; c < RN; c++)
               slot_q[work_slot_q][row_q][c] <= acc_row_i[c];
+            if (row_q == IB_ROW'(RM - 1)) begin
+              row_q   <= '0;
+              state_q <= S_STEP;
+            end else begin
+              row_q <= row_q + IB_ROW'(1);
+            end
+          end
+          S_COPY: begin
+            // One row per cycle from the old SRAM tile into the preserve slot. `base_saved_o`
+            // pulses on the last capture so the tile map promotes the copy to the committed
+            // version before any store can begin.
+            for (int unsigned c = 0; c < RN; c++)
+              slot_q[base_slot_q][row_q][c] <= acc_row_i[c];
             if (row_q == IB_ROW'(RM - 1)) begin
               row_q   <= '0;
               state_q <= S_STEP;
@@ -577,10 +627,11 @@ module sxrv_mx_block #(
             end
           end
           S_STORE: begin
-            // Columns past the tail keep what the load/base put there; rows past it are not
-            // written at all, which is what "tail undisturbed" has to mean for a tile with no
-            // mask register of its own. Uninterruptible: see `flush_i` above. A spill writes
-            // the whole committed slot and reports no completion of its own.
+            // Every row is written, including rows and columns outside the M/N tail (their
+            // values were carried from the base in the working slot). A store that publishes
+            // SRAM as the accumulator's home owes the map a complete tile. Uninterruptible:
+            // see `flush_i` above. A spill writes the whole committed slot and reports no
+            // completion of its own.
             if (row_q == IB_ROW'(RM - 1)) begin
               row_q   <= '0;
               state_q <= S_IDLE;
@@ -621,19 +672,24 @@ module sxrv_mx_block #(
   // the sequencer describes: reads while loading, writes while storing. The write strobe is not
   // gated by `flush_i` - a store that has started must finish (header, "Atomicity").
   assign acc_rd_en_o   = (state_q == S_IDLE)
-                         ? (load_start | (tile_rd_en_i && !tile_rd_shadow_i))
+                         ? (load_start | copy_start | (tile_rd_en_i && !tile_rd_shadow_i))
                          : acc_rd_en_i_next;
-  assign acc_rd_sel_o  = (state_q == S_IDLE && !load_start) ? tile_rd_sel_i : 1'b0;
+  assign acc_rd_sel_o  = (state_q == S_IDLE && !(load_start || copy_start)) ? tile_rd_sel_i : 1'b0;
   // The read names the tile the load is filling, and in S_IDLE the tile the *caller* named (the
   // `.h`/`.v` path), which is why the id has the same owner as the rest of the port. In the
   // start cycle the id is the incoming `acc_id_i` because `acc_id_q` still holds the previous
   // pass's tile.
-  assign acc_rd_id_o   = (state_q == S_IDLE && !load_start) ? tile_rd_id_i
+  assign acc_rd_id_o   = (state_q == S_IDLE && !(load_start || copy_start)) ? tile_rd_id_i
                        : ((state_q == S_IDLE) ? acc_id_i : acc_id_q);
-  assign acc_wr_en_o   = (state_q == S_STORE) && (spill_q || ({1'b0, row_q} < m_tail_q));
+  // A store materializes the complete tile, not only the rows inside the M tail: the tile map
+  // publishes SRAM as the committed home and frees the slots, so a row left stale would be
+  // architectural data loss. Tail suppression belongs to the compute, not to the write-back.
+  // A spill writes the whole committed slot home as well.
+  assign acc_wr_en_o   = (state_q == S_STORE);
   assign acc_wr_id_o   = acc_id_q;
   assign acc_wr_row_o  = row_q;
   assign acc_wr_data_o = spill_q ? slot_q[base_slot_q][row_q] : slot_q[work_slot_q][row_q];
+  assign base_saved_o  = (state_q == S_COPY) && (row_q == IB_ROW'(RM - 1)) && !flush_i;
   assign shadow_rd_data_o = shadow_rd_data_q;
   assign tile_o        = slot_q[work_slot_q];
 

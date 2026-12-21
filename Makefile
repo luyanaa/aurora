@@ -47,9 +47,9 @@ MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
 # (reports/16 section 16.15).
 MXO  := $(PKG) rtl/sxrv/sxrv_mx_operand.sv
 # The 2D DMA: the engine and the AXI4 port built around it (reports/16 sections 16.9 and 16.10).
-# Not behind FU_DMA yet: `sxrv_backend` still answers that port with a fault, and the tag bitmap the
-# unit exports has to reach the sequencer's `dma_done_i` (which `sxrv_core` ties to zero) before
-# `dma.wait` can mean anything. `sim-dma` and `sim-dma-axi` are where it is reached meanwhile.
+# Behind FU_DMA in `sxrv_backend`, which gates each launch with the queue's pre-retire commit
+# grant and routes the completion bitmap to `sxrv_sequencer`'s `dma.wait`. `sim-dma` and
+# `sim-dma-axi` exercise the engine and port on their own.
 DMA  := $(PKG) rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_pack.sv
 # The engine plus its bus port. Both targets take the engine; only the port's own bench needs the
 # wrapper, which is why there are two variables rather than one target with a longer file list.
@@ -147,32 +147,32 @@ sim:
 	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_sequencer --Mdir $(BUILD)/obj_seq \
 	  -o sim_seq $(SEQ) verif/sxrv_fu_stub.sv verif/tb_sxrv_sequencer.sv
-	./$(BUILD)/obj_seq/sim_seq
+	./scripts/run_sim.sh ./$(BUILD)/obj_seq/sim_seq
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_periph --Mdir $(BUILD)/obj_periph \
 	  -o sim_periph $(PER) verif/tb_sxrv_periph.sv
-	./$(BUILD)/obj_periph/sim_periph
+	./scripts/run_sim.sh ./$(BUILD)/obj_periph/sim_periph
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_lane --Mdir $(BUILD)/obj_lane \
 	  -o sim_lane $(EXEC) verif/tb_sxrv_lane.sv
-	./$(BUILD)/obj_lane/sim_lane
+	./scripts/run_sim.sh ./$(BUILD)/obj_lane/sim_lane
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_groupscore --Mdir $(BUILD)/obj_gsc \
 	  -o sim_gsc $(PKG) rtl/sxrv/sxrv_groupscore.sv verif/tb_sxrv_groupscore.sv
-	./$(BUILD)/obj_gsc/sim_gsc
+	./scripts/run_sim.sh ./$(BUILD)/obj_gsc/sim_gsc
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_ptw --Mdir $(BUILD)/obj_ptw \
 	  -o sim_ptw $(PKG) rtl/sxrv/sxrv_ptw.sv verif/tb_sxrv_ptw.sv
-	./$(BUILD)/obj_ptw/sim_ptw
+	./scripts/run_sim.sh ./$(BUILD)/obj_ptw/sim_ptw
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_xlate --Mdir $(BUILD)/obj_xl \
 	  -o sim_xl $(PKG) rtl/sxrv/sxrv_xlate.sv verif/tb_sxrv_xlate.sv
-	./$(BUILD)/obj_xl/sim_xl
+	./scripts/run_sim.sh ./$(BUILD)/obj_xl/sim_xl
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mask_unit --Mdir $(BUILD)/obj_mask \
 	  -o sim_mask $(MSK) verif/tb_sxrv_mask_unit.sv
-	./$(BUILD)/obj_mask/sim_mask
+	./scripts/run_sim.sh ./$(BUILD)/obj_mask/sim_mask
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu_ar --Mdir $(BUILD)/obj_ar \
 	  -o sim_ar $(MSK) rtl/sxrv/sxrv_hblsu.sv verif/tb_sxrv_hblsu_ar.sv
-	./$(BUILD)/obj_ar/sim_ar
+	./scripts/run_sim.sh ./$(BUILD)/obj_ar/sim_ar
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu --Mdir $(BUILD)/obj_hblsu \
 	  -o sim_hblsu $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_hblsu.sv
-	./$(BUILD)/obj_hblsu/sim_hblsu
+	./scripts/run_sim.sh ./$(BUILD)/obj_hblsu/sim_hblsu
 	# The same directed sequence at two other write-buffer depths, and the check count has to match
 	# the run above at all three. Depth 2 is the case the unit used to forbid: half a lane burst, so
 	# the buffer wraps before the operation ends. Depth 8 is past a lane burst, which is legal and
@@ -181,18 +181,18 @@ sim:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu --Mdir $(BUILD)/obj_hblsu_d2 \
 	  -o sim_hblsu_d2 -GST_FIFO=2 $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_hblsu.sv
-	./$(BUILD)/obj_hblsu_d2/sim_hblsu_d2
+	./scripts/run_sim.sh ./$(BUILD)/obj_hblsu_d2/sim_hblsu_d2
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu --Mdir $(BUILD)/obj_hblsu_d8 \
 	  -o sim_hblsu_d8 -GST_FIFO=8 $(MSK) rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_hblsu.sv
-	./$(BUILD)/obj_hblsu_d8/sim_hblsu_d8
+	./scripts/run_sim.sh ./$(BUILD)/obj_hblsu_d8/sim_hblsu_d8
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_holsu --Mdir $(BUILD)/obj_holsu \
 	  -o sim_holsu $(PKG) rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_holsu.sv
-	./$(BUILD)/obj_holsu/sim_holsu
+	./scripts/run_sim.sh ./$(BUILD)/obj_holsu/sim_holsu
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core \
 	  -o sim_core $(CORE) verif/tb_sxrv_core.sv
-	./$(BUILD)/obj_core/sim_core
+	./scripts/run_sim.sh ./$(BUILD)/obj_core/sim_core
 
 # The element-width geometry: the register file at 64, 32 and 16 bit elements, with the same
 # 2048-bit capacity per register in all three. Nothing else in the suite can distinguish a
@@ -202,26 +202,26 @@ sim-ptw:
 	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_ptw --Mdir $(BUILD)/obj_ptw \
 	  -o sim_ptw $(PKG) rtl/sxrv/sxrv_ptw.sv verif/tb_sxrv_ptw.sv
-	./$(BUILD)/obj_ptw/sim_ptw
+	./scripts/run_sim.sh ./$(BUILD)/obj_ptw/sim_ptw
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_xlate --Mdir $(BUILD)/obj_xl \
 	  -o sim_xl $(PKG) rtl/sxrv/sxrv_xlate.sv verif/tb_sxrv_xlate.sv
-	./$(BUILD)/obj_xl/sim_xl
+	./scripts/run_sim.sh ./$(BUILD)/obj_xl/sim_xl
 
 sim-xl:
 	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_xlate --Mdir $(BUILD)/obj_xl \
 	  -o sim_xl $(PKG) rtl/sxrv/sxrv_xlate.sv verif/tb_sxrv_xlate.sv
-	./$(BUILD)/obj_xl/sim_xl
+	./scripts/run_sim.sh ./$(BUILD)/obj_xl/sim_xl
 
 sim-geo:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_geometry --Mdir $(BUILD)/obj_geo \
 	  -o sim_geo $(PKG) rtl/sxrv/sxrv_vrf.sv verif/tb_sxrv_vrf_geometry.sv
-	./$(BUILD)/obj_geo/sim_geo
+	./scripts/run_sim.sh ./$(BUILD)/obj_geo/sim_geo
 	@echo "banks: the read-port hash, which the element-width walk cannot see"
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_banks --Mdir $(BUILD)/obj_banks \
 	  -o sim_banks $(PKG) rtl/sxrv/sxrv_vrf.sv verif/tb_sxrv_vrf_banks.sv
-	./$(BUILD)/obj_banks/sim_banks
+	./scripts/run_sim.sh ./$(BUILD)/obj_banks/sim_banks
 
 # The matrix unit, three benches in the order the datapath is built: the fused dot product
 # against exact integer arithmetic, the accumulator tile's row and column mapping and its banks,
@@ -232,23 +232,23 @@ sim-mx:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_pe --Mdir $(BUILD)/obj_mx_pe \
 	  -o sim_mx_pe $(MX) verif/tb_sxrv_mx_pe.sv
-	./$(BUILD)/obj_mx_pe/sim_mx_pe
+	./scripts/run_sim.sh ./$(BUILD)/obj_mx_pe/sim_mx_pe
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_acc --Mdir $(BUILD)/obj_mx_acc \
 	  -o sim_mx_acc $(PKG) rtl/sxrv/sxrv_mx_acc.sv verif/tb_sxrv_mx_acc.sv
-	./$(BUILD)/obj_mx_acc/sim_mx_acc
+	./scripts/run_sim.sh ./$(BUILD)/obj_mx_acc/sim_mx_acc
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_block --Mdir $(BUILD)/obj_mx_block \
 	  -o sim_mx_block $(MX) verif/tb_sxrv_mx_block.sv
-	./$(BUILD)/obj_mx_block/sim_mx_block
+	./scripts/run_sim.sh ./$(BUILD)/obj_mx_block/sim_mx_block
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_operand --Mdir $(BUILD)/obj_mx_operand \
 	  -o sim_mx_operand $(MXO) verif/tb_sxrv_mx_operand.sv
-	./$(BUILD)/obj_mx_operand/sim_mx_operand
+	./scripts/run_sim.sh ./$(BUILD)/obj_mx_operand/sim_mx_operand
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_tilemap --Mdir $(BUILD)/obj_tilemap \
 	  -o sim_tilemap $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_tilemap.sv \
 	  verif/tb_sxrv_mx_tilemap.sv
-	./$(BUILD)/obj_tilemap/sim_tilemap
+	./scripts/run_sim.sh ./$(BUILD)/obj_tilemap/sim_tilemap
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mxu --Mdir $(BUILD)/obj_mxu \
 	  -o sim_mxu $(MX) verif/tb_sxrv_mxu.sv
-	./$(BUILD)/obj_mxu/sim_mxu
+	./scripts/run_sim.sh ./$(BUILD)/obj_mxu/sim_mxu
 
 # The 2D DMA against a byte-addressable memory model: the descriptor fetch, the two strides, the
 # partial last beat's strobes, the per-tag completion bitmap, six faulting descriptors, and both
@@ -257,7 +257,7 @@ sim-dma:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma --Mdir $(BUILD)/obj_dma \
 	  -o sim_dma $(DMA) verif/tb_sxrv_dma.sv
-	./$(BUILD)/obj_dma/sim_dma
+	./scripts/run_sim.sh ./$(BUILD)/obj_dma/sim_dma
 
 # The DMA through its AXI4 port: the port is instantiated with the engine inside it, so this runs
 # the whole path - descriptor fetch, address generation, burst formation, page splitting, the write
@@ -267,7 +267,7 @@ sim-dma-axi:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_axi --Mdir $(BUILD)/obj_dma_axi \
 	  -o sim_dma_axi $(DMAX) verif/tb_sxrv_dma_axi.sv
-	./$(BUILD)/obj_dma_axi/sim_dma_axi
+	./scripts/run_sim.sh ./$(BUILD)/obj_dma_axi/sim_dma_axi
 
 # The pack engine against a strided slab: the transpose is compared byte for byte against the
 # transpose the bench computes, the second bank is shown to overlap the fill of the next tile with
@@ -302,7 +302,7 @@ sim-dma-pack:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_pack --Mdir $(BUILD)/obj_dma_pack \
 	  -o sim_dma_pack $(PACK) verif/tb_sxrv_dma_pack.sv
-	./$(BUILD)/obj_dma_pack/sim_dma_pack
+	./scripts/run_sim.sh ./$(BUILD)/obj_dma_pack/sim_dma_pack
 
 # The 32 x 32 shape of the block, which is the one reports/04 sizes and the one `sim-mx`
 # deliberately does not build: it is 493 MB of generated C++ and 70 s of Verilator, and a bench
@@ -326,7 +326,7 @@ sim-diff:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_diff --Mdir $(BUILD)/obj_diff \
 	  -o sim_diff $(CORE) verif/tb_sxrv_diff.sv
-	./$(BUILD)/obj_diff/sim_diff
+	./scripts/run_sim.sh ./$(BUILD)/obj_diff/sim_diff
 
 # Same two execution testbenches, this time against the real cvfpu FMA instead of the
 # behavioural macro-cell. Slow to build (the FPU is ~40 s of Verilator), so not in `check`.
@@ -336,13 +336,13 @@ sim-fpu:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_fp_fma --Mdir $(BUILD)/obj_fp \
 	  -o sim_fp rtl/sxrv/sxrv_fp_fma.sv verif/tb_sxrv_fp_fma.sv
-	./$(BUILD)/obj_fp/sim_fp
+	./scripts/run_sim.sh ./$(BUILD)/obj_fp/sim_fp
 	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_lane --Mdir $(BUILD)/obj_lane_fpu \
 	  -o sim_lane_fpu $(EXEC) verif/tb_sxrv_lane.sv
-	./$(BUILD)/obj_lane_fpu/sim_lane_fpu
+	./scripts/run_sim.sh ./$(BUILD)/obj_lane_fpu/sim_lane_fpu
 	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core_fpu \
 	  -o sim_core_fpu $(CORE) verif/tb_sxrv_core.sv
-	./$(BUILD)/obj_core_fpu/sim_core_fpu
+	./scripts/run_sim.sh ./$(BUILD)/obj_core_fpu/sim_core_fpu
 
 deps-fpu:
 	git -C deps/cva6 submodule update --init --recursive core/cvfpu
@@ -368,7 +368,7 @@ sim-shim:
 	  $(SHIM_PKGS) rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv \
 	  rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv overlay/sxrv_cvxif_shim.sv \
 	  verif/tb_sxrv_shim.sv
-	./$(BUILD)/obj_shim/sim_shim
+	./scripts/run_sim.sh ./$(BUILD)/obj_shim/sim_shim
 
 area:
 	$(PYTHON) scripts/check_area.py

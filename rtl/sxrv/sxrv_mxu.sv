@@ -229,7 +229,15 @@ module sxrv_mxu #(
     // for 40 cycles and a pass that was simply slow look the same from `perf_cycles_o`.
     output logic                    commit_wait_o,
     output logic [N-1:0][N-1:0][31:0] tile_o,   // the active shadow, for a bench
-    output logic [31:0]             perf_cycles_o
+    output logic [31:0]             perf_cycles_o,
+    // Tile map and block observation counters: auto-reloads, cycles parked for the retirement
+    // wait, cycles with a fired FEDP step, and cycles stalled on an operand beat. These are the
+    // terms a throughput budget is made of, reported together instead of reconstructed from
+    // total pass length.
+    output logic [31:0]             perf_reload_o,
+    output logic [31:0]             perf_retire_wait_o,
+    output logic [31:0]             perf_fedp_active_o,
+    output logic [31:0]             perf_operand_stall_o
 );
 
   import sxrv_pkg::*;
@@ -476,6 +484,9 @@ module sxrv_mxu #(
   logic               mx_b_ready;
   logic               mx_commit;
   logic               mx_commit_wait;
+  logic [31:0]        mx_fedp_active;
+  logic [31:0]        mx_operand_stall;
+  logic [31:0]        mx_retire_wait;
 
   // ------------------------------------------------------------------ the tile map
   // The accumulator state is two PE-local slots per block plus eight SRAM homes, and this is the
@@ -488,6 +499,8 @@ module sxrv_mxu #(
   logic                tm_base_shadow;
   logic [SB-1:0]       tm_base_slot;
   logic [SB-1:0]       tm_dst_slot;
+  logic                tm_preserve_base;
+  logic                tm_base_saved;
   logic                tm_auto_reload;
   logic                tm_evict_valid;
   logic [2:0]          tm_evict_id;
@@ -546,6 +559,8 @@ module sxrv_mxu #(
       .base_shadow_o (tm_base_shadow),
       .base_slot_o   (tm_base_slot),
       .dst_slot_o    (tm_dst_slot),
+      .preserve_base_o(tm_preserve_base),
+      .base_saved_i  (tm_base_saved),
       .auto_reload_o (tm_auto_reload),
       .evict_valid_o (tm_evict_valid),
       .evict_id_o    (tm_evict_id),
@@ -562,7 +577,8 @@ module sxrv_mxu #(
       .pending_id_o  (tm_pending_id_sink),
       .perf_publish_o(tm_publish_sink),
       .perf_rollback_o(tm_rollback_sink),
-      .perf_evict_o  (tm_evict_sink)
+      .perf_evict_o  (tm_evict_sink),
+      .perf_reload_o (perf_reload_o)
   );
 
   // The block's control muxes. A normal pass takes its base/destination from the tile map and its
@@ -572,6 +588,7 @@ module sxrv_mxu #(
   logic               mx_store_c;
   logic               mx_zero_c;
   logic               mx_base_shadow_c;
+  logic               mx_preserve_c;
   logic [2:0]         mx_acc_id_c;
   logic               mx_spill_c;
   logic [SB-1:0]      mx_src_slot_c;
@@ -581,6 +598,7 @@ module sxrv_mxu #(
   assign mx_store_c       = mx_start_spill ? 1'b0 : store_q;
   assign mx_zero_c        = mx_start_spill ? 1'b0 : zero_q;
   assign mx_base_shadow_c = mx_start_spill ? 1'b0 : tm_base_shadow;
+  assign mx_preserve_c    = mx_start_spill ? 1'b0 : tm_preserve_base;
   assign mx_acc_id_c      = mx_start_spill ? tm_evict_id : acc_id_q;
   assign mx_src_slot_c    = mx_start_spill ? tm_evict_slot : tm_base_slot;
   assign mx_spill_c       = mx_start_spill;
@@ -639,6 +657,8 @@ module sxrv_mxu #(
       .base_shadow_i(mx_base_shadow_c),
       .src_slot_i   (mx_src_slot_c),
       .dst_slot_i   (tm_dst_slot),
+      .preserve_base_i(mx_preserve_c),
+      .base_saved_o (tm_base_saved),
       .spill_i      (mx_spill_c),
       // The M window is the whole tile until the descriptor lands; 0 is the block's "all".
       .m_tail_i     ('0),
@@ -679,8 +699,15 @@ module sxrv_mxu #(
       .tile_rd_slot_i(mx_tile_rd_slot),
       .shadow_rd_data_o(mx_shadow_rd_data),
       .tile_o       (tile_o),
-      .perf_cycles_o(perf_cycles_o)
+      .perf_cycles_o(perf_cycles_o),
+      .perf_fedp_active_o  (mx_fedp_active),
+      .perf_operand_stall_o(mx_operand_stall),
+      .perf_retire_wait_o  (mx_retire_wait)
   );
+
+  assign perf_fedp_active_o   = mx_fedp_active;
+  assign perf_operand_stall_o = mx_operand_stall;
+  assign perf_retire_wait_o   = mx_retire_wait;
 
   // `a_ready_o`/`b_ready_o` are the block's handshake and have no consumer here: the panel store
   // is always able to supply the beat it is asked for, so it never withholds one and never needs

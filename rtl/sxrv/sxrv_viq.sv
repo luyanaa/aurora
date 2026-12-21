@@ -68,13 +68,13 @@ module sxrv_viq #(
     output logic [15:0]             retire_vstart_o,
     // Commit grant: the head is an operation with an irreversible side effect and it has not
     // completed, so that side effect may be taken. The name is the contract - a store writes
-    // memory and a `vmmacc` drain writes the accumulator tile, and neither can be recalled - so it
-    // may only be taken when no entry older than it can still fault or be squashed. That is exactly
-    // "it is the head and it has not completed", which is what this is; which operations are
-    // *eligible* is `sxrv_pkg::sxrv_needs_commit`, so the definition of "irreversible" lives in one
-    // place rather than in each unit's idea of it. It is a level rather than a pulse because the
-    // unit latches it while it drains, and a pulse that arrived before the unit was ready would be
-    // lost.
+    // memory, a `vmmacc` drain writes the accumulator tile, and a `dma.2d` launch starts a copy
+    // engine writing memory on its own - and none can be recalled, so it may only be taken when no
+    // entry older than it can still fault or be squashed. That is exactly "it is the head and it has
+    // not completed", which is what this is; which operations are *eligible* is
+    // `sxrv_pkg::sxrv_needs_commit`, so the definition of "irreversible" lives in one place rather
+    // than in each unit's idea of it. It is a level rather than a pulse because the unit latches it
+    // while it drains, and a pulse that arrived before the unit was ready would be lost.
     output logic                    commit_valid_o,
     output logic [sxrv_pkg::IDX_W-1:0] commit_idx_o,
     output logic [sxrv_pkg::XID_W-1:0] commit_xid_o,
@@ -206,7 +206,7 @@ module sxrv_viq #(
       // the window [head, head+count), so this compares exactly - no wrap, no window
       // argument, and every fence in the queue is represented, not just the first.
       if (cand[i] && barrier_valid && (age[i] > barrier_age)) cand[i] = 1'b0;
-      // A store is dispatched only when it is the head of the queue.
+      // A store, or a DMA launch, is dispatched only when it is the head of the queue.
       //
       // The mechanism, which this note used to say was unknown (reports/15 sections 15.44.1 and 15.46),
       // is a cycle. A store that is dispatched takes the memory unit and holds it until the queue
@@ -216,6 +216,11 @@ module sxrv_viq #(
       // live, the head among them eligible, and *both* dispatch ports reporting "unit not ready" for
       // six thousand consecutive cycles - the unit is holding an uncommittable store, and the queue is
       // refusing nothing.
+      //
+      // A DMA launch has the same commit gate and therefore the same rule: its unit will not take the
+      // launch until the grant names the head entry, so offering it while it is not the head only
+      // holds a port and leaves the descriptor untaken. Both side effects are irreversible, so both
+      // wait for the head rather than racing an older instruction that could still fault.
       //
       // The obvious relaxation - "no older entry still owes the unit a request" - is the exact negation
       // of that cycle, and it is neither sufficient nor the reason this rule exists. It was measured
@@ -232,7 +237,8 @@ module sxrv_viq #(
       // context at a time a store cannot overlap anything anyway, so `dual` is zero either way (section
       // 15.47). It can be reopened with the store buffer, whose prerequisite is that second context -
       // not another dispatch rule.
-      if (cand[i] && sxrv_pkg::sxrv_is_store(ent[i].op) && (age[i] != '0)) cand[i] = 1'b0;
+      if (cand[i] && (sxrv_pkg::sxrv_is_store(ent[i].op) ||
+                      sxrv_pkg::sxrv_launches_dma(ent[i].op)) && (age[i] != '0)) cand[i] = 1'b0;
       // RAW against producers, by physical register, and in-order memory issue.
       //
       // Two changes from the first version, and together they are what chaining is. It compares
@@ -483,6 +489,10 @@ module sxrv_viq #(
       if (ent[head].valid && ent[head].is_dmawait && !completed[head] &&
           (dma_done_i[ent[head].dma_tag] || dma_fault_i[ent[head].dma_tag])) begin
         completed[head]    <= 1'b1;
+        // The result register is per queue slot and is not cleared on push, so a wait that reuses
+        // a slot which previously held a completed instruction must write its own zero status rather
+        // than retire whatever stale value was left there.
+        result_data[head]  <= '0;
         result_fault[head] <= dma_fault_i[ent[head].dma_tag];
         // 2 = illegal instruction (the descriptor was refused, so nothing was accessed), 7 = store
         // or AMO access fault (the bus refused a beat of a copy that had already written some of
@@ -593,6 +603,17 @@ module sxrv_viq #(
         if (disp_fire_o[p])
           assert (!(barrier_valid && (age[sel_idx[p]] > barrier_age)))
             else $error("sxrv_viq: slot %0d dispatched past a live fence", sel_idx[p]);
+      end
+      // A store or a DMA launch is only dispatched when it is the head, because its unit will not
+      // take it until the commit grant names the head entry. The candidate filter above enforces
+      // the rule; this checks the rule that actually fired.
+      for (int unsigned p = 0; p < PORTS; p++) begin
+        if (disp_fire_o[p] &&
+            (sxrv_pkg::sxrv_is_store(ent[sel_idx[p]].op) ||
+             sxrv_pkg::sxrv_launches_dma(ent[sel_idx[p]].op)))
+          assert (age[sel_idx[p]] == '0)
+            else $error("sxrv_viq: irreversible slot %0d dispatched at age %0d, not at the head",
+                        sel_idx[p], age[sel_idx[p]]);
       end
     end
   end

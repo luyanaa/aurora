@@ -50,6 +50,8 @@ module tb_sxrv_mx_tilemap;
   logic        base_shadow;
   logic [SB-1:0] base_slot;
   logic [SB-1:0] dst_slot;
+  logic        preserve_base;
+  logic        base_saved;
   logic        auto_reload;
   logic        evict_valid;
   logic [2:0]  evict_id;
@@ -60,7 +62,7 @@ module tb_sxrv_mx_tilemap;
   logic [XID_W-1:0] done_xid, commit_xid;
   logic        pending, pending_ready;
   logic [2:0]  pending_id;
-  logic [31:0] perf_publish, perf_rollback, perf_evict;
+  logic [31:0] perf_publish, perf_rollback, perf_evict, perf_reload;
 
   sxrv_mx_tilemap #(
       .NTILES(NTILES),
@@ -82,6 +84,8 @@ module tb_sxrv_mx_tilemap;
       .base_shadow_o   (base_shadow),
       .base_slot_o     (base_slot),
       .dst_slot_o      (dst_slot),
+      .preserve_base_o (preserve_base),
+      .base_saved_i    (base_saved),
       .auto_reload_o   (auto_reload),
       .evict_valid_o   (evict_valid),
       .evict_id_o      (evict_id),
@@ -98,16 +102,18 @@ module tb_sxrv_mx_tilemap;
       .pending_id_o    (pending_id),
       .perf_publish_o  (perf_publish),
       .perf_rollback_o (perf_rollback),
-      .perf_evict_o    (perf_evict)
+      .perf_evict_o    (perf_evict),
+      .perf_reload_o   (perf_reload)
   );
 
   int unsigned checks;
   int unsigned errors;
+  bit          quiet;
 
   task automatic check_int(input string what, input longint got, input longint want);
     checks = checks + 1;
     if (got === want) begin
-      $display("PASS %s", what);
+      if (!quiet) $display("PASS %s", what);
     end else begin
       errors = errors + 1;
       $display("FAIL %s: got %0d want %0d", what, got, want);
@@ -117,7 +123,7 @@ module tb_sxrv_mx_tilemap;
   task automatic check_bit(input string what, input logic got, input logic want);
     checks = checks + 1;
     if (got === want) begin
-      $display("PASS %s", what);
+      if (!quiet) $display("PASS %s", what);
     end else begin
       errors = errors + 1;
       $display("FAIL %s: got %b want %b", what, got, want);
@@ -130,6 +136,7 @@ module tb_sxrv_mx_tilemap;
   // What an accepted start asked for. Sampled in the cycle the accept happens, because that is the
   // only cycle the answer exists.
   logic        g_base_shadow;
+  logic        g_preserve_base;
   logic        g_auto_reload;
   logic [SB-1:0] g_base_slot;
   logic [SB-1:0] g_dst_slot;
@@ -168,6 +175,7 @@ module tb_sxrv_mx_tilemap;
     g_base_shadow = base_shadow;
     g_base_slot   = base_slot;
     g_dst_slot    = dst_slot;
+    g_preserve_base = preserve_base;
     g_auto_reload = auto_reload;
     @(negedge clk);
     start_valid = 1'b0;
@@ -205,10 +213,59 @@ module tb_sxrv_mx_tilemap;
     #0;
   endtask
 
+  task automatic do_base_saved;
+    base_saved = 1'b1;
+    @(negedge clk);
+    base_saved = 1'b0;
+    #0;
+  endtask
+
   task automatic do_ack;
     evict_ack = 1'b1;
     @(negedge clk);
     evict_ack = 1'b0;
+    #0;
+  endtask
+
+  // Done and retirement publication on the same edge: the map must publish the completed version
+  // directly rather than dropping the commit because the ready bit was still registered.
+  task automatic do_done_commit(input logic [IDX_W-1:0] idx, input logic [XID_W-1:0] xid);
+    done_valid   = 1'b1;
+    done_idx     = idx;
+    done_xid     = xid;
+    commit_valid = 1'b1;
+    commit_idx   = idx;
+    commit_xid   = xid;
+    @(negedge clk);
+    done_valid   = 1'b0;
+    commit_valid = 1'b0;
+    #0;
+  endtask
+
+  // A retirement commit and a younger squash on the same edge. Commit wins: the result is
+  // architectural and the squash only cancels what the cancel would have dropped.
+  task automatic do_kill_commit(input logic [IDX_W-1:0] idx, input logic [XID_W-1:0] xid);
+    kill         = 1'b1;
+    commit_valid = 1'b1;
+    commit_idx   = idx;
+    commit_xid   = xid;
+    @(negedge clk);
+    kill         = 1'b0;
+    commit_valid = 1'b0;
+    #0;
+  endtask
+
+  task automatic do_reset;
+    start_valid  = 1'b0;
+    kill         = 1'b0;
+    done_valid   = 1'b0;
+    commit_valid = 1'b0;
+    evict_ack    = 1'b0;
+    base_saved   = 1'b0;
+    rst_n        = 1'b0;
+    @(negedge clk);
+    rst_n        = 1'b1;
+    @(negedge clk);
     #0;
   endtask
 
@@ -226,9 +283,117 @@ module tb_sxrv_mx_tilemap;
   localparam logic [1:0] LOC_SH0  = 2'd1;
   localparam logic [1:0] LOC_SH1  = 2'd2;
 
+  // ------------------------------------------------------------------ architectural reference model
+  // One expected mapping per accumulator, plus the pending/event counts. The stress test below
+  // drives pseudo-random starts, kills, commits, base-saved pulses and evictions against this and
+  // checks both the mapping and the counters against the hardware on every operation.
+  logic        m_valid [NTILES];
+  logic        m_dirty [NTILES];
+  logic [1:0]  m_loc   [NTILES];
+  logic        m_pending;
+  int unsigned m_publish;
+  int unsigned m_rollback;
+  int unsigned m_evict;
+  int unsigned m_reload;
+
+  function automatic logic [1:0] slot_to_loc(input logic [SB-1:0] slot);
+    return (slot == SB'(0)) ? LOC_SH0 : LOC_SH1;
+  endfunction
+
+  task automatic model_reset;
+    for (int unsigned t = 0; t < NTILES; t++) begin
+      m_valid[t] = 1'b1;
+      m_dirty[t] = 1'b0;
+      m_loc[t]   = LOC_SRAM;
+    end
+    m_pending  = 1'b0;
+    m_publish  = 0;
+    m_rollback = 0;
+    m_evict    = 0;
+    m_reload   = 0;
+  endtask
+
+  task automatic check_model_map(input string tag);
+    for (int unsigned t = 0; t < NTILES; t++)
+      expect_map(tag, 3'(t), m_valid[t], m_dirty[t], m_loc[t]);
+  endtask
+
+  task automatic check_model_counters(input string tag);
+    check_int($sformatf("%s publish count", tag), longint'(perf_publish), longint'(m_publish));
+    check_int($sformatf("%s rollback count", tag), longint'(perf_rollback), longint'(m_rollback));
+    check_int($sformatf("%s evict count", tag), longint'(perf_evict), longint'(m_evict));
+    check_int($sformatf("%s reload count", tag), longint'(perf_reload), longint'(m_reload));
+    check_bit($sformatf("%s pending flag", tag), pending, m_pending);
+  endtask
+
+  // Start a pass while keeping the model in step with every eviction the map asks for. The
+  // eviction victim is checked against the model before it is acknowledged: a write-back of a
+  // value the model does not think is in that slot would be a mapping disagreement even if the
+  // hardware eventually converged.
+  task automatic model_start(input string tag, input logic [2:0] id, input logic ld,
+                             input logic st, input logic z,
+                             input logic [IDX_W-1:0] idx, input logic [XID_W-1:0] xid);
+    logic exp_res;
+    logic exp_pres;
+    logic exp_shadow;
+    logic exp_reload;
+    int unsigned guard;
+    logic [2:0] vid;
+    exp_res      = (m_loc[id] != LOC_SRAM);
+    exp_pres     = st && !exp_res;
+    exp_shadow   = !z && exp_res;
+    exp_reload   = !z && !ld && !exp_res;
+    arm_start(id, ld, st, z, idx, xid);
+    guard = 0;
+    while (!start_ready && (guard < 400)) begin
+      if (evict_valid) begin
+        // A request raised combinationally on the offering cycle has not been latched yet; an
+        // acknowledge on that edge is consumed by the latch branch, not the completion branch.
+        // Let it register first, then acknowledge exactly the latched victim.
+        @(negedge clk);
+        #0;
+        if (!start_ready && evict_valid) begin
+          // Sample the victim before acknowledging: once the eviction completes the request goes
+          // away and the combinational victim output falls back to its default.
+          vid = evict_id;
+          check_int($sformatf("%s evict victim %0d loc", tag, vid),
+                    longint'(m_loc[vid]), longint'(slot_to_loc(evict_slot)));
+          check_bit($sformatf("%s evict victim %0d not the base", tag, vid),
+                    exp_res && (vid == id), 1'b0);
+          do_ack;
+          m_loc[vid]   = LOC_SRAM;
+          m_dirty[vid] = 1'b0;
+          m_evict      = m_evict + 32'd1;
+        end
+      end else begin
+        @(negedge clk);
+        #0;
+      end
+      guard = guard + 1;
+    end
+    if (guard >= 400) $fatal(1, "tb_sxrv_mx_tilemap: %s start was never accepted", tag);
+    g_base_shadow   = base_shadow;
+    g_base_slot     = base_slot;
+    g_dst_slot      = dst_slot;
+    g_preserve_base = preserve_base;
+    g_auto_reload   = auto_reload;
+    check_bit($sformatf("%s preserve flag", tag), g_preserve_base, exp_pres);
+    check_bit($sformatf("%s base shadow flag", tag), g_base_shadow, exp_shadow);
+    check_bit($sformatf("%s auto reload flag", tag), g_auto_reload, exp_reload);
+    if (exp_shadow)
+      check_int($sformatf("%s base slot is the mapped slot", tag),
+                longint'(g_base_slot), longint'(exp_res ? ((m_loc[id] == LOC_SH1) ? 1 : 0) : 0));
+    if (exp_reload) m_reload = m_reload + 1;
+    @(negedge clk);
+    start_valid = 1'b0;
+    #0;
+    m_pending = 1'b1;
+  endtask
+
   initial begin
     checks = 0;
     errors = 0;
+    quiet  = 1'b0;
     clk    = 1'b0;
     rst_n  = 1'b0;
     kill   = 1'b0;
@@ -241,6 +406,7 @@ module tb_sxrv_mx_tilemap;
     start_idx   = '0;
     start_xid   = '0;
     evict_ack   = 1'b0;
+    base_saved  = 1'b0;
     done_valid  = 1'b0;
     done_idx    = '0;
     done_xid    = '0;
@@ -439,7 +605,298 @@ module tb_sxrv_mx_tilemap;
     // Three write-backs: T5's explicit one (acc1 leaving slot 0), T8's implicit one and T10's, where
     // the start had to make room. All three name a committed version and none of them the pass asking.
     check_int("T9 evictions counted", longint'(perf_evict), 3);
+    check_int("T9 auto-reloads counted", longint'(perf_reload), 1);
     check_bit("T9 the unit is idle at the end", pending, 1'b0);
+
+    // ---------------------------------------------------------------- T11 zero over resident
+    // A zeroed acquire over a resident accumulator replaces the base but must not consume the old
+    // committed version: while it runs, the map still names the old slot; a squash drops only the
+    // new working slot; and at commit the old slot is released. The leak this catches is the one
+    // where the zero path read no shadow and therefore forgot to own it.
+    do_reset;
+    start_pass(3'd0, 1'b1, 1'b0, 1'b0, 4'd20, 16'h2001);   // acc0 resident in slot 0
+    do_done(4'd20, 16'h2001);
+    do_commit(4'd20, 16'h2001);
+    expect_map("T11 acc0 resident", 3'd0, 1'b1, 1'b1, LOC_SH0);
+    check_int("T11 one publication", longint'(perf_publish), 1);
+    do_kill;
+
+    start_pass(3'd0, 1'b1, 1'b0, 1'b1, 4'd21, 16'h2002);   // zero acquire over resident
+    check_bit("T11 zero over resident reads no base", g_base_shadow, 1'b0);
+    check_int("T11 ... and works in the other slot", longint'(g_dst_slot), 1);
+    expect_map("T11 the old version stays mapped while zero runs", 3'd0, 1'b1, 1'b1, LOC_SH0);
+    do_kill;
+    check_int("T11 zero rollback counted", longint'(perf_rollback), 1);
+    expect_map("T11 zero rollback preserves the old version", 3'd0, 1'b1, 1'b1, LOC_SH0);
+
+    // The next pass must still find slot 0 as the base and slot 1 as the destination: both slots
+    // were maintained across the rollback and neither leaked.
+    start_pass(3'd0, 1'b0, 1'b0, 1'b0, 4'd22, 16'h2003);
+    check_bit("T11 the next resident pass still reads a shadow", g_base_shadow, 1'b1);
+    check_int("T11 ... slot 0", longint'(g_base_slot), 0);
+    check_int("T11 ... into slot 1", longint'(g_dst_slot), 1);
+    do_kill;
+    check_int("T11 second rollback counted", longint'(perf_rollback), 2);
+
+    // Commit a zero acquire over the resident accumulator. The map moves to slot 1 and the old
+    // slot 0 must be released in the same cycle: a cold acquire of another accumulator has to find
+    // it free with no eviction. That probe is the explicit leak check.
+    start_pass(3'd0, 1'b1, 1'b0, 1'b1, 4'd23, 16'h2004);
+    do_done(4'd23, 16'h2004);
+    do_commit(4'd23, 16'h2004);
+    expect_map("T11 zero acquire committed acc0", 3'd0, 1'b1, 1'b1, LOC_SH1);
+    check_int("T11 second publication", longint'(perf_publish), 2);
+    arm_start(3'd1, 1'b1, 1'b0, 1'b0, 4'd24, 16'h2005);
+    check_bit("T11 the old slot was released at commit", start_ready, 1'b1);
+    check_bit("T11 ... with no eviction needed", evict_valid, 1'b0);
+    wait_start;
+    check_int("T11 ... and is the destination", longint'(g_dst_slot), 0);
+    do_kill;
+    check_int("T11 third rollback counted", longint'(perf_rollback), 3);
+
+    // Zero-store over resident, squashed: same ownership rule, and the old version must still be
+    // visible and in the same slot.
+    start_pass(3'd0, 1'b1, 1'b1, 1'b1, 4'd25, 16'h2006);
+    check_bit("T11 zero-store over resident reads no base", g_base_shadow, 1'b0);
+    expect_map("T11 old version mapped while zero-store runs", 3'd0, 1'b1, 1'b1, LOC_SH1);
+    do_kill;
+    check_int("T11 fourth rollback counted", longint'(perf_rollback), 4);
+    expect_map("T11 zero-store rollback preserves old version", 3'd0, 1'b1, 1'b1, LOC_SH1);
+
+    // Commit it: a store publishes SRAM and frees both the working and old slots.
+    start_pass(3'd0, 1'b1, 1'b1, 1'b1, 4'd26, 16'h2007);
+    do_done(4'd26, 16'h2007);
+    do_commit(4'd26, 16'h2007);
+    expect_map("T11 zero-store over resident published SRAM", 3'd0, 1'b1, 1'b0, LOC_SRAM);
+    check_int("T11 third publication", longint'(perf_publish), 3);
+    // Both slots free: a cold zero-store (which still preserves the old SRAM tile) needs two and
+    // must be accepted without an eviction.
+    arm_start(3'd2, 1'b1, 1'b1, 1'b1, 4'd27, 16'h2008);
+    check_bit("T11 zero-store commit freed both slots", start_ready, 1'b1);
+    check_bit("T11 ... no eviction requested", evict_valid, 1'b0);
+    wait_start;
+    check_bit("T11 a cold zero-store still preserves the old base", g_preserve_base, 1'b1);
+    check_int("T11 ... in one slot", longint'(g_base_slot), 1);
+    check_int("T11 ... and computes in the other", longint'(g_dst_slot), 0);
+    expect_map("T11 cold zero-store map stays on the old SRAM base", 3'd2, 1'b1, 1'b0, LOC_SRAM);
+    do_base_saved;
+    expect_map("T11 cold zero-store promoted the old base", 3'd2, 1'b1, 1'b1, LOC_SH1);
+    do_done(4'd27, 16'h2008);
+    do_commit(4'd27, 16'h2008);
+    expect_map("T11 cold zero-store committed", 3'd2, 1'b1, 1'b0, LOC_SRAM);
+    check_bit("T11 idle after the zero group", pending, 1'b0);
+    check_int("T11 no evictions in the zero group", longint'(perf_evict), 0);
+
+    // ---------------------------------------------------------------- T12 cold-store preservation
+    // A cold store overwrites the only complete copy in SRAM, so the map allocates a preserve slot
+    // and the block copies the old tile there first. The map must keep naming SRAM until the copy
+    // is complete, then name the preserve slot while the pass is still pending; readback during the
+    // pending window therefore sees the old committed tile, never the partial destination.
+    do_reset;
+    start_pass(3'd3, 1'b1, 1'b1, 1'b0, 4'd30, 16'h3001);
+    check_bit("T12 a cold store asks for a preserve slot", g_preserve_base, 1'b1);
+    check_bit("T12 ... and reads no shadow", g_base_shadow, 1'b0);
+    check_int("T12 ... preserve copy in slot 1", longint'(g_base_slot), 1);
+    check_int("T12 ... destination in slot 0", longint'(g_dst_slot), 0);
+    check_bit("T12 pending before the copy", pending && !pending_ready, 1'b1);
+    expect_map("T12 readback before base_saved is SRAM", 3'd3, 1'b1, 1'b0, LOC_SRAM);
+    do_base_saved;
+    check_bit("T12 still pending after base_saved", pending, 1'b1);
+    expect_map("T12 readback during pending names the old copy", 3'd3, 1'b1, 1'b1, LOC_SH1);
+    do_kill;
+    check_bit("T12 kill after promotion drops the pending pass", pending, 1'b0);
+    expect_map("T12 the promoted old version survives the kill", 3'd3, 1'b1, 1'b1, LOC_SH1);
+    check_int("T12 one rollback", longint'(perf_rollback), 1);
+    // The accumulated value is still recoverable in slot 1, and the next pass reads it as a base.
+    start_pass(3'd3, 1'b0, 1'b0, 1'b0, 4'd31, 16'h3002);
+    check_bit("T12 the next pass finds the preserved version", g_base_shadow, 1'b1);
+    check_int("T12 ... in slot 1", longint'(g_base_slot), 1);
+    check_int("T12 ... and writes slot 0", longint'(g_dst_slot), 0);
+    do_kill;
+    check_int("T12 second rollback", longint'(perf_rollback), 2);
+
+    // Drain it home: a resident store commits SRAM and releases both slots.
+    start_pass(3'd3, 1'b1, 1'b1, 1'b0, 4'd32, 16'h3003);
+    check_bit("T12 a resident store needs no preserve copy", g_preserve_base, 1'b0);
+    check_bit("T12 ... and reads the shadow", g_base_shadow, 1'b1);
+    do_done(4'd32, 16'h3003);
+    do_commit(4'd32, 16'h3003);
+    expect_map("T12 resident store published SRAM", 3'd3, 1'b1, 1'b0, LOC_SRAM);
+    check_int("T12 one publication", longint'(perf_publish), 1);
+
+    // A cold store killed before its copy was promoted must release both slots again; the old
+    // version is still in SRAM so the map stays SRAM. A second cold store must be allocatable with
+    // no eviction, which is the leak check.
+    start_pass(3'd4, 1'b1, 1'b1, 1'b0, 4'd33, 16'h3004);
+    check_bit("T12 second cold store preserves", g_preserve_base, 1'b1);
+    do_kill;
+    check_int("T12 third rollback", longint'(perf_rollback), 3);
+    expect_map("T12 unpromoted cold-store kill leaves SRAM mapping", 3'd4, 1'b1, 1'b0, LOC_SRAM);
+    arm_start(3'd4, 1'b1, 1'b1, 1'b0, 4'd34, 16'h3005);
+    check_bit("T12 both slots were released by the unpromoted kill", start_ready, 1'b1);
+    check_bit("T12 ... with no eviction", evict_valid, 1'b0);
+    wait_start;
+    do_base_saved;
+    do_done(4'd34, 16'h3005);
+    do_commit(4'd34, 16'h3005);
+    expect_map("T12 cold store committed SRAM", 3'd4, 1'b1, 1'b0, LOC_SRAM);
+    check_int("T12 second publication", longint'(perf_publish), 2);
+    check_int("T12 no evictions in the preserve group", longint'(perf_evict), 0);
+    check_int("T12 no reloads in the preserve group", longint'(perf_reload), 0);
+
+    // ---------------------------------------------------------------- T13 protocol precedence
+    // Commit and kill on the same edge: retirement publication wins, the pending version is
+    // published, and the squash does not count as a rollback of a committed result.
+    do_reset;
+    start_pass(3'd0, 1'b1, 1'b0, 1'b0, 4'd40, 16'h4001);
+    do_done(4'd40, 16'h4001);
+    do_kill_commit(4'd40, 16'h4001);
+    expect_map("T13 commit wins over a same-cycle kill", 3'd0, 1'b1, 1'b1, LOC_SH0);
+    check_bit("T13 pending cleared by the commit/kill edge", pending, 1'b0);
+    check_int("T13 one publication", longint'(perf_publish), 1);
+    check_int("T13 no rollback counted for the committed pass", longint'(perf_rollback), 0);
+
+    // Done and commit on the same edge: the pass was not ready before the edge, but the completion
+    // and retirement arrive together and must publish directly instead of dropping the commit.
+    start_pass(3'd0, 1'b0, 1'b0, 1'b0, 4'd41, 16'h4002);
+    check_int("T13 second pass works in slot 1", longint'(g_dst_slot), 1);
+    do_done_commit(4'd41, 16'h4002);
+    expect_map("T13 done+commit publishes on the same edge", 3'd0, 1'b1, 1'b1, LOC_SH1);
+    check_bit("T13 pending cleared by done+commit", pending, 1'b0);
+    check_int("T13 second publication", longint'(perf_publish), 2);
+    check_int("T13 still no rollbacks", longint'(perf_rollback), 0);
+
+    // A reload is counted when a pass without load finds its accumulator in SRAM; a pass that
+    // explicitly asked to load does not count. Kill with no pending version must not roll back.
+    start_pass(3'd1, 1'b0, 1'b0, 1'b0, 4'd42, 16'h4003);
+    check_bit("T13 cold no-load pass is a reload", g_auto_reload, 1'b1);
+    check_int("T13 one reload counted", longint'(perf_reload), 1);
+    do_kill;
+    check_int("T13 rollback counted for that pending pass", longint'(perf_rollback), 1);
+    do_kill;
+    check_int("T13 an idle kill does not roll back", longint'(perf_rollback), 1);
+    start_pass(3'd2, 1'b1, 1'b0, 1'b0, 4'd43, 16'h4004);
+    check_bit("T13 an explicit load is not a reload", g_auto_reload, 1'b0);
+    do_kill;
+    check_int("T13 reload count unchanged by an explicit load", longint'(perf_reload), 1);
+
+    // ---------------------------------------------------------------- T14 repeated eviction stress
+    // 1024 pseudo-random operations over all eight accumulators, including zero acquires over
+    // resident state, zero stores, cold stores with preserve promotion and rollback at every point
+    // the map permits. The software reference model owns the architectural mapping and all four
+    // counters; the DUT must agree on every mapping, every victim and every count. This is the
+    // long-run slot-leak and eviction-path differential the short scenarios cannot be.
+    do_reset;
+    model_reset;
+    quiet = 1'b1;
+    begin
+      int unsigned rng;
+      int unsigned touched;
+      rng     = 32'h51A7C0DE;
+      touched = 0;
+      for (int unsigned iter = 0; iter < 1024; iter++) begin
+        int unsigned kind;
+        logic [2:0] aid;
+        logic ld, st, z;
+        logic [IDX_W-1:0] iidx;
+        logic [XID_W-1:0] ixid;
+        // A small deterministic LCG; the low bits are used for kind and accumulator and are mixed
+        // by the multiply-add, so successive operations are not correlated with slot parity.
+        rng  = (rng * 32'd1664525) + 32'd1013904223;
+        kind = int'(rng[31:24]) % 9;
+        aid  = 3'(rng[23:21]);
+        touched = touched | (32'd1 << aid);
+        iidx = IDX_W'(iter);
+        ixid = XID_W'(32'h0000A000 + iter + 1);
+        ld = 1'b0;
+        st = 1'b0;
+        z  = 1'b0;
+        case (kind)
+          0: begin ld = 1'b1; st = 1'b0; z = 1'b0; end
+          1: begin ld = 1'b0; st = 1'b0; z = 1'b0; end
+          2: begin ld = 1'b1; st = 1'b1; z = 1'b0; end
+          3: begin ld = 1'b0; st = 1'b1; z = 1'b0; end
+          4: begin ld = 1'b1; st = 1'b0; z = 1'b1; end
+          5: begin ld = 1'b1; st = 1'b1; z = 1'b1; end
+          6: begin ld = 1'b1; st = 1'b0; z = 1'b0; end   // done then kill
+          7: begin ld = 1'b0; st = 1'b0; z = 1'b0; end   // kill before done
+          default: begin ld = 1'b1; st = 1'b1; z = 1'b0; end // cold promote then kill
+        endcase
+        model_start($sformatf("T14[%0d]", iter), aid, ld, st, z, iidx, ixid);
+        check_bit($sformatf("T14[%0d] pending after start", iter), pending, 1'b1);
+        check_int($sformatf("T14[%0d] reload count after start", iter),
+                  longint'(perf_reload), longint'(m_reload));
+        if (kind <= 5) begin
+          // Complete and publish. A cold store promotes its old-version copy first; non-store
+          // passes do not need that pulse even when cold (the old SRAM home is untouched).
+          if (g_preserve_base) begin
+            do_base_saved;
+            m_loc[aid]   = slot_to_loc(g_base_slot);
+            m_dirty[aid] = 1'b1;
+          end
+          do_done(iidx, ixid);
+          do_commit(iidx, ixid);
+          m_pending = 1'b0;
+          m_publish = m_publish + 1;
+          if (st) begin
+            m_loc[aid]   = LOC_SRAM;
+            m_dirty[aid] = 1'b0;
+          end else begin
+            m_loc[aid]   = slot_to_loc(g_dst_slot);
+            m_dirty[aid] = 1'b1;
+          end
+        end else if (kind == 6) begin
+          if (g_preserve_base) begin
+            do_base_saved;
+            m_loc[aid]   = slot_to_loc(g_base_slot);
+            m_dirty[aid] = 1'b1;
+          end
+          do_done(iidx, ixid);
+          do_kill;
+          m_pending  = 1'b0;
+          m_rollback = m_rollback + 1;
+        end else if (kind == 7) begin
+          if (g_preserve_base) begin
+            do_base_saved;
+            m_loc[aid]   = slot_to_loc(g_base_slot);
+            m_dirty[aid] = 1'b1;
+          end
+          do_kill;
+          m_pending  = 1'b0;
+          m_rollback = m_rollback + 1;
+        end else begin
+          // Store pass killed before or after the old-version copy is promoted: either way the old
+          // committed version must survive, and the model already placed it at the right place.
+          if (g_preserve_base) begin
+            if (rng[20]) begin
+              do_base_saved;
+              m_loc[aid]   = slot_to_loc(g_base_slot);
+              m_dirty[aid] = 1'b1;
+            end
+          end
+          do_done(iidx, ixid);
+          do_kill;
+          m_pending  = 1'b0;
+          m_rollback = m_rollback + 1;
+        end
+        check_bit($sformatf("T14[%0d] pending clear after operation", iter), pending, 1'b0);
+        expect_map($sformatf("T14[%0d] acc%0d", iter, aid), aid,
+                   m_valid[aid], m_dirty[aid], m_loc[aid]);
+        if ((iter % 64) == 63) begin
+          check_model_counters($sformatf("T14[%0d] counters", iter));
+          check_model_map($sformatf("T14[%0d] full map", iter));
+        end
+      end
+      check_model_counters("T14 final counters");
+      check_model_map("T14 final full map");
+      check_int("T14 all eight accumulators exercised", longint'(touched), longint'(32'hFF));
+      // The point of the stress is that the eviction path is actually exercised, not avoided by a
+      // lucky seed: a run with too few slots should write back far more than a handful of times.
+      check_bit("T14 eviction path exercised dozens of times", (perf_evict >= 32'd32), 1'b1);
+      check_bit("T14 reload path exercised", (perf_reload > 0), 1'b1);
+      check_bit("T14 rollback path exercised", (perf_rollback > 0), 1'b1);
+    end
+    quiet = 1'b0;
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mx_tilemap: %0d failure(s)", errors);

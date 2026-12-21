@@ -227,6 +227,8 @@ module tb_sxrv_sequencer;
   logic [7:0]  arch_v2;
   logic [7:0]  arch_v3;
   bit          saw_result_71;
+  logic [63:0] result_data_71;
+  logic [4:0]  result_rd_71;
   bit          saw_barrier;
   bit          saw_dual;
   // The dispatch packet's rename fields, kept by id: chaining is a statement about which physical
@@ -241,6 +243,8 @@ module tb_sxrv_sequencer;
     if (!rst_n) begin
       for (int unsigned i = 0; i < 256; i++) dispatch_time[i] <= 0;
       saw_result_71 <= 1'b0;
+      result_data_71 <= '0;
+      result_rd_71   <= '0;
       saw_barrier   <= 1'b0;
       saw_dual      <= 1'b0;
     end else begin
@@ -261,7 +265,11 @@ module tb_sxrv_sequencer;
       end
       for (int unsigned p = 0; p < DISP_PORTS; p++)
         if (disp_fire[p]) dis_vl <= disp_req[p].vl;
-      if (result_valid && result_ready && result_id == 8'd71) saw_result_71 <= 1'b1;
+      if (result_valid && result_ready && result_id == 8'd71) begin
+        saw_result_71 <= 1'b1;
+        result_data_71 <= result_data;
+        result_rd_71   <= result_rd;
+      end
     end
   end
 
@@ -822,15 +830,24 @@ module tb_sxrv_sequencer;
     check("T7 drained", empty);
 
     // ------------------------------------------------------------------ T8 dma.wait
+    // dma.wait has no execution unit: it stays at the head of the VIQ and completes there when the
+    // DMA bitmap reports its tag, then retires through the scalar result port carrying status zero.
+    // There is therefore no dispatch packet for id 71 at any point - the previous version of this
+    // test expected one and could never pass.
     issue(enc_dma(5'd0), 8'd70);
     issue(enc_dmawait(3'd3, 5'd5), 8'd71);
     issue(INSTR_VALU[3], 8'd72);
     wait_cycles(30);
-    check("T8 dma.wait not dispatched without its tag", dispatch_time[71] == 0);
+    check("T8 dma.wait is never dispatched without its tag", dispatch_time[71] == 0);
+    check("T8 dma.wait has not retired without its tag", !saw_result_71);
+    check("T8 queue is held by the waiting instruction", !empty);
     dma_done[3] = 1'b1;
     wait_cycles(10);
-    check("T8 dma.wait dispatched once the tag completed", dispatch_time[71] != 0);
+    check("T8 dma.wait is not dispatched once the tag completes either", dispatch_time[71] == 0);
     check("T8 scalar result observed for the wait", saw_result_71);
+    check("T8 the wait writes its status to rd = x5", result_rd_71 == 5'd5);
+    check("T8 a successful wait reports status zero", result_data_71 == 64'd0);
+    check("T8 the wait raises no fault", !saw_fault && !fault_valid);
     wait_cycles(30);
     check("T8 drained", empty);
     dma_done = '0;
@@ -1242,6 +1259,41 @@ module tb_sxrv_sequencer;
     wait_empty(400);
     check("T20 both drain once the unit is free", empty);
     check("T20 and the store did dispatch after the load", dispatch_time[8'd243] != 0);
+
+    // ------------------------------------------- T21 a DMA launch is granted like a store
+    // The copy engine writes memory on its own bus after `dma.2d` completes, so its launch has the
+    // same pre-retire permission as a store: the grant names the head and the launch is not offered
+    // to the unit until it does. The second half is the dispatch half of the same rule - behind an
+    // older entry that has not run, the DMA is not dispatched at all (its unit would refuse it
+    // without the grant, and holding a dispatch port for it would prevent the older entry from
+    // becoming head).
+    issue(enc_dma(5'd0), 8'd244);
+    saw_commit     = 1'b0;
+    commit_at_head = 1'b0;
+    for (int unsigned n = 0; n < 400; n = n + 1) begin
+      @(negedge clk);
+      if (st_commit_valid) begin
+        saw_commit     = 1'b1;
+        commit_at_head = (st_commit_idx == 4'(dut.i_viq.head));
+      end
+      if (empty) break;
+    end
+    check("T21 a dma.2d at the head is granted its launch", saw_commit);
+    check("T21 the DMA launch grant names the head of the queue", commit_at_head);
+    check("T21 the launch grant is withdrawn once it retires", !st_commit_valid);
+
+    fu_hold[int'(sxrv_pkg::FU_VFU)] = 1'b1;
+    issue(INSTR_VALU[0], 8'd245);
+    issue(enc_dma(5'd0), 8'd246);
+    wait_cycles(20);
+    check("T21 a dma.2d waits behind an older entry that has not run",
+          dispatch_time[8'd246] == 0);
+    check("T21 and is not granted its launch while it is not the head", !st_commit_valid);
+    fu_hold[int'(sxrv_pkg::FU_VFU)] = 1'b0;
+    wait_dispatch(8'd246, 400);
+    wait_empty(400);
+    check("T21 the DMA drains once the older entry retires", empty);
+    check("T21 and the DMA then dispatches", dispatch_time[8'd246] != 0);
 
     // ---------------------------------------- T19 M0.3: a held issue port must not rename
     // hold_i is high for the cycle after every acknowledgement, and CVA6 holds issue_valid through

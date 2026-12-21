@@ -690,6 +690,10 @@ module sxrv_backend #(
   logic                         mxu_gate_sink;
   logic [MX_N-1:0][MX_N-1:0][31:0] mxu_tile_sink;
   logic [31:0]                  mxu_cycles_sink;
+  logic [31:0]                  mxu_reload_sink;
+  logic [31:0]                  mxu_retire_wait_sink;
+  logic [31:0]                  mxu_fedp_sink;
+  logic [31:0]                  mxu_stall_sink;
   /* verilator lint_on UNUSEDSIGNAL */
 
   for (genvar f = 0; f < NUM_FU; f++) begin : gen_reserved
@@ -738,22 +742,41 @@ module sxrv_backend #(
           .busy_o         (mxu_busy_sink),
           .commit_wait_o  (mxu_gate_sink),
           .tile_o         (mxu_tile_sink),
-          .perf_cycles_o  (mxu_cycles_sink)
+          .perf_cycles_o  (mxu_cycles_sink),
+          .perf_reload_o  (mxu_reload_sink),
+          .perf_retire_wait_o(mxu_retire_wait_sink),
+          .perf_fedp_active_o(mxu_fedp_sink),
+          .perf_operand_stall_o(mxu_stall_sink)
       );
     end else if (f == int'(sxrv_pkg::FU_DMA)) begin : gen_dma
       // The copy engine and its port. `dma.2d` is a *launch*: the instruction completes when the
       // descriptor has been accepted, and the copy runs for however long it runs. That is why the
       // completion channel here is the start handshake and not the end of the copy - the end is the
       // bitmap, which `dma.wait` reads.
+      //
+      // A launch writes memory on a bus of its own, so it takes the same pre-retire permission as a
+      // store: the descriptor is not accepted until the queue's grant names this exact (idx, xid)
+      // head entry. Before that an older instruction could still fault or be redirected, and a copy
+      // already in flight could not be recalled. The grant is part of both the offer and the ready,
+      // so the unit accepts exactly what the queue counts as dispatched.
+      logic                 dma_commit_match;
+      logic                 dma_ready_raw;
+      logic                 dma_offer_valid;
       logic                 dma_start;
-      // Observation ports without a consumer in this build: the busy flag restates `unit_ready`,
-      // and the three counters belong to a perf channel that has not been widened to the DMA.
+      // Observation ports without a consumer in this build: the busy flag restates raw engine
+      // readiness, and the three counters belong to a perf channel that has not been widened to
+      // the DMA.
       /* verilator lint_off UNUSEDSIGNAL */
       logic                 dma_busy;
       logic [31:0]          dma_bytes, dma_ops, dma_tx;
       /* verilator lint_on UNUSEDSIGNAL */
 
-      assign dma_start = unit_valid[f] && unit_ready[f];
+      assign dma_commit_match = st_commit_valid_i &&
+                                (st_commit_idx_i == unit_req[f].idx) &&
+                                (st_commit_xid_i == unit_req[f].xid);
+      assign dma_offer_valid  = unit_valid[f] && dma_commit_match && !kill;
+      assign unit_ready[f]    = dma_ready_raw && dma_commit_match && !kill;
+      assign dma_start        = dma_offer_valid && dma_ready_raw;
 
       // A unit's completion is a pulse with the index and the transaction id of the operation it
       // finished; the launch's is the cycle the descriptor was taken. The record is built in
@@ -769,13 +792,15 @@ module sxrv_backend #(
           dma_done_rec      <= '0;
         end else begin
           dma_done_vld      <= dma_start && !kill;
-          dma_done_rec.idx  <= unit_req[f].idx;
-          dma_done_rec.xid  <= unit_req[f].xid;
-          dma_done_rec.data <= '0;
-          dma_done_rec.fault<= 1'b0;
-          dma_done_rec.cause<= 4'd0;
-          dma_done_rec.flags<= '0;
-          dma_done_rec.tval <= '0;
+          if (dma_start && !kill) begin
+            dma_done_rec.idx  <= unit_req[f].idx;
+            dma_done_rec.xid  <= unit_req[f].xid;
+            dma_done_rec.data <= '0;
+            dma_done_rec.fault<= 1'b0;
+            dma_done_rec.cause<= 4'd0;
+            dma_done_rec.flags<= '0;
+            dma_done_rec.tval <= '0;
+          end
         end
       end
 
@@ -794,9 +819,14 @@ module sxrv_backend #(
       ) u_dma (
           .clk_i          (clk_i),
           .rst_ni         (rst_ni),
-          .flush_i        (kill),
-          .start_valid_i  (unit_valid[f]),
-          .start_ready_o  (unit_ready[f]),
+          // The launch is pre-retire permitted before the engine leaves idle, so a flush after it
+          // belongs to a younger redirect and must not cancel a copy that was already committed to
+          // memory. The standalone engine keeps its fetch-abort kill rule for callers that launch
+          // without a commit gate; the backend never issues such a launch, so the kill is tied off
+          // here instead of teaching the engine to distinguish the two cases.
+          .flush_i        (1'b0),
+          .start_valid_i  (dma_offer_valid),
+          .start_ready_o  (dma_ready_raw),
           .desc_addr_i    (unit_req[f].rs1[31:0]),
           .busy_o         (dma_busy),
           .dma_done_o     (dma_done_o),
@@ -836,6 +866,19 @@ module sxrv_backend #(
           .perf_ops_o     (dma_ops),
           .perf_tx_o      (dma_tx)
       );
+
+      // The copy engine's accept is its own start handshake; the queue counts a dispatch when the
+      // port ready is high. The two must be the same event, so the engine cannot leave idle behind
+      // the queue's back and the queue cannot count a launch the engine refused - the same
+      // invariant as the two memory units below.
+      // synopsys translate_off
+      always_ff @(posedge clk_i) begin
+        if (rst_ni)
+          assert (dma_start == (unit_valid[f] && unit_ready[f]))
+            else $error("sxrv_backend: DMA accept and queue dispatch disagree for idx=%0d",
+                        unit_req[f].idx);
+      end
+      // synopsys translate_on
     end else if ((f != int'(sxrv_pkg::FU_VFU)) && (f != int'(sxrv_pkg::FU_HBLSU)) &&
                  (f != int'(sxrv_pkg::FU_HOLSU)) &&
                  // Belt and braces: the branch above owns FU_MXU, and a reader should not have to

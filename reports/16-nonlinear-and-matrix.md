@@ -483,26 +483,31 @@ dependency graph forces:
 
 ## 16.6 What landed, and what it does not claim
 
-The matrix side of §16.3.3 and §16.3.4 is implemented as five RTL files and four benches, and
+The matrix side of §16.3.3 and §16.3.4 is implemented as seven RTL files and six benches, and
 `vmmacc.k32` now reaches arithmetic instead of a fault. The SFU side of §16.2 is **not**
 implemented — it is still a proposal, and the order in §16.4 is unchanged.
 
 | file | lines | what it is |
 | --- | --- | --- |
-| `rtl/sxrv/sxrv_mx_pkg.sv` | 229 | the five input formats, the alignment window's arithmetic, and the result encoder |
+| `rtl/sxrv/sxrv_mx_pkg.sv` | 265 | the five input formats, the alignment window's arithmetic, and the result encoder |
 | `rtl/sxrv/sxrv_mx_pe.sv` | 209 | one FEDP: `C + Σ a·b` over a word, `KW` words deep, **one rounding** |
 | `rtl/sxrv/sxrv_mx_acc.sv` | 115 | one accumulator tile: `bank = r ^ c`, `index = r`, any row or column in one cycle |
-| `rtl/sxrv/sxrv_mx_block.sv` | 461 | the block: PE array, active shadow, load / k-step / store sequencer, tails |
-| `rtl/sxrv/sxrv_mxu.sv` | 465 | the function unit: `vmmacc.k32` decoded, the block behind it, the panel store, the completion |
+| `rtl/sxrv/sxrv_mx_acc_pool.sv` | 79 | the eight-tile accumulator pool behind one coordinate port |
+| `rtl/sxrv/sxrv_mx_operand.sv` | 242 | the ping-pong operand panel store: epoch, commit, release and kill |
+| `rtl/sxrv/sxrv_mx_tilemap.sv` | 512 | eight accumulators, two slots, one pending version: allocation, publication, rollback, eviction |
+| `rtl/sxrv/sxrv_mx_block.sv` | 727 | the block: PE array, active shadow, load / k-step / gate / store / copy sequencer, tails, counters |
+| `rtl/sxrv/sxrv_mxu.sv` | 918 | the function unit: `vmmacc.k32` decoded, the block behind it, residency, eviction, the panel store, the completion |
 | `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
 | `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
-| `verif/tb_sxrv_mx_block.sv` | 426 | the pass, the accumulation, the tails, backpressure, residency, 140 checks |
-| `verif/tb_sxrv_mxu.sv` | 512 | the FU contract, the decode and its faults, `vl = 0`, the kill, residency, 345 checks |
+| `verif/tb_sxrv_mx_block.sv` | 964 | the pass, the accumulation, the tails, backpressure, residency, preserve copy, counters, 699 checks |
+| `verif/tb_sxrv_mx_operand.sv` | 378 | panel visibility, epochs, ping-pong, release and kill, 39 checks |
+| `verif/tb_sxrv_mx_tilemap.sv` | 912 | shadow lifetime, cold-store preservation, protocol precedence, 1024-operation stress, 10731 checks |
+| `verif/tb_sxrv_mxu.sv` | 1331 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, 7940 checks |
 
-`make sim-mx` runs all four: **696 checks, 0 errors**. `make lint` adds the five modules and a
+`make sim-mx` runs all six: **19 620 checks, 0 errors**. `make lint` adds the seven modules and a
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — and is
-deliberately **outside** `make check` for the same reason `sim-fpu` is. `make drivers` sees 30
+deliberately **outside** `make check` for the same reason `sim-fpu` is. `make drivers` sees 36
 modules, one driver per signal.
 
 What the benches actually establish, in the terms §16.2.7 asked for:
@@ -1199,6 +1204,33 @@ descriptor at a time; and the panel store behind the matrix unit is still writte
 `op_wr_en_i` rather than by a DMA with ownership, which is the next piece and the one that makes
 the copy engine feed something.
 
+### 16.11.5 The launch takes the pre-retire permission
+
+The launch/complete split has one consequence that the first wiring did not close: `dma.2d`
+retires when the descriptor is accepted, but the copy then keeps writing memory on its own bus
+after the instruction is gone. That side effect is as irreversible as a store, and the store rule
+from §16.18.1 applies unchanged:
+
+* `sxrv_pkg::sxrv_launches_dma(op)` (`op == OP_DMA2D`) joins `sxrv_needs_commit`, so the queue's
+  commit grant is high only while a head `dma.2d` has not completed;
+* `sxrv_viq` dispatches a DMA only at the head (`age == 0`), the same rule as a store, and asserts
+  that no store or DMA is ever dispatched at another age;
+* `sxrv_backend` gates the engine's `start_valid_i` and the queue-facing `unit_ready` with the same
+  condition - `st_commit_valid_i` naming the held entry's `(idx, xid)` and `!kill` - and records the
+  completion and `dma_done` record only on the actual launch (`dma_start`); the assertion that the
+  engine's accept equals the queue's dispatch makes the two sides one event;
+* the backend ties the engine's `flush_i` to zero. Every launch behind the backend has already been
+  granted, so a later kill belongs to a younger redirect and must not cancel a copy whose writes are
+  committed; the standalone `sxrv_dma` keeps its descriptor-fetch abort rule for ungranted callers.
+
+`tb_sxrv_core` T11b/T11c/T11d make the three cases explicit: a redirect while a younger DMA sits
+behind three vector adds finds the destination untouched and no completion bit; a younger DMA
+behind an older faulting `vmmacc` writes nothing and sets no bit when the fault flushes the tail;
+and a copy committed by a retired `dma.2d` finishes after a younger redirect lands while it is
+busy. `tb_sxrv_sequencer` T21 checks the grant and head-only dispatch directly: a head DMA is
+granted with the head idx, the grant is withdrawn after retirement, and a DMA behind a held older
+entry neither dispatches nor receives the grant until that entry retires.
+
 ## 16.12 The pack engine: the transpose a descriptor cannot express
 
 §16.10.5 ended with two modules that were not there and one that was not wired. The first of them is
@@ -1669,7 +1701,10 @@ memory system:
 
 ```systemverilog
 function automatic logic sxrv_commits_tile(input op_e op);   // op == OP_VMMACC
-function automatic logic sxrv_needs_commit(input op_e op);   // is_store(op) || commits_tile(op)
+function automatic logic sxrv_launches_dma(input op_e op);   // op == OP_DMA2D
+function automatic logic sxrv_needs_commit(input op_e op);
+  return sxrv_is_store(op) || sxrv_commits_tile(op) || sxrv_launches_dma(op);
+endfunction
 ```
 
 `commit_valid_o` in `sxrv_viq` uses it, so "irreversible" is defined once and the units cannot
@@ -1733,27 +1768,42 @@ core-level test below exists to catch.
 
 ### 16.18.5 What the benches establish
 
-* **`tb_sxrv_mx_block`, 247 checks** (was 178). Parked: no row written for six checked cycles, still
-  busy, no completion, refused dispatch. Granted late: `RM + 1` and the tile holds the products the
-  wait was protecting. Granted early: `RM + k + RM`, no parked cycle. Killed while parked: shadow
-  dropped, no write, no completion, and a *late* grant afterwards does not resurrect the pass.
-* **`tb_sxrv_mxu`, 544 checks** (was 481). `F1` withholds the grant and checks the pool's write strobe
-  never asserts while parked, then grants and checks the tile; `F2` names the wrong transaction and
-  the wrong slot before the right one; `F3` kills a parked pass and confirms a grant that arrives
-  afterwards writes nothing and completes nothing, and that the *next* pass parks again.
-* **`tb_sxrv_sequencer`, +4 checks** (T19). A `vmmacc` at the head is granted, the grant names the
-  head, and it is withdrawn once the entry is gone; a `vadd` at the head is granted nothing. The
-  second half matters because a grant that fired for everything would satisfy the first. The bench's
-  total is 172 checks with **one pre-existing failure** (`T8 dma.wait dispatched once the tag
-  completed`), which reproduces against HEAD's `sxrv_pkg`/`sxrv_viq` built from `git show` and is
-  therefore not from this change.
+* **`tb_sxrv_mx_block`, 699 checks** (was 247 in this section, 178 earlier). Parked: no row written
+  for six checked cycles, still busy, no completion, refused dispatch. Granted late: `RM + 1` and the
+  tile holds the products the wait was protecting. Granted early: `RM + k + RM`, no parked cycle.
+  Killed while parked: shadow dropped, no write, no completion, and a *late* grant afterwards does
+  not resurrect the pass. The same bench also covers the §16.19.5 P0/P1 additions: the partial-tail
+  full-tile store, the cold preserve copy with `base_saved_o` and first-step forwarding, flush
+  during `S_COPY` and `S_STORE`, and exact FEDP-active, operand-stall and retire-wait counters.
+* **`tb_sxrv_mxu`, 7940 checks** (was 544 in this section, 959 in §16.19.5, 1185 before the P1
+  additions). `F1` withholds the grant and checks the pool's write strobe never asserts while
+  parked, then grants and checks the tile and the `perf_retire_wait_o` count; `F2` names the wrong
+  transaction and the wrong slot before the right one; `F3` kills a parked pass and confirms a grant
+  that arrives afterwards writes nothing and completes nothing, and that the *next* pass parks
+  again. `D1b` checks `perf_reload_o` counts the auto-reload; `G` checks all four store-retire windows
+  cold and resident; `H` runs 1024 interleaved random operations over all eight accumulators against
+  a reference model; `H2` measures resident-pass throughput (details in §16.19.5).
+* **`tb_sxrv_sequencer`, 177 checks, 0 errors** (T19, +4 checks from the grant test). A `vmmacc` at
+  the head is granted, the grant names the head, and it is withdrawn once the entry is gone; a
+  `vadd` at the head is granted nothing. The second half matters because a grant that fired for
+  everything would satisfy the first. The earlier T8 `dma.wait` failure is fixed: `sxrv_viq` now
+  clears `result_data[head]` on `dma.wait` completion, so a successful wait that reuses a queue slot
+  returns zero instead of stale data. The pre-existing-failure note is obsolete and the bench's T8
+  now passes.
+* **`scripts/run_sim.sh` and `make check` failure propagation.** Every direct simulation invocation
+  in the Makefile is wrapped by `scripts/run_sim.sh`, which streams the bench output and exits
+  non-zero on a non-zero binary status, a standalone `FAIL` line, or a positive `errors=` count
+  (`errors=0` does not fail). The clean, positive-`errors=`, standalone-`FAIL`, and non-zero-exit
+  paths were exercised directly; `make check` now fails when a bench reports a failure instead of
+  hiding it behind a `$finish` exit status.
 * **`tb_sxrv_core`, T5d.** Every earlier matrix test in that bench asks the unit to *fault*. T5d
   issues a well-formed `vmmacc` (`vm = 1`, `fmt = MXF_INT8`, `tile = 5'd3`, `k = 8`) and requires the
   queue to empty and the unit's `perf_done` to move. Without the grant reaching the unit, the pass
   parks forever: no fault, correct arithmetic, and a wedged queue - a failure that no fault-based
   check in the file can see.
 
-`make mx-elab` still lints the 32 x 32 shape, and `make lint` is clean.
+`make mx-elab` still lints the 32 x 32 shape, `make lint` is clean, and `make check` exits 0 with
+every bench reporting `errors=0`.
 
 ## 16.19 The invariant: a committed version always exists
 
@@ -1836,28 +1886,43 @@ The state is the location table of the review's §7, cut down to what one pass i
 ```systemverilog
 mx_tile_map_t map_q [8];   // {valid, dirty, loc}  loc in {SRAM, SHADOW0, SHADOW1}
 logic         slot_hold_q [2];   // a slot is held by a committed version or by the pass in flight
-tile_pend_t   pend_q;            // one pass: {acc_id, dst_slot, src, store, idx, xid, ready}
+tile_pend_t   pend_q;            // one pass: {acc_id, dst_slot, has_old, old_slot,
+                                 //            old_promoted, preserve, store, idx, xid, ready}
 ```
 
 and the protocol is four events with one handshake that can stall:
 
 * **start** - `valid`/`ready`. The module answers where the base is (`base_shadow_o`/`base_slot_o`, or
   SRAM), allocates `dst_slot_o` (never a slot holding a committed version), and claims it immediately,
-  because the block writes into it from the first k-step.
+  because the block writes into it from the first k-step. A cold store (`store = 1`, base in SRAM)
+  also claims a second `preserve` slot, because it is about to overwrite the only committed copy; no
+  start is accepted in a kill cycle.
+* **base_saved** - the block finished copying a cold store's old SRAM base into the preserve slot;
+  the map promotes that slot to the committed old version before any store can begin.
 * **done** - the working version is complete. It is *not* architectural.
-* **commit** - `(idx, xid)` name the instruction; the mapping changes and the accumulator's previous
-  slot is released in the same cycle.
-* **kill** - the pending version and its slot are dropped. The mapping does not move.
+* **commit** - `(idx, xid)` name the instruction and the pending version must be ready
+  (`pending.ready || same-cycle done`); the mapping changes, and the working slot and the
+  accumulator's previous committed slot (resident base or promoted preserve copy) are released in
+  the same cycle. A commit names only a complete version: commit before done and a cold-store commit
+  before promotion are simulation `$fatal`s.
+* **kill** - the pending version and its destination slot are dropped. The mapping does not move: a
+  resident accumulator keeps its old committed slot, a cold store before promotion keeps SRAM, and
+  after promotion keeps the preserved old copy. A kill drops an unpromoted preserve slot but never
+  the promoted copy.
 * **evict** - `evict_valid_o` names a *committed* version that must go home before a start can be
   allocated; the caller drains it and pulses `evict_ack_i`. A kill does not cancel it, because a
   committed version going home is not speculative state.
 
-Two properties are checked structurally rather than argued for. A commit that names a pending version
-which has not reported done is a simulation `$fatal`, not a publish - a version that is still being
-computed is the one thing that must never become architectural. And every held slot must be named by
-the mapping that holds it (or be the pass in flight's destination): a slot marked occupied by an
-accumulator that the mapping does not place there is the leak that shows up, ten thousand cycles later,
-as a unit that cannot be allocated twice in a row.
+Those rules are backed by RTL rather than prose. Commit wins over a same-cycle kill and over a
+same-cycle done; the commit-ready requirement, cold-store promotion, and an unallocatable start
+with no victim each have a `$fatal` assertion, and elaboration rejects `NTILES != 8` or `NSLOT != 2`.
+The held-slot invariant names the mapping, the pending destination, and the pending preserve slot,
+so a slot held by nobody - or held for an accumulator the mapping does not place there - is caught
+rather than becoming a leak. Reset maps every accumulator as valid in SRAM; readback of a pending
+version resolves to the committed mapping (old SRAM before promotion, preserved copy after), never
+the partial destination. Finally, a partial M/N tail limits arithmetic only: `store = 1`
+materializes every accumulator row before the map moves to SRAM and frees the slots, so a stale
+home cannot survive behind a tail.
 
 ### 16.19.4 Residency stops being a legality property
 
@@ -1878,8 +1943,8 @@ changes the ISA.
 
 ### 16.19.5 What the bench establishes
 
-**`tb_sxrv_mx_tilemap`, 123 checks.** T3–T6 are the four scenarios the review names, each as a
-sequence; T7/T8/T10 and T9 round out the protocol and counters:
+**`tb_sxrv_mx_tilemap`, 10731 checks.** T3–T6 are the four scenarios the review names, each as a
+sequence; T7/T8/T10 and T9 round out the protocol and counters; T11–T14 add the audit P0/P1 cases:
 
 * **T3 (§2.1)** - I0 commits into slot 0; I1 reads slot 0 and accumulates in slot 1; the squash drops
   I1 and the mapping still says slot 0. The evidence that the committed version survived is not the
@@ -1896,21 +1961,44 @@ sequence; T7/T8/T10 and T9 round out the protocol and counters:
 * **T7/T8/T10** - the zeroed acquire reads no base; a `done` or a `commit` naming another instruction
   changes nothing; a `load = 0` pass on a cold accumulator reports a reload instead of faulting.
 * **T9** - 7 publications, 5 rollbacks, 3 write-backs, each counted.
+* **T11 (zero over resident)** - a zeroed acquire over a resident accumulator keeps the old version
+  mapped while it runs, survives a squash, releases the old slot only on commit (a following cold
+  acquire fits without eviction), and a zero-store over resident publishes SRAM and frees both slots;
+  a cold zero-store still allocates a preserve slot and promotes its old base.
+* **T12 (cold-store preservation)** - a cold store claims a preserve slot and destination, readback
+  is SRAM before `base_saved` and the preserved old copy during pending, a resident store needs no
+  copy, a kill after promotion keeps the preserved version, and a kill before promotion releases both
+  slots and leaves the SRAM mapping.
+* **T13 (protocol precedence)** - a same-cycle commit and kill publishes the committed version with no
+  rollback; a same-cycle done and commit publishes directly; reloads are counted only for a cold
+  `load = 0` pass; an idle kill counts no rollback.
+* **T14 (repeated-eviction stress)** - 1024 pseudo-random operations over all eight accumulators
+  against a reference model of the mapping, victim policy and all four counters. All eight
+  accumulators are touched, eviction (≥32), reload and rollback paths are exercised, and mapping and
+  counters agree with the model throughout and at the end.
 
 `make drivers` reports 36 modules with one driver per signal, `make lint` is clean including the new
 top, and `make sim-mx` runs the new bench in sequence with the rest of the matrix unit's.
 
-**`tb_sxrv_mx_block`, 472 checks.** The block's bench carries the storage evidence the tile map
+**`tb_sxrv_mx_block`, 699 checks.** The block's bench carries the storage evidence the tile map
 cannot: that a resident pass reads the committed slot on its first k-step and writes the other,
 that `tile_o` and `perf_cycles_o` show the k-cycle cost rather than a hidden copy, that tail elements
 are copied from the base on the first write, that a resident pass never reads the stale banked
 tile, that a spill writes a committed slot home with no arithmetic and no completion, that a zeroed
 acquire clears the destination and skips the load, that shadow row and column readback have the
 same one-cycle registered latency as the SRAM path, and that a kill outside the store, or in the
-gate, writes nothing and reports nothing. `tb_sxrv_mx_block` is the bench that makes the k-cycle
-resident-pass claim of §16.19.2 a measurement rather than an assertion.
+gate, writes nothing and reports nothing. Added for the audit: a resident partial-tail store writes
+every row of the tile (not just rows inside the M tail), a spill ignores the tail and writes the whole
+tile, a cold preserve copy computes from the copied base with first-step forwarding and carries its
+tail, zeroed cold preserve still saves the old base, `base_saved_o` pulses exactly once and is not a
+level, a flush during `S_COPY` abandons the copy with no pulse/done and leaves SRAM untouched, and a
+flush during `S_STORE` writes every row while suppressing completion. The observation counters are
+checked exactly: FEDP-active cycles equal the fired k steps, operand stalls count the three withheld
+beats and zero when unblocked, and retire-wait equals the measured gate park (zero on an early
+grant). `tb_sxrv_mx_block` is the bench that makes the k-cycle resident-pass claim of §16.19.2 a
+measurement rather than an assertion.
 
-**`tb_sxrv_mxu`, 959 checks.** The instruction-level bench now drives the retire publication
+**`tb_sxrv_mxu`, 7940 checks.** The instruction-level bench now drives the retire publication
 separately from the pre-retire store grant. `D1b`, `E5`, and `D7`'s `tile = 4` state the relaxed
 residency rule; `E1`/`E2` expect shadow readback and the tile map's rollback of a killed drain;
 `E6` withholds retirement and observes a pending version: the unit reports done without waiting for
@@ -1918,8 +2006,19 @@ retirement, refuses the next dispatch, ignores commits naming another `(idx, xid
 the matching retire commit, and drops a completed-but-unpublished version on a kill while the
 committed slot survives. `E7` fills both slots and forces an eviction: the victim spills home,
 the waiting pass is retried into the freed slot, and a kill during the spill lets the write-back
-finish and acknowledge while aborting the waiting pass. `make sim-mx` now runs six benches -
-161 + 50 + 472 + 39 + 123 + 959 = **1 804 checks, 0 errors**.
+finish and acknowledge while aborting the waiting pass. `E2`/`E3`/`E4` were reconciled with cold-store
+preservation: a killed cold drain leaves the old committed version visible in the promoted preserve
+slot, so the following `load = 0` pass is a resident pass rather than an auto-reload, and cold
+zeroed stores pay the preserve copy and expect `OP_CYCLES`. `F1`/`F2`/`F3` cover the commit gate and
+`F1` checks that the park is counted by `perf_retire_wait_o`; `D1b` checks `perf_reload_o` counts the
+auto-reload. `G` exercises all four store-retire windows (in `S_GATE`, after the first `S_STORE` row,
+after the last row before done, after done before retirement) for a cold accumulator and a resident
+one, requiring the old committed version to survive each. `H` runs 1024 interleaved random operations
+over all eight accumulators against a reference model: fedp=3072 (exact 1024 × k), stall=0,
+retire_wait=0, reload=462, evict=420, with every accumulator's final tile matching. `H2` measures 64
+resident K-blocks on one accumulator: 192 block cycles (3 per pass vs 11 one-shot; 6 per op including
+handshake), exact FEDP-active count, and zero reload/stall/retire-wait. `make sim-mx` now runs six
+benches - 161 + 50 + 699 + 39 + 10731 + 7940 = **19 620 checks, 0 errors**.
 
 ### 16.19.6 What landed, and what remains
 
@@ -1951,16 +2050,33 @@ All three implementation steps from the plan have landed:
 3. **The decoder's residency rule.** The old condition requiring `shadow_valid` and a matching
    owner for `load = 0` is gone. `zero` without `load` remains illegal, while a `load = 0` pass on
    an accumulator in SRAM is now a legal `auto_reload`, matching §16.19.4.
+4. **Audit closure (P0/P1).** Slot ownership is split from `base_shadow_o`: a zeroed acquire over a
+   resident accumulator keeps the old committed slot (`has_old`/`old_slot`), preserves it across a
+   squash, and releases it only when the new version retires. A `store = 1` pass materializes every
+   accumulator row regardless of M/N tails; a cold store first copies the old SRAM base into a
+   preserve slot (`S_COPY`/`base_saved_o`), so pending readback and a kill in any store-retire window
+   still see the old committed version. The tile map enforces commit-over-kill and commit-over-done
+   precedence, an explicit commit-ready requirement, cold-store promotion, no start on a kill edge,
+   eviction survival across a kill, and geometry/held-slot assertions. `sxrv_viq` clears
+   `result_data[head]` on `dma.wait` completion, fixing the stale-slot T8 failure; `tb_sxrv_shim`
+   T6, which had been passing on the same stale result slot by expecting a VFU constant for a wait,
+   now checks the zero status and that the wait dispatches no unit. The Makefile's direct simulation
+   invocations now go through `scripts/run_sim.sh` so bench failures fail `make check`. The DMA
+   launch's pre-retire permission (§11.2 of the review) is closed by adding `OP_DMA2D` to
+   `sxrv_needs_commit`, extending the head-only dispatch rule to a DMA launch, gating the
+   `sxrv_backend` DMA start handshake on the `(idx, xid)` commit match and `!kill`, and tying the
+   backend engine's `flush_i` off so a committed copy survives a younger redirect (§16.11.5);
+   `tb_sxrv_sequencer` T21 and `tb_sxrv_core` T11b–T11d exercise the grant, wrong-path redirect,
+   older-fault flush and committed-copy cases.
 
 `make lint`, `make drivers` (36 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
-the 32 x 32 shape), `make overlay` (all five patches apply), `make sim-shim` (63 checks, 0 errors),
+the 32 x 32 shape), `make overlay` (all five patches apply), `make sim-shim` (64 checks, 0 errors),
 and `make soc-elab` (the patched CVA6 core, shim, backend and `tb_sxrv_soc`) pass. `make sim-mx`
-runs all six benches with **1 804 checks, 0 errors** (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc` 50,
-`tb_sxrv_mx_block` 472, `tb_sxrv_mx_operand` 39, `tb_sxrv_mx_tilemap` 123, `tb_sxrv_mxu` 959).
-`make check` exits 0; its only non-zero bench is the pre-existing `tb_sxrv_sequencer` T8
-`dma.wait` failure (172 checks, 1 error, §16.18.5), which the Makefile does not propagate into
-its exit status. The remaining items are the DMA launch's pre-retire permission (§11.2 of the
-review) and that `dma.wait` failure; neither is part of the accumulator invariant.
+runs all six benches with **19 620 checks, 0 errors** (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc` 50,
+`tb_sxrv_mx_block` 699, `tb_sxrv_mx_operand` 39, `tb_sxrv_mx_tilemap` 10731, `tb_sxrv_mxu` 7940).
+`make check` exits 0 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 184 checks, 0
+errors after the T8 and T21 fixes, `tb_sxrv_core` is 66 checks, 0 errors, and the wrapper now
+propagates any bench failure into the make exit status.
 
 ## 16.20 Sources
 

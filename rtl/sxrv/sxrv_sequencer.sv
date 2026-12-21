@@ -108,10 +108,12 @@ module sxrv_sequencer #(
     // undefined, and inside it the architectural contents are still there. `p < ARCH_VREGS` is only
     // the same set before the first rename.
     output logic [PHYS-1:0]             arch_bm_o,
-    // A store may write memory. High while the oldest entry in the queue is a store that has not
-    // completed; the memory units latch it against the idx/xid of the operation they hold, so a
-    // stale grant cannot reach a younger store and a grant for a killed operation cannot arrive at
-    // all (the flush empties the queue on the same edge).
+    // A store, accumulator-tile write, or DMA launch may write state the pipeline cannot undo.
+    // High while the oldest entry in the queue is such an operation and it has not completed; the
+    // memory units latch it against the idx/xid of the operation they hold, and the DMA launch is
+    // gated by the same (idx, xid) pair before the descriptor is accepted. A stale grant cannot
+    // reach a younger operation and a grant for a killed operation cannot arrive at all (the flush
+    // empties the queue on the same edge).
     output logic                        st_commit_valid_o,
     output logic [sxrv_pkg::IDX_W-1:0]  st_commit_idx_o,
     output logic [sxrv_pkg::XID_W-1:0]  st_commit_xid_o,

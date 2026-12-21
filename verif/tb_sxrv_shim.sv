@@ -751,13 +751,18 @@ module tb_sxrv_shim;
     // ---------------------------------------------------------------------------------
     // T6: the writeback path
     // ---------------------------------------------------------------------------------
-    // dma.wait is decoded to FU_VFU by opcode map v0 (sxrv_pkg::sxrv_decode leaves fu at
-    // FU_VFU for F6_DMA_WAIT), which is why the VFU model is the unit that completes it.
+    // dma.wait has no unit to dispatch to: OP_DMA_WAIT decodes with fu = FU_NONE and the VIQ
+    // completes it at the head when its tag reports done. The result it carries is the wait's
+    // status (zero on success), not a value from a function unit. The earlier version of this
+    // test expected the VFU model's constant here and only passed because the queue slot still
+    // held stale result_data from an older VFU completion; it now checks both the zero status
+    // and that no dispatch happens for the wait at all.
     ready_mask[sxrv_pkg::FU_VFU] = 1'b1;
     dma_tag_done[3]              = 1'b1;
     r_ready                      = 1'b0;
     r_base                       = ack_cnt_id[3];
     w_base                       = ack_we_id[3];
+    d_base                       = disp_events;
     issue(instr_dmawait, 2'd3, 32'h0, 32'h0, accepted);
     chk("T6 dma.wait with a destination is accepted", accepted === 1'b1);
     begin : t6_wait
@@ -772,8 +777,8 @@ module tb_sxrv_shim;
     chk("T6 the result carries the transaction id", resp.result.id === 2'd3);
     chk("T6 the result carries rd", resp.result.rd === 5'd5);
     chk("T6 result.we is asserted", resp.result.we[0] === 1'b1);
-    chk("T6 the result data is the unit's writeback value",
-        resp.result.data === VFU_VALUE[RFW-1:0]);
+    chk("T6 a successful wait reports status zero", resp.result.data === '0);
+    chk("T6 the wait does not dispatch a unit", (disp_events - d_base) == 0);
     chk("T6 the entry does not retire before the result is taken", count === 5'd1);
     r_ready = 1'b1;
     wait_idle(100, idle_ok);
@@ -783,7 +788,7 @@ module tb_sxrv_shim;
     chk("T6 the result monitor saw the same id and rd",
         result_seen === 1'b1 && result_seen_id === 2'd3 && result_seen_rd === 5'd5);
     chk("T6 the monitor saw we and the data through the packed result struct",
-        result_seen_we === 1'b1 && result_seen_data === VFU_VALUE[RFW-1:0]);
+        result_seen_we === 1'b1 && result_seen_data === '0);
     chk("T6 the free list is back to 32", free_pr === 8'd32);
     // The result port stays ready for the rest of the run: the acknowledgement of a non-writing
     // transaction has to be taken before the next one can be accepted, so a testbench that holds

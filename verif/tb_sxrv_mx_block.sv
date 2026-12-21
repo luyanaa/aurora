@@ -70,6 +70,8 @@ module tb_sxrv_mx_block;
   // eviction write-back that has no arithmetic at all.
   logic               base_shadow;
   logic               src_slot, dst_slot;
+  logic               preserve_base;
+  logic               base_saved;
   logic               spill;
   // The commit grant and the park it leaves behind, controllable here because they are the two
   // things a squashed pass turns on.
@@ -94,6 +96,9 @@ module tb_sxrv_mx_block;
   logic [RM-1:0][31:0] shadow_rd_data;
   logic [RM-1:0][RN-1:0][31:0] tile;
   logic [31:0]        perf_cycles;
+  logic [31:0]        perf_fedp_active;
+  logic [31:0]        perf_operand_stall;
+  logic [31:0]        perf_retire_wait;
 
   sxrv_mx_block #(
       .RM (RM),
@@ -119,6 +124,8 @@ module tb_sxrv_mx_block;
       .base_shadow_i(base_shadow),
       .src_slot_i   (src_slot),
       .dst_slot_i   (dst_slot),
+      .preserve_base_i(preserve_base),
+      .base_saved_o (base_saved),
       .spill_i      (spill),
       .step_o       (step),
       .a_valid_i    (a_valid),
@@ -147,7 +154,10 @@ module tb_sxrv_mx_block;
       .tile_rd_slot_i(tile_rd_slot),
       .shadow_rd_data_o(shadow_rd_data),
       .tile_o       (tile),
-      .perf_cycles_o(perf_cycles)
+      .perf_cycles_o(perf_cycles),
+      .perf_fedp_active_o(perf_fedp_active),
+      .perf_operand_stall_o(perf_operand_stall),
+      .perf_retire_wait_o(perf_retire_wait)
   );
 
   sxrv_mx_acc_pool #(
@@ -181,6 +191,26 @@ module tb_sxrv_mx_block;
   int unsigned    parked;
   int unsigned    store_cycles;   // cycles the drain after a grant took
   int             cyc0, cyc1;
+  // Evidence that a cold preserve copy completed exactly once, and that a killed store never
+  // produced a completion pulse even while it finished materializing its rows.
+  int unsigned    base_saved_pulses;
+  int unsigned    done_pulses;
+  int unsigned    bs0, dn0;
+  // Baseline and monitor for the observation counters.
+  int unsigned    fedp0, stall0, wait0;
+  int unsigned    gate_cycles_mon, gate_cycles0;
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      base_saved_pulses <= 0;
+      done_pulses       <= 0;
+      gate_cycles_mon   <= 0;
+    end else begin
+      if (base_saved) base_saved_pulses <= base_saved_pulses + 1;
+      if (done)       done_pulses       <= done_pulses + 1;
+      if (commit_wait) gate_cycles_mon  <= gate_cycles_mon + 1;
+    end
+  end
 
   task automatic check_bit(input string what, input logic got, input logic want);
     checks = checks + 1;
@@ -277,11 +307,12 @@ module tb_sxrv_mx_block;
   task automatic run_pass_mode(input int unsigned k, input logic ld, input logic st,
                                input logic z = 1'b0, input logic [2:0] id = 3'd0,
                                input logic bshadow = 1'b0,
-                               input logic src = 1'b0, input logic dst = 1'b0);
+                               input logic src = 1'b0, input logic dst = 1'b0,
+                               input logic preserve = 1'b0);
     int unsigned cycles;
     int unsigned want;
     cycles = 0;
-    want   = (bshadow ? 0 : ((ld && !z) ? RM : 0)) + k + (st ? RM : 0);
+    want   = (preserve ? RM : (bshadow ? 0 : ((ld && !z) ? RM : 0))) + k + (st ? RM : 0);
     @(negedge clk);
     k_words = 4'(k);
     load    = ld;
@@ -291,6 +322,7 @@ module tb_sxrv_mx_block;
     base_shadow = bshadow;
     src_slot    = src;
     dst_slot    = dst;
+    preserve_base = preserve;
     spill       = 1'b0;
     start   = 1'b1;
     @(negedge clk);
@@ -423,6 +455,7 @@ module tb_sxrv_mx_block;
     base_shadow = 1'b0;
     src_slot = 1'b0;
     dst_slot = 1'b0;
+    preserve_base = 1'b0;
     spill = 1'b0;
     a_words = '0;
     b_words = '0;
@@ -449,7 +482,13 @@ module tb_sxrv_mx_block;
     //      load/store pass exercises the load path from SRAM and the store path back to it.
     clear_c();
     copy_prev_from_c();
+    fedp0  = int'(perf_fedp_active);
+    stall0 = int'(perf_operand_stall);
     run_pass(KM);
+    check_int("pass1 FEDP-active counter counts the k steps",
+              int'(perf_fedp_active) - int'(fedp0), KM);
+    check_int("pass1 unblocked operands never count an operand stall",
+              int'(perf_operand_stall) - int'(stall0), 0);
     add_product(RM, RN, KM);
     read_tile();
     expect_c("pass1");
@@ -490,6 +529,8 @@ module tb_sxrv_mx_block;
     zero        = 1'b0;
     acc_id      = 3'd0;
     start   = 1'b1;
+    fedp0   = int'(perf_fedp_active);
+    stall0  = int'(perf_operand_stall);
     @(negedge clk);
     start = 1'b0;
     // let the load run out and the first step fire normally
@@ -506,6 +547,10 @@ module tb_sxrv_mx_block;
     end
     b_en = 1'b1;
     while (!done) @(negedge clk);
+    check_int("backpressure FEDP-active counts the k steps",
+              int'(perf_fedp_active) - int'(fedp0), KM);
+    check_int("backpressure counts the three withheld operand cycles",
+              int'(perf_operand_stall) - int'(stall0), 3);
     add_product(RM, RN, KM);
     read_tile();
     expect_c("backpressure");
@@ -610,6 +655,8 @@ module tb_sxrv_mx_block;
     //      exactly the drain that follows rather than being paid by every pass.
     copy_prev_from_c();
     commit = 1'b0;
+    wait0         = int'(perf_retire_wait);
+    gate_cycles0  = int'(gate_cycles_mon);
     @(negedge clk);
     k_words = 4'(KM);
     load    = 1'b1;
@@ -661,6 +708,10 @@ module tb_sxrv_mx_block;
     read_tile();
     expect_c("gate: the pass that waited stored its own products");
     check_bit("gate: the park is reported as it ends", commit_wait, 1'b0);
+    check_int("gate: retire-wait counter matches the parked cycles",
+              int'(perf_retire_wait) - int'(wait0),
+              int'(gate_cycles_mon) - int'(gate_cycles0));
+    check_bit("gate: the late grant really was a wait", (perf_retire_wait > wait0), 1'b1);
 
     // A pass that is granted *while it computes* must not park at all. This is the common case -
     // a lone `vmmacc` is the head of the queue the cycle it is accepted - and the check is the
@@ -668,9 +719,15 @@ module tb_sxrv_mx_block;
     // visible in the total.
     commit = 1'b1;
     cyc0 = int'(perf_cycles);
+    wait0 = int'(perf_retire_wait);
+    fedp0 = int'(perf_fedp_active);
     run_pass_mode(KM, 1'b1, 1'b1);
     cyc1 = int'(perf_cycles);
     check_int("gate: an early grant costs no parked cycle", cyc1 - cyc0, RM + KM + RM);
+    check_int("gate: an early grant leaves the retire-wait counter unchanged",
+              int'(perf_retire_wait) - int'(wait0), 0);
+    check_int("gate: an early-granted pass fires exactly k FEDP steps",
+              int'(perf_fedp_active) - int'(fedp0), KM);
     add_product(RM, RN, KM);
     read_tile();
     expect_c("gate: the pass granted early");
@@ -748,6 +805,156 @@ module tb_sxrv_mx_block;
     expect_c("spill: whole working slot written to its SRAM home");
     m_tail = '0;
     n_tail = '0;
+
+    // ---- resident partial-tail store: a store publishes SRAM as the accumulator's home, so it
+    //      must materialize every row, not only the rows inside the M tail. The old SRAM home is
+    //      deliberately stale in rows 2 and 3 (the acquire that made the base added a product to
+    //      them but did not drain); a tail store that only wrote rows < m_tail would leave those
+    //      stale rows behind and silently lose architectural state.
+    clear_c();
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b0, 3'd2, 1'b0, 1'b0, 1'b0);   // establish tile 2 in SRAM
+    add_product(RM, RN, KM);
+    read_tile_acc(3'd2);
+    expect_c("tail-store setup full tile in SRAM");
+    copy_sram_from_c();                          // the stale SRAM version
+    run_pass_mode(KM, 1'b1, 1'b0, 1'b0, 3'd2, 1'b0, 1'b0, 1'b0);   // acquire into slot 0
+    add_product(RM, RN, KM);
+    read_tile_acc(3'd2);
+    expect_sram("tail-store SRAM is stale after the acquire");
+    check_bit("tail-store setup: stale rows really differ from the expected tail result",
+              (c_sram[2][0] != c_mat[2][0]) || (c_sram[3][1] != c_mat[3][1]), 1'b1);
+    m_tail = 3'd2;
+    n_tail = 3'd2;
+    run_pass_mode(KM, 1'b0, 1'b1, 1'b0, 3'd2, 1'b1, 1'b0, 1'b1);   // resident tail store slot0->slot1
+    add_product(2, 2, KM);
+    read_tile_acc(3'd2);
+    expect_c("resident partial-tail store writes every row");
+    m_tail = '0;
+    n_tail = '0;
+
+    // ---- cold-store preserve copy: the preserve slot receives the old SRAM tile before any
+    //      arithmetic, the pass computes from that copy (so tail elements are carried from it),
+    //      and the map is told exactly once when the copy is complete.
+    clear_c();
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b0, 3'd5, 1'b0, 1'b0, 1'b0);   // tile 5 old committed value
+    add_product(RM, RN, KM);
+    read_tile_acc(3'd5);
+    expect_c("preserve setup full tile in SRAM");
+    copy_prev_from_c();                          // old committed value, to be copied to slot 1
+    bs0 = base_saved_pulses;
+    m_tail = 3'd2;
+    n_tail = 3'd2;
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b0, 3'd5, 1'b0, 1'b1, 1'b0, 1'b1); // preserve copy slot1, dst slot0
+    add_product(2, 2, KM);
+    read_tile_acc(3'd5);
+    expect_c("cold preserve computes from the copied base and forwards its tail");
+    read_shadow(1'b1);
+    expect_prev("cold preserve slot keeps the old SRAM base");
+    check_int("cold preserve pulses base_saved exactly once", int'(base_saved_pulses - bs0), 1);
+    check_bit("base_saved is a pulse, not a level", base_saved, 1'b0);
+
+    // ... and a zeroed cold store still copies the old base for rollback, while computing from a
+    // zeroed destination. Tail elements outside the window are therefore zero, not old base.
+    copy_prev_from_c();                          // old committed value before this pass
+    bs0 = base_saved_pulses;
+    clear_c();
+    add_product(2, 2, KM);
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b1, 3'd5, 1'b0, 1'b1, 1'b0, 1'b1); // zero + preserve
+    read_tile_acc(3'd5);
+    expect_c("zeroed cold preserve computes from zero");
+    read_shadow(1'b1);
+    expect_prev("zeroed cold preserve still saved the old base");
+    check_int("zeroed cold preserve pulses base_saved once",
+              int'(base_saved_pulses - bs0), 1);
+    m_tail = '0;
+    n_tail = '0;
+
+    // ---- flush during S_COPY: the copy and everything after it are abandoned, no base_saved
+    //      pulse is emitted, no completion is reported, and the SRAM home is untouched. The slot
+    //      cursor is checked at row 1 so the flush lands mid-copy rather than on the start edge.
+    clear_c();
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b0, 3'd6, 1'b0, 1'b0, 1'b0);
+    add_product(RM, RN, KM);
+    read_tile_acc(3'd6);
+    expect_c("copy-flush setup full tile in SRAM");
+    copy_prev_from_c();
+    bs0 = base_saved_pulses;
+    dn0 = done_pulses;
+    @(negedge clk);
+    k_words = 4'(KM);
+    load = 1'b1;
+    store = 1'b1;
+    zero = 1'b0;
+    acc_id = 3'd6;
+    base_shadow = 1'b0;
+    src_slot = 1'b1;
+    dst_slot = 1'b0;
+    preserve_base = 1'b1;
+    spill = 1'b0;
+    start = 1'b1;
+    @(negedge clk);
+    start = 1'b0;
+    guard = 0;
+    while (!((i_dut.state_q == 3'd5) && (i_dut.row_q == 2'd1)) && (guard < 40)) begin
+      @(negedge clk);
+      guard = guard + 1;
+    end
+    check_bit("copy-flush reached S_COPY row 1",
+              (i_dut.state_q == 3'd5) && (i_dut.row_q == 2'd1), 1'b1);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    #0;
+    check_bit("flush during S_COPY leaves the block idle", busy, 1'b0);
+    check_int("flush during S_COPY emits no base_saved", int'(base_saved_pulses - bs0), 0);
+    check_int("flush during S_COPY emits no completion", int'(done_pulses - dn0), 0);
+    read_tile_acc(3'd6);
+    expect_prev("flush during S_COPY leaves the SRAM home untouched");
+
+    // ---- flush during S_STORE: a store that has started may not be recalled. Every row is still
+    //      written even though the pass is killed, and the completion is suppressed because the
+    //      instruction no longer exists; a late new pass can start once the drain ends.
+    clear_c();
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b0, 3'd7, 1'b0, 1'b0, 1'b0);
+    add_product(RM, RN, KM);
+    read_tile_acc(3'd7);
+    expect_c("store-flush setup full tile in SRAM");
+    dn0 = done_pulses;
+    add_product(RM, RN, KM);                    // expected result of the pass to be killed
+    @(negedge clk);
+    k_words = 4'(KM);
+    load = 1'b1;
+    store = 1'b1;
+    zero = 1'b0;
+    acc_id = 3'd7;
+    base_shadow = 1'b0;
+    src_slot = 1'b0;
+    dst_slot = 1'b0;
+    preserve_base = 1'b0;
+    spill = 1'b0;
+    start = 1'b1;
+    @(negedge clk);
+    start = 1'b0;
+    guard = 0;
+    while (!((i_dut.state_q == 3'd3) && (i_dut.row_q == 2'd1)) && (guard < 80)) begin
+      @(negedge clk);
+      guard = guard + 1;
+    end
+    check_bit("store-flush reached S_STORE row 1",
+              (i_dut.state_q == 3'd3) && (i_dut.row_q == 2'd1), 1'b1);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    #0;
+    guard = 0;
+    while (busy && (guard < 80)) begin
+      @(negedge clk);
+      guard = guard + 1;
+    end
+    check_bit("a store flushed mid-drain still finishes and goes idle", busy, 1'b0);
+    check_int("a store flushed mid-drain emits no completion", int'(done_pulses - dn0), 0);
+    read_tile_acc(3'd7);
+    expect_c("a store flushed mid-drain still writes every row");
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mx_block: %0d failure(s)", errors);

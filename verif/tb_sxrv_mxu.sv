@@ -111,6 +111,10 @@ module tb_sxrv_mxu;
   logic [XID_W-1:0]   ret_commit_xid;
   logic [N-1:0][N-1:0][31:0] tile;
   logic [31:0]        perf_cycles;
+  logic [31:0]        perf_reload;
+  logic [31:0]        perf_retire_wait;
+  logic [31:0]        perf_fedp_active;
+  logic [31:0]        perf_operand_stall;
 
   sxrv_mxu #(
       .N  (N),
@@ -146,16 +150,21 @@ module tb_sxrv_mxu;
       .busy_o         (busy),
       .commit_wait_o  (commit_wait),
       .tile_o         (tile),
-      .perf_cycles_o  (perf_cycles)
+      .perf_cycles_o  (perf_cycles),
+      .perf_reload_o  (perf_reload),
+      .perf_retire_wait_o(perf_retire_wait),
+      .perf_fedp_active_o(perf_fedp_active),
+      .perf_operand_stall_o(perf_operand_stall)
   );
 
   int unsigned checks;
   int unsigned errors;
+  bit          quiet;
 
   task automatic check_int(input string what, input longint got, input longint want);
     checks = checks + 1;
     if (got === want) begin
-      $display("PASS %s", what);
+      if (!quiet) $display("PASS %s", what);
     end else begin
       errors = errors + 1;
       $display("FAIL %s: got %0d want %0d", what, got, want);
@@ -165,7 +174,7 @@ module tb_sxrv_mxu;
   task automatic check_bit(input string what, input logic got, input logic want);
     checks = checks + 1;
     if (got === want) begin
-      $display("PASS %s", what);
+      if (!quiet) $display("PASS %s", what);
     end else begin
       errors = errors + 1;
       $display("FAIL %s: got %b want %b", what, got, want);
@@ -391,10 +400,167 @@ module tb_sxrv_mxu;
   int unsigned cyc1;
   int unsigned cycle_guard;
   int unsigned spurious;
+  int unsigned g_idx;
+  int unsigned fedp0;
+  int unsigned stall0;
+  int unsigned wait0;
+  int unsigned reload0;
+  int unsigned evict0;
+  int unsigned rng;
+  int signed   prod_mat [N][N];
+
+  task automatic do_reset;
+    @(negedge clk);
+    rst_n            = 1'b0;
+    flush            = 1'b0;
+    disp_valid       = 1'b0;
+    grant_auto       = 1'b1;
+    grant_manual     = 1'b0;
+    grant_idx        = '0;
+    grant_xid        = '0;
+    ret_auto         = 1'b1;
+    ret_manual_valid = 1'b0;
+    ret_manual_idx   = '0;
+    ret_manual_xid   = '0;
+    op_wr_en         = 1'b0;
+    op_wr_start      = 1'b0;
+    op_wr_commit     = 1'b0;
+    op_wr_panel      = 1'b0;
+    op_wr_step       = 3'd0;
+    tile_rd_en       = 1'b0;
+    tile_rd_sel      = 1'b0;
+    tile_rd_idx      = '0;
+    tile_rd_id       = '0;
+    @(negedge clk);
+    @(negedge clk);
+    rst_n = 1'b1;
+    @(negedge clk);
+  endtask
+
+  task automatic flush_pulse;
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    #0;
+  endtask
+
+  // Put `id` back in its SRAM home after a killed store left its old committed version in a
+  // preserve shadow: one successful resident drain publishes SRAM and frees the slots. The
+  // arithmetic is real, so the snapshot is refreshed from the readback rather than predicted.
+  task automatic finish_clean(input string what, input int unsigned id);
+    int unsigned idx;
+    idx = g_idx;
+    g_idx = g_idx + 1;
+    run_op(what, mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'((id * 4) + 2), 64'(N), idx),
+           1'b0, 800, 0);
+    read_tile(3'(id));
+    snapshot();
+    cycle_guard = 0;
+    while (!disp_ready && cycle_guard < 100) begin @(negedge clk); cycle_guard++; end
+  endtask
+
+  task automatic make_resident(input string what, input int unsigned id);
+    int unsigned idx;
+    idx = g_idx;
+    g_idx = g_idx + 1;
+    run_op(what, mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'((id * 4) + 1), 64'(N), idx),
+           1'b0, 400, 0);
+    read_tile(3'(id));
+    snapshot();
+  endtask
+
+  // One store-retire-window case. `kind`: 0 = kill parked in S_GATE, 1 = kill after the first
+  // store row, 2 = kill on the last row before done, 3 = kill after done before retirement.
+  // The old committed snapshot is in `tile_keep`; every case must leave exactly that visible.
+  task automatic store_retire_case(input string tag, input logic resident,
+                                   input int unsigned kind, input int unsigned id);
+    int unsigned idx;
+    sxrv_pkg::disp_req_t req;
+    idx = g_idx;
+    g_idx = g_idx + 1;
+    if (!resident) begin
+      read_tile(3'(id));
+      snapshot();
+    end
+    req = mk_req(5'(KM), 3'(MXF_INT8), 1'b1, resident ? 5'((id * 4) + 2) : 5'((id * 4) + 3),
+                 64'(N), idx);
+    if (kind == 0) begin
+      grant_auto = 1'b0;
+      ret_auto   = 1'b0;
+      dispatch(req);
+      cycle_guard = 0;
+      while (!commit_wait && cycle_guard < 200) begin @(negedge clk); cycle_guard++; end
+      check_bit($sformatf("%s parked in S_GATE", tag), commit_wait, 1'b1);
+      spurious = 0;
+      flush_pulse();
+      repeat (3) begin @(negedge clk); if (done_valid) spurious++; end
+      check_int($sformatf("%s no completion", tag), longint'(spurious), 0);
+      check_bit($sformatf("%s ready after the kill", tag), disp_ready, 1'b1);
+      grant_auto = 1'b1;
+      ret_auto   = 1'b1;
+      read_tile(3'(id));
+      expect_keep($sformatf("%s old committed version survives", tag));
+    end else if (kind == 1 || kind == 2) begin
+      grant_auto = 1'b1;
+      ret_auto   = 1'b0;
+      dispatch(req);
+      cycle_guard = 0;
+      if (kind == 1) begin
+        while (!((i_dut.i_block.state_q == 3'd3) && (i_dut.i_block.row_q == 2'd1)) &&
+               cycle_guard < 400) begin
+          @(negedge clk); cycle_guard++;
+        end
+        check_bit($sformatf("%s reached S_STORE row 1", tag),
+                  (i_dut.i_block.state_q == 3'd3) && (i_dut.i_block.row_q == 2'd1), 1'b1);
+      end else begin
+        while (!((i_dut.i_block.state_q == 3'd3) && (i_dut.i_block.row_q == 2'd3)) &&
+               cycle_guard < 400) begin
+          @(negedge clk); cycle_guard++;
+        end
+        check_bit($sformatf("%s reached S_STORE last row", tag),
+                  (i_dut.i_block.state_q == 3'd3) && (i_dut.i_block.row_q == 2'd3), 1'b1);
+      end
+      spurious = 0;
+      flush_pulse();
+      cycle_guard = 0;
+      while (busy && cycle_guard < 400) begin
+        @(negedge clk);
+        if (done_valid) spurious++;
+        cycle_guard++;
+      end
+      check_bit($sformatf("%s idle after the drain finishes", tag), busy, 1'b0);
+      check_int($sformatf("%s no completion from the killed store", tag), longint'(spurious), 0);
+      check_bit($sformatf("%s dispatch ready after the drain", tag), disp_ready, 1'b1);
+      ret_auto = 1'b1;
+      read_tile(3'(id));
+      expect_keep($sformatf("%s old committed version survives", tag));
+    end else begin
+      grant_auto = 1'b1;
+      ret_auto   = 1'b0;
+      dispatch(req);
+      wait_done(tag, 800, cyc1);
+      check_bit($sformatf("%s completed and awaits retirement", tag),
+                disp_ready, 1'b0);
+      check_bit($sformatf("%s is still busy while pending", tag), busy, 1'b1);
+      read_tile(3'(id));
+      expect_keep($sformatf("%s pending store still reads old committed", tag));
+      flush_pulse();
+      cycle_guard = 0;
+      while (!disp_ready && cycle_guard < 100) begin @(negedge clk); cycle_guard++; end
+      check_bit($sformatf("%s kill after done leaves the unit ready", tag), disp_ready, 1'b1);
+      check_bit($sformatf("%s kill after done leaves it idle", tag), busy, 1'b0);
+      ret_auto = 1'b1;
+      read_tile(3'(id));
+      expect_keep($sformatf("%s old committed version survives", tag));
+    end
+    if (!resident)
+      finish_clean($sformatf("%s clean back to SRAM", tag), id);
+  endtask
 
   initial begin
     checks     = 0;
     errors     = 0;
+    quiet      = 1'b0;
     clk        = 1'b0;
     rst_n      = 1'b0;
     flush      = 1'b0;
@@ -408,6 +574,7 @@ module tb_sxrv_mxu;
     ret_manual_valid = 1'b0;
     ret_manual_idx   = '0;
     ret_manual_xid   = '0;
+    g_idx            = 100;
     op_wr_en     = 1'b0;
     op_wr_start  = 1'b0;
     op_wr_commit = 1'b0;
@@ -441,8 +608,11 @@ module tb_sxrv_mxu;
     // a reload (`auto_reload_o`, reports/16 section 16.19.4) and the pass reads acc 0's SRAM
     // home. No panel is committed yet, so the products are zero and the tile stays zero - but the
     // op completes legally and publishes a resident shadow version.
+    reload0 = int'(perf_reload);
     run_op("D1b reload on a cold accumulator", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 2),
            1'b0, 200, int'(OP_ACQUIRE));
+    check_int("D1b the auto-reload counter counted it",
+              longint'(perf_reload) - longint'(reload0), 1);
     read_tile();
     expect_zero_tile("D1b cold reload leaves the tile zero");
     snapshot();
@@ -640,23 +810,23 @@ module tb_sxrv_mxu;
     check_int("E2 a killed drain reports no completion", longint'(spurious), 0);
     check_bit("E2 the unit takes work again after the drain", disp_ready, 1'b1);
     // The drain wrote every row before the kill, but the kill dropped the tile map's pending
-    // record: the map still names SRAM for acc 0, and the new value is there because the store
-    // is uninterruptible. No resident version was published.
-    golden_add(KM);
+    // record and the cold store had first copied the old SRAM tile into a preserve slot. The map
+    // therefore still names the *old committed* version, not the killed pass's working slot and
+    // not the newly written SRAM tile: readback resolves to the preserved copy.
     read_tile();
-    expect_tile("E2 the tile after a killed drain");
+    expect_tile("E2 the killed drain left the old committed version visible");
     snapshot();
 
-    // A killed drain does not publish a resident version - its pending record was dropped - so
-    // the accumulator is back in its SRAM home and a K-block aimed at it is an auto-reload, not
-    // a resident pass. The state that survived is the committed SRAM version, not the discarded
-    // working slot.
-    run_op("E2 reload after a killed drain",
+    // The killed pass did not publish, but its cold store promoted the old committed tile into a
+    // preserve slot. The accumulator is therefore resident in a shadow (with the old value), not
+    // back in SRAM: a `load = 0` pass is a resident K-block, not an auto-reload, and it continues
+    // from the old committed version rather than from the killed drain's products.
+    run_op("E2 resident pass after a killed drain",
            mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 24), 1'b0, 200,
-           int'(OP_ACQUIRE));
+           int'(OP_RESIDE));
     golden_add(KM);
     read_tile();
-    expect_tile("E2 the reload after the killed drain");
+    expect_tile("E2 the pass after the killed drain continues from the old version");
     run_op("E2 drain it again", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd2, 64'(N), 25), 1'b0, 200,
            int'(OP_DRAIN));
     golden_add(KM);
@@ -677,8 +847,11 @@ module tb_sxrv_mxu;
     // One-shot into acc 0, then one-shot into acc 1, then read both back.
     // A zeroed acquire, so the tile starts from zero rather than from the ten passes this bench has
     // already accumulated into acc 0 - which is also the cheapest way to set up a known tile.
+    // A zeroed store over an accumulator whose committed home is SRAM still has to preserve the
+    // old committed tile before the store overwrites SRAM, so it pays the RM-cycle copy stage
+    // plus the store; it is the resident zeroed store that skips the load.
     run_op("E3 acc 0 one-shot", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 30, 1'b1), 1'b0,
-           200, int'(ZOP_CYCLES));
+           200, int'(OP_CYCLES));
     golden_add(KM);
     read_tile(3'd0);
     expect_tile("E3 acc 0");
@@ -687,7 +860,7 @@ module tb_sxrv_mxu;
     expect_acc("E3 acc 1 was not touched by the acc 0 pass", 1);
     // tile = 5'd7 is `acc_id = 1, load = 1, store = 1`: the id lives in tile[4:2].
     run_op("E3 acc 1 one-shot", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd7, 64'(N), 31, 1'b1), 1'b0,
-           200, int'(ZOP_CYCLES));
+           200, int'(OP_CYCLES));
     // The tile the acc 1 pass read was the *untouched* one, so the golden is a single pass.
     read_tile(3'd1);
     expect_tile("E3 acc 1");
@@ -700,7 +873,7 @@ module tb_sxrv_mxu;
     // arithmetic alone passes on a tile that happens to be zero and the cost alone passes on a pass
     // that computed nothing.
     run_op("E4 zeroed acquire", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 32, 1'b1),
-           1'b0, 200, int'(ZOP_CYCLES));
+           1'b0, 200, int'(OP_CYCLES));
     for (int unsigned r = 0; r < N; r++)
       for (int unsigned c = 0; c < N; c++) c_mat[r][c] = 0;
     golden_add(KM);
@@ -890,6 +1063,7 @@ module tb_sxrv_mxu;
     // on a pass that had silently reloaded the tile.
     grant_auto = 1'b0;
     grant_manual = 1'b0;
+    wait0 = int'(perf_retire_wait);
     dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 5));
     cycle_guard = 0;
     while (!commit_wait && (cycle_guard < 200)) begin
@@ -915,6 +1089,8 @@ module tb_sxrv_mxu;
     golden_add(KM);
     read_tile(3'd0);
     expect_tile("F1 the pass that waited stored its own products");
+    check_bit("F1 the park is counted by the retire-wait counter",
+              (int'(perf_retire_wait) > wait0), 1'b1);
     grant_manual = 1'b0;
     repeat (2) @(negedge clk);
 
@@ -999,6 +1175,146 @@ module tb_sxrv_mxu;
     flush = 1'b0;
     repeat (2) @(negedge clk);
     grant_auto = 1'b1;
+
+    // ---------------------------------------------------------------- G store-retire windows
+    // A flush in any window after a store began but before retirement must not lose the
+    // accumulator's committed value. Cold stores copy the old SRAM home into a preserve slot
+    // and promote the map before the store starts; resident stores already have their old
+    // version in the committed slot. In every window the map still names that old version and
+    // the destination slot is reclaimed. F3 left acc 0 resident in a preserve slot; drain it so
+    // the group starts with all slots free and the chosen accumulators cold in SRAM.
+    ret_auto   = 1'b1;
+    grant_auto = 1'b1;
+    finish_clean("G0 clean acc 0 after F3", 0);
+    // Cold store windows on acc 7.
+    for (int unsigned k = 0; k < 4; k++)
+      store_retire_case($sformatf("G cold window %0d", k), 1'b0, k, 7);
+    // Resident store windows on acc 6.
+    make_resident("G resident setup acc 6", 6);
+    for (int unsigned k = 0; k < 4; k++)
+      store_retire_case($sformatf("G resident window %0d", k), 1'b1, k, 6);
+
+    // ---------------------------------------------------------------- H random differential
+    // 1024 interleaved operations over all eight accumulators against a golden reference model.
+    // The operation sequence is pseudo-random (fixed xorshift seed, so a failure is reproducible)
+    // and mixes all four residency modes plus zeroed acquires, so it exercises evictions,
+    // auto-reloads, preserve copies and resident shadows in combination. The architectural result
+    // depends only on the arithmetic (add, or replace on zero), not on where the tile map put the
+    // tile: every op's reference update is the same either way. Each op still goes through the
+    // full dispatch/completion contract; the per-element readback is checked once at the end for
+    // all eight accumulators.
+    do_reset;
+    for (int unsigned t = 0; t < 8; t++)
+      for (int unsigned r = 0; r < N; r++)
+        for (int unsigned c = 0; c < N; c++)
+          acc_gold[t][r][c] = 0;
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned j = 0; j < KM*EW; j++)
+        a_mat[r][j] = int'(r) - int'(j) + 1;
+    for (int unsigned j = 0; j < KM*EW; j++)
+      for (int unsigned c = 0; c < N; c++)
+        b_mat[j][c] = int'(c) * 2 - int'(j);
+    load_panels();
+    @(negedge clk);
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++) begin
+        prod_mat[r][c] = 0;
+        for (int unsigned s = 0; s < KM; s++)
+          for (int unsigned j = 0; j < EW; j++)
+            prod_mat[r][c] = prod_mat[r][c] + a_mat[r][s*EW + j] * b_mat[s*EW + j][c];
+      end
+    rng    = 32'hC0FFEE01;
+    fedp0  = int'(perf_fedp_active);
+    stall0 = int'(perf_operand_stall);
+    wait0  = int'(perf_retire_wait);
+    reload0 = int'(perf_reload);
+    evict0 = int'(i_dut.tm_evict_sink);
+    quiet  = 1'b1;
+    for (int unsigned n = 0; n < 1024; n++) begin
+      logic [4:0] tile_field;
+      logic       load_b, store_b, zero_b;
+      int unsigned id_a;
+      rng = rng ^ (rng << 13);
+      rng = rng ^ (rng >> 17);
+      rng = rng ^ (rng << 5);
+      id_a    = int'(rng[2:0]);
+      load_b  = rng[3];
+      store_b = rng[4];
+      zero_b  = rng[5] && load_b;
+      tile_field = {3'(id_a), store_b, load_b};
+      run_op($sformatf("H random op %0d", n),
+             mk_req(5'(KM), 3'(MXF_INT8), 1'b1, tile_field, 64'(N), n % 16, zero_b),
+             1'b0, 500, 0);
+      for (int unsigned r = 0; r < N; r++)
+        for (int unsigned c = 0; c < N; c++)
+          if (zero_b) acc_gold[id_a][r][c] = prod_mat[r][c];
+          else        acc_gold[id_a][r][c] = acc_gold[id_a][r][c] + prod_mat[r][c];
+    end
+    for (int unsigned id_a = 0; id_a < 8; id_a++) begin
+      read_tile(3'(id_a));
+      expect_acc($sformatf("H acc %0d after 1024 interleaved ops", id_a), id_a);
+    end
+    quiet = 1'b0;
+    check_int("H random FEDP-active cycles equal the 1024 k-step passes",
+              longint'(perf_fedp_active) - longint'(fedp0), longint'(1024 * KM));
+    check_int("H random operand stalls are zero with the panel store supplying every beat",
+              longint'(perf_operand_stall) - longint'(stall0), 0);
+    check_int("H random auto-granted passes never park at the gate",
+              longint'(perf_retire_wait) - longint'(wait0), 0);
+    check_bit("H random sequence exercised auto-reloads",
+              (int'(perf_reload) > reload0), 1'b1);
+    check_bit("H random sequence exercised slot evictions",
+              (int'(i_dut.tm_evict_sink) > evict0), 1'b1);
+    $display("H random: fedp=%0d stall=%0d retire_wait=%0d reload=%0d evict=%0d",
+             int'(perf_fedp_active), int'(perf_operand_stall), int'(perf_retire_wait),
+             int'(perf_reload), int'(i_dut.tm_evict_sink));
+
+    // ---------------------------------------------------------------- H2 resident throughput
+    // One resident accumulator, 64 K-blocks in a row. The block's own pass counter charges k
+    // cycles per pass (and no load/store half), the FEDP-active counter fires exactly k times per
+    // pass, and no reload/stall/gate term appears. This is the measured counterpart to the
+    // one-shot cost `PASS_CYCLES` and is what the residency split exists to buy.
+    do_reset;
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        acc_gold[0][r][c] = 0;
+    load_panels();
+    @(negedge clk);
+    quiet = 1'b1;
+    run_op("H2 acquire acc 0 resident", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd1, 64'(N), 0),
+           1'b0, 500, int'(OP_ACQUIRE));
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        acc_gold[0][r][c] = prod_mat[r][c];
+    cyc0   = int'(perf_cycles);
+    fedp0  = int'(perf_fedp_active);
+    stall0 = int'(perf_operand_stall);
+    wait0  = int'(perf_retire_wait);
+    reload0 = int'(perf_reload);
+    for (int unsigned n = 0; n < 64; n++) begin
+      run_op($sformatf("H2 resident K-block %0d", n),
+             mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), n % 16),
+             1'b0, 300, int'(OP_RESIDE));
+      for (int unsigned r = 0; r < N; r++)
+        for (int unsigned c = 0; c < N; c++)
+          acc_gold[0][r][c] = acc_gold[0][r][c] + prod_mat[r][c];
+    end
+    cyc1 = int'(perf_cycles);
+    read_tile(3'd0);
+    expect_acc("H2 acc 0 after 64 resident K-blocks", 0);
+    quiet = 1'b0;
+    check_int("H2 64 resident passes cost exactly 64 * k block cycles",
+              cyc1 - cyc0, 64 * int'(KM));
+    check_int("H2 resident FEDP-active cycles equal the 64 k-step passes",
+              longint'(perf_fedp_active) - longint'(fedp0), longint'(64 * KM));
+    check_int("H2 resident passes cause no auto-reload",
+              longint'(perf_reload) - longint'(reload0), 0);
+    check_int("H2 resident passes cause no operand stall",
+              longint'(perf_operand_stall) - longint'(stall0), 0);
+    check_int("H2 resident passes cause no retire-wait park",
+              longint'(perf_retire_wait) - longint'(wait0), 0);
+    $display("H2 resident throughput: 64 passes in %0d block cycles (%0d/pass vs %0d one-shot; %0d/op with handshake)",
+             cyc1 - cyc0, (cyc1 - cyc0) / 64, int'(PASS_CYCLES), int'(OP_RESIDE));
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mxu: %0d failure(s)", errors);

@@ -1472,6 +1472,119 @@ module tb_sxrv_core;
       end
     end
 
+    // ------------------------------------------------ T11b a younger DMA behind a redirect
+    // A `dma.2d` behind older instructions must not launch before it is the head: an older stream
+    // that is later squashed by a redirect must leave no copy behind. The three vector adds keep
+    // the queue occupied for well over a hundred cycles, which is enough for a wrongly launched
+    // one-row copy to have written its destination before the redirect arrives.
+    begin
+      bit ok;
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 64; j += 8)
+        poke64dma(32'h1000 + j, 64'hAAAA_AAAA_AAAA_AAAA);
+      for (int unsigned j = 0; j < 64; j += 8)
+        poke64dma(32'h1400 + j, dpat(7, j));
+      make_desc_dma(32'h80, 64'h1400, 64'h1000, 32'd64, 32'd64, 16'd1, 16'd64, 3'd0, 3'd4);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd12, 5'd1, 5'd2), 8'd80, 64'd0, 64'(VL4));
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd13, 5'd2, 5'd1), 8'd81, 64'd0, 64'(VL4));
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd14, 5'd1, 5'd2), 8'd82, 64'd0, 64'(VL4));
+      issue(enc_dma2d(5'd0), 8'd83, 64'h80, 64'd0, 64'd0);
+      repeat (40) @(negedge clk);
+      tb_flush = 1'b1;
+      @(negedge clk);
+      tb_flush = 1'b0;
+      wait_idle(4000);
+      repeat (100) @(negedge clk);
+      for (int unsigned j = 0; j < 64; j += 8) begin
+        logic [63:0] v;
+        peek64dma(32'h1000 + j, v);
+        if (v !== 64'hAAAA_AAAA_AAAA_AAAA) ok = 1'b0;
+      end
+      check("T11b a redirect drops a younger DMA before it launches", ok);
+      check("T11b ... and leaves no completion bit", dma_done[4] === 1'b0);
+      check("T11b the queue is empty after the redirect", empty && !busy);
+    end
+
+    // ----------------------------------- T11c a younger DMA behind an older faulting instruction
+    // The older vector add occupies the queue long enough for a wrongly launched copy to finish,
+    // while the illegal `vmmacc` behind it has already completed with a fault and must wait for
+    // the add to retire before trapping. When it does trap, the whole younger tail - including the
+    // DMA - is discarded, and neither the destination memory nor the completion bitmap may show
+    // that the copy ever ran.
+    begin
+      int unsigned fc0;
+      bit ok;
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 64; j += 8)
+        poke64dma(32'h1100 + j, 64'hAAAA_AAAA_AAAA_AAAA);
+      for (int unsigned j = 0; j < 64; j += 8)
+        poke64dma(32'h1500 + j, dpat(8, j));
+      make_desc_dma(32'h80, 64'h1500, 64'h1100, 32'd64, 32'd64, 16'd1, 16'd64, 3'd0, 3'd5);
+      fc0 = fault_cnt;
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd12, 5'd1, 5'd2), 8'd90, 64'd0, 64'(VL4));
+      issue(enc_mmacc(5'd8, 6'd32), 8'd91, 64'd0, 64'(VL4));
+      issue(enc_dma2d(5'd0), 8'd92, 64'h80, 64'd0, 64'd0);
+      wait_idle(20000);
+      repeat (20) @(negedge clk);
+      check("T11c the older faulting instruction traps", fault_cnt > fc0);
+      check("T11c the trap belongs to the older instruction", last_fault_id == 8'd91);
+      for (int unsigned j = 0; j < 64; j += 8) begin
+        logic [63:0] v;
+        peek64dma(32'h1100 + j, v);
+        if (v !== 64'hAAAA_AAAA_AAAA_AAAA) ok = 1'b0;
+      end
+      check("T11c a younger DMA behind the fault writes nothing", ok);
+      check("T11c ... and sets no completion bit", dma_done[5] === 1'b0);
+    end
+
+    // -------------------------------- T11d a committed DMA survives a younger redirect
+    // Once the launch has been granted and the instruction retired, a later redirect belongs to a
+    // younger instruction and cannot cancel the copy: the engine was never allowed to start while
+    // an older instruction could still fault, and writes already underway cannot be recalled. The
+    // flush lands while the copy engine is still busy; the destination must still be complete.
+    begin
+      int unsigned fc0;
+      int unsigned n;
+      bit saw_done;
+      bit busy_at_flush;
+      bit desc_fetch_at_flush;
+      bit ok;
+      ok = 1'b1;
+      make_desc_dma(32'h80, 64'h100, 64'h1800, 32'd256, 32'd128, 16'd4, 16'd128, 3'd0, 3'd3);
+      fc0 = fault_cnt;
+      issue(enc_dma2d(5'd0), 8'd95, 64'h80, 64'd0, 64'd0);
+      n = 0;
+      while (!empty && (n < 4000)) begin
+        @(negedge clk);
+        n++;
+      end
+      busy_at_flush = dut.i_backend.gen_reserved[5].gen_dma.dma_busy;
+      desc_fetch_at_flush =
+          (dut.i_backend.gen_reserved[5].gen_dma.u_dma.u_dma.state_q == 2'd1);
+      tb_flush = 1'b1;
+      @(negedge clk);
+      tb_flush = 1'b0;
+      saw_done = 1'b0;
+      for (n = 0; n < 4000; n++) begin
+        @(negedge clk);
+        if (dma_done[3]) begin
+          saw_done = 1'b1;
+          n = 4000;
+        end
+      end
+      for (int unsigned r = 0; r < 4; r++)
+        for (int unsigned j = 0; j < 128; j += 8) begin
+          logic [63:0] rowv;
+          peek64dma(32'h1800 + r*128 + j, rowv);
+          if (rowv !== dpat(r, j)) ok = 1'b0;
+        end
+      check("T11d the copy was still in flight when the redirect landed", busy_at_flush);
+      check("T11d ... and the redirect landed during descriptor fetch", desc_fetch_at_flush);
+      check("T11d a committed DMA survives a younger redirect", saw_done);
+      check("T11d ... without a fault", (fault_cnt == fc0) && (dma_fault[3] === 1'b0));
+      check("T11d ... and completes its copy", ok);
+    end
+
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_core: %0d failure(s)", errors);
     $finish;

@@ -945,10 +945,19 @@ package sxrv_pkg;
     return (op == OP_VMMACC);
   endfunction
 
-  // The commit gate as the queue asks it, once, so that the two units that consume the grant and
-  // the one predicate that produces it cannot drift apart.
+  // Does the operation launch a copy engine that writes memory on its own? A `dma.2d` descriptor
+  // acceptance is just as irreversible as a store: its instruction completes at the launch, while
+  // the copy keeps writing after the queue has moved on, so a younger fault or redirect could not
+  // recall it. The commit grant is therefore the launch permission - the engine must not leave
+  // idle until this instruction is the head and the queue grants it.
+  function automatic logic sxrv_launches_dma(input op_e op);
+    return (op == OP_DMA2D);
+  endfunction
+
+  // The commit gate as the queue asks it, once, so that the units that consume the grant and the
+  // one predicate that produces it cannot drift apart.
   function automatic logic sxrv_needs_commit(input op_e op);
-    return sxrv_is_store(op) || sxrv_commits_tile(op);
+    return sxrv_is_store(op) || sxrv_commits_tile(op) || sxrv_launches_dma(op);
   endfunction
 
   // ---------------------------------------------------------------------------

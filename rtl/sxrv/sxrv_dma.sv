@@ -90,6 +90,12 @@
 // A kill after the body has started is recorded nowhere: the copy finishes and sets its tag, so a
 // program that survives the trap can still wait for it.
 //
+// This engine-level rule still treats a kill during the descriptor fetch as permission to drop the
+// transfer, because a standalone caller may have launched without any pre-retire permission. Behind
+// `sxrv_backend` the launch itself is gated by the queue's commit grant (the head entry, matched by
+// idx and xid), so any kill arriving after the launch belongs to a younger redirect and must not
+// cancel the copy; the backend therefore ties `flush_i` off rather than relying on this fetch rule.
+//
 // Tags are a completion bitmap, not a queue, which puts one rule on software: a tag must not be
 // reused until its previous completion has been acknowledged, because a bit that is still set is
 // indistinguishable from a bit that a new transfer set.
