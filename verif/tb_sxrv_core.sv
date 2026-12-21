@@ -534,6 +534,14 @@ module tb_sxrv_core;
             sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
+  // The same instruction, well formed: vm = 1, fmt = MXF_INT8 (001), and `tile` = 5'd3, which is
+  // `acc_id = 0, store = 1, load = 1` - a one-shot pass on accumulator 0. Used by T5d, which is the
+  // only test in this bench that asks the matrix unit to *complete* rather than to fault.
+  function automatic logic [31:0] enc_mmacc_ok(input logic [4:0] k);
+    return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_INT8), 2'd0, k,
+            sxrv_pkg::C1_VMMACC, 5'd3, sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
   // fence.v: custom-0, funct3 = 111.
   function automatic logic [31:0] enc_fence();
     return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 5'b0, sxrv_pkg::C0_FENCE_V, 5'b0,
@@ -1152,6 +1160,21 @@ module tb_sxrv_core;
     check("T5 vmmacc raised a precise fault", fault_cnt > fault_base);
     check("T5 fault carries the instruction word", last_fault_tval[31:0] === enc_mmacc(5'd8, 6'd32));
     check("T5 fault not attributed to the wrong id", last_fault_id == 8'd30);
+
+    // ------------------------------------------------- T5d a flow-through matrix pass retires
+    // T5 only ever asked the matrix unit to refuse something. A unit that completes has a second
+    // contract, and it is the one this build can still get wrong: the drain writes the accumulator
+    // tile, so it waits for the sequencer's commit grant before its first row. A grant that never
+    // reaches the unit is invisible to every check above - the arithmetic is right, no fault is
+    // raised - and it leaves the queue wedged with one entry forever, which `wait_idle` reports as
+    // a timeout and nothing else would notice. So the check is that the queue empties.
+    fault_base = fault_cnt;
+    issue(enc_mmacc_ok(5'd8), 8'd32, 64'd0, 64'(VL4));
+    wait_idle(20000);
+    check("T5d a flow-through vmmacc retires", empty);
+    check("T5d ... without a fault", fault_cnt == fault_base);
+    check("T5d the matrix unit completed an operation",
+          dut.i_backend.fu_done[1] != 32'd0);
 
     // ------------------------------------------------- T5b the kill actually kills
     // The kill has two sources and they need different evidence. A fault cannot overlap a younger

@@ -929,6 +929,27 @@ package sxrv_pkg;
     return (op == OP_VST) || (op == OP_VST_ACC) || (op == OP_VSCATTER);
   endfunction
 
+  // Does the operation write state the *pipeline* cannot undo? This is the commit gate's question,
+  // and it is not the same question as `sxrv_is_store`: a store writes memory, but the accumulator
+  // tile is architectural state too, and it is not memory. `vmmacc` moves it (a drain pass writes
+  // rows of it back), so a killed `vmmacc` that had already started its drain would leave the tile
+  // half old and half new - exactly the outcome the store gate exists to prevent for memory.
+  //
+  // A verdict here does not mean the unit waits: it means the unit is *allowed to ask*. Only a pass
+  // that actually stores (`store_i` in `sxrv_mx_block`) holds its write-back for the grant, because
+  // a pass that keeps its sums in the shadow has no tile write to gate. Residency itself is still
+  // speculative - the renaming layer of reports/16 section 16.8 is what fixes that - and this
+  // predicate deliberately does not pretend otherwise.
+  function automatic logic sxrv_commits_tile(input op_e op);
+    return (op == OP_VMMACC);
+  endfunction
+
+  // The commit gate as the queue asks it, once, so that the two units that consume the grant and
+  // the one predicate that produces it cannot drift apart.
+  function automatic logic sxrv_needs_commit(input op_e op);
+    return sxrv_is_store(op) || sxrv_commits_tile(op);
+  endfunction
+
   // ---------------------------------------------------------------------------
   // vl as a comparison key
   // ---------------------------------------------------------------------------

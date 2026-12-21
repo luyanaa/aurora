@@ -1169,6 +1169,43 @@ module tb_sxrv_sequencer;
     check("T18 the grant names the head of the queue", commit_at_head);
     check("T18 the grant is withdrawn once the queue drains", !st_commit_valid);
 
+    // ------------------------------------------------- T19 the tile write is gated the same way
+    // A `vmmacc` drain writes the accumulator tile, which is architectural state that is not
+    // memory, and the grant has to cover it for the same reason: an older instruction that faults
+    // rewinds to a state in which the drain never happened, and rows already written cannot be
+    // recalled. Two halves, and both are needed - the grant must exist for a matrix operation (it
+    // did not, and the unit could only have discovered that by hanging), and it must not exist for
+    // an operation that has no irreversible side effect (a grant that fired for everything would
+    // satisfy the first half and mean nothing).
+    //
+    // The matrix unit in this build is `sxrv_fu_null`, which faults; the grant is a property of the
+    // queue and not of what the unit does with the instruction, which is why the check is here.
+    issue(enc_vmmacc(5'd1, 6'd8), 8'd254);
+    saw_commit     = 1'b0;
+    commit_at_head = 1'b0;
+    for (int unsigned n = 0; n < 400; n = n + 1) begin
+      @(negedge clk);
+      if (st_commit_valid) begin
+        saw_commit     = 1'b1;
+        commit_at_head = (st_commit_idx == 4'(dut.i_viq.head));
+      end
+      if (empty) break;
+    end
+    check("T19 a vmmacc at the head is granted its tile write", saw_commit);
+    check("T19 the tile grant names the head of the queue", commit_at_head);
+    check("T19 the tile grant is withdrawn once the entry is gone", !st_commit_valid);
+    // ... and an operation with no irreversible side effect is not gated at all. A `vadd` that was
+    // granted would need a unit willing to wait for a permission it never uses, which is how a
+    // commit gate turns into a deadlock.
+    issue(enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3), 8'd255);
+    saw_commit = 1'b0;
+    for (int unsigned n = 0; n < 400; n = n + 1) begin
+      @(negedge clk);
+      if (st_commit_valid) saw_commit = 1'b1;
+      if (empty) break;
+    end
+    check("T19 a vadd at the head is not granted anything", !saw_commit);
+
     // ------------------------------------------- T20 the store dispatch rule, both halves
     // A store is dispatched only when it is the head. The reason is a cycle, not a hazard
     // (reports/15 section 15.46): a dispatched store holds the memory unit until the commit, the

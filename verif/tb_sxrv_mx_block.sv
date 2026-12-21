@@ -61,6 +61,9 @@ module tb_sxrv_mx_block;
   logic               load, store, zero;
   logic [2:0]         acc_id;
   logic               shadow_valid, dirty;
+  // The commit grant and the park it leaves behind, controllable here because they are the two
+  // things a squashed pass turns on.
+  logic               flush, commit, commit_wait;
   // accumulator tile ports
   logic               acc_wr_en;
   logic [1:0]         acc_wr_row;
@@ -83,7 +86,7 @@ module tb_sxrv_mx_block;
   ) i_dut (
       .clk_i        (clk),
       .rst_ni       (rst_n),
-      .flush_i      (1'b0),
+      .flush_i      (flush),
       .start_i      (start),
       .fmt_i        (fmt),
       .k_i          (k_words),
@@ -91,6 +94,8 @@ module tb_sxrv_mx_block;
       .n_tail_i     (n_tail),
       .busy_o       (busy),
       .done_o       (done),
+      .commit_i     (commit),
+      .commit_wait_o(commit_wait),
       .load_i       (load),
       .store_i      (store),
       .acc_id_i     (acc_id),
@@ -143,6 +148,12 @@ module tb_sxrv_mx_block;
 
   int unsigned checks;
   int unsigned errors;
+  // Loop guards and measurements for the commit-gate group: `guard` bounds a wait for the park,
+  // `parked`/`cycles` count what the park and the drain cost.
+  int unsigned    guard;
+  int unsigned    parked;
+  int unsigned    store_cycles;   // cycles the drain after a grant took
+  int             cyc0, cyc1;
 
   task automatic check_bit(input string what, input logic got, input logic want);
     checks = checks + 1;
@@ -276,6 +287,8 @@ module tb_sxrv_mx_block;
     tile_rd_en = 1'b0;
     tile_rd_sel = 1'b0;
     tile_rd_idx = 2'd0;
+    flush  = 1'b0;
+    commit = 1'b1;
     fmt = MXF_INT8;
     k_words = 4'd1;
     m_tail = '0;
@@ -462,6 +475,115 @@ module tb_sxrv_mx_block;
     run_pass_mode(KM, 1'b1, 1'b1, 1'b1, 3'd1);  // ... into a different accumulator
     read_tile();
     expect_c("a zeroed acquire into acc 1 also overwrites");
+
+    // ---- the commit gate: a drain may not start until it is granted.
+    //      Four things have to hold, and each of them fails for a different wrong design:
+    //      nothing is written while parked, the pass stays busy (so a dispatch cannot overwrite
+    //      the shadow), the arithmetic it already did survives the wait, and the wait costs
+    //      exactly the drain that follows rather than being paid by every pass.
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        c_prev[r][c] = c_mat[r][c];
+    commit = 1'b0;
+    @(negedge clk);
+    k_words = 4'(KM);
+    load    = 1'b1;
+    store   = 1'b1;
+    zero    = 1'b0;
+    acc_id  = 3'd0;
+    start   = 1'b1;
+    @(negedge clk);
+    start = 1'b0;
+    // The pass runs its load and its k steps with no grant at all: the gate is on the store and
+    // not on the arithmetic, which is the difference between a unit that waits and a unit that
+    // could have been doing something.
+    parked = 0;
+    guard  = 0;
+    while (!commit_wait && (guard < 200)) begin
+      @(negedge clk);
+      guard = guard + 1;
+    end
+    check_bit("gate: the pass reaches the park with no grant", commit_wait, 1'b1);
+    check_bit("gate: a parked pass is still busy", busy, 1'b1);
+    check_bit("gate: a parked pass reports no completion", done, 1'b0);
+    // Park for a while and watch the only thing that matters: not one row moves. The check is on
+    // the write strobe every cycle rather than on the tile at the end, because a design that
+    // wrote a row and then wrote the old value back would end up with the right tile and a
+    // second write to architectural state.
+    for (int unsigned i = 0; i < 6; i++) begin
+      @(negedge clk);
+      if (acc_wr_en) parked = parked + 1;
+      check_bit("gate: no row is written while parked", acc_wr_en, 1'b0);
+    end
+    check_int("gate: six parked cycles, six refused writes", int'(parked), 0);
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    // Grant it. The drain that follows is RM cycles plus the one edge the permission is sampled on,
+    // which is what a granted-at-the-last-moment store has to cost - the wait is added, the row
+    // writes themselves are not slowed down.
+    store_cycles = 0;
+    commit = 1'b1;
+    while (!done && store_cycles < 200) begin
+      @(negedge clk);
+      store_cycles = store_cycles + 1;
+    end
+    check_int("gate: the drain after a late grant is RM + 1 cycles", int'(store_cycles), RM + 1);
+    read_tile();
+    expect_c("gate: the pass that waited stored its own products");
+    check_bit("gate: the park is reported as it ends", commit_wait, 1'b0);
+
+    // A pass that is granted *while it computes* must not park at all. This is the common case -
+    // a lone `vmmacc` is the head of the queue the cycle it is accepted - and the check is the
+    // cycle count, because a park of one cycle per pass would be invisible in the tile and only
+    // visible in the total.
+    commit = 1'b1;
+    cyc0 = int'(perf_cycles);
+    run_pass_mode(KM, 1'b1, 1'b1);
+    cyc1 = int'(perf_cycles);
+    check_int("gate: an early grant costs no parked cycle", cyc1 - cyc0, RM + KM + RM);
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    read_tile();
+    expect_c("gate: the pass granted early");
+
+    // ---- and the one case the park exists for: a kill while parked must drop the pass whole.
+    //      The tile keeps the value it had, the shadow is dropped (so a later `reside` pass is
+    //      refused rather than accumulating into arithmetic nobody retired), and no completion is
+    //      reported, because the entry it would complete is gone.
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        c_prev[r][c] = c_mat[r][c];
+    commit = 1'b0;
+    @(negedge clk);
+    start = 1'b1;
+    @(negedge clk);
+    start = 1'b0;
+    guard = 0;
+    while (!commit_wait && (guard < 200)) begin
+      @(negedge clk);
+      guard = guard + 1;
+    end
+    check_bit("gate: parked again for the kill", commit_wait, 1'b1);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    check_bit("a kill while parked drops the shadow", shadow_valid, 1'b0);
+    check_bit("a kill while parked reports no completion", done, 1'b0);
+    check_bit("a kill while parked leaves the block idle", busy, 1'b0);
+    // Grant it afterwards anyway: a late grant for a pass that no longer exists must not start a
+    // store of whatever happens to be in the shadow. This is the (idx, xid) question at the block
+    // level - the block sees one grant wire, so the *unit* is what refuses a grant for another
+    // instruction, and this checks the block cannot be talked into storing after a kill either.
+    commit = 1'b1;
+    repeat (RM + 4) @(negedge clk);
+    check_bit("a late grant after the kill does not complete the pass", done, 1'b0);
+    read_tile();
+    expect_prev("a killed parked pass wrote nothing");
+    check_bit("the block takes a new pass after a killed park", busy, 1'b0);
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mx_block: %0d failure(s)", errors);

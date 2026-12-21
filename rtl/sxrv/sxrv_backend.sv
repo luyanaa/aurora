@@ -20,7 +20,7 @@
 // file and the memory are the SoC's on either side of that line.
 //
 // So this module is the SoC's half: it takes the two dispatch ports, the completion channels,
-// the store-commit grant and the single kill, and owns nothing else. sxrv_core is then the
+// the commit grant and the single kill, and owns nothing else. sxrv_core is then the
 // composition - sequencer plus this - and both builds run the same backend RTL rather than a
 // testbench model of it.
 //
@@ -72,7 +72,8 @@ module sxrv_backend #(
     // The committed map's image, which the lanes' readiness tables sample in the kill cycle: see
     // sxrv_groupscore's flush_map_i. It travels with the kill because it is the same event.
     input  logic [sxrv_pkg::VRF_PHYS_SIM-1:0] arch_bm_i,
-    // Store commit grant, latched by both memory units against (idx, xid).
+    // Commit grant, latched by every unit that writes state the pipeline cannot undo - the two memory
+    // units for a store and the matrix unit for a drain - against (idx, xid).
     input  logic                        st_commit_valid_i,
     input  logic [sxrv_pkg::IDX_W-1:0]  st_commit_idx_i,
     input  logic [sxrv_pkg::XID_W-1:0]  st_commit_xid_i,
@@ -680,6 +681,7 @@ module sxrv_backend #(
   /* verilator lint_off UNUSEDSIGNAL */
   logic [MX_N-1:0][31:0]        mxu_tile_rd_sink;
   logic                         mxu_busy_sink;
+  logic                         mxu_gate_sink;
   logic [MX_N-1:0][MX_N-1:0][31:0] mxu_tile_sink;
   logic [31:0]                  mxu_cycles_sink;
   /* verilator lint_on UNUSEDSIGNAL */
@@ -699,6 +701,15 @@ module sxrv_backend #(
           .done_valid_o   (done_valid_o[f]),
           .done_o         (done_o[f]),
           .perf_done_o    (fu_done[f]),
+          // The commit grant, on the same wires the memory units take. A matrix drain writes the
+          // accumulator tile, so it is gated exactly as a store is: the sequencer only grants it
+          // once the instruction is the head and nothing older can still fault or be squashed
+          // (reports/16 section 16.19). The MXU draws the grant from the matrix unit's own opcode
+          // (`sxrv_pkg::sxrv_needs_commit`), so this is one connection per unit and not a second
+          // notion of commit.
+          .commit_valid_i (st_commit_valid_i),
+          .commit_idx_i   (st_commit_idx_i),
+          .commit_xid_i   (st_commit_xid_i),
           // The streaming feed, not yet connected (see above).
           .op_wr_en_i     (mxu_op_wr_en),
           .op_wr_start_i  (mxu_op_wr_start),
@@ -716,6 +727,7 @@ module sxrv_backend #(
           .tile_rd_id_i   (mxu_tile_rd_id),
           .tile_rd_data_o (mxu_tile_rd_sink),
           .busy_o         (mxu_busy_sink),
+          .commit_wait_o  (mxu_gate_sink),
           .tile_o         (mxu_tile_sink),
           .perf_cycles_o  (mxu_cycles_sink)
       );

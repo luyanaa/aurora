@@ -197,8 +197,10 @@ module sxrv_core #(
   // is no longer "the first ARCH_VREGS indices".
   logic [sxrv_pkg::VRF_PHYS_SIM-1:0]        seq_arch_bm;
 
-  // Store commit, routed to both memory units. Only one of them can be busy at a time, so both see the
-  // same grant and each latches it only if it names the operation it holds.
+  // The commit grant, routed to every unit that can write architectural state the pipeline cannot
+  // undo: the two memory units (a store) and the matrix unit (a drain of the accumulator tile). Each
+  // latches it only if it names the operation that unit holds, so one level serves all three and no
+  // unit has to know which of the others is busy.
   // The DMA's completion bitmap and its retirement: the unit sets a bit, the queue's `dma.wait`
   // consumes it. Both are levels, so an instruction that waits long after the copy still sees it.
   logic [sxrv_pkg::DMA_TAGS-1:0]            dma_done, dma_fault, dma_kind, dma_ack;

@@ -78,6 +78,18 @@ module tb_sxrv_mxu;
   logic [2:0]         tile_rd_id;
   logic [N-1:0][31:0] tile_rd_data;
   logic               busy;
+  // The commit grant, and the park it leaves behind. `grant_auto` is the sequencer's level model -
+  // "the instruction I hold is the oldest thing in the machine" - and `grant_manual` is what the
+  // gate tests drive instead, because the whole point of those tests is a grant that is late,
+  // absent, or names the wrong instruction.
+  logic               grant_auto;
+  logic               grant_manual;
+  logic [IDX_W-1:0]   grant_idx;
+  logic [XID_W-1:0]   grant_xid;
+  logic               commit_valid;
+  logic [IDX_W-1:0]   commit_idx;
+  logic [XID_W-1:0]   commit_xid;
+  logic               commit_wait;
   logic [N-1:0][N-1:0][31:0] tile;
   logic [31:0]        perf_cycles;
 
@@ -94,6 +106,9 @@ module tb_sxrv_mxu;
       .done_valid_o   (done_valid),
       .done_o         (done),
       .perf_done_o    (perf_done),
+      .commit_valid_i (commit_valid),
+      .commit_idx_i   (commit_idx),
+      .commit_xid_i   (commit_xid),
       .op_wr_en_i     (op_wr_en),
       .op_wr_start_i  (op_wr_start),
       .op_wr_commit_i (op_wr_commit),
@@ -107,6 +122,7 @@ module tb_sxrv_mxu;
       .tile_rd_id_i   (tile_rd_id),
       .tile_rd_data_o (tile_rd_data),
       .busy_o         (busy),
+      .commit_wait_o  (commit_wait),
       .tile_o         (tile),
       .perf_cycles_o  (perf_cycles)
   );
@@ -201,11 +217,24 @@ module tb_sxrv_mxu;
   // A free-running clock, so that every wait below is on an edge the bench does not own.
   always #1 clk = ~clk;
 
+  // The grant, as the sequencer produces it: a level that names the instruction, held for as long
+  // as that instruction is the oldest unfinished thing in the queue. Modeled as "high while this
+  // unit is busy, naming the operation it was dispatched with", which is what a single-instruction
+  // program produces - and it is a *level*, so a pass never waits a cycle for it in this mode.
+  always_comb begin
+    commit_valid = grant_auto ? busy : grant_manual;
+    commit_idx   = grant_idx;
+    commit_xid   = grant_xid;
+  end
+
   // ------------------------------------------------------------------ the handshake
   task automatic dispatch(input sxrv_pkg::disp_req_t req);
     int unsigned guard;
     guard      = 0;
     disp_req   = req;
+    // The grant names the operation being dispatched, so automatic mode follows the unit.
+    grant_idx  = req.idx;
+    grant_xid  = req.xid;
     disp_valid = 1'b1;
     while (!disp_ready) begin
       @(negedge clk);
@@ -316,6 +345,10 @@ module tb_sxrv_mxu;
     flush      = 1'b0;
     disp_valid = 1'b0;
     disp_req   = '0;
+    grant_auto   = 1'b1;
+    grant_manual = 1'b0;
+    grant_idx    = '0;
+    grant_xid    = '0;
     op_wr_en     = 1'b0;
     op_wr_start  = 1'b0;
     op_wr_commit = 1'b0;
@@ -597,6 +630,126 @@ module tb_sxrv_mxu;
     // belong to acc 0 after E4, so a K-block aimed at acc 2 has nothing to continue.
     run_op("E5 reside on another tile", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'b01000, 64'(N), 34),
            1'b1, 20, 0);
+
+    // ---------------------------------------------------------------- F the commit gate
+    // Everything above ran with the grant permanently high, because a single-instruction program is
+    // the head of the queue from the cycle it is accepted. These four tests are the states a
+    // *speculative* `vmmacc` can be in, and they are the reason the gate exists at all: a pass whose
+    // older instruction faults must not have written its tile, and "did not write" has to be the
+    // answer in every intermediate state, not just at the end.
+    //
+    // F1 - no grant: the pass computes and parks. The tile must not move, the write strobe must
+    // never assert, and the unit must stay busy (a dispatch accepted here would overwrite the
+    // shadow the parked pass is holding).
+    //
+    // The golden is whatever E4 left in acc 0 plus one more pass: the gate delays the write-back, it
+    // does not change what the write-back contains, and a golden that started from zero would pass
+    // on a pass that had silently reloaded the tile.
+    grant_auto = 1'b0;
+    grant_manual = 1'b0;
+    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 5));
+    cycle_guard = 0;
+    while (!commit_wait && (cycle_guard < 200)) begin
+      @(negedge clk);
+      cycle_guard = cycle_guard + 1;
+    end
+    check_bit("F1 a pass with no grant parks before its store", commit_wait, 1'b1);
+    spurious = 0;
+    repeat (6) begin
+      @(negedge clk);
+      if (i_dut.acc_wr_en) spurious = spurious + 1;
+      if (done_valid)      spurious = spurious + 1;
+    end
+    check_int("F1 a parked pass writes no row and never completes", longint'(spurious), 0);
+    check_bit("F1 a parked pass keeps the unit busy", busy, 1'b1);
+    check_bit("F1 a parked pass refuses dispatch", disp_ready, 1'b0);
+    // The grant arrives, naming the instruction that is parked. The drain runs and the tile moves:
+    // the wait delayed the write, it did not cancel it.
+    grant_manual = 1'b1;
+    wait_done("F1 the granted pass", 200, cyc1);
+    check_bit("F1 the parked pass completes once granted", done_valid, 1'b1);
+    check_int("F1 the completion names the parked instruction", longint'(done.idx), 5);
+    golden_add(KM);
+    read_tile(3'd0);
+    expect_tile("F1 the pass that waited stored its own products");
+    grant_manual = 1'b0;
+    repeat (2) @(negedge clk);
+
+    // F2 - a grant that names a different instruction. This is the (idx, xid) contract, and it is
+    // the half of it a latch that matched on "busy" would pass straight through: same idx, one
+    // different xid must be as useless as no grant at all.
+    snapshot();
+    grant_auto   = 1'b0;
+    grant_manual = 1'b0;
+    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 6));
+    cycle_guard = 0;
+    while (!commit_wait && (cycle_guard < 200)) begin
+      @(negedge clk);
+      cycle_guard = cycle_guard + 1;
+    end
+    check_bit("F2 the ungranted pass parks", commit_wait, 1'b1);
+    // The right slot, the wrong transaction id: a grant that matched on the index alone would
+    // release the pass here, and that is the defect this test exists for.
+    grant_manual = 1'b1;
+    grant_xid    = sxrv_pkg::XID_W'(16'h0BAD);
+    repeat (3) @(negedge clk);
+    check_bit("F2 a grant for another transaction parks the pass", commit_wait, 1'b1);
+    check_bit("F2 ... and does not complete it", done_valid, 1'b0);
+    // The right transaction id, the wrong slot.
+    grant_xid = sxrv_pkg::XID_W'(16'h5A5A);
+    grant_idx = 7'(9);
+    repeat (3) @(negedge clk);
+    check_bit("F2 a grant naming another slot parks the pass", commit_wait, 1'b1);
+    grant_idx = 7'(6);
+    @(negedge clk);
+    wait_done("F2 the correctly named pass", 200, cyc1);
+    check_int("F2 the correctly named grant releases it", longint'(done.idx), 6);
+    golden_add(KM);
+    read_tile(3'd0);
+    expect_tile("F2 the gated pass computed normally");
+    grant_manual = 1'b0;
+    repeat (2) @(negedge clk);
+
+    // F3 - a late grant for a pass that has been killed. The permission must not survive the kill:
+    // a latch that outlived its instruction would let the *next* pass write without one, which is
+    // the same defect as never having had a gate, one instruction later.
+    snapshot();
+    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 7));
+    cycle_guard = 0;
+    while (!commit_wait && (cycle_guard < 200)) begin
+      @(negedge clk);
+      cycle_guard = cycle_guard + 1;
+    end
+    check_bit("F3 a killed pass reaches the park first", commit_wait, 1'b1);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    check_bit("F3 the kill leaves the unit idle", disp_ready, 1'b1);
+    // The grant for the killed instruction, still high - a sequencer that has not yet noticed the
+    // kill is exactly what a late grant looks like. Nothing may happen.
+    spurious = 0;
+    repeat (N + 6) begin
+      @(negedge clk);
+      if (done_valid)      spurious = spurious + 1;
+      if (i_dut.acc_wr_en) spurious = spurious + 1;
+    end
+    check_int("F3 a grant after the kill writes nothing and completes nothing", longint'(spurious), 0);
+    read_tile(3'd0);
+    expect_keep("F3 the tile after the killed pass");
+    grant_manual = 1'b0;
+    // ... and the next pass, still ungranted, parks again: the latch did not survive the kill.
+    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 8));
+    cycle_guard = 0;
+    while (!commit_wait && (cycle_guard < 200)) begin
+      @(negedge clk);
+      cycle_guard = cycle_guard + 1;
+    end
+    check_bit("F3 the next pass has to earn its own grant", commit_wait, 1'b1);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    repeat (2) @(negedge clk);
+    grant_auto = 1'b1;
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mxu: %0d failure(s)", errors);

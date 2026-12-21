@@ -171,6 +171,19 @@ module sxrv_mxu #(
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
     output logic [31:0]             perf_done_o,
+    // ------------------------------------------------------------------ commit grant
+    // The sequencer's grant that the operation this unit holds may produce its irreversible side
+    // effect: `(idx, xid)` name the instruction, exactly as the memory units take it. A drain pass
+    // does not begin until the grant names *this* instruction, so a `vmmacc` squashed by an older
+    // instruction's fault never writes a row of its accumulator tile.
+    //
+    // Latched rather than read live, because the grant is allowed to drop: it is gated by the kill
+    // and by the fault recovery in the sequencer, and a store that has begun must finish even if
+    // the grant disappears underneath it (`sxrv_mx_block`, "Atomicity"). The latch is cleared by an
+    // accept, so a pass can never inherit its predecessor's permission.
+    input  logic                    commit_valid_i,
+    input  logic [sxrv_pkg::IDX_W-1:0] commit_idx_i,
+    input  logic [sxrv_pkg::XID_W-1:0] commit_xid_i,
     // ------------------------------------------------------------------ operand feed
     // One panel beat: A's column for step `op_wr_step_i` and B's row for the same step, one
     // 32-bit word per element. This is the streaming module's port; see the header for what it
@@ -199,6 +212,10 @@ module sxrv_mxu #(
     output logic [N-1:0][31:0]      tile_rd_data_o,
     // ------------------------------------------------------------------ observation
     output logic                    busy_o,
+    // Finished arithmetic, waiting for the commit grant before the first tile row is written.
+    // Reported because the wait is the one thing a cycle count cannot attribute: a pass that parked
+    // for 40 cycles and a pass that was simply slow look the same from `perf_cycles_o`.
+    output logic                    commit_wait_o,
     output logic [N-1:0][N-1:0][31:0] tile_o,   // the active shadow, for a bench
     output logic [31:0]             perf_cycles_o
 );
@@ -233,6 +250,9 @@ module sxrv_mxu #(
   logic [2:0]          acc_id_q;
   logic                zero_q;
   logic [31:0]         perf_q;
+  // The grant, latched against the instruction this unit holds. Cleared at every accept and by the
+  // kill; set only when the grant names the (idx, xid) that is in flight here.
+  logic                committed_q;
 
   // ------------------------------------------------------------------ decode
   // Purely combinational on the incoming request: the accept cycle is the only cycle the
@@ -432,11 +452,23 @@ module sxrv_mxu #(
   // store and not a FIFO: the schedule, not the buffer, decides when a panel is ready.
   logic               mx_a_ready;
   logic               mx_b_ready;
+  logic               mx_commit;
+  logic               mx_commit_wait;
   logic               mx_shadow_valid;
   logic [2:0]         mx_shadow_owner;
   logic               mx_dirty;
 
   assign mx_start = (state_q == S_START);
+  // Two terms, and both are necessary. The latch is what survives a grant that drops mid-drain (a
+  // kill, a fault recovery) and what keeps a pass from reading a permission meant for another one.
+  // The live term is what keeps the common case free: a lone `vmmacc` is the head of the queue the
+  // cycle it is accepted, so its grant is already high when the last k-step fires and the pass goes
+  // straight to S_STORE with no parked cycle at all. It is qualified by "this unit is holding an
+  // instruction" so a grant that arrives while the unit is idle cannot be captured against the
+  // previous instruction's index, which is still in `idx_q` until the next accept overwrites it.
+  assign mx_commit = committed_q ||
+                     (commit_valid_i && (state_q != S_IDLE) &&
+                      (commit_idx_i == idx_q) && (commit_xid_i == xid_q));
   // The claim is frozen for the pass: an operand that is not there is presented as zero for *every*
   // step, so a pass is either fed from one panel or not fed at all. Presenting part of a panel and
   // then switching to zeros halfway would be arithmetic nobody asked for and the block cannot tell.
@@ -463,6 +495,8 @@ module sxrv_mxu #(
       .n_tail_i     (n_tail_q),
       .busy_o       (mx_busy),
       .done_o       (mx_done),
+      .commit_i     (mx_commit),
+      .commit_wait_o(mx_commit_wait),
       .step_o       (mx_step),
       // The panel store drives the two beats as always-valid, tagged with `mx_step`, and lets
       // the block's own ready decide. A real feed replaces these four assignments; the block's
@@ -554,6 +588,7 @@ module sxrv_mxu #(
   // dispatch accepted in that window would overwrite the shadow underneath it.
   assign disp_ready_o = (state_q == S_IDLE) && !mx_busy;
   assign busy_o       = (state_q != S_IDLE) || mx_busy;
+  assign commit_wait_o = mx_commit_wait;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -570,6 +605,7 @@ module sxrv_mxu #(
       acc_id_q     <= '0;
       zero_q       <= 1'b0;
       perf_q       <= '0;
+      committed_q  <= 1'b0;
       pass_panel_q <= 1'b0;
       pass_epoch_q <= '0;
       pass_ok_q    <= 1'b0;
@@ -584,8 +620,19 @@ module sxrv_mxu #(
         // is not an intermediate state, it is arithmetic nobody asked for. The completion is
         // suppressed with the state, because the entry this would have completed is the entry
         // the kill already removed.
+        //
+        // The grant latch goes with it. A permission that outlived the instruction it was granted
+        // to would let the next pass write without one, which is the same defect as never having
+        // had a gate.
+        committed_q <= 1'b0;
         state_q <= S_IDLE;
       end else begin
+        // The grant latch, in every state, because the grant is a level that can arrive before the
+        // pass reaches its store as easily as after. An accept clears it (below) so the permission
+        // belongs to one instruction and not to a slot.
+        if (commit_valid_i && (state_q != S_IDLE) &&
+            (commit_idx_i == idx_q) && (commit_xid_i == xid_q))
+          committed_q <= 1'b1;
         case (state_q)
           S_IDLE: begin
             if (disp_valid_i && disp_ready_o) begin
@@ -600,6 +647,7 @@ module sxrv_mxu #(
               store_q  <= tile_store_f;
               acc_id_q <= acc_id_f;
               zero_q   <= zero_f;
+              committed_q <= 1'b0;
               // The pass's claim on its operands, taken once: which panel the producer committed
               // last, at which epoch, and whether it is there at all. A faulting or vl = 0 pass never
               // reaches the block, so its claim is irrelevant - but it is taken anyway, because the

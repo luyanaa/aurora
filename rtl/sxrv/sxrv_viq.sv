@@ -66,11 +66,15 @@ module sxrv_viq #(
     // The element a restart resumes at, carried beside the cause and the tval because all three
     // describe the same fault (reports/15 section 15.117).
     output logic [15:0]             retire_vstart_o,
-    // Store commit: the head is a store that has not completed, so its data may be written. The name
-    // is the contract - a store's side effect is not undoable, so it may only be taken when no entry
-    // older than it can still fault or be squashed. That is exactly "it is the head and it has not
-    // completed", which is what this is. It is a level rather than a pulse because the unit latches it
-    // while it drains, and a pulse that arrived before the unit was ready would be lost.
+    // Commit grant: the head is an operation with an irreversible side effect and it has not
+    // completed, so that side effect may be taken. The name is the contract - a store writes
+    // memory and a `vmmacc` drain writes the accumulator tile, and neither can be recalled - so it
+    // may only be taken when no entry older than it can still fault or be squashed. That is exactly
+    // "it is the head and it has not completed", which is what this is; which operations are
+    // *eligible* is `sxrv_pkg::sxrv_needs_commit`, so the definition of "irreversible" lives in one
+    // place rather than in each unit's idea of it. It is a level rather than a pulse because the
+    // unit latches it while it drains, and a pulse that arrived before the unit was ready would be
+    // lost.
     output logic                    commit_valid_o,
     output logic [sxrv_pkg::IDX_W-1:0] commit_idx_o,
     output logic [sxrv_pkg::XID_W-1:0] commit_xid_o,
@@ -389,7 +393,7 @@ module sxrv_viq #(
   assign retire_data_o  = ent[head].is_vsetvl ? ent[head].vl : result_data[head];
   assign retire_fault_o   = result_fault[head] || ent[head].fault_imm;
   assign commit_valid_o   = (count != '0) && ent[head].valid && !completed[head] &&
-                            sxrv_pkg::sxrv_is_store(ent[head].op);
+                            sxrv_pkg::sxrv_needs_commit(ent[head].op);
   assign commit_idx_o     = head;
   assign commit_xid_o     = ent[head].xid;
   assign retire_flags_o   = result_flags[head];

@@ -1636,7 +1636,125 @@ different `acc_id` overwrites rather than accumulates. `tb_sxrv_mxu` is **481 ch
 `make mx-elab` still lints the 32-wide shape (8 x 32 x 32 FP32 = 32 KiB of pool), `make lint` is
 clean and `make drivers` reports 35 modules with one driver per signal.
 
-## 16.18 Sources
+## 16.18 The tile write is a commit, not a side effect
+
+§16.13.1 fixed one half of atomicity in the block: a store that has started cannot be stopped, so a
+kill during the drain lets the drain finish and suppresses the completion. That fix is correct and
+it is not enough, because it answers the wrong question for the case that matters.
+
+    I0   older load                      -> faults
+    I1   vmmacc, drain                   -> store begins at the end of its k loop
+
+Before this section, I1's store began as soon as I1's arithmetic finished. If I1 was the only thing
+in the queue, that was fine. If I0 could still fault, the drain wrote the whole new tile and then
+the trap rewound to a state in which I1 never happened - and rows already written cannot be
+recalled. The uninterruptible-store rule does not prevent that; it *causes* it, by turning "I1 was
+squashed half way through" into "I1's tile write is now permanent". Atomicity needs both halves:
+
+* a store that has started may not be stopped (§16.13.1), and
+* **a store may not start until nothing older can still squash it** - this section.
+
+### 16.18.1 Where the permission comes from
+
+The sequencer already had one, for memory: `st_commit_valid_o`, a level that says "the head of the
+queue is an instruction whose side effect is irreversible and it has not completed". It is exactly
+the right statement - if the entry is the head and has not completed, nothing older is still in
+flight - and the HBLSU and HOLSU have latched it against `(idx, xid)` since the store path was
+built. What it did not cover was `vmmacc`, because the eligibility test was `sxrv_is_store`, and the
+accumulator tile is not memory.
+
+The predicate is therefore one function, in the package, named for the question rather than for the
+memory system:
+
+```systemverilog
+function automatic logic sxrv_commits_tile(input op_e op);   // op == OP_VMMACC
+function automatic logic sxrv_needs_commit(input op_e op);   // is_store(op) || commits_tile(op)
+```
+
+`commit_valid_o` in `sxrv_viq` uses it, so "irreversible" is defined once and the units cannot
+disagree about it. Widening the level costs the memory units nothing: each latches it only when it
+names the operation that unit holds, and only one unit can hold the head.
+
+One honesty note about scope. A `vmmacc` with `store = 0` gets the grant and does not use it. That is
+deliberate rather than sloppy - the queue cannot see the `store` bit without decoding the
+instruction, and the grant is harmless to a pass that has no tile write - but it means residency is
+still speculative: a resident pass burns its partial sums into the shadow with no permission at all,
+and a kill during the *next* pass drops that shadow, taking the earlier pass's committed sums with
+it. That is the remaining defect, it is the one tile-level renaming fixes (§16.17.3), and it is not
+fixed here. What is fixed here is every path that reaches the pool.
+
+### 16.18.2 A fifth state, and why not a wait inside the store
+
+`sxrv_mx_block` gained `S_GATE`. A pass that is going to store computes to its last k-step and then
+parks: the finished tile sits in the shadow, the tile port is not touched, and the pass is still
+fully abandonable, so `flush_i` drops it whole - no row, no completion, no dirty shadow. Two exits,
+`commit_i` to `S_STORE` or `flush_i` to `S_IDLE`.
+
+The alternative - wait for the grant inside `S_STORE`, before the first write - is what the state
+exists to avoid. `S_STORE` is the state in which `flush_i` is deliberately ignored, so a pass parked
+there would be un-killable *and* unwritten: a `vmmacc` behind a trapping instruction would hold the
+matrix unit against a kill that has already happened. The two states differ in exactly the property
+that matters, which is why they are two states.
+
+### 16.18.3 Latch and level, both
+
+`sxrv_mxu` drives `commit_i` from two terms:
+
+```systemverilog
+assign mx_commit = committed_q ||
+                   (commit_valid_i && (state_q != S_IDLE) &&
+                    (commit_idx_i == idx_q) && (commit_xid_i == xid_q));
+```
+
+* The **latch** is what survives a grant that drops: the sequencer gates the level with the kill and
+  the fault recovery, and a store that has begun must finish even if the permission disappears
+  underneath it. It is cleared by an accept (a pass must earn its own grant, not inherit a slot's)
+  and by the kill (a permission that outlived its instruction would let the next pass write without
+  one, which is the same defect one instruction later).
+* The **live term** is what keeps the common case free. A lone `vmmacc` is the head of the queue the
+  cycle it is accepted, so the grant is already high when the last k-step fires and the pass goes
+  straight to `S_STORE`. Measured, not assumed: "an early grant costs no parked cycle" checks the
+  total pass length is still `RM + k + RM`. A pass that genuinely waited pays `1 + parked` cycles,
+  and the `1` is the edge the permission is sampled on.
+
+`(idx, xid)` and not `idx`: the same index is reused by the next instruction, and a grant matched on
+the slot alone would release a pass it was never given to. `F2` in the unit bench drives the correct
+slot with the wrong transaction id and requires the pass to stay parked.
+
+### 16.18.4 The guard, and the failure mode every gate has
+
+A park that never ends is a machine that has stopped without saying so, and it looks exactly like a
+very slow one. `sxrv_mx_block` therefore counts the park in its simulation build and `$fatal`s past
+4096 cycles, naming the cause. That is not a timeout for slow hardware; it is the check that a
+missing grant wire is a bug rather than a hang - which is precisely how this integration would have
+failed if the `st_commit_*` connection in `sxrv_backend` had been left out, and precisely what the
+core-level test below exists to catch.
+
+### 16.18.5 What the benches establish
+
+* **`tb_sxrv_mx_block`, 247 checks** (was 178). Parked: no row written for six checked cycles, still
+  busy, no completion, refused dispatch. Granted late: `RM + 1` and the tile holds the products the
+  wait was protecting. Granted early: `RM + k + RM`, no parked cycle. Killed while parked: shadow
+  dropped, no write, no completion, and a *late* grant afterwards does not resurrect the pass.
+* **`tb_sxrv_mxu`, 544 checks** (was 481). `F1` withholds the grant and checks the pool's write strobe
+  never asserts while parked, then grants and checks the tile; `F2` names the wrong transaction and
+  the wrong slot before the right one; `F3` kills a parked pass and confirms a grant that arrives
+  afterwards writes nothing and completes nothing, and that the *next* pass parks again.
+* **`tb_sxrv_sequencer`, +4 checks** (T19). A `vmmacc` at the head is granted, the grant names the
+  head, and it is withdrawn once the entry is gone; a `vadd` at the head is granted nothing. The
+  second half matters because a grant that fired for everything would satisfy the first. The bench's
+  total is 172 checks with **one pre-existing failure** (`T8 dma.wait dispatched once the tag
+  completed`), which reproduces against HEAD's `sxrv_pkg`/`sxrv_viq` built from `git show` and is
+  therefore not from this change.
+* **`tb_sxrv_core`, T5d.** Every earlier matrix test in that bench asks the unit to *fault*. T5d
+  issues a well-formed `vmmacc` (`vm = 1`, `fmt = MXF_INT8`, `tile = 5'd3`, `k = 8`) and requires the
+  queue to empty and the unit's `perf_done` to move. Without the grant reaching the unit, the pass
+  parks forever: no fault, correct arithmetic, and a wedged queue - a failure that no fault-based
+  check in the file can see.
+
+`make mx-elab` still lints the 32 x 32 shape, and `make lint` is clean.
+
+## 16.19 Sources
 
 | what | where | how read |
 | --- | --- | --- |

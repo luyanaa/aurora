@@ -91,6 +91,41 @@
 // shadow must re-acquire it (`load_i`), because the killed pass's partial shadow was dropped.
 //
 // ---------------------------------------------------------------------------------------
+// The store waits for its commit grant, and where that grant comes from
+//
+// "The store is uninterruptible" is the *second* half of atomicity. The first half is that the
+// store must not begin at all until it is safe to make it permanent, and "safe" is not a property
+// this block can decide: it does not know whether an older instruction can still fault.
+//
+//     I0  older load  -> page fault
+//     I1  vmmacc, drain
+//
+// I1's arithmetic is finished and correct, and I1 must not write a single row: the trap for I0
+// rewinds to a state where I1 never happened. The uninterruptible-store rule cannot express that
+// (it protects a store that has started from being stopped); it needs the opposite rule, a store
+// that has not started from being started. That is `commit_i`.
+//
+// So there is a fifth state. A pass that is going to store computes to its last k-step and then
+// parks in `S_GATE`, holding the finished tile in the shadow and *not touching the tile port*.
+// Two exits:
+//
+//   commit_i  the drain runs to completion (S_STORE, RM writes, RM cycles) and reports done;
+//   flush_i   the pass is dropped whole: no row written, no completion. This is why the park is a
+//             state and not a wait inside S_STORE - a state that has not written anything is still
+//             abandonable, and `flush_i` above reaches it.
+//
+// What makes the park safe to add is that the grant is a *level* tied to the instruction, not a
+// pulse: the producer holds it for as long as this entry is the oldest thing in the machine, so a
+// pass whose only older work is itself sees `commit_i` already high on its last k-step and pays
+// zero cycles. A pass with a real predecessor behind it pays exactly the wait. `commit_wait_o`
+// reports the park, because "how often does this cost anything" is a measurement and not an
+// assumption.
+//
+// Do not leave out the guard. A block that parks forever is the failure mode of every gate, so the
+// simulation build counts the park and refuses to run past `GATE_MAX` cycles. It is not a timeout
+// for slow hardware - it is there because a missing grant wire looks exactly like a very long
+// stall, and a hang in a matrix unit is indistinguishable from a slow one until something says so.
+// ---------------------------------------------------------------------------------------
 // The operand handshake
 //
 // A and B arrive as two independent beats with a step tag each, and neither is required to be in
@@ -162,6 +197,14 @@ module sxrv_mx_block #(
     input  logic [$clog2(RN+1)-1:0]   n_tail_i,
     output logic                      busy_o,
     output logic                      done_o,
+    // The commit grant: this pass may write its tile. Driven by whoever knows that nothing older
+    // can still squash it (`sxrv_mxu` latches the sequencer's grant against (idx, xid)). It is
+    // only consulted by a pass that stores; a resident pass ignores it.
+    input  logic                      commit_i,
+    // Parked in S_GATE with a finished tile and no grant. Reported so a bench (and later a counter)
+    // can see that the wait happened rather than infer it from a cycle count that also moved for
+    // other reasons.
+    output logic                      commit_wait_o,
     // ------------------------------------------------------------------ operand feed
     // A's column for one k-step. `a_tag_i` is the step it belongs to; only a tag equal to
     // `step_o` is consumed, and `a_ready_o` is high while that beat is wanted.
@@ -219,11 +262,16 @@ module sxrv_mx_block #(
   localparam int unsigned TB_COL = $clog2(RN + 1);
   localparam int unsigned IB_IDX = IW;
 
-  typedef enum logic [1:0] {
-    S_IDLE  = 2'd0,
-    S_LOAD  = 2'd1,
-    S_STEP  = 2'd2,
-    S_STORE = 2'd3
+  // Three bits now, and the four original values keep their numbers so that a bench watching for
+  // the store (`state_q == 3`) still means what it meant. The new state takes the next free value
+  // rather than being wedged in beside the one it is most like, because the placement is what keeps
+  // every existing probe honest.
+  typedef enum logic [2:0] {
+    S_IDLE  = 3'd0,
+    S_LOAD  = 3'd1,
+    S_STEP  = 3'd2,
+    S_STORE = 3'd3,
+    S_GATE  = 3'd4
   } state_e;
 
   state_e                        state_q;
@@ -305,6 +353,9 @@ module sxrv_mx_block #(
 
   // ------------------------------------------------------------------ sequencing
   assign busy_o        = (state_q != S_IDLE);
+  // A parked pass is busy: the tile port is still the block's, and a dispatch accepted now would
+  // overwrite the shadow it is holding.
+  assign commit_wait_o = (state_q == S_GATE);
   assign step_o        = step_q;
   assign shadow_valid_o = shadow_valid_q;
   assign shadow_owner_o = shadow_owner_q;
@@ -455,7 +506,10 @@ module sxrv_mx_block #(
                 step_q <= '0;
                 row_q  <= '0;
                 if (store_q) begin
-                  state_q <= S_STORE;
+                  // The last k-step is the last thing that can be abandoned. From here the pass
+                  // either has permission to write (S_STORE) or parks holding the finished tile
+                  // (S_GATE) - the tile port is untouched in both cases until the drain starts.
+                  state_q <= commit_i ? S_STORE : S_GATE;
                 end else begin
                   // Kept resident: the banked tile is now stale by exactly this pass, and the
                   // shadow is what the next K-block accumulates into.
@@ -476,6 +530,15 @@ module sxrv_mx_block #(
                 b_q      <= b_data_i;
                 b_have_q <= 1'b1;
               end
+            end
+          end
+          S_GATE: begin
+            // Finished arithmetic, no permission to write. Nothing has been written, so `flush_i`
+            // above may still drop the pass whole - which is the entire difference between this
+            // state and S_STORE, and the only reason it exists rather than a wait inside it.
+            if (commit_i) begin
+              row_q   <= '0;
+              state_q <= S_STORE;
             end
           end
           S_STORE: begin
@@ -515,6 +578,29 @@ module sxrv_mx_block #(
   assign acc_wr_row_o  = row_q;
   assign acc_wr_data_o = shadow_q[row_q];
   assign tile_o        = shadow_q;
+
+  // synopsys translate_off
+  // The park has to be bounded, and the bound is a bug detector rather than a timeout. A grant that
+  // never arrives and a grant that arrives late are the same waveform until one of them is declared
+  // illegal, and a matrix unit stuck in front of its own store is a machine that has stopped without
+  // saying so. `GATE_MAX` is far past any real predecessor (a 4 KiB tile drain is 32 cycles at the
+  // die's shape) and far below a bench's own watchdog.
+  //
+  // The message below says "start" and not the five-letter synonym for it: `scripts/check_drivers.py`
+  // counts the block keywords to find extents, and one inside a string literal runs that walk off the
+  // end of the file.
+  localparam int unsigned GATE_MAX = 4096;
+  int unsigned gate_cycles_q;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) gate_cycles_q <= 0;
+    else if (state_q != S_GATE) gate_cycles_q <= 0;
+    else begin
+      gate_cycles_q <= gate_cycles_q + 1;
+      if (gate_cycles_q > GATE_MAX)
+        $fatal(1, "sxrv_mx_block: parked in S_GATE for %0d cycles with no commit grant - the store can never start, so either the grant wire is missing or the instruction that owes it can no longer retire", gate_cycles_q);
+    end
+  end
+  // synopsys translate_on
 
 endmodule
 
