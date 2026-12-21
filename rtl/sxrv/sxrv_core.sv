@@ -209,6 +209,11 @@ module sxrv_core #(
   logic                                     st_commit_valid;
   logic [sxrv_pkg::IDX_W-1:0]               st_commit_idx;
   logic [sxrv_pkg::XID_W-1:0]               st_commit_xid;
+  // The post-retire publication for the accumulator tile map: the same instruction retired in
+  // program order. Only the matrix unit consumes it.
+  logic                                     ret_commit_valid;
+  logic [sxrv_pkg::IDX_W-1:0]               ret_commit_idx;
+  logic [sxrv_pkg::XID_W-1:0]               ret_commit_xid;
 
   // ---------------------------------------------------------------------------
   // Blocking assignments into the unit ports are driven per port below; the array form
@@ -255,6 +260,9 @@ module sxrv_core #(
       .st_commit_valid_o(st_commit_valid),
       .st_commit_idx_o (st_commit_idx),
       .st_commit_xid_o (st_commit_xid),
+      .ret_commit_valid_o(ret_commit_valid),
+      .ret_commit_idx_o (ret_commit_idx),
+      .ret_commit_xid_o (ret_commit_xid),
       .disp_valid_o   (disp_valid),
       .disp_ready_i   (disp_ready),
       .disp_req_o     (disp_req),
@@ -308,6 +316,9 @@ module sxrv_core #(
       .st_commit_valid_i (st_commit_valid),
       .st_commit_idx_i   (st_commit_idx),
       .st_commit_xid_i   (st_commit_xid),
+      .ret_commit_valid_i(ret_commit_valid),
+      .ret_commit_idx_i  (ret_commit_idx),
+      .ret_commit_xid_i  (ret_commit_xid),
       .axi_arid_o        (axi_arid_o),
       .axi_araddr_o      (axi_araddr_o),
       .axi_arlen_o       (axi_arlen_o),

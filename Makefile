@@ -63,7 +63,8 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
-        rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv rtl/sxrv/sxrv_mx_block.sv \
+        rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv \
+        rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv \
         rtl/sxrv/sxrv_mxu.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
         rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_axi.sv \

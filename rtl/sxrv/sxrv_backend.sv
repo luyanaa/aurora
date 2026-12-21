@@ -77,6 +77,12 @@ module sxrv_backend #(
     input  logic                        st_commit_valid_i,
     input  logic [sxrv_pkg::IDX_W-1:0]  st_commit_idx_i,
     input  logic [sxrv_pkg::XID_W-1:0]  st_commit_xid_i,
+    // Post-retire publication for the matrix unit's accumulator tile map. The pre-retire grant
+    // above releases a store; this later event says the retired accumulator's pending version is
+    // now architectural (reports/16 section 16.19.3). Only the MXU consumes it.
+    input  logic                        ret_commit_valid_i,
+    input  logic [sxrv_pkg::IDX_W-1:0]  ret_commit_idx_i,
+    input  logic [sxrv_pkg::XID_W-1:0]  ret_commit_xid_i,
     // ------------------------------------------------------------- AXI4 master
     output logic [AXI_ID_W-1:0]         axi_arid_o,
     output logic [31:0]                 axi_araddr_o,
@@ -710,6 +716,9 @@ module sxrv_backend #(
           .commit_valid_i (st_commit_valid_i),
           .commit_idx_i   (st_commit_idx_i),
           .commit_xid_i   (st_commit_xid_i),
+          .ret_commit_valid_i(ret_commit_valid_i),
+          .ret_commit_idx_i  (ret_commit_idx_i),
+          .ret_commit_xid_i  (ret_commit_xid_i),
           // The streaming feed, not yet connected (see above).
           .op_wr_en_i     (mxu_op_wr_en),
           .op_wr_start_i  (mxu_op_wr_start),

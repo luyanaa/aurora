@@ -115,6 +115,14 @@ module sxrv_sequencer #(
     output logic                        st_commit_valid_o,
     output logic [sxrv_pkg::IDX_W-1:0]  st_commit_idx_o,
     output logic [sxrv_pkg::XID_W-1:0]  st_commit_xid_o,
+    // Post-retire publication for an accumulator tile: this instruction has retired in program
+    // order and its result becomes architectural. It is deliberately separate from the pre-retire
+    // grant above - the grant releases a store, this moves the accumulator tile map's committed
+    // location (reports/16 section 16.19.3), and a unit must not wait for retirement to report
+    // done. Retirement is not cancelled by a younger kill, so this is not gated by flush_all.
+    output logic                        ret_commit_valid_o,
+    output logic [sxrv_pkg::IDX_W-1:0]  ret_commit_idx_o,
+    output logic [sxrv_pkg::XID_W-1:0]  ret_commit_xid_o,
     output logic                        busy_o,
     output logic                        empty_o,
     output logic                        full_o,
@@ -206,6 +214,12 @@ module sxrv_sequencer #(
   assign st_commit_valid_o = commit_valid && !flush_all && !fault_recover;
   assign st_commit_idx_o   = commit_idx;
   assign st_commit_xid_o   = commit_xid;
+  // A retired accumulator is architectural: the tile map publishes the pending version named by
+  // the same (idx, xid) the pre-retire grant used. A faulting instruction publishes nothing.
+  assign ret_commit_valid_o = retire_fire && !retire_fault &&
+                              sxrv_pkg::sxrv_commits_tile(retire_entry.op);
+  assign ret_commit_idx_o   = commit_idx;
+  assign ret_commit_xid_o   = commit_xid;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) fault_recover_q <= 1'b0;

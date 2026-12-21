@@ -4,7 +4,7 @@
 // The matrix block, checked against a matmul computed in the bench.
 //
 // What this covers that the FEDP bench cannot. `tb_sxrv_mx_pe` proves one dot product; this
-// proves the six things the block adds around it:
+// proves the things the block adds around it:
 //
 //   * the *order* of the pass - load the tile, run k steps, store the tile - which is where an
 //     off-by-one lives (the tile read is registered, so the load requests one row ahead);
@@ -17,9 +17,13 @@
 //   * that the operand handshake stalls rather than dropping a beat: A and B arrive on
 //     independent valid/ready pairs, one of them can be late by any number of cycles, and the k
 //     cursor does not move until both are present;
-//   * that a resident accumulator does not move: an acquire (load, no store) plus two K-blocks
-//     that neither load nor store leave the banked tile exactly as it was, and only the drain
-//     writes it - which is the 9x that reports/16 section 16.8 is about.
+//   * that two PE-local slots let a resident pass continue a committed accumulator in exactly k
+//     cycles: the first k-step reads C from the committed slot and writes the other, later
+//     steps feed back from the working slot, and non-participating tail elements are copied
+//     from the committed slot on that first write (reports/16 section 16.19.2);
+//   * that a spill writes a committed slot home with no arithmetic and no completion, that a
+//     zeroed acquire clears the destination and skips the load, and that an idle caller can read
+//     either the banked tile or a shadow slot with the same one-cycle registered latency.
 //
 // The golden model is a plonking integer matmul in the bench: the integer format is exact, so
 // any mismatch is the block's and not the model's. The floating-point formats are checked
@@ -27,8 +31,9 @@
 // repeating that here would test the same module twice.
 //
 // Shape: 4 x 4 accumulator, k = 3 words, int8 (4 elements per word). That is 4 x 4 x 3 x 4 =
-// 192 products a pass, and the pass costs RM + k + RM = 11 cycles - the number the block's
-// header says out loud, measured here rather than quoted.
+// 192 products a pass, and a loading/storing pass costs RM + k + RM = 11 cycles while a resident
+// pass costs k = 3 - the numbers the block's header says out loud, measured here rather than
+// quoted.
 
 `timescale 1ns/1ps
 
@@ -40,6 +45,7 @@ module tb_sxrv_mx_block;
   localparam int unsigned RN = 4;
   localparam int unsigned EPW = 4;
   localparam int unsigned KM = 3;      // k words a pass
+  localparam int unsigned TILES = 8;
 
   logic               clk;
   logic               rst_n;
@@ -60,22 +66,32 @@ module tb_sxrv_mx_block;
   logic [3:0]         a_tag, b_tag;
   logic               load, store, zero;
   logic [2:0]         acc_id;
-  logic               shadow_valid, dirty;
+  // Two-slot controls: where the base comes from, where the working version goes, and the
+  // eviction write-back that has no arithmetic at all.
+  logic               base_shadow;
+  logic               src_slot, dst_slot;
+  logic               spill;
   // The commit grant and the park it leaves behind, controllable here because they are the two
   // things a squashed pass turns on.
   logic               flush, commit, commit_wait;
-  // accumulator tile ports
+  // accumulator pool ports
   logic               acc_wr_en;
+  logic [2:0]         acc_wr_id;
   logic [1:0]         acc_wr_row;
   logic [RN-1:0][31:0] acc_wr_data;
   logic               acc_rd_en;
+  logic [2:0]         acc_rd_id;
   logic               acc_rd_sel;
   logic [1:0]         acc_rd_idx;
   logic               tile_rd_en;
   logic               tile_rd_sel;
   logic [1:0]         tile_rd_idx;
+  logic [2:0]         tile_rd_id;
+  logic               tile_rd_shadow;
+  logic               tile_rd_slot;
   logic [RN-1:0][31:0] acc_row;
   logic [RM-1:0][31:0] acc_col;
+  logic [RM-1:0][31:0] shadow_rd_data;
   logic [RM-1:0][RN-1:0][31:0] tile;
   logic [31:0]        perf_cycles;
 
@@ -100,6 +116,10 @@ module tb_sxrv_mx_block;
       .store_i      (store),
       .acc_id_i     (acc_id),
       .zero_i       (zero),
+      .base_shadow_i(base_shadow),
+      .src_slot_i   (src_slot),
+      .dst_slot_i   (dst_slot),
+      .spill_i      (spill),
       .step_o       (step),
       .a_valid_i    (a_valid),
       .a_ready_o    (a_ready),
@@ -110,9 +130,11 @@ module tb_sxrv_mx_block;
       .b_data_i     (b_words),
       .b_tag_i      (b_tag),
       .acc_wr_en_o  (acc_wr_en),
+      .acc_wr_id_o  (acc_wr_id),
       .acc_wr_row_o (acc_wr_row),
       .acc_wr_data_o(acc_wr_data),
       .acc_rd_en_o  (acc_rd_en),
+      .acc_rd_id_o  (acc_rd_id),
       .acc_rd_sel_o (acc_rd_sel),
       .acc_rd_idx_o (acc_rd_idx),
       .acc_row_i    (acc_row),
@@ -120,31 +142,36 @@ module tb_sxrv_mx_block;
       .tile_rd_en_i (tile_rd_en),
       .tile_rd_sel_i(tile_rd_sel),
       .tile_rd_idx_i(tile_rd_idx),
-      .tile_rd_id_i (3'd0),
-      .shadow_valid_o(shadow_valid),
-      .dirty_o      (dirty),
+      .tile_rd_id_i (tile_rd_id),
+      .tile_rd_shadow_i(tile_rd_shadow),
+      .tile_rd_slot_i(tile_rd_slot),
+      .shadow_rd_data_o(shadow_rd_data),
       .tile_o       (tile),
       .perf_cycles_o(perf_cycles)
   );
 
-  sxrv_mx_acc #(
-      .N (4),
-      .DW(32)
+  sxrv_mx_acc_pool #(
+      .N    (4),
+      .DW   (32),
+      .TILES(TILES)
   ) i_acc (
-      .clk_i     (clk),
-      .rst_ni    (rst_n),
-      .wr_en_i   (acc_wr_en),
-      .wr_row_i  (acc_wr_row),
-      .wr_data_i (acc_wr_data),
-      .rd_en_i   (acc_rd_en),
-      .rd_sel_i  (acc_rd_sel),
-      .rd_idx_i  (acc_rd_idx),
-      .rd_data_o (acc_row),
-      .rd_bank_o ()
+      .clk_i    (clk),
+      .rst_ni   (rst_n),
+      .wr_en_i  (acc_wr_en),
+      .wr_id_i  (acc_wr_id),
+      .wr_row_i (acc_wr_row),
+      .wr_data_i(acc_wr_data),
+      .rd_en_i  (acc_rd_en),
+      .rd_id_i  (acc_rd_id),
+      .rd_sel_i (acc_rd_sel),
+      .rd_idx_i (acc_rd_idx),
+      .rd_data_o(acc_row),
+      .rd_bank_o()
   );
 
-  // acc_col is only used by the `.v` path, which this bench does not drive.
-  assign acc_col = '0;
+  // acc_col is only used by the `.v` path, which this bench does not drive; the tile is square
+  // so the same read data is what a column read would see.
+  assign acc_col = acc_row;
 
   int unsigned checks;
   int unsigned errors;
@@ -183,6 +210,7 @@ module tb_sxrv_mx_block;
   int signed b_mat [KM][RN];
   int signed c_mat [RM][RN];
   int signed c_prev [RM][RN];
+  int signed c_sram [RM][RN];
   int signed got    [RM][RN];
 
   function automatic logic [31:0] pack4(input int signed v0, input int signed v1,
@@ -215,24 +243,55 @@ module tb_sxrv_mx_block;
     @(negedge clk);
   endtask
 
-  // One pass, waited out, and the tile read back through the block's port. `ld`/`st` are the
-  // residency control: which halves of RM + k + RM this pass actually pays for.
-  // `zero` is driven 0 everywhere in this bench except the one group that exercises it, so the
-  // mode is a second task rather than another argument every call site would have to pass.
+  // Add one full product to the golden accumulator, optionally over a tail window.
+  task automatic add_product(input int unsigned rows, input int unsigned cols,
+                             input int unsigned kmax);
+    for (int unsigned r = 0; r < rows; r++)
+      for (int unsigned c = 0; c < cols; c++)
+        for (int unsigned s = 0; s < kmax; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+  endtask
+
+  task automatic copy_prev_from_c;
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        c_prev[r][c] = c_mat[r][c];
+  endtask
+
+  task automatic copy_sram_from_c;
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        c_sram[r][c] = c_mat[r][c];
+  endtask
+
+  task automatic clear_c;
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        c_mat[r][c] = 0;
+  endtask
+
+  // One pass, waited out. `ld`/`st` are the residency control; `z` is the zeroed acquire; `id` is
+  // the accumulator; `bshadow`/`src`/`dst` are the two-slot controls. A resident pass with its
+  // base already in a shadow skips the load stage, so the expected cycle count is k plus a store
+  // if one was asked for.
   task automatic run_pass_mode(input int unsigned k, input logic ld, input logic st,
-                               input logic z = 1'b0, input logic [2:0] id = 3'd0);
+                               input logic z = 1'b0, input logic [2:0] id = 3'd0,
+                               input logic bshadow = 1'b0,
+                               input logic src = 1'b0, input logic dst = 1'b0);
     int unsigned cycles;
     int unsigned want;
     cycles = 0;
-    // A zeroed acquire costs no load at all: that is the whole point of the mode, so the expected
-    // cycle count is the one place it would be caught if the block quietly read the tile anyway.
-    want   = ((ld && !z) ? RM : 0) + k + (st ? RM : 0);
+    want   = (bshadow ? 0 : ((ld && !z) ? RM : 0)) + k + (st ? RM : 0);
     @(negedge clk);
     k_words = 4'(k);
     load    = ld;
     store   = st;
     zero    = z;
     acc_id  = id;
+    base_shadow = bshadow;
+    src_slot    = src;
+    dst_slot    = dst;
+    spill       = 1'b0;
     start   = 1'b1;
     @(negedge clk);
     start = 1'b0;
@@ -241,27 +300,81 @@ module tb_sxrv_mx_block;
       cycles = cycles + 1;
     end
     check_int("done arrived", int'(done), 1);
-    check_int($sformatf("pass length load=%0d store=%0d", ld, st), int'(cycles), int'(want));
+    check_int($sformatf("pass length load=%0d store=%0d shadow=%0d", ld, st, bshadow),
+              int'(cycles), int'(want));
   endtask
 
   task automatic run_pass(input int unsigned k);
     run_pass_mode(k, 1'b1, 1'b1);
   endtask
 
-  // Read the tile back through the block's idle pass-through, which is the `.h` path a real
+  // The eviction write-back: no arithmetic, no completion pulse, one row per cycle for RM cycles.
+  task automatic run_spill(input logic [2:0] id, input logic src);
+    int unsigned cycles;
+    cycles = 0;
+    @(negedge clk);
+    spill       = 1'b1;
+    base_shadow = 1'b0;
+    src_slot    = src;
+    dst_slot    = 1'b0;
+    load        = 1'b0;
+    store       = 1'b0;
+    zero        = 1'b0;
+    acc_id      = id;
+    k_words     = 4'd1;
+    start       = 1'b1;
+    @(negedge clk);
+    start = 1'b0;
+    spill = 1'b0;
+    check_bit("spill: the block is busy while it drains", busy, 1'b1);
+    while (busy && cycles < 100) begin
+      check_bit("spill: emits no completion", done, 1'b0);
+      @(negedge clk);
+      cycles = cycles + 1;
+    end
+    check_int("spill: the write-back takes RM cycles", int'(cycles), RM);
+    check_bit("spill: done stays low after the write-back", done, 1'b0);
+  endtask
+
+  // Read the banked tile through the block's idle pass-through, which is the `.h` path a real
   // consumer uses: the block owns the tile port while it is busy and hands it to the caller when
   // it is not. One owner at a time, no force, and the bench exercises the same arbitration the
   // hardware has.
-  task automatic read_tile;
+  task automatic read_tile_acc(input logic [2:0] id);
     for (int unsigned r = 0; r < RM; r++) begin
       @(negedge clk);
-      tile_rd_sel = 1'b0;
-      tile_rd_idx = 2'(r);
-      tile_rd_en  = 1'b1;
+      tile_rd_sel    = 1'b0;
+      tile_rd_idx    = 2'(r);
+      tile_rd_id     = id;
+      tile_rd_shadow = 1'b0;
+      tile_rd_en     = 1'b1;
       @(negedge clk);
       tile_rd_en  = 1'b0;
       for (int unsigned c = 0; c < RN; c++)
         got[r][c] = int'($signed(acc_row[c]));
+    end
+  endtask
+
+  task automatic read_tile;
+    read_tile_acc(3'd0);
+  endtask
+
+  // Read a shadow slot (row by row) through the same idle readback port. The block registers the
+  // shadow read on the same edge as the banked tile's read, so the caller sees one-cycle latency
+  // on both paths.
+  task automatic read_shadow(input logic slot);
+    for (int unsigned r = 0; r < RM; r++) begin
+      @(negedge clk);
+      tile_rd_sel    = 1'b0;
+      tile_rd_idx    = 2'(r);
+      tile_rd_shadow = 1'b1;
+      tile_rd_slot   = slot;
+      tile_rd_en     = 1'b1;
+      @(negedge clk);
+      tile_rd_en     = 1'b0;
+      tile_rd_shadow = 1'b0;
+      for (int unsigned c = 0; c < RN; c++)
+        got[r][c] = int'($signed(shadow_rd_data[c]));
     end
   endtask
 
@@ -274,8 +387,13 @@ module tb_sxrv_mx_block;
   task automatic expect_prev(input string tag);
     for (int unsigned r = 0; r < RM; r++)
       for (int unsigned c = 0; c < RN; c++)
-        check_int($sformatf("%s r%0d c%0d untouched by the resident passes", tag, r, c),
-                  got[r][c], c_prev[r][c]);
+        check_int($sformatf("%s r%0d c%0d", tag, r, c), got[r][c], c_prev[r][c]);
+  endtask
+
+  task automatic expect_sram(input string tag);
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        check_int($sformatf("%s r%0d c%0d", tag, r, c), got[r][c], c_sram[r][c]);
   endtask
 
   initial begin
@@ -287,6 +405,9 @@ module tb_sxrv_mx_block;
     tile_rd_en = 1'b0;
     tile_rd_sel = 1'b0;
     tile_rd_idx = 2'd0;
+    tile_rd_id = 3'd0;
+    tile_rd_shadow = 1'b0;
+    tile_rd_slot = 1'b0;
     flush  = 1'b0;
     commit = 1'b1;
     fmt = MXF_INT8;
@@ -299,6 +420,10 @@ module tb_sxrv_mx_block;
     store = 1'b1;
     zero = 1'b0;
     acc_id = 3'd0;
+    base_shadow = 1'b0;
+    src_slot = 1'b0;
+    dst_slot = 1'b0;
+    spill = 1'b0;
     a_words = '0;
     b_words = '0;
     for (int unsigned r = 0; r < RM; r++)
@@ -320,47 +445,24 @@ module tb_sxrv_mx_block;
       for (int unsigned c = 0; c < RN; c++)
         b_mat[s][c] = int'(c) * 2 - int'(s);         // 0,2,4,6 / -1,1,3,5 / ...
 
-    // ---- pass 1: C = 0 + A . B, all rows and columns
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++) begin
-        c_mat[r][c]  = 0;
-        c_prev[r][c] = 0;
-        got[r][c]    = 0;
-      end
-    // The tile starts at zero, so no write-back is needed for a zero tile: the bench writes it
-    // anyway, because a tile that happens to be zero is not the same as a tile that is loaded.
-    for (int unsigned r = 0; r < RM; r++) begin
-      @(negedge clk);
-      force i_acc.wr_en_i = 1'b1;
-      force i_acc.wr_row_i = 2'(r);
-      force i_acc.wr_data_i = '0;
-      @(negedge clk);
-      release i_acc.wr_en_i;
-      release i_acc.wr_row_i;
-      release i_acc.wr_data_i;
-    end
+    // ---- pass 1: C = 0 + A . B, all rows and columns. The pool resets to zero, so a normal
+    //      load/store pass exercises the load path from SRAM and the store path back to it.
+    clear_c();
+    copy_prev_from_c();
     run_pass(KM);
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    add_product(RM, RN, KM);
     read_tile();
     expect_c("pass1");
 
     // ---- pass 2: the same product again, so C is accumulated and not overwritten
     run_pass(KM);
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    add_product(RM, RN, KM);
     read_tile();
     expect_c("pass2");
 
     // ---- a short k: only the first word of the operands
     run_pass(1);
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        c_mat[r][c] = c_mat[r][c] + a_mat[r][0] * b_mat[0][c];
+    add_product(RM, RN, 1);
     read_tile();
     expect_c("k=1");
 
@@ -368,10 +470,7 @@ module tb_sxrv_mx_block;
     m_tail = 3'd2;
     n_tail = 3'd2;
     run_pass(KM);
-    for (int unsigned r = 0; r < 2; r++)
-      for (int unsigned c = 0; c < 2; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    add_product(2, 2, KM);
     read_tile();
     expect_c("tail");
     m_tail = '0;
@@ -382,6 +481,14 @@ module tb_sxrv_mx_block;
     //      exactly three cycles longer and produce exactly the same tile.
     @(negedge clk);
     k_words = 4'(KM);
+    base_shadow = 1'b0;
+    src_slot    = 1'b0;
+    dst_slot    = 1'b0;
+    spill       = 1'b0;
+    load        = 1'b1;
+    store       = 1'b1;
+    zero        = 1'b0;
+    acc_id      = 3'd0;
     start   = 1'b1;
     @(negedge clk);
     start = 1'b0;
@@ -399,50 +506,65 @@ module tb_sxrv_mx_block;
     end
     b_en = 1'b1;
     while (!done) @(negedge clk);
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    add_product(RM, RN, KM);
     read_tile();
     expect_c("backpressure");
     a_en = 1'b1;
     b_en = 1'b1;
 
-    // ---- residency: an acquire plus two K-blocks must not move the banked tile at all.
-    //      This is the whole point of the four modes: the tile is the unit's state, and only a
-    //      drain writes it.
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        c_prev[r][c] = c_mat[r][c];
-    run_pass_mode(KM, 1'b1, 1'b0);            // acquire
-    check_bit("residency: the shadow is valid after an acquire", shadow_valid, 1'b1);
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    run_pass_mode(KM, 1'b0, 1'b0);            // K-block
-    check_bit("residency: two K-blocks leave the tile dirty", dirty, 1'b1);
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    run_pass_mode(KM, 1'b0, 1'b0);            // K-block
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    // The banked tile is stale: three passes of products have not touched it.
+    // ---- residency with two slots: an acquire loads the committed tile into slot 0, two
+    //      resident K-blocks alternate slots at exactly k cycles each and never touch the banked
+    //      tile, and the drain writes the final working slot home. The base is read directly
+    //      from the committed slot on the first step - no copy stage is paid.
+    copy_prev_from_c();                         // the SRAM home stays stale through the resident run
+    copy_sram_from_c();
+    run_pass_mode(KM, 1'b1, 1'b0, 1'b0, 3'd0, 1'b0, 1'b0, 1'b0);   // acquire -> slot 0
+    add_product(RM, RN, KM);
+    read_shadow(1'b0);
+    expect_c("residency: acquire wrote slot 0");
     read_tile();
-    expect_prev("residency (stale)");
-    run_pass_mode(KM, 1'b0, 1'b1);            // drain
-    // Every mode computes, so the drain adds one more K-block and then writes the tile.
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    check_bit("residency: the drain clears the dirty bit", dirty, 1'b0);
+    expect_prev("residency: the SRAM home is stale after the acquire");
+
+    copy_prev_from_c();                         // slot 0's committed contents
+    run_pass_mode(KM, 1'b0, 1'b0, 1'b0, 3'd0, 1'b1, 1'b0, 1'b1);   // K-block: slot 0 -> slot 1
+    add_product(RM, RN, KM);
+    read_shadow(1'b1);
+    expect_c("residency: first K-block in slot 1");
+    read_shadow(1'b0);
+    expect_prev("residency: the younger pass left slot 0 untouched");
+
+    copy_prev_from_c();                         // slot 1's committed contents
+    run_pass_mode(KM, 1'b0, 1'b0, 1'b0, 3'd0, 1'b1, 1'b1, 1'b0);   // K-block: slot 1 -> slot 0
+    add_product(RM, RN, KM);
+    read_shadow(1'b0);
+    expect_c("residency: second K-block in slot 0");
+    read_shadow(1'b1);
+    expect_prev("residency: the younger pass left slot 1 untouched");
+
+    // The banked tile is stale: none of the three resident passes stored, so SRAM still holds
+    // what it had before the acquire.
+    read_tile();
+    expect_sram("residency (stale SRAM home)");
+    run_pass_mode(KM, 1'b0, 1'b1, 1'b0, 3'd0, 1'b1, 1'b0, 1'b1);   // drain: slot 0 -> slot 1 -> SRAM
+    add_product(RM, RN, KM);
     read_tile();
     expect_c("residency (drained)");
+
+    // ---- shadow column readback on the same registered port: the working slot of the drain
+    //      holds the result, and a column read returns its rows.
+    @(negedge clk);
+    tile_rd_shadow = 1'b1;
+    tile_rd_slot   = 1'b1;
+    tile_rd_sel    = 1'b1;
+    tile_rd_idx    = 2'd1;
+    tile_rd_en     = 1'b1;
+    @(negedge clk);
+    tile_rd_en     = 1'b0;
+    tile_rd_shadow = 1'b0;
+    tile_rd_sel    = 1'b0;
+    for (int unsigned r = 0; r < RM; r++)
+      check_int($sformatf("shadow column read r%0d", r),
+                int'($signed(shadow_rd_data[r])), c_mat[r][1]);
 
     // ---- the zeroed acquire: C = A.B with no tile read at all.
     //      The saving is the load stage (RM cycles), and the check that matters is the cycle count
@@ -450,40 +572,43 @@ module tb_sxrv_mx_block;
     //      right numbers on a zero tile and the *only* evidence would be the cost. The arithmetic is
     //      checked too, because a clear that forgot to happen would show up as the previous pass's
     //      products surviving.
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        c_mat[r][c] = 0;
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    run_pass_mode(KM, 1'b1, 1'b1, 1'b1);      // acquire zeroed, one-shot
-    check_bit("the zeroed acquire leaves the shadow valid", shadow_valid, 1'b1);
-    // A one-shot store leaves the banked tile equal to the shadow, so the tile is not dirty.
-    check_bit("... and not dirty after its own store", dirty, 1'b0);
+    clear_c();
+    add_product(RM, RN, KM);
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b1, 3'd0, 1'b0, 1'b0, 1'b0);   // acquire zeroed, one-shot
+    read_shadow(1'b0);
+    expect_c("zeroed acquire: working slot");
     read_tile();
-    expect_c("zeroed acquire");
+    expect_c("zeroed acquire: stored tile");
     // The tile is *architectural* here, so a second zeroed acquire must overwrite it: this is the
     // difference between zeroing and loading, and the second one would be invisible without it.
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        c_mat[r][c] = 0;
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
-    run_pass_mode(KM, 1'b1, 1'b1, 1'b1, 3'd1);  // ... into a different accumulator
-    read_tile();
+    // Accumulator 1 is first filled with two products, then zeroed - a clear that did not happen
+    // would leave three. Reading id 1 also proves the pool routing.
+    copy_prev_from_c();
+    clear_c();
+    add_product(RM, RN, KM);
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b0, 3'd1, 1'b0, 1'b0, 1'b0);
+    add_product(RM, RN, KM);
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b0, 3'd1, 1'b0, 1'b0, 1'b0);
+    read_tile_acc(3'd1);
+    expect_c("accumulator 1 after two normal passes");
+    clear_c();
+    add_product(RM, RN, KM);
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b1, 3'd1, 1'b0, 1'b0, 1'b0);   // zeroed acquire into acc 1
+    read_tile_acc(3'd1);
     expect_c("a zeroed acquire into acc 1 also overwrites");
+    // Accumulator 0 was not touched by accumulator 1's passes; restore the model to its zeroed
+    // result and check it through the pool's id 0 read.
+    clear_c();
+    add_product(RM, RN, KM);
+    read_tile_acc(3'd0);
+    expect_c("accumulator 0 survives accumulator 1's passes");
 
     // ---- the commit gate: a drain may not start until it is granted.
     //      Four things have to hold, and each of them fails for a different wrong design:
     //      nothing is written while parked, the pass stays busy (so a dispatch cannot overwrite
-    //      the shadow), the arithmetic it already did survives the wait, and the wait costs
+    //      the working slot), the arithmetic it already did survives the wait, and the wait costs
     //      exactly the drain that follows rather than being paid by every pass.
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        c_prev[r][c] = c_mat[r][c];
+    copy_prev_from_c();
     commit = 1'b0;
     @(negedge clk);
     k_words = 4'(KM);
@@ -491,6 +616,12 @@ module tb_sxrv_mx_block;
     store   = 1'b1;
     zero    = 1'b0;
     acc_id  = 3'd0;
+    base_shadow = 1'b0;
+    src_slot    = 1'b0;
+    dst_slot    = 1'b0;
+    spill       = 1'b0;
+    m_tail      = '0;
+    n_tail      = '0;
     start   = 1'b1;
     @(negedge clk);
     start = 1'b0;
@@ -516,10 +647,7 @@ module tb_sxrv_mx_block;
       check_bit("gate: no row is written while parked", acc_wr_en, 1'b0);
     end
     check_int("gate: six parked cycles, six refused writes", int'(parked), 0);
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    add_product(RM, RN, KM);
     // Grant it. The drain that follows is RM cycles plus the one edge the permission is sampled on,
     // which is what a granted-at-the-last-moment store has to cost - the wait is added, the row
     // writes themselves are not slowed down.
@@ -543,23 +671,27 @@ module tb_sxrv_mx_block;
     run_pass_mode(KM, 1'b1, 1'b1);
     cyc1 = int'(perf_cycles);
     check_int("gate: an early grant costs no parked cycle", cyc1 - cyc0, RM + KM + RM);
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        for (int unsigned s = 0; s < KM; s++)
-          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    add_product(RM, RN, KM);
     read_tile();
     expect_c("gate: the pass granted early");
 
     // ---- and the one case the park exists for: a kill while parked must drop the pass whole.
-    //      The tile keeps the value it had, the shadow is dropped (so a later `reside` pass is
-    //      refused rather than accumulating into arithmetic nobody retired), and no completion is
-    //      reported, because the entry it would complete is gone.
-    for (int unsigned r = 0; r < RM; r++)
-      for (int unsigned c = 0; c < RN; c++)
-        c_prev[r][c] = c_mat[r][c];
+    //      The tile keeps the value it had, no completion is reported because the entry it would
+    //      complete is gone, and a late grant cannot start a store of the abandoned arithmetic.
+    //      The committed version in SRAM is untouched, which is the invariant the two slots exist
+    //      to keep.
+    copy_prev_from_c();
     commit = 1'b0;
     @(negedge clk);
-    start = 1'b1;
+    base_shadow = 1'b0;
+    src_slot    = 1'b0;
+    dst_slot    = 1'b0;
+    spill       = 1'b0;
+    load        = 1'b1;
+    store       = 1'b1;
+    zero        = 1'b0;
+    acc_id      = 3'd0;
+    start   = 1'b1;
     @(negedge clk);
     start = 1'b0;
     guard = 0;
@@ -571,19 +703,51 @@ module tb_sxrv_mx_block;
     flush = 1'b1;
     @(negedge clk);
     flush = 1'b0;
-    check_bit("a kill while parked drops the shadow", shadow_valid, 1'b0);
     check_bit("a kill while parked reports no completion", done, 1'b0);
     check_bit("a kill while parked leaves the block idle", busy, 1'b0);
+    check_bit("a kill while parked clears the park", commit_wait, 1'b0);
     // Grant it afterwards anyway: a late grant for a pass that no longer exists must not start a
-    // store of whatever happens to be in the shadow. This is the (idx, xid) question at the block
-    // level - the block sees one grant wire, so the *unit* is what refuses a grant for another
-    // instruction, and this checks the block cannot be talked into storing after a kill either.
+    // store of whatever happens to be in the working slot. This is the (idx, xid) question at the
+    // block level - the block sees one grant wire, so the *unit* is what refuses a grant for
+    // another instruction, and this checks the block cannot be talked into storing after a kill
+    // either.
     commit = 1'b1;
     repeat (RM + 4) @(negedge clk);
     check_bit("a late grant after the kill does not complete the pass", done, 1'b0);
     read_tile();
     expect_prev("a killed parked pass wrote nothing");
     check_bit("the block takes a new pass after a killed park", busy, 1'b0);
+
+    // ---- tail copy on the first step of a resident pass: the destination slot is first poisoned
+    //      with a known different value; a resident pass with a 2 x 2 tail into that slot must
+    //      copy the non-participating elements from its base slot on the first write rather than
+    //      leaving the poison behind. The base slot itself must stay unchanged.
+    run_pass_mode(KM, 1'b1, 1'b0, 1'b0, 3'd0, 1'b0, 1'b0, 1'b0);   // acquire base into slot 0
+    add_product(RM, RN, KM);
+    read_shadow(1'b0);
+    expect_c("tail copy: base acquired into slot 0");
+    copy_prev_from_c();                         // slot 0's contents, to be left untouched
+    // Poison slot 1 with a zeroed acquire (no store): slot 1 = A . B, a full tile of products.
+    run_pass_mode(KM, 1'b1, 1'b0, 1'b1, 3'd0, 1'b0, 1'b0, 1'b1);
+    read_shadow(1'b1);
+    check_int("tail copy: destination slot was poisoned", got[1][1], 5);
+    // Resident pass with a tail: slot 0 is the base, slot 1 is the destination.
+    m_tail = 3'd2;
+    n_tail = 3'd2;
+    add_product(2, 2, KM);
+    run_pass_mode(KM, 1'b0, 1'b0, 1'b0, 3'd0, 1'b1, 1'b0, 1'b1);
+    read_shadow(1'b1);
+    expect_c("tail copy: non-participating elements come from the base slot");
+    read_shadow(1'b0);
+    expect_prev("tail copy: base slot untouched");
+
+    // ---- spill: write slot 1 home with no arithmetic, no completion and no tail suppression.
+    //      m_tail/n_tail are still 2, so a full-tile result proves the spill ignores them.
+    run_spill(3'd0, 1'b1);
+    read_tile();
+    expect_c("spill: whole working slot written to its SRAM home");
+    m_tail = '0;
+    n_tail = '0;
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mx_block: %0d failure(s)", errors);

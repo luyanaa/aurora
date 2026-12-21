@@ -44,8 +44,7 @@
 //   k == 0, k > 8            no operation to run
 //   fmt > 4                  reserved format
 //   vm == 0                  no masked form
-//   tile > 3                 not a residency mode
-//   tile == 0                a K-block with no resident tile to accumulate into
+//   zero without load        no base to replace; a bare clear is not a mode
 //   op != OP_VMMACC          a misrouted dispatch; the assert in `sxrv_backend` covers it too
 //
 // `vl == 0` is *not* a fault and *not* the block's "tail = 0 means all". vl = 0 is a legal
@@ -55,7 +54,7 @@
 // decode has a no-op path at all, and it is the trap this comment is here to keep visible.
 //
 // ---------------------------------------------------------------------------------------
-// Residency: the `tile` field is a mode, and the tile is the unit's state
+// Residency: the `tile` field is a mode, and the accumulator is the unit's state
 //
 // One `vmmacc` that loads, computes and stores is 64 cycles of tile movement for 8 cycles of
 // arithmetic at N = 32, k = 8 - 455 products per cycle against a peak of 4 096. The fix is not a
@@ -76,14 +75,19 @@
 //
 // `instr[12]` is the zeroed acquire: with bit 0 of `tile` set, the pass starts from a cleared tile
 // instead of reading one, so C = A.B costs k + RN rather than RM + k + RN. Without bit 0 it is an
-// illegal instruction - there is no base to replace - and a `reside` pass is only legal when the
-// shadow holds *this* tile, because a valid shadow belonging to another accumulator is partial sums
-// the program still owns. What makes it safe is that the shadow is state with a
-// `valid` bit rather than an implicit scratch: a `reside` pass offered with no valid shadow is
-// an illegal instruction (the entries above), and a kill in the compute phase drops the shadow
-// while a kill in the store phase lets the store commit - so the banked tile only ever moves
-// old -> new atomically. `sxrv_mx_block`'s header has the argument; reports/16 section 16.8 has
-// the schedule that uses it.
+// illegal instruction - there is no base to replace.
+//
+// The committed version of an accumulator and the working version of the pass in flight live in
+// two PE-local shadow slots; `sxrv_mx_tilemap` owns which version is where (reports/16 section
+// 16.19.3). The block reads the committed slot on the first k-step and writes the other, so a
+// resident pass costs its k steps and no copy (§16.19.2). A pass that did not ask to acquire and
+// finds its accumulator in SRAM is a reload (`auto_reload_o`), not an illegal instruction:
+// legality must not depend on which shadow the microarchitecture happened to keep (§16.19.4).
+// The unit reports done when the arithmetic completes and keeps the pending version alive until
+// the sequencer's post-retire publication names it; it cannot wait for retirement to send done,
+// because the queue cannot retire it first. A store pass still waits for the pre-retire grant
+// before its first row, and a spill (the tile map's eviction write-back) is a committed version
+// going home, so it needs no grant. `sxrv_mx_block`'s header has the storage argument.
 //
 // ---------------------------------------------------------------------------------------
 // The operand feed is a handshake, and `sxrv_mx_operand` is what feeds it
@@ -184,6 +188,14 @@ module sxrv_mxu #(
     input  logic                    commit_valid_i,
     input  logic [sxrv_pkg::IDX_W-1:0] commit_idx_i,
     input  logic [sxrv_pkg::XID_W-1:0] commit_xid_i,
+    // ------------------------------------------------------------------ retire commit
+    // The sequencer's post-retire publication for the accumulator tile map: `vmmacc` completed
+    // in program order and becomes architectural. The pre-retire grant above releases a store;
+    // this is the later event that moves the map's committed location (reports/16 section
+    // 16.19.3). Kept separate on purpose: the unit must not wait for retirement to report done.
+    input  logic                    ret_commit_valid_i,
+    input  logic [sxrv_pkg::IDX_W-1:0] ret_commit_idx_i,
+    input  logic [sxrv_pkg::XID_W-1:0] ret_commit_xid_i,
     // ------------------------------------------------------------------ operand feed
     // One panel beat: A's column for step `op_wr_step_i` and B's row for the same step, one
     // 32-bit word per element. This is the streaming module's port; see the header for what it
@@ -225,16 +237,21 @@ module sxrv_mxu #(
 
   localparam int unsigned NB    = $clog2(N);
   localparam int unsigned TB    = $clog2(N + 1);   // the tail ports are 0..N
+  // PE-local shadow slots shared by the block and the tile map: two is what makes a commit a
+  // pointer update rather than a copy (reports/16 section 16.19.2).
+  localparam int unsigned NSLOT = 2;
+  localparam int unsigned SB    = $clog2(NSLOT);
   // Words per pass. The k field is 5 bits and this is the range that is an operation; the block
   // clamps to the same number, which is why a decoder that let 9 through would still compute
   // 8 steps - and silently truncate a kernel instead of faulting on it.
   localparam int unsigned KMAX  = 8;
 
-  typedef enum logic [1:0] {
-    S_IDLE   = 2'd0,
-    S_START  = 2'd1,   // hand the operation to the block
-    S_RUN    = 2'd2,   // load, k steps, store
-    S_REPORT = 2'd3    // one completion, fault or not
+  typedef enum logic [2:0] {
+    S_IDLE   = 3'd0,
+    S_START  = 3'd1,   // ask the tile map where the base and destination are
+    S_EVICT  = 3'd2,   // drain a committed victim, then acknowledge the tile map
+    S_RUN    = 3'd3,   // load, k steps, store
+    S_REPORT = 3'd4    // one completion, fault or not
   } state_e;
 
   state_e              state_q;
@@ -253,6 +270,10 @@ module sxrv_mxu #(
   // The grant, latched against the instruction this unit holds. Cleared at every accept and by the
   // kill; set only when the grant names the (idx, xid) that is in flight here.
   logic                committed_q;
+  // A kill that lands while an eviction is draining. The spill must finish and be acknowledged even
+  // so, because it writes a committed version back; this bit makes the waiting pass abort instead
+  // of restarting once the write-back is done.
+  logic                evict_abort_q;
 
   // ------------------------------------------------------------------ decode
   // Purely combinational on the incoming request: the accept cycle is the only cycle the
@@ -265,8 +286,6 @@ module sxrv_mxu #(
   logic [2:0]  acc_id_f;
   logic        zero_f;
   logic        vm_f;
-  logic        shadow_valid;      // from the block: there is a resident accumulator
-  logic [2:0]  shadow_owner;      // ... and it is this tile's
   logic        illegal_f;
   logic        noop_f;
   logic [TB-1:0] n_tail_f;
@@ -279,10 +298,11 @@ module sxrv_mxu #(
   // A predicate the decode cannot honour is an illegal instruction, not a silently different
   // operation: `uses_mask` is checked as well as vm, because the two come from different places
   // (the instruction and the decoder's idea of it) and they can only disagree by a bug.
-  // The tile field is the residency mode, not an index: bit 0 loads the accumulator before the
-  // pass, bit 1 stores it afterwards, so 3 = one-shot, 1 = acquire, 0 = reside, 2 = drain. A
-  // value past 3 is not a mode (and a *reside* pass with no resident tile is not an operation
-  // either - it would accumulate into whatever the last kill left in the shadow).
+  // The tile field is the residency mode in its low bits and the accumulator id above them, with
+  // bit 12 the zeroed acquire. Residency is not a legality property (reports/16 section 16.19.4):
+  // a pass with `load = 0` that finds its accumulator in SRAM is an auto-reload by the tile map,
+  // not an illegal instruction. A zero bit with no acquire remains illegal - there is no base to
+  // replace and a bare clear is not a mode anything asked for.
   assign tile_load_f  = tile_f[0];
   assign tile_store_f = tile_f[1];
   // The three bits above them are the accumulator tile's name, and `instr[12]` is the acquire-zero
@@ -293,13 +313,13 @@ module sxrv_mxu #(
   assign zero_f       = disp_req_i.instr[12];
 
   // A zero bit without an acquire is not an operation: there is no base to replace and a bare clear
-  // would be a fifth mode. A reside pass needs a shadow *of its own tile*: a valid shadow holding
-  // another tile's partial sums is exactly the accumulator the program still owns.
+  // would be a fifth mode. Residency itself is not a legality property (reports/16 section
+  // 16.19.4): a pass that did not ask to acquire and finds its accumulator in SRAM is a reload,
+  // which the tile map reports as `auto_reload_o`, not an illegal instruction.
   assign illegal_f = (disp_req_i.op != OP_VMMACC) ||
                      (k_f == 5'd0) || (k_f > 5'(KMAX)) ||
                      (fmt_f > 3'(MXF_INT8)) ||
                      !vm_f || (zero_f && !tile_load_f) ||
-                     (!tile_load_f && !(shadow_valid && (shadow_owner == acc_id_f))) ||
                      disp_req_i.uses_mask;
 
   // vl is the column count of the pass. A vl past the tile is the whole tile, and vl = 0 is the
@@ -312,6 +332,8 @@ module sxrv_mxu #(
   // directions of the same wire, and a store that is written before the step it serves is only
   // legible if the step is already a name.
   logic               mx_start;
+  logic               mx_start_norm;
+  logic               mx_start_spill;
   logic               mx_busy;
   logic               mx_done;
   logic [3:0]         mx_step;
@@ -454,11 +476,135 @@ module sxrv_mxu #(
   logic               mx_b_ready;
   logic               mx_commit;
   logic               mx_commit_wait;
-  logic               mx_shadow_valid;
-  logic [2:0]         mx_shadow_owner;
-  logic               mx_dirty;
 
-  assign mx_start = (state_q == S_START);
+  // ------------------------------------------------------------------ the tile map
+  // The accumulator state is two PE-local slots per block plus eight SRAM homes, and this is the
+  // bookkeeping that says which version is where: the committed mapping, the pending version of
+  // the pass in flight, and the eviction request when both slots hold committed versions
+  // (reports/16 section 16.19.3). The block is storage and arithmetic; this module is what makes
+  // the invariant hold - a squash can lose arithmetic, never state.
+  logic                tm_start_valid;
+  logic                tm_start_ready;
+  logic                tm_base_shadow;
+  logic [SB-1:0]       tm_base_slot;
+  logic [SB-1:0]       tm_dst_slot;
+  logic                tm_auto_reload;
+  logic                tm_evict_valid;
+  logic [2:0]          tm_evict_id;
+  logic [SB-1:0]       tm_evict_slot;
+  logic                tm_evict_ack;
+  logic                tm_done_valid;
+  logic                tm_pending;
+  sxrv_mx_pkg::mx_tile_map_t tm_q_map;
+
+  // Bookkeeping outputs without a consumer in the unit yet: the pending id/ready and the
+  // publish/rollback/evict counters belong to the tile map's own bench. Declared as sinks rather
+  // than left as open pins.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic                tm_pending_ready_sink;
+  logic [2:0]          tm_pending_id_sink;
+  logic [31:0]         tm_publish_sink;
+  logic [31:0]         tm_rollback_sink;
+  logic [31:0]         tm_evict_sink;
+  /* verilator lint_on UNUSEDSIGNAL */
+
+  // A start is offered only while the pass is waiting for an allocation and not being killed.
+  // Gating by state is what keeps the tile map from accepting a stale request and the block from
+  // launching a second pass; gating by flush keeps a killed pass from ever reaching the map.
+  assign tm_start_valid = (state_q == S_START) && !flush_i;
+  // The normal pass launches on the tile map's acceptance; the eviction spill launches on the
+  // tile map's request, and keeps `start_valid_i` asserted so the map latches the same victim on
+  // this edge. The two are mutually exclusive: `start_ready_o` and `want_evict` disagree by
+  // construction (`want_evict` requires `!start_ready_o`).
+  assign mx_start_norm  = tm_start_valid && tm_start_ready;
+  assign mx_start_spill = tm_start_valid && !tm_start_ready && tm_evict_valid;
+  assign mx_start       = mx_start_norm || mx_start_spill;
+  // The eviction write-back is done when the block returns idle; hold the ack for exactly one
+  // cycle in S_EVICT so the map clears its request and the FSM can retry the waiting pass.
+  assign tm_evict_ack = (state_q == S_EVICT) && !mx_busy;
+  // The working version is complete when the block reports done. Only in S_RUN, and never across a
+  // kill: a completion is for the pass this unit is holding, not for a squashed one.
+  assign tm_done_valid = (state_q == S_RUN) && mx_done && !flush_i;
+
+  sxrv_mx_tilemap #(
+      .NTILES(8),
+      .NSLOT (NSLOT)
+  ) i_tilemap (
+      .clk_i         (clk_i),
+      .rst_ni        (rst_ni),
+      .kill_i        (flush_i),
+      .q_id_i        (tile_rd_id_i),
+      .q_map_o       (tm_q_map),
+      .start_valid_i (tm_start_valid),
+      .start_ready_o (tm_start_ready),
+      .start_id_i    (acc_id_q),
+      .start_load_i  (load_q),
+      .start_store_i (store_q),
+      .start_zero_i  (zero_q),
+      .start_idx_i   (idx_q),
+      .start_xid_i   (xid_q),
+      .base_shadow_o (tm_base_shadow),
+      .base_slot_o   (tm_base_slot),
+      .dst_slot_o    (tm_dst_slot),
+      .auto_reload_o (tm_auto_reload),
+      .evict_valid_o (tm_evict_valid),
+      .evict_id_o    (tm_evict_id),
+      .evict_slot_o  (tm_evict_slot),
+      .evict_ack_i   (tm_evict_ack),
+      .done_valid_i  (tm_done_valid),
+      .done_idx_i    (idx_q),
+      .done_xid_i    (xid_q),
+      .commit_valid_i(ret_commit_valid_i),
+      .commit_idx_i  (ret_commit_idx_i),
+      .commit_xid_i  (ret_commit_xid_i),
+      .pending_o     (tm_pending),
+      .pending_ready_o(tm_pending_ready_sink),
+      .pending_id_o  (tm_pending_id_sink),
+      .perf_publish_o(tm_publish_sink),
+      .perf_rollback_o(tm_rollback_sink),
+      .perf_evict_o  (tm_evict_sink)
+  );
+
+  // The block's control muxes. A normal pass takes its base/destination from the tile map and its
+  // load from either the instruction or the map's auto-reload. A spill overrides every arithmetic
+  // control: it writes the victim's committed slot back to its SRAM home and runs no k steps.
+  logic               mx_load_c;
+  logic               mx_store_c;
+  logic               mx_zero_c;
+  logic               mx_base_shadow_c;
+  logic [2:0]         mx_acc_id_c;
+  logic               mx_spill_c;
+  logic [SB-1:0]      mx_src_slot_c;
+  logic [3:0]         mx_k_c;
+
+  assign mx_load_c        = mx_start_spill ? 1'b0 : (load_q || tm_auto_reload);
+  assign mx_store_c       = mx_start_spill ? 1'b0 : store_q;
+  assign mx_zero_c        = mx_start_spill ? 1'b0 : zero_q;
+  assign mx_base_shadow_c = mx_start_spill ? 1'b0 : tm_base_shadow;
+  assign mx_acc_id_c      = mx_start_spill ? tm_evict_id : acc_id_q;
+  assign mx_src_slot_c    = mx_start_spill ? tm_evict_slot : tm_base_slot;
+  assign mx_spill_c       = mx_start_spill;
+  assign mx_k_c           = mx_start_spill ? 4'd1 : k_q;
+
+  // Where a readback request's committed version lives, from the map lookup for its accumulator.
+  // The block's shadow read and the banked tile's read are both registered on the request edge,
+  // and the selection is registered with them so the mux belongs to the same request even if the
+  // map moves on the next cycle.
+  logic               mx_tile_rd_shadow;
+  logic [SB-1:0]      mx_tile_rd_slot;
+  logic               mx_rd_shadow_q;
+  logic [N-1:0][31:0] mx_shadow_rd_data;
+
+  assign mx_tile_rd_shadow = (tm_q_map.loc != MXLOC_SRAM);
+  assign mx_tile_rd_slot   = (tm_q_map.loc == MXLOC_SHADOW1) ? SB'(1) : SB'(0);
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)
+      mx_rd_shadow_q <= 1'b0;
+    else if (tile_rd_en_i)
+      mx_rd_shadow_q <= mx_tile_rd_shadow;
+  end
+
   // Two terms, and both are necessary. The latch is what survives a grant that drops mid-drain (a
   // kill, a fault recovery) and what keeps a pass from reading a permission meant for another one.
   // The live term is what keeps the common case free: a lone `vmmacc` is the head of the queue the
@@ -485,11 +631,15 @@ module sxrv_mxu #(
       .flush_i      (flush_i),
       .start_i      (mx_start),
       .fmt_i        (fmt_q),
-      .k_i          (k_q),
-      .load_i       (load_q),
-      .store_i      (store_q),
-      .acc_id_i     (acc_id_q),
-      .zero_i       (zero_q),
+      .k_i          (mx_k_c),
+      .load_i       (mx_load_c),
+      .store_i      (mx_store_c),
+      .acc_id_i     (mx_acc_id_c),
+      .zero_i       (mx_zero_c),
+      .base_shadow_i(mx_base_shadow_c),
+      .src_slot_i   (mx_src_slot_c),
+      .dst_slot_i   (tm_dst_slot),
+      .spill_i      (mx_spill_c),
       // The M window is the whole tile until the descriptor lands; 0 is the block's "all".
       .m_tail_i     ('0),
       .n_tail_i     (n_tail_q),
@@ -525,17 +675,12 @@ module sxrv_mxu #(
       .tile_rd_sel_i(tile_rd_sel_i),
       .tile_rd_idx_i(tile_rd_idx_i),
       .tile_rd_id_i (tile_rd_id_i),
-      .shadow_valid_o(mx_shadow_valid),
-      .shadow_owner_o(mx_shadow_owner),
-      .dirty_o      (mx_dirty),
+      .tile_rd_shadow_i(mx_tile_rd_shadow),
+      .tile_rd_slot_i(mx_tile_rd_slot),
+      .shadow_rd_data_o(mx_shadow_rd_data),
       .tile_o       (tile_o),
       .perf_cycles_o(perf_cycles_o)
   );
-
-  // The residency state the decode needs at dispatch. `shadow_valid` is the block's, sampled
-  // combinationally: a *reside* pass is only legal if something is resident.
-  assign shadow_valid = mx_shadow_valid;
-  assign shadow_owner = mx_shadow_owner;
 
   // `a_ready_o`/`b_ready_o` are the block's handshake and have no consumer here: the panel store
   // is always able to supply the beat it is asked for, so it never withholds one and never needs
@@ -544,11 +689,9 @@ module sxrv_mxu #(
   /* verilator lint_off UNUSEDSIGNAL */
   logic mx_a_ready_sink;
   logic mx_b_ready_sink;
-  logic mx_dirty_sink;
   /* verilator lint_on UNUSEDSIGNAL */
   assign mx_a_ready_sink = mx_a_ready;
   assign mx_b_ready_sink = mx_b_ready;
-  assign mx_dirty_sink   = mx_dirty;
 
   // The bank-conflict view of the tile port is `sxrv_mx_acc`'s own observation output: the acc
   // bench reads it, nothing here does. Declared as a sink rather than left as an open pin, which
@@ -559,8 +702,8 @@ module sxrv_mxu #(
   /* verilator lint_on UNUSEDSIGNAL */
 
   // Eight tiles, one port, `acc_id` selecting: 32 KiB at N = 32, which is the accumulator pool of
-  // reports/16 section 16.8 rather than a new structure. The pool has no validity - a tile is
-  // architectural once a pass has stored it, and the shadow's ownership is what the decoder checks.
+  // reports/16 section 16.8 rather than a new structure. The pool has no validity: the tile map
+  // owns which accumulator's committed version lives in a shadow and where every other one lives.
   sxrv_mx_acc_pool #(
       .N    (N),
       .DW   (32),
@@ -580,14 +723,15 @@ module sxrv_mxu #(
       .rd_bank_o (acc_bank_sink)
   );
 
-  assign tile_rd_data_o = acc_rd_data;
+  assign tile_rd_data_o = mx_rd_shadow_q ? mx_shadow_rd_data : acc_rd_data;
 
   // ------------------------------------------------------------------ dispatch and completion
-  // Ready needs the block to be idle as well as this sequencer: a kill that lands during the
-  // store leaves the block finishing its write-back (a store cannot be recalled), and a
-  // dispatch accepted in that window would overwrite the shadow underneath it.
-  assign disp_ready_o = (state_q == S_IDLE) && !mx_busy;
-  assign busy_o       = (state_q != S_IDLE) || mx_busy;
+  // Ready needs the block to be idle, the unit's own sequencer idle and no pending version left in
+  // the tile map: a kill that lands during the store leaves the block finishing its write-back (a
+  // store cannot be recalled), and a pass whose version is still pending has not committed yet, so
+  // a second pass would need a second pending record. Both are refused until they clear.
+  assign disp_ready_o = (state_q == S_IDLE) && !mx_busy && !tm_pending && !tm_evict_valid;
+  assign busy_o       = (state_q != S_IDLE) || mx_busy || tm_pending || tm_evict_valid;
   assign commit_wait_o = mx_commit_wait;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -606,6 +750,7 @@ module sxrv_mxu #(
       zero_q       <= 1'b0;
       perf_q       <= '0;
       committed_q  <= 1'b0;
+      evict_abort_q <= 1'b0;
       pass_panel_q <= 1'b0;
       pass_epoch_q <= '0;
       pass_ok_q    <= 1'b0;
@@ -614,7 +759,26 @@ module sxrv_mxu #(
     end else begin
       done_valid_o <= 1'b0;
       done_o       <= '0;
-      if (flush_i) begin
+      if (state_q == S_EVICT) begin
+        // The spill has already begun and writes a committed version home: a kill must not recall
+        // it. Keep draining until the block is idle, acknowledge the tile map for one cycle, and
+        // then abort the pass that was waiting for the slot instead of letting it restart.
+        if (flush_i)
+          evict_abort_q <= 1'b1;
+        if (flush_i || evict_abort_q)
+          committed_q <= 1'b0;
+        else if (commit_valid_i && (commit_idx_i == idx_q) && (commit_xid_i == xid_q))
+          committed_q <= 1'b1;
+        if (!mx_busy) begin
+          if (flush_i || evict_abort_q) begin
+            state_q       <= S_IDLE;
+            committed_q   <= 1'b0;
+          end else begin
+            state_q       <= S_START;
+          end
+          evict_abort_q <= 1'b0;
+        end
+      end else if (flush_i) begin
         // The pass in flight is abandoned whole. The block returns to S_IDLE without storing,
         // so a killed `vmmacc` leaves the accumulator tile exactly as it was: half a dot product
         // is not an intermediate state, it is arithmetic nobody asked for. The completion is
@@ -624,8 +788,9 @@ module sxrv_mxu #(
         // The grant latch goes with it. A permission that outlived the instruction it was granted
         // to would let the next pass write without one, which is the same defect as never having
         // had a gate.
-        committed_q <= 1'b0;
-        state_q <= S_IDLE;
+        committed_q   <= 1'b0;
+        evict_abort_q <= 1'b0;
+        state_q       <= S_IDLE;
       end else begin
         // The grant latch, in every state, because the grant is a level that can arrive before the
         // pass reaches its store as easily as after. An accept clears it (below) so the permission
@@ -647,7 +812,8 @@ module sxrv_mxu #(
               store_q  <= tile_store_f;
               acc_id_q <= acc_id_f;
               zero_q   <= zero_f;
-              committed_q <= 1'b0;
+              committed_q  <= 1'b0;
+              evict_abort_q <= 1'b0;
               // The pass's claim on its operands, taken once: which panel the producer committed
               // last, at which epoch, and whether it is there at all. A faulting or vl = 0 pass never
               // reaches the block, so its claim is irrelevant - but it is taken anyway, because the
@@ -659,8 +825,18 @@ module sxrv_mxu #(
             end
           end
           // One cycle between the accept and the block's start, because the block samples the
-          // shape on the start cycle and the fields are registered here.
-          S_START: state_q <= S_RUN;
+          // shape on the start cycle and the fields are registered here. The tile map answers on
+          // this cycle: a free slot launches the pass, a full cache raises the victim and launches
+          // the spill that drains it, and a pending version holds the request until it retires or
+          // is killed.
+          S_START: begin
+            if (tm_start_ready) begin
+              state_q <= S_RUN;
+            end else if (tm_evict_valid) begin
+              state_q       <= S_EVICT;
+              evict_abort_q <= 1'b0;
+            end
+          end
           S_RUN: begin
             if (mx_done) state_q <= S_REPORT;
           end

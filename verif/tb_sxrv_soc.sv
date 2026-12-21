@@ -144,6 +144,10 @@ module tb_sxrv_soc;
   logic                            vec_st_commit_valid;
   logic [sxrv_pkg::IDX_W-1:0]        vec_st_commit_idx;
   logic [sxrv_pkg::XID_W-1:0]        vec_st_commit_xid;
+  // Post-retire accumulator publication from the shim's sequencer to the backend's tile map.
+  logic                            vec_ret_commit_valid;
+  logic [sxrv_pkg::IDX_W-1:0]      vec_ret_commit_idx;
+  logic [sxrv_pkg::XID_W-1:0]      vec_ret_commit_xid;
   logic                            vec_fault_valid;
   logic [sxrv_pkg::ID_W-1:0]       vec_fault_id;
   logic [63:0]                     vec_fault_tval;
@@ -219,6 +223,9 @@ module tb_sxrv_soc;
       .sxrv_st_commit_valid_o(vec_st_commit_valid),
       .sxrv_st_commit_idx_o  (vec_st_commit_idx),
       .sxrv_st_commit_xid_o  (vec_st_commit_xid),
+      .sxrv_ret_commit_valid_o(vec_ret_commit_valid),
+      .sxrv_ret_commit_idx_o (vec_ret_commit_idx),
+      .sxrv_ret_commit_xid_o (vec_ret_commit_xid),
       .sxrv_fault_valid_o(vec_fault_valid),
       .sxrv_fault_id_o   (vec_fault_id),
       .sxrv_fault_tval_o (vec_fault_tval),
@@ -289,6 +296,9 @@ module tb_sxrv_soc;
       .st_commit_valid_i (vec_st_commit_valid),
       .st_commit_idx_i   (vec_st_commit_idx),
       .st_commit_xid_i   (vec_st_commit_xid),
+      .ret_commit_valid_i(vec_ret_commit_valid),
+      .ret_commit_idx_i  (vec_ret_commit_idx),
+      .ret_commit_xid_i  (vec_ret_commit_xid),
       .axi_arid_o        (vec_arid),
       .axi_araddr_o      (vec_araddr),
       .axi_arlen_o       (vec_arlen),
@@ -1660,6 +1670,8 @@ module tb_sxrv_soc;
     if (rst_n && trace_en) begin
       if (vec_st_commit_valid)
         $display("[%0d] st_grant idx=%0d xid=%0d", cycles, vec_st_commit_idx, vec_st_commit_xid);
+      if (vec_ret_commit_valid)
+        $display("[%0d] ret_pub idx=%0d xid=%0d", cycles, vec_ret_commit_idx, vec_ret_commit_xid);
       if (vec_awvalid && vec_awready)
         $display("[%0d] vec AW addr=%016h len=%0d size=%0d", cycles, vec_awaddr, vec_awlen,
                  vec_awsize);

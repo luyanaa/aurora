@@ -1587,7 +1587,8 @@ What is refused, and it is more than before:
 * a **`reside` pass whose `acc_id` is not the shadow's owner**. A valid shadow belonging to another
   tile is partial sums the program still owns, so continuing into it would silently add one tile's
   products to another's. The shadow therefore carries `shadow_owner_o` beside `shadow_valid_o`, and
-  the decoder compares the two.
+  the decoder compares the two. (Superseded by §16.19.4: residency is no longer a legality
+  property, and the tile map handles the base location.)
 
 ### 16.17.2 The zeroed acquire is a *cost* change, not a data-path one
 
@@ -1870,13 +1871,15 @@ accumulator in SRAM is a **reload** (`auto_reload_o`), not an illegal instructio
 banked tile and the caller reads it. `load` keeps its meaning as "this pass re-acquires the
 accumulator", and `store` keeps its meaning as "materialize it", and neither is a commit.
 
-Wiring that through changes `sxrv_mxu`'s illegal-instruction rule and therefore two existing test
-vectors (`D1b` and `E5`), which is why it lands with the integration rather than here: a test vector
-is an ISA statement, and an ISA statement should change in the commit that changes the ISA.
+Wiring that through changes `sxrv_mxu`'s illegal-instruction rule and therefore three existing test
+vectors (`D1b`, `E5`, and `D7`'s `tile = 4`), which is why it lands with the integration rather than
+here: a test vector is an ISA statement, and an ISA statement should change in the commit that
+changes the ISA.
 
 ### 16.19.5 What the bench establishes
 
-**`tb_sxrv_mx_tilemap`, 123 checks.** The four scenarios the review names, each as a sequence:
+**`tb_sxrv_mx_tilemap`, 123 checks.** T3–T6 are the four scenarios the review names, each as a
+sequence; T7/T8/T10 and T9 round out the protocol and counters:
 
 * **T3 (§2.1)** - I0 commits into slot 0; I1 reads slot 0 and accumulates in slot 1; the squash drops
   I1 and the mapping still says slot 0. The evidence that the committed version survived is not the
@@ -1897,31 +1900,67 @@ is an ISA statement, and an ISA statement should change in the commit that chang
 `make drivers` reports 36 modules with one driver per signal, `make lint` is clean including the new
 top, and `make sim-mx` runs the new bench in sequence with the rest of the matrix unit's.
 
-### 16.19.6 What is not done here, and the order it has to happen in
+**`tb_sxrv_mx_block`, 472 checks.** The block's bench carries the storage evidence the tile map
+cannot: that a resident pass reads the committed slot on its first k-step and writes the other,
+that `tile_o` and `perf_cycles_o` show the k-cycle cost rather than a hidden copy, that tail elements
+are copied from the base on the first write, that a resident pass never reads the stale banked
+tile, that a spill writes a committed slot home with no arithmetic and no completion, that a zeroed
+acquire clears the destination and skips the load, that shadow row and column readback have the
+same one-cycle registered latency as the SRAM path, and that a kill outside the store, or in the
+gate, writes nothing and reports nothing. `tb_sxrv_mx_block` is the bench that makes the k-cycle
+resident-pass claim of §16.19.2 a measurement rather than an assertion.
 
-The tile map is the bookkeeping; the storage it describes does not exist yet. Three steps remain, and
-they have to go in this order because each is the other's test:
+**`tb_sxrv_mxu`, 959 checks.** The instruction-level bench now drives the retire publication
+separately from the pre-retire store grant. `D1b`, `E5`, and `D7`'s `tile = 4` state the relaxed
+residency rule; `E1`/`E2` expect shadow readback and the tile map's rollback of a killed drain;
+`E6` withholds retirement and observes a pending version: the unit reports done without waiting for
+retirement, refuses the next dispatch, ignores commits naming another `(idx, xid)`, publishes on
+the matching retire commit, and drops a completed-but-unpublished version on a kill while the
+committed slot survives. `E7` fills both slots and forces an eviction: the victim spills home,
+the waiting pass is retried into the freed slot, and a kill during the spill lets the write-back
+finish and acknowledge while aborting the waiting pass. `make sim-mx` now runs six benches -
+161 + 50 + 472 + 39 + 123 + 959 = **1 804 checks, 0 errors**.
 
-1. **`sxrv_mx_block`: two slots, first-step forwarding.** The PE array reads `c_i` from
-   `src_slot_i` on the first k-step and from `dst_slot_i` afterwards, writing `dst_slot_i`, with the
-   non-participating elements copied on the first write. This is the change that makes the committed
-   version safe *in storage*, and it is where the 8-versus-9 cycle claim is measured rather than
-   asserted.
-2. **`sxrv_mxu`: the pending version and the retire commit.** Today `done` and a kill are the unit's
-   only exits, and there is no retire commit to give the tile map: the sequencer's `st_commit_valid_o`
-   is the *pre*-retire grant a store needs, not the post-retire publication an accumulator needs. The
-   sequencer has to export one (`retire_fire && op == OP_VMMACC`), and the unit must keep the pending
-   version alive between its done and that signal. The deadlock to avoid is named in the review's §6
-   and it is real: the unit cannot wait for retirement to send done, because the queue cannot retire
-   until it has.
-3. **The decoder's residency rule**, per §16.19.4, with the two test vectors that state the old rule
-   rewritten to state the new one.
+### 16.19.6 What landed, and what remains
 
-The DMA has the same shape of problem for its launch (§11.2 of the review): `dma.2d` completes when the
-descriptor is accepted and the copy keeps writing afterwards, so a speculative launch is a side effect
-that no squash can undo. It needs the same pre-retire permission a store gets, at launch rather than at
-completion - one line of the same mechanism, and the `dma.wait` regression (T8) is worth fixing before
-it is built on.
+All three implementation steps from the plan have landed:
+
+1. **`sxrv_mx_block`: two slots, first-step forwarding.** `slot_q[NSLOT]` is two PE-local
+   accumulator slots. A pass whose base is in a shadow (`base_shadow_i`) skips the load stage: the
+   PE's `c_i` reads `slot_q[src_slot_i]` on the first k-step while the write goes to
+   `slot_q[dst_slot_i]`, later steps feed back from `dst_slot_i`, and non-participating tail
+   elements are copied from the base on that first write. `zero_i` clears `dst_slot_i` in the start
+   cycle, and `spill_i` drains `src_slot_i` to the banked tile with no arithmetic and no done
+   pulse. Shadow row/column readback is registered with the same latency as the banked tile, and a
+   kill during `S_STORE` still finishes the drain without reporting completion.
+2. **`sxrv_mxu`: pending version, retire commit, and eviction.** The unit instantiates
+   `sxrv_mx_tilemap` with the eight-accumulator map and two slots. Its FSM adds `S_EVICT` between
+   `S_START` and `S_RUN`: a start that cannot allocate raises the victim, launches a spill, waits
+   for the block to go idle and `evict_ack` to clear the request, then retries the waiting pass;
+   a kill during that drain lets the spill finish and aborts the waiting pass. A normal pass
+   routes `auto_reload_o` into the block's load and gives the block the map's source and
+   destination slots, acc id, base-shadow flag, and zero/spill controls. `disp_ready_o` and
+   `busy_o` include the tile map's pending version and eviction request, so a second pass cannot
+   overwrite a pending slot. Readback selects the shadow slot named by the committed mapping
+   before the data arrives. The pre-retire grant remains the store release; the sequencer's new
+   `ret_commit_valid_o`/`idx_o`/`xid_o` (`retire_fire && !retire_fault &&
+   sxrv_commits_tile(retire_entry.op)`) is routed through `sxrv_core` and `sxrv_backend` and
+   exported by `overlay/sxrv_cvxif_shim.sv` and patch `0004` for the SoC, where
+   `verif/tb_sxrv_soc.sv` observes the publication. It is not gated by `flush_all`: a younger kill
+   cannot cancel a retiring instruction's publication.
+3. **The decoder's residency rule.** The old condition requiring `shadow_valid` and a matching
+   owner for `load = 0` is gone. `zero` without `load` remains illegal, while a `load = 0` pass on
+   an accumulator in SRAM is now a legal `auto_reload`, matching §16.19.4.
+
+`make lint`, `make drivers` (36 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
+the 32 x 32 shape), `make overlay` (all five patches apply), `make sim-shim` (63 checks, 0 errors),
+and `make soc-elab` (the patched CVA6 core, shim, backend and `tb_sxrv_soc`) pass. `make sim-mx`
+runs all six benches with **1 804 checks, 0 errors** (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc` 50,
+`tb_sxrv_mx_block` 472, `tb_sxrv_mx_operand` 39, `tb_sxrv_mx_tilemap` 123, `tb_sxrv_mxu` 959).
+`make check` exits 0; its only non-zero bench is the pre-existing `tb_sxrv_sequencer` T8
+`dma.wait` failure (172 checks, 1 error, §16.18.5), which the Makefile does not propagate into
+its exit status. The remaining items are the DMA launch's pre-retire permission (§11.2 of the
+review) and that `dma.wait` failure; neither is part of the accumulator invariant.
 
 ## 16.20 Sources
 

@@ -937,9 +937,10 @@ package sxrv_pkg;
   //
   // A verdict here does not mean the unit waits: it means the unit is *allowed to ask*. Only a pass
   // that actually stores (`store_i` in `sxrv_mx_block`) holds its write-back for the grant, because
-  // a pass that keeps its sums in the shadow has no tile write to gate. Residency itself is still
-  // speculative - the renaming layer of reports/16 section 16.8 is what fixes that - and this
-  // predicate deliberately does not pretend otherwise.
+  // a pass that keeps its sums in a shadow has no tile write to gate. A resident accumulator's
+  // working version is still protected by the tile map's two slots and published only on its own
+  // retire commit (reports/16 section 16.19.3), so the grant remains the pre-retire permission to
+  // write and not the commit itself.
   function automatic logic sxrv_commits_tile(input op_e op);
     return (op == OP_VMMACC);
   endfunction

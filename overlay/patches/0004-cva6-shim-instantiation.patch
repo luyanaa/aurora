@@ -117,12 +117,17 @@
 # 2. The store-commit grant was not exported. sxrv_core drives the memory units'
 #    st_commit_* from the sequencer, and the sequencer lives in the shim in a CVA6 build, so
 #    without these three ports the units have no grant to latch and a vector store can never be
-#    released - a hang, not a wrong answer. sxrv_st_commit_valid_o/idx_o/gen_o are the
+#    released - a hang, not a wrong answer. sxrv_st_commit_valid_o/idx_o/xid_o are the
 #    sequencer's existing outputs, passed through unchanged.
+# 3. The post-retire publication joined them when the accumulator tile map landed (reports/16
+#    section 16.19). sxrv_ret_commit_valid_o/idx_o/xid_o are the sequencer's new retire_commit
+#    outputs, exported for the same reason as the grant: the tile map lives with the backend
+#    outside the shim, and without them a completed resident accumulator would stay pending
+#    forever. They are outputs, so the CVA6 build's default port list is unchanged.
 diff --git a/core/cva6.sv b/core/cva6.sv
 --- a/core/cva6.sv
 +++ b/core/cva6.sv
-@@ -74,6 +74,50 @@
+@@ -74,6 +74,54 @@
      output cvxif_req_t cvxif_req_o,
      // CVXIF response - SUBSYSTEM
      input cvxif_resp_t cvxif_resp_i,
@@ -156,6 +161,10 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +    output logic                                    sxrv_st_commit_valid_o,
 +    output logic [3:0]                              sxrv_st_commit_idx_o,
 +    output logic [sxrv_pkg::XID_W-1:0]              sxrv_st_commit_xid_o,
++    // post-retire accumulator publication for the matrix unit's tile map
++    output logic                                    sxrv_ret_commit_valid_o,
++    output logic [sxrv_pkg::IDX_W-1:0]              sxrv_ret_commit_idx_o,
++    output logic [sxrv_pkg::XID_W-1:0]              sxrv_ret_commit_xid_o,
 +    // precise fault, consumed by the B3 commit gate in Phase 2
 +    output logic                                    sxrv_fault_valid_o,
 +    output logic [sxrv_pkg::ID_W-1:0]                sxrv_fault_id_o,
@@ -173,7 +182,7 @@ diff --git a/core/cva6.sv b/core/cva6.sv
      // noc request, can be AXI or OpenPiton - SUBSYSTEM
      output noc_req_t noc_req_o,
      // noc response, can be AXI or OpenPiton - SUBSYSTEM
-@@ -246,6 +290,127 @@
+@@ -246,6 +294,130 @@
    // Pipeline
    // -------------------
  
@@ -281,6 +290,9 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +      .st_commit_valid_o(sxrv_st_commit_valid_o),
 +      .st_commit_idx_o(sxrv_st_commit_idx_o),
 +      .st_commit_xid_o(sxrv_st_commit_xid_o),
++      .ret_commit_valid_o(sxrv_ret_commit_valid_o),
++      .ret_commit_idx_o(sxrv_ret_commit_idx_o),
++      .ret_commit_xid_o(sxrv_ret_commit_xid_o),
 +      // precise fault, for the B3 commit gate (Phase 2)
 +      .fault_valid_o  (sxrv_fault_valid_o),
 +      .fault_id_o     (sxrv_fault_id_o),
@@ -301,7 +313,7 @@ diff --git a/core/cva6.sv b/core/cva6.sv
    cva6_pipeline #(
        // CVA6 config
        .CVA6Cfg                   (CVA6Cfg),
-@@ -293,7 +458,14 @@
+@@ -293,7 +465,14 @@
        .debug_req_i(debug_req_i),
        .rvfi_probes_o(rvfi_probes_o),
        .cvxif_req_o(cvxif_req_o),

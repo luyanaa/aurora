@@ -65,6 +65,13 @@ module sxrv_cvxif_shim #(
     output logic                      st_commit_valid_o,
     output logic [3:0]                st_commit_idx_o,
     output logic [sxrv_pkg::XID_W-1:0] st_commit_xid_o,
+    // Post-retire publication for the accumulator tile map (reports/16 section 16.19.3): the
+    // retired instruction's version becomes architectural. Separate from the pre-retire grant
+    // above, and exported for the same reason - the tile map lives with the units outside
+    // the shim.
+    output logic                      ret_commit_valid_o,
+    output logic [sxrv_pkg::IDX_W-1:0] ret_commit_idx_o,
+    output logic [sxrv_pkg::XID_W-1:0] ret_commit_xid_o,
 
     // ------------------------------------------------------------------ precise fault
     // The sequencer's fault channel, exported. A precise vector fault has no encoding on
@@ -236,6 +243,9 @@ module sxrv_cvxif_shim #(
       .st_commit_valid_o (st_commit_valid_o),
       .st_commit_idx_o   (st_commit_idx_o),
       .st_commit_xid_o   (st_commit_xid_o),
+      .ret_commit_valid_o(ret_commit_valid_o),
+      .ret_commit_idx_o  (ret_commit_idx_o),
+      .ret_commit_xid_o  (ret_commit_xid_o),
       .busy_o            (busy_o),
       .empty_o           (empty_o),
       .full_o            (),

@@ -12,14 +12,22 @@
 //
 //   * the dispatch/completion handshake - ready while idle, not ready during a pass, one and
 //     exactly one completion per operation, `idx`/`xid` echoed, `perf_done_o` counting them;
-//   * the decode, including the four ways `vmmacc` is not an operation (k = 0, k > 8, vm = 0,
-//     a reserved format, a tile index that is not 0) and the cause it reports (2, illegal);
+//   * the decode, including the ways `vmmacc` is not an operation (k = 0, k > 8, vm = 0,
+//     a reserved format, zero without load) and the cause it reports (2, illegal). `tile`
+//     names the accumulator above the residency mode, and a pass with `load = 0` on an
+//     accumulator that lives in SRAM is a legal auto-reload, not a fault (reports/16 16.19.4);
 //   * that `vl = 0` is a no-op and *not* the block's "n_tail = 0 means every column". That is
 //     the single most dangerous encoding in the map: a vl = 0 that reached the block would
 //     overwrite the whole tile with the products of stale panels;
 //   * that the panel feed is the interface a streaming module will drive - one beat per k-step,
 //     A's column and B's row together - and that the pass consumes exactly k of them;
-//   * that a kill abandons the pass whole. Half a dot product is not an intermediate state.
+//   * that a kill abandons the pass whole. Half a dot product is not an intermediate state;
+//   * that a completed pass is not architectural until its retire commit: the unit reports done
+//     with the version pending, refuses a second dispatch, publishes on the matching (idx, xid),
+//     and drops the pending version on a kill without disturbing the committed version;
+//   * that an eviction spills a committed victim home before reusing its slot, and that a kill
+//     during that write-back still lets the spill finish and acknowledges it while the waiting
+//     pass is aborted.
 //
 // The golden model is exact integer arithmetic: int8 at four elements per word is the one
 // format where the unit's answer can be computed in the bench without arguing about rounding,
@@ -90,6 +98,17 @@ module tb_sxrv_mxu;
   logic [IDX_W-1:0]   commit_idx;
   logic [XID_W-1:0]   commit_xid;
   logic               commit_wait;
+  // The post-retire publication, separate from the pre-retire grant above. `ret_auto` models a
+  // completed instruction retiring in program order: one pulse on the cycle the unit reports done.
+  // `ret_manual_*` withholds retirement, names the wrong instruction, or lets a kill squash a
+  // completed-but-unpublished version.
+  logic               ret_auto;
+  logic               ret_manual_valid;
+  logic [IDX_W-1:0]   ret_manual_idx;
+  logic [XID_W-1:0]   ret_manual_xid;
+  logic               ret_commit_valid;
+  logic [IDX_W-1:0]   ret_commit_idx;
+  logic [XID_W-1:0]   ret_commit_xid;
   logic [N-1:0][N-1:0][31:0] tile;
   logic [31:0]        perf_cycles;
 
@@ -109,6 +128,9 @@ module tb_sxrv_mxu;
       .commit_valid_i (commit_valid),
       .commit_idx_i   (commit_idx),
       .commit_xid_i   (commit_xid),
+      .ret_commit_valid_i(ret_commit_valid),
+      .ret_commit_idx_i  (ret_commit_idx),
+      .ret_commit_xid_i  (ret_commit_xid),
       .op_wr_en_i     (op_wr_en),
       .op_wr_start_i  (op_wr_start),
       .op_wr_commit_i (op_wr_commit),
@@ -186,6 +208,8 @@ module tb_sxrv_mxu;
   int signed c_mat [N][N];
   int signed tile_got [N][N];
   int signed tile_keep [N][N];
+  // Per-accumulator golden values for the tests that use accumulators other than acc 0.
+  int signed acc_gold [8][N][N];
 
   function automatic logic [31:0] pack4(input int signed v0, input int signed v1,
                                         input int signed v2, input int signed v3);
@@ -225,6 +249,22 @@ module tb_sxrv_mxu;
     commit_valid = grant_auto ? busy : grant_manual;
     commit_idx   = grant_idx;
     commit_xid   = grant_xid;
+  end
+
+  // Retirement, modeled separately from the grant. In automatic mode the instruction retires in
+  // program order on the cycle its completion is reported; in manual mode the tests drive the
+  // publication themselves, so they can see the pending version before it becomes architectural,
+  // refuse a commit that names another instruction, or squash it.
+  always_comb begin
+    if (ret_auto) begin
+      ret_commit_valid = done_valid;
+      ret_commit_idx   = done.idx;
+      ret_commit_xid   = done.xid;
+    end else begin
+      ret_commit_valid = ret_manual_valid;
+      ret_commit_idx   = ret_manual_idx;
+      ret_commit_xid   = ret_manual_xid;
+    end
   end
 
   // ------------------------------------------------------------------ the handshake
@@ -295,6 +335,21 @@ module tb_sxrv_mxu;
         check_int($sformatf("%s r%0d c%0d", what, r, c), longint'(tile_got[r][c]), 0);
   endtask
 
+  task automatic golden_add_acc(input int unsigned id, input int unsigned words);
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        for (int unsigned s = 0; s < words; s++)
+          for (int unsigned j = 0; j < EW; j++)
+            acc_gold[id][r][c] = acc_gold[id][r][c] + a_mat[r][s*EW + j] * b_mat[s*EW + j][c];
+  endtask
+
+  task automatic expect_acc(input string tag, input int unsigned id);
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        check_int($sformatf("%s r%0d c%0d", tag, r, c), longint'(tile_got[r][c]),
+                  longint'(acc_gold[id][r][c]));
+  endtask
+
   task automatic snapshot;
     for (int unsigned r = 0; r < N; r++)
       for (int unsigned c = 0; c < N; c++)
@@ -349,6 +404,10 @@ module tb_sxrv_mxu;
     grant_manual = 1'b0;
     grant_idx    = '0;
     grant_xid    = '0;
+    ret_auto         = 1'b1;
+    ret_manual_valid = 1'b0;
+    ret_manual_idx   = '0;
+    ret_manual_xid   = '0;
     op_wr_en     = 1'b0;
     op_wr_start  = 1'b0;
     op_wr_commit = 1'b0;
@@ -365,6 +424,8 @@ module tb_sxrv_mxu;
         c_mat[r][c]     = 0;
         tile_got[r][c]  = 0;
         tile_keep[r][c] = 0;
+        for (int unsigned t = 0; t < 8; t++)
+          acc_gold[t][r][c] = 0;
       end
     @(negedge clk);
     rst_n = 1'b1;
@@ -375,12 +436,16 @@ module tb_sxrv_mxu;
     check_bit("D1 not busy after reset", busy, 1'b0);
     check_int("D1 no completions yet", longint'(perf_done), 0);
 
-    // ---------------------------------------------------------------- D1b no tile to reside in
-    // A K-block that neither loads nor stores needs a resident accumulator. At reset there is
-    // none, and accumulating into whatever the shadow happens to hold is not an outcome a
-    // decode may choose, so it is an illegal instruction with the word in tval.
-    run_op("D1b reside with no resident tile", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 2),
-           1'b1, 20, 0);
+    // ---------------------------------------------------------------- D1b reload from SRAM
+    // `load = 0` on a cold accumulator is no longer an illegal instruction: the tile map reports
+    // a reload (`auto_reload_o`, reports/16 section 16.19.4) and the pass reads acc 0's SRAM
+    // home. No panel is committed yet, so the products are zero and the tile stays zero - but the
+    // op completes legally and publishes a resident shadow version.
+    run_op("D1b reload on a cold accumulator", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 2),
+           1'b0, 200, int'(OP_ACQUIRE));
+    read_tile();
+    expect_zero_tile("D1b cold reload leaves the tile zero");
+    snapshot();
 
     // ---------------------------------------------------------------- D1a no panel committed
     // The producer's port is a panel protocol, not a bag of beats: a beat belongs to a fill, and a
@@ -390,8 +455,11 @@ module tb_sxrv_mxu;
     // store used to produce by accident, and it is worth a check of its own because the whole
     // streaming integration depends on the difference between "zero because nobody wrote it" and
     // "zero because the store says there is nothing to present".
+    // The pass finds acc 0 resident (D1b published a shadow version), so the tile map skips the
+    // load stage; with no committed panel the arithmetic still sees zeros and leaves the tile as
+    // it found it. The cost is the store half plus k, not a full load/compute/store pass.
     run_op("D1a a pass with no committed panel", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 1),
-           1'b0, 200, int'(OP_CYCLES));
+           1'b0, 200, int'(OP_DRAIN));
     read_tile();
     expect_tile("D1a the tile is unchanged by a pass with no operands");
     snapshot();
@@ -467,8 +535,21 @@ module tb_sxrv_mxu;
     run_op("D7 vm=0",  mk_req(5'(KM), 3'(MXF_INT8), 1'b0, 5'd0, 64'(N), 11), 1'b1, 20, 0);
     run_op("D7 fmt=5", mk_req(5'(KM), 3'd5, 1'b1, 5'd0, 64'(N), 12), 1'b1, 20, 0);
     run_op("D7 fmt=7", mk_req(5'(KM), 3'd7, 1'b1, 5'd0, 64'(N), 13), 1'b1, 20, 0);
-    // The tile field is the residency mode, so 4..31 are not modes at all.
-    run_op("D7 tile=4", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd4, 64'(N), 14), 1'b1, 20, 0);
+    // The tile field is acc_id in bits 4:2 and the residency mode in bits 1:0, so tile = 4 is
+    // acc_id 1 with load = 0 and store = 0. It used to be "not a mode"; now it is a legal reload
+    // from acc 1's SRAM home (reports/16 section 16.19.4).
+    run_op("D7 tile=4 is a legal reload of acc 1",
+           mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd4, 64'(N), 14), 1'b0, 200, int'(OP_ACQUIRE));
+    golden_add_acc(1, KM);
+    read_tile(3'd1);
+    expect_acc("D7 tile=4 reloaded acc 1 from its SRAM home", 1);
+    // Drain acc 1 so both slots are free for the tests below. The drain is a resident store
+    // pass: it adds one more K-block and publishes SRAM.
+    run_op("D7 tile=4 drain acc 1",
+           mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd6, 64'(N), 17), 1'b0, 200, int'(OP_DRAIN));
+    golden_add_acc(1, KM);
+    read_tile(3'd1);
+    expect_acc("D7 tile=4 acc 1 after the drain", 1);
     // A fault must not disturb the tile: a decoder that started the pass and then faulted would
     // have written the products of a half-loaded panel store over the accumulator.
     read_tile();
@@ -513,12 +594,14 @@ module tb_sxrv_mxu;
            int'(OP_ACQUIRE));
     golden_add(KM);
     read_tile();
-    expect_keep("E1 after the acquire");
+    // The tile map names the shadow as the committed location, so the readback resolves to the
+    // acquired value even though the SRAM home is stale until the drain.
+    expect_tile("E1 after the acquire (shadow readback)");
     run_op("E1 K-block", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 21), 1'b0, 200,
            int'(OP_RESIDE));
     golden_add(KM);
     read_tile();
-    expect_keep("E1 after a resident K-block");
+    expect_tile("E1 after a resident K-block (shadow readback)");
     // Three instructions for one tile movement: 8 + 8 + 40 cycles at N = 32 would be 56 against
     // 3 x 72 for the one-shot schedule, and the difference is entirely the tile.
     cyc1 = int'(perf_cycles);
@@ -556,21 +639,24 @@ module tb_sxrv_mxu;
     end
     check_int("E2 a killed drain reports no completion", longint'(spurious), 0);
     check_bit("E2 the unit takes work again after the drain", disp_ready, 1'b1);
-    // The drain wrote the products of its own k steps before the kill, so the tile is exactly
-    // what the same pass without a kill would have left: old + one more K-block.
+    // The drain wrote every row before the kill, but the kill dropped the tile map's pending
+    // record: the map still names SRAM for acc 0, and the new value is there because the store
+    // is uninterruptible. No resident version was published.
     golden_add(KM);
     read_tile();
     expect_tile("E2 the tile after a killed drain");
     snapshot();
 
-    // A killed *drain* commits, so the shadow it finished writing equals the tile and residency
-    // may continue from it. (A kill during the compute phase is the other case - D8 - and there
-    // the shadow is dropped, because a partial k loop is not a tile.) Both are checked here
-    // because they are two different answers to the same question, and a program in a trap
-    // handler needs the hardware's state to be defined either way.
-    run_op("E2 a killed drain leaves a usable shadow",
-           mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 24), 1'b0, 200, int'(OP_RESIDE));
+    // A killed drain does not publish a resident version - its pending record was dropped - so
+    // the accumulator is back in its SRAM home and a K-block aimed at it is an auto-reload, not
+    // a resident pass. The state that survived is the committed SRAM version, not the discarded
+    // working slot.
+    run_op("E2 reload after a killed drain",
+           mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 24), 1'b0, 200,
+           int'(OP_ACQUIRE));
     golden_add(KM);
+    read_tile();
+    expect_tile("E2 the reload after the killed drain");
     run_op("E2 drain it again", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd2, 64'(N), 25), 1'b0, 200,
            int'(OP_DRAIN));
     golden_add(KM);
@@ -598,7 +684,7 @@ module tb_sxrv_mxu;
     expect_tile("E3 acc 0");
     snapshot();
     read_tile(3'd1);
-    expect_zero_tile("E3 acc 1 was not touched by the acc 0 pass");
+    expect_acc("E3 acc 1 was not touched by the acc 0 pass", 1);
     // tile = 5'd7 is `acc_id = 1, load = 1, store = 1`: the id lives in tile[4:2].
     run_op("E3 acc 1 one-shot", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd7, 64'(N), 31, 1'b1), 1'b0,
            200, int'(ZOP_CYCLES));
@@ -621,15 +707,172 @@ module tb_sxrv_mxu;
     read_tile(3'd0);
     expect_tile("E4 C = A.B, not C += A.B");
 
-    // ---------------------------------------------------------------- E5 what is not a mode
-    // A zero bit with no acquire has no base to replace, so it is an illegal instruction with the
-    // word in tval - not a silently different operation.
+    // ---------------------------------------------------------------- E5 the residency rule
+    // A zero bit with no acquire has no base to replace, so it is still an illegal instruction
+    // with the word in tval - not a silently different operation.
     run_op("E5 zero without load", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 33, 1'b1),
            1'b1, 20, 0);
-    // ... and a reside on a tile the shadow does not hold is illegal too: the shadow's partial sums
-    // belong to acc 0 after E4, so a K-block aimed at acc 2 has nothing to continue.
-    run_op("E5 reside on another tile", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'b01000, 64'(N), 34),
-           1'b1, 20, 0);
+    // A pass with load = 0 on an accumulator that is not resident is a legal reload from SRAM
+    // (reports/16 section 16.19.4), not an illegal instruction. tile = 8 is acc_id 2, load = 0,
+    // store = 0: it computes C = 0 + A.B into acc 2's working slot and publishes a shadow.
+    run_op("E5 reload on a cold accumulator",
+           mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'b01000, 64'(N), 34), 1'b0, 200,
+           int'(OP_ACQUIRE));
+    golden_add_acc(2, KM);
+    read_tile(3'd2);
+    expect_acc("E5 reload on acc 2", 2);
+    // Drain acc 2 to leave both slots free; the drain is a resident store pass.
+    run_op("E5 drain acc 2",
+           mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'b01010, 64'(N), 35), 1'b0, 200,
+           int'(OP_DRAIN));
+    golden_add_acc(2, KM);
+    read_tile(3'd2);
+    expect_acc("E5 acc 2 after the drain", 2);
+
+    // ---------------------------------------------------------------- E6 the pending version
+    // A completed pass is not architectural until the sequencer publishes it at retirement.
+    // `ret_auto` is off for this group, so `done` arrives with the tile map's pending record
+    // still live: the unit must report done without waiting for retirement (the queue cannot
+    // retire it first), must refuse the next dispatch while the version is pending, and must
+    // publish on the retire commit naming the same (idx, xid). A kill after done drops the
+    // pending version without touching the committed one.
+    ret_auto         = 1'b0;
+    ret_manual_valid = 1'b0;
+    // P1: a store=0 acquire of acc 3 (tile = 13 = acc_id 3, load = 1, store = 0). Its working
+    // slot becomes complete, but the committed version stays in SRAM until retirement.
+    run_op("E6 acquire acc 3", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd13, 64'(N), 40), 1'b0, 200,
+           int'(OP_ACQUIRE));
+    golden_add_acc(3, KM);
+    check_bit("E6 done is reported with the version still pending", disp_ready, 1'b0);
+    check_bit("E6 a pending version keeps the unit busy", busy, 1'b1);
+    read_tile(3'd3);
+    expect_zero_tile("E6 the pending version is not architectural yet");
+    // A commit naming another transaction or another slot changes nothing.
+    ret_manual_valid = 1'b1;
+    ret_manual_idx   = 7'(40);
+    ret_manual_xid   = sxrv_pkg::XID_W'(16'h0BAD);
+    @(negedge clk);
+    check_bit("E6 a commit with another xid does not publish", disp_ready, 1'b0);
+    ret_manual_idx   = 7'(41);
+    ret_manual_xid   = sxrv_pkg::XID_W'(16'h5A5A);
+    @(negedge clk);
+    check_bit("E6 a commit with another idx does not publish", disp_ready, 1'b0);
+    ret_manual_valid = 1'b0;
+    // The correctly named retire commit publishes the pending version and frees the unit.
+    ret_manual_valid = 1'b1;
+    ret_manual_idx   = 7'(40);
+    ret_manual_xid   = sxrv_pkg::XID_W'(16'h5A5A);
+    @(negedge clk);
+    ret_manual_valid = 1'b0;
+    check_bit("E6 the retire commit publishes and unblocks dispatch", disp_ready, 1'b1);
+    check_bit("E6 the unit is idle after publication", busy, 1'b0);
+    read_tile(3'd3);
+    expect_acc("E6 the retired acquire is visible in the shadow", 3);
+    // P2: a resident K-block on acc 3 (tile = 12 = acc_id 3, load = 0, store = 0). It finishes
+    // and reports done, but with retirement withheld its result sits in the pending destination
+    // slot; the committed version (P1) is still what readback resolves to.
+    run_op("E6 resident K-block acc 3", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd12, 64'(N), 41),
+           1'b0, 200, int'(OP_RESIDE));
+    check_bit("E6 the resident K-block leaves a pending version", disp_ready, 1'b0);
+    read_tile(3'd3);
+    expect_acc("E6 the pending K-block has not replaced the committed version", 3);
+    // Squash the completed-but-unpublished version. Its destination slot is freed and the
+    // mapping does not move: P1 is still the architectural value.
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    @(negedge clk);
+    check_bit("E6 the kill drops the pending version and leaves the unit idle", disp_ready, 1'b1);
+    check_bit("E6 the unit is not busy after the rollback", busy, 1'b0);
+    read_tile(3'd3);
+    expect_acc("E6 the committed version survives the rollback", 3);
+    // P3: continue from P1 with retirement on. Since P2 was rolled back, this adds exactly one
+    // K-block to P1's value; a mapping that had wrongly moved to P2 would double-add.
+    ret_auto = 1'b1;
+    run_op("E6 K-block after the rollback", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd12, 64'(N), 42),
+           1'b0, 200, int'(OP_RESIDE));
+    golden_add_acc(3, KM);
+    read_tile(3'd3);
+    expect_acc("E6 the pass after the rollback continues from the committed version", 3);
+    // Drain acc 3 so both slots are free again.
+    run_op("E6 drain acc 3", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd14, 64'(N), 43), 1'b0, 200,
+           int'(OP_DRAIN));
+    golden_add_acc(3, KM);
+    read_tile(3'd3);
+    expect_acc("E6 acc 3 after the drain", 3);
+
+    // ---------------------------------------------------------------- E7 eviction
+    // Two accumulators resident occupy both shadow slots. A third pass needs a destination and
+    // neither slot is free: the tile map raises `evict_valid_o` naming a committed victim that
+    // is not the pass's own base. The unit writes that victim home (a spill, no arithmetic),
+    // acknowledges, and then launches the waiting pass into the freed slot. Nothing about the
+    // eviction is speculative: the victim's committed version survives in SRAM.
+    run_op("E7 acquire acc 4", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd17, 64'(N), 44), 1'b0, 200,
+           int'(OP_ACQUIRE));
+    golden_add_acc(4, KM);
+    run_op("E7 acquire acc 5", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd21, 64'(N), 45), 1'b0, 200,
+           int'(OP_ACQUIRE));
+    golden_add_acc(5, KM);
+    read_tile(3'd4);
+    expect_acc("E7 acc 4 resident before the eviction", 4);
+    read_tile(3'd5);
+    expect_acc("E7 acc 5 resident before the eviction", 5);
+    // Slots: acc 4 in slot 0, acc 5 in slot 1. A K-block on acc 4 keeps slot 0 as its base, so
+    // the victim is acc 5 in slot 1. The spill costs RM cycles, plus the acknowledge and the
+    // retried start cycle, before the K-block's k steps run.
+    run_op("E7 K-block acc 4 triggers eviction",
+           mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd16, 64'(N), 46), 1'b0, 400,
+           int'(OP_RESIDE + N + 2));
+    golden_add_acc(4, KM);
+    read_tile(3'd4);
+    expect_acc("E7 acc 4 after the eviction", 4);
+    read_tile(3'd5);
+    expect_acc("E7 acc 5 was spilled home before the slot was reused", 5);
+    check_int("E7 exactly one write-back was counted", longint'(i_dut.tm_evict_sink), 1);
+    // Resident again: acc 4 in slot 1, acc 5 in slot 0, both slots full.
+    run_op("E7 acquire acc 5 again", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd21, 64'(N), 47),
+           1'b0, 200, int'(OP_ACQUIRE));
+    golden_add_acc(5, KM);
+    read_tile(3'd5);
+    expect_acc("E7 acc 5 acquired into the freed slot", 5);
+    // A kill during the eviction's write-back: the spill is a committed version going home, so
+    // it must finish and be acknowledged even though the waiting pass is squashed. The waiting
+    // pass must not restart or report done afterwards.
+    dispatch(mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd16, 64'(N), 48));
+    cycle_guard = 0;
+    while (!(i_dut.state_q == 3'd2 && i_dut.mx_busy) && cycle_guard < 100) begin
+      @(negedge clk);
+      cycle_guard = cycle_guard + 1;
+    end
+    check_bit("E7 the pass reached eviction with a spill in flight",
+              (i_dut.state_q == 3'd2), 1'b1);
+    @(negedge clk);
+    flush = 1'b1;
+    @(negedge clk);
+    flush = 1'b0;
+    spurious = 0;
+    cycle_guard = 0;
+    while (busy && cycle_guard < 200) begin
+      @(negedge clk);
+      if (done_valid) spurious = spurious + 1;
+      cycle_guard = cycle_guard + 1;
+    end
+    check_bit("E7 the aborted eviction pass returned idle", busy, 1'b0);
+    check_int("E7 a killed eviction drain reports no completion", longint'(spurious), 0);
+    check_bit("E7 dispatch is ready after the aborted eviction", disp_ready, 1'b1);
+    // The spill finished: acc 5's committed value is in SRAM (and the map says SRAM), while
+    // acc 4's committed value was never touched by the aborted pass.
+    read_tile(3'd5);
+    expect_acc("E7 the spill completed across the kill", 5);
+    read_tile(3'd4);
+    expect_acc("E7 the aborted pass did not change acc 4", 4);
+    check_int("E7 the second eviction was counted", longint'(i_dut.tm_evict_sink), 2);
+    // Drain acc 4 so the gate tests below start with both slots free.
+    run_op("E7 drain acc 4", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd18, 64'(N), 49), 1'b0, 200,
+           int'(OP_DRAIN));
+    golden_add_acc(4, KM);
+    read_tile(3'd4);
+    expect_acc("E7 acc 4 after the drain", 4);
 
     // ---------------------------------------------------------------- F the commit gate
     // Everything above ran with the grant permanently high, because a single-instruction program is
@@ -724,9 +967,15 @@ module tb_sxrv_mxu;
     flush = 1'b1;
     @(negedge clk);
     flush = 1'b0;
+    // A late grant naming the killed instruction arrives after the kill. The permission must
+    // not survive the kill: a latch that outlived its instruction would let the *next* pass
+    // write without one, which is the same defect as never having had a gate, one instruction
+    // later.
+    grant_idx    = 7'(7);
+    grant_xid    = sxrv_pkg::XID_W'(16'h5A5A);
+    grant_manual = 1'b1;
+    @(negedge clk);
     check_bit("F3 the kill leaves the unit idle", disp_ready, 1'b1);
-    // The grant for the killed instruction, still high - a sequencer that has not yet noticed the
-    // kill is exactly what a late grant looks like. Nothing may happen.
     spurious = 0;
     repeat (N + 6) begin
       @(negedge clk);
