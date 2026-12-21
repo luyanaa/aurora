@@ -20,7 +20,10 @@
 //                                  tile is a schedule, not a predicate: see reports/16)
 //   24:22  fmt      MXF_*          0 tf32, 1 bf16, 2 fp16, 3 fp8, 4 int8; 5..7 reserved
 //   19:15  k        words per pass 1..8 (0 and 9..31 are not operations)
-//   11:7   tile     residency mode bit 0 = load the tile, bit 1 = store it (see below)
+//   14:13  reserved  must be 0
+//   12     zero     acquire the tile *zeroed* instead of reading it; needs bit 0 of `tile`
+//   11:7   tile     bit 0 = load the tile, bit 1 = store it, bits 4:2 = which accumulator
+//   6:0    opcode   0x2B (custom-1, funct3 = 000): the encodings are in `sxrv_pkg`
 //
 // k is the number of 32-bit operand words the pass runs, i.e. the depth of the inner loop, and
 // it is *words*, not elements: one word is four FP8 products at one rounding (`sxrv_mx_pe`), so
@@ -65,7 +68,17 @@
 //   tile = 2   compute, then store      the last K-block, or a drain
 //
 // A GEMM of N K-blocks then costs RM + N*k + RM instead of N*(RM + k + RM), and at k = 8 the
-// array is ~90% busy instead of 11%. What makes it safe is that the shadow is state with a
+// array is ~90% busy instead of 11%.
+//
+// `tile[4:2]` is `acc_id`, and it names one of eight accumulator tiles in the pool the block drives.
+// The two low bits keep the meaning they had when `tile` was a four-value mode, so `acc_id = 0`
+// encodes bit-identically to the first version of this decoder and no existing test vector moved.
+//
+// `instr[12]` is the zeroed acquire: with bit 0 of `tile` set, the pass starts from a cleared tile
+// instead of reading one, so C = A.B costs k + RN rather than RM + k + RN. Without bit 0 it is an
+// illegal instruction - there is no base to replace - and a `reside` pass is only legal when the
+// shadow holds *this* tile, because a valid shadow belonging to another accumulator is partial sums
+// the program still owns. What makes it safe is that the shadow is state with a
 // `valid` bit rather than an implicit scratch: a `reside` pass offered with no valid shadow is
 // an illegal instruction (the entries above), and a kill in the compute phase drops the shadow
 // while a kill in the store phase lets the store commit - so the banked tile only ever moves
@@ -180,6 +193,9 @@ module sxrv_mxu #(
     input  logic                    tile_rd_en_i,
     input  logic                    tile_rd_sel_i,
     input  logic [$clog2(N)-1:0]    tile_rd_idx_i,
+    // Which accumulator tile the readback names. Three bits because `acc_id` is three bits; the
+    // `.h`/`.v` path of `vld.acc` will carry the same field when it is routed (§16.8).
+    input  logic [2:0]              tile_rd_id_i,
     output logic [N-1:0][31:0]      tile_rd_data_o,
     // ------------------------------------------------------------------ observation
     output logic                    busy_o,
@@ -214,6 +230,8 @@ module sxrv_mxu #(
   logic [TB-1:0]       n_tail_q;
   logic                load_q;
   logic                store_q;
+  logic [2:0]          acc_id_q;
+  logic                zero_q;
   logic [31:0]         perf_q;
 
   // ------------------------------------------------------------------ decode
@@ -224,8 +242,11 @@ module sxrv_mxu #(
   logic [4:0]  tile_f;
   logic        tile_load_f;
   logic        tile_store_f;
+  logic [2:0]  acc_id_f;
+  logic        zero_f;
   logic        vm_f;
   logic        shadow_valid;      // from the block: there is a resident accumulator
+  logic [2:0]  shadow_owner;      // ... and it is this tile's
   logic        illegal_f;
   logic        noop_f;
   logic [TB-1:0] n_tail_f;
@@ -244,11 +265,21 @@ module sxrv_mxu #(
   // either - it would accumulate into whatever the last kill left in the shadow).
   assign tile_load_f  = tile_f[0];
   assign tile_store_f = tile_f[1];
+  // The three bits above them are the accumulator tile's name, and `instr[12]` is the acquire-zero
+  // request. The two low bits keep their meaning from the first version of this decoder (`tile` was
+  // a four-value mode), so an encoding with `acc_id = 0` and `zero = 0` is bit-identical to what it
+  // was - which is what let this change land without touching a single existing test vector.
+  assign acc_id_f     = tile_f[4:2];
+  assign zero_f       = disp_req_i.instr[12];
 
+  // A zero bit without an acquire is not an operation: there is no base to replace and a bare clear
+  // would be a fifth mode. A reside pass needs a shadow *of its own tile*: a valid shadow holding
+  // another tile's partial sums is exactly the accumulator the program still owns.
   assign illegal_f = (disp_req_i.op != OP_VMMACC) ||
                      (k_f == 5'd0) || (k_f > 5'(KMAX)) ||
                      (fmt_f > 3'(MXF_INT8)) ||
-                     !vm_f || (tile_f > 5'd3) || (tile_f == 5'd0 && !shadow_valid) ||
+                     !vm_f || (zero_f && !tile_load_f) ||
+                     (!tile_load_f && !(shadow_valid && (shadow_owner == acc_id_f))) ||
                      disp_req_i.uses_mask;
 
   // vl is the column count of the pass. A vl past the tile is the whole tile, and vl = 0 is the
@@ -385,6 +416,8 @@ module sxrv_mxu #(
 
   // ------------------------------------------------------------------ the block and its tile
   logic               acc_wr_en;
+  logic [2:0]         acc_wr_id;
+  logic [2:0]         acc_rd_id;
   logic [NB-1:0]      acc_wr_row;
   logic [N-1:0][31:0] acc_wr_data;
   logic               acc_rd_en;
@@ -400,6 +433,7 @@ module sxrv_mxu #(
   logic               mx_a_ready;
   logic               mx_b_ready;
   logic               mx_shadow_valid;
+  logic [2:0]         mx_shadow_owner;
   logic               mx_dirty;
 
   assign mx_start = (state_q == S_START);
@@ -422,6 +456,8 @@ module sxrv_mxu #(
       .k_i          (k_q),
       .load_i       (load_q),
       .store_i      (store_q),
+      .acc_id_i     (acc_id_q),
+      .zero_i       (zero_q),
       // The M window is the whole tile until the descriptor lands; 0 is the block's "all".
       .m_tail_i     ('0),
       .n_tail_i     (n_tail_q),
@@ -440,9 +476,11 @@ module sxrv_mxu #(
       .b_data_i     (mx_b),
       .b_tag_i      (mx_step),
       .acc_wr_en_o  (acc_wr_en),
+      .acc_wr_id_o  (acc_wr_id),
       .acc_wr_row_o (acc_wr_row),
       .acc_wr_data_o(acc_wr_data),
       .acc_rd_en_o  (acc_rd_en),
+      .acc_rd_id_o  (acc_rd_id),
       .acc_rd_sel_o (acc_rd_sel),
       .acc_rd_idx_o (acc_rd_idx),
       .acc_row_i    (acc_rd_data),
@@ -452,7 +490,9 @@ module sxrv_mxu #(
       .tile_rd_en_i (tile_rd_en_i),
       .tile_rd_sel_i(tile_rd_sel_i),
       .tile_rd_idx_i(tile_rd_idx_i),
+      .tile_rd_id_i (tile_rd_id_i),
       .shadow_valid_o(mx_shadow_valid),
+      .shadow_owner_o(mx_shadow_owner),
       .dirty_o      (mx_dirty),
       .tile_o       (tile_o),
       .perf_cycles_o(perf_cycles_o)
@@ -461,6 +501,7 @@ module sxrv_mxu #(
   // The residency state the decode needs at dispatch. `shadow_valid` is the block's, sampled
   // combinationally: a *reside* pass is only legal if something is resident.
   assign shadow_valid = mx_shadow_valid;
+  assign shadow_owner = mx_shadow_owner;
 
   // `a_ready_o`/`b_ready_o` are the block's handshake and have no consumer here: the panel store
   // is always able to supply the beat it is asked for, so it never withholds one and never needs
@@ -483,16 +524,22 @@ module sxrv_mxu #(
   logic [N-1:0][NB-1:0] acc_bank_sink;
   /* verilator lint_on UNUSEDSIGNAL */
 
-  sxrv_mx_acc #(
-      .N (N),
-      .DW(32)
+  // Eight tiles, one port, `acc_id` selecting: 32 KiB at N = 32, which is the accumulator pool of
+  // reports/16 section 16.8 rather than a new structure. The pool has no validity - a tile is
+  // architectural once a pass has stored it, and the shadow's ownership is what the decoder checks.
+  sxrv_mx_acc_pool #(
+      .N    (N),
+      .DW   (32),
+      .TILES(8)
   ) i_acc (
       .clk_i     (clk_i),
       .rst_ni    (rst_ni),
       .wr_en_i   (acc_wr_en),
+      .wr_id_i   (acc_wr_id),
       .wr_row_i  (acc_wr_row),
       .wr_data_i (acc_wr_data),
       .rd_en_i   (acc_rd_en),
+      .rd_id_i   (acc_rd_id),
       .rd_sel_i  (acc_rd_sel),
       .rd_idx_i  (acc_rd_idx),
       .rd_data_o (acc_rd_data),
@@ -520,6 +567,8 @@ module sxrv_mxu #(
       n_tail_q     <= '0;
       load_q       <= 1'b1;
       store_q      <= 1'b1;
+      acc_id_q     <= '0;
+      zero_q       <= 1'b0;
       perf_q       <= '0;
       pass_panel_q <= 1'b0;
       pass_epoch_q <= '0;
@@ -549,6 +598,8 @@ module sxrv_mxu #(
               n_tail_q <= n_tail_f;
               load_q   <= tile_load_f;
               store_q  <= tile_store_f;
+              acc_id_q <= acc_id_f;
+              zero_q   <= zero_f;
               // The pass's claim on its operands, taken once: which panel the producer committed
               // last, at which epoch, and whether it is there at all. A faulting or vl = 0 pass never
               // reaches the block, so its claim is irrelevant - but it is taken anyway, because the

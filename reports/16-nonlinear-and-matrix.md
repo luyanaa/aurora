@@ -671,10 +671,12 @@ worth recording exactly as built rather than as sketched, because the encoding c
 | --- | --- | --- | --- |
 | bit 0 = 1 | **load** | the shadow is loaded from the banked tile first | +RM |
 | bit 1 = 1 | **store** | the shadow is written back afterwards | +RM |
+| bits 4:2 | **`acc_id`** | which of the eight accumulator tiles (§16.17) | - |
 | 3 | one-shot | both: what a lone `vmmacc` has to do | 72 cycles |
 | 1 | acquire | load, compute, keep — the first K-block of a GEMM | 40 cycles |
 | 0 | reside | compute only — a middle K-block | **8 cycles** |
 | 2 | drain | compute, then store — the last K-block | 40 cycles |
+| `inst[12] = 1` | **zero** | with bit 0 set: acquire a cleared tile, no read | **8 cycles** instead of 40 |
 
 A GEMM of N K-blocks costs `RM + N*k + RM` instead of `N*(RM + k + RM)`; at k = 8 the array is
 ~90% busy instead of 11%, and the products per cycle go from 455 to the 4 096 the array can
@@ -1554,7 +1556,87 @@ measurable in this bench until the run-formation rule stops requiring a full que
 6.8% is therefore still the design's ceiling at `OUTST = 1` - not because the port cannot go deeper,
 but because the queue in front of it cannot fill faster than a burst drains.
 
-## 16.17 Sources
+## 16.17 The accumulator gets a name, and an acquire that does not read
+
+§5.2 of the review made two requests of the ISA, and this section is both of them: stop treating the
+five-bit `tile` field as a four-value mode and give it an accumulator id, and stop paying an SRAM
+read to acquire a tile that is known to be zero.
+
+### 16.17.1 The encoding, and why it did not cost a single test vector
+
+`inst[11:7]` was `tile`: bit 0 = load, bit 1 = store, values 0..3. It is now:
+
+| bits | field | meaning |
+| --- | --- | --- |
+| `tile[4:2]` | `acc_id` | which of eight accumulator tiles the load and the store move |
+| `tile[1]` | store | write the shadow back afterwards |
+| `tile[0]` | load | load the shadow from the tile first |
+| `inst[12]` | zero | *with `load`*: acquire a cleared tile instead of reading one |
+| `inst[14:13]` | reserved | must be 0 |
+
+The two low bits kept their positions, so `acc_id = 0, zero = 0` is bit-identical to the old
+encoding and every existing vector - including `tb_sxrv_core`'s T5, which encodes `k = 32` and has
+to stay an illegal instruction - kept its meaning. That is the whole reason the id went *above* the
+mode bits rather than being packed with them: a reorganisation that moves an existing field is an
+ISA break, and this change did not have to be one.
+
+What is refused, and it is more than before:
+
+* `zero` with no `load`: there is no base to replace, and "clear without computing" is a fifth mode
+  nothing has asked for. Illegal, cause 2, the word in `tval`, exactly like a bad `k`;
+* a **`reside` pass whose `acc_id` is not the shadow's owner**. A valid shadow belonging to another
+  tile is partial sums the program still owns, so continuing into it would silently add one tile's
+  products to another's. The shadow therefore carries `shadow_owner_o` beside `shadow_valid_o`, and
+  the decoder compares the two.
+
+### 16.17.2 The zeroed acquire is a *cost* change, not a data-path one
+
+The block's load stage exists to fetch a base. A base that is known to be zero should not cost a
+fetch, so `load && zero` clears the shadow in the start cycle and goes straight to arithmetic:
+
+| mode | N = 32, k = 8 | what it is |
+| --- | --- | --- |
+| load + store | 72 cycles | C = tile + A·B, one-shot |
+| **zero + store** | **40 cycles** | **C = A·B**, one shot, no tile read |
+| load only | 40 cycles | acquire |
+| reside | 8 cycles | a middle K-block |
+
+The saving is exactly `RM` - the load stage - and it is the check the bench makes, because on a tile
+that happens to be zero the arithmetic alone would pass either way. `tb_sxrv_mx_block` asserts the
+cycle count (`(ld && !zero) ? RM : 0) + k + (st ? RM : 0)`) and then checks the numbers, and
+`tb_sxrv_mxu` does the same through the instruction: group E4 runs a zeroed acquire over a tile that
+holds a previous result and checks both that the result is `A·B` (not `tile + A·B`) and that the pass
+took `k + RN` rather than `RM + k + RN`.
+
+### 16.17.3 The pool: `sxrv_mx_acc_pool`
+
+Eight tiles behind one coordinate port, `acc_id` selecting on both the write and the read. 32 KiB at
+N = 32, which is the accumulator pool of §16.8 rather than a new structure: `sxrv_mx_acc` is
+unchanged, and the pool is eight of them and two muxes.
+
+What is deliberately *not* here is renaming. A pool of tiles is storage; a rename map is timing - a
+committed mapping beside a speculative one, switched at retire and unwound on a squash - and the
+review's §5.1 is right that tile-level renaming is the eventual answer for the kill problem. Keeping
+the two apart is what makes the pool checkable now: every tile is a tile, and the only thing that
+names one is the instruction.
+
+### 16.17.4 What the benches establish
+
+`tb_sxrv_mx_block` is **178 checks** (was 140): the zeroed acquire costs `k + RM`, its arithmetic is
+`C = A·B`, it leaves the shadow valid and the tile not dirty, and a second zeroed acquire into a
+different `acc_id` overwrites rather than accumulates. `tb_sxrv_mxu` is **481 checks** (was 368):
+
+* **E3, two accumulators.** A one-shot pass into `acc_id = 0` leaves `acc_id = 1` reading all zeros,
+  and the pass into `acc_id = 1` leaves `acc_id = 0`'s numbers intact. A pool that ignored the id
+  would pass every single-tile test in that file and fail exactly this one.
+* **E4, the zeroed acquire through the instruction.** `C = A.B`, at `k + RN` cycles.
+* **E5, what is not a mode.** `zero` without `load` is an illegal instruction, and so is a `reside`
+  pass aimed at a tile the shadow does not hold.
+
+`make mx-elab` still lints the 32-wide shape (8 x 32 x 32 FP32 = 32 KiB of pool), `make lint` is
+clean and `make drivers` reports 35 modules with one driver per signal.
+
+## 16.18 Sources
 
 | what | where | how read |
 | --- | --- | --- |

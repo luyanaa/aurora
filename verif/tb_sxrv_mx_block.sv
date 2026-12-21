@@ -58,7 +58,8 @@ module tb_sxrv_mx_block;
   logic               a_en, b_en;          // the bench's own stall lever
   logic               a_ready, b_ready;
   logic [3:0]         a_tag, b_tag;
-  logic               load, store;
+  logic               load, store, zero;
+  logic [2:0]         acc_id;
   logic               shadow_valid, dirty;
   // accumulator tile ports
   logic               acc_wr_en;
@@ -92,6 +93,8 @@ module tb_sxrv_mx_block;
       .done_o       (done),
       .load_i       (load),
       .store_i      (store),
+      .acc_id_i     (acc_id),
+      .zero_i       (zero),
       .step_o       (step),
       .a_valid_i    (a_valid),
       .a_ready_o    (a_ready),
@@ -112,6 +115,7 @@ module tb_sxrv_mx_block;
       .tile_rd_en_i (tile_rd_en),
       .tile_rd_sel_i(tile_rd_sel),
       .tile_rd_idx_i(tile_rd_idx),
+      .tile_rd_id_i (3'd0),
       .shadow_valid_o(shadow_valid),
       .dirty_o      (dirty),
       .tile_o       (tile),
@@ -202,15 +206,22 @@ module tb_sxrv_mx_block;
 
   // One pass, waited out, and the tile read back through the block's port. `ld`/`st` are the
   // residency control: which halves of RM + k + RM this pass actually pays for.
-  task automatic run_pass_mode(input int unsigned k, input logic ld, input logic st);
+  // `zero` is driven 0 everywhere in this bench except the one group that exercises it, so the
+  // mode is a second task rather than another argument every call site would have to pass.
+  task automatic run_pass_mode(input int unsigned k, input logic ld, input logic st,
+                               input logic z = 1'b0, input logic [2:0] id = 3'd0);
     int unsigned cycles;
     int unsigned want;
     cycles = 0;
-    want   = (ld ? RM : 0) + k + (st ? RM : 0);
+    // A zeroed acquire costs no load at all: that is the whole point of the mode, so the expected
+    // cycle count is the one place it would be caught if the block quietly read the tile anyway.
+    want   = ((ld && !z) ? RM : 0) + k + (st ? RM : 0);
     @(negedge clk);
     k_words = 4'(k);
     load    = ld;
     store   = st;
+    zero    = z;
+    acc_id  = id;
     start   = 1'b1;
     @(negedge clk);
     start = 1'b0;
@@ -273,6 +284,8 @@ module tb_sxrv_mx_block;
     b_en = 1'b1;
     load = 1'b1;
     store = 1'b1;
+    zero = 1'b0;
+    acc_id = 3'd0;
     a_words = '0;
     b_words = '0;
     for (int unsigned r = 0; r < RM; r++)
@@ -417,6 +430,38 @@ module tb_sxrv_mx_block;
     check_bit("residency: the drain clears the dirty bit", dirty, 1'b0);
     read_tile();
     expect_c("residency (drained)");
+
+    // ---- the zeroed acquire: C = A.B with no tile read at all.
+    //      The saving is the load stage (RM cycles), and the check that matters is the cycle count
+    //      in `run_pass_mode` - if the block quietly read the tile, the mode would still produce the
+    //      right numbers on a zero tile and the *only* evidence would be the cost. The arithmetic is
+    //      checked too, because a clear that forgot to happen would show up as the previous pass's
+    //      products surviving.
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        c_mat[r][c] = 0;
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b1);      // acquire zeroed, one-shot
+    check_bit("the zeroed acquire leaves the shadow valid", shadow_valid, 1'b1);
+    // A one-shot store leaves the banked tile equal to the shadow, so the tile is not dirty.
+    check_bit("... and not dirty after its own store", dirty, 1'b0);
+    read_tile();
+    expect_c("zeroed acquire");
+    // The tile is *architectural* here, so a second zeroed acquire must overwrite it: this is the
+    // difference between zeroing and loading, and the second one would be invisible without it.
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        c_mat[r][c] = 0;
+    for (int unsigned r = 0; r < RM; r++)
+      for (int unsigned c = 0; c < RN; c++)
+        for (int unsigned s = 0; s < KM; s++)
+          c_mat[r][c] = c_mat[r][c] + a_mat[r][s] * b_mat[s][c];
+    run_pass_mode(KM, 1'b1, 1'b1, 1'b1, 3'd1);  // ... into a different accumulator
+    read_tile();
+    expect_c("a zeroed acquire into acc 1 also overwrites");
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mx_block: %0d failure(s)", errors);

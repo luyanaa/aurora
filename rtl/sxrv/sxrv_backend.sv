@@ -659,11 +659,15 @@ module sxrv_backend #(
   logic [2:0]                mxu_op_wr_step;
   logic [MX_N-1:0][31:0]     mxu_op_wr_a;
   logic [MX_N-1:0][31:0]     mxu_op_wr_b;
+  logic [2:0]                mxu_tile_rd_id;
 
   assign mxu_op_wr_en     = 1'b0;
   assign mxu_op_wr_start  = 1'b0;
   assign mxu_op_wr_commit = 1'b0;
   assign mxu_op_wr_panel  = 1'b0;
+  // The tile readback names accumulator 0, which is what a `.h`/`.v` read of a one-tile program
+  // wants; the field travels with `vld.acc` when that path is routed (§16.8).
+  assign mxu_tile_rd_id   = 3'd0;
   assign mxu_op_wr_step   = 3'd0;
   assign mxu_op_wr_a    = '0;
   assign mxu_op_wr_b    = '0;
@@ -709,6 +713,7 @@ module sxrv_backend #(
           .tile_rd_en_i   (1'b0),
           .tile_rd_sel_i  (1'b0),
           .tile_rd_idx_i  ('0),
+          .tile_rd_id_i   (mxu_tile_rd_id),
           .tile_rd_data_o (mxu_tile_rd_sink),
           .busy_o         (mxu_busy_sink),
           .tile_o         (mxu_tile_sink),

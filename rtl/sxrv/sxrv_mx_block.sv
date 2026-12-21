@@ -45,6 +45,18 @@
 //   0    1      drain: the last K-block, or a         k + RM
 //               shadow spilled out after a kill
 //
+// `zero_i` is the sixth combination and the one the review asked for: with `load_i` it clears the
+// shadow in the start cycle instead of reading the tile, so C = A.B costs k instead of RM + k. The
+// load stage exists to fetch a base; a base that is known to be zero should not cost a fetch. With
+// no `load_i` it is refused by the decoder, because a resident tile has no base to replace and
+// "clear without computing" is not an operation anything has asked for.
+//
+// `acc_id_i` says *which* of the eight accumulator tiles the load and the store move, and it is the
+// shadow's owner as well: a `reside` pass only continues the tile the shadow holds, so
+// `shadow_owner_o` travels with `shadow_valid_o`. Two tiles interleaved in the shadow is not
+// supported and is not silently wrong either - the residency rule refuses it - which is why one
+// shadow is enough for now and a second one is a flop decision rather than a correctness one.
+//
 // A GEMM of N K-blocks therefore costs RM + N*k + RM instead of N*(RM + k + RM): the arithmetic
 // goes from 11% of the time to ~100%, and the products per cycle from 455 to 4 096 at k = 8. The
 // shadow `valid` bit and the `dirty` bit carry the state between passes, because a `reside` pass
@@ -137,6 +149,13 @@ module sxrv_mx_block #(
     // GEMM that keeps accumulating in the shadow.
     input  logic                      load_i,
     input  logic                      store_i,
+    // Which accumulator tile the load and the store move, and - with `load_i` - whether the tile is
+    // *zeroed* instead of read. `zero_i` without `load_i` is not a mode this block implements (the
+    // decoder refuses it): a pass that keeps accumulating into a resident tile has nothing to zero,
+    // and a "clear without computing" would be a fifth mode whose only user is a compiler that has
+    // not arrived.
+    input  logic [2:0]                acc_id_i,
+    input  logic                      zero_i,
     // Tails: rows >= m_tail and columns >= n_tail keep their accumulator value. Zero means
     // "all of them", because a zero-length tile is not a tile.
     input  logic [$clog2(RM+1)-1:0]   m_tail_i,
@@ -159,9 +178,11 @@ module sxrv_mx_block #(
     // ------------------------------------------------------------------ accumulator tile port
     // Exactly `sxrv_mx_acc`'s write and read ports, so the two compose without an adapter.
     output logic                      acc_wr_en_o,
+    output logic [2:0]                acc_wr_id_o,
     output logic [$clog2(RM)-1:0]     acc_wr_row_o,
     output logic [RN-1:0][31:0]       acc_wr_data_o,
     output logic                      acc_rd_en_o,
+    output logic [2:0]                acc_rd_id_o,
     output logic                      acc_rd_sel_o,
     output logic [$clog2(RM > RN ? RM : RN)-1:0] acc_rd_idx_o,
     input  logic [RN-1:0][31:0]       acc_row_i,
@@ -173,9 +194,13 @@ module sxrv_mx_block #(
     input  logic                      tile_rd_en_i,
     input  logic                      tile_rd_sel_i,
     input  logic [IW-1:0]    tile_rd_idx_i,
+    input  logic [2:0]       tile_rd_id_i,
     // ------------------------------------------------------------------ residency state
-    // The shadow holds the accumulator the next `reside` pass will keep accumulating into.
+    // The shadow holds the accumulator the next `reside` pass will keep accumulating into, and
+    // `shadow_owner_o` says *which* tile that is: a `reside` pass on a different `acc_id` is not
+    // legal even though a shadow is valid, because the partial sums in it belong to another tile.
     output logic                      shadow_valid_o,
+    output logic [2:0]                shadow_owner_o,
     // The banked tile does not match the shadow: a pass computed without storing, or a tail
     // suppressed part of the write-back.
     output logic                      dirty_o,
@@ -210,11 +235,14 @@ module sxrv_mx_block #(
   sxrv_mx_pkg::mx_fmt_e          fmt_q;
   logic                          load_q;
   logic                          store_q;
+  logic                          zero_q;
+  logic [2:0]                    acc_id_q;
   // The pass was killed. Set by `flush_i` in any state, cleared when a new pass starts, and the
   // one thing that decides whether the completion is announced: a drain that finishes after a
   // kill still updates the tile and still must not report done.
   logic                          killed_q;
   logic                          shadow_valid_q;
+  logic [2:0]                    shadow_owner_q;
   logic                          dirty_q;
 
   // The active tile: every element at once, wired to the PE array.
@@ -279,6 +307,7 @@ module sxrv_mx_block #(
   assign busy_o        = (state_q != S_IDLE);
   assign step_o        = step_q;
   assign shadow_valid_o = shadow_valid_q;
+  assign shadow_owner_o = shadow_owner_q;
   assign dirty_o        = dirty_q;
   // One owner of the tile port at a time. While the sequencer is busy it drives the port; in
   // S_IDLE the caller does, which is the `.h`/`.v` path. The start cycle is the one overlap:
@@ -293,7 +322,7 @@ module sxrv_mx_block #(
   // that read and captured in the same cycle would capture the previous row's data and the
   // first row would be garbage - and a matrix unit that is one row off is worse than one that
   // is slow, which is why this is a comment and not a footnote.
-  assign acc_rd_en_i_next = ((state_q == S_IDLE) && start_i && load_i) ||
+  assign acc_rd_en_i_next = ((state_q == S_IDLE) && start_i && load_i && !zero_i) ||
                             ((state_q == S_LOAD) && (row_q != IB_ROW'(RM - 1)));
 
   // The tile's read index is one width for both directions in `sxrv_mx_acc` (a row and a column
@@ -330,8 +359,11 @@ module sxrv_mx_block #(
       fmt_q          <= MXF_FP8;
       load_q         <= 1'b1;
       store_q        <= 1'b1;
+      zero_q         <= 1'b0;
+      acc_id_q       <= '0;
       killed_q       <= 1'b0;
       shadow_valid_q <= 1'b0;
+      shadow_owner_q <= '0;
       dirty_q        <= 1'b0;
       a_q            <= '0;
       b_q            <= '0;
@@ -367,11 +399,31 @@ module sxrv_mx_block #(
               n_tail_q <= clamp_col(n_tail_i);
               load_q   <= load_i;
               store_q  <= store_i;
+              zero_q   <= zero_i;
+              acc_id_q <= acc_id_i;
               killed_q <= 1'b0;
               // All four modes compute at least one k-step; whether the tile moves is what
               // `load_i`/`store_i` decide, and a pure spill with no arithmetic is not one of
               // them (it would be a fifth mode, and nothing needs it yet).
-              state_q <= load_i ? S_LOAD : S_STEP;
+              //
+              // A zeroed acquire is the one path that does *not* spend RM cycles on the tile: the
+              // shadow is cleared in the start cycle and the pass goes straight to arithmetic.
+              // That is the whole reason `zero_i` exists - C = A.B should not pay 32 cycles of
+              // reading zeros out of SRAM to get a base it already knows - and it is why the clear
+              // is written here rather than as a load of a zero row.
+              if (load_i && zero_i) begin
+                // Elementwise rather than `'0`: the wide literal is a 32 kbit replication at 32 x 32
+                // and `lint` rightly asks whether that is what was meant. It is - the clear is the
+                // point - but a loop says it without inviting the question.
+                for (int unsigned r = 0; r < RM; r++)
+                  for (int unsigned c = 0; c < RN; c++) shadow_q[r][c] <= '0;
+                shadow_valid_q <= 1'b1;
+                shadow_owner_q <= acc_id_i;
+                dirty_q        <= 1'b1;
+                state_q        <= S_STEP;
+              end else begin
+                state_q <= load_i ? S_LOAD : S_STEP;
+              end
             end
           end
           S_LOAD: begin
@@ -381,6 +433,7 @@ module sxrv_mx_block #(
             if (row_q == IB_ROW'(RM - 1)) begin
               row_q          <= '0;
               shadow_valid_q <= 1'b1;
+              shadow_owner_q <= acc_id_q;
               dirty_q        <= 1'b0;
               state_q        <= S_STEP;
             end else begin
@@ -449,9 +502,16 @@ module sxrv_mx_block #(
   // Port strobes are a function of the state, so that the tile sees exactly the access pattern
   // the sequencer describes: reads while loading, writes while storing. The write strobe is not
   // gated by `flush_i` - a store that has started must finish (header, "Atomicity").
-  assign acc_rd_en_o   = (state_q == S_IDLE) ? ((start_i && load_i) | tile_rd_en_i) : acc_rd_en_i_next;
-  assign acc_rd_sel_o  = (state_q == S_IDLE && !(start_i && load_i)) ? tile_rd_sel_i : 1'b0;
+  assign acc_rd_en_o   = (state_q == S_IDLE)
+                         ? ((start_i && load_i && !zero_i) | tile_rd_en_i) : acc_rd_en_i_next;
+  assign acc_rd_sel_o  = (state_q == S_IDLE && !(start_i && load_i && !zero_i)) ? tile_rd_sel_i
+                                                                               : 1'b0;
+  // The read names the tile the load is filling, and in S_IDLE the tile the *caller* named (the
+  // `.h`/`.v` path), which is why the id has the same owner as the rest of the port.
+  assign acc_rd_id_o   = (state_q == S_IDLE && !(start_i && load_i && !zero_i)) ? tile_rd_id_i
+                                                                               : acc_id_q;
   assign acc_wr_en_o   = (state_q == S_STORE) && ({1'b0, row_q} < m_tail_q);
+  assign acc_wr_id_o   = acc_id_q;
   assign acc_wr_row_o  = row_q;
   assign acc_wr_data_o = shadow_q[row_q];
   assign tile_o        = shadow_q;

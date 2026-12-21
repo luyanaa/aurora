@@ -45,6 +45,9 @@ module tb_sxrv_mxu;
   // rather than assumed: the bench fails if either drifts, which is how it caught the three.
   localparam int unsigned PASS_CYCLES = N + KM + N;
   localparam int unsigned OP_CYCLES   = PASS_CYCLES + 3;
+  // A zeroed acquire skips the load stage: k + RN instead of RM + k + RN.
+  localparam int unsigned ZPASS_CYCLES = KM + N;
+  localparam int unsigned ZOP_CYCLES   = ZPASS_CYCLES + 3;
   // The same three stages around a pass that does not pay for one of its tile halves: an
   // acquire loads but does not store, a K-block does neither, a drain only stores.
   localparam int unsigned OP_ACQUIRE  = N + KM + 3;
@@ -72,6 +75,7 @@ module tb_sxrv_mxu;
   logic               tile_rd_en;
   logic               tile_rd_sel;
   logic [IB-1:0]      tile_rd_idx;
+  logic [2:0]         tile_rd_id;
   logic [N-1:0][31:0] tile_rd_data;
   logic               busy;
   logic [N-1:0][N-1:0][31:0] tile;
@@ -100,6 +104,7 @@ module tb_sxrv_mxu;
       .tile_rd_en_i   (tile_rd_en),
       .tile_rd_sel_i  (tile_rd_sel),
       .tile_rd_idx_i  (tile_rd_idx),
+      .tile_rd_id_i   (tile_rd_id),
       .tile_rd_data_o (tile_rd_data),
       .busy_o         (busy),
       .tile_o         (tile),
@@ -132,17 +137,21 @@ module tb_sxrv_mxu;
   // ------------------------------------------------------------------ the instruction
   // | 31:26 funct6 | 25 vm | 24:22 fmt | 21:20 - | 19:15 k | 14:12 f3 | 11:7 tile | 6:0 0x2B |
   function automatic logic [31:0] enc_vmmacc(input logic [4:0] k, input logic [2:0] fmt,
-                                             input logic vm, input logic [4:0] tile);
-    return {6'd0, vm, fmt, 2'd0, k, 3'd0, tile, 7'h2B};
+                                             input logic vm, input logic [4:0] tile,
+                                             input logic zero = 1'b0);
+    // `zero` is instr[12]: the two spare bits below the k field are 14:13 and 12, and the decoder
+    // reads bit 12.
+    return {6'd0, vm, fmt, 2'd0, k, 2'd0, zero, tile, 7'h2B};
   endfunction
 
   function automatic sxrv_pkg::disp_req_t mk_req(input logic [4:0] k, input logic [2:0] fmt,
                                                   input logic vm, input logic [4:0] tile,
-                                                  input logic [63:0] vl, input int unsigned idx);
+                                                  input logic [63:0] vl, input int unsigned idx,
+                                                  input logic zero = 1'b0);
     sxrv_pkg::disp_req_t r;
     r            = '0;
     r.idx        = idx[IDX_W-1:0];
-    r.instr      = enc_vmmacc(k, fmt, vm, tile);
+    r.instr      = enc_vmmacc(k, fmt, vm, tile, zero);
     r.fu         = sxrv_pkg::FU_MXU;
     r.op         = sxrv_pkg::OP_VMMACC;
     r.vl         = vl;
@@ -223,7 +232,8 @@ module tb_sxrv_mxu;
 
   // The tile, read back through the unit's readback port. One read request, one cycle of
   // latency (the banked tile registers its output), one row at a time.
-  task automatic read_tile;
+  task automatic read_tile(input logic [2:0] id = 3'd0);
+    tile_rd_id = id;
     for (int unsigned r = 0; r < N; r++) begin
       @(negedge clk);
       tile_rd_sel = 1'b0;
@@ -248,6 +258,12 @@ module tb_sxrv_mxu;
       for (int unsigned c = 0; c < N; c++)
         check_int($sformatf("%s r%0d c%0d held", tag, r, c), longint'(tile_got[r][c]),
                   longint'(tile_keep[r][c]));
+  endtask
+
+  task automatic expect_zero_tile(input string what);
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++)
+        check_int($sformatf("%s r%0d c%0d", what, r, c), longint'(tile_got[r][c]), 0);
   endtask
 
   task automatic snapshot;
@@ -310,6 +326,7 @@ module tb_sxrv_mxu;
     tile_rd_en = 1'b0;
     tile_rd_sel = 1'b0;
     tile_rd_idx = '0;
+    tile_rd_id  = '0;
     for (int unsigned r = 0; r < N; r++)
       for (int unsigned c = 0; c < N; c++) begin
         c_mat[r][c]     = 0;
@@ -527,6 +544,59 @@ module tb_sxrv_mxu;
     read_tile();
     expect_tile("E2 the tile after the last drain");
     snapshot();
+
+    // ---------------------------------------------------------------- E3 two accumulators
+    // `acc_id` names one of eight tiles, and the point of naming it is that two programs (or two
+    // blocks of one GEMM) keep their C resident at the same time. The check is that a pass on one
+    // tile leaves the other's numbers alone: a pool that ignored the id would pass every
+    // single-tile test in this bench and fail exactly this one.
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++) begin
+        c_mat[r][c] = 0;
+        tile_keep[r][c] = tile_got[r][c];
+      end
+    // One-shot into acc 0, then one-shot into acc 1, then read both back.
+    // A zeroed acquire, so the tile starts from zero rather than from the ten passes this bench has
+    // already accumulated into acc 0 - which is also the cheapest way to set up a known tile.
+    run_op("E3 acc 0 one-shot", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 30, 1'b1), 1'b0,
+           200, int'(ZOP_CYCLES));
+    golden_add(KM);
+    read_tile(3'd0);
+    expect_tile("E3 acc 0");
+    snapshot();
+    read_tile(3'd1);
+    expect_zero_tile("E3 acc 1 was not touched by the acc 0 pass");
+    // tile = 5'd7 is `acc_id = 1, load = 1, store = 1`: the id lives in tile[4:2].
+    run_op("E3 acc 1 one-shot", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd7, 64'(N), 31, 1'b1), 1'b0,
+           200, int'(ZOP_CYCLES));
+    // The tile the acc 1 pass read was the *untouched* one, so the golden is a single pass.
+    read_tile(3'd1);
+    expect_tile("E3 acc 1");
+    read_tile(3'd0);
+    expect_tile("E3 acc 0 survived the acc 1 pass");
+
+    // ---------------------------------------------------------------- E4 the zeroed acquire
+    // `zero` with `load` makes the pass C = A.B instead of C += A.B, and it does it without reading
+    // the tile: the pass costs k + RN rather than RM + k + RN. Both halves are checked, because the
+    // arithmetic alone passes on a tile that happens to be zero and the cost alone passes on a pass
+    // that computed nothing.
+    run_op("E4 zeroed acquire", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 32, 1'b1),
+           1'b0, 200, int'(ZOP_CYCLES));
+    for (int unsigned r = 0; r < N; r++)
+      for (int unsigned c = 0; c < N; c++) c_mat[r][c] = 0;
+    golden_add(KM);
+    read_tile(3'd0);
+    expect_tile("E4 C = A.B, not C += A.B");
+
+    // ---------------------------------------------------------------- E5 what is not a mode
+    // A zero bit with no acquire has no base to replace, so it is an illegal instruction with the
+    // word in tval - not a silently different operation.
+    run_op("E5 zero without load", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'd0, 64'(N), 33, 1'b1),
+           1'b1, 20, 0);
+    // ... and a reside on a tile the shadow does not hold is illegal too: the shadow's partial sums
+    // belong to acc 0 after E4, so a K-block aimed at acc 2 has nothing to continue.
+    run_op("E5 reside on another tile", mk_req(5'(KM), 3'(MXF_INT8), 1'b1, 5'b01000, 64'(N), 34),
+           1'b1, 20, 0);
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mxu: %0d failure(s)", errors);

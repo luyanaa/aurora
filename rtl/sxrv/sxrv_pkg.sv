@@ -92,12 +92,15 @@
 //     encodings this project emits, and ignore-on-decode otherwise.
 //   * dma.wait's tag is carved out of the rs1 field (inst[17:15]), so a tag is three
 //     bits and rs1[4:3] are unused.
-//   * vmmacc.k32's four fields are carved out of the same real estate the R-type would
-//     use: k is the rs1 field (inst[19:15]), fmt is the low three bits of rs2
-//     (inst[24:22], so rs2[1:0] are unused), vm is inst[25] and the tile index is the rd
-//     field (inst[11:7]). None of the four is a register operand: a matrix operation's
-//     shape is immediate, which is what lets it be decided at dispatch instead of at
-//     issue. The decode deliberately carries none of them - `sxrv_mxu` re-reads
+//   * vmmacc.k32's fields are carved out of the same real estate the R-type would use:
+//     k is the rs1 field (inst[19:15]), fmt is the low three bits of rs2 (inst[24:22], so
+//     rs2[1:0] are unused), vm is inst[25], the accumulator control is the rd field
+//     (inst[11:7]) and the zeroed acquire is inst[12]. Within inst[11:7]: bit 0 = load,
+//     bit 1 = store, bits 4:2 = `acc_id`, one of eight accumulator tiles. None of these is
+//     a register operand: a matrix operation's shape is immediate, which is what lets it
+//     be decided at dispatch instead of at issue. The two low bits keep the meaning they
+//     had when the field was a four-value mode, so `acc_id = 0, zero = 0` is bit-identical
+//     to the original encoding. The decode deliberately carries none of them - `sxrv_mxu` re-reads
 //     `disp_req_t.instr`, because a shape that the queue does not need is a shape the
 //     queue should not store (reports/16 section 16.5).
 //   * vrgather.acc reuses OP_VGATHER because it is the same unit and the same memory
