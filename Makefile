@@ -46,7 +46,7 @@ MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
 # Not behind FU_DMA yet: `sxrv_backend` still answers that port with a fault, and the tag bitmap the
 # unit exports has to reach the sequencer's `dma_done_i` (which `sxrv_core` ties to zero) before
 # `dma.wait` can mean anything. `sim-dma` and `sim-dma-axi` are where it is reached meanwhile.
-DMA  := $(PKG) rtl/sxrv/sxrv_dma.sv
+DMA  := $(PKG) rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_pack.sv
 # The engine plus its bus port. Both targets take the engine; only the port's own bench needs the
 # wrapper, which is why there are two variables rather than one target with a longer file list.
 DMAX := $(DMA) rtl/sxrv/sxrv_dma_axi.sv

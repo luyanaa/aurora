@@ -904,9 +904,9 @@ NoC does not grow to 2 048 bits to serve it. The array's three native ports term
 ## 16.9 The DMA, first cut
 
 §16.8.4 said the operands want a descriptor-driven engine rather than a gather, and this section is
-that engine as built: `rtl/sxrv/sxrv_dma.sv`, 468 lines, and `verif/tb_sxrv_dma.sv`, 454 lines and 217
+that engine as built: `rtl/sxrv/sxrv_dma.sv`, 667 lines, and `verif/tb_sxrv_dma.sv`, 598 lines and 240
 checks. It is not behind `FU_DMA` yet - that wiring is the last subsection - but the address
-generator, the two channels and the completion protocol are real and tested.
+generator, the two channels, the transpose mode and the completion protocol are real and tested.
 
 ### 16.9.1 The descriptor
 
@@ -921,7 +921,7 @@ generator, the two channels and the completion protocol are real and tested.
 | 24..25 | `rows` | 0 is a fault |
 | 26..27 | `cols` | in *elements*, 0 is a fault |
 | 28 | `elem_fmt` | 0 = 1 B … 5 = 32 B, so a row is `cols << elem_fmt` bytes |
-| 29 | `flags` | reserved, must be zero |
+| 29 | `flags` | bit 0 = transpose (§16.13), other bits must be zero |
 | 30 | `tag` | the `dma.wait` tag this transfer completes |
 | 31 | reserved | must be zero |
 
@@ -960,7 +960,7 @@ overlap and are worth writing down because the code now carries a comment each:
 
 ### 16.9.3 The bench, and what it establishes
 
-`make sim-dma` - **217 checks, 0 errors**. What each group is for:
+`make sim-dma` - **240 checks, 0 errors**. What each group is for:
 
 * the descriptor fetch: 32 bytes in `BYTES`-wide beats, assembled low beat first, from an address
   that need not be beat-aligned (a unit that assembled them high-first, or demanded alignment,
@@ -1262,18 +1262,81 @@ bench can carry for a long time: its five groups shared 16 KiB, so group B's *so
 own destination (three tiles at a 48-byte pitch is 4608 bytes) and group E's destination aliased
 group A's. Both presented as wrong bytes, and the first thing to look at was the RTL.
 
-### 16.12.3 What is not wired yet
+### 16.12.3 The mode, and the promise it makes
 
-The module is standalone, exactly as the copy engine was for its first two commits: `dma.2d` does
-not route its write channel through a pack yet. The shapes of that change are known and small, and
-one of them is an ISA decision rather than plumbing: the *mode* has to travel in the descriptor, the
-obvious home is `flags[0]`, and `flags` is currently "must be zero" *because an old unit must not
-silently ignore a field it does not implement* (§16.9.1). Making `flags[0]` mean "transpose" is
-therefore a promise, not a switch: a unit without a pack must reject the bit, and a descriptor's row
-geometry must be validated against the tile's before the first beat - which is the same "fault while
-it is still free" rule the alignment check already follows.
+Making `flags[0]` mean "transpose" is a promise and not a switch, for the reason §16.9.1 gives for
+the field being zero in the first place: *an old unit must not silently ignore a field it does not
+implement*. The bit is therefore refused by any unit without a transposer (`PACK = 0`), and it is
+refused by this one unless the geometry is a tile it can actually transpose. The three conditions
+are the same statement - the transposer's destination is a tile, so the transfer must be tiles:
 
-## 16.13 Sources
+* the row is exactly one tile row, `PK_WORDS * 4` bytes;
+* the row count is a whole number of tiles, so `rows % PK_ROWS == 0`;
+* the destination stride is zero, because the transposer advances its own destination by one tile
+  and the engine has no wire to honour a stride in that mode - and a field that cannot be honoured
+  is refused, not dropped.
+
+All three are decided at the descriptor, *before the first beat*, exactly like the alignment rule:
+a fault at that point has written nothing, so the `dma.wait` that reports it is a trap and not a
+half-finished copy. This is also why the mode is a descriptor field and not a second instruction:
+the refusal has to be able to happen before the first beat, and only the descriptor fetch is that
+early.
+
+## 16.13 Three defects the enlargement found
+
+Wiring the transposer into the descriptor path took the DMA bench from 217 to 240 checks, and the
+new group is the one that failed. All three failures were worth more than the feature.
+
+### 16.13.1 `done` that did not wait for the drain
+
+The engine reports completion in `S_DRAIN`, and the state machine's exit condition there is
+`mem_idle_i && pk_idle` - the port has taken every beat *and* the transposer holds nothing. The
+`done_pulse` next to it read `mem_idle_i` and forgot `pk_idle`. Nothing else changed, so with the
+transposer in the path the engine announced a completed copy the cycle the drain *began*, up to a
+whole 1 KiB tile before the last beat was written.
+
+This is a specific and recurring shape of bug: a report path that restates a condition the state
+machine already knows, instead of being derived from it. The state machine was right, the counter
+was right, the memory was right, and the module still retired a copy whose destination was 1019
+bytes short. The fix is one term, but the *class* is what to look for elsewhere: every "done" in
+this project should be a read of the same expression the state machine leaves on, not a paraphrase
+of it.
+
+It also produced the second lesson, about the bench. Because `done` fired early, the bench's
+comparison ran before the bytes arrived - and the bench reported wrong bytes in the destination.
+The natural reading of that output is "the transposer writes the wrong data", and the first two
+hours of this debug went into the transposer's index arithmetic, which was correct.
+
+### 16.13.2 The bench aliased its own buffers
+
+The comparison was in fact reading the *source*. The DMA bench's memory is `MEM = 4096` bytes
+addressed modulo its size, and group K puts its source at `0x1000` and its destination at `0x2000`:
+both are `0` mod 4096, so the two buffers were the same 1 KiB of cells and "the destination is all
+`AA`" was a statement about a region the source pattern had already been written over. The bench
+now holds 16 KiB, and the comment at the declaration says why.
+
+A bench that models a memory smaller than the addresses it uses is not a small mistake: it makes
+every aliasing bug in the *design* invisible and manufactures ones that do not exist. The pack
+bench had already found two of these in itself (§16.12.2); this is the third and fourth, and the
+pattern in all four is the same - the SUT was suspected first because the bench's numbers were
+plausible.
+
+### 16.13.3 The counters had no reader, so they had no check
+
+Driving the transposer's `perf_tiles_o`/`perf_beats_o` with `()` is what `make lint` refuses
+(`PINCONNECTEMPTY`), and the refusal was right for a better reason than tidiness. A transposer can
+fail in a way no engine counter sees: it drops a tile, the engine's beats were all accepted, the
+destination is silently short one tile, and the copy reports success. So the two counters are now
+read by a sim-only check at `done`: the tiles drained must equal `rows / PK_ROWS` and the beats
+taken in must equal `rows * (PK_WORDS * 4 / BYTES)`. The block is inside `synopsys translate_off`,
+so synthesis drops it, and the wires are read rather than left dangling in every configuration -
+which is also what makes the lint rule satisfiable without a waiver.
+
+`make sim-dma` is now **240 checks, 0 errors**; `make sim-dma-axi` (43) and `make sim-dma-pack`
+(16) are unchanged, `make drivers` still reports 33 modules with one driver per signal, and
+`make lint` is clean.
+
+## 16.14 Sources
 
 | what | where | how read |
 | --- | --- | --- |

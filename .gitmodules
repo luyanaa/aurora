@@ -13,3 +13,12 @@
 [submodule "deps/coralnpu"]
 	path = deps/coralnpu
 	url = https://github.com/google-coral/coralnpu
+[submodule "deps/iDMA"]
+	path = deps/iDMA
+	url = https://github.com/pulp-platform/iDMA
+[submodule "deps/axi"]
+	path = deps/axi
+	url = https://github.com/pulp-platform/axi.git
+[submodule "deps/FlooNoC"]
+	path = deps/FlooNoC
+	url = https://github.com/pulp-platform/FlooNoC.git

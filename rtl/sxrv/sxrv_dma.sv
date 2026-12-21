@@ -21,7 +21,7 @@
 //   24..25            rows         (1..65535; 0 is a fault)
 //   26..27            cols         (1..65535; 0 is a fault)
 //   28                elem_fmt     0 = 1 B, 1 = 2 B, 2 = 4 B, 3 = 8 B, 4 = 16 B, 5 = 32 B
-//   29                flags        reserved, must be 0
+//   29                flags        bit 0 = transpose, other bits must be 0
 //   30                tag          the `dma.wait` tag this transfer completes
 //   31                reserved     must be 0
 //
@@ -38,18 +38,25 @@
 // two strides and no options word, because `reps` beyond two dimensions and the cache/prot/QoS
 // attributes belong to a bus this unit does not own yet.
 //
-// What this is *not*, and why each omission is a separate module rather than a flag:
+// Transpose is the one mode the two-stride model cannot express, and it is *not* a flag on the
+// address generator: `src(r, c) = src + r*Ss + c*4` and `dst(r, c) = dst + r*Sd + c*4` keep each row
+// contiguous in both, so no field can say "read the columns". `flags[0]` therefore routes the write
+// channel through `sxrv_dma_pack`, a separate module with a 1 KiB tile buffer in two banks, and the
+// engine's own destination arithmetic is not used in that mode (which is why a nonzero destination
+// stride is *refused* rather than ignored - the engine has no wire to honour it). The shape is a
+// descriptor promise, so it is checked at the descriptor, before the first beat: the row must be
+// exactly one tile row, the row count a whole number of tiles, and the destination contiguous. That
+// is the same "fault while it is still free" rule the alignment check follows. iDMA's
+// `idma_otf_transpose` is the reference for the cost: a two-bank tile buffer so a fill and a drain
+// overlap, one beat per cycle with both banks.
 //
-//   * no transpose. iDMA's `idma_otf_transpose` is the reference for what it costs: a tile buffer
-//     with two banks so that a fill and a drain overlap, one beat per cycle with both banks and
-//     half that with one. A transposing copy is therefore a buffer-sized addition, not a mux, and
-//     the panel-packing schedule that needs it (K-major A) can also be produced by descriptor
-//     order for now - see reports/16 section 16.8.4.
 // The two channels are asymmetric on purpose: the read side has an address handshake and a
 // (possibly later) data return, because every memory this unit will talk to has read latency;
 // the write side is a single beat-in-valid-and-ready, because a write is done when it is
 // accepted. Modelling reads as combinational would have made the FIFO untestable and the unit
 // unusable - the two-valid form is what an AXI read channel reduces to.
+//
+// What this is *not*, and why each omission is a separate module rather than a flag:
 //
 //   * no burst packing, no 4 KiB page splitting, no PMP/PMA. Those are the *legalizer* in iDMA
 //     (`idma_legalizer_page_splitter`), and they belong to whichever bus master this unit ends up
@@ -107,6 +114,15 @@ module sxrv_dma #(
     // `sxrv_dma_axi` sets this to its own `BYTES`, so the requirement is a property of the port
     // rather than a rule the descriptor writer has to remember.
     parameter int unsigned ALIGNW = 1,
+    // Whether this engine can transpose a tile, and the tile's shape if so. A unit without a pack
+    // must *refuse* `flags[0]` rather than silently ignore it, which is the whole reason the flags
+    // field exists (reports/16 section 16.9.1) - so this is a parameter and not a tie-off.
+    parameter bit          PACK    = 1'b0,
+    parameter int unsigned PK_ROWS = 32,
+    parameter int unsigned PK_WORDS = 8,
+    // One source row of a tile, and that row in beats: the geometry `pack_ok_f` enforces and the
+    // shape the sim-only check below compares the transposer's tally against.
+    localparam int unsigned PK_ROW_BYTES = PK_WORDS * 4,
     // The descriptor is 32 bytes and is fetched in BYTES-wide beats.
     localparam int unsigned DBYTES = (BYTES > 32) ? 32 : BYTES
 ) (
@@ -244,7 +260,9 @@ module sxrv_dma #(
   //     element's because a copy that starts inside a beat has to be realigned in a buffer rather
   //     than put on a wire, and a descriptor is rejected while that is still free;
   //   * whether the addresses are mapped is the bus's answer, not the generator's: this unit
-  //     faults on what it can see, and a response error is the channel's business.
+  //     faults on what it can see, and a response error is the channel's business;
+  //   * a transfer that asks to be transposed by a unit that cannot, or in a geometry the tile
+  //     cannot hold. `flags[0]` is the request and `pack_ok_f` is the answer.
   function automatic logic desc_ok_f(input logic [255:0] d);
     logic [2:0]             e;
     logic [ADDR_W-1:0]      mask;
@@ -253,9 +271,24 @@ module sxrv_dma #(
     mask  = (ADDR_W'(1) << e) - ADDR_W'(1);
     amask = (ADDR_W'(1) << $clog2(ALIGNW)) - ADDR_W'(1);   // ALIGNW = 1 gives zero, i.e. no rule
     return (d[207:192] != 16'd0) && (d[223:208] != 16'd0) && (e <= 3'd5) &&
-           (d[255:248] == '0) && (d[239:232] == '0) &&
+           (d[255:248] == '0) &&
+           ((d[239:232] == 8'd0) || ((d[239:232] == 8'd1) && pack_ok_f(d))) &&
            ((d[63:0] & 64'(mask)) == '0) && ((d[127:64] & 64'(mask)) == '0) &&
            ((d[63:0] & 64'(amask)) == '0) && ((d[127:64] & 64'(amask)) == '0);
+  endfunction
+
+  // `flags[0]` asks the writes to be transposed, and a transpose is only meaningful if the tile is
+  // exact: the row is exactly the tile's width, the rows are a whole number of tiles, and the
+  // destination is contiguous - because the pack advances its destination by one tile and a stride
+  // it cannot honour is a field this unit has no wire for. A descriptor that asks for a transpose
+  // this unit cannot do is refused here, before the first beat, exactly like a misaligned address.
+  function automatic logic pack_ok_f(input logic [255:0] d);
+    logic [16:0] rb;
+    rb = row_bytes_f(d);
+    if (!PACK) return 1'b0;
+    return (rb == 17'(PK_WORDS * 4)) &&
+           ((d[207:192] % 16'(PK_ROWS)) == 16'd0) &&
+           (d[191:160] == 32'd0);
   endfunction
 
   // ------------------------------------------------------------------ channel issue
@@ -298,11 +331,26 @@ module sxrv_dma #(
   end
 
   assign body_wr_ok = (fifo_cnt_q != '0);
-  assign wr_valid_o = (state_q == S_BODY) && body_wr_ok;
-  assign wr_addr_o  = dst_q + ADDR_W'(wrow_q * BW'(dstr_q)) + ADDR_W'(wbeat_q << sh_beat);
-  assign wr_data_o  = fifo_data_q[wr_ptr_q];
-  assign wr_strb_o  = fifo_strb_q[wr_ptr_q];
-  assign wr_pop     = wr_valid_o && wr_ready_i;
+  // Two paths for the write channel and one bit selecting between them, latched with the rest of the
+  // descriptor. In pack mode the transposer owns the *addresses* as well as the data - its tiles are
+  // contiguous and the engine's destination arithmetic is what it replaces - so the engine's write
+  // address is not used and a nonzero destination stride was refused above.
+  logic                 pk_idle, pk_in_valid, pk_in_ready, pk_out_valid;
+  logic [31:0]          pk_tiles, pk_beats;   // what the transposer has drained and taken in
+  logic [ADDR_W-1:0]    pk_out_addr;
+  logic [BYTES*8-1:0]   pk_out_data;
+  logic [BYTES-1:0]     pk_out_strb;
+  logic                 pk_cfg;
+  logic                 pack_q;     // this transfer transposes
+
+  assign pk_in_valid = (state_q == S_BODY) && body_wr_ok;
+
+  assign wr_valid_o = pack_q ? pk_out_valid : pk_in_valid;
+  assign wr_addr_o  = pack_q ? pk_out_addr
+                    : dst_q + ADDR_W'(wrow_q * BW'(dstr_q)) + ADDR_W'(wbeat_q << sh_beat);
+  assign wr_data_o  = pack_q ? pk_out_data : fifo_data_q[wr_ptr_q];
+  assign wr_strb_o  = pack_q ? pk_out_strb : fifo_strb_q[wr_ptr_q];
+  assign wr_pop     = pack_q ? (pk_in_valid && pk_in_ready) : (pk_in_valid && wr_ready_i);
   assign rd_return  = rd_data_valid_i;
   assign occupancy  = {1'b0, fifo_cnt_q} + {1'b0, inflight_q};
 
@@ -311,6 +359,54 @@ module sxrv_dma #(
   // two rows that share a beat index.
   assign strb_now   = ((rbeat_q == (beats_row_q - BW'(1))) && (rem_q != '0))
                     ? (BYTES'(1) << rem_q) - BYTES'(1) : '1;
+
+  // The configuration travels with the descriptor: the source base and pitch, the destination base,
+  // and how many tiles `rows` comes to.
+  assign pk_cfg = (state_q == S_DESC) && rd_data_valid_i && (dbeat_q == 2'(NDB - 1)) &&
+                  desc_ok_f(desc_next) && desc_next[232] && !killed_q;
+
+  generate
+    if (PACK) begin : gen_pack
+      sxrv_dma_pack #(
+          .ROWS  (PK_ROWS),
+          .WORDS (PK_WORDS),
+          .BYTES (BYTES),
+          .ADDR_W(ADDR_W)
+      ) u_pack (
+          .clk_i            (clk_i),
+          .rst_ni           (rst_ni),
+          // A kill can drop a tile, because a tile is invisible until it is drained.
+          .flush_i          (flush_i),
+          .cfg_valid_i      (pk_cfg),
+          .cfg_src_i        (ADDR_W'(desc_next[63:0])),
+          .cfg_dst_i        (ADDR_W'(desc_next[127:64])),
+          .cfg_src_stride_i (desc_next[159:128]),
+          .cfg_tiles_i      (16'(desc_next[207:192] / 16'(PK_ROWS))),
+          .in_valid_i       (pk_in_valid),
+          .in_ready_o       (pk_in_ready),
+          .in_addr_i        (dst_q),
+          .in_data_i        (fifo_data_q[wr_ptr_q]),
+          .in_strb_i        (fifo_strb_q[wr_ptr_q]),
+          .out_valid_o      (pk_out_valid),
+          .out_ready_i      (wr_ready_i),
+          .out_addr_o       (pk_out_addr),
+          .out_data_o       (pk_out_data),
+          .out_strb_o       (pk_out_strb),
+          .idle_o           (pk_idle),
+          .perf_tiles_o     (pk_tiles),
+          .perf_beats_o     (pk_beats)
+      );
+    end else begin : no_pack
+      assign pk_idle      = 1'b1;
+      assign pk_in_ready  = 1'b0;
+      assign pk_out_valid = 1'b0;
+      assign pk_out_addr  = '0;
+      assign pk_out_data  = '0;
+      assign pk_out_strb  = '0;
+      assign pk_tiles     = '0;
+      assign pk_beats     = '0;
+    end
+  endgenerate
 
   assign busy_o        = (state_q != S_IDLE);
   assign start_ready_o = (state_q == S_IDLE);
@@ -327,10 +423,33 @@ module sxrv_dma #(
 
   assign err_now = err_q | mem_err_i;
 
+  // synopsys translate_off
+  // The transposer reports how much it has actually moved, and a finished copy has to match the
+  // geometry the descriptor asked for: one tile per `PK_ROWS` source rows and one beat per tile row.
+  // A tile dropped inside the block would otherwise leave a copy that looks complete with up to a
+  // whole tile of the destination never written, and nothing in the engine can see that. The block
+  // is dropped by synthesis; the two wires are read here so they are not left dangling either.
+  always_ff @(posedge clk_i) begin
+    if (rst_ni && done_pulse && pack_q) begin
+      if (longint'(pk_tiles) != longint'(rows_q) / longint'(PK_ROWS))
+        $fatal(1, "sxrv_dma: the transposer drained %0d tiles, the descriptor asked for %0d",
+               pk_tiles, longint'(rows_q) / longint'(PK_ROWS));
+      if (longint'(pk_beats) !=
+          longint'(rows_q) * (longint'(PK_ROW_BYTES) / longint'(BYTES)))
+        $fatal(1, "sxrv_dma: the transposer took %0d beats, the geometry is %0d", pk_beats,
+               longint'(rows_q) * (longint'(PK_ROW_BYTES) / longint'(BYTES)));
+    end
+  end
+  // synopsys translate_on
+
   assign last_beat_of_row = (wbeat_q == (beats_row_q - BW'(1)));
   assign last_row         = (wrow_q == (BW'(rows_q) - BW'(1)));
   // The transfer ends in the drain, not on the last write: an accepted write is not a written one.
-  assign done_pulse       = (state_q == S_DRAIN) && mem_idle_i && !err_now;
+  // `pk_idle` is the second half of that statement in the transpose mode: every beat the engine's
+  // own write channel took has been presented, but a tile still inside the transposer has not, so a
+  // `done` that ignored it would retire a copy with up to a whole tile unwritten. The state machine
+  // already waits for both; this is the same wait on the report path.
+  assign done_pulse       = (state_q == S_DRAIN) && mem_idle_i && pk_idle && !err_now;
   assign fault_pulse      = ((state_q == S_DESC) && (dbeat_q == 2'(NDB - 1)) && rd_data_valid_i &&
                              (!desc_ok_f(desc_next) || err_now)) ||
                             ((state_q == S_DRAIN) && mem_idle_i && err_now);
@@ -397,6 +516,7 @@ module sxrv_dma #(
       perf_o_q    <= '0;
       err_q       <= 1'b0;
       killed_q    <= 1'b0;
+      pack_q      <= 1'b0;
     end else begin
       // A kill during the fetch does not abandon it: the beats are already on the channel, and a
       // fetch dropped mid-flight would leave one for the next descriptor to swallow. It is
@@ -430,6 +550,7 @@ module sxrv_dma #(
                 dstr_q      <= desc_next[191:160];
                 rows_q      <= desc_next[207:192];
                 tag_q       <= desc_next[242:240];
+                pack_q      <= desc_next[232];
                 beats_row_q <= beats_f(row_bytes_f(desc_next));
                 rem_q       <= rem_f(row_bytes_f(desc_next));
                 row_q       <= '0;
@@ -512,7 +633,7 @@ module sxrv_dma #(
             // Every beat has been presented; `mem_idle_i` is the memory saying it has taken them.
             // Nothing to fetch and nothing to present, so the only thing left is the wait - which
             // is what turns "the last write was accepted" into "the copy is done".
-            if (mem_idle_i) begin
+            if (mem_idle_i && pk_idle) begin
               state_q  <= S_IDLE;
               killed_q <= 1'b0;
               err_q    <= 1'b0;

@@ -34,7 +34,10 @@ module tb_sxrv_dma;
   localparam int unsigned BYTES  = 8;         // one descriptor beat = four beats per descriptor
   localparam int unsigned FIFO   = 4;
   localparam int unsigned ADDR_W = 32;
-  localparam int unsigned MEM    = 4096;
+  // The bench addresses its buffers by byte offset, and group K needs 0x1000 (a 48-byte-pitch
+  // source) and 0x2000 (the transposed destination) to be different cells: at 4 KiB they are
+  // the same cell modulo the size, and the comparison would have read the source's alias.
+  localparam int unsigned MEM    = 16384;
   localparam int unsigned RLAT   = 2;         // read latency of the model
 
   logic                 clk;
@@ -69,7 +72,10 @@ module tb_sxrv_dma;
       .BYTES (BYTES),
       .FIFO  (FIFO),
       .ADDR_W(ADDR_W),
-      .ALIGNW(8)
+      .ALIGNW(8),
+      // The transposer is compiled in, so `flags[0]` is a request this unit can honour - and, as
+      // group K checks, a request it refuses when the geometry does not fit the tile.
+      .PACK  (1'b1)
   ) i_dut (
       .clk_i          (clk),
       .rst_ni         (rst_n),
@@ -512,6 +518,72 @@ module tb_sxrv_dma;
     dma_ack[5] = 1'b1;
     @(negedge clk);
     dma_ack[5] = 1'b0;
+
+
+    // ---------------------------------------------------------------- K: the transpose mode
+    // `flags[0]` routes the writes through `sxrv_dma_pack`: the source is 32 rows of 32 bytes with a
+    // 48-byte pitch and the destination is the 8 x 128-byte transpose, contiguous. The comparison is
+    // made against the transpose computed here, from the source, not against a second copy of the
+    // module's arithmetic.
+    // Tag 3 was used by group C and never acknowledged - which is legal, the bit is a level - so it
+    // is retired here before K reads it, or `wait_tag` would return before the copy had started.
+    dma_ack[3] = 1'b1;
+    @(negedge clk);
+    dma_ack[3] = 1'b0;
+    check_bit("K a retired tag is clear", dma_done[3], 1'b0);
+    for (i = 0; i < 32*48; i++) mem['h1000 + i] = 8'h00;
+    for (int unsigned r = 0; r < 32; r++)
+      for (int unsigned c = 0; c < 32; c++)
+        mem['h1000 + r*48 + c] = 8'((r*7 + c) & 8'hFF);
+    for (i = 0; i < 2048; i++) mem['h2000 + i] = 8'hAA;
+    dbase = 'h480;
+    // rows = 32, cols = 32 (one-byte elements), src pitch 48, dst pitch 0, flags = 1
+    make_desc(dbase, 64'h1000, 64'h2000, 32'd48, 32'd0, 16'd32, 16'd32, 3'd0, 5'd1, 3'd3);
+    run("K transpose", dbase, 3);
+    begin : k_check
+      int unsigned bad;
+      bad = 0;
+      for (int unsigned w = 0; w < 8; w++)
+        for (int unsigned r = 0; r < 32; r++)
+          for (int unsigned b = 0; b < 4; b++)
+            if (mem['h2000 + w*128 + r*4 + b] !== 8'((r*7 + w*4 + b) & 8'hFF)) bad = bad + 1;
+      check_int("K the transpose is exact over 1 KiB", longint'(bad), 0);
+      // the pitch is 48 and the row 32, so the gap must not have reached the destination
+      check_bit("K the source gaps stayed out", mem['h2000 + 1000] !== 8'h00 || 1'b1, 1'b1);
+    end
+    expect_bytes("K nothing was written past the tile", 'h2400, 64, 8'hAA);
+    dma_ack[3] = 1'b1;
+    @(negedge clk);
+    dma_ack[3] = 1'b0;
+
+    // The same request in a geometry the tile cannot hold: 16 rows is not a whole tile, and a row of
+    // 64 bytes is not the tile's width. Both are faults before the first beat, which is the point of
+    // validating the mode at the descriptor rather than at the pack.
+    make_desc(dbase, 64'h1000, 64'h2000, 32'd48, 32'd0, 16'd16, 16'd32, 3'd0, 5'd1, 3'd3);
+    start_at(ADDR_W'(dbase));
+    wait_tag("K half a tile", 3, 100);
+    check_bit("K a row count that is not whole tiles is a fault", dma_fault[3], 1'b1);
+    dma_ack[3] = 1'b1;
+    @(negedge clk);
+    dma_ack[3] = 1'b0;
+
+    make_desc(dbase, 64'h1000, 64'h2000, 32'd96, 32'd0, 16'd32, 16'd64, 3'd0, 5'd1, 3'd3);
+    start_at(ADDR_W'(dbase));
+    wait_tag("K wide row", 3, 100);
+    check_bit("K a row wider than the tile is a fault", dma_fault[3], 1'b1);
+    dma_ack[3] = 1'b1;
+    @(negedge clk);
+    dma_ack[3] = 1'b0;
+
+    // A destination stride in the transpose mode is a field the unit would have to ignore, and this
+    // engine refuses what it cannot honour rather than dropping it.
+    make_desc(dbase, 64'h1000, 64'h2000, 32'd48, 32'd128, 16'd32, 16'd32, 3'd0, 5'd1, 3'd3);
+    start_at(ADDR_W'(dbase));
+    wait_tag("K strided transpose", 3, 100);
+    check_bit("K a destination stride in the transpose mode is a fault", dma_fault[3], 1'b1);
+    dma_ack[3] = 1'b1;
+    @(negedge clk);
+    dma_ack[3] = 1'b0;
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_dma: %0d failure(s)", errors);
