@@ -91,6 +91,8 @@ module tb_sxrv_core;
   logic [4:0]       viq_count;
   logic [7:0]       free_pr;
   logic [31:0]      perf_accept, perf_dispatch, perf_dual, perf_elem, perf_compute, perf_stall;
+  logic [31:0]      perf_bridge_busy, perf_bridge_fill_stall, perf_bridge_drain_stall;
+  logic [31:0]      perf_bridge_copy_cycles, perf_bridge_lsu_conflict, perf_bridge_bytes;
 
   // AXI master
   logic [AXI_ID-1:0] arid, awid, rid, bid;
@@ -228,7 +230,13 @@ module tb_sxrv_core;
       .perf_dual_o     (perf_dual),
       .perf_elem_o     (perf_elem),
       .perf_compute_o  (perf_compute),
-      .perf_stall_o    (perf_stall)
+      .perf_stall_o    (perf_stall),
+      .perf_bridge_busy_o(perf_bridge_busy),
+      .perf_bridge_fill_stall_o(perf_bridge_fill_stall),
+      .perf_bridge_drain_stall_o(perf_bridge_drain_stall),
+      .perf_bridge_copy_cycles_o(perf_bridge_copy_cycles),
+      .perf_bridge_lsu_conflict_o(perf_bridge_lsu_conflict),
+      .perf_bridge_bytes_o(perf_bridge_bytes)
   );
 
   // The DMA's memory: the same model as the vector master's, at base zero, because the engine's
@@ -419,7 +427,13 @@ module tb_sxrv_core;
       .perf_accept_o   (),
       .perf_dispatch_o (),
       .perf_dual_o     (),
-      .perf_elem_o     ()
+      .perf_elem_o     (),
+      .perf_bridge_busy_o        (),
+      .perf_bridge_fill_stall_o  (),
+      .perf_bridge_drain_stall_o (),
+      .perf_bridge_copy_cycles_o (),
+      .perf_bridge_lsu_conflict_o(),
+      .perf_bridge_bytes_o       ()
   );
 
   sxrv_axi_ram #(
@@ -770,7 +784,8 @@ module tb_sxrv_core;
   // hold two dispatchable operations at once. `issue` is the interactive form: it is used
   // wherever the test wants to observe the core in a known state between instructions.
   task automatic push(input logic [31:0] instr, input logic [7:0] id,
-                      input logic [63:0] rs1, input logic [63:0] vl);
+                      input logic [63:0] rs1, input logic [63:0] vl,
+                      input logic [63:0] vtype = 64'h0);
     int unsigned n;
     begin
       i_valid = 1'b1;
@@ -779,14 +794,13 @@ module tb_sxrv_core;
       i_rs1   = rs1;
       i_rs2   = '0;
       i_vl    = vl;
-      i_vtype = 64'h0;
+      i_vtype = vtype;
       n = 0;
       do begin
         @(negedge clk);
         n++;
       end while (!(i_accept && i_ready) && n < 100);
       if (n >= 100) $display("  push id=%0d: not accepted in 100 cycles", id);
-      i_vtype = 64'h0;
     end
   endtask
 
@@ -795,6 +809,7 @@ module tb_sxrv_core;
     begin
       @(negedge clk);
       i_valid = 1'b0;
+      i_vtype = 64'h0;
       @(negedge clk);
     end
   endtask
@@ -864,6 +879,28 @@ module tb_sxrv_core;
   int unsigned settle;
   logic [63:0] last_fault_tval;
   logic [7:0]  last_fault_id;
+  // Last scalar result transaction seen at the core boundary (result_ready is tied high in this
+  // bench). A faulting dma.wait with rd != x0 must still complete its transaction with we = 0.
+  logic        last_r_we;
+  logic [4:0]  last_r_rd;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      last_r_we <= 1'b0;
+      last_r_rd <= '0;
+    end else if (r_valid && r_ready) begin
+      last_r_we <= r_we;
+      last_r_rd <= r_rd;
+    end
+  end
+  // The VFU's per-lane start vector at its most recent accepted operation. A partial-vl
+  // tail-agnostic operation must still start every lane so each lane's readiness table clears
+  // and completes the destination lifetime; the VMRB bridge's full-register drain depends on it.
+  logic [L4-1:0] vfu_start_mask_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) vfu_start_mask_q <= '0;
+    else if (dut.i_backend.i_vfu.disp_valid_i && dut.i_backend.i_vfu.disp_ready_o)
+      vfu_start_mask_q <= dut.i_backend.i_vfu.start;
+  end
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       fault_cnt       <= 0;
@@ -1514,6 +1551,20 @@ module tb_sxrv_core;
         check("T11 a refused descriptor traps at the wait", fault_cnt > fc1);
         check("T11 ... with the tag as its tval", last_fault_tval[2:0] === 3'd2);
         check("T11 ... and the wait consumed the fault bit", dma_fault[2] === 1'b0);
+
+        // The same refused descriptor with a non-zero destination register: the wait has wb = 1
+        // in the queue, but a faulting wait must still deliver its fault and must acknowledge
+        // its result transaction with we = 0 instead of writing a bogus zero to x5.
+        make_desc_dma(32'h40, 64'h100, 64'h800, 32'd256, 32'd128, 16'd0, 16'd128, 3'd0, 3'd2);
+        issue(enc_dma2d(5'd0), 8'd74, 64'h40, 64'd0, 64'h0);
+        issue(enc_dmawait(3'd2, 5'd5), 8'd75, 64'd0, 64'd0, 64'h0);
+        wait_idle(4000);
+        check("T11 a refused descriptor traps a wait with rd != x0", fault_cnt > fc1 + 1);
+        check("T11 ... attributed to the wait id and tag",
+              (last_fault_id == 8'd75) && (last_fault_tval[2:0] === 3'd2));
+        check("T11 ... acknowledged as a non-writing result",
+              (last_r_rd == 5'd5) && (last_r_we === 1'b0));
+        check("T11 ... and consumed its fault bit", dma_fault[2] === 1'b0);
       end
     end
 
@@ -1720,6 +1771,188 @@ module tb_sxrv_core;
       wait_idle(40000);
       check_words32("T12 vmflush preserved the committed value", 32'h5500, 32'h4444_0000);
       check("T12 bridge program raised no faults", fault_cnt == fc0);
+    end
+
+    // --------------------------------------- T13 partial-vl ta producer -> fixed full bridge
+    // A tail-agnostic producer with vl below VLMAX writes no tail elements. The bridge's
+    // first-version semantic is fixed whole-register transfer requiring complete readability;
+    // the producer's completion must therefore mark the destination whole in every lane,
+    // including lanes whose zero-walk slice never writes an element. Otherwise a full half-tile
+    // drain would wait forever on a lane that no start/finish ever touched.
+    begin
+      logic [63:0] vt32ta, gotv;
+      bit ok;
+      vt32ta = 64'h0000_0000_0000_0050;      // vta=1, vma=0, SEW=32, LMUL=1
+      fill_words32(32'h6000, 32'h0000_0100);
+      fill_words32(32'h6100, 32'h0000_0200);
+      issue(enc_vld32(5'd11, 5'd0), 8'd140, 64'h6000, 64'd8, vt32ta);
+      issue(enc_vld32(5'd12, 5'd0), 8'd141, 64'h6100, 64'd8, vt32ta);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd8, 5'd11, 5'd12),
+            8'd142, 64'd0, 64'd8, vt32ta);
+      wait_idle(4000);
+      check("T13 partial-vl tail-agnostic vadd starts all lanes",
+            vfu_start_mask_q == {L4{1'b1}});
+      issue(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd8, 3'd0, 1'b0),
+            8'd143, 64'd0, 64'd8, vt32ta);
+      wait_idle(4000);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd13, 3'd0, 1'b0),
+            8'd144, 64'd0, 64'd8, vt32ta);
+      issue(enc_vst32(5'd13, 5'd0), 8'd145, 64'h6200, 64'd8, vt32ta);
+      wait_idle(4000);
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 8; j++) begin
+        pk32(32'h6200 + j*4, gotv);
+        if (gotv[31:0] !== (32'h0000_0300 + 2*j)) begin
+          ok = 1'b0;
+          $display("  T13 word %0d got %h want %h", j, gotv[31:0], 32'h300 + 2*j);
+        end
+      end
+      check("T13 partial-vl ta vadd -> vmwrite -> vmread head", ok);
+    end
+
+    // ---------------------------------- T14 RVV writeback conflict and Matrix-RVV-Matrix loop
+    // Two concurrent VFU/BRIDGE writes exercise the VRF write-port arbitration (bridge fill wins
+    // a bank collision, the lane holds its write), and the round trip accumulator -> vmread ->
+    // vadd -> vmwrite -> vmread proves the RVV epilogue can feed its result back into the matrix
+    // pool without any memory round trip. The last part is the GEMM-epilogue-to-store shape minus
+    // the (still unwired) operand feed's arithmetic.
+    begin
+      logic [63:0] vt32, gotv;
+      bit ok_a, ok_b, ok_c;
+      vt32 = 64'h0000_0000_0000_0010;
+      fill_words32(32'h6300, 32'h0000_4000);   // seed accumulator half 0
+      fill_words32(32'h6400, 32'h0000_5000);   // epilogue operand A
+      fill_words32(32'h6500, 32'h0000_6000);   // epilogue operand B
+      issue(enc_vld32(5'd17, 5'd0), 8'd150, 64'h6300, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd17, 3'd0, 1'b0),
+            8'd151, 64'd0, 64'd32, vt32);
+      wait_idle(4000);
+      issue(enc_vld32(5'd14, 5'd0), 8'd152, 64'h6400, 64'd32, vt32);
+      issue(enc_vld32(5'd15, 5'd0), 8'd153, 64'h6500, 64'd32, vt32);
+      wait_idle(4000);
+
+      // Issue the bridge read and the vector add together so their writes meet in the VRF.
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd18, 3'd0, 1'b0),
+            8'd154, 64'd0, 64'd32, vt32);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd19, 5'd14, 5'd15),
+            8'd155, 64'd0, 64'd32, vt32);
+      wait_idle(4000);
+      issue(enc_vst32(5'd18, 5'd0), 8'd156, 64'h6600, 64'd32, vt32);
+      issue(enc_vst32(5'd19, 5'd0), 8'd157, 64'h6700, 64'd32, vt32);
+      wait_idle(4000);
+      ok_a = 1'b1; ok_b = 1'b1;
+      for (int unsigned j = 0; j < 32; j++) begin
+        pk32(32'h6600 + j*4, gotv);
+        if (gotv[31:0] !== (32'h0000_4000 + j)) ok_a = 1'b0;
+        pk32(32'h6700 + j*4, gotv);
+        if (gotv[31:0] !== (32'h0000_B000 + 2*j)) ok_b = 1'b0;
+      end
+      check("T14 concurrent vmread and vadd both produce exact results", ok_a && ok_b);
+
+      // Feed the epilogue result back into the accumulator and read it out again.
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd20, 5'd18, 5'd19),
+            8'd158, 64'd0, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd20, 3'd0, 1'b0),
+            8'd159, 64'd0, 64'd32, vt32);
+      wait_idle(4000);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, 3'd0, 1'b0),
+            8'd160, 64'd0, 64'd32, vt32);
+      issue(enc_vst32(5'd21, 5'd0), 8'd161, 64'h6800, 64'd32, vt32);
+      wait_idle(4000);
+      ok_c = 1'b1;
+      for (int unsigned j = 0; j < 32; j++) begin
+        pk32(32'h6800 + j*4, gotv);
+        if (gotv[31:0] !== (32'h0000_F000 + 3*j)) ok_c = 1'b0;
+      end
+      check("T14 Matrix -> RVV -> Matrix round trip", ok_c);
+    end
+
+    // -------------------------------------- T15 DMA -> matrix -> RVV epilogue -> store
+    // Measurement pass over the fused execution path at the reduced 8 x 8 geometry. A 128-byte
+    // DMA copy runs first, followed by a GEMM-shaped resident `vmmacc` on accumulator 2, then
+    // the RVV epilogue (vmread -> vadd -> vmwrite) and a final vmread -> vst32 store. The
+    // operand feed is still tied off in the backend, so the matrix pass computes C += 0 rather
+    // than a real GEMM product; the accumulator's seeded value must survive that pass, and the
+    // bridge counters below size the VRF traffic and stalls of the real epilogue path. This is
+    // the benchmark skeleton the operand feed will fill in without changing the rest.
+    begin
+      logic [63:0] vt32, gotv, rowv;
+      logic [31:0] busy0, fill0, drain0, copy0, conflict0, bytes0;
+      int unsigned t0, fused_cycles, exp_bytes;
+      int unsigned fc0;
+      bit ok;
+      vt32 = 64'h0000_0000_0000_0010;
+      for (int unsigned j = 0; j < 128; j += 8) poke64dma(32'h1A00 + j, dpat(0, j));
+      make_desc_dma(32'hC0, 64'h1A00, 64'h1E00, 32'd128, 32'd128, 16'd1, 16'd128, 3'd0, 3'd6);
+      // Seed accumulator 2 half 0; epilogue operands A and B.
+      fill_words32(32'h4400, 32'h7000_0000);
+      fill_words32(32'h4500, 32'h1000_0000);
+      fill_words32(32'h4600, 32'h2000_0000);
+      issue(enc_vld32(5'd1, 5'd0), 8'd170, 64'h4400, 64'd32, vt32);
+      issue(enc_vld32(5'd2, 5'd0), 8'd171, 64'h4500, 64'd32, vt32);
+      issue(enc_vld32(5'd3, 5'd0), 8'd172, 64'h4600, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd1, 3'd2, 1'b0),
+            8'd173, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      fc0 = fault_cnt;
+      busy0 = perf_bridge_busy; fill0 = perf_bridge_fill_stall;
+      drain0 = perf_bridge_drain_stall; copy0 = perf_bridge_copy_cycles;
+      conflict0 = perf_bridge_lsu_conflict; bytes0 = perf_bridge_bytes;
+      t0 = cyc;
+      push(enc_dma2d(5'd0), 8'd174, 64'hC0, 64'd0, vt32);
+      push(enc_dmawait(3'd6, 5'd0), 8'd175, 64'd0, 64'd0, vt32);
+      // vmmacc: acc_id = 2, store = 1, load = 1, k = 4, INT8 format, vm = 1.
+      push({sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_INT8), 2'd0, 5'd4,
+            sxrv_pkg::C1_VMMACC, 5'b010_1_1, sxrv_pkg::OPC_CUSTOM1},
+           8'd176, 64'd0, 64'd32, vt32);
+      push(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd4, 5'd2, 5'd3),
+           8'd177, 64'd0, 64'd32, vt32);
+      push(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd5, 3'd2, 1'b0),
+           8'd178, 64'd0, 64'd32, vt32);
+      push(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd6, 5'd5, 5'd4),
+           8'd179, 64'd0, 64'd32, vt32);
+      push(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd6, 3'd2, 1'b0),
+           8'd180, 64'd0, 64'd32, vt32);
+      push(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd7, 3'd2, 1'b0),
+           8'd181, 64'd0, 64'd32, vt32);
+      push(enc_vst32(5'd7, 5'd0), 8'd182, 64'h4700, 64'd32, vt32);
+      push_end();
+      wait_idle(80000);
+      fused_cycles = cyc - t0;
+      check("T15 fused path raised no fault", fault_cnt == fc0);
+      check("T15 the DMA wait consumed completion tag 6", dma_done[6] === 1'b0);
+      peek64dma(32'h1E00, rowv);
+      check("T15 the DMA leg copied the first word", rowv === dpat(0, 0));
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 32; j++) begin
+        pk32(32'h4700 + j*4, gotv);
+        if (gotv[31:0] !== (32'hA000_0000 + 32'(3*j))) begin
+          ok = 1'b0;
+          if (j < 4) $display("  T15 word %0d got %h want %h", j, gotv[31:0],
+                              32'hA000_0000 + 32'(3*j));
+        end
+      end
+      check("T15 RC = seeded C + epilogue A + B through round trip", ok);
+      // A vmread fills the complete architectural destination (2 reads), while a vmwrite drains
+      // only the windows that contain the 8x8 half-tile (32 words = 128 bytes in the reduced
+      // geometry), so the expected byte count is two full registers plus one half-tile.
+      exp_bytes = 2 * (L4 * ELEMS * (sxrv_pkg::ELEN_BITS / 8)) + ((8 / 2) * 8 * 4);
+      check("T15 bridge counters observed the two fills and one half-tile drain",
+            (perf_bridge_bytes - bytes0) == 32'(exp_bytes));
+      check("T15 the epilogue vmwrite counted preserve-copy cycles",
+            perf_bridge_copy_cycles > copy0);
+      check("T15 bridge busy cycles were bounded by the fused window",
+            (perf_bridge_busy > busy0) && ((perf_bridge_busy - busy0) <= 32'(fused_cycles)));
+      // The drain of vmwrite chains behind the vadd that produces its source, so its readiness
+      // wait is expected to be nonzero (and is what the drain_stall counter is for); fills have
+      // no bank or readiness conflict in this sequence.
+      check("T15 fills had no VRF backpressure and drain stall stayed bounded",
+            (perf_bridge_fill_stall == fill0) &&
+            ((perf_bridge_drain_stall - drain0) <= 32'(fused_cycles)));
+      $display("  T15 fused path: %0d cycles, bridge busy=%0d bytes=%0d copy=%0d fill_stall=%0d drain_stall=%0d lsu_conflict=%0d",
+               fused_cycles, perf_bridge_busy - busy0, perf_bridge_bytes - bytes0,
+               perf_bridge_copy_cycles - copy0, perf_bridge_fill_stall - fill0,
+               perf_bridge_drain_stall - drain0, perf_bridge_lsu_conflict - conflict0);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

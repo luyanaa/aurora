@@ -496,17 +496,17 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 | `rtl/sxrv/sxrv_mx_operand.sv` | 242 | the ping-pong operand panel store: epoch, commit, release and kill |
 | `rtl/sxrv/sxrv_mx_tilemap.sv` | 542 | eight accumulators, two slots, one pending version: allocation, publication, rollback, eviction, bridge pin/flush |
 | `rtl/sxrv/sxrv_mx_block.sv` | 752 | the block: PE array, active shadow, load / k-step / gate / store / copy sequencer, tails, counters, bridge row write |
-| `rtl/sxrv/sxrv_mx_bridge.sv` | 507 | VMRB half-tile gearbox: fill/drain windows, COW row updates, zero, flush, kill/backpressure |
-| `rtl/sxrv/sxrv_mxu.sv` | 1156 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, the panel store, the completion |
+| `rtl/sxrv/sxrv_mx_bridge.sv` | 588 | VMRB half-tile gearbox: fill/drain windows, accepted-mask backpressure, COW row updates, zero, flush, kill, performance counters |
+| `rtl/sxrv/sxrv_mxu.sv` | 1177 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, the panel store, the completion, bridge observation |
 | `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
 | `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
 | `verif/tb_sxrv_mx_block.sv` | 964 | the pass, the accumulation, the tails, backpressure, residency, preserve copy, counters, 699 checks |
 | `verif/tb_sxrv_mx_operand.sv` | 378 | panel visibility, epochs, ping-pong, release and kill, 39 checks |
 | `verif/tb_sxrv_mx_tilemap.sv` | 986 | shadow lifetime, cold-store preservation, protocol precedence, 1024-operation stress, bridge pin/flush, 10 757 checks |
-| `verif/tb_sxrv_mxu.sv` | 1423 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, VMRB control, 7 948 checks |
-| `verif/tb_sxrv_vmrb.sv` | 670 | decode and the 32 x 32 bridge gearbox, COW half preservation, zero, flush, backpressure, kill, 87 checks |
+| `verif/tb_sxrv_mxu.sv` | 1441 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, VMRB control and counters, 7 952 checks |
+| `verif/tb_sxrv_vmrb.sv` | 943 | decode and the 32 x 32 bridge gearbox, COW half preservation, zero, flush, per-lane backpressure, kill, performance counters, 132 checks |
 
-`make sim-mx` runs all seven: **19 741 checks, 0 errors**. `make lint` adds the modules and a
+`make sim-mx` runs all seven: **19 790 checks, 0 errors**. `make lint` adds the modules and a
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — and is
 deliberately **outside** `make check` for the same reason `sim-fpu` is. `make drivers` sees 37
@@ -2000,7 +2000,7 @@ beats and zero when unblocked, and retire-wait equals the measured gate park (ze
 grant). `tb_sxrv_mx_block` is the bench that makes the k-cycle resident-pass claim of §16.19.2 a
 measurement rather than an assertion.
 
-**`tb_sxrv_mxu`, 7940 checks.** The instruction-level bench now drives the retire publication
+**`tb_sxrv_mxu`, 7952 checks.** The instruction-level bench now drives the retire publication
 separately from the pre-retire store grant. `D1b`, `E5`, and `D7`'s `tile = 4` state the relaxed
 residency rule; `E1`/`E2` expect shadow readback and the tile map's rollback of a killed drain;
 `E6` withholds retirement and observes a pending version: the unit reports done without waiting for
@@ -2021,7 +2021,7 @@ retire_wait=0, reload=462, evict=420, with every accumulator's final tile matchi
 resident K-blocks on one accumulator: 192 block cycles (3 per pass vs 11 one-shot; 6 per op including
 handshake), exact FEDP-active count, and zero reload/stall/retire-wait. `make sim-mx` ran six
 benches at that point - 161 + 50 + 699 + 39 + 10731 + 7940 = **19 620 checks, 0 errors**; with
-§16.20's bridge bench and additions the total is **19 741 checks, 0 errors**.
+§16.20's bridge bench and additions the total is **19 790 checks, 0 errors**.
 
 ### 16.19.6 What landed, and what remains
 
@@ -2075,12 +2075,13 @@ All three implementation steps from the plan have landed:
 `make lint`, `make drivers` (37 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
 the 32 x 32 shape), `make overlay` (all five patches apply), `make sim-shim` (64 checks, 0 errors),
 and `make soc-elab` (the patched CVA6 core, shim, backend and `tb_sxrv_soc`) pass. `make sim-mx`
-runs the matrix benches with **19 741 checks, 0 errors** (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc`
+runs the matrix benches with **19 790 checks, 0 errors** (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc`
 50, `tb_sxrv_mx_block` 699, `tb_sxrv_mx_operand` 39, `tb_sxrv_mx_tilemap` 10 757,
-`tb_sxrv_mxu` 7 948, `tb_sxrv_vmrb` 87; the last two and the tile-map addition are described in
-§16.20.2). `make check` exits 0 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 184
-checks, 0 errors after the T8 and T21 fixes, `tb_sxrv_core` is 77 checks, 0 errors, and the
-wrapper now propagates any bench failure into the make exit status.
+`tb_sxrv_mxu` 7 952, `tb_sxrv_vmrb` 132; the last two and the tile-map addition are described in
+§16.20.2–§16.20.3). `make check` exits 0 with every bench reporting `errors=0`;
+`tb_sxrv_sequencer` is 195 checks, 0 errors after the T8 and T21 fixes and the T22–T24 DMA/VIQ
+tests, `tb_sxrv_core` is 93 checks, 0 errors after T11–T15, `tb_sxrv_groupscore` is 53 checks, 0
+errors, and the wrapper now propagates any bench failure into the make exit status.
 
 ## 16.20 The Vector–Matrix Register Bridge (VMRB)
 
@@ -2156,19 +2157,109 @@ vs1/vs2 RAW dependencies while keeping `vmwrite`'s `reads_vd` dependency on its 
 
 ### 16.20.2 Verification
 
-* `verif/tb_sxrv_vmrb.sv` (87 checks) checks the decode map and predicates, then drives
+* `verif/tb_sxrv_vmrb.sv` (132 checks) checks the decode map and predicates, then drives
   `sxrv_mx_bridge` at the exact 32 x 32 geometry: half-0/half-1 `vmread` gearbox ordering, the
   8-window full-register fill, `vmwrite` partial-half COW preservation of the other half, full
   `vmzero`, `vmflush` SRAM materialization and SRAM no-op notification, fill/drain backpressure,
-  and kill abort with no completion or flush notification.
+  and kill abort with no completion or flush notification. B8b drives independent random per-lane
+  fill readiness and requires every lane/window to be accepted exactly once with no duplicate and
+  an exact destination; B8c holds one lane blocked for twenty cycles while the others accept once;
+  B8d kills after partial acceptance and proves no further fills, no duplicate and a clean retry;
+  B10 exercises all five bridge performance counters (clean transfer, fill stall, drain stall,
+  preserve copy, flush copy, zero bytes).
 * `tb_sxrv_mx_tilemap` adds T15 (pinned source is excluded from eviction victim selection) and T16
   (flush completion switches the map to clean SRAM and releases the shadow slot), for 10 757 checks.
-* `tb_sxrv_mxu` adds Z (vmzero allocation, pending kill rollback, retire publication) for 7 948
-  checks.
+* `tb_sxrv_mxu` adds Z (vmzero allocation, pending kill rollback, retire publication, and the
+  bridge busy/byte/stall counters visible at the MXU) for 7 952 checks.
 * `tb_sxrv_core` T12 exercises the full instruction path at the reduced 8 x 8 simulation geometry:
   `vmwrite` half-0 and half-1 with COW preservation, `vmread` with no AXI traffic, `vmzero` clearing
   both halves, `vmflush` moving the committed shadow to SRAM, retirement publication and the tile
-  map state.
+  map state. T13 runs a partial-`vl`, tail-agnostic `vadd` producer into `vmwrite`, T14 runs a
+  concurrent `vmread`/`vadd` writeback collision and a matrix -> RVV -> matrix round trip, and T15
+  measures the fused DMA -> GEMM-shaped pass -> RVV epilogue -> store path described below.
+* `tb_sxrv_sequencer` T22–T24 pin the DMA/VIQ closure: a completed `dma.wait` keeps its completion
+  bit across a kill until retirement, a re-issued wait consumes it, a faulting `dma.wait` with a
+  nonzero destination traps with cause/tval and acknowledges a non-writing result, and slot reuse
+  clears stale flags/vstart. With the T8/T21 fixes the bench is 195 checks, 0 errors.
+* `tb_sxrv_groupscore` adds four checks for a memory producer whose frontier reaches the top of the
+  register without a lane `done_o` pulse; the bench is 53 checks, 0 errors.
+
+### 16.20.3 Backpressure, fixed-register semantics, DMA/VIQ closeout and measurement
+
+**Fill acceptance mask.** `sxrv_mx_bridge` used to assert `fill_en_o` to all lanes for the current
+window and advance only when every lane was ready. With per-lane readiness that is not idempotent:
+a lane whose ready arrives early remains enabled while another lane stalls, and could accept the
+same window more than once. The bridge now keeps `fill_pending_q`, initialised to all lanes on
+entry to `ST_FILL` and to each new window. `fill_en_o` is exactly that pending mask, and a lane is
+removed on the cycle it accepts. `ST_FILL` advances only when every pending lane has accepted, so
+the VRF write count and readiness frontier are exact under independent or stalled lane readiness.
+The destination register is not written again for an accepted window, and a kill clears the pending
+mask with the rest of the transfer.
+
+**Fixed whole-register transfer and partial-`vl` readiness.** `vmwrite.v` is a fixed half-tile
+transfer whose geometry is independent of `vl` and the tail policy: the source must be readable for
+the selected half-tile across the lanes/windows the transfer reads, not merely for the handled
+value(s) of a partial-`vl` producer. The original VFU started only lanes with a non-empty walk
+(`walk[l] != 0`). Under `vta = 1` and `vl` below the lane count those lanes never started, so their
+readiness entries never cleared/finished; a later full half-tile drain could wait forever on a
+slice whose producer had never started. `sxrv_vfu` now starts all lanes on every supported operation
+and marks every lane active; a lane with zero walk completes in one cycle without touching the VRF.
+T13 verifies the all-lane start vector and the partial-`vl` `vadd -> vmwrite -> vmread` result. The
+transfer remains fixed-geometry at the die shape (a half-tile is the complete SEW-32 register); on
+the reduced simulation tile `vmread` zero-pads to the full register and `vmwrite` drains only the
+windows holding the half-tile words, which is why T15's byte counter differs from a die run.
+
+**DMA/VIQ closure.** Three issues found in review are fixed. (1) `sxrv_sequencer` now drives
+`fault_valid_o` from `retire_fire && retire_fault`, including operations with `wb = 1`, so a
+faulting `dma.wait` with `rd != x0` delivers its precise fault; `result_we_o` is
+`wb && !retire_fault`, so the same wait still returns a result transaction for the scoreboard but
+cannot write a scalar register. (2) `sxrv_viq` no longer pulses `dma_ack_o` when a wait merely
+completes at the head. The acknowledge is combinational on `retire_valid_o && retire_ack_i` for a
+dmawait entry, so a squash before retirement leaves the completion/fault bit set for a re-issued
+wait, and the tag is consumed only when the wait retires. (3) Push clears every per-slot result
+field (`data`, `flags`, `fault`, `tval`, `cause`, `vstart`); wait completion sets `cause` to zero on
+success and explicitly clears flags/vstart, so a reused slot (fence, vsetvl, wait) cannot inherit a
+previous tenant's status. The seed/pipeline data-side DMA fixes remain as recorded in §16.11.
+
+**Memory-producer readiness entry.** T15 exposed a readiness-live-set leak that the earlier core
+tests stopped just short of exhausting: a memory producer (load, gather or bridge fill) had a
+`fill_start_i` allocation but no lane `done_o` finish, so its slot stayed occupied after its
+physical destination was renamed away. `sxrv_groupscore` now frees an entry when an in-order write
+reaches `CW_FULL` as well as on `finish_i`. Queries see a whole register with no entry through
+`started_q`, and a per-lane fill or bridge transfer no longer consumes a live-set slot forever;
+`tb_sxrv_groupscore` pins the new rule at 53 checks.
+
+**Bridge observation counters.** `sxrv_mx_bridge` exports cumulative counters through `sxrv_mxu`,
+`sxrv_backend` and `sxrv_core`:
+
+| counter | meaning |
+| --- | --- |
+| `perf_bridge_busy_o` | cycles `busy_o` is high (active transfer plus completion pulse) |
+| `perf_bridge_fill_stall_o` | cycles in `ST_FILL` with at least one pending lane not ready |
+| `perf_bridge_drain_stall_o` | cycles in `ST_DRAIN` waiting on a window request/response |
+| `perf_bridge_copy_cycles_o` | cycles in the preserve-copy (`ST_CP_ROWS`) and flush (`ST_FL_ROWS`) row phases |
+| `perf_bridge_lsu_conflict_o` | cycles at the backend dispatch gate where a valid LSU or bridge offer is blocked by the other owner |
+| `perf_bridge_bytes_o` | bytes accepted over the VRF fill/drain ports (`FILL_BYTES` per accepted lane/window) |
+
+They are reset only by `rst_ni`; a kill does not erase what already happened. At the die shape one
+half-tile is 2 048 bytes, so a `vmread` or `vmwrite` moves 2 048 bytes. At the 8 x 8 core geometry
+the architectural register is 1 024 bytes, so `vmread` fills that whole destination while `vmwrite`
+drains only the 128-byte half-tile windows; T15's 2 176-byte measurement is two `vmread` fills
+(2 048) plus one `vmwrite` drain (128).
+
+**Fused-path benchmark skeleton (T15).** T15 measures a DMA copy and wait (tag 6), a GEMM-shaped
+resident `vmmacc` on accumulator 2, and the RVV epilogue `vmread -> vadd -> vmwrite`, followed by a
+final `vmread -> vst32` store, all back-to-back with the issue queue kept full. The accumulator was
+seeded by `vmwrite` and the epilogue result is checked element for element through the round trip.
+Measured at the reduced geometry: **141 cycles total, bridge busy 48 cycles, 2 176 bytes, 5 copy
+cycles, 0 fill stalls, 9 drain stalls, 0 LSU conflicts**. The 9 drain-stall cycles are the `vmwrite`
+drain chaining behind the `vadd` that produces its source, which is exactly the term the counter is
+there to separate. The matrix pass is still a placeholder for the GEMM arithmetic: the backend's
+operand feed is tied off, so it computes `C += 0` and the first DMA leg copies in the DMA's separate
+address space rather than feeding the matrix panel. Wiring the operand feed and placing the DMA and
+vector memories on one coherent port is the next step that turns this measured skeleton into a full
+`DMA -> GEMM -> epilogue -> store` kernel; the bridge counters are the measurement basis for
+deciding whether the row port needs widening before that.
 
 ## 16.21 Sources
 

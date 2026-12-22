@@ -131,6 +131,11 @@ module tb_sxrv_mxu;
   logic [31:0]        perf_retire_wait;
   logic [31:0]        perf_fedp_active;
   logic [31:0]        perf_operand_stall;
+  logic [31:0]        perf_bridge_busy;
+  logic [31:0]        perf_bridge_fill_stall;
+  logic [31:0]        perf_bridge_drain_stall;
+  logic [31:0]        perf_bridge_copy_cycles;
+  logic [31:0]        perf_bridge_bytes;
 
   sxrv_mxu #(
       .N  (N),
@@ -184,7 +189,12 @@ module tb_sxrv_mxu;
       .perf_reload_o  (perf_reload),
       .perf_retire_wait_o(perf_retire_wait),
       .perf_fedp_active_o(perf_fedp_active),
-      .perf_operand_stall_o(perf_operand_stall)
+      .perf_operand_stall_o(perf_operand_stall),
+      .perf_bridge_busy_o(perf_bridge_busy),
+      .perf_bridge_fill_stall_o(perf_bridge_fill_stall),
+      .perf_bridge_drain_stall_o(perf_bridge_drain_stall),
+      .perf_bridge_copy_cycles_o(perf_bridge_copy_cycles),
+      .perf_bridge_bytes_o(perf_bridge_bytes)
   );
 
   int unsigned checks;
@@ -1404,6 +1414,14 @@ module tb_sxrv_mxu;
       check_bit("Z vmzero published a resident shadow version",
                 (i_dut.i_tilemap.map_q[3].loc == MXLOC_SHADOW0) ||
                 (i_dut.i_tilemap.map_q[3].loc == MXLOC_SHADOW1), 1'b1);
+      check_int("Z bridge busy cycles are visible at the MXU",
+                longint'(perf_bridge_busy > 0), longint'(1));
+      check_int("Z vmzero moves no VRF bytes through the bridge",
+                longint'(perf_bridge_bytes), 0);
+      check_int("Z vmzero has no fill or drain stall",
+                longint'(perf_bridge_fill_stall) + longint'(perf_bridge_drain_stall), 0);
+      check_int("Z vmzero has no preserve/flush copy cycles",
+                longint'(perf_bridge_copy_cycles), 0);
       ret_auto = 1'b1;
       quiet = 1'b0;
     end

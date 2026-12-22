@@ -19,6 +19,10 @@ module sxrv_fu_stub #(
     input  logic                  valid_i,
     output logic                  ready_o,
     input  sxrv_pkg::disp_req_t   req_i,
+    // Optional sideband values placed in the completion record. The sequencer tests use these to
+    // populate result_flags/result_vstart and then prove a reused VIQ slot cannot inherit them.
+    input  logic [4:0]            flags_i = 5'd0,
+    input  logic [15:0]           vstart_i = 16'd0,
     output logic                  done_valid_o,
     output sxrv_pkg::done_t       done_o
 );
@@ -56,6 +60,8 @@ module sxrv_fu_stub #(
           done_o.data  <= data_q;
           done_o.fault <= 1'b0;
           done_o.tval  <= '0;
+          done_o.flags <= flags_i;
+          done_o.vstart<= vstart_i;
           done_o.xid   <= xid_q;
         end else begin
           countdown <= 8'(countdown - 1'b1);

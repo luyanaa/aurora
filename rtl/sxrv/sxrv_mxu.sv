@@ -260,7 +260,13 @@ module sxrv_mxu #(
     output logic [31:0]             perf_reload_o,
     output logic [31:0]             perf_retire_wait_o,
     output logic [31:0]             perf_fedp_active_o,
-    output logic [31:0]             perf_operand_stall_o
+    output logic [31:0]             perf_operand_stall_o,
+    // VMRB bridge observation counters (the same terms measured in the bridge bench).
+    output logic [31:0]             perf_bridge_busy_o,
+    output logic [31:0]             perf_bridge_fill_stall_o,
+    output logic [31:0]             perf_bridge_drain_stall_o,
+    output logic [31:0]             perf_bridge_copy_cycles_o,
+    output logic [31:0]             perf_bridge_bytes_o
 );
 
   import sxrv_pkg::*;
@@ -587,6 +593,11 @@ module sxrv_mxu #(
   logic [2:0]          br_row_wr_id;
   logic [NB-1:0]       br_row_wr_idx;
   logic [N-1:0][31:0]  br_row_wr_data;
+  logic [31:0]         br_perf_busy_cycles;
+  logic [31:0]         br_perf_fill_stall;
+  logic [31:0]         br_perf_drain_stall;
+  logic [31:0]         br_perf_copy_cycles;
+  logic [31:0]         br_perf_bytes;
 
   assign is_br_op_q     = sxrv_pkg::sxrv_is_bridge(op_q);
   assign is_br_cow_op_q = (op_q == OP_VMWRITE) || (op_q == OP_VMZERO);
@@ -912,9 +923,19 @@ module sxrv_mxu #(
       .done_valid_o      (br_done_valid),
       .done_idx_o        (br_done_idx),
       .done_xid_o        (br_done_xid),
-      .done_op_o         (br_done_op)
+      .done_op_o         (br_done_op),
+      .perf_busy_cycles_o(br_perf_busy_cycles),
+      .perf_fill_stall_o (br_perf_fill_stall),
+      .perf_drain_stall_o(br_perf_drain_stall),
+      .perf_copy_cycles_o(br_perf_copy_cycles),
+      .perf_bytes_o      (br_perf_bytes)
   );
 
+  assign perf_bridge_busy_o        = br_perf_busy_cycles;
+  assign perf_bridge_fill_stall_o  = br_perf_fill_stall;
+  assign perf_bridge_drain_stall_o = br_perf_drain_stall;
+  assign perf_bridge_copy_cycles_o = br_perf_copy_cycles;
+  assign perf_bridge_bytes_o       = br_perf_bytes;
   assign perf_fedp_active_o   = mx_fedp_active;
   assign perf_operand_stall_o = mx_operand_stall;
   assign perf_retire_wait_o   = mx_retire_wait;

@@ -443,6 +443,28 @@ module tb_sxrv_groupscore;
     q(4'd6, 0, rdy);
     chk("and the new lifetime's first element is ready", rdy);
 
+    // ------------------------------------------------- memory producer frontier top frees
+    // A memory producer (load, gather, bridge fill) has no lane done pulse. Its entry is freed
+    // when its in-order frontier reaches the top of the register, because the register is then
+    // whole and an entry would be a leaked live-set slot once the physical destination is renamed
+    // away. Dispatch a memory fill first so the entry exists through the fill_start path.
+    kill();
+    @(negedge clk);
+    fill_start    = 1'b1;
+    fill_start_pr = 4'd5;
+    @(negedge clk);
+    fill_start = 1'b0;
+    #0.1;
+    chk("a memory producer dispatch allocates a live entry", live_of(4'd5) == 1);
+    q(4'd5, 0, rdy);
+    chk("... with an empty frontier", !rdy);
+    for (int unsigned e = 0; e < ELEMS; e++) w0(4'd5, e);
+    #0.1;
+    chk("the final in-order write makes the register whole with no live entry",
+        live_of(4'd5) == 0);
+    q(4'd5, ELEMS-1, rdy);
+    chk("... and the top element answers ready without an entry", rdy);
+
     // ---------------------------------------------------------------- four queries
     // The lane reads three operands and the drain reads a fourth; all four must answer in one cycle
     // and independently, because a store's drain and a compute's operands can be alive together.

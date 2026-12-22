@@ -517,9 +517,14 @@ module sxrv_sequencer #(
   assign result_id_o    = retire_entry.id;
   assign result_data_o  = retire_data;
   assign result_rd_o    = retire_entry.rd;
-  assign result_we_o    = retire_entry.wb;
+  // A faulting operation never writes a scalar register, even when its encoding has an rd
+  // (dma.wait with rd != x0). It still returns a result transaction so the core can release
+  // the scoreboard entry, with we = 0, and the precise fault leaves on the fault channel.
+  assign result_we_o    = retire_entry.wb && !retire_fault;
 
-  assign fault_valid_o  = retire_valid && retire_fault && !retire_entry.wb;
+  // The fault pulse belongs to the retirement edge, for writing and non-writing operations
+  // alike. Gating it on !wb lost the trap for a faulting dma.wait with a destination register.
+  assign fault_valid_o  = retire_fire && retire_fault;
   assign fault_id_o     = retire_entry.id;
   // An immediate fault has no unit to report a tval, so the instruction word is the tval - the same
   // value a unit fault carries, which is what makes the two indistinguishable to software.

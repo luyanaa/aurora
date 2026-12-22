@@ -104,7 +104,16 @@ module sxrv_mx_bridge #(
     output logic                        done_valid_o,
     output logic [sxrv_pkg::IDX_W-1:0]  done_idx_o,
     output logic [sxrv_pkg::XID_W-1:0]  done_xid_o,
-    output sxrv_mx_pkg::mx_br_op_e      done_op_o
+    output sxrv_mx_pkg::mx_br_op_e      done_op_o,
+    // ------------------------------------------------------------------ performance counters
+    // Cumulative observation counters for the bridge, reset only by `rst_ni` (a kill does not
+    // erase what already happened). They break the bridge's cost into active cycles, the two VRF
+    // backpressure terms, row-copy cycles and the bytes actually moved over the fill/drain ports.
+    output logic [31:0]                 perf_busy_cycles_o,
+    output logic [31:0]                 perf_fill_stall_o,
+    output logic [31:0]                 perf_drain_stall_o,
+    output logic [31:0]                 perf_copy_cycles_o,
+    output logic [31:0]                 perf_bytes_o
 );
 
   import sxrv_mx_pkg::*;
@@ -155,6 +164,21 @@ module sxrv_mx_bridge #(
   logic [ROW_W-1:0]          pend_idx_q;
   logic                      dr_phase_q;
   logic                      done_valid_q;
+  // Per-lane fill acceptance for the current window. `fill_en_o[l]` stays high only until
+  // lane l accepts; a lane whose ready arrives early is removed from the pending mask so it
+  // never takes the same window twice while another lane is still backpressured. This keeps
+  // the readiness frontier and the register-file write count exact under independent lane
+  // backpressure.
+  logic [LANES-1:0]          fill_pending_q;
+
+  // ------------------------------------------------------------------ performance counters
+  logic [31:0]               perf_busy_cycles_q;
+  logic [31:0]               perf_fill_stall_q;
+  logic [31:0]               perf_drain_stall_q;
+  logic [31:0]               perf_copy_cycles_q;
+  logic [31:0]               perf_bytes_q;
+  logic [31:0]               fill_bytes_c;
+  logic [31:0]               drain_bytes_c;
 
   // ------------------------------------------------------------------ row-read controls
   logic [CNT_W-1:0]          row_limit;
@@ -268,10 +292,10 @@ module sxrv_mx_bridge #(
         row_wr_idx_o  = row_q;
         row_wr_data_o = '0;
       end
-      // VRF fill: all lanes are offered one window per beat; the beat advances only when
-      // every lane's fill port accepts it.
+      // VRF fill: each pending lane is offered the current window until it accepts. A lane
+      // that has already accepted this window is masked off while the remaining lanes wait.
       if (state_q == ST_FILL) begin
-        fill_en_o    = {LANES{1'b1}};
+        fill_en_o    = fill_pending_q;
         fill_reg_o   = vreg_q;
         fill_elem_o  = ELEM_W'(int'(win_q) * sxrv_pkg::VRF_FILL_GRANS);
         for (int unsigned l = 0; l < LANES; l++) begin
@@ -296,6 +320,56 @@ module sxrv_mx_bridge #(
       end
     end
   end
+
+  // ------------------------------------------------------------------ performance counters
+  // One accepted fill/drain window moves FILL_BYTES per lane. On a fill a lane is offered the
+  // window only while it is pending, so an early lane is counted exactly once. On a drain a
+  // response is captured only after the whole active mask has returned; each active lane's
+  // window is then one transfer.
+  always_comb begin
+    fill_bytes_c  = '0;
+    drain_bytes_c = '0;
+    if (!flush_i) begin
+      if (state_q == ST_FILL) begin
+        for (int unsigned l = 0; l < LANES; l++)
+          if (fill_en_o[l] && fill_ready_i[l])
+            fill_bytes_c = fill_bytes_c + 32'(FILL_BYTES);
+      end
+      if ((state_q == ST_DRAIN) && dr_phase_q && drain_resp_ok) begin
+        for (int unsigned l = 0; l < LANES; l++)
+          if (drain_active[l])
+            drain_bytes_c = drain_bytes_c + 32'(FILL_BYTES);
+      end
+    end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      perf_busy_cycles_q  <= '0;
+      perf_fill_stall_q   <= '0;
+      perf_drain_stall_q  <= '0;
+      perf_copy_cycles_q  <= '0;
+      perf_bytes_q        <= '0;
+    end else if (!flush_i) begin
+      if (busy_o)
+        perf_busy_cycles_q <= perf_busy_cycles_q + 32'd1;
+      if ((state_q == ST_FILL) && ((fill_pending_q & ~fill_ready_i) != '0))
+        perf_fill_stall_q <= perf_fill_stall_q + 32'd1;
+      if ((state_q == ST_DRAIN) && drain_any &&
+          ((!dr_phase_q && !drain_req_ok) || (dr_phase_q && !drain_resp_ok)))
+        perf_drain_stall_q <= perf_drain_stall_q + 32'd1;
+      if ((state_q == ST_CP_ROWS) || (state_q == ST_FL_ROWS))
+        perf_copy_cycles_q <= perf_copy_cycles_q + 32'd1;
+      if ((fill_bytes_c != 32'd0) || (drain_bytes_c != 32'd0))
+        perf_bytes_q <= perf_bytes_q + fill_bytes_c + drain_bytes_c;
+    end
+  end
+
+  assign perf_busy_cycles_o  = perf_busy_cycles_q;
+  assign perf_fill_stall_o   = perf_fill_stall_q;
+  assign perf_drain_stall_o  = perf_drain_stall_q;
+  assign perf_copy_cycles_o  = perf_copy_cycles_q;
+  assign perf_bytes_o        = perf_bytes_q;
 
   // ------------------------------------------------------------------ ready / observation
   assign cmd_ready_o        = (state_q == ST_IDLE) && !done_valid_q && !flush_i;
@@ -327,12 +401,14 @@ module sxrv_mx_bridge #(
       pend_idx_q   <= '0;
       dr_phase_q   <= 1'b0;
       done_valid_q <= 1'b0;
+      fill_pending_q <= '0;
       for (int unsigned i = 0; i < HALF_WORDS; i++) stage_q[i] <= 32'd0;
     end else if (flush_i) begin
       state_q      <= ST_IDLE;
       done_valid_q <= 1'b0;
       pend_q       <= 1'b0;
       dr_phase_q   <= 1'b0;
+      fill_pending_q <= '0;
     end else begin
       done_valid_q <= 1'b0;
       if (cmd_valid_i && cmd_ready_o) begin
@@ -351,6 +427,7 @@ module sxrv_mx_bridge #(
         pend_q       <= 1'b0;
         pend_idx_q   <= '0;
         dr_phase_q   <= 1'b0;
+        fill_pending_q <= '0;
         case (cmd_op_i)
           MXBR_READ:  state_q <= ST_RD_ROWS;
           MXBR_WRITE: state_q <= ST_DRAIN;
@@ -381,14 +458,18 @@ module sxrv_mx_bridge #(
               state_q  <= ST_FILL;
               win_q    <= '0;
               pend_q   <= 1'b0;
+              fill_pending_q <= {LANES{1'b1}};
             end
           end
           ST_FILL: begin
-            if (&fill_ready_i) begin
+            if ((fill_pending_q & ~fill_ready_i) == '0) begin
               if (int'(win_q) == int'(NWIN) - 1)
                 state_q <= ST_FINISH;
               else
                 win_q <= win_q + WIN_W'(1);
+              fill_pending_q <= {LANES{1'b1}};
+            end else begin
+              fill_pending_q <= fill_pending_q & ~fill_ready_i;
             end
           end
           ST_DRAIN: begin

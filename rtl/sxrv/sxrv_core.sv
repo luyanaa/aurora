@@ -169,7 +169,13 @@ module sxrv_core #(
     output logic [31:0]                 perf_dual_o,
     output logic [31:0]                 perf_elem_o,
     output logic [31:0]                 perf_compute_o,
-    output logic [31:0]                 perf_stall_o
+    output logic [31:0]                 perf_stall_o,
+    output logic [31:0]                 perf_bridge_busy_o,
+    output logic [31:0]                 perf_bridge_fill_stall_o,
+    output logic [31:0]                 perf_bridge_drain_stall_o,
+    output logic [31:0]                 perf_bridge_copy_cycles_o,
+    output logic [31:0]                 perf_bridge_lsu_conflict_o,
+    output logic [31:0]                 perf_bridge_bytes_o
 );
 
   logic        viq_full;
@@ -384,7 +390,13 @@ module sxrv_core #(
       .frm_i             (frm_i),
       .perf_elem_o       (perf_elem_o),
       .perf_compute_o    (perf_compute_o),
-      .perf_stall_o      (perf_stall_o)
+      .perf_stall_o      (perf_stall_o),
+      .perf_bridge_busy_o(perf_bridge_busy_o),
+      .perf_bridge_fill_stall_o(perf_bridge_fill_stall_o),
+      .perf_bridge_drain_stall_o(perf_bridge_drain_stall_o),
+      .perf_bridge_copy_cycles_o(perf_bridge_copy_cycles_o),
+      .perf_bridge_lsu_conflict_o(perf_bridge_lsu_conflict_o),
+      .perf_bridge_bytes_o(perf_bridge_bytes_o)
   );
 
   assign viq_full_o         = viq_full;

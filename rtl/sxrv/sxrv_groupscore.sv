@@ -358,16 +358,23 @@ module sxrv_groupscore #(
         // A dispatch to a register that still has an entry restarts that entry's walk rather than
         // allocating a second one: one entry per register is an invariant of the table.
         reset_this = (clear_vld && start_hit[s]) || (fill_start_i && fill_hit[s]);
-        free_this  = finish_i && writes_vreg_i && fin_hit[s];
-
+        // The walk can finish in two ways. A compute producer has a lane done pulse that names
+        // its destination, which is `finish_i`. A memory producer (a load, gather or the bridge's
+        // `vmread`) has no lane done pulse, but its frontier reaches the top of the register when
+        // its last element is written: the register is whole with no entry, the same
+        // representation `finish_i` produces, and holding the entry would leak a live-set slot
+        // on every load whose physical destination is later renamed away. Free the entry in that
+        // cycle as well.
         this_pr = alloc_a_this ? alloc_a_pr : (alloc_b_this ? alloc_b_pr : slot_tag_q[s]);
         base    = (alloc_this || reset_this) ? '0 : slot_cnt_q[s];
         nxt     = step(base, wr0_valid_i, PW'(wr0_pr_i), wr0_elem_i, this_pr);
         for (int unsigned g = 0; g < FILL_GRANS; g++)
           nxt = step(nxt, wr1_valid_i[g], PW'(wr1_pr_i), EW'(int'(wr1_elem_i) + g), this_pr);
+        free_this  = (finish_i && writes_vreg_i && fin_hit[s]) ||
+                     (slot_vld_q[s] && !alloc_this && !reset_this && (nxt == CW_FULL));
 
         if (alloc_this || reset_this) begin
-          slot_vld_q[s] <= 1'b1;
+          slot_vld_q[s] <= (nxt != CW_FULL);
           slot_tag_q[s] <= this_pr;
           slot_cnt_q[s] <= nxt;
         end else if (free_this) begin

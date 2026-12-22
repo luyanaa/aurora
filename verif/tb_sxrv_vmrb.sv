@@ -97,6 +97,11 @@ module tb_sxrv_vmrb;
   logic [IDX_W-1:0]   done_idx;
   logic [XID_W-1:0]   done_xid;
   mx_br_op_e          done_op;
+  logic [31:0]        perf_busy_cycles;
+  logic [31:0]        perf_fill_stall;
+  logic [31:0]        perf_drain_stall;
+  logic [31:0]        perf_copy_cycles;
+  logic [31:0]        perf_bytes;
 
   sxrv_mx_bridge #(
       .RM   (RM),
@@ -147,7 +152,12 @@ module tb_sxrv_vmrb;
       .done_valid_o      (done_valid),
       .done_idx_o        (done_idx),
       .done_xid_o        (done_xid),
-      .done_op_o         (done_op)
+      .done_op_o         (done_op),
+      .perf_busy_cycles_o(perf_busy_cycles),
+      .perf_fill_stall_o (perf_fill_stall),
+      .perf_drain_stall_o(perf_drain_stall),
+      .perf_copy_cycles_o(perf_copy_cycles),
+      .perf_bytes_o      (perf_bytes)
   );
 
   // ------------------------------------------------------------------ storage model
@@ -160,12 +170,25 @@ module tb_sxrv_vmrb;
   int unsigned row_rd_count;
   int unsigned row_wr_count;
   int unsigned fill_beats;
+  int unsigned fill_accept_total;
+  int unsigned fill_accept_lane [LANES];
+  int unsigned fill_hits [LANES][NWIN];
+  int unsigned fill_partial_events;
+  logic [LANES-1:0] fill_dup_seen_q;
   int unsigned drain_reqs;
   int unsigned done_count;
   int unsigned flush_done_count;
   logic [2:0]  last_flush_id;
   logic        sram_writes_seen, shadow_writes_seen;
   logic        flush_seen_after_done;
+  logic        fill_mon_reset;
+
+  function automatic int unsigned popcount(input logic [LANES-1:0] x);
+    int unsigned c;
+    c = 0;
+    for (int unsigned l = 0; l < LANES; l++) if (x[l]) c++;
+    return c;
+  endfunction
 
   // One-cycle registered row read, matching the block's tile read path.
   always_ff @(posedge clk or negedge rst_n) begin
@@ -237,18 +260,43 @@ module tb_sxrv_vmrb;
 
   // Monitors
   always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      row_rd_count   <= 0;
-      row_wr_count   <= 0;
+    if (!rst_n || fill_mon_reset) begin
+      if (!rst_n) begin
+        row_rd_count   <= 0;
+        row_wr_count   <= 0;
+        drain_reqs     <= 0;
+        done_count     <= 0;
+        flush_done_count <= 0;
+        last_flush_id  <= '0;
+      end
       fill_beats     <= 0;
-      drain_reqs     <= 0;
-      done_count     <= 0;
-      flush_done_count <= 0;
-      last_flush_id  <= '0;
+      fill_accept_total <= 0;
+      fill_partial_events <= 0;
+      fill_dup_seen_q <= '0;
+      for (int unsigned l = 0; l < LANES; l++) begin
+        fill_accept_lane[l] <= 0;
+        for (int unsigned w = 0; w < NWIN; w++) fill_hits[l][w] <= 0;
+      end
     end else begin
       if (row_rd_en) row_rd_count <= row_rd_count + 1;
       if (row_wr_en) row_wr_count <= row_wr_count + 1;
-      if (|fill_en && &fill_ready) fill_beats <= fill_beats + 1;
+      if (|(fill_en & fill_ready)) begin
+        fill_beats <= fill_beats + 1;
+        fill_accept_total <= fill_accept_total + popcount(fill_en & fill_ready);
+      end
+      if (|(fill_en & fill_ready) && |(fill_en & ~fill_ready))
+        fill_partial_events <= fill_partial_events + 1;
+      for (int unsigned l = 0; l < LANES; l++) begin
+        if (fill_en[l] && fill_ready[l]) begin
+          automatic int unsigned win;
+          win = int'(fill_elem / VRF_FILL_GRANS);
+          if (win < NWIN) begin
+            if (fill_hits[l][win] != 0) fill_dup_seen_q[l] <= 1'b1;
+            fill_hits[l][win] <= fill_hits[l][win] + 1;
+          end
+          fill_accept_lane[l] <= fill_accept_lane[l] + 1;
+        end
+      end
       if (|drain_en) drain_reqs <= drain_reqs + 1;
       if (done_valid) done_count <= done_count + 1;
       if (flush_done_valid) begin
@@ -266,8 +314,18 @@ module tb_sxrv_vmrb;
     return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, f3, vreg, 7'h2B};
   endfunction
 
+  task automatic clear_fill_mon;
+    begin
+      @(negedge clk);
+      fill_mon_reset = 1'b1;
+      @(negedge clk);
+      fill_mon_reset = 1'b0;
+    end
+  endtask
+
   task automatic reset_dut;
     begin
+      fill_mon_reset = 1'b0;
       cmd_valid = 1'b0;
       cmd_op = MXBR_READ;
       cmd_acc = '0;
@@ -627,6 +685,148 @@ module tb_sxrv_vmrb;
       check("B8 drain waits for window readiness before requesting", drain_reqs > 0);
     end
 
+    // ---------------------------------------------------------------- B8b per-lane ready
+    // Independent per-lane readiness is the case the shared all-lanes-ready test cannot see:
+    // a lane that accepts the correct window must not be written again while another lane is
+    // still stalled. Every lane/window is expected to accept exactly once.
+    begin
+      int unsigned cyc, total0, part0, rng;
+      logic [31:0] exp;
+      bit ok;
+      for (int unsigned r = 0; r < RM; r++)
+        for (int unsigned c = 0; c < RN; c++)
+          src_mem[r][c] = 32'hE100_0000 + (r * RN + c);
+      for (int unsigned i = 0; i < HALF_WORDS; i++) vec_dst[i] = 32'hDEAD_BEEF;
+      clear_fill_mon;
+      total0 = fill_accept_total;
+      part0  = fill_partial_events;
+      rng = 32'h1357_9BDF;
+      @(negedge clk);
+      fill_ready = '0;
+      fork
+        begin
+          send_cmd(MXBR_READ, 3'd1, 1'b0, 6'd2, 1'b1, 2'd0, 4'd8, 16'h0408, cyc);
+        end
+        begin
+          while (!busy) @(negedge clk);
+          while (!done_valid) begin
+            @(negedge clk);
+            rng = rng * 32'd1664525 + 32'd1013904223;
+            fill_ready = rng[LANES-1:0];
+          end
+          fill_ready = {LANES{1'b1}};
+        end
+      join
+      check("B8b random per-lane ready accepted every lane/window once",
+            ((fill_accept_total - total0) == LANES * NWIN) && (fill_dup_seen_q == '0));
+      check("B8b random ready exercised partial-window acceptance",
+            fill_partial_events > part0);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < HALF_WORDS; i++) begin
+        exp = 32'hE100_0000 + i;
+        if (vec_dst[i] !== exp) ok = 1'b0;
+      end
+      check("B8b random per-lane ready left the destination exact", ok);
+      @(negedge clk);
+      fill_ready = {LANES{1'b1}};
+    end
+
+    // ---------------------------------------------------------------- B8c one lane blocked
+    begin
+      int unsigned cyc, total0, b0, b1, b2, b3;
+      logic [31:0] exp;
+      bit ok;
+      for (int unsigned r = 0; r < RM; r++)
+        for (int unsigned c = 0; c < RN; c++)
+          src_mem[r][c] = 32'hE200_0000 + (r * RN + c);
+      for (int unsigned i = 0; i < HALF_WORDS; i++) vec_dst[i] = 32'hDEAD_BEEF;
+      clear_fill_mon;
+      total0 = fill_accept_total;
+      b0 = fill_accept_lane[0]; b1 = fill_accept_lane[1];
+      b2 = fill_accept_lane[2]; b3 = fill_accept_lane[3];
+      @(negedge clk);
+      fill_ready = 4'b1011;   // lane 2 blocked for twenty cycles
+      fork
+        begin
+          send_cmd(MXBR_READ, 3'd1, 1'b0, 6'd2, 1'b1, 2'd0, 4'd8, 16'h0408, cyc);
+        end
+        begin
+          while (fill_en == '0) @(negedge clk);
+          repeat (20) @(negedge clk);
+          check("B8c ready lanes accepted once and blocked lane none",
+                ((fill_accept_lane[0] - b0) == 1) &&
+                ((fill_accept_lane[1] - b1) == 1) &&
+                ((fill_accept_lane[2] - b2) == 0) &&
+                ((fill_accept_lane[3] - b3) == 1) &&
+                (fill_dup_seen_q == '0));
+          fill_ready = {LANES{1'b1}};
+        end
+      join
+      check("B8c every lane eventually accepted all windows exactly once",
+            ((fill_accept_lane[0] - b0) == NWIN) &&
+            ((fill_accept_lane[1] - b1) == NWIN) &&
+            ((fill_accept_lane[2] - b2) == NWIN) &&
+            ((fill_accept_lane[3] - b3) == NWIN) &&
+            ((fill_accept_total - total0) == LANES * NWIN) &&
+            (fill_dup_seen_q == '0));
+      ok = 1'b1;
+      for (int unsigned i = 0; i < HALF_WORDS; i++) begin
+        exp = 32'hE200_0000 + i;
+        if (vec_dst[i] !== exp) ok = 1'b0;
+      end
+      check("B8c delayed lane did not corrupt the fill", ok);
+    end
+
+    // ---------------------------------------------------------------- B8d kill after partial accept
+    begin
+      int unsigned cyc, total0, done0, guard;
+      logic [31:0] exp;
+      bit ok;
+      for (int unsigned r = 0; r < RM; r++)
+        for (int unsigned c = 0; c < RN; c++)
+          src_mem[r][c] = 32'hE300_0000 + (r * RN + c);
+      for (int unsigned i = 0; i < HALF_WORDS; i++) vec_dst[i] = 32'hDEAD_BEEF;
+      clear_fill_mon;
+      done0 = done_count;
+      @(negedge clk);
+      fill_ready = 4'b1011;
+      cmd_valid = 1'b1;
+      cmd_op = MXBR_READ;
+      cmd_acc = 3'd2;
+      cmd_half = 1'b0;
+      cmd_vreg = 6'd3;
+      cmd_src_shadow = 1'b1;
+      cmd_dst_slot = 2'd0;
+      cmd_idx = 4'd13;
+      cmd_xid = 16'h060D;
+      guard = 0;
+      while (!cmd_ready && (guard < 100)) begin @(negedge clk); guard++; end
+      @(negedge clk);
+      cmd_valid = 1'b0;
+      guard = 0;
+      while ((fill_en == '0) && (guard < 100)) begin @(negedge clk); guard++; end
+      repeat (3) @(negedge clk);
+      check("B8d partial acceptance happened before the kill", fill_accept_total > 0);
+      total0 = fill_accept_total;
+      flush = 1'b1;
+      @(negedge clk);
+      flush = 1'b0;
+      repeat (6) @(negedge clk);
+      check("B8d kill leaves the bridge idle", !busy);
+      check("B8d kill emits no completion", done_count == done0);
+      check("B8d kill stops further fills", fill_accept_total == total0);
+      check("B8d kill left no duplicate acceptance", fill_dup_seen_q == '0);
+      @(negedge clk);
+      fill_ready = {LANES{1'b1}};
+      send_cmd(MXBR_READ, 3'd2, 1'b0, 6'd3, 1'b1, 2'd0, 4'd14, 16'h060E, cyc);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < HALF_WORDS; i++) begin
+        exp = 32'hE300_0000 + i;
+        if (vec_dst[i] !== exp) ok = 1'b0;
+      end
+      check("B8d bridge works after a partially-accepted kill", ok);
+    end
+
     // ---------------------------------------------------------------- B9 kill aborts
     begin
       int unsigned cyc;
@@ -660,6 +860,79 @@ module tb_sxrv_vmrb;
       // And the bridge is usable again after the kill.
       send_cmd(MXBR_READ, 3'd6, 1'b0, 6'd4, 1'b1, 2'd0, 4'd11, 16'h050B, cyc);
       check("B9 a new command runs after the kill", done_count > done0);
+    end
+
+    // ---------------------------------------------------------------- B10 performance counters
+    // The counters are the terms a bridge throughput budget is made of. A clean vmread moves
+    // the exact half-tile over the fill port with no stalls or row copies; per-lane fill
+    // backpressure and drain-ready backpressure show up only in their own counters; the
+    // preserve copy and flush row-write are copy cycles, and vmzero moves no VRF bytes.
+    begin
+      int unsigned cyc;
+      int unsigned busy0, fill0, drain0, copy0, bytes0;
+      // Clean vmread: 4 lanes x 8 windows x 64 bytes = 2048 bytes = HALF_WORDS * 4.
+      busy0 = perf_busy_cycles; fill0 = perf_fill_stall; bytes0 = perf_bytes;
+      drain0 = perf_drain_stall; copy0 = perf_copy_cycles;
+      send_cmd(MXBR_READ, 3'd1, 1'b0, 6'd2, 1'b1, 2'd0, 4'd15, 16'h070F, cyc);
+      check("B10 clean vmread counts busy cycles", perf_busy_cycles > busy0);
+      check("B10 clean vmread moves exactly the half-tile bytes",
+            (perf_bytes - bytes0) == 32'(HALF_WORDS * 4));
+      check("B10 clean vmread has no fill/drain stall or copy cycles",
+            (perf_fill_stall == fill0) && (perf_drain_stall == drain0) &&
+            (perf_copy_cycles == copy0));
+
+      // A lane held off for twenty cycles adds exactly its wait to fill_stall and no extra bytes.
+      @(negedge clk);
+      fill_ready = 4'b1011;
+      fill0 = perf_fill_stall; bytes0 = perf_bytes;
+      fork
+        begin
+          send_cmd(MXBR_READ, 3'd1, 1'b0, 6'd2, 1'b1, 2'd0, 4'd16, 16'h0710, cyc);
+        end
+        begin
+          while (fill_en == '0) @(negedge clk);
+          repeat (20) @(negedge clk);
+          fill_ready = {LANES{1'b1}};
+        end
+      join
+      check("B10 per-lane fill backpressure counts fill stall cycles",
+            (perf_fill_stall - fill0) >= 32'd20);
+      check("B10 per-lane fill backpressure still moves the half-tile once",
+            (perf_bytes - bytes0) == 32'(HALF_WORDS * 4));
+
+      // Drain readiness held off: no request is issued, and the wait is counted as drain stall.
+      @(negedge clk);
+      drain_ready = '0;
+      drain_win_ready = '0;
+      drain0 = perf_drain_stall; bytes0 = perf_bytes; copy0 = perf_copy_cycles;
+      fork
+        begin
+          send_cmd(MXBR_WRITE, 3'd1, 1'b0, 6'd3, 1'b1, 2'd1, 4'd17, 16'h0711, cyc);
+        end
+        begin
+          repeat (6) @(negedge clk);
+          drain_ready = {LANES{1'b1}};
+          drain_win_ready = {LANES{1'b1}};
+        end
+      join
+      check("B10 drain backpressure counts drain stall cycles",
+            (perf_drain_stall - drain0) >= 32'd3);
+      check("B10 vmwrite drains the half-tile and counts the preserve copy",
+            ((perf_bytes - bytes0) == 32'(HALF_WORDS * 4)) && (perf_copy_cycles > copy0));
+
+      // vmflush shadow -> SRAM copies rows (copy cycles) but moves no VRF bytes.
+      bytes0 = perf_bytes; copy0 = perf_copy_cycles; busy0 = perf_busy_cycles;
+      send_cmd(MXBR_FLUSH, 3'd5, 1'b0, 6'd0, 1'b1, 2'd0, 4'd18, 16'h0712, cyc);
+      check("B10 vmflush counts copy cycles and no VRF bytes",
+            (perf_copy_cycles > copy0) && (perf_bytes == bytes0) &&
+            (perf_busy_cycles > busy0));
+
+      // vmzero writes rows only: busy, but neither copy cycles nor VRF bytes.
+      bytes0 = perf_bytes; copy0 = perf_copy_cycles; busy0 = perf_busy_cycles;
+      send_cmd(MXBR_ZERO, 3'd4, 1'b0, 6'd0, 1'b0, 2'd1, 4'd19, 16'h0713, cyc);
+      check("B10 vmzero counts busy cycles and moves no VRF bytes or copies",
+            (perf_busy_cycles > busy0) && (perf_bytes == bytes0) &&
+            (perf_copy_cycles == copy0));
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

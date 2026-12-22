@@ -162,7 +162,16 @@ module sxrv_backend #(
     // ------------------------------------------------------------- counters
     output logic [31:0]                 perf_elem_o,
     output logic [31:0]                 perf_compute_o,
-    output logic [31:0]                 perf_stall_o
+    output logic [31:0]                 perf_stall_o,
+    // VMRB bridge observation counters. `perf_bridge_lsu_conflict_o` is counted at the dispatch
+    // gate where a memory-unit offer and a bridge offer exclude each other: a cycle where either
+    // side is valid and blocked by the other owner.
+    output logic [31:0]                 perf_bridge_busy_o,
+    output logic [31:0]                 perf_bridge_fill_stall_o,
+    output logic [31:0]                 perf_bridge_drain_stall_o,
+    output logic [31:0]                 perf_bridge_copy_cycles_o,
+    output logic [31:0]                 perf_bridge_lsu_conflict_o,
+    output logic [31:0]                 perf_bridge_bytes_o
 );
 
   // Every fill and drain path in this file carries elements, and the lanes, both load/store
@@ -762,6 +771,11 @@ module sxrv_backend #(
   logic [31:0]                  mxu_retire_wait_sink;
   logic [31:0]                  mxu_fedp_sink;
   logic [31:0]                  mxu_stall_sink;
+  logic [31:0]                  mxu_bridge_busy_perf;
+  logic [31:0]                  mxu_bridge_fill_stall_perf;
+  logic [31:0]                  mxu_bridge_drain_stall_perf;
+  logic [31:0]                  mxu_bridge_copy_cycles_perf;
+  logic [31:0]                  mxu_bridge_bytes_perf;
   /* verilator lint_on UNUSEDSIGNAL */
 
   for (genvar f = 0; f < NUM_FU; f++) begin : gen_reserved
@@ -831,7 +845,12 @@ module sxrv_backend #(
           .perf_reload_o  (mxu_reload_sink),
           .perf_retire_wait_o(mxu_retire_wait_sink),
           .perf_fedp_active_o(mxu_fedp_sink),
-          .perf_operand_stall_o(mxu_stall_sink)
+          .perf_operand_stall_o(mxu_stall_sink),
+          .perf_bridge_busy_o(mxu_bridge_busy_perf),
+          .perf_bridge_fill_stall_o(mxu_bridge_fill_stall_perf),
+          .perf_bridge_drain_stall_o(mxu_bridge_drain_stall_perf),
+          .perf_bridge_copy_cycles_o(mxu_bridge_copy_cycles_perf),
+          .perf_bridge_bytes_o(mxu_bridge_bytes_perf)
       );
     end else if (f == int'(sxrv_pkg::FU_DMA)) begin : gen_dma
       // The copy engine and its port. `dma.2d` is a *launch*: the instruction completes when the
@@ -989,6 +1008,45 @@ module sxrv_backend #(
   assign perf_elem_o    = vfu_elems;
   assign perf_compute_o = vfu_compute;
   assign perf_stall_o   = vfu_stall;
+
+  // ---------------------------------------------------------------------------
+  // VMRB bridge / LSU conflict counter
+  // ---------------------------------------------------------------------------
+  // The dispatch gate is the one point where the two owners meet: an HBLSU/HOLSU offer is held
+  // while a bridge operation owns the fill/drain ports, and a bridge offer is held while either
+  // memory unit is busy. Counting a cycle with such a valid offer in either direction gives the
+  // number a widened row port or a second fill/drain port would try to reduce.
+  logic        bridge_lsu_conflict_c;
+  logic [31:0] bridge_lsu_conflict_q;
+
+  always_comb begin
+    bridge_lsu_conflict_c = 1'b0;
+    for (int unsigned p = 0; p < DISP_PORTS; p++) begin
+      if (disp_valid_i[p]) begin
+        if (((disp_req_i[p].fu == sxrv_pkg::FU_HBLSU) ||
+             (disp_req_i[p].fu == sxrv_pkg::FU_HOLSU)) && mxu_bridge_busy)
+          bridge_lsu_conflict_c = 1'b1;
+        if ((disp_req_i[p].fu == sxrv_pkg::FU_MXU) &&
+            sxrv_pkg::sxrv_is_bridge(disp_req_i[p].op) &&
+            (hblsu_busy || holsu_busy))
+          bridge_lsu_conflict_c = 1'b1;
+      end
+    end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)
+      bridge_lsu_conflict_q <= '0;
+    else if (!kill_i && bridge_lsu_conflict_c)
+      bridge_lsu_conflict_q <= bridge_lsu_conflict_q + 32'd1;
+  end
+
+  assign perf_bridge_busy_o         = mxu_bridge_busy_perf;
+  assign perf_bridge_fill_stall_o   = mxu_bridge_fill_stall_perf;
+  assign perf_bridge_drain_stall_o  = mxu_bridge_drain_stall_perf;
+  assign perf_bridge_copy_cycles_o  = mxu_bridge_copy_cycles_perf;
+  assign perf_bridge_bytes_o        = mxu_bridge_bytes_perf;
+  assign perf_bridge_lsu_conflict_o = bridge_lsu_conflict_q;
 
   // VLEN is a property of the instance, not a package constant: N_LANES x ELEMS x EBITS is what
   // this backend actually holds, and the sequencer's VLMAX is taken from the same product. The

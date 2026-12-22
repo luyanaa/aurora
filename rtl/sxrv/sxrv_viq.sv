@@ -500,20 +500,18 @@ module sxrv_viq #(
         // a slot which previously held a completed instruction must write its own zero status rather
         // than retire whatever stale value was left there.
         result_data[head]  <= '0;
+        result_flags[head] <= '0;
+        result_vstart[head] <= '0;
         result_fault[head] <= dma_fault_i[ent[head].dma_tag];
         // 2 = illegal instruction (the descriptor was refused, so nothing was accessed), 7 = store
         // or AMO access fault (the bus refused a beat of a copy that had already written some of
-        // its destination). A wait that succeeded reports status zero in its result register.
-        result_cause[head] <= dma_kind_i[ent[head].dma_tag] ? 4'd7 : 4'd2;
+        // its destination). A wait that succeeded reports status zero in its result register and
+        // no cause.
+        result_cause[head] <= dma_fault_i[ent[head].dma_tag]
+                              ? (dma_kind_i[ent[head].dma_tag] ? 4'd7 : 4'd2) : 4'd0;
         // The tag is the only identifying information a wait has: it holds no address of its own.
         result_tval[head]  <= 64'(ent[head].dma_tag);
       end
-      // The acknowledge is the wait consuming its completion, so it is one pulse and it happens on
-      // the cycle the entry becomes complete - retire needs one more cycle and a flush may cancel it.
-      dma_ack_o <= '0;
-      if (ent[head].valid && ent[head].is_dmawait && !completed[head] &&
-          (dma_done_i[ent[head].dma_tag] || dma_fault_i[ent[head].dma_tag]))
-        dma_ack_o[ent[head].dma_tag] <= 1'b1;
       if (ent[head].valid && ent[head].fault_imm && !completed[head]) completed[head] <= 1'b1;
 
       // Accept
@@ -521,6 +519,15 @@ module sxrv_viq #(
         ent[push_idx]       <= push_entry_i;
         ent[push_idx].xid   <= xid_ctr;
         ent[push_idx].vl_key<= sxrv_pkg::sxrv_vl_key(push_entry_i.vl);
+        // The per-slot result registers outlive the entry; clear every one of them when the
+        // slot is reused so an instruction that never overwrites a field (fence, vsetvl, a
+        // dtype wait with no flags/vstart) cannot inherit a previous occupant's values.
+        result_data[push_idx]   <= '0;
+        result_flags[push_idx]  <= '0;
+        result_fault[push_idx]  <= 1'b0;
+        result_tval[push_idx]   <= '0;
+        result_cause[push_idx]  <= 4'd0;
+        result_vstart[push_idx] <= '0;
         xid_ctr             <= xid_ctr + 1'b1;
         dispatched[push_idx]<= 1'b0;
         completed[push_idx] <= 1'b0;
@@ -537,6 +544,22 @@ module sxrv_viq #(
         default: count <= count;
       endcase
     end
+  end
+
+  // ---------------------------------------------------------------------------
+  // DMA completion acknowledge
+  // ---------------------------------------------------------------------------
+  // The acknowledge is the wait consuming its completion, and it is emitted only on the
+  // retirement edge - not when the wait merely completes at the head. A squash between
+  // completion and retirement must leave the DMA completion/fault bit set so a re-issued
+  // wait can see it, and a tag cannot be reused before the retiring wait has consumed it.
+  // The pulse is not gated by the entry's fault: a faulting wait consumes its fault bit at
+  // retirement too, while the fault itself travels separately through the result/fault path.
+  always_comb begin
+    dma_ack_o = '0;
+    if (!flush_i && retire_valid_o && retire_ack_i && ent[head].valid &&
+        ent[head].is_dmawait)
+      dma_ack_o[ent[head].dma_tag] = 1'b1;
   end
 
   // ---------------------------------------------------------------------------

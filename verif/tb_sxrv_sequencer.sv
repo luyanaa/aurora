@@ -58,12 +58,18 @@ module tb_sxrv_sequencer;
   logic [ID_W-1:0]  fault_id;
   logic [63:0]      fault_tval;
   logic [3:0]       fault_cause;
+  logic [15:0]      fault_vstart;
 
   logic [DISP_PORTS-1:0] disp_valid, disp_ready, disp_fire;
   disp_req_t        disp_req [DISP_PORTS];
   logic [NUM_FU-1:0] done_valid;
   done_t            done [NUM_FU];
   logic [DMA_TAGS-1:0] dma_done;
+  logic [DMA_TAGS-1:0] dma_fault, dma_kind, dma_ack;
+  logic [4:0]         fflags;
+  logic               fflags_clear;
+  logic [4:0]         stub_flags;
+  logic [15:0]        stub_vstart;
 
   logic busy, empty, full, barrier;
   logic [4:0] count;
@@ -108,6 +114,9 @@ module tb_sxrv_sequencer;
       .fault_id_o        (fault_id),
       .fault_tval_o      (fault_tval),
       .fault_cause_o     (fault_cause),
+      .fault_vstart_o    (fault_vstart),
+      .fflags_o          (fflags),
+      .fflags_clear_i    (fflags_clear),
       .disp_valid_o      (disp_valid),
       .disp_ready_i      (disp_ready),
       .disp_req_o        (disp_req),
@@ -115,10 +124,10 @@ module tb_sxrv_sequencer;
       .done_valid_i      (done_valid),
       .done_i            (done),
       .dma_done_i        (dma_done),
-      // No copy engine behind this bench: the completion bitmap is driven by the test itself.
-      .dma_fault_i       ('0),
-      .dma_kind_i        ('0),
-      .dma_ack_o         (),
+      // No copy engine behind this bench: the completion bitmaps are driven by the test itself.
+      .dma_fault_i       (dma_fault),
+      .dma_kind_i        (dma_kind),
+      .dma_ack_o         (dma_ack),
       .st_commit_valid_o (st_commit_valid),
       .st_commit_idx_o   (st_commit_idx),
       .st_commit_xid_o   (st_commit_xid),
@@ -178,6 +187,8 @@ module tb_sxrv_sequencer;
           .valid_i      (fu_valid[f]),
           .ready_o      (fu_ready[f]),
           .req_i        (fu_req[f]),
+          .flags_i      (stub_flags),
+          .vstart_i     (stub_vstart),
           .done_valid_o (done_valid[f]),
           .done_o       (done[f])
       );
@@ -204,18 +215,35 @@ module tb_sxrv_sequencer;
   logic [7:0] fault_id_seen;
   logic [63:0] fault_tval_seen;
   logic [3:0]  fault_cause_seen;
+  logic [15:0] fault_vstart_seen;
+  int unsigned fault_events;
+  int unsigned dma_ack_events;
+  logic [2:0]  last_dma_ack;
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       saw_fault     <= 1'b0;
       fault_id_seen <= '0;
       fault_tval_seen <= '0;
       fault_cause_seen <= 4'd0;
+      fault_vstart_seen <= '0;
+      fault_events  <= 0;
+      dma_ack_events <= 0;
+      last_dma_ack  <= '0;
       flush_cycles  <= 0;
-    end else if (fault_valid) begin
-      saw_fault     <= 1'b1;
-      fault_id_seen <= 8'(fault_id);
-      fault_tval_seen <= fault_tval;
-      fault_cause_seen <= fault_cause;
+    end else begin
+      if (fault_valid) begin
+        saw_fault     <= 1'b1;
+        fault_id_seen <= 8'(fault_id);
+        fault_tval_seen <= fault_tval;
+        fault_cause_seen <= fault_cause;
+        fault_vstart_seen <= fault_vstart;
+        fault_events  <= fault_events + 1;
+      end
+      if (|dma_ack) begin
+        dma_ack_events <= dma_ack_events + 1;
+        for (int unsigned t = 0; t < DMA_TAGS; t++)
+          if (dma_ack[t]) last_dma_ack <= 3'(t);
+      end
     end
     if (rst_n && seq_flush) flush_cycles <= flush_cycles + 1;
   end
@@ -684,6 +712,11 @@ module tb_sxrv_sequencer;
     kill_valid = 1'b0; kill_id = '0; flush = 1'b0;
     result_ready = 1'b1;
     dma_done = '0;
+    dma_fault = '0;
+    dma_kind = '0;
+    fflags_clear = 1'b0;
+    stub_flags = 5'd0;
+    stub_vstart = 16'd0;
     fu_hold = '0;
 
     for (int unsigned i = 0; i < 8; i++) begin
@@ -1317,6 +1350,126 @@ module tb_sxrv_sequencer;
     issue_valid = 1'b0;
     wait_cycles(60);
     check("T19 the accepted request still returns its register", empty && (free_pr == leak_base));
+
+    // ------------------------------------------ T22 DMA completion ack retires with the wait
+    // The DMA bit must survive a wait that completed but has not retired: a younger kill can
+    // drop the wait, and the completion must remain available for a re-issued wait. The
+    // acknowledge is emitted only on the retirement edge, not when the VIQ marks the wait complete.
+    begin
+      int unsigned ack_base;
+      flush = 1'b1;
+      wait_cycles(1);
+      flush = 1'b0;
+      wait_cycles(1);
+      result_ready = 1'b0;
+      dma_done = '0;
+      dma_fault = '0;
+      dma_kind = '0;
+      ack_base = dma_ack_events;
+      issue(enc_dmawait(3'd1, 5'd5), 8'd300);
+      wait_cycles(4);
+      dma_done[1] = 1'b1;
+      wait_cycles(12);
+      check("T22 a completed wait holds its completion bit until retirement",
+            (!empty) && (dma_ack_events == ack_base) && (dma_done[1] === 1'b1));
+      // A kill before retirement drops the wait but must not consume the tag's completion.
+      flush = 1'b1;
+      wait_cycles(1);
+      flush = 1'b0;
+      wait_cycles(1);
+      check("T22 a killed wait does not acknowledge the DMA tag",
+            empty && (dma_ack_events == ack_base) && (dma_done[1] === 1'b1));
+      // A re-issued wait sees the surviving completion and acknowledges only when it retires.
+      result_ready = 1'b1;
+      issue(enc_dmawait(3'd1, 5'd5), 8'd301);
+      wait_cycles(12);
+      check("T22 a re-issued wait retires and consumes the completion",
+            empty && (dma_ack_events == ack_base + 1) && (last_dma_ack == 3'd1));
+      dma_done = '0;
+    end
+
+    // ------------------------------------------- T23 faulting dma.wait with rd != x0
+    // A faulting wait with a destination must still surface a precise fault, must drive a
+    // result transaction with we = 0 (it cannot write x5), and must carry its tag and cause 7.
+    begin
+      int unsigned f0, a0;
+      f0 = fault_events;
+      a0 = dma_ack_events;
+      dma_done = '0;
+      dma_fault = '0;
+      dma_kind = '0;
+      dma_fault[2] = 1'b1;
+      dma_kind[2]  = 1'b1;
+      result_ready = 1'b1;
+      issue(enc_dmawait(3'd2, 5'd5), 8'd303);
+      wait_cycles(20);
+      check("T23 a faulting wait with rd != x0 surfaces a precise fault",
+            (fault_events == f0 + 1) && saw_fault &&
+            (fault_id_seen == 8'd303) && (fault_cause_seen == 4'd7) &&
+            (fault_tval_seen[2:0] == 3'd2));
+      check("T23 the faulting wait reports zero vstart and does not write rd",
+            (fault_vstart_seen == 16'd0) && (last_rd == 5'd5) && (last_we === 1'b0));
+      check("T23 the faulting wait retires and consumes its completion",
+            empty && (dma_ack_events == a0 + 1) && (last_dma_ack == 3'd2));
+      dma_fault = '0;
+      dma_kind = '0;
+    end
+
+    // -------------------------------------- T24 VIQ slot reuse clears stale flags and vstart
+    // Populate one slot with a completion carrying non-zero flags and vstart, wrap the queue back
+    // onto that slot, and retire entries that do not write those fields (a fence and a faulting
+    // dma.wait). A reused slot must not leak either field into the new instruction.
+    begin
+      int unsigned f0;
+      flush = 1'b1;
+      wait_cycles(1);
+      flush = 1'b0;
+      wait_cycles(1);
+      fflags_clear = 1'b1;
+      wait_cycles(1);
+      fflags_clear = 1'b0;
+      wait_cycles(1);
+      check("T24 flags cleared before the reuse test", fflags == 5'd0);
+      stub_flags  = 5'b00100;
+      stub_vstart = 16'h1234;
+      issue(INSTR_VALU[0], 8'd310);
+      wait_cycles(30);
+      check("T24 the producer deposited a flag into slot 0",
+            (fflags & 5'b00100) != 5'd0);
+      fflags_clear = 1'b1;
+      wait_cycles(1);
+      fflags_clear = 1'b0;
+      wait_cycles(1);
+      check("T24 flags cleared after the producer", fflags == 5'd0);
+      // Fifteen completions advance the head from slot 1 through slot 15 back to slot 0.
+      for (int unsigned n = 0; n < 15; n++)
+        issue(INSTR_VALU[n % 8], 8'(311 + n));
+      wait_empty(1000);
+      fflags_clear = 1'b1;
+      wait_cycles(1);
+      fflags_clear = 1'b0;
+      wait_cycles(1);
+      stub_flags  = 5'd0;
+      stub_vstart = 16'h0000;
+      // Slot 0 still has the first producer's result fields. A fence pushed into slot 0 must not
+      // inherit its stale flags.
+      issue(enc_fence(), 8'd330);
+      wait_cycles(20);
+      check("T24 a fence reusing slot 0 inherits no stale flags",
+            empty && (fflags == 5'd0));
+      // Slot 1 carries stale vstart=0x1234 from one of the dummy completions. The faulting wait
+      // pushed into slot 1 must report vstart = 0.
+      f0 = fault_events;
+      dma_fault[3] = 1'b1;
+      dma_kind[3]  = 1'b0;
+      issue(enc_dmawait(3'd3, 5'd5), 8'd331);
+      wait_cycles(20);
+      check("T24 a dma.wait reusing slot 1 reports zero vstart",
+            (fault_events == f0 + 1) && (fault_id_seen == 8'd331) &&
+            (fault_vstart_seen == 16'd0) && (last_we === 1'b0));
+      dma_fault = '0;
+      dma_kind = '0;
+    end
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (cycles=%0d)", checks, errors, cycle);
