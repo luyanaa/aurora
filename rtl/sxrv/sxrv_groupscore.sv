@@ -117,6 +117,12 @@ module sxrv_groupscore #(
     // element of every chained consumer of a load.
     input  logic                        fill_start_i,
     input  logic [PR_BITS-1:0]          fill_start_pr_i,
+    // A memory producer has no lane completion pulse: its unit reports completion here with the
+    // destination register it owns. The entry is freed and marked whole even when the frontier
+    // never reached the top (a masked/tail-merging/partial load), which is the case free-on-full
+    // cannot cover.
+    input  logic                        fill_finish_i,
+    input  logic [PR_BITS-1:0]          fill_finish_pr_i,
     input  logic                        finish_i,
     input  logic                        writes_vreg_i,
     input  logic [PR_BITS-1:0]          pr_dst_i,
@@ -371,6 +377,7 @@ module sxrv_groupscore #(
         for (int unsigned g = 0; g < FILL_GRANS; g++)
           nxt = step(nxt, wr1_valid_i[g], PW'(wr1_pr_i), EW'(int'(wr1_elem_i) + g), this_pr);
         free_this  = (finish_i && writes_vreg_i && fin_hit[s]) ||
+                     (fill_finish_i && (slot_tag_q[s] == PW'(fill_finish_pr_i))) ||
                      (slot_vld_q[s] && !alloc_this && !reset_this && (nxt == CW_FULL));
 
         if (alloc_this || reset_this) begin
@@ -385,17 +392,18 @@ module sxrv_groupscore #(
       end
 
       for (int unsigned p = 0; p < PHYS; p++) begin
-        logic first_write, clears, finishes;
+        logic first_write, clears, finishes, finishes_mem;
         first_write = (wr0_valid_i && (PW'(wr0_pr_i) == PW'(p)) && (wr0_elem_i == '0)) ||
                       (wr1_valid_i[0] && (PW'(wr1_pr_i) == PW'(p)) && (wr1_elem_i == '0));
         clears      = (clear_vld && (PW'(pr_dst_i) == PW'(p))) ||
                       (fill_start_i && (PW'(fill_start_pr_i) == PW'(p)));
         finishes    = finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p));
+        finishes_mem = fill_finish_i && (PW'(fill_finish_pr_i) == PW'(p));
         // A write that arrives with its own dispatch wins over the clear: it proves the lifetime has
         // begun, which is the only thing this bit is asked.
         if (first_write)   started_q[p] <= 1'b1;
         else if (clears)   started_q[p] <= 1'b0;
-        else if (finishes) started_q[p] <= 1'b1;
+        else if (finishes || finishes_mem) started_q[p] <= 1'b1;
       end
     end
   end

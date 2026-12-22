@@ -120,9 +120,6 @@ module tb_sxrv_core;
   logic [AXI_W-1:0]  dma_rdata, dma_wdata;
   logic [AXI_W/8-1:0] dma_wstrb;
   logic [sxrv_pkg::DMA_TAGS-1:0] dma_done, dma_fault;
-  logic        dma_ram_we;
-  logic [31:0] dma_ram_addr;
-  logic [7:0]  dma_ram_wdata, dma_ram_rdata;
   logic [2:0]        frm = 3'b000;    // rounding mode side band, as the overlay will drive it
   logic [4:0]        fflags;          // sticky FP flags out of the sequencer
   logic              fflags_clear;    // software's fflags write, pulsed by T4c
@@ -239,93 +236,89 @@ module tb_sxrv_core;
       .perf_bridge_bytes_o(perf_bridge_bytes)
   );
 
-  // The DMA's memory: the same model as the vector master's, at base zero, because the engine's
-  // address space here is a bare 32-bit one and a descriptor at 0x8000_0100 would only make the
-  // test harder to read.
-  sxrv_axi_ram #(
-      .DATA_W   (AXI_W),
-      .ID_W     (AXI_ID),
-      .LATENCY  (4),
-      .MEM_BYTES(65536),
-      .BASE_ADDR(32'h0)
-  ) i_ram_dma (
-      .clk_i     (clk),
-      .rst_ni    (rst_n),
-      .arid_i    (dma_arid),
-      .araddr_i  (dma_araddr),
-      .arlen_i   (dma_arlen),
-      .arsize_i  (dma_arsize),
-      .arburst_i (dma_arburst),
-      .arvalid_i (dma_arvalid),
-      .arready_o (dma_arready),
-      .rid_o     (dma_rid),
-      .rdata_o   (dma_rdata),
-      .rresp_o   (dma_rresp),
-      .rlast_o   (dma_rlast),
-      .rvalid_o  (dma_rvalid),
-      .rready_i  (dma_rready),
-      .awid_i    (dma_awid),
-      .awaddr_i  (dma_awaddr),
-      .awlen_i   (dma_awlen),
-      .awsize_i  (dma_awsize),
-      .awburst_i (dma_awburst),
-      .awvalid_i (dma_awvalid),
-      .awready_o (dma_awready),
-      .wdata_i   (dma_wdata),
-      .wstrb_i   (dma_wstrb),
-      .wlast_i   (dma_wlast),
-      .wvalid_i  (dma_wvalid),
-      .wready_o  (dma_wready),
-      .bid_o     (dma_bid),
-      .bresp_o   (dma_bresp),
-      .bvalid_o  (dma_bvalid),
-      .bready_i  (dma_bready),
-      .tb_we_i   (dma_ram_we),
-      .tb_addr_i (dma_ram_addr),
-      .tb_data_i (dma_ram_wdata),
-      .tb_rdata_o(dma_ram_rdata)
-  );
-
-  sxrv_axi_ram #(
-      .DATA_W  (AXI_W),
-      .ID_W    (AXI_ID),
-      .LATENCY (4)
+  // One backing memory shared by the vector LSU (port 0) and the DMA (port 1). Stage 1 of the
+  // operand-streaming work: a DMA write is visible to a vector load and a vector store is visible
+  // to the DMA without a cache-coherence layer, while the two masters may run concurrently. The
+  // back door (`ram_*`) is the 64-bit preload/inspection port.
+  sxrv_soc_mem #(
+      .P0_DATA_W(AXI_W),
+      .P0_ID_W  (AXI_ID),
+      .P1_DATA_W(AXI_W),
+      .P1_ID_W  (AXI_ID),
+      .ADDR_W   (32),
+      .BASE     (64'h0),
+      .WORDS    (32768),
+      .P0_RD_SLOTS(4),
+      .P1_RD_SLOTS(4)
   ) i_ram (
       .clk_i     (clk),
       .rst_ni    (rst_n),
-      .arid_i    (arid),
-      .araddr_i  (araddr),
-      .arlen_i   (arlen),
-      .arsize_i  (arsize),
-      .arburst_i (arburst),
-      .arvalid_i (arvalid),
-      .arready_o (arready),
-      .rid_o     (rid),
-      .rdata_o   (rdata),
-      .rresp_o   (rresp),
-      .rlast_o   (rlast),
-      .rvalid_o  (rvalid),
-      .rready_i  (rready),
-      .awid_i    (awid),
-      .awaddr_i  (awaddr),
-      .awlen_i   (awlen),
-      .awsize_i  (awsize),
-      .awburst_i (awburst),
-      .awvalid_i (awvalid),
-      .awready_o (awready),
-      .wdata_i   (wdata),
-      .wstrb_i   (wstrb),
-      .wlast_i   (wlast),
-      .wvalid_i  (wvalid),
-      .wready_o  (wready),
-      .bid_o     (bid),
-      .bresp_o   (bresp),
-      .bvalid_o  (bvalid),
-      .bready_i  (bready),
-      .tb_we_i   (ram_we),
-      .tb_addr_i (ram_addr),
-      .tb_data_i (ram_wdata),
-      .tb_rdata_o(ram_rdata)
+      .lat_i     (16'd4),
+      .osd_i     (5'd4),
+      .bslots_i  (4'd4),
+      .p0_ar_id  (arid),
+      .p0_ar_addr(64'(araddr)),
+      .p0_ar_len (arlen),
+      .p0_ar_size(arsize),
+      .p0_ar_burst(arburst),
+      .p0_ar_valid(arvalid),
+      .p0_ar_ready(arready),
+      .p0_r_id   (rid),
+      .p0_r_data (rdata),
+      .p0_r_resp (rresp),
+      .p0_r_last (rlast),
+      .p0_r_valid(rvalid),
+      .p0_r_ready (rready),
+      .p0_aw_id  (awid),
+      .p0_aw_addr(64'(awaddr)),
+      .p0_aw_len (awlen),
+      .p0_aw_size(awsize),
+      .p0_aw_burst(awburst),
+      .p0_aw_valid(awvalid),
+      .p0_aw_ready(awready),
+      .p0_w_data (wdata),
+      .p0_w_strb (wstrb),
+      .p0_w_last (wlast),
+      .p0_w_valid(wvalid),
+      .p0_w_ready(wready),
+      .p0_b_id   (bid),
+      .p0_b_resp (bresp),
+      .p0_b_valid(bvalid),
+      .p0_b_ready(bready),
+      .p1_ar_id  (dma_arid),
+      .p1_ar_addr(64'(dma_araddr)),
+      .p1_ar_len (dma_arlen),
+      .p1_ar_size(dma_arsize),
+      .p1_ar_burst(dma_arburst),
+      .p1_ar_valid(dma_arvalid),
+      .p1_ar_ready(dma_arready),
+      .p1_r_id   (dma_rid),
+      .p1_r_data (dma_rdata),
+      .p1_r_resp (dma_rresp),
+      .p1_r_last (dma_rlast),
+      .p1_r_valid(dma_rvalid),
+      .p1_r_ready (dma_rready),
+      .p1_aw_id  (dma_awid),
+      .p1_aw_addr(64'(dma_awaddr)),
+      .p1_aw_len (dma_awlen),
+      .p1_aw_size(dma_awsize),
+      .p1_aw_burst(dma_awburst),
+      .p1_aw_valid(dma_awvalid),
+      .p1_aw_ready(dma_awready),
+      .p1_w_data (dma_wdata),
+      .p1_w_strb (dma_wstrb),
+      .p1_w_last (dma_wlast),
+      .p1_w_valid(dma_wvalid),
+      .p1_w_ready(dma_wready),
+      .p1_b_id   (dma_bid),
+      .p1_b_resp (dma_bresp),
+      .p1_b_valid(dma_bvalid),
+      .p1_b_ready(dma_bready),
+      .pre_we_i  (ram_we),
+      .pre_addr_i(ram_addr),
+      .pre_data_i(ram_wdata),
+      .peek_addr_i(ram_addr),
+      .peek_data_o(ram_rdata)
   );
 
   // The 8-lane proof uses its own core and its own memory so the two never interact.
@@ -502,6 +495,12 @@ module tb_sxrv_core;
             sxrv_pkg::WIDTH_64, vd, sxrv_pkg::OPC_LOAD_FP};
   endfunction
 
+  // Masked unit-stride load: vm = 0 selects v0 as the predicate.
+  function automatic logic [31:0] enc_vld_mask(input logic [4:0] vd, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b0, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_64, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
   // vse64.v vs3, (rs1). The data register is vs3, bits [11:7]; bits [24:20] are the store
   // sub-opcode (sumop = 00000) and hold no register at all. The argument keeps its old name
   // and meaning at the call sites; the unit takes the renamed value from pr_acc, which is
@@ -556,6 +555,13 @@ module tb_sxrv_core;
             sxrv_pkg::C1_VMMACC, 5'd3, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
+  // A vmmacc pass on an explicit accumulator with load/store residency bits.
+  function automatic logic [31:0] enc_mmacc_tile(input logic [4:0] k, input logic [2:0] acc,
+                                                 input logic store, input logic load);
+    return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_INT8), 2'd0, k,
+            sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
   // VMRB bridge instruction: custom-1, funct3 selects the operation, vreg in [11:7],
   // accumulator id in [17:15], half-tile select in bit 12, reserved bits 0.
   function automatic logic [31:0] enc_bridge(input logic [2:0] f3, input logic [4:0] vreg,
@@ -578,35 +584,30 @@ module tb_sxrv_core;
   // testbench can actually drive or sample.
   logic        ram_we, ram8_we;
   logic [31:0] ram_addr, ram8_addr;
-  logic [7:0]  ram_wdata, ram8_wdata;
-  logic [7:0]  ram_rdata, ram8_rdata;
+  logic [63:0] ram_wdata;
+  logic [7:0]  ram8_wdata;
+  logic [63:0] ram_rdata;
+  logic [7:0]  ram8_rdata;
 
-  // The DMA's memory through its own byte port. Same shape as `poke64`, different store.
-  task automatic poke8dma(input int unsigned addr, input logic [7:0] data);
-    @(negedge clk);
-    dma_ram_we    = 1'b1;
-    dma_ram_addr  = addr;
-    dma_ram_wdata = data;
-  endtask
-
-  task automatic poke_end_dma();
-    @(negedge clk);
-    dma_ram_we = 1'b0;
-    @(negedge clk);
-  endtask
-
+  // The DMA and the vector LSU share one backing store now, so the DMA helpers target the same
+  // preload/inspection port as the vector helpers.
   task automatic poke64dma(input int unsigned addr, input logic [63:0] data);
-    for (int unsigned b = 0; b < 8; b++)
-      poke8dma(addr + b, data[b*8 +: 8]);
-    poke_end_dma();
+    begin
+      @(negedge clk);
+      ram_we    = 1'b1;
+      ram_addr  = addr & 32'hFFFF_FFF8;
+      ram_wdata = data;
+      @(negedge clk);
+      ram_we = 1'b0;
+    end
   endtask
 
   task automatic peek64dma(input int unsigned addr, output logic [63:0] data);
-    for (int unsigned b = 0; b < 8; b++) begin
+    begin
       @(negedge clk);
-      dma_ram_addr = addr + b;
+      ram_addr = addr & 32'hFFFF_FFF8;
       @(negedge clk);
-      data[b*8 +: 8] = dma_ram_rdata;
+      data = ram_rdata;
     end
   endtask
 
@@ -647,34 +648,33 @@ module tb_sxrv_core;
   endfunction
 
   task automatic poke64(input int unsigned addr, input logic [63:0] data);
-    for (int unsigned b = 0; b < 8; b++) begin
+    begin
       @(negedge clk);
       ram_we    = 1'b1;
-      ram_addr  = addr + b;
-      ram_wdata = data[b*8 +: 8];
+      ram_addr  = addr & 32'hFFFF_FFF8;
+      ram_wdata = data;
+      @(negedge clk);
+      ram_we = 1'b0;
     end
-    @(negedge clk);
-    ram_we = 1'b0;
   endtask
 
   task automatic peek64(input int unsigned addr, output logic [63:0] data);
-    for (int unsigned b = 0; b < 8; b++) begin
+    begin
       @(negedge clk);
-      ram_addr = addr + b;
+      ram_addr = addr & 32'hFFFF_FFF8;
       @(negedge clk);
-      data[b*8 +: 8] = ram_rdata;
+      data = ram_rdata;
     end
   endtask
 
-  // Four bytes, for a 32-bit element. peek64 would read the neighbour element as well, which is
-  // exactly what an odd-length SEW-32 test has to be able to tell apart.
+  // Four bytes, for a 32-bit element. The shared memory exposes one 64-bit word; select the
+  // half the 4-byte address names, which is exactly what an odd-length SEW-32 test needs.
   task automatic pk32(input int unsigned addr, output logic [63:0] data);
-    data = '0;
-    for (int unsigned b = 0; b < 4; b++) begin
+    begin
       @(negedge clk);
-      ram_addr = addr + b;
+      ram_addr = addr & 32'hFFFF_FFF8;
       @(negedge clk);
-      data[b*8 +: 8] = ram_rdata;
+      data = {32'd0, (addr & 32'd4) ? ram_rdata[63:32] : ram_rdata[31:0]};
     end
   endtask
 
@@ -892,6 +892,16 @@ module tb_sxrv_core;
       last_r_rd <= r_rd;
     end
   end
+  // Cycles where a DMA copy and an MXU pass are simultaneously busy: the double-buffer overlap
+  // measurement for T19.
+  int unsigned dma_mxu_overlap_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) dma_mxu_overlap_q <= 0;
+    else if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy &&
+             dut.i_backend.mxu_busy_sink)
+      dma_mxu_overlap_q <= dma_mxu_overlap_q + 1;
+  end
+
   // The VFU's per-lane start vector at its most recent accepted operation. A partial-vl
   // tail-agnostic operation must still start every lane so each lane's readiness table clears
   // and completes the destination lifetime; the VMRB bridge's full-register drain depends on it.
@@ -919,6 +929,9 @@ module tb_sxrv_core;
   // Programs
   // ---------------------------------------------------------------------------------
   logic [63:0] got, want;
+  int signed mx_a_mat [8][4];
+  int signed mx_b_mat [4][8];
+  int signed mx_c_mat [8][8];
 
   // ---------------------------------------------------------------- T10 SEW 32 end to end
   //
@@ -938,10 +951,12 @@ module tb_sxrv_core;
     begin
       vt32 = 64'h0000_0000_0000_0010;          // vsew = 32, vlmul = 1
       bad  = 0;
-      for (int unsigned i = 0; i < 8; i++) begin
-        poke64(a_addr + i * 4, 64'h0000_0000_0000_0100 + i);
-        poke64(b_addr + i * 4, 64'h0000_0000_0000_0200 + i);
-        poke64(c_addr + i * 4, 64'hDEAD_BEEF_DEAD_BEEF);
+      for (int unsigned j = 0; j < 5; j++) begin
+        if (j < 4) begin
+          poke64(a_addr + j * 8, {32'(32'h100 + 2*j + 1), 32'(32'h100 + 2*j)});
+          poke64(b_addr + j * 8, {32'(32'h200 + 2*j + 1), 32'(32'h200 + 2*j)});
+        end
+        poke64(c_addr + j * 8, 64'hDEAD_BEEF_DEAD_BEEF);
       end
       issue(enc_vld32(5'd1, 5'd0), 8'd60, 64'(a_addr), vl, vt32);
       issue(enc_vld32(5'd2, 5'd0), 8'd61, 64'(b_addr), vl, vt32);
@@ -1953,6 +1968,314 @@ module tb_sxrv_core;
                fused_cycles, perf_bridge_busy - busy0, perf_bridge_bytes - bytes0,
                perf_bridge_copy_cycles - copy0, perf_bridge_fill_stall - fill0,
                perf_bridge_drain_stall - drain0, perf_bridge_lsu_conflict - conflict0);
+    end
+
+    // -------------------------------------- T16 Unified DMA/vector backing memory
+    // Stage 1 of the streaming frontend: the DMA and the vector LSU now share one backing store.
+    // A DMA write is read by a vector load; a vector store is read by a DMA copy; a DMA-wait
+    // ordered transfer is visible; and a DMA copy and vector load issued back-to-back overlap on
+    // the two AXI ports while both complete with the right data.
+    begin
+      logic [63:0] pat [4];
+      logic [63:0] gotv;
+      int unsigned fc0;
+      bit ok;
+      fc0 = fault_cnt;
+      for (int unsigned j = 0; j < 4; j++) begin
+        pat[j] = 64'hCAFE_0000_0000_0000 + 64'(j);
+        poke64(32'h11000 + j*8, pat[j]);
+      end
+      // DMA -> memory -> vector load -> vector store.
+      make_desc_dma(32'h11100, 64'h11000, 64'h11200, 32'd32, 32'd32,
+                    16'd1, 16'd32, 3'd0, 3'd4);
+      issue(enc_dma2d(5'd0), 8'd200, 64'h11100, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd4, 5'd0), 8'd201, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      issue(enc_vld(5'd1, 5'd0), 8'd202, 64'h11200, 64'd4, 64'h0);
+      issue(enc_vst(5'd1, 5'd0), 8'd203, 64'h11400, 64'd4, 64'h0);
+      wait_idle(4000);
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 4; j++) begin
+        peek64(32'h11400 + j*8, gotv);
+        if (gotv !== pat[j]) ok = 1'b0;
+      end
+      check("T16 DMA write is visible to a vector load", ok);
+
+      // Vector store -> memory -> DMA read -> DMA write -> inspection.
+      issue(enc_vst(5'd1, 5'd0), 8'd204, 64'h11500, 64'd4, 64'h0);
+      wait_idle(4000);
+      make_desc_dma(32'h11140, 64'h11500, 64'h11600, 32'd32, 32'd32,
+                    16'd1, 16'd32, 3'd0, 3'd5);
+      issue(enc_dma2d(5'd0), 8'd205, 64'h11140, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd5, 5'd0), 8'd206, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 4; j++) begin
+        peek64(32'h11600 + j*8, gotv);
+        if (gotv !== pat[j]) ok = 1'b0;
+      end
+      check("T16 vector store is visible to a DMA read", ok);
+
+      // Concurrent DMA copy and vector load on the two masters.
+      for (int unsigned j = 0; j < 4; j++)
+        poke64(32'h11700 + j*8, 64'hBEEF_0000_0000_0000 + 64'(j));
+      make_desc_dma(32'h11180, 64'h11700, 64'h11800, 32'd32, 32'd32,
+                    16'd1, 16'd32, 3'd0, 3'd6);
+      issue(enc_dma2d(5'd0), 8'd207, 64'h11180, 64'd0, 64'h0);
+      issue(enc_vld(5'd2, 5'd0), 8'd208, 64'h11200, 64'd4, 64'h0);
+      issue(enc_vst(5'd2, 5'd0), 8'd209, 64'h11900, 64'd4, 64'h0);
+      wait_idle(4000);
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 4; j++) begin
+        peek64(32'h11800 + j*8, gotv);
+        if (gotv !== (64'hBEEF_0000_0000_0000 + 64'(j))) ok = 1'b0;
+        peek64(32'h11900 + j*8, gotv);
+        if (gotv !== pat[j]) ok = 1'b0;
+      end
+      check("T16 DMA and vector accesses complete concurrently on shared memory", ok);
+      check("T16 unified-memory program raised no fault", fault_cnt == fc0);
+    end
+
+    // ------------------------------- T17 Real DMA -> A/B panels -> GEMM -> epilogue -> store
+    // Stage 2/3 acceptance at the reduced 8 x 8 geometry. Two DMA descriptors pack four K-steps
+    // of an INT8 A panel (K-major, one word per row with the byte in lane 0) into the A panel
+    // window and a B panel into the B window. The frontend assembles rows and commits the
+    // panels; vmmacc computes C = A.B (k = 4 words, one live byte per word); vmread reads both
+    // halves, an RVV SEW-32 vadd applies a constant epilogue, and vst32 writes the result to
+    // the shared memory. Every result word is checked against an independent integer matmul.
+    begin
+      logic [63:0] vt32, gotv;
+      int unsigned fc0;
+      int unsigned commits0, aborts0;
+      bit ok;
+      vt32 = 64'h0000_0000_0000_0010;
+      fc0 = fault_cnt;
+      commits0 = dut.i_backend.mx_feed_commits;
+      aborts0  = dut.i_backend.mx_feed_aborts;
+      for (int unsigned m = 0; m < 8; m++)
+        for (int unsigned s = 0; s < 4; s++)
+          mx_a_mat[m][s] = int'((m + 2*s) % 5) - 2;
+      for (int unsigned s = 0; s < 4; s++)
+        for (int unsigned c = 0; c < 8; c++)
+          mx_b_mat[s][c] = int'((c + 3*s) % 5) - 2;
+      for (int unsigned m = 0; m < 8; m++)
+        for (int unsigned c = 0; c < 8; c++) begin
+          int signed acc;
+          acc = 0;
+          for (int unsigned s = 0; s < 4; s++)
+            acc = acc + mx_a_mat[m][s] * mx_b_mat[s][c];
+          mx_c_mat[m][c] = acc;
+        end
+
+      // Source rows are 64 B apart (the AXI beat width) with the 32-byte panel row in the low
+      // half; the DMA packs them into the 32-byte panel steps of the destination window.
+      for (int unsigned s = 0; s < 4; s++)
+        for (int unsigned m = 0; m < 8; m += 2) begin
+          logic [31:0] w0, w1;
+          w0 = {24'd0, 8'(mx_a_mat[m][s])};
+          w1 = {24'd0, 8'(mx_a_mat[m+1][s])};
+          poke64(32'h10000 + s*64 + m*4, {w1, w0});
+        end
+      for (int unsigned s = 0; s < 4; s++)
+        for (int unsigned c = 0; c < 8; c += 2) begin
+          logic [31:0] w0, w1;
+          w0 = {24'd0, 8'(mx_b_mat[s][c])};
+          w1 = {24'd0, 8'(mx_b_mat[s][c+1])};
+          poke64(32'h10100 + s*64 + c*4, {w1, w0});
+        end
+      make_desc_dma(32'h10200, 64'h10000, 64'h40000000, 32'd64, 32'd32,
+                    16'd4, 16'd8, 3'd2, 3'd1);
+      make_desc_dma(32'h10240, 64'h10100, 64'h40000800, 32'd64, 32'd32,
+                    16'd4, 16'd8, 3'd2, 3'd2);
+      issue(enc_dma2d(5'd0), 8'd210, 64'h10200, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd211, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      issue(enc_dma2d(5'd0), 8'd212, 64'h10240, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd2, 5'd0), 8'd213, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      check("T17 A and B panel DMAs committed READY panels",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd2) &&
+            (dut.i_backend.mx_feed_commits == commits0 + 2) &&
+            (dut.i_backend.mx_feed_aborts == aborts0));
+
+      // GEMM: C = A.B into accumulator 3, one-shot load + store, k = 4 INT8 words.
+      issue(enc_mmacc_tile(5'd4, 3'd3, 1'b1, 1'b1), 8'd214, 64'd0, 64'd8);
+      wait_idle(40000);
+      check("T17 vmmacc completed without fault", fault_cnt == fc0);
+      check("T17 the pass released its panel pair",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd0));
+
+      // RVV epilogue: each 32-bit output word gets +5; then both halves are stored.
+      for (int unsigned j = 0; j < 16; j++)
+        poke64(32'h10300 + j*8, {32'd5, 32'd5});
+      issue(enc_vld32(5'd20, 5'd0), 8'd215, 64'h10300, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, 3'd3, 1'b0),
+            8'd216, 64'd0, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd22, 3'd3, 1'b1),
+            8'd217, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd23, 5'd21, 5'd20),
+            8'd218, 64'd0, 64'd32, vt32);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd24, 5'd22, 5'd20),
+            8'd219, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_vst32(5'd23, 5'd0), 8'd220, 64'h10400, 64'd32, vt32);
+      issue(enc_vst32(5'd24, 5'd0), 8'd221, 64'h10500, 64'd32, vt32);
+      wait_idle(40000);
+      ok = 1'b1;
+      for (int unsigned m = 0; m < 8; m++)
+        for (int unsigned c = 0; c < 8; c++) begin
+          int unsigned addr;
+          addr = (m < 4 ? 32'h10400 : 32'h10500) +
+                 (((m % 4) * 8 + c) * 4);
+          pk32(addr, gotv);
+          if (gotv[31:0] !== 32'(mx_c_mat[m][c] + 5)) begin
+            ok = 1'b0;
+            if ((m < 2) && (c < 2))
+              $display("  T17 C[%0d][%0d] got %h want %h", m, c, gotv[31:0],
+                       32'(mx_c_mat[m][c] + 5));
+          end
+        end
+      check("T17 real GEMM result + RVV epilogue stored to memory", ok);
+      check("T17 the complete DMA->panel->GEMM->epilogue->store path did not fault",
+            fault_cnt == fc0);
+    end
+
+    // ------------------------- T18 Long-running partial-producer readiness lifecycle
+    // A memory producer has no lane done pulse. The fill_finish path and the free-on-full path
+    // together must release its readiness entry for every shape where the frontier may not reach
+    // the top: tail-undisturbed loads, masked loads, partial gathers, consecutive renames of one
+    // destination, and a run far longer than the 20-slot live set. After each shape the lane's
+    // live-set entry count must return to zero; the long sequence must not accumulate entries or
+    // leak physical registers.
+    begin
+      int unsigned fc0;
+      int unsigned live;
+      logic [7:0] free0;
+      logic [63:0] gotv;
+      bit ok;
+      fc0 = fault_cnt;
+      free0 = free_pr;
+
+      // Tail-undisturbed unit-stride load: vl = 1, vta = 0. The destination slice is mostly
+      // copied from the old mapping, so a frontier-only release would leave an entry behind.
+      poke64(32'h13000, 64'h1111_2222_3333_4444);
+      for (int unsigned n = 0; n < 4; n++) begin
+        issue(enc_vld(5'(5 + n), 5'd0), 8'(220 + n), 64'h13000, 64'd1, 64'h0);
+        wait_idle(4000);
+        live = 0;
+        for (int unsigned sl = 0; sl < 20; sl++)
+          if (dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.slot_vld_q[sl]) live++;
+        check($sformatf("T18 tail-undisturbed load %0d released its live entry", n), live == 0);
+      end
+      issue(enc_vst(5'd5, 5'd0), 8'd224, 64'h13040, 64'd1, 64'h0);
+      wait_idle(4000);
+      peek64(32'h13040, gotv);
+      check("T18 tail-undisturbed load produced its element", gotv === 64'h1111_2222_3333_4444);
+
+      // Masked load with only elements 0..3 selected and vl = 8 (mask-agnostic, vta = 0). The
+      // architectural mask lives in lane 0's first two granules.
+      poke64(32'h13100, 64'h0000_0000_0000_000F);
+      poke64(32'h13108, 64'h0000_0000_0000_0000);
+      for (int unsigned j = 0; j < 8; j++)
+        poke64(32'h13200 + j*8, 64'h9000_0000_0000_0000 + 64'(j));
+      // vtype = vma=1, vta=0, e64, m1 -> 0x98.
+      issue(enc_vld(5'd0, 5'd0), 8'd225, 64'h13100, 64'd2, 64'h0);
+      wait_idle(4000);
+      issue(enc_vld_mask(5'd6, 5'd0), 8'd226, 64'h13200, 64'd8, 64'h98);
+      wait_idle(4000);
+      live = 0;
+      for (int unsigned sl = 0; sl < 20; sl++)
+        if (dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.slot_vld_q[sl]) live++;
+      check("T18 masked load released its live entry", live == 0);
+      issue(enc_vst(5'd6, 5'd0), 8'd227, 64'h13300, 64'd8, 64'h98);
+      wait_idle(4000);
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 4; j++) begin
+        peek64(32'h13300 + j*8, gotv);
+        if (gotv !== (64'h9000_0000_0000_0000 + 64'(j))) ok = 1'b0;
+      end
+      check("T18 masked load filled only the selected low elements correctly", ok);
+
+      // Partial gather: four selected elements, less than a full register.
+      for (int unsigned j = 0; j < 4; j++) begin
+        poke64(32'h13500 + j*8, 64'h5500_0000_0000_0000 + 64'(j));
+        poke64(32'h13400 + j*8, 64'(32'h13500 + j*8));
+      end
+      issue(enc_vld(5'd8, 5'd0), 8'd228, 64'h13400, 64'd4, 64'h0);
+      issue(enc_opv(sxrv_pkg::F6_VGATHER, 3'b111, 5'd9, 5'd0, 5'd8),
+            8'd229, 64'd0, 64'd4, 64'h0);
+      wait_idle(6000);
+      live = 0;
+      for (int unsigned sl = 0; sl < 20; sl++)
+        if (dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.slot_vld_q[sl]) live++;
+      check("T18 partial gather released its live entry", live == 0);
+      issue(enc_vst(5'd9, 5'd0), 8'd230, 64'h13600, 64'd4, 64'h0);
+      wait_idle(4000);
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 4; j++) begin
+        peek64(32'h13600 + j*8, gotv);
+        if (gotv !== (64'h5500_0000_0000_0000 + 64'(j))) ok = 1'b0;
+      end
+      check("T18 partial gather produced its selected elements", ok);
+
+      // Long sequence: 48 consecutive partial loads, all naming the same architectural
+      // destination so the renamer assigns a fresh physical register each lifetime. This is 2.4x
+      // the 20-slot live-set capacity; any entry not released would assert or wedge long before
+      // the end.
+      for (int unsigned n = 0; n < 48; n++) begin
+        poke64(32'h13000, 64'h7700_0000_0000_0000 + 64'(n));
+        issue(enc_vld(5'd10, 5'd0), 8'(240 + n), 64'h13000, 64'd1, 64'h0);
+        wait_idle(4000);
+      end
+      live = 0;
+      for (int unsigned sl = 0; sl < 20; sl++)
+        if (dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.slot_vld_q[sl]) live++;
+      check("T18 a 48-deep partial-load sequence leaves no live entry", live == 0);
+      check("T18 the long sequence restored the free list", free_pr == free0);
+      issue(enc_vst(5'd10, 5'd0), 8'd250, 64'h13700, 64'd1, 64'h0);
+      wait_idle(4000);
+      peek64(32'h13700, gotv);
+      check("T18 the last renamed destination holds the last load",
+            gotv === 64'h7700_0000_0000_002F);
+      check("T18 partial-producer stress raised no fault", fault_cnt == fc0);
+    end
+
+    // ---------------------------------- T19 Double-buffer overlap: DMA panel 1 while MXU runs
+    // Panel 0 is already loaded and READY; a DMA copy into A panel 1 is launched without a wait
+    // and a vmmacc on panel 0 is issued behind it. The DMA copy and the MXU pass are both busy on
+    // the same cycles (monitored as `dma_mxu_overlap_q`), after which panel 1's A buffer is READY
+    // while B panel 1 remains untouched. This is the schedule that lets the steady K-block time
+    // approach max(T_DMA, T_compute) instead of their sum.
+    begin
+      int unsigned ov0, fc0;
+      bit ok;
+      fc0 = fault_cnt;
+      // Refill panel 0 from the T17 source/descriptors, consuming tags 1 and 2 again.
+      issue(enc_dma2d(5'd0), 8'd251, 64'h10200, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd252, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      issue(enc_dma2d(5'd0), 8'd253, 64'h10240, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd2, 5'd0), 8'd254, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      // Descriptor for A panel 1 (same source, destination offset 0x400), tag 3.
+      make_desc_dma(32'h10280, 64'h10000, 64'h40000400, 32'd64, 32'd32,
+                    16'd4, 16'd8, 3'd2, 3'd3);
+      ov0 = dma_mxu_overlap_q;
+      issue(enc_dma2d(5'd0), 8'd255, 64'h10280, 64'd0, 64'h0);
+      issue(enc_mmacc_tile(5'd4, 3'd4, 1'b1, 1'b1), 8'd256, 64'd0, 64'd8);
+      wait_idle(4000);
+      issue(enc_dmawait(3'd3, 5'd0), 8'd257, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      check("T19 GEMM and the panel-1 DMA overlap on the same cycles",
+            dma_mxu_overlap_q > ov0);
+      ok = (dut.i_backend.mx_feed_panel_state[1] == 3'd2) &&
+           (dut.i_backend.mx_feed_panel_state[3] == 3'd0);
+      check("T19 panel 1 A filled while B panel 1 was left untouched", ok);
+      check("T19 double-buffer overlap raised no fault", fault_cnt == fc0);
+      $display("  T19 overlap: %0d cycles with DMA and MXU busy together", dma_mxu_overlap_q - ov0);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

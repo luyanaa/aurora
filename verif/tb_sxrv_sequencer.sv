@@ -218,6 +218,7 @@ module tb_sxrv_sequencer;
   logic [15:0] fault_vstart_seen;
   int unsigned fault_events;
   int unsigned dma_ack_events;
+  int unsigned result_events;
   logic [2:0]  last_dma_ack;
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -228,6 +229,7 @@ module tb_sxrv_sequencer;
       fault_vstart_seen <= '0;
       fault_events  <= 0;
       dma_ack_events <= 0;
+      result_events <= 0;
       last_dma_ack  <= '0;
       flush_cycles  <= 0;
     end else begin
@@ -244,6 +246,7 @@ module tb_sxrv_sequencer;
         for (int unsigned t = 0; t < DMA_TAGS; t++)
           if (dma_ack[t]) last_dma_ack <= 3'(t);
       end
+      if (result_valid && result_ready) result_events <= result_events + 1;
     end
     if (rst_n && seq_flush) flush_cycles <= flush_cycles + 1;
   end
@@ -1469,6 +1472,53 @@ module tb_sxrv_sequencer;
             (fault_vstart_seen == 16'd0) && (last_we === 1'b0));
       dma_fault = '0;
       dma_kind = '0;
+    end
+
+    // ------------------------------ T25 a kill in the result-ready retirement cycle
+    // Kill has priority over retirement on the same edge: when flush and result_ready are both
+    // high while a completed wait with a destination sits at the head, no scalar result handshake
+    // occurs, no DMA acknowledge is emitted, the queue is emptied and the completion bitmap is
+    // preserved for a later wait. The wait's result transaction and its DMA ack must travel
+    // together; neither can happen alone.
+    begin
+      int unsigned re0, a0, f0;
+      flush = 1'b1;
+      wait_cycles(1);
+      flush = 1'b0;
+      wait_cycles(1);
+      f0 = fault_events;
+      re0 = result_events;
+      a0 = dma_ack_events;
+      result_ready = 1'b0;
+      dma_done = '0;
+      dma_fault = '0;
+      dma_kind = '0;
+      issue(enc_dmawait(3'd3, 5'd5), 8'd340);
+      wait_cycles(4);
+      dma_done[3] = 1'b1;
+      wait_cycles(12);
+      check("T25 a completed wait with rd!=x0 waits for its result handshake",
+            (!empty) && result_valid && !result_we === 1'b0);
+      // The race: result_ready rises on the same cycle as flush.
+      @(negedge clk);
+      result_ready = 1'b1;
+      flush = 1'b1;
+      #0.1;
+      check("T25 a flush suppresses result_valid even with result_ready high", !result_valid);
+      @(negedge clk);
+      flush = 1'b0;
+      wait_cycles(1);
+      check("T25 no scalar result or DMA ack happened on the flush cycle",
+            (result_events == re0) && (dma_ack_events == a0) && (fault_events == f0));
+      check("T25 the flush empties the queue and preserves the completion bitmap",
+            empty && (dma_done[3] === 1'b1));
+      // A subsequent wait sees the surviving completion and retires normally.
+      issue(enc_dmawait(3'd3, 5'd5), 8'd341);
+      wait_cycles(12);
+      check("T25 a re-issued wait retires after the suppressed race",
+            empty && (result_events == re0 + 1) && (dma_ack_events == a0 + 1) &&
+            (last_dma_ack == 3'd3));
+      dma_done = '0;
     end
 
     $display("---------------------------------------------");

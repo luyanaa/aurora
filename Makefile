@@ -43,7 +43,7 @@ MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
         rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv \
         rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mx_bridge.sv \
-        rtl/sxrv/sxrv_mxu.sv
+        rtl/sxrv/sxrv_mx_feed.sv rtl/sxrv/sxrv_mxu.sv
 # The operand store on its own: panels of A or B with an owner, a length and an epoch
 # (reports/16 section 16.15).
 MXO  := $(PKG) rtl/sxrv/sxrv_mx_operand.sv
@@ -66,7 +66,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
         rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv \
         rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv \
-        rtl/sxrv/sxrv_mx_bridge.sv rtl/sxrv/sxrv_mxu.sv \
+        rtl/sxrv/sxrv_mx_bridge.sv rtl/sxrv/sxrv_mx_feed.sv rtl/sxrv/sxrv_mxu.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
         rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_axi.sv \
         rtl/sxrv/sxrv_backend.sv rtl/sxrv/sxrv_core.sv
@@ -142,6 +142,8 @@ lint:
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_tilemap.sv || exit 1
 	@echo "lint sxrv_mx_bridge"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_bridge \
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_bridge.sv || exit 1
+	@echo "lint sxrv_mx_feed"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_feed \
+	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_feed.sv || exit 1
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
 	@echo "lint sxrv_dma_pack"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_pack $(PACK) || exit 1
@@ -194,7 +196,7 @@ sim:
 	  verif/tb_sxrv_holsu.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_holsu/sim_holsu
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core \
-	  -o sim_core $(CORE) verif/tb_sxrv_core.sv
+	  -o sim_core $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_core/sim_core
 
 # The element-width geometry: the register file at 64, 32 and 16 bit elements, with the same
@@ -256,6 +258,10 @@ sim-mx:
 	  -o sim_vmrb $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_bridge.sv \
 	  verif/tb_sxrv_vmrb.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_vmrb/sim_vmrb
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_feed --Mdir $(BUILD)/obj_mx_feed \
+	  -o sim_mx_feed $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_operand.sv \
+	  rtl/sxrv/sxrv_mx_feed.sv verif/tb_sxrv_mx_feed.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_mx_feed/sim_mx_feed
 
 # The 2D DMA against a byte-addressable memory model: the descriptor fetch, the two strides, the
 # partial last beat's strobes, the per-tag completion bitmap, six faulting descriptors, and both
@@ -321,6 +327,9 @@ mx-elab:
 	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_block $(MX)
 	@echo "lint sxrv_mxu 32x32 (the unit, with the 32-wide panel store)"
 	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mxu $(MX)
+	@echo "lint sxrv_mx_feed 32x32 (the streaming frontend at the die row width)"
+	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_feed -GN=32 -GBYTES=64 \
+	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_feed.sv
 
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs

@@ -93,6 +93,8 @@ module tb_sxrv_lane;
       .writes_vreg_i(1'b1),
       .fill_start_i (1'b0),
       .fill_start_pr_i('0),
+      .fill_finish_i (1'b0),
+      .fill_finish_pr_i('0),
       .instr_i      (instr),
       .pr_src1_i    (pr_src1),
       .pr_src2_i    (pr_src2),

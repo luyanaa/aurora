@@ -294,10 +294,16 @@ module sxrv_backend #(
   // lane - and a chained consumer reads the register's previous lifetime.
   logic               mem_start;
   logic [sxrv_pkg::PR_BITS-1:0] mem_start_pr;
+  logic [$clog2(NUM_FU)-1:0] mem_start_fu;
+  logic               mem_fill_pending_q;
+  logic [$clog2(NUM_FU)-1:0] mem_fill_fu_q;
+  logic [sxrv_pkg::PR_BITS-1:0] mem_fill_pr_q;
+  logic               mem_fill_finish_c;
 
   always_comb begin
     mem_start    = 1'b0;
     mem_start_pr = '0;
+    mem_start_fu = '0;
     for (int unsigned f = 0; f < NUM_FU; f++) begin
       if (((f == int'(sxrv_pkg::FU_HBLSU)) || (f == int'(sxrv_pkg::FU_HOLSU)) ||
            ((f == int'(sxrv_pkg::FU_MXU)) &&
@@ -305,6 +311,34 @@ module sxrv_backend #(
           unit_valid[f] && unit_ready[f] && unit_req[f].writes_vreg) begin
         mem_start    = 1'b1;
         mem_start_pr = unit_req[f].pr_dst;
+        mem_start_fu = $clog2(NUM_FU)'(f);
+      end
+    end
+  end
+
+  // A memory-class operation (unit-stride load, gather, or the bridge's vmread) owns a VRF
+  // destination from dispatch to completion. None of those units has a lane completion pulse, so
+  // the backend remembers the owner and destination and broadcasts a `fill_finish` on the cycle
+  // the unit reports done. That pulse frees the readiness entry even when the frontier never
+  // reaches the top of the register (masked, tail-undisturbed or partial operations). A VFU
+  // operation can finish in the same cycle and uses the separate lane finish path.
+  assign mem_fill_finish_c = mem_fill_pending_q && !kill_i &&
+                             done_valid_o[mem_fill_fu_q];
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      mem_fill_pending_q <= 1'b0;
+      mem_fill_fu_q      <= '0;
+      mem_fill_pr_q      <= '0;
+    end else if (kill_i) begin
+      mem_fill_pending_q <= 1'b0;
+    end else begin
+      if (mem_start) begin
+        mem_fill_pending_q <= 1'b1;
+        mem_fill_fu_q      <= mem_start_fu;
+        mem_fill_pr_q      <= mem_start_pr;
+      end else if (mem_fill_finish_c) begin
+        mem_fill_pending_q <= 1'b0;
       end
     end
   end
@@ -327,6 +361,8 @@ module sxrv_backend #(
       .disp_req_i   (unit_req[int'(sxrv_pkg::FU_VFU)]),
       .fill_start_i (mem_start),
       .fill_start_pr_i(mem_start_pr),
+      .fill_finish_i (mem_fill_finish_c),
+      .fill_finish_pr_i(mem_fill_pr_q),
       .frm_i        (frm_i),
       .done_valid_o (done_valid_o[int'(sxrv_pkg::FU_VFU)]),
       .done_o       (done_o[int'(sxrv_pkg::FU_VFU)]),
@@ -729,32 +765,37 @@ module sxrv_backend #(
   // the backend yet - the perf channel counts the VFU's own - so the array is an observation
   // surface for a bench reading into the hierarchy rather than a signal the backend uses.
   logic [31:0] fu_done [NUM_FU];
-  // The matrix unit's operand feed, which is the honest stubbed part: the panels are written by
-  // whoever owns the operands (a VRF read port, an SPM bank row or a gather), and no such
-  // owner exists in this build, so nothing is written and the panels stay zero. A legal
-  // `vmmacc` therefore runs a full pass over an all-zero A and B, which computes C += 0 and
-  // leaves the tile alone - and the tile is unreachable (`vld.acc` is HBLSU's and faults
-  // there), so no wrong answer can escape. Reports/16 section 16.7 prices the feed and names
-  // the module that will drive it.
-  logic                      mxu_op_wr_en;
-  logic                      mxu_op_wr_start;
-  logic                      mxu_op_wr_commit;
-  logic                      mxu_op_wr_panel;
-  logic [2:0]                mxu_op_wr_step;
-  logic [MX_N-1:0][31:0]     mxu_op_wr_a;
-  logic [MX_N-1:0][31:0]     mxu_op_wr_b;
+  // Operand streaming frontend: DMA write beats whose destination falls in the panel window are
+  // diverted into `sxrv_mx_feed`, which assembles rows and fills the two operand panel stores
+  // through separate A/B write ports. The feed owns the panel lifecycle (FREE/FILLING/READY/
+  // ACTIVE/RELEASE) and tells the MXU when a pass has claimed and released a panel.
+  logic                      mx_dma_panel_valid;
+  logic                      mx_dma_panel_ready;
+  logic [31:0]               mx_dma_panel_addr;
+  logic [AXI_DATA_W-1:0]     mx_dma_panel_data;
+  logic [AXI_DATA_W/8-1:0]   mx_dma_panel_strb;
+  logic                      mx_dma_panel_last;
+  logic                      mx_dma_panel_err;
+  logic                      mx_dma_panel_fault;
+  logic                      mx_dma_panel_idle;
+  logic                      mx_a_wr_en, mx_a_wr_start, mx_a_wr_commit, mx_a_wr_panel;
+  logic [2:0]                mx_a_wr_step;
+  logic [MX_N-1:0][31:0]     mx_a_wr_data;
+  logic                      mx_a_wr_ready;
+  logic                      mx_b_wr_en, mx_b_wr_start, mx_b_wr_commit, mx_b_wr_panel;
+  logic [2:0]                mx_b_wr_step;
+  logic [MX_N-1:0][31:0]     mx_b_wr_data;
+  logic                      mx_b_wr_ready;
+  logic                      mx_feed_abort;
+  logic                      mx_panel_claim_valid, mx_panel_claim_panel;
+  logic                      mx_panel_release_valid, mx_panel_release_panel;
+  logic [3:0][2:0]           mx_feed_panel_state;
+  logic [31:0]               mx_feed_commits, mx_feed_aborts, mx_feed_stalls;
   logic [2:0]                mxu_tile_rd_id;
 
-  assign mxu_op_wr_en     = 1'b0;
-  assign mxu_op_wr_start  = 1'b0;
-  assign mxu_op_wr_commit = 1'b0;
-  assign mxu_op_wr_panel  = 1'b0;
   // The tile readback names accumulator 0, which is what a `.h`/`.v` read of a one-tile program
   // wants; the field travels with `vld.acc` when that path is routed (§16.8).
   assign mxu_tile_rd_id   = 3'd0;
-  assign mxu_op_wr_step   = 3'd0;
-  assign mxu_op_wr_a    = '0;
-  assign mxu_op_wr_b    = '0;
 
   // The matrix unit's observation ports - the tile readback, its busy flag, the active shadow and
   // its pass counter. None of them has a consumer in the backend: `perf_done_o` is what the perf
@@ -822,14 +863,27 @@ module sxrv_backend #(
           .ret_commit_valid_i(ret_commit_valid_i),
           .ret_commit_idx_i  (ret_commit_idx_i),
           .ret_commit_xid_i  (ret_commit_xid_i),
-          // The streaming feed, not yet connected (see above).
-          .op_wr_en_i     (mxu_op_wr_en),
-          .op_wr_start_i  (mxu_op_wr_start),
-          .op_wr_commit_i (mxu_op_wr_commit),
-          .op_wr_panel_i  (mxu_op_wr_panel),
-          .op_wr_step_i   (mxu_op_wr_step),
-          .op_wr_a_i      (mxu_op_wr_a),
-          .op_wr_b_i      (mxu_op_wr_b),
+          // The streaming frontend's two operand write ports and panel sideband.
+          .op_abort_i     (mx_feed_abort),
+          .op_release_auto_i(1'b1),
+          .op_a_wr_en_i   (mx_a_wr_en),
+          .op_a_wr_start_i(mx_a_wr_start),
+          .op_a_wr_commit_i(mx_a_wr_commit),
+          .op_a_wr_panel_i(mx_a_wr_panel),
+          .op_a_wr_step_i (mx_a_wr_step),
+          .op_a_wr_data_i (mx_a_wr_data),
+          .op_a_wr_ready_o(mx_a_wr_ready),
+          .op_b_wr_en_i   (mx_b_wr_en),
+          .op_b_wr_start_i(mx_b_wr_start),
+          .op_b_wr_commit_i(mx_b_wr_commit),
+          .op_b_wr_panel_i(mx_b_wr_panel),
+          .op_b_wr_step_i (mx_b_wr_step),
+          .op_b_wr_data_i (mx_b_wr_data),
+          .op_b_wr_ready_o(mx_b_wr_ready),
+          .op_claim_valid_o(mx_panel_claim_valid),
+          .op_claim_panel_o(mx_panel_claim_panel),
+          .op_release_valid_o(mx_panel_release_valid),
+          .op_release_panel_o(mx_panel_release_panel),
           // The tile's `.h`/`.v` path. `vld.acc` decodes to `FU_HBLSU`, so nobody in this build
           // reads the tile; the port is tied off rather than left dangling so that the day the
           // load-store unit owns it, the connection is a name and not a redesign.
@@ -919,7 +973,10 @@ module sxrv_backend #(
           .AXI_ID_W(AXI_ID_W),
           // The burst is the engine's elastic buffer: a generator cannot ask for more beats than
           // the buffer that authorises them, so the two numbers are the same one.
-          .MAXB   (4)
+          .MAXB   (4),
+          .PANEL_DST(1'b1),
+          .PANEL_BASE(64'h0000_0000_4000_0000),
+          .PANEL_SPAN(64'h0000_0000_0000_1000)
       ) u_dma (
           .clk_i          (clk_i),
           .rst_ni         (rst_ni),
@@ -968,7 +1025,16 @@ module sxrv_backend #(
           .axi_bready_o   (dma_bready_o),
           .perf_bytes_o   (dma_bytes),
           .perf_ops_o     (dma_ops),
-          .perf_tx_o      (dma_tx)
+          .perf_tx_o      (dma_tx),
+          .dst_panel_valid_o(mx_dma_panel_valid),
+          .dst_panel_ready_i(mx_dma_panel_ready),
+          .dst_panel_addr_o (mx_dma_panel_addr),
+          .dst_panel_data_o (mx_dma_panel_data),
+          .dst_panel_strb_o (mx_dma_panel_strb),
+          .dst_panel_last_o (mx_dma_panel_last),
+          .dst_panel_err_o  (mx_dma_panel_err),
+          .dst_panel_fault_o(mx_dma_panel_fault),
+          .dst_panel_idle_i (mx_dma_panel_idle)
       );
 
       // The copy engine's accept is its own start handshake; the queue counts a dispatch when the
@@ -1004,6 +1070,49 @@ module sxrv_backend #(
       );
     end
   end
+
+  sxrv_mx_feed #(
+      .N         (MX_N),
+      .KM        (8),
+      .BYTES     (AXI_DATA_W / 8),
+      .ADDR_W    (32),
+      .PANEL_BASE(32'h4000_0000)
+  ) i_mx_feed (
+      .clk_i                (clk_i),
+      .rst_ni               (rst_ni),
+      .dst_valid_i          (mx_dma_panel_valid),
+      .dst_ready_o          (mx_dma_panel_ready),
+      .dst_last_i           (mx_dma_panel_last),
+      .dst_addr_i           (mx_dma_panel_addr),
+      .dst_data_i           (mx_dma_panel_data),
+      .dst_strb_i           (mx_dma_panel_strb),
+      .dst_err_i            (mx_dma_panel_err),
+      .dst_fault_i          (mx_dma_panel_fault),
+      .dst_idle_o           (mx_dma_panel_idle),
+      .a_wr_en_o            (mx_a_wr_en),
+      .a_wr_start_o         (mx_a_wr_start),
+      .a_wr_commit_o        (mx_a_wr_commit),
+      .a_wr_panel_o         (mx_a_wr_panel),
+      .a_wr_step_o          (mx_a_wr_step),
+      .a_wr_data_o          (mx_a_wr_data),
+      .a_wr_ready_i         (mx_a_wr_ready),
+      .b_wr_en_o            (mx_b_wr_en),
+      .b_wr_start_o         (mx_b_wr_start),
+      .b_wr_commit_o        (mx_b_wr_commit),
+      .b_wr_panel_o         (mx_b_wr_panel),
+      .b_wr_step_o          (mx_b_wr_step),
+      .b_wr_data_o          (mx_b_wr_data),
+      .b_wr_ready_i         (mx_b_wr_ready),
+      .panel_claim_valid_i  (mx_panel_claim_valid),
+      .panel_claim_panel_i  (mx_panel_claim_panel),
+      .panel_release_valid_i(mx_panel_release_valid),
+      .panel_release_panel_i(mx_panel_release_panel),
+      .abort_o              (mx_feed_abort),
+      .panel_state_o        (mx_feed_panel_state),
+      .perf_commits_o       (mx_feed_commits),
+      .perf_aborts_o        (mx_feed_aborts),
+      .perf_stalls_o        (mx_feed_stalls)
+  );
 
   assign perf_elem_o    = vfu_elems;
   assign perf_compute_o = vfu_compute;

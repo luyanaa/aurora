@@ -35,9 +35,10 @@ module tb_sxrv_groupscore;
   // The committed map the bench models: the identity, i.e. pr 0..ARCH-1 hold architectural contents.
   // The table restores its "whole" bits from this on a kill.
   logic [PHYS-1:0]   flush_map;
-  logic              start, fill_start, finish, writes_vreg;
+  logic              start, fill_start, fill_finish, finish, writes_vreg;
   logic [PR_BITS-1:0] pr_dst;
   logic [PR_BITS-1:0] fill_start_pr;
+  logic [PR_BITS-1:0] fill_finish_pr;
   localparam int unsigned FG = sxrv_pkg::VRF_FILL_GRANS;
   logic              wr0_valid;
   logic [FG-1:0]     wr1_valid;   // one bit per granule of the memory port's window
@@ -70,6 +71,8 @@ module tb_sxrv_groupscore;
       .start_i       (start),
       .fill_start_i  (fill_start),
       .fill_start_pr_i(fill_start_pr),
+      .fill_finish_i (fill_finish),
+      .fill_finish_pr_i(fill_finish_pr),
       .finish_i      (finish),
       .writes_vreg_i (writes_vreg),
       .pr_dst_i      (pr_dst),
@@ -184,6 +187,8 @@ module tb_sxrv_groupscore;
     start       = 1'b0;
     fill_start  = 1'b0;
     fill_start_pr = '0;
+    fill_finish = 1'b0;
+    fill_finish_pr = '0;
     finish      = 1'b0;
     writes_vreg = 1'b0;
     pr_dst      = '0;
@@ -464,6 +469,29 @@ module tb_sxrv_groupscore;
         live_of(4'd5) == 0);
     q(4'd5, ELEMS-1, rdy);
     chk("... and the top element answers ready without an entry", rdy);
+
+    // A producer that never reaches the top - a masked load, a tail-undisturbed load or a
+    // partial gather - has no frontier-full event. The memory unit's completion pulse must free
+    // its entry and mark the register whole at the finish point, for every register in the lane.
+    kill();
+    @(negedge clk);
+    fill_start    = 1'b1;
+    fill_start_pr = 4'd5;
+    @(negedge clk);
+    fill_start = 1'b0;
+    w0(4'd5, 0);
+    w0(4'd5, 1);
+    q(4'd5, 7, rdy);
+    chk("a partial memory producer is still short of the top", !rdy);
+    @(negedge clk);
+    fill_finish    = 1'b1;
+    fill_finish_pr = 4'd5;
+    @(negedge clk);
+    fill_finish = 1'b0;
+    #0.1;
+    chk("fill_finish frees a partial producer's entry", live_of(4'd5) == 0);
+    q(4'd5, ELEMS-1, rdy);
+    chk("fill_finish makes the register whole to its top element", rdy);
 
     // ---------------------------------------------------------------- four queries
     // The lane reads three operands and the drain reads a fourth; all four must answer in one cycle

@@ -52,6 +52,9 @@ module sxrv_vfu #(
     // whole - the fill that will make it readable again arrives later, element by element.
     input  logic                    fill_start_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] fill_start_pr_i,
+    // Completion of a memory-produced register: see sxrv_groupscore's fill_finish_i.
+    input  logic                    fill_finish_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] fill_finish_pr_i,
     input  logic [2:0]              frm_i,          // rounding mode from the scalar CSR side band
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
@@ -232,6 +235,8 @@ module sxrv_vfu #(
         .writes_vreg_i (writes_vreg_q),
         .fill_start_i  (fill_start_i),
         .fill_start_pr_i(fill_start_pr_i),
+        .fill_finish_i (fill_finish_i),
+        .fill_finish_pr_i(fill_finish_pr_i),
         .perf_elem_o   (lane_elems[l]),
         .perf_compute_o(lane_comp[l]),
         .perf_stall_o  (lane_stall[l])

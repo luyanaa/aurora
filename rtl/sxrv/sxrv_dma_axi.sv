@@ -79,7 +79,13 @@ module sxrv_dma_axi #(
     // roughly doubles that and a fourth doubles it again, which is why this is a parameter and the
     // sweep in reports/16 section 16.17 is a loop over it. It is a power of two, because the
     // outstanding-length queue is addressed by a mask.
-    parameter int unsigned OUTST  = 1
+    parameter int unsigned OUTST  = 1,
+    // Optional operand-panel destination window. With PANEL_DST = 1, write beats whose
+    // destination falls in [PANEL_BASE, PANEL_BASE+PANEL_SPAN) leave through the panel tap below
+    // instead of the AXI write queue; the read channel still fetches descriptor and source data.
+    parameter bit          PANEL_DST  = 1'b0,
+    parameter logic [63:0] PANEL_BASE = 64'h0000_0000_4000_0000,
+    parameter logic [63:0] PANEL_SPAN = 64'h0000_0000_0000_1000
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -129,6 +135,19 @@ module sxrv_dma_axi #(
     input  logic [1:0]              axi_bresp_i,
     input  logic                    axi_bvalid_i,
     output logic                    axi_bready_o,
+    // ------------------------------------------------------------------ operand-panel tap
+    // A write beat inside the panel window is offered here instead of entering the AXI write
+    // queue. The sink must hold `dst_panel_idle_i` low until any panel row it assembled has been
+    // committed; a fault pulse tells it to drop an incomplete fill without publishing.
+    output logic                    dst_panel_valid_o,
+    input  logic                    dst_panel_ready_i,
+    output logic [ADDR_W-1:0]       dst_panel_addr_o,
+    output logic [BYTES*8-1:0]      dst_panel_data_o,
+    output logic [BYTES-1:0]        dst_panel_strb_o,
+    output logic                    dst_panel_last_o,
+    output logic                    dst_panel_err_o,
+    output logic                    dst_panel_fault_o,
+    input  logic                    dst_panel_idle_i,
     // ------------------------------------------------------------------ observation
     output logic [31:0]             perf_bytes_o,
     output logic [31:0]             perf_ops_o,
@@ -161,6 +180,7 @@ module sxrv_dma_axi #(
   logic [BYTES*8-1:0]      d_wr_data;
   logic [BYTES-1:0]        d_wr_strb;
   logic                    d_mem_idle, d_mem_err;
+  logic                    d_wr_last, d_fault_pulse;
 
   sxrv_dma #(
       .BYTES  (BYTES),
@@ -195,7 +215,9 @@ module sxrv_dma_axi #(
       .dma_kind_o     (dma_kind_o),
       .dma_ack_i      (dma_ack_i),
       .perf_bytes_o   (perf_bytes_o),
-      .perf_ops_o     (perf_ops_o)
+      .perf_ops_o     (perf_ops_o),
+      .wr_last_o      (d_wr_last),
+      .fault_pulse_o  (d_fault_pulse)
   );
 
   // ------------------------------------------------------------------ read side: the queue
@@ -310,8 +332,25 @@ module sxrv_dma_axi #(
   logic [CNTW-1:0]              wb_cnt_q;   // bursts accepted by the bus, not yet answered
   logic                         w_acc;
 
-  assign w_acc      = d_wr_valid && d_wr_ready;
-  assign d_wr_ready = (wq_cnt_q < CNTW'(MAXB));
+  // Destination window decode. The DUT's internal write beat is either a normal AXI write or a
+  // panel row beat; the two never interleave because a descriptor chooses one destination space.
+  localparam logic [ADDR_W-1:0] P_BASE = PANEL_BASE[ADDR_W-1:0];
+  localparam logic [ADDR_W-1:0] P_SPAN = PANEL_SPAN[ADDR_W-1:0];
+  logic        wr_panel_sel;
+  assign wr_panel_sel = PANEL_DST &&
+                        (d_wr_addr >= P_BASE) &&
+                        (d_wr_addr < (P_BASE + P_SPAN));
+
+  assign dst_panel_valid_o = d_wr_valid && wr_panel_sel;
+  assign dst_panel_addr_o  = d_wr_addr;
+  assign dst_panel_data_o  = d_wr_data;
+  assign dst_panel_strb_o  = d_wr_strb;
+  assign dst_panel_last_o  = d_wr_last;
+  assign dst_panel_err_o   = d_mem_err;
+  assign dst_panel_fault_o = d_fault_pulse;
+
+  assign d_wr_ready = wr_panel_sel ? dst_panel_ready_i : (wq_cnt_q < CNTW'(MAXB));
+  assign w_acc      = d_wr_valid && d_wr_ready && !wr_panel_sel;
 
   logic [CNTW-1:0] w_run;
   logic            aw_settled, aw_go, aw_fire;
@@ -351,7 +390,8 @@ module sxrv_dma_axi #(
   // "Nothing of mine is still in the memory": no request queued or unanswered on the read side, no
   // beat buffered or undrained on the write side, no burst the bus has not answered.
   assign d_mem_idle = (rq_cnt_q == '0) && (ocnt_q == '0) && !ar_hold_q && (r_left_q == '0) &&
-                      (wq_cnt_q == '0) && !aw_busy_q && !aw_hold_q && (wb_cnt_q == '0);
+                      (wq_cnt_q == '0) && !aw_busy_q && !aw_hold_q && (wb_cnt_q == '0) &&
+                      (!PANEL_DST || dst_panel_idle_i);
   // Errors are pulses. The unit latches one into its own transfer and reports it at the end, so a
   // port that met an error does not have to keep a per-transfer flag of its own.
   assign d_mem_err  = (axi_rvalid_i && axi_rready_o && (axi_rresp_i != 2'b00)) ||

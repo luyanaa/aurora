@@ -81,6 +81,10 @@ module sxrv_lane #(
     // A memory unit has been dispatched to fill a register: see sxrv_groupscore's fill_start_i.
     input  logic                         fill_start_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] fill_start_pr_i,
+    // A memory producer's completion: groupscore frees the destination even if its frontier never
+    // reached the top of the register.
+    input  logic                         fill_finish_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] fill_finish_pr_i,
     input  logic [31:0]                  instr_i,      // the vector instruction, decoded here
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_src1_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_src2_i,
@@ -398,6 +402,8 @@ module sxrv_lane #(
       .start_i       (start_i),
       .fill_start_i  (fill_start_i),
       .fill_start_pr_i(fill_start_pr_i),
+      .fill_finish_i (fill_finish_i),
+      .fill_finish_pr_i(fill_finish_pr_i),
       .finish_i      (done_o),
       .writes_vreg_i (writes_vreg_i),
       .pr_dst_i      (pr_dst_i),

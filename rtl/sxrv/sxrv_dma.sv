@@ -180,7 +180,12 @@ module sxrv_dma #(
     input  logic [NTAGS-1:0]        dma_ack_i,
     // ------------------------------------------------------------------ observation
     output logic [31:0]             perf_bytes_o,
-    output logic [31:0]             perf_ops_o
+    output logic [31:0]             perf_ops_o,
+    // A destination adapter that takes the write beats directly needs two side-band pulses: the
+    // final beat of the transfer (to commit a panel atomically) and the transfer's fault pulse
+    // (to drop any incomplete destination fill).
+    output logic                    wr_last_o,
+    output logic                    fault_pulse_o
 );
 
   import sxrv_pkg::*;
@@ -652,6 +657,8 @@ end
 
   assign perf_bytes_o = perf_b_q;
   assign perf_ops_o   = perf_o_q;
+  assign wr_last_o = wr_pop && last_beat_of_row && last_row;
+  assign fault_pulse_o = fault_pulse;
 
   // synopsys translate_off
   initial begin

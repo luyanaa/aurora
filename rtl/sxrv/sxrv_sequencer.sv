@@ -510,10 +510,16 @@ module sxrv_sequencer #(
   // ---------------------------------------------------------------------------
   // Retire / result / fault
   // ---------------------------------------------------------------------------
-  assign retire_ack     = retire_valid && (!retire_entry.wb || result_ready_i);
+  // A kill has priority over retirement. On any cycle where the queue is being flushed (external
+  // flush, kill_valid or the fault-recovery cycle), the head entry is dropped rather than retired:
+  // no scalar result is presented, no fault/commit/publication pulse is generated and no CSR or
+  // flag update occurs. Every downstream effect is derived from `retire_fire`, so this one gate is
+  // the rule they all share.
+  assign retire_ack     = retire_valid && !flush_all &&
+                          (!retire_entry.wb || result_ready_i);
   assign retire_fire    = retire_valid && retire_ack;
 
-  assign result_valid_o = retire_valid && retire_entry.wb;
+  assign result_valid_o = retire_valid && retire_entry.wb && !flush_all;
   assign result_id_o    = retire_entry.id;
   assign result_data_o  = retire_data;
   assign result_rd_o    = retire_entry.rd;
