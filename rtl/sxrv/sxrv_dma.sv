@@ -199,6 +199,11 @@ module sxrv_dma #(
     // cleared on a new launch. A bus port uses it to scope its panel error/idle sideband to the
     // panel destination, so an ordinary memory copy's AXI error can never reach the panel feed.
     output logic                    dst_panel_o,
+    // End of one descriptor row (for the feed's packed-panel row commits) and the row of the
+    // first read response error (for a stream pair descriptor's A/B fault operand).
+    output logic                    wr_eol_o,
+    output logic                    fault_row_o,
+    output logic                    aux_exec_busy_o,
     // ---------------------------------------------------------------- matrix-stream auxiliary port
     // A stream frontend needs two operations that software DMA does not: fetch a 32-byte
     // descriptor without executing it, and execute a descriptor already held in a register.
@@ -350,9 +355,13 @@ module sxrv_dma #(
       if ((rows == 16'd0) || (rows > 16'(PANEL_MAX_STEPS))) return 1'b0;
       if ((64'(off_a[9:0]) + 64'(rows) * 64'(dstr)) > 64'h400) return 1'b0;
     end else begin
-      if (rows != 16'd1) return 1'b0;
+      // Packed delivery: one row into one panel buffer (rows=1, dst_stride=0), or the
+      // matrix-stream pair (rows=2) writing A into the panel's A buffer and B into its B
+      // buffer with the fixed +0x800 byte stride. Both rows fit the 1 KiB buffer.
       if (d[226:224] != 3'd0) return 1'b0;
-      if (dstr != 32'd0) return 1'b0;
+      if (!((rows == 16'd1 && dstr == 32'd0) ||
+            (rows == 16'd2 && dstr == 32'h0000_0800))) return 1'b0;
+      if (rows == 16'd2 && (off_a[11] != 1'b0)) return 1'b0;
       if (rb < 17'(PANEL_WORDS)) return 1'b0;
       if (rb > max_packed) return 1'b0;
       if ((rb % 17'(PANEL_WORDS)) != 17'd0) return 1'b0;
@@ -420,7 +429,9 @@ module sxrv_dma #(
   // A parallel shift of the strobes, one entry per issued read, drained in the same order: the
   // write side has no other way to know which beat of which row it is draining.
   logic [FIFO-1:0][BYTES-1:0] spipe_q;
+  logic [FIFO-1:0]            srow_q;
   logic [PTR-1:0]             sp_wr_q, sp_rd_q;
+  logic                       err_row_q;
   logic [BW-1:0]              sh_beat;
   logic [BYTES-1:0]           strb_now;
   logic                       body_rd_ok, body_wr_ok;
@@ -437,19 +448,25 @@ module sxrv_dma #(
                     : (state_q == S_BODY) ? body_rd_ok
                     : 1'b0;
   assign rd_addr_o  = (state_q == S_DESC) ? daddr_q
-                    : src_q + ADDR_W'(row_q * BW'(sstr_q)) + ADDR_W'(rbeat_q << sh_beat);
+                    : src_q + (ADDR_W'(row_q) * ADDR_W'(sstr_q)) + ADDR_W'(rbeat_q << sh_beat);
   assign rd_issue   = (state_q == S_BODY) && rd_valid_o && rd_ready_i;
 
   // The strobes travel with the beat in a pipe drained in issue order.
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       spipe_q <= '1;
+      srow_q  <= '0;
       sp_wr_q <= '0;
       sp_rd_q <= '0;
     end else begin
-      if (rd_issue) spipe_q[sp_wr_q] <= strb_now;
+      if (rd_issue) begin
+        spipe_q[sp_wr_q] <= strb_now;
+        srow_q[sp_wr_q]  <= row_q[0];
+      end
       if (rd_issue) sp_wr_q <= sp_wr_q + PTR'(1);
-      if (rd_return) sp_rd_q <= sp_rd_q + PTR'(1);
+      // Descriptor fetch returns use the same read data channel but not the body strobe/row
+      // pipe; only a body return pops the pipe head.
+      if ((state_q == S_BODY) && rd_return) sp_rd_q <= sp_rd_q + PTR'(1);
     end
   end
 
@@ -470,7 +487,7 @@ module sxrv_dma #(
 
   assign wr_valid_o = pack_q ? pk_out_valid : pk_in_valid;
   assign wr_addr_o  = pack_q ? pk_out_addr
-                    : dst_q + ADDR_W'(wrow_q * BW'(dstr_q)) + ADDR_W'(wbeat_q << sh_beat);
+                    : dst_q + (ADDR_W'(wrow_q) * ADDR_W'(dstr_q)) + ADDR_W'(wbeat_q << sh_beat);
   assign wr_data_o  = pack_q ? pk_out_data : fifo_data_q[wr_ptr_q];
   assign wr_strb_o  = pack_q ? pk_out_strb : fifo_strb_q[wr_ptr_q];
   assign wr_pop     = pack_q ? (pk_in_valid && pk_in_ready) : (pk_in_valid && wr_ready_i);
@@ -649,6 +666,7 @@ module sxrv_dma #(
       aux_done_o  <= 1'b0;
       aux_fault_o <= 1'b0;
       aux_desc_o  <= '0;
+      err_row_q   <= 1'b0;
     end else begin
       aux_done_o  <= 1'b0;
       aux_fault_o <= 1'b0;
@@ -658,6 +676,8 @@ module sxrv_dma #(
       // descriptor in hand and nothing yet written.
       if (flush_i && (state_q == S_DESC)) killed_q <= 1'b1;
       if (mem_err_i) err_q <= 1'b1;
+      if (mem_err_i && rd_return && !err_q)
+        err_row_q <= srow_q[sp_rd_q];
         case (state_q)
           S_IDLE: begin
             if (aux_valid_i && aux_ready_o) begin
@@ -665,6 +685,7 @@ module sxrv_dma #(
               aux_exec_q  <= 1'b0;
               err_q       <= 1'b0;
               killed_q    <= 1'b0;
+              err_row_q   <= 1'b0;
               if (aux_exec_i) begin
                 if (desc_ok_f(aux_desc_i)) begin
                   src_q       <= ADDR_W'(aux_desc_i[63:0]);
@@ -712,6 +733,7 @@ module sxrv_dma #(
               aux_exec_q  <= 1'b0;
               err_q       <= 1'b0;
               killed_q    <= 1'b0;
+              err_row_q   <= 1'b0;
               state_q     <= S_DESC;
             end
           end
@@ -817,7 +839,19 @@ module sxrv_dma #(
                 wbeat_q <= '0;
                 if (last_row) begin
                   perf_o_q <= perf_o_q + 32'd1;
-                  state_q  <= S_DRAIN;
+                  // A stream auxiliary panel fill only needs its write beats handed to the feed;
+                  // the feed unpacks completed rows in the background and reports panel READY
+                  // separately to the group manager. Finish on the last beat when everything
+                  // else is already drained instead of spending an extra S_DRAIN cycle.
+                  if (aux_exec_q && dst_panel_q && !pack_q && !err_now && mem_idle_i) begin
+                    state_q     <= S_IDLE;
+                    aux_exec_q  <= 1'b0;
+                    killed_q    <= 1'b0;
+                    err_q       <= 1'b0;
+                    aux_done_o  <= 1'b1;
+                  end else begin
+                    state_q <= S_DRAIN;
+                  end
                 end else begin
                   wrow_q <= wrow_q + BW'(1);
                 end
@@ -854,8 +888,11 @@ end
   assign perf_bytes_o = perf_b_q;
   assign perf_ops_o   = perf_o_q;
   assign wr_last_o = wr_pop && last_beat_of_row && last_row;
+  assign wr_eol_o  = wr_pop && last_beat_of_row;
   assign fault_pulse_o = fault_pulse;
   assign dst_panel_o   = dst_panel_q;
+  assign fault_row_o   = err_row_q;
+  assign aux_exec_busy_o = aux_exec_q;
 
   // synopsys translate_off
   initial begin

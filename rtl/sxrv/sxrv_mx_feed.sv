@@ -54,12 +54,19 @@ module sxrv_mx_feed #(
     input  logic                        dst_valid_i,
     output logic                        dst_ready_o,
     input  logic                        dst_last_i,
+    // End of one descriptor row. Packed pair descriptors write A on row 0 and B on row 1, so
+    // the feed commits each packed buffer at its own row end, not only at transfer end.
+    input  logic                        dst_eol_i,
     input  logic [ADDR_W-1:0]           dst_addr_i,
     input  logic [BYTES*8-1:0]          dst_data_i,
     input  logic [BYTES-1:0]            dst_strb_i,
     input  logic                        dst_err_i,
     input  logic                        dst_fault_i,
     output logic                        dst_idle_o,
+    // Write-side idle: all beats of the transfer have been consumed by the feed, but emitters
+    // may still be unpacking completed buffers into the operand stores. The matrix-stream
+    // auxiliary path uses this to release the DMA engine while unpack continues.
+    output logic                        dst_wr_idle_o,
     // Stream metadata and cleanup. `fill_meta_i` describes the panel currently being written
     // when the fill comes from the stream producer; `panel_meta_o` returns the metadata latched
     // per physical buffer so the group manager can identify the logical K-block in each panel.
@@ -126,22 +133,33 @@ module sxrv_mx_feed #(
   logic                     discard_q;
   logic                     err_q;
   logic [31:0]              commits_q, aborts_q, stalls_q;
-  // Packed INT8 delivery: bytes arrive in the +0x1000 panel window, one contiguous byte stream
-  // per panel, and are expanded to one live byte per 32-bit word when the transfer ends.
-  logic [PACK_MAX_BYTES-1:0][7:0] pack_buf_q;
-  logic [PLW-1:0]           pack_len_q;
-  logic                     pack_emit_q;
-  logic [STEP_W-1:0]        pack_emit_step_q;
-  logic [PW_COUNT-1:0]      pack_steps_q;
-  logic [1:0]               pack_buf_sel_q;
-  logic                     pack_op_q, pack_panel_q;
+  // Packed INT8 delivery: bytes arrive in the +0x1000 window and each physical panel has its
+  // own byte buffer so a row can be unpacked while the next A/B row is still arriving. Completed
+  // rows queue in order and the single unpack emitter walks one step per cycle into the A or B
+  // operand store.
+  logic [4*PACK_MAX_BYTES-1:0][7:0] pack_buf_q;
+  logic [PLW-1:0]           pack_len_q [4];
+  logic [3:0]               pack_rcv_q;
+  logic [3:0]               pack_pend_q;
+  logic [1:0]               pack_pend_fifo_q [4];
+  logic [1:0]               pack_pend_wr_q, pack_pend_rd_q;
+  logic [2:0]               pack_pend_cnt_q;
+  logic [1:0]               emit_buf_q;
+  logic [STEP_W-1:0]        emit_step_q;
+  logic                     emit_active_q;
+  logic [1:0]               emit_sel_buf_c;
+  logic                     emit_valid_c;
+  logic [STEP_W-1:0]        emit_step_c;
+  logic [PW_COUNT-1:0]      emit_steps_c;
+  logic                     emit_fire_c, emit_last_c, pack_commit_c;
   logic [9:0]               pack_addr_off_c;
   logic                     packed_c;
   logic [PLW-1:0]           pack_new_len_c;
   logic [N-1:0][31:0]       pack_emit_data_c;
-  logic                     pack_beat_c;
-  logic                     pack_emit_fire_c;
-  logic                     pack_last_step_c;
+  logic                     pack_beat_c, pack_eol_c;
+  logic                     pack_buf_busy_c;
+  logic [3:0]               pend_set_c, pend_clr_c;
+  logic                     pend_pop_c;
 
   // ------------------------------------------------------------------ address decode
   logic [ADDR_W-1:0]        offset_c;
@@ -195,42 +213,62 @@ module sxrv_mx_feed #(
   assign commit_c    = dst_last_i;
   assign sel_ready_c = op_c ? b_wr_ready_i : a_wr_ready_i;
 
+  assign pack_buf_busy_c = pack_pend_q[buf_c] ||
+                           (emit_active_q && (emit_buf_q == buf_c));
   assign dst_ready_o = !normal_c ? 1'b1
-                      : packed_c  ? (!pack_emit_q && state_ok_c)
+                      : packed_c  ? (state_ok_c && !pack_buf_busy_c)
                       :             (state_ok_c && (row_completes_c ? sel_ready_c : 1'b1));
   assign emit_c      = dst_valid_i && dst_ready_o && normal_c && !packed_c && row_completes_c;
   assign partial_c   = dst_valid_i && dst_ready_o && normal_c && !packed_c && !row_completes_c;
   assign pack_beat_c = dst_valid_i && dst_ready_o && normal_c && packed_c;
+  assign pack_eol_c  = pack_beat_c && dst_eol_i;
 
   // Count the valid packed bytes of this beat (within one panel buffer) and append to the count
-  // of the transfer so far. A fresh panel starts from zero, a continuation adds.
+  // of that buffer so far. A fresh buffer starts from zero, a continuation adds.
   always_comb begin
     int unsigned cnt;
+    logic [PLW-1:0] base;
     cnt = 0;
     for (int unsigned b = 0; b < BYTES; b++) begin
       automatic int unsigned idx;
       idx = int'(pack_addr_off_c) + b;
       if (dst_strb_i[b] && (idx < PACK_MAX_BYTES)) cnt++;
     end
-    if (tgt_state_c == FS_FREE)
-      pack_new_len_c = PLW'(cnt);
-    else
-      pack_new_len_c = pack_len_q + PLW'(cnt);
+    base = (tgt_state_c == FS_FREE) ? '0 : pack_len_q[buf_c];
+    pack_new_len_c = base + PLW'(cnt);
   end
+
+  // Pending order FIFO push/pop.
+  always_comb begin
+    pend_set_c = '0;
+    pend_clr_c = '0;
+    if (pack_eol_c) pend_set_c[buf_c] = 1'b1;
+    pend_pop_c = emit_fire_c && !emit_active_q;
+    if (pend_pop_c) pend_clr_c[emit_sel_buf_c] = 1'b1;
+  end
+
+  // Select the active emitter or the next pending buffer. When idle the first step is presented
+  // combinationally, so a queued row starts without an extra setup cycle.
+  always_comb begin
+    emit_sel_buf_c = emit_active_q ? emit_buf_q : pack_pend_fifo_q[pack_pend_rd_q];
+    emit_valid_c   = !clear_ready_i && (emit_active_q || (pack_pend_cnt_q != '0));
+    emit_step_c    = emit_active_q ? emit_step_q : '0;
+    emit_steps_c   = PW_COUNT'(int'(pack_len_q[emit_sel_buf_c]) >> LOG_N);
+    emit_last_c    = emit_valid_c && (emit_steps_c != '0) &&
+                     (int'(emit_step_c) == (int'(emit_steps_c) - 1));
+  end
+  assign emit_fire_c   = emit_valid_c && (emit_sel_buf_c[1] ? b_wr_ready_i : a_wr_ready_i);
+  assign pack_commit_c = emit_fire_c && emit_last_c;
 
   // Expand one packed step into N 32-bit words with the byte in lane 0 (upper lanes zero, as
   // the INT8 FEDP reads all four bytes and the other three must be a zero product).
   always_comb begin
     for (int unsigned w = 0; w < N; w++) begin
       automatic int unsigned idx;
-      idx = int'(pack_emit_step_q) * N + w;
-      pack_emit_data_c[w] = {24'd0, pack_buf_q[(idx < PACK_MAX_BYTES) ? idx : 0]};
+      idx = int'(emit_sel_buf_c) * PACK_MAX_BYTES + int'(emit_step_c) * N + w;
+      pack_emit_data_c[w] = {24'd0, pack_buf_q[(idx < 4*PACK_MAX_BYTES) ? idx : 0]};
     end
   end
-
-  assign pack_emit_fire_c = pack_emit_q && (pack_op_q ? b_wr_ready_i : a_wr_ready_i);
-  assign pack_last_step_c = pack_emit_q && (pack_steps_q != '0) &&
-                            (int'(pack_emit_step_q) == (int'(pack_steps_q) - 1));
 
   always_comb begin
     a_wr_en_o     = 1'b0;
@@ -245,20 +283,20 @@ module sxrv_mx_feed #(
     b_wr_panel_o  = panel_c;
     b_wr_step_o   = step_c;
     b_wr_data_o   = row_full_c;
-    if (pack_emit_q) begin
-      if (!pack_op_q) begin
+    if (emit_valid_c) begin
+      if (!emit_sel_buf_c[1]) begin
         a_wr_en_o     = 1'b1;
-        a_wr_start_o  = (pack_emit_step_q == '0);
-        a_wr_commit_o = pack_last_step_c;
-        a_wr_panel_o  = pack_panel_q;
-        a_wr_step_o   = pack_emit_step_q;
+        a_wr_start_o  = (emit_step_c == '0);
+        a_wr_commit_o = emit_last_c;
+        a_wr_panel_o  = emit_sel_buf_c[0];
+        a_wr_step_o   = emit_step_c;
         a_wr_data_o   = pack_emit_data_c;
       end else begin
         b_wr_en_o     = 1'b1;
-        b_wr_start_o  = (pack_emit_step_q == '0);
-        b_wr_commit_o = pack_last_step_c;
-        b_wr_panel_o  = pack_panel_q;
-        b_wr_step_o   = pack_emit_step_q;
+        b_wr_start_o  = (emit_step_c == '0);
+        b_wr_commit_o = emit_last_c;
+        b_wr_panel_o  = emit_sel_buf_c[0];
+        b_wr_step_o   = emit_step_c;
         b_wr_data_o   = pack_emit_data_c;
       end
     end else if (dst_valid_i && normal_c && !packed_c && row_completes_c && state_ok_c) begin
@@ -280,8 +318,13 @@ module sxrv_mx_feed #(
       if (st_q[s] == FS_FILL) any_fill_c = 1'b1;
   end
 
-  assign abort_o    = dst_err_i || dst_fault_i;
-  assign dst_idle_o = !any_fill_c && !row_partial_q && !discard_q && !err_q && !pack_emit_q;
+  // An error during a packed receive row cannot disturb a previously completed row that is
+  // already being unpacked into an operand store (its FILL there must survive); only expanded
+  // fills need the operand-store abort pulse. The abort counter still records every error.
+  assign abort_o    = (dst_err_i || dst_fault_i) && !emit_active_q;
+  assign dst_idle_o = !any_fill_c && !row_partial_q && !discard_q && !err_q &&
+                      !emit_active_q && (pack_pend_cnt_q == '0);
+  assign dst_wr_idle_o = !row_partial_q && !discard_q && !err_q;
   assign panel_state_o = st_q;
 
   // ------------------------------------------------------------------ state
@@ -297,13 +340,18 @@ module sxrv_mx_feed #(
       discard_q             <= 1'b0;
       err_q                 <= 1'b0;
       pack_buf_q            <= '0;
-      pack_len_q            <= '0;
-      pack_emit_q           <= 1'b0;
-      pack_emit_step_q      <= '0;
-      pack_steps_q          <= '0;
-      pack_buf_sel_q        <= '0;
-      pack_op_q             <= 1'b0;
-      pack_panel_q          <= 1'b0;
+      for (int unsigned s = 0; s < 4; s++) begin
+        pack_len_q[s]        <= '0;
+        pack_pend_fifo_q[s]  <= '0;
+      end
+      pack_rcv_q            <= '0;
+      pack_pend_q           <= '0;
+      pack_pend_wr_q        <= '0;
+      pack_pend_rd_q        <= '0;
+      pack_pend_cnt_q       <= '0;
+      emit_buf_q            <= '0;
+      emit_step_q           <= '0;
+      emit_active_q         <= 1'b0;
       commits_q             <= '0;
       aborts_q              <= '0;
       stalls_q              <= '0;
@@ -315,16 +363,6 @@ module sxrv_mx_feed #(
           st_q[s]   <= FS_FREE;
           meta_q[s] <= '0;
         end
-      // Stream abort/wait cleanup: READY buffers have no consumer and return to FREE. An ACTIVE
-      // panel belongs to a live consumer and is left to its normal release path.
-      if (clear_ready_i) begin
-        for (int unsigned s = 0; s < 4; s++)
-          if (st_q[s] == FS_READY) begin
-            st_q[s]   <= FS_FREE;
-            meta_q[s] <= '0;
-          end
-      end
-
       // Error handling: abort every partial fill and swallow the rest of the transfer. The
       // store's FILL state is dropped by the abort pulse through the unit. A descriptor fault
       // clears the discard latch because there will be no more beats.
@@ -332,14 +370,13 @@ module sxrv_mx_feed #(
         err_q           <= 1'b1;
         row_partial_q   <= 1'b0;
         panel_started_q <= '0;
-        pack_len_q      <= '0;
-        pack_emit_q     <= 1'b0;
-        pack_emit_step_q<= '0;
-        pack_steps_q    <= '0;
+        pack_rcv_q      <= '0;
         for (int unsigned s = 0; s < 4; s++)
-          if (st_q[s] == FS_FILL) begin
-            st_q[s] <= FS_FREE;
-            meta_q[s] <= '0;
+          if ((st_q[s] == FS_FILL) && !pack_pend_q[s] &&
+              !(emit_active_q && (emit_buf_q == 2'(s)))) begin
+            st_q[s]       <= FS_FREE;
+            meta_q[s]     <= '0;
+            pack_len_q[s] <= '0;
           end
         if (dst_valid_i && !dst_last_i) discard_q <= 1'b1;
       end
@@ -348,14 +385,13 @@ module sxrv_mx_feed #(
         discard_q       <= 1'b0;
         row_partial_q   <= 1'b0;
         panel_started_q <= '0;
-        pack_len_q      <= '0;
-        pack_emit_q     <= 1'b0;
-        pack_emit_step_q<= '0;
-        pack_steps_q    <= '0;
+        pack_rcv_q      <= '0;
         for (int unsigned s = 0; s < 4; s++)
-          if (st_q[s] == FS_FILL) begin
-            st_q[s] <= FS_FREE;
-            meta_q[s] <= '0;
+          if ((st_q[s] == FS_FILL) && !pack_pend_q[s] &&
+              !(emit_active_q && (emit_buf_q == 2'(s)))) begin
+            st_q[s]       <= FS_FREE;
+            meta_q[s]     <= '0;
+            pack_len_q[s] <= '0;
           end
       end
 
@@ -382,39 +418,59 @@ module sxrv_mx_feed #(
         st_q[buf_c]           <= FS_FILL;
       end
 
-      // Packed input beats fill the byte buffer; the expansion into panel steps starts after
-      // the transfer's last beat has landed.
+      // Packed input beats fill the addressed panel's own byte buffer. Each row completion
+      // queues that buffer for the unpack emitter, which may run concurrently with the next
+      // row's DMA beats.
       if (pack_beat_c) begin
-        if ((tgt_state_c == FS_FREE) && normal_c)
+        if (tgt_state_c == FS_FREE)
           meta_q[buf_c] <= fill_meta_i;
         for (int unsigned b = 0; b < BYTES; b++) begin
           automatic int unsigned idx;
-          idx = int'(pack_addr_off_c) + b;
-          if (dst_strb_i[b] && (idx < PACK_MAX_BYTES))
+          idx = int'(buf_c) * PACK_MAX_BYTES + int'(pack_addr_off_c) + b;
+          if (dst_strb_i[b] && (int'(pack_addr_off_c) + b < PACK_MAX_BYTES))
             pack_buf_q[idx] <= dst_data_i[b*8 +: 8];
         end
-        if (tgt_state_c == FS_FREE) begin
-          st_q[buf_c]     <= FS_FILL;
-          pack_buf_sel_q  <= buf_c;
-          pack_op_q       <= op_c;
-          pack_panel_q    <= panel_c;
-        end
-        pack_len_q <= pack_new_len_c;
-        if (dst_last_i) begin
-          pack_steps_q    <= PW_COUNT'(int'(pack_new_len_c) >> LOG_N);
-          pack_emit_step_q<= '0;
-          pack_emit_q     <= 1'b1;
-        end
+        if (tgt_state_c == FS_FREE)
+          st_q[buf_c] <= FS_FILL;
+        pack_len_q[buf_c] <= pack_new_len_c;
+        pack_rcv_q[buf_c] <= !dst_eol_i;
       end
 
-      if (pack_emit_fire_c) begin
-        if (pack_last_step_c) begin
-          st_q[pack_buf_sel_q] <= FS_READY;
-          pack_emit_q          <= 1'b0;
-          pack_emit_step_q     <= '0;
-          pack_len_q           <= '0;
+      // Pending-order FIFO push on a row completion and count update.
+      if (pack_eol_c) begin
+        pack_pend_fifo_q[pack_pend_wr_q] <= buf_c;
+        pack_pend_wr_q <= pack_pend_wr_q + 2'd1;
+      end
+      if (pend_pop_c)
+        pack_pend_rd_q <= pack_pend_rd_q + 2'd1;
+      if (pack_eol_c || pend_pop_c)
+        pack_pend_q <= (pack_pend_q & ~pend_clr_c) | pend_set_c;
+      case ({pack_eol_c, pend_pop_c})
+        2'b10:   pack_pend_cnt_q <= pack_pend_cnt_q + 3'd1;
+        2'b01:   pack_pend_cnt_q <= pack_pend_cnt_q - 3'd1;
+        default: pack_pend_cnt_q <= pack_pend_cnt_q;
+      endcase
+
+      // Unpack emitter advance/commit.
+      if (emit_fire_c) begin
+        if (!emit_active_q) begin
+          if (emit_last_c) begin
+            st_q[emit_sel_buf_c]       <= FS_READY;
+            pack_len_q[emit_sel_buf_c] <= '0;
+          end else begin
+            emit_active_q <= 1'b1;
+            emit_buf_q    <= emit_sel_buf_c;
+            emit_step_q   <= STEP_W'(1);
+          end
         end else begin
-          pack_emit_step_q <= pack_emit_step_q + STEP_W'(1);
+          if (emit_last_c) begin
+            emit_active_q         <= 1'b0;
+            emit_step_q           <= '0;
+            st_q[emit_buf_q]      <= FS_READY;
+            pack_len_q[emit_buf_q]<= '0;
+          end else begin
+            emit_step_q <= emit_step_q + STEP_W'(1);
+          end
         end
       end
 
@@ -449,10 +505,34 @@ module sxrv_mx_feed #(
           st_q[{1'b1, panel_cancel_panel_i}] <= FS_READY;
       end
 
-      if ((emit_c && dst_last_i) ||
-          (pack_emit_fire_c && pack_last_step_c))
+      // Stream abort/wait cleanup: once the producer is idle every stream-owned panel state
+      // and queued unpack row returns to FREE. An ACTIVE panel belongs to a live consumer and
+      // is left to its normal release path.
+      if (clear_ready_i) begin
+        for (int unsigned s = 0; s < 4; s++) begin
+          if ((st_q[s] == FS_READY) || (st_q[s] == FS_FILL)) begin
+            st_q[s]       <= FS_FREE;
+            meta_q[s]     <= '0;
+            pack_len_q[s] <= '0;
+          end
+        end
+        pack_rcv_q      <= '0;
+        pack_pend_q     <= '0;
+        pack_pend_wr_q  <= '0;
+        pack_pend_rd_q  <= '0;
+        pack_pend_cnt_q <= '0;
+        emit_buf_q      <= '0;
+        emit_step_q     <= '0;
+        emit_active_q   <= 1'b0;
+        row_partial_q   <= 1'b0;
+        panel_started_q <= '0;
+        discard_q       <= 1'b0;
+        err_q           <= 1'b0;
+      end
+
+      if ((emit_c && dst_last_i) || pack_commit_c)
         commits_q <= commits_q + 32'd1;
-      if (abort_o)              aborts_q  <= aborts_q + 32'd1;
+      if (dst_err_i || dst_fault_i) aborts_q <= aborts_q + 32'd1;
       if (dst_valid_i && !dst_ready_o) stalls_q <= stalls_q + 32'd1;
     end
   end

@@ -220,7 +220,8 @@ module sxrv_mx_operand #(
       end
       if (clear_ready_i) begin
         for (int unsigned p = 0; p < PW; p++)
-          if (pstate_q[p] == P_READY) pstate_q[p] <= P_IDLE;
+          if ((pstate_q[p] == P_READY) || (pstate_q[p] == P_FILL))
+            pstate_q[p] <= P_IDLE;
       end
       if (rd_valid_o) perf_read_q[rd_panel_i] <= perf_read_q[rd_panel_i] + 32'd1;
     end

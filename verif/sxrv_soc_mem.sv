@@ -158,9 +158,11 @@ module sxrv_soc_axi_port #(
   logic [1:0]        sl_resp [RD_SLOTS];
   logic [15:0]       sl_wait [RD_SLOTS];
 
-  logic [SLOT_W-1:0] rr_q;         // where the round-robin search starts
   logic [SLOT_W-1:0] pick;
   logic              pick_vld;
+  logic [31:0]       sl_age [RD_SLOTS];
+  logic [31:0]       age_q;
+  logic [31:0]       pick_age;
   logic              ar_fire;
   logic              rd_fire;      // a beat was taken this cycle
 
@@ -174,25 +176,21 @@ module sxrv_soc_axi_port #(
       if (!sl_vld[i] && (i < int'(osd_i))) ar_ready = 1'b1;
   end
 
-  // The slot to return a beat from: every live slot whose latency has expired, first one at or
-  // after the round-robin pointer, then wrapping. One beat per cycle, so the port never offers
-  // more than the bus can carry.
+  // The slot to return a beat from: among live slots whose latency has expired, return the
+  // oldest accepted burst first. This is the in-order guarantee an AXI master relies on for
+  // transactions sharing one ARID; the earlier round-robin pick could interleave two beats of
+  // the same-ID A and B row bursts, which the port's single ordered read path cannot reorder.
   always_comb begin
     pick      = '0;
     pick_vld  = 1'b0;
+    pick_age  = 32'hFFFF_FFFF;
     for (int unsigned k = 0; k < RD_SLOTS; k++) begin
-      int unsigned idx;
-      idx = (int'(rr_q) + k) % RD_SLOTS;
-      if (!pick_vld && sl_vld[idx] && (sl_wait[idx] == 16'd0)) begin
-        pick     = SLOT_W'(idx);
+      if (sl_vld[k] && (sl_wait[k] == 16'd0) &&
+          (!pick_vld || (sl_age[k] < pick_age))) begin
+        pick     = SLOT_W'(k);
         pick_vld = 1'b1;
+        pick_age = sl_age[k];
       end
-    end
-    // With one slot the search has one candidate and the loop above already finds it; this keeps
-    // the single-slot case readable next to the general one.
-    if (RD_SLOTS == 1) begin
-      pick     = '0;
-      pick_vld = sl_vld[0] && (sl_wait[0] == 16'd0);
     end
   end
 
@@ -205,9 +203,10 @@ module sxrv_soc_axi_port #(
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      rr_q <= '0;
+      age_q <= '0;
       for (int unsigned i = 0; i < RD_SLOTS; i++) begin
         sl_vld[i]  <= 1'b0;
+        sl_age[i]  <= '0;
         sl_id[i]   <= '0;
         sl_addr[i] <= '0;
         sl_len[i]  <= '0;
@@ -238,6 +237,8 @@ module sxrv_soc_axi_port #(
           end
         if (found) begin
           sl_vld[slot]  <= 1'b1;
+          sl_age[slot]  <= age_q;
+          age_q         <= age_q + 32'd1;
           sl_id[slot]   <= ar_id;
           sl_addr[slot] <= ar_addr;
           sl_len[slot]  <= ar_len;
@@ -250,7 +251,6 @@ module sxrv_soc_axi_port #(
 
       // Beats: the picked slot advances by its transfer size, and the last one frees the slot.
       if (rd_fire) begin
-        rr_q <= pick + SLOT_W'(1);
         if (sl_beat[pick] == sl_len[pick]) begin
           sl_vld[pick] <= 1'b0;
         end else begin

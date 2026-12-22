@@ -15,14 +15,15 @@
 //   completion tag                 must equal the tag carried by mxstream.start
 //   first_panel                    starting physical panel (alternates each block)
 //
-// The producer fetches the descriptor through the DMA engine's auxiliary fetch port, validates
-// it, then walks the blocks in order. Each block is delivered as one synthetic packed-panel
-// descriptor for A followed by one for B into the idle physical panel; the bootstrapped DMA
-// engine's panel tap reaches the same sxrv_mx_feed, and the fill metadata sideband tells the feed
-// which group tag, generation, logical sequence and K length the panel belongs to. The producer
-// never waits for a consumer to retire a block; when both panels are READY it simply waits for
-// the target panel pair to become FREE again. That backpressure is what lets the VIQ's
-// `vmmacc.s` loop pace the stream with no per-block software wait or fence.
+// Each block is delivered as one synthetic packed-pair descriptor with two rows: row 0 is A and
+// row 1 is B, targeting the packed A/B buffers of the same physical panel (the B destination is
+// 0x800 bytes after the A destination in the panel window). The source row stride carries the
+// difference between the B and A block pointers, so one auxiliary DMA execution streams both
+// operands, lets the DMA port issue the two row bursts back-to-back, and lets the feed unpack A
+// while B is still arriving. The producer advances as soon as the DMA has accepted all write
+// beats (the DMA's auxiliary path is released from feed-unpack drain) and waits only for the next
+// target panel pair to be FREE. The VIQ's `vmmacc.s` still consumes at its own pace; no software
+// wait/fence is needed per block.
 
 `ifndef SXRV_MX_STREAM_SV
 `define SXRV_MX_STREAM_SV
@@ -55,6 +56,7 @@ module sxrv_mx_stream #(
     input  logic                        aux_done_i,
     input  logic                        aux_fault_i,
     input  logic [255:0]                aux_desc_data_i,
+    input  logic                        aux_fault_row_i,
     // ------------------------------------------------------------------ group manager events
     output logic                        desc_valid_o,
     output logic [2:0]                  desc_tag_o,
@@ -81,8 +83,8 @@ module sxrv_mx_stream #(
 
   localparam int unsigned LOG_BYTES = (BYTES > 1) ? $clog2(BYTES) : 1;
   localparam logic [31:0] PACK_A0 = 32'h4000_1000;
-  localparam logic [31:0] PACK_B0 = 32'h4000_1800;
   localparam logic [31:0] PACK_PANEL_STEP = 32'h0000_0400;
+  localparam logic [31:0] PACK_PAIR_STRIDE = 32'h0000_0800;
   localparam logic [2:0]  FS_FREE = 3'd0;
 
   typedef enum logic [3:0] {
@@ -90,10 +92,7 @@ module sxrv_mx_stream #(
     S_FETCH_REQ     = 4'd1,
     S_FETCH_WAIT    = 4'd2,
     S_BLOCK_WAIT    = 4'd3,
-    S_A_REQ         = 4'd4,
-    S_A_WAIT        = 4'd5,
-    S_B_REQ         = 4'd6,
-    S_B_WAIT        = 4'd7,
+    S_FILL_WAIT     = 4'd4,
     S_PRODUCER_DONE = 4'd8,
     S_FAILED        = 4'd9
   } state_e;
@@ -153,7 +152,8 @@ module sxrv_mx_stream #(
            (aux_desc_data_i[242:240] == 3'(tag_q)) &&
            (p_a_base64[63:32] == 32'd0) && (p_b_base64[63:32] == 32'd0) &&
            (p_a_base[LOG_BYTES-1:0] == '0) && (p_b_base[LOG_BYTES-1:0] == '0) &&
-           (p_end_a < ((64'd1 << ADDR_W) + 64'd1)) && (p_end_b < ((64'd1 << ADDR_W) + 64'd1)) &&
+           (p_end_a < ((64'd1 << ADDR_W) + 64'd1)) &&
+           (p_end_b < ((64'd1 << ADDR_W) + 64'd1)) &&
            ((p_blocks == 16'd1) ||
             ((p_a_stride[LOG_BYTES-1:0] == '0) &&
              (p_b_stride[LOG_BYTES-1:0] == '0) &&
@@ -172,9 +172,14 @@ module sxrv_mx_stream #(
   logic [31:0] blk_bytes;
   logic        blk_panel;
   logic [31:0] blk_src_a, blk_src_b;
-  logic [31:0] blk_dst_a, blk_dst_b;
-  logic        panel_pair_free;
+  logic [15:0] issue_seq_c;
+  logic [3:0]  issue_k_c;
+  logic [31:0] issue_bytes_c;
+  logic        issue_panel_c;
+  logic [31:0] issue_src_a_c, issue_src_b_c, issue_dst_a_c;
+  logic        issue_pair_free_c;
 
+  // Current block metadata/fault address.
   always_comb begin
     if ((blocks_q != 16'd0) && (prod_seq_q == (blocks_q - 16'd1)) && (k_last_q != 4'd0))
       blk_k = k_last_q;
@@ -184,22 +189,45 @@ module sxrv_mx_stream #(
     blk_panel = first_panel_q ^ prod_seq_q[0];
     blk_src_a = a_base_q + (32'(prod_seq_q) * a_stride_q);
     blk_src_b = b_base_q + (32'(prod_seq_q) * b_stride_q);
-    blk_dst_a = PACK_A0 + (32'(blk_panel) * PACK_PANEL_STEP);
-    blk_dst_b = PACK_B0 + (32'(blk_panel) * PACK_PANEL_STEP);
-    panel_pair_free = (panel_state_i[blk_panel] == FS_FREE) &&
-                      (panel_state_i[2 + blk_panel] == FS_FREE);
   end
 
-  function automatic logic [255:0] mk_packed_desc(input logic [31:0] src,
-                                                  input logic [31:0] dst,
+  // The descriptor being issued, which is the next block on the same cycle the previous
+  // transfer reports completion, so the DMA engine can accept it without an idle cycle.
+  always_comb begin
+    if ((state_q == S_FILL_WAIT) && aux_done_i && !aux_fault_i &&
+        (blocks_q != 16'd0) && (prod_seq_q != (blocks_q - 16'd1)))
+      issue_seq_c = prod_seq_q + 16'd1;
+    else
+      issue_seq_c = prod_seq_q;
+    if ((blocks_q != 16'd0) && (issue_seq_c == (blocks_q - 16'd1)) && (k_last_q != 4'd0))
+      issue_k_c = k_last_q;
+    else
+      issue_k_c = k_steps_q;
+    issue_bytes_c = 32'(issue_k_c) * 32'(N);
+    issue_panel_c = first_panel_q ^ issue_seq_c[0];
+    issue_src_a_c = a_base_q + (32'(issue_seq_c) * a_stride_q);
+    issue_src_b_c = b_base_q + (32'(issue_seq_c) * b_stride_q);
+    issue_dst_a_c = PACK_A0 + (32'(issue_panel_c) * PACK_PANEL_STEP);
+    issue_pair_free_c = (panel_state_i[issue_panel_c] == FS_FREE) &&
+                        (panel_state_i[2 + issue_panel_c] == FS_FREE);
+  end
+
+  // A two-row packed-panel descriptor: row 0 reads A and writes the panel's packed A buffer;
+  // row 1 reads B (source stride = B pointer - A pointer, modulo ADDR_W) and writes the packed B
+  // buffer (destination stride = the fixed +0x800 panel-pair offset).
+  function automatic logic [255:0] mk_packed_pair(input logic [31:0] src_a,
+                                                  input logic [31:0] src_b,
+                                                  input logic [31:0] dst_a,
                                                   input logic [15:0] bytes);
     logic [255:0] d;
     begin
       d = '0;
-      d[63:0]    = {32'd0, src};
-      d[127:64]  = {32'd0, dst};
-      d[207:192] = 16'd1;      // one packed row
-      d[223:208] = bytes;      // packed byte count = k * N
+      d[63:0]    = {32'd0, src_a};
+      d[127:64]  = {32'd0, dst_a};
+      d[159:128] = src_b - src_a;
+      d[191:160] = PACK_PAIR_STRIDE;
+      d[207:192] = 16'd2;
+      d[223:208] = bytes;
       return d;
     end
   endfunction
@@ -225,15 +253,22 @@ module sxrv_mx_stream #(
         aux_valid_o = group_any_i;
         aux_addr_o  = desc_addr_q;
       end
-      S_A_REQ: begin
-        aux_valid_o = group_any_i;
+      S_BLOCK_WAIT: begin
+        aux_valid_o = group_any_i && issue_pair_free_c;
         aux_exec_o  = 1'b1;
-        aux_desc_o  = mk_packed_desc(blk_src_a, blk_dst_a, 16'(blk_bytes));
+        aux_desc_o  = mk_packed_pair(issue_src_a_c, issue_src_b_c, issue_dst_a_c,
+                                     16'(issue_bytes_c));
       end
-      S_B_REQ: begin
-        aux_valid_o = group_any_i;
+      S_FILL_WAIT: begin
+        // Back-to-back handoff: when the current transfer completes and the next block's panel
+        // pair is already FREE, present the next pair descriptor in the same cycle. The DMA
+        // engine is idle at this point and accepts it on the completion edge without a bubble.
+        aux_valid_o = group_any_i && aux_done_i && !aux_fault_i &&
+                      (blocks_q != 16'd0) && (prod_seq_q != (blocks_q - 16'd1)) &&
+                      issue_pair_free_c;
         aux_exec_o  = 1'b1;
-        aux_desc_o  = mk_packed_desc(blk_src_b, blk_dst_b, 16'(blk_bytes));
+        aux_desc_o  = mk_packed_pair(issue_src_a_c, issue_src_b_c, issue_dst_a_c,
+                                     16'(issue_bytes_c));
       end
       default: ;
     endcase
@@ -250,15 +285,14 @@ module sxrv_mx_stream #(
   assign desc_bad_cause_o = ((state_q == S_FETCH_WAIT) && aux_fault_i && !aux_done_i)
                             ? 4'd7 : 4'd2;
 
-  assign prod_fault_valid_o   = group_any_i && (state_q == S_A_WAIT || state_q == S_B_WAIT) &&
-                                aux_fault_i;
+  assign prod_fault_valid_o   = group_any_i && (state_q == S_FILL_WAIT) && aux_fault_i;
   assign prod_fault_tag_o     = tag_q;
   assign prod_fault_seq_o     = prod_seq_q;
-  assign prod_fault_operand_o = (state_q == S_B_WAIT);
+  assign prod_fault_operand_o = aux_fault_row_i;
   assign prod_fault_cause_o   = 4'd7;
-  assign prod_fault_addr_o    = (state_q == S_B_WAIT) ? blk_src_b : blk_src_a;
+  assign prod_fault_addr_o    = aux_fault_row_i ? blk_src_b : blk_src_a;
 
-  assign prod_block_valid_o   = group_any_i && (state_q == S_B_WAIT) &&
+  assign prod_block_valid_o   = group_any_i && (state_q == S_FILL_WAIT) &&
                                 aux_done_i && !aux_fault_i;
   assign prod_block_tag_o     = tag_q;
   assign prod_block_seq_o     = prod_seq_q;
@@ -269,8 +303,7 @@ module sxrv_mx_stream #(
   // ------------------------------------------------------------------ feed metadata sideband
   always_comb begin
     fill_meta_o = '0;
-    if ((state_q == S_A_REQ) || (state_q == S_A_WAIT) ||
-        (state_q == S_B_REQ) || (state_q == S_B_WAIT)) begin
+    if ((state_q == S_BLOCK_WAIT) || (state_q == S_FILL_WAIT)) begin
       fill_meta_o.valid = 1'b1;
       fill_meta_o.tag   = tag_q;
       fill_meta_o.gen   = group_gen_i[tag_q];
@@ -339,31 +372,10 @@ module sxrv_mx_stream #(
         S_BLOCK_WAIT: begin
           if (!group_any_i)
             state_q <= S_IDLE;
-          else if (panel_pair_free)
-            state_q <= S_A_REQ;
+          else if (issue_pair_free_c && aux_ready_i)
+            state_q <= S_FILL_WAIT;
         end
-        S_A_REQ: begin
-          if (!group_any_i)
-            state_q <= S_IDLE;
-          else if (aux_ready_i)
-            state_q <= S_A_WAIT;
-        end
-        S_A_WAIT: begin
-          if (!group_any_i) begin
-            if (aux_done_i || aux_fault_i) state_q <= S_IDLE;
-          end else if (aux_fault_i) begin
-            state_q <= S_FAILED;
-          end else if (aux_done_i) begin
-            state_q <= S_B_REQ;
-          end
-        end
-        S_B_REQ: begin
-          if (!group_any_i)
-            state_q <= S_IDLE;
-          else if (aux_ready_i)
-            state_q <= S_B_WAIT;
-        end
-        S_B_WAIT: begin
+        S_FILL_WAIT: begin
           if (!group_any_i) begin
             if (aux_done_i || aux_fault_i) state_q <= S_IDLE;
           end else if (aux_fault_i) begin
@@ -373,7 +385,10 @@ module sxrv_mx_stream #(
               state_q <= S_PRODUCER_DONE;
             else begin
               prod_seq_q <= prod_seq_q + 16'd1;
-              state_q    <= S_BLOCK_WAIT;
+              if (issue_pair_free_c && aux_ready_i)
+                state_q <= S_FILL_WAIT;
+              else
+                state_q <= S_BLOCK_WAIT;
             end
           end
         end

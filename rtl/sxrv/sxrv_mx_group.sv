@@ -105,7 +105,9 @@ module sxrv_mx_group #(
   // lets the producer see the group disappear on the same clock edge as the wait/fault retirement
   // and return to IDLE in time for a back-to-back start on the very next cycle.
   assign group_any_o  = |(allocated_q & ~slot_clear_c);
-  assign clear_ready_o = cleanup_q;
+  // Wait for the producer to finish any auxiliary DMA transfer before clearing feed/operand
+  // state, so an in-flight fill is not torn out from under its beat handshakes.
+  assign clear_ready_o = cleanup_q && !producer_busy_i;
   for (genvar g = 0; g < TAGS; g++) begin : gen_gen_table
     assign gen_table_o[g] = generation_q[g];
   end

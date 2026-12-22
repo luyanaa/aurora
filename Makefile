@@ -599,7 +599,7 @@ soc-target:
 # sxrv_mx_pkg is here rather than left to the wildcard for the same reason the wildcard cannot be
 # trusted with it: `sxrv_mx_block.sv` sorts before `sxrv_mx_pkg.sv`, so the block was compiled first
 # and the whole SoC stopped with PKGNODECL. The order of an unordered list is not an interface.
-SOC_PKG  := rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_mx_pkg.sv
+SOC_PKG  := rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_sfu_pkg.sv
 SOC_SRCS := $(filter-out $(SOC_PKG),$(wildcard rtl/sxrv/*.sv)) overlay/sxrv_cvxif_shim.sv \
             verif/sxrv_soc_mem.sv verif/tb_sxrv_soc.sv
 

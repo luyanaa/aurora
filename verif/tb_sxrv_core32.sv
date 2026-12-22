@@ -1637,8 +1637,14 @@ module tb_sxrv_core32;
           if (got[31:0] !== 32'(mx_seq_c[m][c] + 5)) bad++;
         end
       check("T33 matrix stream 16-block result matches reference", bad == 0);
+      check("T33 K4 stream steady interval is at most 20 cycles/block",
+            steady_interval <= 20);
       stream_k4_steady = steady_interval;
       stream_k4_wall = wall_cycles;
+      $display("  T33 matrix stream: wall=%0d cycles, steady=%0d cycles/block, block_cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d (%0d%%), feed_stall=%0d, DMA bytes=%0d, FEDP=%0d",
+               wall_cycles, steady_interval, block_cycles, dma_busy_delta, mxu_busy_delta,
+               ov_delta, (mxu_busy_delta != 0) ? (ov_delta * 100 / mxu_busy_delta) : 0,
+               stalls_delta, dbytes_delta, fedp_delta);
     end
 
     // --------------------------- T34 stream first_panel=1 and shorter final block (k_last)
@@ -1788,8 +1794,15 @@ module tb_sxrv_core32;
             (!dut.i_backend.i_mx_group.cleanup_q) &&
             (dut.i_backend.i_mx_group.generation_q[0] == 8'(gen0 + 1)) &&
             (dut.i_backend.mx_feed_panel_state === '0));
-      check("T35 stream fixed overhead is below the explicit double-buffer fit",
-            (fixed_est > 0) && (fixed_est < 33));
+      check("T35 K8 stream steady interval is at most 28 cycles/block",
+            steady_interval <= 28);
+      check("T35 stream fixed overhead is at most 8 cycles/block",
+            (fixed_est > 0) && (fixed_est <= 8));
+      check("T35 effective packed delivery is at least 32 B/cycle",
+            (steady_interval >= stream_k4_steady) &&
+            ((steady_interval - stream_k4_steady) <= 8));
+      check("T35 K8 FEDP utilization is at least 28%",
+            (steady_interval != 0) && (steady_interval * 28 <= 8 * 100));
       stream_epilogue(3'd3, 32'h39000);
       compare_stream_result(32'h39000);
       bad = stream_bad_words;
@@ -2235,6 +2248,16 @@ module tb_sxrv_core32;
             (last_fault_tval[31:0] === cinstr1));
       check("T44 first block retired before the B fault",
             (mxstream_consume_events - cons0) == 1);
+      if (!(((mxstream_prod_fault_events - prod0) == 1) &&
+            (last_mx_prod_fault_tag == 3'd5) &&
+            (last_mx_prod_fault_seq == 16'd1) &&
+            (last_mx_prod_fault_operand == 1'b1) &&
+            (last_mx_prod_fault_cause == 4'd7) &&
+            (last_mx_prod_fault_addr == 32'h40000)))
+        $display("  T44 prod fault: delta=%0d tag=%0d seq=%0d operand=%0b cause=%0d addr=%h",
+                 mxstream_prod_fault_events - prod0, last_mx_prod_fault_tag,
+                 last_mx_prod_fault_seq, last_mx_prod_fault_operand,
+                 last_mx_prod_fault_cause, last_mx_prod_fault_addr);
       check("T44 producer recorded a B operand fault at seq 1",
             ((mxstream_prod_fault_events - prod0) == 1) &&
             (last_mx_prod_fault_tag == 3'd5) &&
