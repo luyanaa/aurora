@@ -331,10 +331,12 @@ mx-elab:
 	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_feed -GN=32 -GBYTES=64 \
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_feed.sv
 
-# The full 32 x 32 core-level acceptance run (reports/16 T28): eight lanes, VLEN = 16 384, the
-# 1 024-FEDP matrix block, DMA panels, GEMM, two RVV half-tile epilogues and stores, all checked.
-# Outside `check` for the same reason `mx-elab` is: hundreds of MB of generated C++ and minutes
-# of compile time, while the routine benches exercise the reduced 8 x 8 geometry.
+# The full 32 x 32 core-level acceptance runs (reports/16 T28-T31): eight lanes, VLEN = 16 384,
+# the 1 024-FEDP matrix block, expanded and packed DMA panels, GEMM, two RVV half-tile epilogues
+# and stores, sixteen-block A/B double-buffer ping-pong clean and under random AXI backpressure,
+# and the combined packed double-buffer path, all checked. Outside `check` for the same reason
+# `mx-elab` is: hundreds of MB of generated C++ and minutes of compile time, while the routine
+# benches exercise the reduced 8 x 8 geometry.
 sim-core32:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core32 --Mdir $(BUILD)/obj_core32 \

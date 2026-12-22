@@ -512,11 +512,13 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — plus the
 streaming frontend at N = 32 / 64-byte beats — and is deliberately **outside** `make check` for the
-same reason `sim-fpu` is. The separate `verif/tb_sxrv_core32.sv` (600 lines, 11 checks) closes the
-full 32 × 32 core-level T28 run under `make sim-core32`: eight lanes, ELEMS = 32, VLEN = 16 384,
-`MX_N = 32`, the real 1 024-FEDP block and the complete DMA → A/B panel → GEMM → RVV epilogue →
-store program, with all 1 024 result words verified. It stays outside `make check` for the same
-compile-size reason: its Verilator build is ~389 MB of generated C++ and about three minutes.
+same reason `sim-fpu` is. The separate `verif/tb_sxrv_core32.sv` (1 261 lines, 56 checks) closes
+the full 32 × 32 core-level T28–T31 runs under `make sim-core32`: eight lanes, ELEMS = 32,
+VLEN = 16 384, `MX_N = 32`, the real 1 024-FEDP block, and the complete programs for expanded
+DMA → GEMM → epilogue (T28), packed INT8 differential (T29), sixteen-block A/B double-buffer
+ping-pong clean and under random AXI backpressure (T30), and packed double-buffer ping-pong
+(T31). It stays outside `make check` for the same compile-size reason: its Verilator build is
+~392 MB of generated C++ and about three minutes (~40 s simulation).
 `make drivers` sees 38 modules, one driver per signal.
 
 What the benches actually establish, in the terms §16.2.7 asked for:
@@ -2081,7 +2083,7 @@ All three implementation steps from the plan have landed:
 
 `make lint`, `make drivers` (38 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
 the 32 x 32 shapes, now including `sxrv_mx_feed` at N = 32), `make sim-core32` (the full 32 x 32
-core acceptance run, 11 checks, 0 errors), `make overlay` (all five patches apply),
+core acceptance run, 56 checks, 0 errors), `make overlay` (all five patches apply),
 `make sim-shim` (64 checks, 0 errors), and `make soc-elab` (the patched CVA6 core, shim, backend
 and `tb_sxrv_soc`) pass; `make sim-fpu` also passes with the shared memory linked into its core
 build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches with **19 821 checks, 0 errors**
@@ -2090,7 +2092,7 @@ build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches w
 the last three and the tile-map addition are described in §16.20.2–§16.21.1). `make check` exits 0
 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 200 checks, 0 errors after the
 T8/T21 fixes and the T22–T25 DMA/VIQ/kill-priority tests, `tb_sxrv_core` is **171** checks, 0
-errors after T11–T27, `tb_sxrv_core32` is 11 checks, 0 errors, `tb_sxrv_groupscore` is 56 checks,
+errors after T11–T27, `tb_sxrv_core32` is 56 checks, 0 errors over T28–T31, `tb_sxrv_groupscore` is 56 checks,
 0 errors, and the wrapper now propagates any bench failure into the make exit status.
 
 ## 16.20 The Vector–Matrix Register Bridge (VMRB)
@@ -2413,16 +2415,52 @@ the feed's row assembler), a `vmmacc.k32` INT8 pass with `k = 4`, two full-regis
 `vmread` half-tiles, SEW-32 `vadd` +5 epilogues and two `vst32` stores. All **1 024 result words**
 match an independent integer matmul; panels commit READY and release at retirement; FEDP-active
 = 4; bridge fill bytes = 4 096 (two full registers), bridge busy = 80 cycles, 11 dispatches and
-`perf_elem = 512` for the full half-tile vector operations. The bench reports **11 checks, 0
-errors** (4 306 simulated cycles including the back-door preload) and runs as `make sim-core32`,
-outside `make check` because the 32 x 32 build is ~389 MB of generated C++ and ~3 minutes.
+`perf_elem = 512` for the full half-tile vector operations. The T28 segment reports **11 checks,
+0 errors** (4 306 simulated cycles including the back-door preload); the same `make sim-core32`
+binary now also runs T29–T31 below and reports **56 checks, 0 errors** in ~40 s, outside `make
+check` because the 32 x 32 build is ~392 MB of generated C++ and ~3 minutes.
 
-The review's T27 and T28 validation items are therefore closed. What remains beyond that list is a
-sustained 32 x 32 A/B double-buffer/T_block benchmark and packed INT8 delivery at 32 x 32; T28
-exercises one K = 4 pass and the full half-tile epilogue at die geometry, while T27 and the packed
-differential stay at the reduced 8 x 8 shape. The 8 x 8 byte figures (128 B half-tile, 1 024 B
-register; 2 176 B for T15's two fills and one drain) must not be scaled linearly to the 32 x 32
-target (2 048 B half-tile, 2 048 B register; 6 KiB for two reads and one write).
+**T29, 32 x 32 packed INT8 differential.** The same A/B matrices are delivered in the expanded
+window as 4 rows × 128 B = 512 B per operand and in the packed +0x1000 window as a contiguous
+4 K-step × 32 byte = 128 B byte stream per operand; the feed expands each byte into one 32-bit
+word. Two k = 4 GEMMs (accumulators 1 and 2) with full 2 KiB half-tile `vmread` / SEW-32 `vadd` +5
+/ `vst32` epilogues both match the independent 1 024-word reference; panels commit READY and
+release at retirement, the two bridge fills move 4 096 bytes each, and DMA useful bytes fall from
+**1 024 to 256 (4x)** with no abort or fault. **12 checks, 0 errors.**
+
+**T30, 32 x 32 A/B double-buffer steady ping-pong.** Sixteen resident `store = 0` K-blocks
+accumulate 16 independent A_i (32 × 4) and B_i (4 × 32) pairs over explicit panel 0/1, with the
+next pair's 64 B-aligned descriptor pair issued before the current `vmmacc`, a wait on the next B
+completion and a fence before the next pass; all 1 024 result words match `sum_{i=0..15} A_i B_i`.
+Measured clean: **1 167 wall cycles, 71 steady done-to-done cycles/block, 64 block-active cycles
+(4 per K-block), 1 056 DMA-busy cycles, 549 MXU-busy cycles, 525 overlap cycles (95% of MXU-busy
+time), 0 feed stalls, 16 384 useful DMA bytes (16 × 1 024), 64 FEDP-active cycles, 0 reloads**;
+all four panel buffers are FREE afterwards. A random-backpressure phase gates all five channels of
+both AXI ports pseudo-randomly over the same 16 blocks: **162 stall cycles, 1 303 wall cycles, 80
+steady cycles/block, 64 block-active cycles, 1 192 DMA-busy cycles, 613 MXU-busy cycles, 589
+overlap cycles, 0 feed stalls, 16 384 DMA bytes, 64 FEDP-active cycles**, all 1 024 result words
+exact, no fault and no reload. The arithmetic (4 cycles/block) is hidden under the next panel-pair
+DMA; the ~71-cycle clean interval sits just above the ~66-cycle average DMA busy time, so the loop
+is DMA/control limited rather than the sum of DMA and compute. **22 checks, 0 errors.**
+
+**T31, 32 x 32 packed A/B double-buffer.** The same sixteen-block double-buffer loop is repeated
+with every A_i and B_i delivered from the +0x1000 packed window as a 128 B stream and expanded
+into the idle panel while the other panel computes. All 1 024 result words still match the same
+`sum_{i=0..15} A_i B_i` reference; panels are freed, no auto-reload or fault occurs, and the DMA
+useful bytes are **4 096 (16 × 256)** against 16 384 for the expanded T30 loop. Measured: **815
+wall cycles, 49 steady cycles/block, 64 block-active cycles, 704 DMA-busy cycles, 384 MXU-busy
+cycles, 360 overlap cycles (93%), 0 feed stalls, 64 FEDP-active cycles**. **11 checks, 0 errors.**
+This closes the two features together, not only in isolation: packed refill of one panel overlaps
+consumption of the other at the full 32 × 32 die geometry.
+
+The review's T27/T28 validation items and the follow-up 32 × 32 packed INT8 and A/B double-buffer
+validation are therefore closed: T29/T31 exercise packed delivery at 32 × 32, T30/T31 exercise
+A/B double buffering clean, under random AXI backpressure and combined with packed refill, with
+every result word checked. No open validation item remains for these paths. The reduced 8 × 8
+byte figures (128 B half-tile, 1 024 B register; 2 176 B for T15's two fills and one drain) must
+not be scaled linearly to the 32 × 32 target; T28–T31 now measure the 32 × 32 geometry directly
+(2 048 B half-tile, two 2 KiB `vmread` fills = 4 096 B, 16 × 1 024 B expanded vs 16 × 256 B packed
+panel traffic, bridge busy 80 cycles for the T28 two-half epilogue).
 
 ## 16.22 Sources
 
