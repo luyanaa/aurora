@@ -267,6 +267,18 @@ module sxrv_mx_block #(
     input  logic [2:0]                tile_rd_id_i,
     input  logic                      tile_rd_shadow_i,
     input  logic [$clog2(NSLOT)-1:0]  tile_rd_slot_i,
+    // ------------------------------------------------------------------ bridge row write
+    // The VMRB data path writes one accumulator row at a time while the block is idle. A
+    // shadow-slot target writes `slot_q[br_wr_slot_i][br_wr_row_i]`; an SRAM target drives
+    // the banked tile's write port combinationally (used by vmflush to materialize a
+    // committed shadow version into its home). The bridge never runs while an arithmetic
+    // pass or a spill is in flight, so the idle gate is the whole arbitration.
+    input  logic                      br_wr_en_i,
+    input  logic                      br_wr_sram_i,
+    input  logic [$clog2(NSLOT)-1:0]  br_wr_slot_i,
+    input  logic [2:0]                br_wr_id_i,
+    input  logic [$clog2(RM)-1:0]     br_wr_row_i,
+    input  logic [RN-1:0][31:0]       br_wr_data_i,
     // ------------------------------------------------------------------ observation
     // The registered shadow read data (row or column, matching `tile_rd_sel_i`). The active
     // working slot, and the pass counter.
@@ -409,6 +421,11 @@ module sxrv_mx_block #(
   logic copy_start;
   assign copy_start = (state_q == S_IDLE) && start_i && preserve_base_i && !spill_i;
 
+  // Bridge SRAM write: only while idle, never in the start cycle, and never in a kill cycle.
+  logic br_sram_wr_fire;
+  assign br_sram_wr_fire = (state_q == S_IDLE) && !start_i && !flush_i &&
+                           br_wr_en_i && br_wr_sram_i;
+
   assign acc_rd_idx_o = (state_q == S_IDLE && !(load_start || copy_start)) ? tile_rd_idx_i
                       : ((state_q == S_IDLE) ? IB_IDX'(0) : acc_rd_idx_o_pad(row_q + IB_ROW'(1)));
 
@@ -546,6 +563,11 @@ module sxrv_mx_block #(
               end else begin
                 state_q <= load_i ? S_LOAD : S_STEP;
               end
+            end else if (br_wr_en_i && !br_wr_sram_i) begin
+              // Bridge row update into a shadow slot. The bridge only addresses the block
+              // while it is idle; a kill suppresses the write through the outer flush gate.
+              for (int unsigned c = 0; c < RN; c++)
+                slot_q[br_wr_slot_i][br_wr_row_i][c] <= br_wr_data_i[c];
             end
           end
           S_LOAD: begin
@@ -684,11 +706,14 @@ module sxrv_mx_block #(
   // A store materializes the complete tile, not only the rows inside the M tail: the tile map
   // publishes SRAM as the committed home and frees the slots, so a row left stale would be
   // architectural data loss. Tail suppression belongs to the compute, not to the write-back.
-  // A spill writes the whole committed slot home as well.
-  assign acc_wr_en_o   = (state_q == S_STORE);
-  assign acc_wr_id_o   = acc_id_q;
-  assign acc_wr_row_o  = row_q;
-  assign acc_wr_data_o = spill_q ? slot_q[base_slot_q][row_q] : slot_q[work_slot_q][row_q];
+  // A spill writes the whole committed slot home as well. While the block is idle the bridge
+  // may use the same write port to materialize a committed shadow row by row (vmflush).
+  assign acc_wr_en_o   = (state_q == S_STORE) || br_sram_wr_fire;
+  assign acc_wr_id_o   = (state_q == S_STORE) ? acc_id_q : br_wr_id_i;
+  assign acc_wr_row_o  = (state_q == S_STORE) ? row_q : br_wr_row_i;
+  assign acc_wr_data_o = (state_q == S_STORE)
+                         ? (spill_q ? slot_q[base_slot_q][row_q] : slot_q[work_slot_q][row_q])
+                         : br_wr_data_i;
   assign base_saved_o  = (state_q == S_COPY) && (row_q == IB_ROW'(RM - 1)) && !flush_i;
   assign shadow_rd_data_o = shadow_rd_data_q;
   assign tile_o        = slot_q[work_slot_q];

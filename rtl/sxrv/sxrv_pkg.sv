@@ -84,6 +84,10 @@
 // | 0x2B custom-1  | 001           |                               | dma.2d       | OP_DMA2D  | DMA   |
 // | 0x2B custom-1  | 010           | tag = inst[17:15]             | dma.wait     | OP_DMA_WAIT|-    |
 // | 0x2B custom-1  | 011           |                               | vrgather.acc | OP_VGATHER| HOLSU |
+// | 0x2B custom-1  | 100           | vreg=[11:7], acc=[17:15], half=[20] | vmread.v  | OP_VMREAD | MXU/bridge |
+// | 0x2B custom-1  | 101           | vreg=[11:7], acc=[17:15], half=[20] | vmwrite.v | OP_VMWRITE| MXU/bridge |
+// | 0x2B custom-1  | 110           | acc=[17:15], half=[20] reserved 0| vmzero.m     | OP_VMZERO | MXU/bridge |
+// | 0x2B custom-1  | 111           | acc=[17:15], half=[20] reserved 0| vmflush.m    | OP_VMFLUSH| MXU/bridge |
 //
 //   * vfdiv decodes so that it is *recognised* (a legal RVV instruction, not an
 //     illegal one) and faults at the VFU, which has no divide datapath.
@@ -359,7 +363,13 @@ package sxrv_pkg;
     OP_FENCE_V    = 5'd14, // fence.v                      (custom-0, funct3 = 111)
     OP_DMA_WAIT   = 5'd15, // dma.wait(tag)                (custom-1, funct3 = 010)
     OP_VSCATTER   = 5'd16, // indexed store                (0x27, mop = 01)
-    OP_VSETVL     = 5'd17  // vsetvli / vsetivli / vsetvl  (0x57, funct3 = 111)
+    OP_VSETVL     = 5'd17, // vsetvli / vsetivli / vsetvl  (0x57, funct3 = 111)
+    // Vector-Matrix Register Bridge (VMRB): explicit exchange between the VRF and the
+    // accumulator pool without a memory round trip. The layout lives in the custom-1 map below.
+    OP_VMREAD     = 5'd18, // vmread.v   committed accumulator half-tile -> VRF
+    OP_VMWRITE    = 5'd19, // vmwrite.v  VRF half-tile -> COW accumulator working version
+    OP_VMZERO     = 5'd20, // vmzero.m   allocate a zeroed accumulator working version
+    OP_VMFLUSH    = 5'd21  // vmflush.m  materialize the committed accumulator to SRAM
   } op_e;
 
   // ---------------------------------------------------------------------------
@@ -437,6 +447,13 @@ package sxrv_pkg;
   localparam logic [2:0] C1_DMA2D     = 3'd1;
   localparam logic [2:0] C1_DMA_WAIT  = 3'd2;
   localparam logic [2:0] C1_VRGACC    = 3'd3;
+  // VMRB fields: [11:7] is the VRF register (vd), [17:15] the accumulator id, and bit 20
+  // the half-tile selector (0 = rows 0..15, 1 = rows 16..31 for the 32-row tile). Bits [19:18],
+  // [24:21] and [25] are reserved; bit 12 belongs to funct3 and is not a field.
+  localparam logic [2:0] C1_VMREAD    = 3'd4;         // VMRB: committed accumulator slice -> VRF
+  localparam logic [2:0] C1_VMWRITE   = 3'd5;         // VMRB: VRF slice -> COW accumulator
+  localparam logic [2:0] C1_VMZERO    = 3'd6;         // VMRB: allocate a zeroed accumulator version
+  localparam logic [2:0] C1_VMFLUSH   = 3'd7;         // VMRB: materialize the committed accumulator
 
   // ---------------------------------------------------------------------------
   // Names kept only for consumers that are in flight elsewhere
@@ -864,6 +881,12 @@ package sxrv_pkg;
               d.op          = OP_VMMACC;
               d.fu          = FU_MXU;
               d.writes_vreg = 1'b0;   // accumulates into a tile
+              // The raw R-type fields are not vector operands for a matrix pass. Zeroing
+              // vs1/vs2/vd here keeps the queue from inventing a VRF RAW dependency on the
+              // k/fmt/tile bit patterns that happen to alias architectural registers.
+              d.vd          = '0;
+              d.vs1         = '0;
+              d.vs2         = '0;
               // k (inst[19:15]), fmt (inst[24:22]), vm and the tile index (inst[11:7]) are
               // *not* decoded here: they are read by `sxrv_mxu` off `disp_req_t.instr`, and a
               // malformed one is that unit's illegal-instruction fault, not the decoder's. The
@@ -885,7 +908,45 @@ package sxrv_pkg;
               d.fu          = FU_HOLSU;
               d.writes_vreg = 1'b0;
             end
-            default: ;                      // funct3 = 4..7: not assigned
+            // VMRB. The vector register named by [11:7] is the only VRF operand, and it is
+            // carried in vd so that the renamer allocates it for a read and the queue reads
+            // the old mapping (via reads_vd) for a write. The accumulator id and half select
+            // are read by sxrv_mxu off the instruction word, exactly as vmmacc's fields are.
+            C1_VMREAD: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VMREAD;
+              d.fu          = FU_MXU;
+              d.writes_vreg = 1'b1;
+              d.vs1         = '0;
+              d.vs2         = '0;
+            end
+            C1_VMWRITE: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VMWRITE;
+              d.fu          = FU_MXU;
+              d.writes_vreg = 1'b0;
+              d.vs1         = '0;
+              d.vs2         = '0;
+            end
+            C1_VMZERO: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VMZERO;
+              d.fu          = FU_MXU;
+              d.writes_vreg = 1'b0;
+              d.vd          = '0;
+              d.vs1         = '0;
+              d.vs2         = '0;
+            end
+            C1_VMFLUSH: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VMFLUSH;
+              d.fu          = FU_MXU;
+              d.writes_vreg = 1'b0;
+              d.vd          = '0;
+              d.vs1         = '0;
+              d.vs2         = '0;
+            end
+            default: ;                      // funct3 = 4..7 in the old map: now VMRB
           endcase
         end
         default: d.valid = 1'b0;
@@ -914,11 +975,35 @@ package sxrv_pkg;
     return sxrv_decode(instr).wb;
   endfunction
 
-  // Does this operation touch memory? Used for in-order memory dispatch.
+  // Is this one of the Vector-Matrix Register Bridge operations? They are the only
+  // instructions that move accumulator words through the VRF without a memory address.
+  function automatic logic sxrv_is_bridge(input op_e op);
+    return (op == OP_VMREAD) || (op == OP_VMWRITE) ||
+           (op == OP_VMZERO) || (op == OP_VMFLUSH);
+  endfunction
+
+  // Any instruction that owns the matrix accumulator state for its duration. The MXU is a
+  // single context, and the queue also uses this to keep accumulator operations ordered with
+  // respect to each other rather than only with memory operations.
+  function automatic logic sxrv_is_acc(input op_e op);
+    return (op == OP_VMMACC) || sxrv_is_bridge(op);
+  endfunction
+
+  // Does this operation read the two R-type vector source fields (vs1/vs2)? Matrix operations
+  // carry immediate shapes in those bits, and a bridge write names its VRF source in the vd
+  // field instead (through reads_vd). The queue uses this to avoid inventing RAW dependencies
+  // from a matrix opcode's immediate fields.
+  function automatic logic sxrv_uses_vrf_sources(input op_e op);
+    return !((op == OP_VMMACC) || sxrv_is_bridge(op));
+  endfunction
+
+  // Does this operation touch memory? Used for in-order memory dispatch. The bridge is listed
+  // with the memory class as well because it shares the VRF fill/drain ports that the load and
+  // store units own; classifying it here keeps the backend's single-owner assumption intact.
   function automatic logic sxrv_is_mem(input op_e op);
     return (op == OP_VLD) || (op == OP_VST) || (op == OP_VLD_ACC) ||
            (op == OP_VST_ACC) || (op == OP_VGATHER) || (op == OP_VSCATTER) ||
-           (op == OP_DMA2D);
+           (op == OP_DMA2D) || sxrv_is_bridge(op);
   endfunction
 
   // Does the operation write memory? A store has a side effect the pipeline cannot undo, so the
@@ -942,7 +1027,12 @@ package sxrv_pkg;
   // retire commit (reports/16 section 16.19.3), so the grant remains the pre-retire permission to
   // write and not the commit itself.
   function automatic logic sxrv_commits_tile(input op_e op);
-    return (op == OP_VMMACC);
+    // vmmacc publishes its arithmetic version; vmwrite and vmzero publish a COW working
+    // version at retirement too. vmflush has no pending version of its own (it moves the
+    // already-committed version to SRAM and updates the map when the rows are complete), but
+    // it is named here so the sequencer's publication wire is uniform for matrix ops.
+    return (op == OP_VMMACC) || (op == OP_VMWRITE) ||
+           (op == OP_VMZERO) || (op == OP_VMFLUSH);
   endfunction
 
   // Does the operation launch a copy engine that writes memory on its own? A `dma.2d` descriptor
@@ -957,7 +1047,10 @@ package sxrv_pkg;
   // The commit gate as the queue asks it, once, so that the units that consume the grant and the
   // one predicate that produces it cannot drift apart.
   function automatic logic sxrv_needs_commit(input op_e op);
-    return sxrv_is_store(op) || sxrv_commits_tile(op) || sxrv_launches_dma(op);
+    // Only irreversible side effects wait for the head pre-retire grant. A bridge COW write
+    // lives in an unpublished working slot and a flush writes only a copy of the committed
+    // version, so neither takes this grant; vmmacc's store still does.
+    return sxrv_is_store(op) || (op == OP_VMMACC) || sxrv_launches_dma(op);
   endfunction
 
   // ---------------------------------------------------------------------------
@@ -1234,9 +1327,16 @@ package sxrv_pkg;
           ((instr[14:12] == F3_OPFVV) || (instr[14:12] == F3_OPFVF)) &&
           (instr[31:26] == F6_VFMACC))
         return 1'b1;
-      // 3. store forms read their data register from bits [11:7].
-      if ((d.op == OP_VST) || (d.op == OP_VSCATTER) || (d.op == OP_VST_ACC))
+      // 3. store forms read their data register from bits [11:7]. The VRF-to-accumulator
+      //    bridge write uses the same field as its source register, and it is always a read
+      //    of the old mapping regardless of tail policy.
+      if ((d.op == OP_VST) || (d.op == OP_VSCATTER) || (d.op == OP_VST_ACC) ||
+          (d.op == OP_VMWRITE))
         return 1'b1;
+      // The other bridge forms either write a complete VRF slice (vmread) or do not touch the
+      // VRF at all (vmzero/vmflush); none of them merges a tail from the old vd.
+      if ((d.op == OP_VMREAD) || (d.op == OP_VMZERO) || (d.op == OP_VMFLUSH))
+        return 1'b0;
       // 2a. mask-undisturbed: a masked load under vma = 0 copies the elements the mask clears out of
       // the old destination, so it reads vd for the same reason a tail merge does. It is the same
       // register lifetime and the same dependency; only which bit of vtype asks for it differs.

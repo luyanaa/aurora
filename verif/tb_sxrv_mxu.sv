@@ -86,6 +86,22 @@ module tb_sxrv_mxu;
   logic [2:0]         tile_rd_id;
   logic [N-1:0][31:0] tile_rd_data;
   logic               busy;
+  // Bridge VRF port: this bench drives the matrix-pass path, so the fill/drain side is tied to
+  // an always-ready sink. The bridge operations themselves are covered by tb_sxrv_vmrb and the
+  // core-level matrix bridge tests.
+  logic               bridge_busy;
+  logic [3:0]         br_fill_en;
+  logic [5:0]         br_fill_reg;
+  logic [5:0]         br_fill_elem;
+  logic [3:0][511:0]  br_fill_data;
+  logic [3:0][63:0]   br_fill_be;
+  logic [3:0]         br_drain_en;
+  logic [5:0]         br_drain_reg;
+  logic [5:0]         br_drain_elem;
+  logic [3:0]         br_drain_valid;
+  logic [3:0][511:0]  br_drain_data;
+  logic [3:0]         br_drain_ready;
+  logic [3:0]         br_drain_win_ready;
   // The commit grant, and the park it leaves behind. `grant_auto` is the sequencer's level model -
   // "the instruction I hold is the oldest thing in the machine" - and `grant_manual` is what the
   // gate tests drive instead, because the whole point of those tests is a grant that is late,
@@ -147,6 +163,20 @@ module tb_sxrv_mxu;
       .tile_rd_idx_i  (tile_rd_idx),
       .tile_rd_id_i   (tile_rd_id),
       .tile_rd_data_o (tile_rd_data),
+      .bridge_busy_o  (bridge_busy),
+      .br_fill_en_o   (br_fill_en),
+      .br_fill_reg_o  (br_fill_reg),
+      .br_fill_elem_o (br_fill_elem),
+      .br_fill_data_o (br_fill_data),
+      .br_fill_be_o   (br_fill_be),
+      .br_fill_ready_i({4{1'b1}}),
+      .br_drain_en_o  (br_drain_en),
+      .br_drain_reg_o (br_drain_reg),
+      .br_drain_elem_o(br_drain_elem),
+      .br_drain_valid_i(br_drain_valid),
+      .br_drain_data_i(br_drain_data),
+      .br_drain_ready_i(br_drain_ready),
+      .br_drain_win_ready_i(br_drain_win_ready),
       .busy_o         (busy),
       .commit_wait_o  (commit_wait),
       .tile_o         (tile),
@@ -189,6 +219,23 @@ module tb_sxrv_mxu;
     // `zero` is instr[12]: the two spare bits below the k field are 14:13 and 12, and the decoder
     // reads bit 12.
     return {6'd0, vm, fmt, 2'd0, k, 2'd0, zero, tile, 7'h2B};
+  endfunction
+
+  // A VMRB bridge command for the unit-level bench. The row/fill/drain paths are not driven
+  // here; vmzero exercises allocation, row zeroing, pending publication and rollback with no
+  // VRF operand at all.
+  function automatic sxrv_pkg::disp_req_t mk_br_zero(input logic [2:0] acc,
+                                                      input int unsigned idx);
+    sxrv_pkg::disp_req_t r;
+    r            = '0;
+    r.idx        = idx[IDX_W-1:0];
+    r.instr      = {6'd0, 1'b0, 3'd0, 1'b0, 1'b0, 2'd0, acc, sxrv_pkg::C1_VMZERO, 5'd0, 7'h2B};
+    r.fu         = sxrv_pkg::FU_MXU;
+    r.op         = sxrv_pkg::OP_VMZERO;
+    r.vl         = 64'(N);
+    r.xid        = XID_W'(16'hBEEF);
+    r.writes_vreg = 1'b0;
+    return r;
   endfunction
 
   function automatic sxrv_pkg::disp_req_t mk_req(input logic [4:0] k, input logic [2:0] fmt,
@@ -566,6 +613,10 @@ module tb_sxrv_mxu;
     flush      = 1'b0;
     disp_valid = 1'b0;
     disp_req   = '0;
+    br_drain_valid = '0;
+    br_drain_data = '0;
+    br_drain_ready = '0;
+    br_drain_win_ready = '0;
     grant_auto   = 1'b1;
     grant_manual = 1'b0;
     grant_idx    = '0;
@@ -1315,6 +1366,47 @@ module tb_sxrv_mxu;
               longint'(perf_retire_wait) - longint'(wait0), 0);
     $display("H2 resident throughput: 64 passes in %0d block cycles (%0d/pass vs %0d one-shot; %0d/op with handshake)",
              cyc1 - cyc0, (cyc1 - cyc0) / 64, int'(PASS_CYCLES), int'(OP_RESIDE));
+
+    // ---------------------------------------------------------------- Z VMRB bridge control
+    // vmzero through the MXU exercises the bridge's tile-map start/allocation, its row writes
+    // into the working slot, the pending record, and the retire publication/kill paths without
+    // needing a live VRF fill/drain model (the bridge unit bench and the core T12 cover the
+    // data path).
+    begin
+      sxrv_pkg::disp_req_t breq;
+      do_reset;
+      quiet = 1'b1;
+      ret_auto = 1'b0;
+      breq = mk_br_zero(3'd3, 5'd9);
+      dispatch(breq);
+      wait_done("Z vmzero pending", 500, cyc1);
+      check_bit("Z vmzero reports ready at the unit", disp_ready, 1'b0);
+      check_bit("Z vmzero leaves a pending map record", i_dut.tm_pending, 1'b1);
+      check_int("Z vmzero has not published before retire",
+                longint'(i_dut.i_tilemap.map_q[3].loc), longint'(MXLOC_SRAM));
+      flush_pulse();
+      cycle_guard = 0;
+      while (!disp_ready && (cycle_guard < 100)) begin @(negedge clk); cycle_guard++; end
+      check_bit("Z kill drops the vmzero pending version", i_dut.tm_pending, 1'b0);
+      check_int("Z killed vmzero leaves the committed mapping in SRAM",
+                longint'(i_dut.i_tilemap.map_q[3].loc), longint'(MXLOC_SRAM));
+      check_bit("Z unit is ready after the killed vmzero", disp_ready, 1'b1);
+      breq = mk_br_zero(3'd3, 5'd10);
+      dispatch(breq);
+      wait_done("Z vmzero publish", 500, cyc1);
+      ret_manual_valid = 1'b1;
+      ret_manual_idx   = breq.idx;
+      ret_manual_xid   = breq.xid;
+      @(negedge clk);
+      ret_manual_valid = 1'b0;
+      @(negedge clk);
+      check_bit("Z retire publication clears the bridge pending record", i_dut.tm_pending, 1'b0);
+      check_bit("Z vmzero published a resident shadow version",
+                (i_dut.i_tilemap.map_q[3].loc == MXLOC_SHADOW0) ||
+                (i_dut.i_tilemap.map_q[3].loc == MXLOC_SHADOW1), 1'b1);
+      ret_auto = 1'b1;
+      quiet = 1'b0;
+    end
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mxu: %0d failure(s)", errors);

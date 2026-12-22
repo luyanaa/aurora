@@ -260,6 +260,16 @@ package sxrv_mx_pkg;
     mx_loc_e   loc;
   } mx_tile_map_t;
 
+  // The four Vector-Matrix Register Bridge operations, as the bridge engine sees them.
+  // `sxrv_pkg::op_e` keeps the architectural names; this enum is the internal data-movement
+  // command and intentionally contains no decode policy.
+  typedef enum logic [1:0] {
+    MXBR_READ  = 2'd0,  // committed half-tile -> VRF (vmread.v)
+    MXBR_WRITE = 2'd1,  // VRF half-tile -> COW working version (vmwrite.v)
+    MXBR_ZERO  = 2'd2,  // allocate a zeroed working version (vmzero.m)
+    MXBR_FLUSH = 2'd3   // materialize the committed version to SRAM (vmflush.m)
+  } mx_br_op_e;
+
 endpackage
 
 `endif // SXRV_MX_PKG_SV

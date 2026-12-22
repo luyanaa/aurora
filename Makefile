@@ -42,7 +42,8 @@ MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 # is where their own benches live.
 MX   := $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv \
         rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv \
-        rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mxu.sv
+        rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv rtl/sxrv/sxrv_mx_bridge.sv \
+        rtl/sxrv/sxrv_mxu.sv
 # The operand store on its own: panels of A or B with an owner, a length and an epoch
 # (reports/16 section 16.15).
 MXO  := $(PKG) rtl/sxrv/sxrv_mx_operand.sv
@@ -65,7 +66,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
         rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv \
         rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv \
-        rtl/sxrv/sxrv_mxu.sv \
+        rtl/sxrv/sxrv_mx_bridge.sv rtl/sxrv/sxrv_mxu.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
         rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_axi.sv \
         rtl/sxrv/sxrv_backend.sv rtl/sxrv/sxrv_core.sv
@@ -139,6 +140,8 @@ lint:
 	  $(PKG) rtl/sxrv/sxrv_mx_acc.sv rtl/sxrv/sxrv_mx_acc_pool.sv || exit 1
 	@echo "lint sxrv_mx_tilemap"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_tilemap \
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_tilemap.sv || exit 1
+	@echo "lint sxrv_mx_bridge"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_bridge \
+	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_bridge.sv || exit 1
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
 	@echo "lint sxrv_dma_pack"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_pack $(PACK) || exit 1
@@ -249,6 +252,10 @@ sim-mx:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mxu --Mdir $(BUILD)/obj_mxu \
 	  -o sim_mxu $(MX) verif/tb_sxrv_mxu.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_mxu/sim_mxu
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vmrb --Mdir $(BUILD)/obj_vmrb \
+	  -o sim_vmrb $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_bridge.sv \
+	  verif/tb_sxrv_vmrb.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_vmrb/sim_vmrb
 
 # The 2D DMA against a byte-addressable memory model: the descriptor fetch, the two strides, the
 # partial last beat's strobes, the per-tag completion bitmap, six faulting descriptors, and both

@@ -494,20 +494,22 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 | `rtl/sxrv/sxrv_mx_acc.sv` | 115 | one accumulator tile: `bank = r ^ c`, `index = r`, any row or column in one cycle |
 | `rtl/sxrv/sxrv_mx_acc_pool.sv` | 79 | the eight-tile accumulator pool behind one coordinate port |
 | `rtl/sxrv/sxrv_mx_operand.sv` | 242 | the ping-pong operand panel store: epoch, commit, release and kill |
-| `rtl/sxrv/sxrv_mx_tilemap.sv` | 512 | eight accumulators, two slots, one pending version: allocation, publication, rollback, eviction |
-| `rtl/sxrv/sxrv_mx_block.sv` | 727 | the block: PE array, active shadow, load / k-step / gate / store / copy sequencer, tails, counters |
-| `rtl/sxrv/sxrv_mxu.sv` | 918 | the function unit: `vmmacc.k32` decoded, the block behind it, residency, eviction, the panel store, the completion |
+| `rtl/sxrv/sxrv_mx_tilemap.sv` | 542 | eight accumulators, two slots, one pending version: allocation, publication, rollback, eviction, bridge pin/flush |
+| `rtl/sxrv/sxrv_mx_block.sv` | 752 | the block: PE array, active shadow, load / k-step / gate / store / copy sequencer, tails, counters, bridge row write |
+| `rtl/sxrv/sxrv_mx_bridge.sv` | 507 | VMRB half-tile gearbox: fill/drain windows, COW row updates, zero, flush, kill/backpressure |
+| `rtl/sxrv/sxrv_mxu.sv` | 1156 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, the panel store, the completion |
 | `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
 | `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
 | `verif/tb_sxrv_mx_block.sv` | 964 | the pass, the accumulation, the tails, backpressure, residency, preserve copy, counters, 699 checks |
 | `verif/tb_sxrv_mx_operand.sv` | 378 | panel visibility, epochs, ping-pong, release and kill, 39 checks |
-| `verif/tb_sxrv_mx_tilemap.sv` | 912 | shadow lifetime, cold-store preservation, protocol precedence, 1024-operation stress, 10731 checks |
-| `verif/tb_sxrv_mxu.sv` | 1331 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, 7940 checks |
+| `verif/tb_sxrv_mx_tilemap.sv` | 986 | shadow lifetime, cold-store preservation, protocol precedence, 1024-operation stress, bridge pin/flush, 10 757 checks |
+| `verif/tb_sxrv_mxu.sv` | 1423 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, VMRB control, 7 948 checks |
+| `verif/tb_sxrv_vmrb.sv` | 670 | decode and the 32 x 32 bridge gearbox, COW half preservation, zero, flush, backpressure, kill, 87 checks |
 
-`make sim-mx` runs all six: **19 620 checks, 0 errors**. `make lint` adds the seven modules and a
+`make sim-mx` runs all seven: **19 741 checks, 0 errors**. `make lint` adds the modules and a
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — and is
-deliberately **outside** `make check` for the same reason `sim-fpu` is. `make drivers` sees 36
+deliberately **outside** `make check` for the same reason `sim-fpu` is. `make drivers` sees 37
 modules, one driver per signal.
 
 What the benches actually establish, in the terms §16.2.7 asked for:
@@ -1977,7 +1979,7 @@ sequence; T7/T8/T10 and T9 round out the protocol and counters; T11–T14 add th
   accumulators are touched, eviction (≥32), reload and rollback paths are exercised, and mapping and
   counters agree with the model throughout and at the end.
 
-`make drivers` reports 36 modules with one driver per signal, `make lint` is clean including the new
+`make drivers` reports 37 modules with one driver per signal, `make lint` is clean including the new
 top, and `make sim-mx` runs the new bench in sequence with the rest of the matrix unit's.
 
 **`tb_sxrv_mx_block`, 699 checks.** The block's bench carries the storage evidence the tile map
@@ -2017,8 +2019,9 @@ one, requiring the old committed version to survive each. `H` runs 1024 interlea
 over all eight accumulators against a reference model: fedp=3072 (exact 1024 × k), stall=0,
 retire_wait=0, reload=462, evict=420, with every accumulator's final tile matching. `H2` measures 64
 resident K-blocks on one accumulator: 192 block cycles (3 per pass vs 11 one-shot; 6 per op including
-handshake), exact FEDP-active count, and zero reload/stall/retire-wait. `make sim-mx` now runs six
-benches - 161 + 50 + 699 + 39 + 10731 + 7940 = **19 620 checks, 0 errors**.
+handshake), exact FEDP-active count, and zero reload/stall/retire-wait. `make sim-mx` ran six
+benches at that point - 161 + 50 + 699 + 39 + 10731 + 7940 = **19 620 checks, 0 errors**; with
+§16.20's bridge bench and additions the total is **19 741 checks, 0 errors**.
 
 ### 16.19.6 What landed, and what remains
 
@@ -2069,16 +2072,105 @@ All three implementation steps from the plan have landed:
    `tb_sxrv_sequencer` T21 and `tb_sxrv_core` T11b–T11d exercise the grant, wrong-path redirect,
    older-fault flush and committed-copy cases.
 
-`make lint`, `make drivers` (36 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
+`make lint`, `make drivers` (37 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
 the 32 x 32 shape), `make overlay` (all five patches apply), `make sim-shim` (64 checks, 0 errors),
 and `make soc-elab` (the patched CVA6 core, shim, backend and `tb_sxrv_soc`) pass. `make sim-mx`
-runs all six benches with **19 620 checks, 0 errors** (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc` 50,
-`tb_sxrv_mx_block` 699, `tb_sxrv_mx_operand` 39, `tb_sxrv_mx_tilemap` 10731, `tb_sxrv_mxu` 7940).
-`make check` exits 0 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 184 checks, 0
-errors after the T8 and T21 fixes, `tb_sxrv_core` is 66 checks, 0 errors, and the wrapper now
-propagates any bench failure into the make exit status.
+runs the matrix benches with **19 741 checks, 0 errors** (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc`
+50, `tb_sxrv_mx_block` 699, `tb_sxrv_mx_operand` 39, `tb_sxrv_mx_tilemap` 10 757,
+`tb_sxrv_mxu` 7 948, `tb_sxrv_vmrb` 87; the last two and the tile-map addition are described in
+§16.20.2). `make check` exits 0 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 184
+checks, 0 errors after the T8 and T21 fixes, `tb_sxrv_core` is 77 checks, 0 errors, and the
+wrapper now propagates any bench failure into the make exit status.
 
-## 16.20 Sources
+## 16.20 The Vector–Matrix Register Bridge (VMRB)
+
+The matrix accumulators are architectural state in their own pool (eight 32 x 32 FP32 tiles,
+4 KiB each), separate from the vector register file. Moving a tile through memory to use it as
+vector operands or to seed it from a vector result is an unnecessary round trip, and on the
+wide vector register file it is also a bandwidth bottleneck. The Vector–Matrix Register Bridge
+adds four explicit instructions that exchange a half-tile between the accumulator pool and the
+VRF:
+
+| encoding (custom-1, funct6 = 000000, reserved bits zero) | funct3 | fields | instruction | operation |
+| --- | --- | --- | --- | --- |
+| 0x2B | 100 | vreg = [11:7], acc_id = [17:15], half = [20] | `vmread.v` | committed accumulator half-tile → VRF |
+| 0x2B | 101 | vreg = [11:7], acc_id = [17:15], half = [20] | `vmwrite.v` | VRF source → COW working accumulator half |
+| 0x2B | 110 | acc_id = [17:15] | `vmzero.m` | allocate a zeroed accumulator working version |
+| 0x2B | 111 | acc_id = [17:15] | `vmflush.m` | materialize the committed accumulator into its SRAM home |
+
+The VRF field sits in the architectural `vd` position for all forms. `vmread.v` allocates a
+fresh destination physical register and writes the whole half-tile; `vmwrite.v` names its VRF
+source in the same field, which the decoder marks `reads_vd` and the renamer resolves to the old
+physical mapping (the same convention as a store's `vs3`). `vmzero.m` and `vmflush.m` have no VRF
+operand. The accumulator selector is read from the instruction word by `sxrv_mxu`, like
+`vmmacc`'s `k`, `fmt` and `tile` fields, and the decoder zeroes `decoded_t.vs1`/`vs2`/`vd` for
+matrix encodings so an immediate shape never becomes a bogus vector RAW dependency. The half
+selector is bit 20, outside the funct3 field: bit 12 belongs to funct3 (100..111) and cannot
+serve as an independent selector.
+
+A 32 x 32 accumulator is 4 KiB; rows 0..15 and rows 16..31 are two 16 x 32 FP32 half-tiles of
+2 KiB each, matching one SEW-32 LMUL=1 register at VLEN = 16384 and the 1024-bit matrix row port.
+The bridge maps the row-major half-tile word index onto the block-interleaved VRF lane layout:
+lane L owns `2*ELEMS` 32-bit words and each fill/drain window carries 16 FP32 words (8 granules at
+ELEN = 64). At 32 x 32 and eight lanes this is two rows per lane and four fill/drain beats per
+half-tile; at the four-lane simulation shape it is four rows per lane and eight beats. On the
+reduced simulation tile the remaining destination words are zero-filled so the whole destination
+register's readiness frontier is complete; at the die geometry no padding exists.
+
+### 16.20.1 Lifetime, COW and the accumulator invariant
+
+The bridge does not add a fourth kind of accumulator storage. `vmread.v` reads only the committed
+mapping from `sxrv_mx_tilemap` — the shadow slot when resident, the SRAM tile otherwise — and
+issues no AXI traffic and requires no `store = 1`. Its source is pinned for the duration: the tile
+map's `pin_valid_i`/`pin_id_i` excludes both shadow slots and the SRAM home of the pinned
+accumulator from eviction victim selection and reallocation, and the MXU does not accept another
+matrix operation while the bridge owns the unit.
+
+`vmwrite.v` and `vmzero.m` reuse the tile map's COW allocation protocol: a start with `store = 0`
+claims a free destination slot (evicting or spilling an unpinned victim through the same block
+spill path if necessary) while the committed version stays mapped in its old location. The bridge
+writes the selected half-tile rows from its staging buffer into the work slot for `vmwrite.v` and
+copies the *other* half from the committed source into the same work slot, so the unmodified half
+is preserved without touching the committed version. `vmzero.m` writes zero rows to all `RM` rows
+of the work slot. Neither writes SRAM. The tile map receives a matching done pulse when the working
+version is complete and publishes it only on the sequencer's post-retire `ret_commit_valid_o`
+publication: `sxrv_commits_tile` includes `vmmacc`/`vmwrite`/`vmzero`/`vmflush`, while
+`sxrv_needs_commit` keeps the pre-retire grant strictly for stores, `vmmacc` drains and DMA
+launches. A squash before retirement drops the pending work slot and leaves the committed mapping
+untouched — the invariant of §16.19 holds through the bridge.
+
+`vmflush.m` copies every row of the committed version from its shadow slot back to the banked SRAM
+home through `sxrv_mx_block`'s idle bridge write port and then pulses the tile map's
+`flush_done_i`, which atomically rewrites the map to clean `MXLOC_SRAM` and releases the shadow
+slot. If the committed version is already in SRAM the operation is a no-op. A kill during the row
+copy stops further writes and leaves the map pointing at the shadow version; a partially written
+SRAM copy is not architectural because the mapping did not move.
+
+The bridge shares the existing VRF fill/drain ports with HBLSU and HOLSU and the existing MXU
+context/tile map with `vmmacc`. The backend serialises bridge operations against both memory units
+at dispatch (`unit_gate`, and `disp_ready_o` carries the same gate so the queue never records a
+dispatch the unit did not accept) so one owner exists on the fill/drain muxes at a time, and
+`sxrv_viq` places bridge operations in the memory ordering class, serializes all matrix accumulator
+operations (`sxrv_is_acc`) behind older matrix operations, and exempts matrix opcodes from R-type
+vs1/vs2 RAW dependencies while keeping `vmwrite`'s `reads_vd` dependency on its source register.
+
+### 16.20.2 Verification
+
+* `verif/tb_sxrv_vmrb.sv` (87 checks) checks the decode map and predicates, then drives
+  `sxrv_mx_bridge` at the exact 32 x 32 geometry: half-0/half-1 `vmread` gearbox ordering, the
+  8-window full-register fill, `vmwrite` partial-half COW preservation of the other half, full
+  `vmzero`, `vmflush` SRAM materialization and SRAM no-op notification, fill/drain backpressure,
+  and kill abort with no completion or flush notification.
+* `tb_sxrv_mx_tilemap` adds T15 (pinned source is excluded from eviction victim selection) and T16
+  (flush completion switches the map to clean SRAM and releases the shadow slot), for 10 757 checks.
+* `tb_sxrv_mxu` adds Z (vmzero allocation, pending kill rollback, retire publication) for 7 948
+  checks.
+* `tb_sxrv_core` T12 exercises the full instruction path at the reduced 8 x 8 simulation geometry:
+  `vmwrite` half-0 and half-1 with COW preservation, `vmread` with no AXI traffic, `vmzero` clearing
+  both halves, `vmflush` moving the committed shadow to SRAM, retirement publication and the tile
+  map state.
+
+## 16.21 Sources
 
 | what | where | how read |
 | --- | --- | --- |

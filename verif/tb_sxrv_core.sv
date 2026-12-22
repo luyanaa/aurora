@@ -542,6 +542,13 @@ module tb_sxrv_core;
             sxrv_pkg::C1_VMMACC, 5'd3, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
+  // VMRB bridge instruction: custom-1, funct3 selects the operation, vreg in [11:7],
+  // accumulator id in [17:15], half-tile select in bit 12, reserved bits 0.
+  function automatic logic [31:0] enc_bridge(input logic [2:0] f3, input logic [4:0] vreg,
+                                             input logic [2:0] acc, input logic half);
+    return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, f3, vreg, 7'h2B};
+  endfunction
+
   // fence.v: custom-0, funct3 = 111.
   function automatic logic [31:0] enc_fence();
     return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 5'b0, sxrv_pkg::C0_FENCE_V, 5'b0,
@@ -655,6 +662,44 @@ module tb_sxrv_core;
       @(negedge clk);
       data[b*8 +: 8] = ram_rdata;
     end
+  endtask
+
+  // Fill 32 aligned 32-bit words (128 bytes) with base + i, or check them back.
+  task automatic fill_words32(input int unsigned addr, input logic [31:0] base);
+    logic [63:0] pair;
+    for (int unsigned j = 0; j < 16; j++) begin
+      pair = {32'(base + 32'(2*j + 1)), 32'(base + 32'(2*j))};
+      poke64(addr + j*8, pair);
+    end
+  endtask
+
+  task automatic check_words32(input string tag, input int unsigned addr,
+                               input logic [31:0] base);
+    logic [63:0] gotv;
+    int unsigned bad;
+    bad = 0;
+    for (int unsigned j = 0; j < 32; j++) begin
+      pk32(addr + j*4, gotv);
+      if (gotv[31:0] !== (base + 32'(j))) begin
+        bad++;
+        if (bad < 4) $display("  %0s word %0d got %h want %h", tag, j, gotv[31:0], base + 32'(j));
+      end
+    end
+    check($sformatf("%0s (%0d 32-bit words)", tag, 32), bad == 0);
+  endtask
+
+  task automatic check_zero_words32(input string tag, input int unsigned addr);
+    logic [63:0] gotv;
+    int unsigned bad;
+    bad = 0;
+    for (int unsigned j = 0; j < 32; j++) begin
+      pk32(addr + j*4, gotv);
+      if (gotv[31:0] !== 32'd0) begin
+        bad++;
+        if (bad < 4) $display("  %0s word %0d got %h want 0", tag, j, gotv[31:0]);
+      end
+    end
+    check($sformatf("%0s (%0d 32-bit words)", tag, 32), bad == 0);
   endtask
 
   task automatic poke64_8(input int unsigned addr, input logic [63:0] data);
@@ -1583,6 +1628,98 @@ module tb_sxrv_core;
       check("T11d a committed DMA survives a younger redirect", saw_done);
       check("T11d ... without a fault", (fault_cnt == fc0) && (dma_fault[3] === 1'b0));
       check("T11d ... and completes its copy", ok);
+    end
+
+    // ------------------------------------------------ T12 VMRB end to end
+    // Bridge the matrix accumulator pool and the vector register file at the reduced 8 x 8
+    // simulation geometry. The half-tile is the first 32 words of the LMUL=1 SEW-32 register,
+    // which is exactly the 4 x 8 half of the row-major tile. Each vmwrite carries a COW working
+    // version, each vmread reads only the committed mapping and generates no AXI traffic, and
+    // vmflush moves the committed shadow version to SRAM through the block's bridge write port.
+    begin
+      logic [63:0] vt32;
+      int unsigned fc0, ar0, aw0, w0, b0, r0;
+      vt32 = 64'h0000_0000_0000_0010;
+
+      // A into half 0.
+      fill_words32(32'h4000, 32'h1111_0000);
+      issue(enc_vld32(5'd1, 5'd0), 8'd110, 64'h4000, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd1, 3'd0, 1'b0),
+            8'd111, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      fc0 = fault_cnt;
+
+      // vmread emits no AXI transaction at all.
+      ar0 = n_ar; aw0 = n_aw; w0 = n_w; b0 = n_b; r0 = n_r;
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd2, 3'd0, 1'b0),
+            8'd112, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      check("T12 vmread retires without fault", fault_cnt == fc0);
+      check("T12 vmread generates no AXI traffic",
+            (n_ar == ar0) && (n_aw == aw0) && (n_w == w0) && (n_b == b0) && (n_r == r0));
+      issue(enc_vst32(5'd2, 5'd0), 8'd113, 64'h5000, 64'd32, vt32);
+      wait_idle(40000);
+      check_words32("T12 vmwrite half0 -> vmread half0", 32'h5000, 32'h1111_0000);
+
+      // B into half 1, then overwrite half 0 with C. Half 1 must survive.
+      fill_words32(32'h4100, 32'h2222_0000);
+      issue(enc_vld32(5'd3, 5'd0), 8'd114, 64'h4100, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd3, 3'd0, 1'b1),
+            8'd115, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      fill_words32(32'h4200, 32'h3333_0000);
+      issue(enc_vld32(5'd4, 5'd0), 8'd116, 64'h4200, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd4, 3'd0, 1'b0),
+            8'd117, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd5, 3'd0, 1'b1),
+            8'd118, 64'd0, 64'd32, vt32);
+      issue(enc_vst32(5'd5, 5'd0), 8'd119, 64'h5100, 64'd32, vt32);
+      wait_idle(40000);
+      check_words32("T12 vmwrite half0 preserved half1", 32'h5100, 32'h2222_0000);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd6, 3'd0, 1'b0),
+            8'd120, 64'd0, 64'd32, vt32);
+      issue(enc_vst32(5'd6, 5'd0), 8'd121, 64'h5200, 64'd32, vt32);
+      wait_idle(40000);
+      check_words32("T12 vmwrite half0 visible", 32'h5200, 32'h3333_0000);
+
+      // vmzero allocates a zeroed working version and publishes it at retirement.
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd0, 1'b0),
+            8'd122, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd7, 3'd0, 1'b0),
+            8'd123, 64'd0, 64'd32, vt32);
+      issue(enc_vst32(5'd7, 5'd0), 8'd124, 64'h5300, 64'd32, vt32);
+      wait_idle(40000);
+      check_zero_words32("T12 vmzero cleared half0", 32'h5300);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd8, 3'd0, 1'b1),
+            8'd125, 64'd0, 64'd32, vt32);
+      issue(enc_vst32(5'd8, 5'd0), 8'd126, 64'h5400, 64'd32, vt32);
+      wait_idle(40000);
+      check_zero_words32("T12 vmzero cleared half1", 32'h5400);
+
+      // D into half 0, then explicitly materialize the committed version.
+      fill_words32(32'h4300, 32'h4444_0000);
+      issue(enc_vld32(5'd9, 5'd0), 8'd127, 64'h4300, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd9, 3'd0, 1'b0),
+            8'd128, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      check("T12 vmwrite published a resident shadow version",
+            (dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.map_q[0].loc == 2'd1) ||
+            (dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.map_q[0].loc == 2'd2));
+      issue(enc_bridge(sxrv_pkg::C1_VMFLUSH, 5'd0, 3'd0, 1'b0),
+            8'd129, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      check("T12 vmflush materialized the accumulator to its SRAM home",
+            (dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.map_q[0].loc == 2'd0) &&
+            (dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.map_q[0].dirty == 1'b0) &&
+            (dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.map_q[0].valid == 1'b1));
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd10, 3'd0, 1'b0),
+            8'd130, 64'd0, 64'd32, vt32);
+      issue(enc_vst32(5'd10, 5'd0), 8'd131, 64'h5500, 64'd32, vt32);
+      wait_idle(40000);
+      check_words32("T12 vmflush preserved the committed value", 32'h5500, 32'h4444_0000);
+      check("T12 bridge program raised no faults", fault_cnt == fc0);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

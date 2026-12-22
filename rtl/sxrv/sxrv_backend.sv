@@ -204,6 +204,20 @@ module sxrv_backend #(
 
   assign kill = kill_i;
 
+  // VMRB bridge VRF port (from the matrix unit). It shares the lane fill/drain windows with the
+  // two memory units; dispatch serialisation below makes the mux a single-live-source select.
+  logic                              mxu_bridge_busy;
+  logic [N_LANES-1:0]                mxu_br_fill_en;
+  logic [REG_W-1:0]                  mxu_br_fill_reg;
+  logic [ELEM_W-1:0]                 mxu_br_fill_elem;
+  logic [N_LANES-1:0][FILL_BITS-1:0] mxu_br_fill_data;
+  logic [N_LANES-1:0][FILL_BITS/8-1:0] mxu_br_fill_be;
+  logic [N_LANES-1:0]                mxu_br_drain_en;
+  logic [REG_W-1:0]                  mxu_br_drain_reg;
+  logic [ELEM_W-1:0]                 mxu_br_drain_elem;
+  logic                              sel_holsu_fill, sel_hblsu_fill, sel_bridge_fill;
+  logic                              sel_holsu_drain, sel_hblsu_drain, sel_bridge_drain;
+
   // ---------------------------------------------------------------------------
   // Port router: the two dispatch ports are not bound to units
   //
@@ -235,20 +249,32 @@ module sxrv_backend #(
       logic from_p0, from_p1;
       from_p0 = (disp_req_i[0].fu == sxrv_pkg::fu_e'(f));
       from_p1 = (disp_req_i[1].fu == sxrv_pkg::fu_e'(f));
+      unit_req[f] = (disp_valid_i[0] && from_p0) ? disp_req_i[0] : disp_req_i[1];
       // The bus arbitration, as a gate rather than a comment: every term `unit_ready` adds beyond
-      // the unit's own idle belongs here too.
-      if (f == int'(sxrv_pkg::FU_HBLSU))      unit_gate[f] = holsu_ready;
-      else if (f == int'(sxrv_pkg::FU_HOLSU)) unit_gate[f] = hblsu_ready;
-      else                                    unit_gate[f] = 1'b1;
+      // the unit's own idle belongs here too. The VMRB bridge owns the same VRF fill/drain ports
+      // as the memory units, so a bridge offer waits for both memory units to be idle and a
+      // memory offer waits for a bridge operation to finish; once accepted each owner cannot be
+      // displaced mid-transfer.
+      if (f == int'(sxrv_pkg::FU_HBLSU))
+        unit_gate[f] = holsu_ready && !mxu_bridge_busy;
+      else if (f == int'(sxrv_pkg::FU_HOLSU))
+        unit_gate[f] = hblsu_ready && !mxu_bridge_busy;
+      else if (f == int'(sxrv_pkg::FU_MXU))
+        unit_gate[f] = !(sxrv_pkg::sxrv_is_bridge(unit_req[f].op) &&
+                         (hblsu_busy || holsu_busy));
+      else
+        unit_gate[f] = 1'b1;
       unit_valid[f] = ((disp_valid_i[0] && from_p0) || (disp_valid_i[1] && from_p1)) &&
                       unit_gate[f];
-      unit_req[f]   = (disp_valid_i[0] && from_p0) ? disp_req_i[0] : disp_req_i[1];
     end
   end
 
   always_comb begin
     for (int unsigned p = 0; p < DISP_PORTS; p++) begin
-      disp_ready_o[p] = unit_ready[disp_req_i[p].fu];
+      // Ready must include the same gate unit_valid uses. Otherwise a unit can be
+      // offered a valid that its gate suppresses while the queue sees ready and records
+      // a dispatch the unit never accepted.
+      disp_ready_o[p] = unit_ready[disp_req_i[p].fu] && unit_gate[disp_req_i[p].fu];
     end
   end
 
@@ -264,7 +290,9 @@ module sxrv_backend #(
     mem_start    = 1'b0;
     mem_start_pr = '0;
     for (int unsigned f = 0; f < NUM_FU; f++) begin
-      if (((f == int'(sxrv_pkg::FU_HBLSU)) || (f == int'(sxrv_pkg::FU_HOLSU))) &&
+      if (((f == int'(sxrv_pkg::FU_HBLSU)) || (f == int'(sxrv_pkg::FU_HOLSU)) ||
+           ((f == int'(sxrv_pkg::FU_MXU)) &&
+            (unit_req[f].op == sxrv_pkg::OP_VMREAD))) &&
           unit_valid[f] && unit_ready[f] && unit_req[f].writes_vreg) begin
         mem_start    = 1'b1;
         mem_start_pr = unit_req[f].pr_dst;
@@ -402,22 +430,62 @@ module sxrv_backend #(
     end
   end
 
-  assign lane_fill_en   = (holsu_busy ? ho_fill_en   : hb_fill_en)   & {N_LANES{!kill}};
-  assign lane_fill_reg  = holsu_busy ? ho_fill_reg  : hb_fill_reg;
-  // The address the fill port takes is the base of the window, so a gather's granule is rounded down
-  // to the window it lives in and its data, placed at its offset above, lands where the index says.
+  assign sel_holsu_fill   = holsu_busy;
+  assign sel_hblsu_fill   = !holsu_busy && hblsu_busy;
+  assign sel_bridge_fill  = !holsu_busy && !hblsu_busy && mxu_bridge_busy;
+  assign sel_holsu_drain  = holsu_busy;
+  assign sel_hblsu_drain  = !holsu_busy && hblsu_busy;
+  assign sel_bridge_drain = !holsu_busy && !hblsu_busy && mxu_bridge_busy;
+  // The fill port is shared by the loader, gather, and the VMRB bridge. The bridge's fill windows
+  // are already 512-bit per lane; the gather's single granule goes at its window offset.
   always_comb begin
-    lane_fill_elem = hb_fill_elem;
-    if (holsu_busy)
-      for (int unsigned l = 0; l < N_LANES; l++)
+    for (int unsigned l = 0; l < N_LANES; l++) begin
+      lane_fill_en[l]   = 1'b0;
+      lane_fill_reg[l]  = hb_fill_reg[l];
+      lane_fill_elem[l] = hb_fill_elem[l];
+      lane_fill_data[l] = hb_fill_data_d[l];
+      lane_fill_be[l]   = hb_fill_be_d[l];
+      if (sel_holsu_fill) begin
+        lane_fill_en[l]   = ho_fill_en[l];
+        lane_fill_reg[l]  = ho_fill_reg[l];
+        // The address the fill port takes is the base of the window, so a gather's granule is
+        // rounded down to the window it lives in.
         lane_fill_elem[l] = ELEM_W'((int'(ho_fill_elem[l]) / FILL_GRANS) * FILL_GRANS);
+        lane_fill_data[l] = ho_fill_win[l];
+        lane_fill_be[l]   = ho_fill_wbe[l];
+      end else if (sel_hblsu_fill) begin
+        lane_fill_en[l]   = hb_fill_en[l];
+      end else if (sel_bridge_fill) begin
+        lane_fill_en[l]   = mxu_br_fill_en[l];
+        lane_fill_reg[l]  = mxu_br_fill_reg;
+        lane_fill_elem[l] = mxu_br_fill_elem;
+        lane_fill_data[l] = mxu_br_fill_data[l];
+        lane_fill_be[l]   = mxu_br_fill_be[l];
+      end
+      lane_fill_en[l] = lane_fill_en[l] && !kill;
+    end
   end
-  assign lane_fill_data = holsu_busy ? ho_fill_win  : hb_fill_data_d;
-  // The strobes travel with the data: which unit is filling decides both.
-  assign lane_fill_be   = holsu_busy ? ho_fill_wbe  : hb_fill_be_d;
-  assign lane_drain_en  = (holsu_busy ? ho_drain_en   : hb_drain_en) & {N_LANES{!kill}};
-  assign lane_drain_reg  = holsu_busy ? ho_drain_reg  : hb_drain_reg;
-  assign lane_drain_elem = holsu_busy ? ho_drain_elem : hb_drain_elem;
+  // The drain port is shared the same way. The bridge requests all active lane windows for one
+  // window index per beat; the memory units supply per-lane beats.
+  always_comb begin
+    for (int unsigned l = 0; l < N_LANES; l++) begin
+      lane_drain_en[l]   = 1'b0;
+      lane_drain_reg[l]  = hb_drain_reg[l];
+      lane_drain_elem[l] = hb_drain_elem[l];
+      if (sel_holsu_drain) begin
+        lane_drain_en[l]   = ho_drain_en[l];
+        lane_drain_reg[l]  = ho_drain_reg[l];
+        lane_drain_elem[l] = ho_drain_elem[l];
+      end else if (sel_hblsu_drain) begin
+        lane_drain_en[l]   = hb_drain_en[l];
+      end else if (sel_bridge_drain) begin
+        lane_drain_en[l]   = mxu_br_drain_en[l];
+        lane_drain_reg[l]  = mxu_br_drain_reg;
+        lane_drain_elem[l] = mxu_br_drain_elem;
+      end
+      lane_drain_en[l] = lane_drain_en[l] && !kill;
+    end
+  end
   // The drain answers a window and a gather wants one granule out of it. The element is registered
   // here rather than read from the request: the data belongs to the address of the cycle the request
   // was made in, and a unit that advances its index while a read is in flight would take the
@@ -699,8 +767,11 @@ module sxrv_backend #(
   for (genvar f = 0; f < NUM_FU; f++) begin : gen_reserved
     if (f == int'(sxrv_pkg::FU_MXU)) begin : gen_mxu
       sxrv_mxu #(
-          .N  (MX_N),
-          .EPW(MX_EPW)
+          .N    (MX_N),
+          .EPW  (MX_EPW),
+          .LANES(N_LANES),
+          .ELEMS(ELEMS),
+          .REGS (REGS)
       ) u_mxu (
           .clk_i          (clk_i),
           .rst_ni         (rst_ni),
@@ -711,6 +782,20 @@ module sxrv_backend #(
           .done_valid_o   (done_valid_o[f]),
           .done_o         (done_o[f]),
           .perf_done_o    (fu_done[f]),
+          .bridge_busy_o  (mxu_bridge_busy),
+          .br_fill_en_o   (mxu_br_fill_en),
+          .br_fill_reg_o  (mxu_br_fill_reg),
+          .br_fill_elem_o (mxu_br_fill_elem),
+          .br_fill_data_o (mxu_br_fill_data),
+          .br_fill_be_o   (mxu_br_fill_be),
+          .br_fill_ready_i(lane_fill_ready),
+          .br_drain_en_o  (mxu_br_drain_en),
+          .br_drain_reg_o (mxu_br_drain_reg),
+          .br_drain_elem_o(mxu_br_drain_elem),
+          .br_drain_valid_i(lane_drain_valid),
+          .br_drain_data_i(lane_drain_data),
+          .br_drain_ready_i(lane_drain_ready),
+          .br_drain_win_ready_i(lane_drain_win_ready),
           // The commit grant, on the same wires the memory units take. A matrix drain writes the
           // accumulator tile, so it is gated exactly as a store is: the sequencer only grants it
           // once the instruction is the head and nothing older can still fault or be squashed

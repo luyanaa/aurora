@@ -91,6 +91,11 @@ module tb_sxrv_mx_block;
   logic [2:0]         tile_rd_id;
   logic               tile_rd_shadow;
   logic               tile_rd_slot;
+  logic               br_wr_en, br_wr_sram;
+  logic [2:0]         br_wr_id;
+  logic               br_wr_slot;
+  logic [1:0]         br_wr_row;
+  logic [RN-1:0][31:0] br_wr_data;
   logic [RN-1:0][31:0] acc_row;
   logic [RM-1:0][31:0] acc_col;
   logic [RM-1:0][31:0] shadow_rd_data;
@@ -152,6 +157,12 @@ module tb_sxrv_mx_block;
       .tile_rd_id_i (tile_rd_id),
       .tile_rd_shadow_i(tile_rd_shadow),
       .tile_rd_slot_i(tile_rd_slot),
+      .br_wr_en_i   (br_wr_en),
+      .br_wr_sram_i (br_wr_sram),
+      .br_wr_slot_i (br_wr_slot),
+      .br_wr_id_i   (br_wr_id),
+      .br_wr_row_i  (br_wr_row),
+      .br_wr_data_i (br_wr_data),
       .shadow_rd_data_o(shadow_rd_data),
       .tile_o       (tile),
       .perf_cycles_o(perf_cycles),
@@ -440,6 +451,12 @@ module tb_sxrv_mx_block;
     tile_rd_id = 3'd0;
     tile_rd_shadow = 1'b0;
     tile_rd_slot = 1'b0;
+    br_wr_en   = 1'b0;
+    br_wr_sram = 1'b0;
+    br_wr_slot = 1'b0;
+    br_wr_id   = 3'd0;
+    br_wr_row  = 2'd0;
+    br_wr_data = '0;
     flush  = 1'b0;
     commit = 1'b1;
     fmt = MXF_INT8;

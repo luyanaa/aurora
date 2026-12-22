@@ -40,6 +40,10 @@ module tb_sxrv_mx_tilemap;
 
   logic        clk, rst_n;
   logic        kill;
+  logic        pin_valid;
+  logic [2:0]  pin_id;
+  logic        flush_done;
+  logic [2:0]  flush_done_id;
   logic [2:0]  q_id;
   mx_tile_map_t q_map;
   logic        start_valid, start_ready;
@@ -71,6 +75,10 @@ module tb_sxrv_mx_tilemap;
       .clk_i           (clk),
       .rst_ni          (rst_n),
       .kill_i          (kill),
+      .pin_valid_i     (pin_valid),
+      .pin_id_i        (pin_id),
+      .flush_done_i    (flush_done),
+      .flush_done_id_i (flush_done_id),
       .q_id_i          (q_id),
       .q_map_o         (q_map),
       .start_valid_i   (start_valid),
@@ -258,6 +266,10 @@ module tb_sxrv_mx_tilemap;
   task automatic do_reset;
     start_valid  = 1'b0;
     kill         = 1'b0;
+    pin_valid    = 1'b0;
+    pin_id       = '0;
+    flush_done   = 1'b0;
+    flush_done_id = '0;
     done_valid   = 1'b0;
     commit_valid = 1'b0;
     evict_ack    = 1'b0;
@@ -397,6 +409,10 @@ module tb_sxrv_mx_tilemap;
     clk    = 1'b0;
     rst_n  = 1'b0;
     kill   = 1'b0;
+    pin_valid = 1'b0;
+    pin_id = 3'd0;
+    flush_done = 1'b0;
+    flush_done_id = 3'd0;
     q_id   = 3'd0;
     start_valid = 1'b0;
     start_id    = 3'd0;
@@ -897,6 +913,64 @@ module tb_sxrv_mx_tilemap;
       check_bit("T14 rollback path exercised", (perf_rollback > 0), 1'b1);
     end
     quiet = 1'b0;
+
+    // ---------------------------------------------------------------- T15 source pin and eviction
+    // The bridge pins the accumulator it is reading. A start that needs a slot must not choose the
+    // pinned accumulator as the victim even when it is the first candidate the policy would pick.
+    do_reset;
+    start_pass(3'd0, 1'b1, 1'b0, 1'b0, 4'd50, 16'h5001);
+    do_done(4'd50, 16'h5001);
+    do_commit(4'd50, 16'h5001);      // acc0 resident in slot 0
+    expect_map("T15 acc0 resident in slot0", 3'd0, 1'b1, 1'b1, LOC_SH0);
+    start_pass(3'd1, 1'b1, 1'b0, 1'b0, 4'd51, 16'h5002);
+    do_done(4'd51, 16'h5002);
+    do_commit(4'd51, 16'h5002);      // acc1 resident in slot 1
+    expect_map("T15 acc1 resident in slot1", 3'd1, 1'b1, 1'b1, LOC_SH1);
+    pin_valid = 1'b1;
+    pin_id    = 3'd0;
+    #0;
+    arm_start(3'd4, 1'b1, 1'b0, 1'b0, 4'd52, 16'h5003);
+    check_bit("T15 a third resident needs an eviction", start_ready, 1'b0);
+    check_bit("T15 an eviction is requested", evict_valid, 1'b1);
+    check_int("T15 the pinned accumulator is not the victim", longint'(evict_id), 1);
+    check_int("T15 ... the unpinned slot is selected", longint'(evict_slot), 1);
+    // Let the combinational request latch before acknowledging it: an ack on the offering edge
+    // is consumed by the latch branch, not the completion branch (the same convention as T5).
+    @(negedge clk);
+    #0;
+    do_ack;
+    check_bit("T15 the waiting start is now accepted", start_ready, 1'b1);
+    wait_start;
+    check_int("T15 the start takes the freed slot", longint'(g_dst_slot), 1);
+    expect_map("T15 the pinned accumulator never moved", 3'd0, 1'b1, 1'b1, LOC_SH0);
+    do_kill;
+    pin_valid = 1'b0;
+
+    // ---------------------------------------------------------------- T16 flush materialization
+    // A bridge flush of a resident accumulator writes its rows home and then tells the map the
+    // SRAM copy is authoritative. The mapping becomes clean SRAM and the shadow slot is released.
+    do_reset;
+    start_pass(3'd2, 1'b1, 1'b0, 1'b0, 4'd60, 16'h6001);
+    do_done(4'd60, 16'h6001);
+    do_commit(4'd60, 16'h6001);
+    expect_map("T16 acc2 resident before flush", 3'd2, 1'b1, 1'b1, LOC_SH0);
+    pin_valid     = 1'b1;
+    pin_id        = 3'd2;
+    flush_done    = 1'b1;
+    flush_done_id = 3'd2;
+    @(negedge clk);
+    flush_done    = 1'b0;
+    #0;
+    expect_map("T16 flush made the SRAM home committed and clean", 3'd2, 1'b1, 1'b0, LOC_SRAM);
+    check_int("T16 flush publications do not follow the retire counter", longint'(perf_publish), 1);
+    check_bit("T16 flush does not leave a pending version", pending, 1'b0);
+    pin_valid = 1'b0;
+    arm_start(3'd3, 1'b1, 1'b0, 1'b0, 4'd61, 16'h6002);
+    check_bit("T16 the flushed accumulator's slot was released", start_ready, 1'b1);
+    check_bit("T16 ... with no eviction needed", evict_valid, 1'b0);
+    wait_start;
+    check_int("T16 the released slot is the destination", longint'(g_dst_slot), 0);
+    do_kill;
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mx_tilemap: %0d failure(s)", errors);

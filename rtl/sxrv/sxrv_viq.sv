@@ -269,6 +269,7 @@ module sxrv_viq #(
                          !ent[j].uses_mask && !ent[i].uses_mask && !ent[j].fault_imm &&
                          (ent[i].fu != sxrv_pkg::FU_HOLSU);
           if (ent[j].writes_vreg && !chainable[j] &&
+              sxrv_pkg::sxrv_uses_vrf_sources(ent[i].op) &&
               ((ent[j].pr_dst == ent[i].pr_src1) || (ent[j].pr_dst == ent[i].pr_src2)))
             cand[i] = 1'b0;
           // A read-modify-write operation also consumes the register vd names, so it
@@ -284,6 +285,12 @@ module sxrv_viq #(
             cand[i] = 1'b0;
           if (sxrv_pkg::sxrv_is_mem(ent[i].op) && sxrv_pkg::sxrv_is_mem(ent[j].op) &&
               !dispatched[j])
+            cand[i] = 1'b0;
+          // Matrix accumulator operations share one execution context and one architectural
+          // accumulator pool. Keep a younger one behind every older matrix operation until that
+          // operation has completed, independent of which units the two use.
+          if (sxrv_pkg::sxrv_is_acc(ent[i].op) && sxrv_pkg::sxrv_is_acc(ent[j].op) &&
+              !completed[j])
             cand[i] = 1'b0;
         end
       end

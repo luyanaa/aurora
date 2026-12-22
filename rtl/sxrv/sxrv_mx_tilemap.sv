@@ -104,6 +104,18 @@ module sxrv_mx_tilemap #(
     input  logic                        rst_ni,
     // The squash, shared with the rest of the unit. Drops the pending version and nothing else.
     input  logic                        kill_i,
+    // ------------------------------------------------------------------ bridge lifetime pin
+    // While the bridge is transferring from an accumulator, its committed version is pinned:
+    // neither its shadow slot nor its SRAM home may be selected as an eviction victim or
+    // recycled to another pass. The pin is a conservative block rather than a refcount - one
+    // bridge runs at a time - and it covers both slot and SRAM locations by naming the
+    // accumulator rather than the slot.
+    input  logic                        pin_valid_i,
+    input  logic [2:0]                  pin_id_i,
+    // The bridge finished materializing a pinned accumulator's committed version into its SRAM
+    // home. The mapping switches to SRAM, clean, and a shadow slot that held it is released.
+    input  logic                        flush_done_i,
+    input  logic [2:0]                  flush_done_id_i,
     // ------------------------------------------------------------------ lookup
     // Where `acc_id`'s committed version is right now. Combinational, for the decoder and for what
     // a `vld.acc` read has to know: a dirty accumulator's SRAM row is stale.
@@ -268,7 +280,8 @@ module sxrv_mx_tilemap #(
     victim_slot = '0;
     victim_acc  = '0;
     for (int unsigned s = 0; s < NSLOT; s++) begin
-      if (slot_hold_q[s] && !have_victim && !(have_src && (src_slot == SB'(s)))) begin
+      if (slot_hold_q[s] && !have_victim && !(have_src && (src_slot == SB'(s))) &&
+          !(pin_valid_i && (slot_acc_q[s] == pin_id_i))) begin
         have_victim = 1'b1;
         victim_slot = SB'(s);
         victim_acc  = slot_acc_q[s];
@@ -464,6 +477,23 @@ module sxrv_mx_tilemap #(
           pend_q.old_promoted        <= 1'b1;
         end
         if (done_hit) pend_q.ready <= 1'b1;
+        // A materialization of the committed version is not a new version: when the bridge
+        // has written every row into SRAM, the mapping can point at the home immediately and
+        // the shadow slot is free. There is no pending record for a flush, so this branch and
+        // the pending-version branches above cannot contend for the same accumulator.
+        if (flush_done_i && !pend_q.valid) begin
+          if (map_q[flush_done_id_i].loc != MXLOC_SRAM) begin
+            map_q[flush_done_id_i].dirty <= 1'b0;
+            map_q[flush_done_id_i].loc   <= MXLOC_SRAM;
+            if (map_q[flush_done_id_i].loc == MXLOC_SHADOW0) begin
+              slot_hold_q[0] <= 1'b0;
+              slot_acc_q[0]  <= '0;
+            end else begin
+              slot_hold_q[1] <= 1'b0;
+              slot_acc_q[1]  <= '0;
+            end
+          end
+        end
       end
     end
   end
