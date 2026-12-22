@@ -651,16 +651,44 @@ module sxrv_lane #(
   logic        vfu_fp_ready;
 
   localparam logic [BE_W-1:0] BE_FULL = '1;
-  localparam logic [BE_W-1:0] BE_LOW  = {{(BE_W/2){1'b0}}, {(BE_W/2){1'b1}}};
 
   assign vfu_fp_op = (op_q == sxrv_pkg::LOP_FSUB) ? 2'b01 :
                      (op_q == sxrv_pkg::LOP_FMUL) ? 2'b10 :
                      (op_q == sxrv_pkg::LOP_FFMA) ? 2'b11 : 2'b00;
   // Fed from the operand select, not from a capture register: the cell samples on the edge
   // that accepts the launch, so a registered copy would shift every result by one element.
-  assign vfu_fp_a  = op_vs2;     // a * b + c  ==  vs2 * vs1 + vd
-  assign vfu_fp_b  = op_vs1;
-  assign vfu_fp_c  = op_acc;
+  //
+  // At SEW 32 a tail granule can have an inactive high half (or be entirely past vl when vta=1
+  // walks the tail). The packed cell computes both halves and its status word covers both, so
+  // feeding arbitrary VRF bits in an inactive half would leak NV/OF/UF/NX from a discarded
+  // element into the operation's sticky flags. Zero every inactive half: 0*0+0 (and 0+0) is
+  // exact and quiet, while any active half keeps its real operands. SEW 64 has one element and
+  // only needs the whole-granule idle case masked.
+  always_comb begin
+    logic [63:0] va, vb, vc;
+    va = 64'd0;
+    vb = 64'd0;
+    vc = 64'd0;
+    if (dat_en) begin
+      if (epg2_q) begin
+        va[31:0] = op_vs2[31:0];
+        vb[31:0] = op_vs1[31:0];
+        vc[31:0] = op_acc[31:0];
+        if (dat_hi) begin
+          va[63:32] = op_vs2[63:32];
+          vb[63:32] = op_vs1[63:32];
+          vc[63:32] = op_acc[63:32];
+        end
+      end else begin
+        va = op_vs2;
+        vb = op_vs1;
+        vc = op_acc;
+      end
+    end
+    vfu_fp_a = va;     // a * b + c  ==  vs2 * vs1 + vd
+    vfu_fp_b = vb;
+    vfu_fp_c = vc;
+  end
   // 0 = binary64, 2 = two packed binary32. The granule is one element wide at SEW 64 and two at
   // SEW 32, and the cell is asked for everything the granule can hold either way.
   assign vfu_fp_fmt = epg2_q ? 2'd2 : 2'd0;
@@ -875,9 +903,17 @@ module sxrv_lane #(
       wr0_be   = hold_be_q;
     end else if (fp_head_ready) begin
       wr0_elem = fp_q_elem[fp_q_rd];
-      wr0_data = fp_q_en[fp_q_rd] ? fp_q_data[fp_q_rd] : fp_q_c[fp_q_rd];
-      // The strobe was decided when the granule was launched: a binary64 element fills its
-      // granule, and at SEW 32 a granule whose high element is past vl writes only the low half.
+      if (!fp_q_en[fp_q_rd]) begin
+        wr0_data = fp_q_c[fp_q_rd];
+      end else if (epg2_q && !fp_q_hi[fp_q_rd]) begin
+        // The packed cell computed only the active low element for this granule; preserve the
+        // old destination high element in vta=0 tail merge (and in the high half for vta=1,
+        // where the tail is undefined).  The write is a full granule because the renamed
+        // destination is a fresh physical register and has no old high half of its own.
+        wr0_data = {fp_q_c[fp_q_rd][63:32], fp_q_data[fp_q_rd][31:0]};
+      end else begin
+        wr0_data = fp_q_data[fp_q_rd];
+      end
       wr0_be   = fp_q_be[fp_q_rd];
     end else if (all_here && !is_fp_op) begin
       wr0_elem = elem_q;
@@ -1240,9 +1276,11 @@ module sxrv_lane #(
           fp_q_rdy[fp_q_wr]   <= 1'b0;
           fp_q_elem[fp_q_wr]  <= elem_q;
           fp_q_en[fp_q_wr]    <= dat_en;
-          // A granule writes both halves unless its high element is past vl, in which case the
-          // packed result's upper half is arithmetic on data that must not be written.
-          fp_q_be[fp_q_wr]    <= (epg2_q && !dat_hi) ? BE_LOW : BE_FULL;
+          // Every launched granule writes the full 64-bit granule: the packed result has both
+          // halves when the high element is active, and the write merge supplies the old high
+          // element when it is not.  Writing only the low strobe would leave the fresh renamed
+          // destination's high half stale instead of the old vd tail.
+          fp_q_be[fp_q_wr]    <= BE_FULL;
           fp_q_hi[fp_q_wr]    <= epg2_q && dat_hi;
           fp_q_c[fp_q_wr]     <= op_acc;
           fp_q_wr             <= fp_q_wr + 1'b1;

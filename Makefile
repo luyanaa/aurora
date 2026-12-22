@@ -96,13 +96,13 @@ SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 # Example: make soc-build SOC_DEFS=-DSXRV_ST_FIFO=2
 SOC_DEFS   ?=
 
-.PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim sim-sfu sim-sfu-core-micro sfu-gen-check deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
+.PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim sim-sfu sim-sfu-core-micro sim-sfu-micro-fpu sim-sfu-core-micro-fpu sfu-gen-check deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -428,6 +428,33 @@ sim-sfu-core-micro:
 	  $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_core_micro/sim_sfu_core_micro
 
+# Path A (micro-sequenced SFU) against the real cvfpu/FPnew FMA rather than the
+# behavioural macro.  Kept outside `check` for the same reason `sim-fpu` is: the
+# FPnew sources add ~40 s to each Verilator build.
+sim-sfu-micro-fpu:
+	@test -f $(CVFPU_DIR)/src/fpnew_top.sv || \
+	  { echo "cvfpu not initialised: run 'make deps-fpu'"; exit 2; }
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) +incdir+verif --top-module tb_sxrv_sfu_micro \
+	  --Mdir $(BUILD)/obj_sfu_micro_fpu -o sim_sfu_micro_fpu \
+	  $(PKG) rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_fp_macro.sv \
+	  rtl/sxrv/sxrv_sfu_coeff.sv rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv \
+	  rtl/sxrv/sxrv_sfu_lane.sv verif/tb_sxrv_sfu_micro.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_micro_fpu/sim_sfu_micro_fpu
+	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_sfu_fpu \
+	  --Mdir $(BUILD)/obj_sfu_fpu -o sim_sfu_fpu rtl/sxrv/sxrv_pkg.sv \
+	  rtl/sxrv/sxrv_fp_macro.sv verif/tb_sxrv_sfu_fpu.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_fpu/sim_sfu_fpu
+
+sim-sfu-core-micro-fpu:
+	@test -f $(CVFPU_DIR)/src/fpnew_top.sv || \
+	  { echo "cvfpu not initialised: run 'make deps-fpu'"; exit 2; }
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_core -GSFU_MODE_MICRO=1 \
+	  --Mdir $(BUILD)/obj_sfu_core_micro_fpu -o sim_sfu_core_micro_fpu \
+	  $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_core_micro_fpu/sim_sfu_core_micro_fpu
+
 deps-fpu:
 	git -C deps/cva6 submodule update --init --recursive core/cvfpu
 
@@ -506,6 +533,11 @@ ppa-check:
 # 15.81 says what that is and is not good for.
 ppa-vrf:
 	$(PYTHON) ppa/flows/vrf_area.py
+
+# SFU VRF-port (V0-V4) and coefficient-ROM option comparison from the measured
+# small-geometry slices in ppa/results/sfu_*_sky130.csv (host sky130, no docker).
+ppa-sfu:
+	$(PYTHON) ppa/flows/sfu_options.py
 
 # CVA6 regression: runs the upstream core itself, not just our anchors inside it.
 regress-cva6:

@@ -9,7 +9,8 @@ OUT = Path(os.environ.get("SXRV_SFU_VECTOR_OUT", str(ROOT / "verif" / "sfu_vecto
 
 OPS = {
     0: "EXP", 1: "EXP2", 2: "LOG2", 3: "RCP", 4: "RSQRT",
-    7: "TANH", 9: "SIGMOID", 10: "SILU", 11: "GELU",
+    5: "SIN", 6: "COS", 7: "TANH", 8: "COSH",
+    9: "SIGMOID", 10: "SILU", 11: "GELU",
 }
 
 def f32bits(x: float) -> int:
@@ -38,6 +39,9 @@ FUN = {
     "LOG2": lambda x: math.log2(x) if x > 0 else float("-inf"),
     "RCP": lambda x: 1.0 / x if x != 0 else math.copysign(math.inf, x),
     "RSQRT": lambda x: 1.0 / math.sqrt(x) if x > 0 else (float("nan") if x < 0 else math.copysign(math.inf, x)),
+    "SIN": math.sin,
+    "COS": math.cos,
+    "COSH": math.cosh,
     "TANH": math.tanh,
     "SIGMOID": sigmoid,
     "SILU": lambda x: x * sigmoid(x),
@@ -80,6 +84,10 @@ def add_bound(opname, x):
     if opname == "EXP2" and (xv >= 128.0 or xv < -126.0):
         return False
     if opname == "EXP" and (xv >= 88.0 or xv < -87.0):
+        return False
+    if opname in ("SIN", "COS") and abs(xv) >= 256.0:
+        return False
+    if opname == "COSH" and (xv >= 89.0 or xv <= -89.0):
         return False
     add(opname, xb, False, yb, flags=FL_NX, mask=0x1F)
     return True
@@ -125,6 +133,26 @@ for opname in ACT:
         xs.append(rng.uniform(-15.9, 15.9))
     for x in xs:
         add_bound(opname, x)
+
+# Trigonometric and hyperbolic bound rows
+for opname in ("SIN", "COS"):
+    xs = [-250.0, -200.0, -128.0, -100.0, -10.0, -math.pi, -math.pi/2, -1.0,
+          -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, math.pi/2, math.pi, 10.0, 100.0,
+          128.0, 200.0, 250.0]
+    for _ in range(180):
+        xs.append(rng.uniform(-250.0, 250.0))
+    for x in xs:
+        add_bound(opname, x)
+    # a few values close to quadrant boundaries to exercise the reduction
+    for q in range(-80, 81):
+        add_bound(opname, q * math.pi / 2 + 1e-5 if q % 2 else q * math.pi / 2 - 1e-5)
+
+xs = [-40.0, -20.0, -12.0, -9.0, -8.5, -8.0, -7.99, -4.0, -1.0, -0.1,
+      0.0, 0.1, 1.0, 4.0, 7.99, 8.0, 8.5, 9.0, 12.0, 20.0, 40.0, 80.0]
+for _ in range(180):
+    xs.append(rng.uniform(-80.0, 80.0))
+for x in xs:
+    add_bound("COSH", x)
 
 # Exact special rows
 def add_special(opname, xbits, refbits, flags):
@@ -185,6 +213,33 @@ for op in ACT:
         add_special(op, NZERO, NZERO, 0)
     add_special(op, f32bits(16.0), f32bits(16.0) if op in ("SILU", "GELU") else ONE, 0)
     add_special(op, f32bits(-16.0), PZERO if op != "TANH" else NONE, 0)
+
+# trig / cosh special rows
+for op in ("SIN", "COS"):
+    if op == "SIN":
+        add_special(op, PZERO, PZERO, 0)
+        add_special(op, NZERO, NZERO, 0)
+        add_special(op, SUBN, PZERO, FL_NX)
+        add_special(op, SUBNN, NZERO, FL_NX)
+    else:
+        add_special(op, PZERO, ONE, 0)
+        add_special(op, NZERO, ONE, 0)
+        add_special(op, SUBN, ONE, FL_NX)
+        add_special(op, SUBNN, ONE, FL_NX)
+    add_special(op, PINF, QNAN, FL_NV)
+    add_special(op, NINF, QNAN, FL_NV)
+    add_special(op, QNAN, QNAN, 0)
+    add_special(op, f32bits(256.0), QNAN, FL_NV)
+    add_special(op, f32bits(-256.0), QNAN, FL_NV)
+add_special("COSH", PZERO, ONE, 0)
+add_special("COSH", NZERO, ONE, 0)
+add_special("COSH", PINF, PINF, 0)
+add_special("COSH", NINF, PINF, 0)
+add_special("COSH", QNAN, QNAN, 0)
+add_special("COSH", SUBN, ONE, FL_NX)
+add_special("COSH", SUBNN, ONE, FL_NX)
+add_special("COSH", f32bits(90.0), PINF, FL_OF | FL_NX)
+add_special("COSH", f32bits(-90.0), PINF, FL_OF | FL_NX)
 
 # De-duplicate identical (op,x) rows where the first is a special or bound row;
 # special checks should win.  Keep last? Build dict preferring exact rows.

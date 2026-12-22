@@ -3,9 +3,14 @@
 
 Core functions use 128 uniform segments on the reduced variable [0,1):
   exp2: 2^t, log2: log2(1+t), rcp: 1/(1+t), rsqrt: 1/sqrt(1+t) / 1/sqrt(2(1+t)).
-Activation functions use 512 uniform segments on x in [-16,16]; outside that domain
-the range unit clamps to the asymptotic value.  The fixed-point endpoint ROM is Q23
-for core functions and signed Q20 for activations.  The FP32 ROM stores (a, b) with
+The trigonometric tables SIN/COS hold sin(pi/2*u) and cos(pi/2*u) over u in [0,1)
+with 128 segments and Q23 endpoints; the range unit maps the input to the reduced
+next-octant variable u and supplies the quadrant's table/sign.  COSH holds
+cosh(8u) over u in [0,1) with 512 segments and signed Q20 endpoints (the range
+unit uses the even symmetry and an exp2 approximation above |x|=8).  Activation
+functions use 512 uniform segments on x in [-16,16]; outside that domain the range
+unit clamps to the asymptotic value.  The fixed-point endpoint ROM is Q23 for core
+functions and trig, Q20 for activations/cosh.  The FP32 ROM stores (a, b) with
 y = a*t + b for the path-A micro-sequencer's FMA.
 """
 from __future__ import annotations
@@ -31,13 +36,13 @@ def s32(x: int) -> int:
 
 
 def core_funcs():
-    # (name, function, scale_bits)
+    # (name, function, segments, scale_bits, lo, hi)
     return [
-        ("EXP2", lambda t: 2.0 ** t),
-        ("LOG2", lambda t: math.log2(1.0 + t)),
-        ("RCP", lambda t: 1.0 / (1.0 + t)),
-        ("RSQRT_E", lambda t: 1.0 / math.sqrt(1.0 + t)),
-        ("RSQRT_O", lambda t: 1.0 / math.sqrt(2.0 * (1.0 + t))),
+        ("EXP2", lambda t: 2.0 ** t, CORE_SEGS, 23, 0.0, 1.0),
+        ("LOG2", lambda t: math.log2(1.0 + t), CORE_SEGS, 23, 0.0, 1.0),
+        ("RCP", lambda t: 1.0 / (1.0 + t), CORE_SEGS, 23, 0.0, 1.0),
+        ("RSQRT_E", lambda t: 1.0 / math.sqrt(1.0 + t), CORE_SEGS, 23, 0.0, 1.0),
+        ("RSQRT_O", lambda t: 1.0 / math.sqrt(2.0 * (1.0 + t)), CORE_SEGS, 23, 0.0, 1.0),
     ]
 
 
@@ -57,10 +62,18 @@ def act_funcs():
                                          (x + 0.044715 * x ** 3)))
 
     return [
-        ("TANH", math.tanh),
-        ("SIGMOID", sigmoid),
-        ("SILU", silu),
-        ("GELU", gelu),
+        ("TANH", math.tanh, ACT_SEGS, 20, ACT_LO, ACT_HI),
+        ("SIGMOID", sigmoid, ACT_SEGS, 20, ACT_LO, ACT_HI),
+        ("SILU", silu, ACT_SEGS, 20, ACT_LO, ACT_HI),
+        ("GELU", gelu, ACT_SEGS, 20, ACT_LO, ACT_HI),
+    ]
+
+
+def trig_funcs():
+    return [
+        ("SIN", lambda u: math.sin(0.5 * math.pi * u), CORE_SEGS, 23, 0.0, 1.0),
+        ("COS", lambda u: math.cos(0.5 * math.pi * u), CORE_SEGS, 23, 0.0, 1.0),
+        ("COSH", lambda u: math.cosh(8.0 * u), ACT_SEGS, 20, 0.0, 1.0),
     ]
 
 
@@ -87,14 +100,18 @@ def build_table(name: str, fn, segs: int, lo: float, hi: float, scale_bits: int)
 
 def main():
     tables = []
-    for name, fn in core_funcs():
-        tables.append(build_table(name, fn, CORE_SEGS, 0.0, 1.0, 23))
-    for name, fn in act_funcs():
-        tables.append(build_table(name, fn, ACT_SEGS, ACT_LO, ACT_HI, 20))
+    for name, fn, segs, scale, lo, hi in core_funcs():
+        tables.append(build_table(name, fn, segs, lo, hi, scale))
+    for name, fn, segs, scale, lo, hi in act_funcs():
+        tables.append(build_table(name, fn, segs, lo, hi, scale))
+    for name, fn, segs, scale, lo, hi in trig_funcs():
+        tables.append(build_table(name, fn, segs, lo, hi, scale))
 
     names = [t[0] for t in tables]
     total = sum(len(t[1]) for t in tables)
-    assert total == 5 * CORE_SEGS + 4 * ACT_SEGS
+    assert total == 7 * CORE_SEGS + 5 * ACT_SEGS
+    assert names == ["EXP2", "LOG2", "RCP", "RSQRT_E", "RSQRT_O",
+                     "TANH", "SIGMOID", "SILU", "GELU", "SIN", "COS", "COSH"]
     # base offsets must match sxrv_sfu_pkg::SFU_TBL_*_BASE
     bases = []
     cur = 0
@@ -109,7 +126,7 @@ def main():
     lines.append("// GENERATED FILE - DO NOT EDIT.  Produced by scripts/gen_sfu_tables.py.")
     lines.append("//")
     lines.append("// PWL coefficient ROM for the SFU.  Layout: fixed-point endpoint pairs (Q23 for")
-    lines.append("// core functions, signed Q20 for activations) and FP32 slope/intercept pairs")
+    lines.append("// core/trig functions, signed Q20 for activations/cosh) and FP32 slope/intercept pairs")
     lines.append("// (y = a*t+b) for the micro-sequenced option.  Entries are indexed by")
     lines.append("// table id and segment; output packing is {y1,y0} or {b,a}.")
     lines.append("")
