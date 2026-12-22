@@ -2951,8 +2951,9 @@ module tb_sxrv_core;
       // Initial panel 0 acquire.
       issue(enc_dma2d(5'd0), 8'd11, 64'(descA0), 64'd0, 64'h0);
       issue(enc_dma2d(5'd0), 8'd12, 64'(descB0), 64'd0, 64'h0);
-      issue(enc_dmawait(3'd1, 5'd0), 8'd13, 64'd0, 64'd0, 64'h0);
-      issue(enc_fence(), 8'd14, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd0, 5'd0), 8'd13, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd14, 64'd0, 64'd0, 64'h0);
+      issue(enc_fence(), 8'd15, 64'd0, 64'd0, 64'h0);
       for (i = 0; i < 16; i++) begin
         p = i & 1;
         if (i < 15) begin
@@ -2965,8 +2966,9 @@ module tb_sxrv_core;
         issue(enc_mmacc_tile(5'd4, 3'd1, 1'b0, (i == 0), 1'(p)),
               8'(22 + i*6), 64'd0, 64'd8);
         if (i < 15) begin
-          issue(enc_dmawait(3'd1, 5'd0), 8'(23 + i*6), 64'd0, 64'd0, 64'd0);
-          issue(enc_fence(), 8'(24 + i*6), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd0, 5'd0), 8'(23 + i*6), 64'd0, 64'd0, 64'd0);
+          issue(enc_dmawait(3'd1, 5'd0), 8'(24 + i*6), 64'd0, 64'd0, 64'd0);
+          issue(enc_fence(), 8'(25 + i*6), 64'd0, 64'd0, 64'h0);
         end
       end
       wait_idle(200000);
@@ -3048,8 +3050,9 @@ module tb_sxrv_core;
       bp_rand_en = 1'b1;
       issue(enc_dma2d(5'd0), 8'd141, 64'(descA0), 64'd0, 64'h0);
       issue(enc_dma2d(5'd0), 8'd142, 64'(descB0), 64'd0, 64'h0);
-      issue(enc_dmawait(3'd1, 5'd0), 8'd143, 64'd0, 64'd0, 64'h0);
-      issue(enc_fence(), 8'd144, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd0, 5'd0), 8'd143, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd144, 64'd0, 64'd0, 64'h0);
+      issue(enc_fence(), 8'd145, 64'd0, 64'd0, 64'h0);
       for (i = 0; i < 8; i++) begin
         p = i & 1;
         if (i < 7) begin
@@ -3062,8 +3065,9 @@ module tb_sxrv_core;
         issue(enc_mmacc_tile(5'd4, 3'd2, 1'b0, (i == 0), 1'(p)),
               8'(152 + i*6), 64'd0, 64'd8);
         if (i < 7) begin
-          issue(enc_dmawait(3'd1, 5'd0), 8'(153 + i*6), 64'd0, 64'd0, 64'h0);
-          issue(enc_fence(), 8'(154 + i*6), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd0, 5'd0), 8'(153 + i*6), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd1, 5'd0), 8'(154 + i*6), 64'd0, 64'd0, 64'h0);
+          issue(enc_fence(), 8'(155 + i*6), 64'd0, 64'd0, 64'h0);
         end
       end
       wait_idle(300000);

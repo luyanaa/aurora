@@ -194,7 +194,11 @@ module sxrv_dma #(
     // final beat of the transfer (to commit a panel atomically) and the transfer's fault pulse
     // (to drop any incomplete destination fill).
     output logic                    wr_last_o,
-    output logic                    fault_pulse_o
+    output logic                    fault_pulse_o,
+    // The destination domain of the current accepted transfer, latched with the descriptor and
+    // cleared on a new launch. A bus port uses it to scope its panel error/idle sideband to the
+    // panel destination, so an ordinary memory copy's AXI error can never reach the panel feed.
+    output logic                    dst_panel_o
 );
 
   import sxrv_pkg::*;
@@ -205,6 +209,11 @@ module sxrv_dma #(
   localparam int unsigned CNT = PTR + 1;                            // FIFO occupancy
   localparam int unsigned SH  = (BYTES < 2) ? 0 : $clog2(BYTES);    // beat offset shift
   localparam int unsigned RBW = 6;                                  // remainder width
+  // Panel destination domain in the engine's address width. The bus port's write-beat decode
+  // uses the same truncated window, so a descriptor can never be classified one way here and
+  // another way on the wire.
+  localparam logic [ADDR_W-1:0] P_BASE = ADDR_W'(PANEL_BASE);
+  localparam logic [ADDR_W-1:0] P_END  = ADDR_W'(PANEL_BASE + PANEL_SPAN);
 
   typedef enum logic [1:0] {
     S_IDLE  = 2'd0,
@@ -289,16 +298,34 @@ module sxrv_dma #(
   // window) is one contiguous transfer of PANEL_WORDS*steps one-byte elements, a multiple of
   // PANEL_WORDS bytes, rows = 1, dst stride 0 and at a buffer base. A descriptor outside the
   // panel window is unaffected.
+  //
+  // Destination domain is decided at admission, not per write beat. A descriptor that starts
+  // outside the window but whose rows or contiguous extent enter it is refused, and one that
+  // starts inside must satisfy the whole panel geometry and stay inside the window. This is what
+  // stops an ordinary DMA from entering the panel tap through its stride.
+  function automatic logic [ADDR_W-1:0] dst_addr_f(input logic [255:0] d);
+    return ADDR_W'(d[127:64]);
+  endfunction
+
+  function automatic logic panel_dst_f(input logic [255:0] d);
+    logic [ADDR_W-1:0] a;
+    if (!PANEL_DST) return 1'b0;
+    a = dst_addr_f(d);
+    return (a >= P_BASE) && (a < P_END);
+  endfunction
+
   function automatic logic panel_ok_f(input logic [255:0] d);
-    logic [63:0] dst, off;
+    logic [ADDR_W-1:0] a, off_a;
+    logic [63:0] off;
     logic [31:0] dstr;
     logic [15:0] rows;
     logic [16:0] rb;
     logic [16:0] max_packed;
     if (!PANEL_DST) return 1'b1;
-    dst  = d[127:64];
-    if (!((dst >= PANEL_BASE) && (dst < (PANEL_BASE + PANEL_SPAN)))) return 1'b1;
-    off  = dst - PANEL_BASE;
+    a = dst_addr_f(d);
+    if (!((a >= P_BASE) && (a < P_END))) return 1'b1;
+    off_a = a - P_BASE;
+    off   = 64'(off_a);
     dstr = d[191:160];
     rows = d[207:192];
     rb   = row_bytes_f(d);
@@ -308,7 +335,7 @@ module sxrv_dma #(
       if (rb != 17'(PANEL_WORDS * 4)) return 1'b0;
       if (dstr != 32'(PANEL_WORDS * 4)) return 1'b0;
       if ((rows == 16'd0) || (rows > 16'(PANEL_MAX_STEPS))) return 1'b0;
-      if ((off + 64'(rows) * 64'(dstr)) > 64'h1000) return 1'b0;
+      if ((64'(off_a[9:0]) + 64'(rows) * 64'(dstr)) > 64'h400) return 1'b0;
     end else begin
       if (rows != 16'd1) return 1'b0;
       if (d[226:224] != 3'd0) return 1'b0;
@@ -316,8 +343,32 @@ module sxrv_dma #(
       if (rb < 17'(PANEL_WORDS)) return 1'b0;
       if (rb > max_packed) return 1'b0;
       if ((rb % 17'(PANEL_WORDS)) != 17'd0) return 1'b0;
-      if ((int'(off[9:0]) + int'(rb)) > 1024) return 1'b0;
+      if ((64'(off_a[9:0]) + 64'(rb)) > 64'h400) return 1'b0;
     end
+    return 1'b1;
+  endfunction
+
+  function automatic logic panel_dst_ok_f(input logic [255:0] d);
+    logic [ADDR_W-1:0] a;
+    logic [64:0] rows, dstr, rb, last_end, limit;
+    if (!PANEL_DST) return 1'b1;
+    a    = dst_addr_f(d);
+    rows = 65'(d[207:192]);
+    dstr = 65'(d[191:160]);
+    rb   = 65'(row_bytes_f(d));
+    limit = 65'd1 << ADDR_W;
+    // Transpose mode writes a contiguous tiled output (rows * row_bytes), independent of dstr,
+    // while an ordinary copy writes rows of row_bytes separated by dstr.
+    if (d[232])
+      last_end = 65'(a) + rows * rb;
+    else
+      last_end = 65'(a) + ((rows == 65'd0) ? 65'd0 : (rows - 65'd1) * dstr) + rb;
+    if (last_end > limit) return 1'b0;
+    if ((a >= P_BASE) && (a < P_END)) begin
+      if (last_end > 65'(P_END)) return 1'b0;
+      return panel_ok_f(d);
+    end
+    if ((a < P_BASE) && (last_end > 65'(P_BASE))) return 1'b0;
     return 1'b1;
   endfunction
 
@@ -333,7 +384,7 @@ module sxrv_dma #(
            ((d[239:232] == 8'd0) || ((d[239:232] == 8'd1) && pack_ok_f(d))) &&
            ((d[63:0] & 64'(mask)) == '0) && ((d[127:64] & 64'(mask)) == '0) &&
            ((d[63:0] & 64'(amask)) == '0) && ((d[127:64] & 64'(amask)) == '0) &&
-           panel_ok_f(d);
+           panel_dst_ok_f(d);
   endfunction
 
   // `flags[0]` asks the writes to be transposed, and a transpose is only meaningful if the tile is
@@ -479,6 +530,7 @@ module sxrv_dma #(
   // A response error is sticky for the transfer: the beats it refers to have already been written,
   // so the copy runs to the end and the error is what the completion reports.
   logic                          err_q, err_now, killed_q;
+  logic                          dst_panel_q;
 
   assign err_now = err_q | mem_err_i;
 
@@ -576,6 +628,7 @@ module sxrv_dma #(
       err_q       <= 1'b0;
       killed_q    <= 1'b0;
       pack_q      <= 1'b0;
+      dst_panel_q <= 1'b0;
     end else begin
       // A kill during the fetch does not abandon it: the beats are already on the channel, and a
       // fetch dropped mid-flight would leave one for the next descriptor to swallow. It is
@@ -586,11 +639,12 @@ module sxrv_dma #(
         case (state_q)
           S_IDLE: begin
             if (start_valid_i && start_ready_o) begin
-              daddr_q  <= desc_addr_i;
-              dbeat_q  <= 2'd0;
-              dawait_q <= 1'b0;
-              desc_q   <= '0;
-              state_q  <= S_DESC;
+              daddr_q     <= desc_addr_i;
+              dbeat_q     <= 2'd0;
+              dawait_q    <= 1'b0;
+              desc_q      <= '0;
+              dst_panel_q <= 1'b0;
+              state_q     <= S_DESC;
             end
           end
           S_DESC: begin
@@ -624,6 +678,11 @@ module sxrv_dma #(
                 // A killed fetch stops here: the descriptor is in hand and nothing has been
                 // written, which is the last cycle in which dropping the transfer is free.
                 state_q     <= (killed_q || err_now || !desc_ok_f(desc_next)) ? S_IDLE : S_BODY;
+                // Latch the destination domain only for an accepted transfer. A rejected or
+                // errored descriptor must not expose a panel-side address to the port's error
+                // sideband.
+                dst_panel_q <= (!killed_q && !err_now && desc_ok_f(desc_next)) ?
+                               panel_dst_f(desc_next) : 1'b0;
                 // The two sticky flags belong to *this* descriptor, so they are dropped with it
                 // when it is dropped - otherwise a descriptor that was rejected for one would
                 // reject the next one for the same reason it no longer has.
@@ -707,6 +766,7 @@ end
   assign perf_ops_o   = perf_o_q;
   assign wr_last_o = wr_pop && last_beat_of_row && last_row;
   assign fault_pulse_o = fault_pulse;
+  assign dst_panel_o   = dst_panel_q;
 
   // synopsys translate_off
   initial begin

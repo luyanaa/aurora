@@ -183,6 +183,7 @@ module sxrv_dma_axi #(
   logic [BYTES-1:0]        d_wr_strb;
   logic                    d_mem_idle, d_mem_err;
   logic                    d_wr_last, d_fault_pulse;
+  logic                    d_panel_dst;
 
   sxrv_dma #(
       .BYTES  (BYTES),
@@ -224,7 +225,8 @@ module sxrv_dma_axi #(
       .perf_bytes_o   (perf_bytes_o),
       .perf_ops_o     (perf_ops_o),
       .wr_last_o      (d_wr_last),
-      .fault_pulse_o  (d_fault_pulse)
+      .fault_pulse_o  (d_fault_pulse),
+      .dst_panel_o    (d_panel_dst)
   );
 
   // ------------------------------------------------------------------ read side: the queue
@@ -353,8 +355,11 @@ module sxrv_dma_axi #(
   assign dst_panel_data_o  = d_wr_data;
   assign dst_panel_strb_o  = d_wr_strb;
   assign dst_panel_last_o  = d_wr_last;
-  assign dst_panel_err_o   = d_mem_err;
-  assign dst_panel_fault_o = d_fault_pulse;
+  // Error and fault sideband are scoped to a transfer whose descriptor selected the panel
+  // destination. An ordinary memory copy's AXI error is consumed by sxrv_dma's own sticky error
+  // and must not leave the panel feed waiting for a beat that will never come.
+  assign dst_panel_err_o   = PANEL_DST && d_panel_dst && d_mem_err;
+  assign dst_panel_fault_o = PANEL_DST && d_panel_dst && d_fault_pulse;
 
   assign d_wr_ready = wr_panel_sel ? dst_panel_ready_i : (wq_cnt_q < CNTW'(MAXB));
   assign w_acc      = d_wr_valid && d_wr_ready && !wr_panel_sel;
@@ -398,7 +403,7 @@ module sxrv_dma_axi #(
   // beat buffered or undrained on the write side, no burst the bus has not answered.
   assign d_mem_idle = (rq_cnt_q == '0) && (ocnt_q == '0) && !ar_hold_q && (r_left_q == '0) &&
                       (wq_cnt_q == '0) && !aw_busy_q && !aw_hold_q && (wb_cnt_q == '0) &&
-                      (!PANEL_DST || dst_panel_idle_i);
+                      (!PANEL_DST || !d_panel_dst || dst_panel_idle_i);
   // Errors are pulses. The unit latches one into its own transfer and reports it at the end, so a
   // port that met an error does not have to keep a per-transfer flag of its own.
   assign d_mem_err  = (axi_rvalid_i && axi_rready_o && (axi_rresp_i != 2'b00)) ||
@@ -565,6 +570,9 @@ module sxrv_dma_axi #(
     if (rst_ni) begin
       if (r_got && (axi_rlast_i != (r_left_q == CNTW'(1))))
         $error("sxrv_dma_axi: rlast %0b with %0d beat(s) owed", axi_rlast_i, r_left_q);
+      if (d_wr_valid && (wr_panel_sel != d_panel_dst))
+        $error("sxrv_dma_axi: write beat destination domain %0b differs from descriptor %0b",
+               wr_panel_sel, d_panel_dst);
       if (axi_arvalid_o && (axi_araddr_o[SH-1:0] != '0))
         $error("sxrv_dma_axi: unaligned AR address %h", axi_araddr_o);
       if (axi_awvalid_o && (axi_awaddr_o[SH-1:0] != '0))

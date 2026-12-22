@@ -575,6 +575,7 @@ module tb_sxrv_core32;
   int signed mx_b_mat [4][MX];
   int signed mx_c_mat [MX][MX];
   int signed mx_seq_c [MX][MX];
+  int signed mx_seq8_c [MX][MX];
 
   function automatic int signed seq_a(input int unsigned bi, input int unsigned m,
                                      input int unsigned s);
@@ -952,10 +953,11 @@ module tb_sxrv_core32;
       mxu_busy0 = mxu_busy_cycles_q;
       issue(enc_dma2d(5'd0), 8'd61, 64'h28000, 64'd0, 64'h0);
       issue(enc_dma2d(5'd0), 8'd62, 64'h28040, 64'd0, 64'h0);
-      issue(enc_dmawait(3'd1, 5'd0), 8'd63, 64'd0, 64'd0, 64'h0);
-      issue(enc_fence(), 8'd64, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd0, 5'd0), 8'd63, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd64, 64'd0, 64'd0, 64'h0);
+      issue(enc_fence(), 8'd65, 64'd0, 64'd0, 64'h0);
       for (int unsigned bi = 0; bi < 16; bi++) begin
-        base = 65 + bi * 6;
+        base = 66 + bi * 6;
         if (bi < 15) begin
           issue(enc_dma2d(5'd0), 8'(base), 64'h28000 + ((64'(bi) + 64'd1) * 64'd128), 64'd0, 64'h0);
           issue(enc_dma2d(5'd0), 8'(base + 1), 64'h28040 + ((64'(bi) + 64'd1) * 64'd128), 64'd0, 64'h0);
@@ -963,8 +965,9 @@ module tb_sxrv_core32;
         issue(enc_mmacc_tile(5'd4, 3'd3, 1'b0, (bi == 0), 1'(bi & 1)),
               8'(base + 2), 64'd0, 64'(MX), vt32);
         if (bi < 15) begin
-          issue(enc_dmawait(3'd1, 5'd0), 8'(base + 3), 64'd0, 64'd0, 64'h0);
-          issue(enc_fence(), 8'(base + 4), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd0, 5'd0), 8'(base + 3), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd1, 5'd0), 8'(base + 4), 64'd0, 64'd0, 64'h0);
+          issue(enc_fence(), 8'(base + 5), 64'd0, 64'd0, 64'h0);
         end
       end
       wait_idle(80000);
@@ -1046,10 +1049,11 @@ module tb_sxrv_core32;
       bp_rand_en = 1'b1;
       issue(enc_dma2d(5'd0), 8'd1, 64'h28000, 64'd0, 64'h0);
       issue(enc_dma2d(5'd0), 8'd2, 64'h28040, 64'd0, 64'h0);
-      issue(enc_dmawait(3'd1, 5'd0), 8'd3, 64'd0, 64'd0, 64'h0);
-      issue(enc_fence(), 8'd4, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd0, 5'd0), 8'd3, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd4, 64'd0, 64'd0, 64'h0);
+      issue(enc_fence(), 8'd5, 64'd0, 64'd0, 64'h0);
       for (int unsigned bi = 0; bi < 16; bi++) begin
-        base = 5 + bi * 6;
+        base = 6 + bi * 6;
         if (bi < 15) begin
           issue(enc_dma2d(5'd0), 8'(base), 64'h28000 + ((64'(bi) + 64'd1) * 64'd128), 64'd0, 64'h0);
           issue(enc_dma2d(5'd0), 8'(base + 1), 64'h28040 + ((64'(bi) + 64'd1) * 64'd128), 64'd0, 64'h0);
@@ -1057,8 +1061,9 @@ module tb_sxrv_core32;
         issue(enc_mmacc_tile(5'd4, 3'd3, 1'b0, (bi == 0), 1'(bi & 1)),
               8'(base + 2), 64'd0, 64'(MX), vt32);
         if (bi < 15) begin
-          issue(enc_dmawait(3'd1, 5'd0), 8'(base + 3), 64'd0, 64'd0, 64'h0);
-          issue(enc_fence(), 8'(base + 4), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd0, 5'd0), 8'(base + 3), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd1, 5'd0), 8'(base + 4), 64'd0, 64'd0, 64'h0);
+          issue(enc_fence(), 8'(base + 5), 64'd0, 64'd0, 64'h0);
         end
       end
       wait_idle(160000);
@@ -1175,10 +1180,11 @@ module tb_sxrv_core32;
       mxu_busy0 = mxu_busy_cycles_q;
       issue(enc_dma2d(5'd0), 8'd111, 64'h28800, 64'd0, 64'h0);
       issue(enc_dma2d(5'd0), 8'd112, 64'h28840, 64'd0, 64'h0);
-      issue(enc_dmawait(3'd1, 5'd0), 8'd113, 64'd0, 64'd0, 64'h0);
-      issue(enc_fence(), 8'd114, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd0, 5'd0), 8'd113, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd114, 64'd0, 64'd0, 64'h0);
+      issue(enc_fence(), 8'd115, 64'd0, 64'd0, 64'h0);
       for (int unsigned bi = 0; bi < 16; bi++) begin
-        base = 115 + bi * 6;
+        base = 116 + bi * 6;
         if (bi < 15) begin
           issue(enc_dma2d(5'd0), 8'(base), 64'h28800 + ((64'(bi) + 64'd1) * 64'd128), 64'd0, 64'h0);
           issue(enc_dma2d(5'd0), 8'(base + 1), 64'h28840 + ((64'(bi) + 64'd1) * 64'd128), 64'd0, 64'h0);
@@ -1186,8 +1192,9 @@ module tb_sxrv_core32;
         issue(enc_mmacc_tile(5'd4, 3'd3, 1'b0, (bi == 0), 1'(bi & 1)),
               8'(base + 2), 64'd0, 64'(MX), vt32);
         if (bi < 15) begin
-          issue(enc_dmawait(3'd1, 5'd0), 8'(base + 3), 64'd0, 64'd0, 64'h0);
-          issue(enc_fence(), 8'(base + 4), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd0, 5'd0), 8'(base + 3), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd1, 5'd0), 8'(base + 4), 64'd0, 64'd0, 64'h0);
+          issue(enc_fence(), 8'(base + 5), 64'd0, 64'd0, 64'h0);
         end
       end
       wait_idle(80000);
@@ -1246,6 +1253,142 @@ module tb_sxrv_core32;
       check("T31 packed double-buffer 16-block result matches reference", bad == 0);
       check("T31 packed double-buffer complete path remained fault-free", fault_cnt == fc0);
       $display("  T31 packed double-buffer: wall=%0d cycles, steady=%0d cycles/block, block_cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d (%0d%%), feed_stall=%0d, DMA bytes=%0d, FEDP=%0d",
+               wall_cycles, steady_interval, block_cycles, dma_busy_delta, mxu_busy_delta,
+               ov_delta, (mxu_busy_delta != 0) ? (ov_delta * 100 / mxu_busy_delta) : 0,
+               stalls_delta, dbytes_delta, fedp_delta);
+    end
+
+    // --------------------------- T32 K=8 comparison of the 32 x 32 packed double-buffer loop
+    // Same sixteen-block packed ping-pong as T31, with k = 8 words instead of 4 (256 B per
+    // operand, 512 B per pair). This is the first two-point measurement of the fixed per-K-block
+    // control/descriptor overhead against the ideal 64 B/cycle packed load rate.
+    begin
+      logic [63:0] got, pack_a, pack_b;
+      int unsigned fc0, d0, t0, fedp0, reload0, cyc0, stalls0, dbytes0, ov0;
+      int unsigned dma_busy0, mxu_busy0;
+      int unsigned fedp_delta, reload_delta, block_cycles, stalls_delta, dbytes_delta;
+      int unsigned ov_delta, dma_busy_delta, mxu_busy_delta, wall_cycles, steady_interval;
+      int unsigned bad, base;
+
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int signed acc;
+          acc = 0;
+          for (int unsigned bi = 0; bi < 16; bi++)
+            for (int unsigned s = 0; s < 8; s++)
+              acc = acc + seq_a(bi, m, s) * seq_b(bi, s, c);
+          mx_seq8_c[m][c] = acc;
+        end
+
+      // Packed K=8 sources: 16 blocks x (8 K-steps x 32 bytes) = 4 KiB per operand. Descriptors
+      // occupy 64 B slots at 0x2C000; the source and descriptor regions are disjoint from T31.
+      for (int unsigned bi = 0; bi < 16; bi++) begin
+        for (int unsigned s = 0; s < 8; s++)
+          for (int unsigned g = 0; g < 4; g++) begin
+            for (int unsigned b = 0; b < 8; b++) begin
+              pack_a[b*8 +: 8] = 8'(seq_a(bi, g*8 + b, s));
+              pack_b[b*8 +: 8] = 8'(seq_b(bi, s, g*8 + b));
+            end
+            poke64(32'h2A000 + bi * 256 + s * 32 + g * 8, pack_a);
+            poke64(32'h2B000 + bi * 256 + s * 32 + g * 8, pack_b);
+          end
+        make_desc_dma(32'h2C000 + bi * 128, 64'(32'h2A000 + bi * 256),
+                      ((bi & 1) != 0) ? 64'h40001400 : 64'h40001000,
+                      32'd0, 32'd0, 16'd1, 16'd256, 3'd0, 3'd0);
+        make_desc_dma(32'h2C040 + bi * 128, 64'(32'h2B000 + bi * 256),
+                      ((bi & 1) != 0) ? 64'h40001C00 : 64'h40001800,
+                      32'd0, 32'd0, 16'd1, 16'd256, 3'd0, 3'd1);
+      end
+
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd0, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      repeat (3) @(negedge clk);
+      fc0 = fault_cnt;
+      d0 = mxu_done_seq_q;
+      t0 = cyc;
+      fedp0 = dut.i_backend.mxu_fedp_sink;
+      reload0 = dut.i_backend.mxu_reload_sink;
+      cyc0 = dut.i_backend.mxu_cycles_sink;
+      stalls0 = dut.i_backend.mx_feed_stalls;
+      dbytes0 = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes;
+      ov0 = dma_mxu_overlap_q;
+      dma_busy0 = dma_busy_cycles_q;
+      mxu_busy0 = mxu_busy_cycles_q;
+      issue(enc_dma2d(5'd0), 8'd1, 64'h2C000, 64'd0, 64'h0);
+      issue(enc_dma2d(5'd0), 8'd2, 64'h2C040, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd0, 5'd0), 8'd3, 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd4, 64'd0, 64'd0, 64'h0);
+      issue(enc_fence(), 8'd5, 64'd0, 64'd0, 64'h0);
+      for (int unsigned bi = 0; bi < 16; bi++) begin
+        base = 6 + bi * 6;
+        if (bi < 15) begin
+          issue(enc_dma2d(5'd0), 8'(base), 64'h2C000 + ((64'(bi) + 64'd1) * 64'd128), 64'd0, 64'h0);
+          issue(enc_dma2d(5'd0), 8'(base + 1), 64'h2C040 + ((64'(bi) + 64'd1) * 64'd128), 64'd0, 64'h0);
+        end
+        issue(enc_mmacc_tile(5'd8, 3'd3, 1'b0, (bi == 0), 1'(bi & 1)),
+              8'(base + 2), 64'd0, 64'(MX), vt32);
+        if (bi < 15) begin
+          issue(enc_dmawait(3'd0, 5'd0), 8'(base + 3), 64'd0, 64'd0, 64'h0);
+          issue(enc_dmawait(3'd1, 5'd0), 8'(base + 4), 64'd0, 64'd0, 64'h0);
+          issue(enc_fence(), 8'(base + 5), 64'd0, 64'd0, 64'h0);
+        end
+      end
+      wait_idle(80000);
+      repeat (3) @(negedge clk);
+      fedp_delta = dut.i_backend.mxu_fedp_sink - fedp0;
+      reload_delta = dut.i_backend.mxu_reload_sink - reload0;
+      block_cycles = dut.i_backend.mxu_cycles_sink - cyc0;
+      stalls_delta = dut.i_backend.mx_feed_stalls - stalls0;
+      dbytes_delta = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes - dbytes0;
+      ov_delta = dma_mxu_overlap_q - ov0;
+      dma_busy_delta = dma_busy_cycles_q - dma_busy0;
+      mxu_busy_delta = mxu_busy_cycles_q - mxu_busy0;
+      wall_cycles = cyc - t0;
+      steady_interval = (mxu_done_cyc_q[d0 + 15] - mxu_done_cyc_q[d0 + 2]) / 13;
+      check("T32 K=8 packed double-buffer raised no fault", fault_cnt == fc0);
+      check("T32 K=8 sixteen explicit-panel vmmaccs completed",
+            mxu_done_seq_q >= d0 + 16);
+      check("T32 K=8 FEDP active cycles are 16 x k=8", fedp_delta == 128);
+      check("T32 K=8 resident ping-pong caused no auto-reload", reload_delta == 0);
+      check("T32 K=8 freed all four panel buffers",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[1] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[3] == 3'd0));
+      check("T32 K=8 delivered 16 x 512 DMA bytes", dbytes_delta == 16 * 512);
+      check("T32 K=8 DMA and MXU overlapped", ov_delta > 0);
+      check("T32 K=8 overlap covers meaningful MXU busy time",
+            (mxu_busy_delta != 0) && (ov_delta * 2 >= mxu_busy_delta));
+      check("T32 K=8 block cycles are 16 x k=8", block_cycles == 128);
+
+      issue(enc_vld32(5'd20, 5'd0), 8'd100, 64'h18000, 64'(VL32), vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, 3'd3, 1'b0),
+            8'd101, 64'd0, 64'(VL32), vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd22, 3'd3, 1'b1),
+            8'd102, 64'd0, 64'(VL32), vt32);
+      wait_idle(160000);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd23, 5'd21, 5'd20),
+            8'd103, 64'd0, 64'(VL32), vt32);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd24, 5'd22, 5'd20),
+            8'd104, 64'd0, 64'(VL32), vt32);
+      wait_idle(160000);
+      issue(enc_vst32(5'd23, 5'd0), 8'd105, 64'h2D000, 64'(VL32), vt32);
+      issue(enc_vst32(5'd24, 5'd0), 8'd106, 64'h2D800, 64'(VL32), vt32);
+      wait_idle(160000);
+      repeat (5) @(negedge clk);
+      bad = 0;
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int unsigned addr;
+          addr = ((m < 16) ? 32'h2D000 : 32'h2D800) +
+                 (((m % 16) * MX + c) * 4);
+          pk32(addr, got);
+          if (got[31:0] !== 32'(mx_seq8_c[m][c] + 5)) bad++;
+        end
+      check("T32 K=8 packed double-buffer 16-block result matches reference", bad == 0);
+      check("T32 K=8 packed double-buffer complete path remained fault-free", fault_cnt == fc0);
+      $display("  T32 packed K=8 double-buffer: wall=%0d cycles, steady=%0d cycles/block, block_cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d (%0d%%), feed_stall=%0d, DMA bytes=%0d, FEDP=%0d",
                wall_cycles, steady_interval, block_cycles, dma_busy_delta, mxu_busy_delta,
                ov_delta, (mxu_busy_delta != 0) ? (ov_delta * 100 / mxu_busy_delta) : 0,
                stalls_delta, dbytes_delta, fedp_delta);

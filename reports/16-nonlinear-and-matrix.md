@@ -512,13 +512,13 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — plus the
 streaming frontend at N = 32 / 64-byte beats — and is deliberately **outside** `make check` for the
-same reason `sim-fpu` is. The separate `verif/tb_sxrv_core32.sv` (1 261 lines, 56 checks) closes
-the full 32 × 32 core-level T28–T31 runs under `make sim-core32`: eight lanes, ELEMS = 32,
+same reason `sim-fpu` is. The separate `verif/tb_sxrv_core32.sv` (1 404 lines, 67 checks) closes
+the full 32 × 32 core-level T28–T32 runs under `make sim-core32`: eight lanes, ELEMS = 32,
 VLEN = 16 384, `MX_N = 32`, the real 1 024-FEDP block, and the complete programs for expanded
 DMA → GEMM → epilogue (T28), packed INT8 differential (T29), sixteen-block A/B double-buffer
-ping-pong clean and under random AXI backpressure (T30), and packed double-buffer ping-pong
-(T31). It stays outside `make check` for the same compile-size reason: its Verilator build is
-~392 MB of generated C++ and about three minutes (~40 s simulation).
+ping-pong clean and under random AXI backpressure (T30), packed double-buffer ping-pong (T31),
+and the packed K = 8 comparison (T32). It stays outside `make check` for the same compile-size
+reason: its Verilator build is ~394 MB of generated C++ and about 3.3 minutes (~50 s simulation).
 `make drivers` sees 38 modules, one driver per signal.
 
 What the benches actually establish, in the terms §16.2.7 asked for:
@@ -922,7 +922,7 @@ NoC does not grow to 2 048 bits to serve it. The array's three native ports term
 ## 16.9 The DMA, first cut
 
 §16.8.4 said the operands want a descriptor-driven engine rather than a gather, and this section is
-that engine as built: `rtl/sxrv/sxrv_dma.sv`, 667 lines, and `verif/tb_sxrv_dma.sv`, 598 lines and 240
+that engine as built: `rtl/sxrv/sxrv_dma.sv`, 788 lines, and `verif/tb_sxrv_dma.sv`, 598 lines and 240
 checks. It is not behind `FU_DMA` yet - that wiring is the last subsection - but the address
 generator, the two channels, the transpose mode and the completion protocol are real and tested.
 
@@ -1082,17 +1082,23 @@ Three consequences, each of which the bench forced rather than predicted:
   acknowledge, which is what lets `dma.wait` come long after the copy - and means a tag reused
   before its completion is acknowledged is indistinguishable from a new one. Documented in the
   header, not enforced in RTL, because the check would be a comparison against a tag that is only
-  known after the descriptor has been fetched.
+  known after the descriptor has been fetched. The T27/T30/T31/T32 double-buffer programs now use
+  the independent-per-descriptor semantics: A is tag 0, B is tag 1, and every block waits on and
+  acknowledges **both** tags before the fence and before either tag is reused. Group completion
+  remains a proposal for the matrix stream descriptor rather than an implicit rule of `dma.2d`.
 * **The drain costs one cycle per descriptor.** Paid without argument.
 
 ### 16.10.4 What it measures, and the four defects it found
 
-`make sim-dma-axi` - **43 checks, 0 errors, 620 cycles** for ten transfers including a 2 KiB
-four-row panel pack: **33 read and 34 write address handshakes for 169 and 160 data beats**, i.e.
-5.1 read beats per transaction where the beat channel would have spent 169. A 4 x 256 B panel with a
-512-byte source pitch is **4 AR + 4 AW for 64 beats**; the same panel with a strided destination is
-also 4 + 4, because the rows no longer touch and each row is its own burst; a row that starts 32
-bytes before a page boundary is 1 + 7 beats in **two** bursts, which is the only legal way to do it.
+`make sim-dma-axi` - **77 checks, 0 errors, 784 cycles** for the copy, error and panel-boundary
+transfers including a 2 KiB four-row panel pack: **49 read and 36 write address handshakes for 185
+and 162 data beats**. The larger transfer groups still pack four to five beats per transaction; the
+aggregate ledger is three beats per transaction because it now also includes one-beat descriptor
+fetches, one-beat panel rows and the deliberately rejected destination-domain descriptors below.
+A 4 x 256 B panel with a 512-byte source pitch is **4 AR + 4 AW for 64 beats**; the same panel with a
+strided destination is also 4 + 4, because the rows no longer touch and each row is its own burst; a
+row that starts 32 bytes before a page boundary is 1 + 7 beats in **two** bursts, which is the only
+legal way to do it.
 
 The slave checks the rules rather than trusting them - `arsize`, `arburst`, alignment, the page, and
 `rlast`/`wlast` against the beat count - and `make sim-dma-axi`'s ledger is `no AXI4 protocol
@@ -1123,7 +1129,49 @@ the whole destination fails on every row but the first; and a 16 KiB memory mode
 a destination at 0x9000 was aliasing the source at 0x1000 and a copy that clobbered its own input
 still looked like a copy. Both are now checked row by row against a 64 KiB model.
 
-### 16.10.5 What is still missing
+### 16.10.5 Destination-domain lock, ordinary-error isolation, and tag waits
+
+The static review found three gaps in the first panel tap, and all three now have real bench
+coverage in `tb_sxrv_dma_axi` (77 checks, 0 errors, 784 cycles, `beat/tx = 3` over the mixed
+workload; RLAT = 110 point also passes all 77 checks in 5 672 cycles):
+
+1. **Error and idle sideband are destination-scoped.** The first tap broadcast `d_mem_err` to
+   the feed and made `d_mem_idle` wait for `dst_panel_idle_i` on every transfer. An ordinary
+   memory copy that met an AXI RRESP/BRESP error therefore set the feed's `err_q`, kept its
+   `dst_idle_o` low, and then waited for the DMA's `mem_idle_i` before the fault pulse could clear
+   it - a deadlock cycle. `sxrv_dma` now latches `dst_panel_o` from the descriptor at admission;
+   `sxrv_dma_axi` qualifies `dst_panel_err_o`, `dst_panel_fault_o` and the feed-idle term in
+   `d_mem_idle` with `PANEL_DST && d_panel_dst`. An ordinary read or write error leaves the feed
+   idle with zero aborts; a panel source read error aborts the fill, publishes no panel, returns
+   the feed idle, and raises the tag fault with `kind = 1` (memory error). The existing F error
+   cases now assert the feed stayed untouched; F3 injects an error on the first body read (after
+   the descriptor fetch) of a panel copy; F4 runs an ordinary copy after that panel error; F5
+   fills a clean panel after both error cases. This runs against the real `sxrv_mx_feed`, so the
+   previously potential deadlock would trip the bench's wait timeout rather than pass silently.
+
+2. **Destination domain is locked before any beat.** The old `panel_ok_f` only inspected a
+   descriptor whose initial destination was already inside `PANEL_BASE..PANEL_BASE+SPAN`. A
+   contiguous or strided ordinary descriptor could start below the window and have a later row or
+   beat land inside it, then be routed to the panel tap per write beat. `sxrv_dma` now computes
+   the full destination footprint in `ADDR_W`-wide space (`panel_dst_ok_f`): for expanded and
+   ordinary copies `dst + (rows-1)*dst_stride + row_bytes`, for transpose the contiguous
+   `rows*row_bytes`; it rejects address-width wrap, rejects a start outside the window whose
+   footprint reaches into it, and requires a start inside the window to satisfy the tightened
+   panel geometry and stay within the window. A destination exactly at the end of the window
+   (`0x4000_2000`) remains an ordinary AXI copy. `sxrv_dma_axi` also asserts that every write
+   beat's `wr_panel_sel` agrees with the latched descriptor domain. H1 (contiguous 96 B crossing
+   from `0x3FFF_FFC0`), H2 (strided rows from `0x3FFF_FF80` crossing at row 2), and H3 (destination
+   at the window end completing an ordinary burst) cover the three sides of the boundary.
+
+3. **Tags are independent per descriptor, and the double-buffer tests retire both.** A is tag 0
+   and B is tag 1, and the ping-pong programs now issue two `dma.wait`s per block (or two waits on
+   the initial pair) before the fence and before either tag can be reused. The completion/fault
+   bit is cleared at the acknowledging wait, so no stale A completion or fault survives the B
+   wait. Group completion for an A/B pair is intentionally not an implicit `dma.2d` rule; it
+   belongs with the proposed matrix-stream descriptor, where one launch owns both operands and a
+   single completion tag.
+
+### 16.10.6 What is still missing
 
 * **Realignment.** Unaligned streams are refused, not rotated (§16.10.2). The next module if a
   producer needs one is iDMA's otf transpose shape: two banks and a barrel shift.
@@ -1141,7 +1189,7 @@ still looked like a copy. Both are now checked row by row against a 64 KiB model
 
 ## 16.11 The wait: `dma.2d`, `dma.wait` and the bitmap between them
 
-§16.10.5 ended with the one item that was not a module: nothing was wired to an instruction, so a
+§16.10.6 ended with the one item that was not a module: nothing was wired to an instruction, so a
 copy engine that had been measured from a bench could not be reached from a program. This is that
 wiring, and it turned out to be mostly a design statement rather than plumbing.
 
@@ -1244,7 +1292,7 @@ entry neither dispatches nor receives the grant until that entry retires.
 
 ## 16.12 The pack engine: the transpose a descriptor cannot express
 
-§16.10.5 ended with two modules that were not there and one that was not wired. The first of them is
+§16.10.6 ended with two modules that were not there and one that was not wired. The first of them is
 the one without which the rest of the operand path cannot start, and it is a direct consequence of
 §16.10.2's alignment rule rather than of the copy engine being short of a feature.
 
@@ -1555,7 +1603,7 @@ subsection. The rewrite was reverted rather than kept as an unexercised second m
 does not change any number is a liability with a comment on it.
 
 So the honest statement is the weaker one, and it is worth more: **the depth is implemented, verified
-at 1/2/4/8 against the same 44 checks, and this bench cannot measure its benefit yet.** The next
+at 1/2/4/8 against the same 77 checks, and this bench cannot measure its benefit yet.** The next
 change is not a deeper model; it is the run-formation rule.
 
 ### 16.16.3 The sweep
@@ -1566,17 +1614,17 @@ change is not a deeper model; it is the run-formation rule.
 ```
 $ make dma-sweep
 outst  maxb   rlat   cycles   rbeats   beats/tx
-1      8      3      620      169      5
-1      16     3      646      169      5
-2      8      3      613      169      4
-2      16     3      635      169      5
-4      8      3      613      169      4
-4      16     3      635      169      5
+1      8      3      784      185      3
+1      16     3      810      185      4
+2      8      3      777      185      3
+2      16     3      799      185      4
+4      8      3      777      185      3
+4      16     3      799      185      4
 ```
 
-Every point passes the same 44 checks, which is the first thing the target establishes: the depth is
+Every point passes the same 77 checks, which is the first thing the target establishes: the depth is
 a performance knob, not a correctness one, and the grid proves it six times. `OUTST = 1` to `2` is
-worth 7 cycles and nothing after that, and `MAXB = 16` is *slower* at depth 1 (646 vs 620) because the
+worth 7 cycles and nothing after that, and `MAXB = 16` is *slower* at depth 1 (810 vs 784) because the
 port waits for the queue to fill before it names a burst - a longer burst to wait for.
 
 What the table does **not** show, and why, is the part worth recording:
@@ -1585,7 +1633,7 @@ What the table does **not** show, and why, is the part worth recording:
   bench's default is 3 cycles because the functional suite is run constantly and 110 would multiply
   every group's runtime. The sweep therefore varies the axis it cannot see.
 * **at `RLAT = 110` the design is not limited by `OUTST` at all.** One point of that grid does run
-  (`OUTST = 1` with `RLAT = 110`: 3796 cycles, all 44 checks),
+  (`OUTST = 1` with `RLAT = 110`: 5 672 cycles, all 77 checks),
   and deeper points do not complete inside the bench's wait budgets. The reason is `ar_settled`: a
   burst is only named once the request queue is **full** or the generator stops asking, so at every
   depth the read side issues one burst, waits for the generator to refill eight requests, and issues
@@ -2083,7 +2131,7 @@ All three implementation steps from the plan have landed:
 
 `make lint`, `make drivers` (38 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
 the 32 x 32 shapes, now including `sxrv_mx_feed` at N = 32), `make sim-core32` (the full 32 x 32
-core acceptance run, 56 checks, 0 errors), `make overlay` (all five patches apply),
+core acceptance run, 67 checks, 0 errors), `make overlay` (all five patches apply),
 `make sim-shim` (64 checks, 0 errors), and `make soc-elab` (the patched CVA6 core, shim, backend
 and `tb_sxrv_soc`) pass; `make sim-fpu` also passes with the shared memory linked into its core
 build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches with **19 821 checks, 0 errors**
@@ -2092,7 +2140,7 @@ build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches w
 the last three and the tile-map addition are described in §16.20.2–§16.21.1). `make check` exits 0
 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 200 checks, 0 errors after the
 T8/T21 fixes and the T22–T25 DMA/VIQ/kill-priority tests, `tb_sxrv_core` is **171** checks, 0
-errors after T11–T27, `tb_sxrv_core32` is 56 checks, 0 errors over T28–T31, `tb_sxrv_groupscore` is 56 checks,
+errors after T11–T27, `tb_sxrv_core32` is 67 checks, 0 errors over T28–T32, `tb_sxrv_groupscore` is 56 checks,
 0 errors, and the wrapper now propagates any bench failure into the make exit status.
 
 ## 16.20 The Vector–Matrix Register Bridge (VMRB)
@@ -2396,7 +2444,8 @@ checks multi-beat packed expansion at N = 8 / 8-byte beats.
 
 **T27, steady A/B ping-pong and random AXI backpressure.** Sixteen resident `store = 0` K-blocks
 ping-pong explicit panel 0/1; the program issues the next pair's DMA A and B descriptors before the
-current `vmmacc`, then waits for the next B completion and fences before the next pass. All 64
+current `vmmacc`, then waits for and acknowledges both next tags (A tag 0 and B tag 1) and fences
+before the next pass. All 64
 result words match `sum_{i=0..15} A_i B_i`. Measured: **815 wall cycles, 49 steady done-to-done
 cycles/block, 64 block-active cycles (4 per resident block), 704 DMA-busy cycles, 384 MXU-busy
 cycles, 360 overlap cycles (93% of MXU-busy time), 0 feed stalls, 4 096 useful DMA bytes, 64
@@ -2417,8 +2466,8 @@ match an independent integer matmul; panels commit READY and release at retireme
 = 4; bridge fill bytes = 4 096 (two full registers), bridge busy = 80 cycles, 11 dispatches and
 `perf_elem = 512` for the full half-tile vector operations. The T28 segment reports **11 checks,
 0 errors** (4 306 simulated cycles including the back-door preload); the same `make sim-core32`
-binary now also runs T29–T31 below and reports **56 checks, 0 errors** in ~40 s, outside `make
-check` because the 32 x 32 build is ~392 MB of generated C++ and ~3 minutes.
+binary now also runs T29–T32 below and reports **67 checks, 0 errors** in ~50 s, outside `make
+check` because the 32 x 32 build is ~394 MB of generated C++ and ~3.3 minutes.
 
 **T29, 32 x 32 packed INT8 differential.** The same A/B matrices are delivered in the expanded
 window as 4 rows × 128 B = 512 B per operand and in the packed +0x1000 window as a contiguous
@@ -2430,8 +2479,9 @@ release at retirement, the two bridge fills move 4 096 bytes each, and DMA usefu
 
 **T30, 32 x 32 A/B double-buffer steady ping-pong.** Sixteen resident `store = 0` K-blocks
 accumulate 16 independent A_i (32 × 4) and B_i (4 × 32) pairs over explicit panel 0/1, with the
-next pair's 64 B-aligned descriptor pair issued before the current `vmmacc`, a wait on the next B
-completion and a fence before the next pass; all 1 024 result words match `sum_{i=0..15} A_i B_i`.
+next pair's 64 B-aligned descriptor pair issued before the current `vmmacc`, waits on both next
+tags (A tag 0 and B tag 1, each acknowledged) and a fence before the next pass; all 1 024 result
+words match `sum_{i=0..15} A_i B_i`.
 Measured clean: **1 167 wall cycles, 71 steady done-to-done cycles/block, 64 block-active cycles
 (4 per K-block), 1 056 DMA-busy cycles, 549 MXU-busy cycles, 525 overlap cycles (95% of MXU-busy
 time), 0 feed stalls, 16 384 useful DMA bytes (16 × 1 024), 64 FEDP-active cycles, 0 reloads**;
@@ -2445,22 +2495,41 @@ is DMA/control limited rather than the sum of DMA and compute. **22 checks, 0 er
 
 **T31, 32 x 32 packed A/B double-buffer.** The same sixteen-block double-buffer loop is repeated
 with every A_i and B_i delivered from the +0x1000 packed window as a 128 B stream and expanded
-into the idle panel while the other panel computes. All 1 024 result words still match the same
-`sum_{i=0..15} A_i B_i` reference; panels are freed, no auto-reload or fault occurs, and the DMA
-useful bytes are **4 096 (16 × 256)** against 16 384 for the expanded T30 loop. Measured: **815
-wall cycles, 49 steady cycles/block, 64 block-active cycles, 704 DMA-busy cycles, 384 MXU-busy
-cycles, 360 overlap cycles (93%), 0 feed stalls, 64 FEDP-active cycles**. **11 checks, 0 errors.**
-This closes the two features together, not only in isolation: packed refill of one panel overlaps
-consumption of the other at the full 32 × 32 die geometry.
+into the idle panel while the other panel computes, again waiting and acknowledging both tags per
+block. All 1 024 result words still match the same `sum_{i=0..15} A_i B_i` reference; panels are
+freed, no auto-reload or fault occurs, and the DMA useful bytes are **4 096 (16 × 256)** against
+16 384 for the expanded T30 loop. Measured: **815 wall cycles, 49 steady cycles/block, 64
+block-active cycles, 704 DMA-busy cycles, 384 MXU-busy cycles, 360 overlap cycles (93%), 0 feed
+stalls, 64 FEDP-active cycles**. **11 checks, 0 errors.** This closes the two features together,
+not only in isolation: packed refill of one panel overlaps consumption of the other at the full
+32 × 32 die geometry.
 
-The review's T27/T28 validation items and the follow-up 32 × 32 packed INT8 and A/B double-buffer
-validation are therefore closed: T29/T31 exercise packed delivery at 32 × 32, T30/T31 exercise
-A/B double buffering clean, under random AXI backpressure and combined with packed refill, with
-every result word checked. No open validation item remains for these paths. The reduced 8 × 8
-byte figures (128 B half-tile, 1 024 B register; 2 176 B for T15's two fills and one drain) must
-not be scaled linearly to the 32 × 32 target; T28–T31 now measure the 32 × 32 geometry directly
-(2 048 B half-tile, two 2 KiB `vmread` fills = 4 096 B, 16 × 1 024 B expanded vs 16 × 256 B packed
-panel traffic, bridge busy 80 cycles for the T28 two-half epilogue).
+**T32, K = 8 packed comparison and fixed-overhead fit.** The same sixteen-block packed double-buffer
+loop is repeated with k = 8 words: 256 B per operand, 512 B per pair, eight feed-expansion steps
+(maximum `KM = 8`) and 128 FEDP-active cycles. All 1 024 result words match the independent
+`sum_{i=0..15} sum_{s=0..7} A_i[m,s] B_i[s,c]` reference. Measured: **1 075 wall cycles, 65 steady
+cycles/block, 128 block-active cycles (8 per K-block), 960 DMA-busy cycles, 508 MXU-busy cycles,
+480 overlap cycles (94%), 0 feed stalls, 8 192 useful DMA bytes (16 × 512), 128 FEDP-active
+cycles**, 0 reloads and all four buffers free. The two packed points give a controlled fit
+`T_block(K) ≈ T_fixed + K·T_step`: `49 = T_fixed + 4·T_step` and `65 = T_fixed + 8·T_step` yield
+**`T_fixed ≈ 33 cycles/block` and `T_step ≈ 4 cycles`**. Since each K-step adds 64 B of packed
+pair payload, the marginal delivery rate is **64 B / 4 cycles = 16 B/cycle**, against the
+64 B/cycle ideal of a full 512-bit single channel. The fixed term dominates at both K = 4 and K = 8
+(33 vs 4/8 ideal compute and load cycles per block): the two descriptor launches/fetches, two
+waits, fence and VIQ/DMA scheduling are now the measured target of the DMA-frontend refactor.
+**11 checks, 0 errors**, making `tb_sxrv_core32` **67 checks, 0 errors**.
+
+The review's T27/T28 validation items, the 32 × 32 packed INT8 and A/B double-buffer validation, and
+the first K = 4 vs K = 8 performance comparison are therefore closed: T29/T31/T32 exercise packed
+delivery at 32 × 32, T30/T31/T32 exercise A/B double buffering clean, under random AXI backpressure
+and combined with packed refill, and every result word is checked. No open validation item remains
+for these paths. The measured K = 4/K = 8 fixed cost of ~33 cycles per block, and the ~16 B/cycle
+marginal packed rate, are the evidence for the next DMA-frontend step (descriptor prefetch/command
+queue or a matrix-stream descriptor with group completion). The reduced 8 × 8 byte figures (128 B
+half-tile, 1 024 B register; 2 176 B for T15's two fills and one drain) must not be scaled linearly
+to the 32 × 32 target; T28–T32 now measure the 32 × 32 geometry directly (2 048 B half-tile, two
+2 KiB `vmread` fills = 4 096 B, 16 × 1 024 B expanded vs 16 × 256 B packed panel traffic, bridge
+busy 80 cycles for the T28 two-half epilogue).
 
 ## 16.22 Sources
 

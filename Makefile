@@ -279,7 +279,7 @@ sim-dma:
 sim-dma-axi:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_axi --Mdir $(BUILD)/obj_dma_axi \
-	  -o sim_dma_axi $(DMAX) verif/tb_sxrv_dma_axi.sv
+	  -o sim_dma_axi $(DMAX) rtl/sxrv/sxrv_mx_feed.sv verif/tb_sxrv_dma_axi.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_dma_axi/sim_dma_axi
 
 # The pack engine against a strided slab: the transpose is compared byte for byte against the
@@ -302,7 +302,7 @@ dma-sweep:
 	    $(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_dma_axi \
 	      --Mdir $(BUILD)/obj_dma_sweep_$${o}_$${m} -o sim \
 	      -GP_OUTST=$$o -GP_MAXB=$$m -GP_FIFO=$$m -GP_RLAT=$(DMA_SWEEP_RLAT) \
-	      $(DMAX) verif/tb_sxrv_dma_axi.sv >/dev/null 2>&1 || { echo "build failed at outst=$$o maxb=$$m"; exit 1; }; \
+	      $(DMAX) rtl/sxrv/sxrv_mx_feed.sv verif/tb_sxrv_dma_axi.sv >/dev/null 2>&1 || { echo "build failed at outst=$$o maxb=$$m"; exit 1; }; \
 	    line=$$($(BUILD)/obj_dma_sweep_$${o}_$${m}/sim | grep '^checks=' | tail -1); \
 	    cyc=$$(echo "$$line" | sed -n 's/.*cyc=\([0-9]*\).*/\1/p'); \
 	    rb=$$(echo "$$line" | sed -n 's/.*rbeats=\([0-9]*\).*/\1/p'); \
@@ -331,10 +331,10 @@ mx-elab:
 	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_feed -GN=32 -GBYTES=64 \
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_feed.sv
 
-# The full 32 x 32 core-level acceptance runs (reports/16 T28-T31): eight lanes, VLEN = 16 384,
+# The full 32 x 32 core-level acceptance runs (reports/16 T28-T32): eight lanes, VLEN = 16 384,
 # the 1 024-FEDP matrix block, expanded and packed DMA panels, GEMM, two RVV half-tile epilogues
 # and stores, sixteen-block A/B double-buffer ping-pong clean and under random AXI backpressure,
-# and the combined packed double-buffer path, all checked. Outside `check` for the same reason
+# and the combined packed double-buffer K=4/K=8 comparison, all checked. Outside `check` for the same reason
 # `mx-elab` is: hundreds of MB of generated C++ and minutes of compile time, while the routine
 # benches exercise the reduced 8 x 8 geometry.
 sim-core32:
