@@ -44,6 +44,11 @@ module sxrv_core #(
     parameter int unsigned AXI_ID_W   = 4,
     parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
     parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU,
+    // The matrix unit's tile shape. The backend defaults to the reduced 8 x 8 simulation tile;
+    // exposing it here is what lets a full 32 x 32 core be elaborated and simulated with the
+    // same composition as the die. AXI_DATA_W is the streaming feed's row beat width.
+    parameter int unsigned MX_N       = 8,
+    parameter int unsigned MX_EPW     = 4,
     // Where a vector operation's vl comes from. The Phase 1 bring-up shape is the side band:
     // the core takes vl_i/vtype_i from its boundary, which is what the CVA6 overlay supplies
     // and what the core testbench drives per program. Set this to 1'b0 to run the core on the
@@ -308,7 +313,9 @@ module sxrv_core #(
       .AXI_DATA_W (AXI_DATA_W),
       .AXI_ID_W   (AXI_ID_W),
       .DISP_PORTS (DISP_PORTS),
-      .NUM_FU     (NUM_FU)
+      .NUM_FU     (NUM_FU),
+      .MX_N       (MX_N),
+      .MX_EPW     (MX_EPW)
   ) i_backend (
       .clk_i             (clk_i),
       .rst_ni            (rst_ni),

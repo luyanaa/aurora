@@ -2168,9 +2168,13 @@ module sxrv_hblsu #(
         // The footprint is the vl-bounded one, so a vl = 0 operation has none at all.
         if (64'(req_i.rs1) + op_bytes(req_i.vl) > 64'h1_0000_0000)
           $fatal(1, "sxrv_hblsu: request does not fit the 32-bit AXI address space");
-        if ((op_is_ld || op_is_st) && (req_i.vl > 64'(LANES * ELEMS)))
+        if ((op_is_ld || op_is_st) &&
+            (req_i.vl > 64'((sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) ?
+                            (2 * LANES * ELEMS) : (LANES * ELEMS))))
           $display("sxrv_hblsu: note: vl=%0d is past the %0d-element register; clamping",
-                   req_i.vl, LANES * ELEMS);
+                   req_i.vl,
+                   (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) ?
+                   (2 * LANES * ELEMS) : (LANES * ELEMS));
         if (op_is_ld && (32'(req_i.pr_dst) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: load destination %0d is outside the %0d-register VRF",
                    req_i.pr_dst, VRF_REGS);

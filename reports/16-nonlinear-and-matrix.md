@@ -512,7 +512,12 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — plus the
 streaming frontend at N = 32 / 64-byte beats — and is deliberately **outside** `make check` for the
-same reason `sim-fpu` is. `make drivers` sees 38 modules, one driver per signal.
+same reason `sim-fpu` is. The separate `verif/tb_sxrv_core32.sv` (600 lines, 11 checks) closes the
+full 32 × 32 core-level T28 run under `make sim-core32`: eight lanes, ELEMS = 32, VLEN = 16 384,
+`MX_N = 32`, the real 1 024-FEDP block and the complete DMA → A/B panel → GEMM → RVV epilogue →
+store program, with all 1 024 result words verified. It stays outside `make check` for the same
+compile-size reason: its Verilator build is ~389 MB of generated C++ and about three minutes.
+`make drivers` sees 38 modules, one driver per signal.
 
 What the benches actually establish, in the terms §16.2.7 asked for:
 
@@ -2075,16 +2080,18 @@ All three implementation steps from the plan have landed:
    older-fault flush and committed-copy cases.
 
 `make lint`, `make drivers` (38 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
-the 32 x 32 shapes, now including `sxrv_mx_feed` at N = 32), `make overlay` (all five patches apply),
+the 32 x 32 shapes, now including `sxrv_mx_feed` at N = 32), `make sim-core32` (the full 32 x 32
+core acceptance run, 11 checks, 0 errors), `make overlay` (all five patches apply),
 `make sim-shim` (64 checks, 0 errors), and `make soc-elab` (the patched CVA6 core, shim, backend
-and `tb_sxrv_soc`) pass. `make sim-mx` runs the matrix benches with **19 821 checks, 0 errors**
+and `tb_sxrv_soc`) pass; `make sim-fpu` also passes with the shared memory linked into its core
+build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches with **19 821 checks, 0 errors**
 (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc` 50, `tb_sxrv_mx_block` 699, `tb_sxrv_mx_operand` 39,
 `tb_sxrv_mx_tilemap` 10 757, `tb_sxrv_mxu` 7 952, `tb_sxrv_vmrb` 132, `tb_sxrv_mx_feed` 31;
 the last three and the tile-map addition are described in §16.20.2–§16.21.1). `make check` exits 0
 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 200 checks, 0 errors after the
-T8/T21 fixes and the T22–T25 DMA/VIQ/kill-priority tests, `tb_sxrv_core` is **161** checks, 0
-errors after T11–T26, `tb_sxrv_groupscore` is 56 checks, 0 errors, and the wrapper now propagates
-any bench failure into the make exit status.
+T8/T21 fixes and the T22–T25 DMA/VIQ/kill-priority tests, `tb_sxrv_core` is **171** checks, 0
+errors after T11–T27, `tb_sxrv_core32` is 11 checks, 0 errors, `tb_sxrv_groupscore` is 56 checks,
+0 errors, and the wrapper now propagates any bench failure into the make exit status.
 
 ## 16.20 The Vector–Matrix Register Bridge (VMRB)
 
@@ -2385,14 +2392,37 @@ the internal 32-bit word representation. Both GEMM results equal the independent
 other, while operand DMA write bytes fall from **256 to 64 (4x)**. `tb_sxrv_mx_feed` group F also
 checks multi-beat packed expansion at N = 8 / 8-byte beats.
 
-Remaining validation from the review's list: T27 (random AXI back-pressure during a sustained
-ping-pong) still needs a ready-randomising slave wrapper, and T28 (a full 32 x 32 core-level
-end-to-end run) is still open; `mx-elab` covers the 32 x 32 block/unit/feed elaboration and
-`tb_sxrv_vmrb` the 32 x 32 bridge, while core simulation remains 8 x 8. The full steady-state
-two-stream A/B overlap loop and its `max(T_DMA, T_compute)` ratio are the next benchmark, not
-claimed here. Thus the 8 x 8 byte figures (128 B half-tile, 1 024 B register; 2 176 B for T15's
-two fills and one drain) must not be scaled linearly to the 32 x 32 target (2 048 B half-tile,
-2 048 B register; 6 KiB for two reads and one write).
+**T27, steady A/B ping-pong and random AXI backpressure.** Sixteen resident `store = 0` K-blocks
+ping-pong explicit panel 0/1; the program issues the next pair's DMA A and B descriptors before the
+current `vmmacc`, then waits for the next B completion and fences before the next pass. All 64
+result words match `sum_{i=0..15} A_i B_i`. Measured: **815 wall cycles, 49 steady done-to-done
+cycles/block, 64 block-active cycles (4 per resident block), 704 DMA-busy cycles, 384 MXU-busy
+cycles, 360 overlap cycles (93% of MXU-busy time), 0 feed stalls, 4 096 useful DMA bytes, 64
+FEDP-active cycles**. A second phase drives an 8-block ping-pong through a pseudo-random channel
+enable wrapper that stalls both AXI ports on AR/R/AW/W/B; it records **49 stall cycles, 845 wall
+cycles, 191 overlap cycles across 400 DMA-busy and 233 MXU-busy cycles**, raises no fault and
+preserves all 64 result words. In both runs the 4 cycles/block of resident arithmetic are hidden
+under the next panel-pair DMA: the interval is DMA/control limited (~49 cycles/block vs ~44
+DMA-busy cycles/block), not the sum of DMA and MXU time.
+
+**T28, full 32 x 32 core-level end-to-end.** `verif/tb_sxrv_core32.sv` instantiates
+`sxrv_core #(.N_LANES(8), .ELEMS(32), .MX_N(32))` — VLEN = 16 384 bits and the real 1 024-FEDP
+block — with the shared vector/DMA memory. Its program runs a zeroed accumulator acquire, two
+expanded A/B panel fills (four K-steps of 32 words = 128 B rows, two 64 B beats per row through
+the feed's row assembler), a `vmmacc.k32` INT8 pass with `k = 4`, two full-register 2 KiB
+`vmread` half-tiles, SEW-32 `vadd` +5 epilogues and two `vst32` stores. All **1 024 result words**
+match an independent integer matmul; panels commit READY and release at retirement; FEDP-active
+= 4; bridge fill bytes = 4 096 (two full registers), bridge busy = 80 cycles, 11 dispatches and
+`perf_elem = 512` for the full half-tile vector operations. The bench reports **11 checks, 0
+errors** (4 306 simulated cycles including the back-door preload) and runs as `make sim-core32`,
+outside `make check` because the 32 x 32 build is ~389 MB of generated C++ and ~3 minutes.
+
+The review's T27 and T28 validation items are therefore closed. What remains beyond that list is a
+sustained 32 x 32 A/B double-buffer/T_block benchmark and packed INT8 delivery at 32 x 32; T28
+exercises one K = 4 pass and the full half-tile epilogue at die geometry, while T27 and the packed
+differential stay at the reduced 8 x 8 shape. The 8 x 8 byte figures (128 B half-tile, 1 024 B
+register; 2 176 B for T15's two fills and one drain) must not be scaled linearly to the 32 x 32
+target (2 048 B half-tile, 2 048 B register; 6 KiB for two reads and one write).
 
 ## 16.22 Sources
 

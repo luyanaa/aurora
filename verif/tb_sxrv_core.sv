@@ -238,6 +238,74 @@ module tb_sxrv_core;
       .perf_bridge_bytes_o(perf_bridge_bytes)
   );
 
+  // Optional random AXI backpressure for T28: both ports pass through channel enables that are
+  // independent pseudo-random bits while `bp_rand_en` is high. With the knob low every enable is
+  // one and all other tests see the plain shared memory.
+  logic        bp_rand_en;
+  logic [31:0] bp_rng_q;
+  logic        bp0_ar_a, bp0_r_a, bp0_aw_a, bp0_w_a, bp0_b_a;
+  logic        bp1_ar_a, bp1_r_a, bp1_aw_a, bp1_w_a, bp1_b_a;
+  logic        m0_arvalid, m0_arready, m0_rvalid, m0_rready, m0_awvalid, m0_awready;
+  logic        m0_wvalid, m0_wready, m0_bvalid, m0_bready;
+  logic        m1_arvalid, m1_arready, m1_rvalid, m1_rready, m1_awvalid, m1_awready;
+  logic        m1_wvalid, m1_wready, m1_bvalid, m1_bready;
+  logic [AXI_ID-1:0] m0_rid, m0_bid, m1_rid, m1_bid;
+  logic [AXI_W-1:0]  m0_rdata, m1_rdata;
+  logic [1:0]        m0_rresp, m0_bresp, m1_rresp, m1_bresp;
+  logic              m0_rlast, m1_rlast;
+  logic              bp_stall_c;
+  int unsigned       bp_stall_q;
+  logic [AXI_ID-1:0] m0_arid, m0_awid, m1_arid, m1_awid;
+  logic [31:0]       m0_araddr, m0_awaddr, m1_araddr, m1_awaddr;
+  logic [7:0]        m0_arlen, m0_awlen, m1_arlen, m1_awlen;
+  logic [2:0]        m0_arsize, m0_awsize, m1_arsize, m1_awsize;
+  logic [1:0]        m0_arburst, m0_awburst, m1_arburst, m1_awburst;
+  logic [AXI_W-1:0]  m0_wdata, m1_wdata;
+  logic [AXI_W/8-1:0] m0_wstrb, m1_wstrb;
+  logic              m0_wlast, m1_wlast;
+
+  always_comb begin
+    if (!bp_rand_en) begin
+      bp0_ar_a = 1'b1; bp0_r_a = 1'b1; bp0_aw_a = 1'b1; bp0_w_a = 1'b1; bp0_b_a = 1'b1;
+      bp1_ar_a = 1'b1; bp1_r_a = 1'b1; bp1_aw_a = 1'b1; bp1_w_a = 1'b1; bp1_b_a = 1'b1;
+    end else begin
+      bp0_ar_a = bp_rng_q[0] | bp_rng_q[1];
+      bp0_r_a  = bp_rng_q[2] | bp_rng_q[3];
+      bp0_aw_a = bp_rng_q[4] | bp_rng_q[5];
+      bp0_w_a  = bp_rng_q[6] | bp_rng_q[7];
+      bp0_b_a  = bp_rng_q[8] | bp_rng_q[9];
+      bp1_ar_a = bp_rng_q[10] | bp_rng_q[11];
+      bp1_r_a  = bp_rng_q[12] | bp_rng_q[13];
+      bp1_aw_a = bp_rng_q[14] | bp_rng_q[15];
+      bp1_w_a  = bp_rng_q[16] | bp_rng_q[17];
+      bp1_b_a  = bp_rng_q[18] | bp_rng_q[19];
+    end
+  end
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) bp_rng_q <= 32'hACE1_1234;
+    else if (bp_rand_en) bp_rng_q <= {bp_rng_q[30:0],
+        bp_rng_q[31] ^ bp_rng_q[21] ^ bp_rng_q[1] ^ bp_rng_q[0]};
+  end
+
+  always_comb begin
+    bp_stall_c = bp_rand_en && (
+      (m0_arready && arvalid && !bp0_ar_a) ||
+      (m0_rvalid  && !bp0_r_a) ||
+      (m0_awready && awvalid && !bp0_aw_a) ||
+      (m0_wready  && wvalid && !bp0_w_a) ||
+      (m0_bvalid  && !bp0_b_a) ||
+      (m1_arready && dma_arvalid && !bp1_ar_a) ||
+      (m1_rvalid  && !bp1_r_a) ||
+      (m1_awready && dma_awvalid && !bp1_aw_a) ||
+      (m1_wready  && dma_wvalid && !bp1_w_a) ||
+      (m1_bvalid  && !bp1_b_a));
+  end
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) bp_stall_q <= 0;
+    else if (bp_stall_c) bp_stall_q <= bp_stall_q + 1;
+  end
+
   // One backing memory shared by the vector LSU (port 0) and the DMA (port 1). Stage 1 of the
   // operand-streaming work: a DMA write is visible to a vector load and a vector store is visible
   // to the DMA without a cache-coherence layer, while the two masters may run concurrently. The
@@ -263,65 +331,101 @@ module tb_sxrv_core;
       .p0_ar_len (arlen),
       .p0_ar_size(arsize),
       .p0_ar_burst(arburst),
-      .p0_ar_valid(arvalid),
-      .p0_ar_ready(arready),
-      .p0_r_id   (rid),
-      .p0_r_data (rdata),
-      .p0_r_resp (rresp),
-      .p0_r_last (rlast),
-      .p0_r_valid(rvalid),
-      .p0_r_ready (rready),
+      .p0_ar_valid(m0_arvalid),
+      .p0_ar_ready(m0_arready),
+      .p0_r_id   (m0_rid),
+      .p0_r_data (m0_rdata),
+      .p0_r_resp (m0_rresp),
+      .p0_r_last (m0_rlast),
+      .p0_r_valid(m0_rvalid),
+      .p0_r_ready (m0_rready),
       .p0_aw_id  (awid),
       .p0_aw_addr(64'(awaddr)),
       .p0_aw_len (awlen),
       .p0_aw_size(awsize),
       .p0_aw_burst(awburst),
-      .p0_aw_valid(awvalid),
-      .p0_aw_ready(awready),
+      .p0_aw_valid(m0_awvalid),
+      .p0_aw_ready(m0_awready),
       .p0_w_data (wdata),
       .p0_w_strb (wstrb),
       .p0_w_last (wlast),
-      .p0_w_valid(wvalid),
-      .p0_w_ready(wready),
-      .p0_b_id   (bid),
-      .p0_b_resp (bresp),
-      .p0_b_valid(bvalid),
-      .p0_b_ready(bready),
+      .p0_w_valid(m0_wvalid),
+      .p0_w_ready(m0_wready),
+      .p0_b_id   (m0_bid),
+      .p0_b_resp (m0_bresp),
+      .p0_b_valid(m0_bvalid),
+      .p0_b_ready(m0_bready),
       .p1_ar_id  (dma_arid),
       .p1_ar_addr(64'(dma_araddr)),
       .p1_ar_len (dma_arlen),
       .p1_ar_size(dma_arsize),
       .p1_ar_burst(dma_arburst),
-      .p1_ar_valid(dma_arvalid),
-      .p1_ar_ready(dma_arready),
-      .p1_r_id   (dma_rid),
-      .p1_r_data (dma_rdata),
-      .p1_r_resp (dma_rresp),
-      .p1_r_last (dma_rlast),
-      .p1_r_valid(dma_rvalid),
-      .p1_r_ready (dma_rready),
+      .p1_ar_valid(m1_arvalid),
+      .p1_ar_ready(m1_arready),
+      .p1_r_id   (m1_rid),
+      .p1_r_data (m1_rdata),
+      .p1_r_resp (m1_rresp),
+      .p1_r_last (m1_rlast),
+      .p1_r_valid(m1_rvalid),
+      .p1_r_ready (m1_rready),
       .p1_aw_id  (dma_awid),
       .p1_aw_addr(64'(dma_awaddr)),
       .p1_aw_len (dma_awlen),
       .p1_aw_size(dma_awsize),
       .p1_aw_burst(dma_awburst),
-      .p1_aw_valid(dma_awvalid),
-      .p1_aw_ready(dma_awready),
+      .p1_aw_valid(m1_awvalid),
+      .p1_aw_ready(m1_awready),
       .p1_w_data (dma_wdata),
       .p1_w_strb (dma_wstrb),
       .p1_w_last (dma_wlast),
-      .p1_w_valid(dma_wvalid),
-      .p1_w_ready(dma_wready),
-      .p1_b_id   (dma_bid),
-      .p1_b_resp (dma_bresp),
-      .p1_b_valid(dma_bvalid),
-      .p1_b_ready(dma_bready),
+      .p1_w_valid(m1_wvalid),
+      .p1_w_ready(m1_wready),
+      .p1_b_id   (m1_bid),
+      .p1_b_resp (m1_bresp),
+      .p1_b_valid(m1_bvalid),
+      .p1_b_ready(m1_bready),
       .pre_we_i  (ram_we),
       .pre_addr_i(ram_addr),
       .pre_data_i(ram_wdata),
       .peek_addr_i(ram_addr),
       .peek_data_o(ram_rdata)
   );
+
+  // Gated connections back to the two masters. Each channel's valid is removed from the slave and
+  // ready/response from the master under the same enable, so neither side advances a beat the
+  // other did not handshake.
+  assign m0_arvalid = arvalid && bp0_ar_a;
+  assign arready    = m0_arready && bp0_ar_a;
+  assign m0_rready  = rready && bp0_r_a;
+  assign rvalid     = m0_rvalid && bp0_r_a;
+  assign rid        = m0_rid;
+  assign rdata      = m0_rdata;
+  assign rresp      = m0_rresp;
+  assign rlast      = m0_rlast;
+  assign m0_awvalid = awvalid && bp0_aw_a;
+  assign awready    = m0_awready && bp0_aw_a;
+  assign m0_wvalid  = wvalid && bp0_w_a;
+  assign wready     = m0_wready && bp0_w_a;
+  assign m0_bready  = bready && bp0_b_a;
+  assign bvalid     = m0_bvalid && bp0_b_a;
+  assign bid        = m0_bid;
+  assign bresp      = m0_bresp;
+  assign m1_arvalid = dma_arvalid && bp1_ar_a;
+  assign dma_arready= m1_arready && bp1_ar_a;
+  assign m1_rready  = dma_rready && bp1_r_a;
+  assign dma_rvalid = m1_rvalid && bp1_r_a;
+  assign dma_rid    = m1_rid;
+  assign dma_rdata  = m1_rdata;
+  assign dma_rresp  = m1_rresp;
+  assign dma_rlast  = m1_rlast;
+  assign m1_awvalid = dma_awvalid && bp1_aw_a;
+  assign dma_awready= m1_awready && bp1_aw_a;
+  assign m1_wvalid  = dma_wvalid && bp1_w_a;
+  assign dma_wready = m1_wready && bp1_w_a;
+  assign m1_bready  = dma_bready && bp1_b_a;
+  assign dma_bvalid = m1_bvalid && bp1_b_a;
+  assign dma_bid    = m1_bid;
+  assign dma_bresp  = m1_bresp;
 
   // The 8-lane proof uses its own core and its own memory so the two never interact.
   logic             i8_valid, i8_ready, i8_accept;
@@ -899,11 +1003,33 @@ module tb_sxrv_core;
   // Cycles where a DMA copy and an MXU pass are simultaneously busy: the double-buffer overlap
   // measurement for T19.
   int unsigned dma_mxu_overlap_q;
+  int unsigned dma_busy_cycles_q, mxu_busy_cycles_q;
+  int unsigned mxu_done_seq_q;
+  int unsigned mxu_done_cyc_q [0:4095];
+  logic        mxu_done_prev_q;
   always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) dma_mxu_overlap_q <= 0;
-    else if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy &&
-             dut.i_backend.mxu_busy_sink)
-      dma_mxu_overlap_q <= dma_mxu_overlap_q + 1;
+    if (!rst_n) begin
+      dma_mxu_overlap_q <= 0;
+      dma_busy_cycles_q <= 0;
+      mxu_busy_cycles_q <= 0;
+      mxu_done_seq_q    <= 0;
+      mxu_done_prev_q   <= 1'b0;
+    end else begin
+      if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy)
+        dma_busy_cycles_q <= dma_busy_cycles_q + 1;
+      if (dut.i_backend.mxu_busy_sink)
+        mxu_busy_cycles_q <= mxu_busy_cycles_q + 1;
+      if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy &&
+          dut.i_backend.mxu_busy_sink)
+        dma_mxu_overlap_q <= dma_mxu_overlap_q + 1;
+      mxu_done_prev_q <= dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.done_valid_o;
+      if (dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.done_valid_o &&
+          !mxu_done_prev_q) begin
+        if (mxu_done_seq_q < 4096)
+          mxu_done_cyc_q[mxu_done_seq_q] <= cyc;
+        mxu_done_seq_q <= mxu_done_seq_q + 1;
+      end
+    end
   end
 
   // The VFU's per-lane start vector at its most recent accepted operation. A partial-vl
@@ -1007,6 +1133,7 @@ module tb_sxrv_core;
 
   initial begin
     i_valid  = 1'b0;
+    bp_rand_en = 1'b0;
     i8_valid = 1'b0;
     r_ready  = 1'b1;
     i_instr  = '0;
@@ -2774,6 +2901,208 @@ module tb_sxrv_core;
       check("T26 packed delivery transferred 4x fewer DMA bytes",
             (db_exp == 256) && (db_pack == 64));
       $display("  T26 operand DMA bytes: expanded %0d, packed %0d", db_exp, db_pack);
+    end
+
+    // --------------------------- T27 steady A/B ping-pong overlap (T_block = max(T_DMA,T_compute))
+    // Sixteen store=0 resident K-blocks with panel 0/1 ping-pong. The program order is:
+    //   DMA A(i+1); DMA B(i+1); VMMACC(i); DMA.WAIT B(i+1); FENCE.V
+    // so the current vmmacc computes while the next panel's A copy runs; B(i+1) launches as soon
+    // as the engine is free and the wait/fence makes the next block's panel READY before its
+    // vmmacc can dispatch. Explicit panel bit selects i%2. The measured done-to-done interval is
+    // T_DMA(pair), with compute hidden underneath it.
+    begin
+      logic [63:0] vt32, gotv;
+      int unsigned fc0, i, p, nextp, d0, t0;
+      int unsigned fedp0, reload0, cyc0, stalls0, dbytes0, ov0, db0;
+      int unsigned dma_busy0, mxu_busy0;
+      int unsigned fedp_delta, reload_delta, block_cycles, stalls_delta, dbytes_delta;
+      int unsigned ov_delta, dma_busy_delta, mxu_busy_delta, wall_cycles;
+      int unsigned steady_interval;
+      bit ok;
+      logic [31:0] descA0, descB0, descA1, descB1, descA, descB;
+      vt32 = 64'h0000_0000_0000_0010;
+      fc0 = fault_cnt;
+      descA0 = 32'h10D00; descB0 = 32'h10D40;
+      descA1 = 32'h10D80; descB1 = 32'h10DC0;
+      make_desc_dma(descA0, 64'h10000, 64'h40000000, 32'd64, 32'd32,
+                    16'd4, 16'd8, 3'd2, 3'd0);
+      make_desc_dma(descB0, 64'h10100, 64'h40000800, 32'd64, 32'd32,
+                    16'd4, 16'd8, 3'd2, 3'd1);
+      make_desc_dma(descA1, 64'h10000, 64'h40000400, 32'd64, 32'd32,
+                    16'd4, 16'd8, 3'd2, 3'd0);
+      make_desc_dma(descB1, 64'h10100, 64'h40000C00, 32'd64, 32'd32,
+                    16'd4, 16'd8, 3'd2, 3'd1);
+      // Clear accumulator 1 so the 16-block sum is exact and independent of earlier tests.
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd1, 1'b0),
+            8'd10, 64'd0, 64'd32, vt32);
+      wait_idle(4000);
+      repeat (3) @(negedge clk);
+      d0 = mxu_done_seq_q;
+      t0 = cyc;
+      fedp0 = dut.i_backend.mxu_fedp_sink;
+      reload0 = dut.i_backend.mxu_reload_sink;
+      cyc0 = dut.i_backend.mxu_cycles_sink;
+      stalls0 = dut.i_backend.mx_feed_stalls;
+      dbytes0 = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes;
+      ov0 = dma_mxu_overlap_q;
+      // Global busy-cycle monitors (separate from MXU block perf counters).
+      dma_busy0 = dma_busy_cycles_q;
+      mxu_busy0 = mxu_busy_cycles_q;
+      // Initial panel 0 acquire.
+      issue(enc_dma2d(5'd0), 8'd11, 64'(descA0), 64'd0, 64'h0);
+      issue(enc_dma2d(5'd0), 8'd12, 64'(descB0), 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd13, 64'd0, 64'd0, 64'h0);
+      issue(enc_fence(), 8'd14, 64'd0, 64'd0, 64'h0);
+      for (i = 0; i < 16; i++) begin
+        p = i & 1;
+        if (i < 15) begin
+          nextp = (i + 1) & 1;
+          descA = (nextp != 0) ? descA1 : descA0;
+          descB = (nextp != 0) ? descB1 : descB0;
+          issue(enc_dma2d(5'd0), 8'(20 + i*6), 64'(descA), 64'd0, 64'h0);
+          issue(enc_dma2d(5'd0), 8'(21 + i*6), 64'(descB), 64'd0, 64'h0);
+        end
+        issue(enc_mmacc_tile(5'd4, 3'd1, 1'b0, (i == 0), 1'(p)),
+              8'(22 + i*6), 64'd0, 64'd8);
+        if (i < 15) begin
+          issue(enc_dmawait(3'd1, 5'd0), 8'(23 + i*6), 64'd0, 64'd0, 64'd0);
+          issue(enc_fence(), 8'(24 + i*6), 64'd0, 64'd0, 64'h0);
+        end
+      end
+      wait_idle(200000);
+      repeat (3) @(negedge clk);
+      check("T27 sixteen ping-pong resident blocks raised no fault", fault_cnt == fc0);
+      check("T27 sixteen explicit-panel vmmaccs completed",
+            (mxu_done_seq_q >= d0 + 16));
+      fedp_delta = dut.i_backend.mxu_fedp_sink - fedp0;
+      reload_delta = dut.i_backend.mxu_reload_sink - reload0;
+      block_cycles = dut.i_backend.mxu_cycles_sink - cyc0;
+      stalls_delta = dut.i_backend.mx_feed_stalls - stalls0;
+      dbytes_delta = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes - dbytes0;
+      ov_delta = dma_mxu_overlap_q - ov0;
+      dma_busy_delta = dma_busy_cycles_q - dma_busy0;
+      mxu_busy_delta = mxu_busy_cycles_q - mxu_busy0;
+      wall_cycles = cyc - t0;
+      check("T27 FEDP active cycles are 16 x k=4", fedp_delta == 64);
+      check("T27 resident ping-pong caused no auto-reload", reload_delta == 0);
+      check("T27 ping-pong overlapped DMA with MXU", ov_delta > 0);
+      steady_interval = (mxu_done_cyc_q[d0 + 15] - mxu_done_cyc_q[d0 + 2]) / 13;
+      // Final drain through RVV and store.
+      for (int unsigned j = 0; j < 16; j++)
+        poke64(32'h14400 + j*8, {32'd5, 32'd5});
+      issue(enc_vld32(5'd20, 5'd0), 8'd120, 64'h14400, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, 3'd1, 1'b0),
+            8'd121, 64'd0, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd22, 3'd1, 1'b1),
+            8'd122, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd23, 5'd21, 5'd20),
+            8'd123, 64'd0, 64'd32, vt32);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd24, 5'd22, 5'd20),
+            8'd124, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_vst32(5'd23, 5'd0), 8'd125, 64'h14500, 64'd32, vt32);
+      issue(enc_vst32(5'd24, 5'd0), 8'd126, 64'h14600, 64'd32, vt32);
+      wait_idle(40000);
+      ok = 1'b1;
+      for (int unsigned m = 0; m < 8; m++)
+        for (int unsigned c = 0; c < 8; c++) begin
+          int unsigned addr;
+          addr = (m < 4 ? 32'h14500 : 32'h14600) + (((m % 4) * 8 + c) * 4);
+          pk32(addr, gotv);
+          if (gotv[31:0] !== 32'(16 * mx_c_mat[m][c] + 5)) ok = 1'b0;
+        end
+      check("T27 steady ping-pong 16-block result matches reference", ok);
+      check("T27 overlap covers a meaningful part of MXU busy time",
+            (mxu_busy_delta != 0) && (ov_delta * 2 >= mxu_busy_delta));
+      $display("  T27 steady ping-pong: wall=%0d cycles, steady=%0d cycles/block, block_cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d (%0d%%), feed_stall=%0d, DMA bytes=%0d, FEDP=%0d",
+               wall_cycles, steady_interval, block_cycles, dma_busy_delta, mxu_busy_delta,
+               ov_delta, (mxu_busy_delta != 0) ? (ov_delta * 100 / mxu_busy_delta) : 0,
+               stalls_delta, dbytes_delta, fedp_delta);
+    end
+
+    // --------------------------- T27b sustained ping-pong under random AXI backpressure
+    // The same eight-block two-panel schedule with both AXI ports' channel enables randomized
+    // independently. No transaction may be lost or duplicated, the panel ping-pong must finish
+    // and the final C sum must be exact.
+    begin
+      logic [63:0] vt32, gotv;
+      int unsigned fc0, i, p, nextp, t0, stall0;
+      int unsigned ov0, dma_busy0, mxu_busy0;
+      bit ok;
+      logic [31:0] descA0, descB0, descA1, descB1, descA, descB;
+      vt32 = 64'h0000_0000_0000_0010;
+      fc0 = fault_cnt;
+      descA0 = 32'h10D00; descB0 = 32'h10D40;
+      descA1 = 32'h10D80; descB1 = 32'h10DC0;
+      // Clear accumulator 2 for an exact eight-block result.
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd2, 1'b0),
+            8'd140, 64'd0, 64'd32, vt32);
+      wait_idle(4000);
+      repeat (3) @(negedge clk);
+      t0 = cyc;
+      stall0 = bp_stall_q;
+      ov0 = dma_mxu_overlap_q;
+      dma_busy0 = dma_busy_cycles_q;
+      mxu_busy0 = mxu_busy_cycles_q;
+      bp_rand_en = 1'b1;
+      issue(enc_dma2d(5'd0), 8'd141, 64'(descA0), 64'd0, 64'h0);
+      issue(enc_dma2d(5'd0), 8'd142, 64'(descB0), 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 8'd143, 64'd0, 64'd0, 64'h0);
+      issue(enc_fence(), 8'd144, 64'd0, 64'd0, 64'h0);
+      for (i = 0; i < 8; i++) begin
+        p = i & 1;
+        if (i < 7) begin
+          nextp = (i + 1) & 1;
+          descA = (nextp != 0) ? descA1 : descA0;
+          descB = (nextp != 0) ? descB1 : descB0;
+          issue(enc_dma2d(5'd0), 8'(150 + i*6), 64'(descA), 64'd0, 64'h0);
+          issue(enc_dma2d(5'd0), 8'(151 + i*6), 64'(descB), 64'd0, 64'h0);
+        end
+        issue(enc_mmacc_tile(5'd4, 3'd2, 1'b0, (i == 0), 1'(p)),
+              8'(152 + i*6), 64'd0, 64'd8);
+        if (i < 7) begin
+          issue(enc_dmawait(3'd1, 5'd0), 8'(153 + i*6), 64'd0, 64'd0, 64'h0);
+          issue(enc_fence(), 8'(154 + i*6), 64'd0, 64'd0, 64'h0);
+        end
+      end
+      wait_idle(300000);
+      repeat (5) @(negedge clk);
+      check("T27 random-backpressure ping-pong raised no fault", fault_cnt == fc0);
+      // Epilogue while backpressure is still on.
+      for (int unsigned j = 0; j < 16; j++)
+        poke64(32'h14700 + j*8, {32'd5, 32'd5});
+      issue(enc_vld32(5'd20, 5'd0), 8'd200, 64'h14700, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, 3'd2, 1'b0),
+            8'd201, 64'd0, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd22, 3'd2, 1'b1),
+            8'd202, 64'd0, 64'd32, vt32);
+      wait_idle(80000);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd23, 5'd21, 5'd20),
+            8'd203, 64'd0, 64'd32, vt32);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd24, 5'd22, 5'd20),
+            8'd204, 64'd0, 64'd32, vt32);
+      wait_idle(80000);
+      issue(enc_vst32(5'd23, 5'd0), 8'd205, 64'h14800, 64'd32, vt32);
+      issue(enc_vst32(5'd24, 5'd0), 8'd206, 64'h14900, 64'd32, vt32);
+      wait_idle(80000);
+      repeat (5) @(negedge clk);
+      bp_rand_en = 1'b0;
+      repeat (3) @(negedge clk);
+      ok = 1'b1;
+      for (int unsigned m = 0; m < 8; m++)
+        for (int unsigned c = 0; c < 8; c++) begin
+          int unsigned addr;
+          addr = (m < 4 ? 32'h14800 : 32'h14900) + (((m % 4) * 8 + c) * 4);
+          pk32(addr, gotv);
+          if (gotv[31:0] !== 32'(8 * mx_c_mat[m][c] + 5)) ok = 1'b0;
+        end
+      check("T27 random AXI backpressure did not corrupt the 8-block result", ok);
+      check("T27 backpressure actually blocked at least one channel cycle",
+            bp_stall_q > stall0);
+      $display("  T27 random BP: wall=%0d cycles, stall=%0d, overlap=%0d, dma_busy=%0d, mxu_busy=%0d",
+               cyc - t0, bp_stall_q - stall0, dma_mxu_overlap_q - ov0,
+               dma_busy_cycles_q - dma_busy0, mxu_busy_cycles_q - mxu_busy0);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

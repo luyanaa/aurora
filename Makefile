@@ -96,7 +96,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -331,6 +331,16 @@ mx-elab:
 	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_feed -GN=32 -GBYTES=64 \
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_feed.sv
 
+# The full 32 x 32 core-level acceptance run (reports/16 T28): eight lanes, VLEN = 16 384, the
+# 1 024-FEDP matrix block, DMA panels, GEMM, two RVV half-tile epilogues and stores, all checked.
+# Outside `check` for the same reason `mx-elab` is: hundreds of MB of generated C++ and minutes
+# of compile time, while the routine benches exercise the reduced 8 x 8 geometry.
+sim-core32:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core32 --Mdir $(BUILD)/obj_core32 \
+	  -o sim_core32 $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core32.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_core32/sim_core32
+
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs
 # neither the toolchain nor Spike to run; regenerating them does (`make spike-golden`).
@@ -357,7 +367,7 @@ sim-fpu:
 	  -o sim_lane_fpu $(EXEC) verif/tb_sxrv_lane.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_lane_fpu/sim_lane_fpu
 	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core_fpu \
-	  -o sim_core_fpu $(CORE) verif/tb_sxrv_core.sv
+	  -o sim_core_fpu $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_core_fpu/sim_core_fpu
 
 deps-fpu:
