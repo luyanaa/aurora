@@ -126,6 +126,15 @@ module sxrv_groupscore #(
     input  logic                        finish_i,
     input  logic                        writes_vreg_i,
     input  logic [PR_BITS-1:0]          pr_dst_i,
+    // Second compute producer (SFU): same readiness contract, independent
+    // destination and write port, so VFU and SFU can run concurrently.
+    input  logic                        start_b_i,
+    input  logic                        writes_vreg_b_i,
+    input  logic [PR_BITS-1:0]          pr_dst_b_i,
+    input  logic                        finish_b_i,
+    input  logic                        wr_b_valid_i,
+    input  logic [PR_BITS-1:0]          wr_b_pr_i,
+    input  logic [$clog2(ELEMS)-1:0]    wr_b_elem_i,
     // The datapath's write port, one granule, in element order.
     input  logic                        wr0_valid_i,
     input  logic [PR_BITS-1:0]          wr0_pr_i,
@@ -169,26 +178,32 @@ module sxrv_groupscore #(
   // ---------------------------------------------------------------------------
   // Each port names one register, so each port costs SLOTS tag comparators and one count select -
   // not PHYS x SLOTS. That is the whole reason the live set is affordable.
-  logic [SLOTS-1:0]            w0_hit, w1_hit, fin_hit;
+  logic [SLOTS-1:0]            w0_hit, w1_hit, wb_hit, fin_hit, fin_b_hit;
   logic [SLOTS-1:0][NQ-1:0]    q_hit;
-  logic [CW-1:0]               w0_cnt, w1_cnt, fin_cnt;
+  logic [CW-1:0]               w0_cnt, w1_cnt, wb_cnt, fin_cnt, fin_b_cnt;
   logic [CW-1:0]               q_cnt [NQ];
 
   always_comb begin
     for (int unsigned s = 0; s < SLOTS; s++) begin
-      w0_hit[s]  = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr0_pr_i));
-      w1_hit[s]  = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr1_pr_i));
-      fin_hit[s] = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_i));
+      w0_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr0_pr_i));
+      w1_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr1_pr_i));
+      wb_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr_b_pr_i));
+      fin_hit[s]   = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_i));
+      fin_b_hit[s] = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_b_i));
       for (int unsigned q = 0; q < NQ; q++)
         q_hit[s][q] = slot_vld_q[s] && (slot_tag_q[s] == PW'(q_pr_i[q]));
     end
     w0_cnt  = '0;
     w1_cnt  = '0;
+    wb_cnt  = '0;
     fin_cnt = '0;
+    fin_b_cnt = '0;
     for (int unsigned s = 0; s < SLOTS; s++) begin
-      if (w0_hit[s])  w0_cnt  = slot_cnt_q[s];
-      if (w1_hit[s])  w1_cnt  = slot_cnt_q[s];
-      if (fin_hit[s]) fin_cnt = slot_cnt_q[s];
+      if (w0_hit[s])    w0_cnt  = slot_cnt_q[s];
+      if (w1_hit[s])    w1_cnt  = slot_cnt_q[s];
+      if (wb_hit[s])    wb_cnt  = slot_cnt_q[s];
+      if (fin_hit[s])   fin_cnt = slot_cnt_q[s];
+      if (fin_b_hit[s]) fin_b_cnt = slot_cnt_q[s];
     end
     for (int unsigned q = 0; q < NQ; q++) begin
       q_cnt[q] = '0;
@@ -226,88 +241,109 @@ module sxrv_groupscore #(
   // ---------------------------------------------------------------------------
   // Allocation, release and the reset a dispatch performs
   // ---------------------------------------------------------------------------
-  // Two allocators, not one. A lane can be told two things in the same cycle - a compute operation
-  // dispatched to it, and a memory operation dispatched to fill a register - and they name different
-  // registers. A single allocator takes whichever the priority chain ranks first and drops the other,
-  // which leaves the dropped producer's register untracked: with no entry and `started` clear it
-  // answers "nothing written" forever, and the consumer that waits on it waits for the whole kernel.
-  // The two dispatch events therefore get an allocator each, and the write-without-dispatch
-  // fallbacks share those two rather than asking for two more ports into the same table.
-  logic           alloc_a_vld, alloc_b_vld;
-  logic           alloc_a_ok,  alloc_b_ok;
-  logic [PW-1:0]  alloc_a_pr,  alloc_b_pr;
-  logic [SW-1:0]  alloc_a_idx, alloc_b_idx;
-  logic [SLOTS-1:0] start_hit, fill_hit;
+  // Three primary producers can start in the same cycle now: the VFU compute
+  // operation, a memory fill, and the SFU compute operation.  A small array of
+  // allocators reserves one free slot per unique register; the first three are
+  // the primary events and the last three absorb a write-without-dispatch
+  // fallback if the table somehow missed a start.
+  localparam int unsigned NALLOC = 6;
+  logic [NALLOC-1:0]           alloc_vld, alloc_ok;
+  logic [NALLOC-1:0][PW-1:0]   alloc_pr;
+  logic [NALLOC-1:0][SW-1:0]   alloc_idx;
+  logic [SLOTS-1:0] start_hit, fill_hit, start_b_hit;
   logic        clear_vld;                       // a dispatch: this register's lifetime restarts
   logic [PW-1:0] clear_pr;
+  logic        clear_b_vld;
+  logic [PW-1:0] clear_b_pr;
 
   always_comb begin
     for (int unsigned s = 0; s < SLOTS; s++) begin
-      start_hit[s] = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_i));
-      fill_hit[s]  = slot_vld_q[s] && (slot_tag_q[s] == PW'(fill_start_pr_i));
+      start_hit[s]   = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_i));
+      fill_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(fill_start_pr_i));
+      start_b_hit[s] = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_b_i));
     end
-    clear_vld = start_i && writes_vreg_i;
-    clear_pr  = PW'(pr_dst_i);
+    clear_vld   = start_i && writes_vreg_i;
+    clear_pr    = PW'(pr_dst_i);
+    clear_b_vld = start_b_i && writes_vreg_b_i;
+    clear_b_pr  = PW'(pr_dst_b_i);
   end
 
-  // Allocator A takes the compute side, allocator B the memory side, and each falls back to its own
-  // write port. A fallback is suppressed when the other allocator - or this one - is already naming
-  // the same register this cycle, because two entries for one register break the table's invariant
-  // (the queries match on the tag, and the second entry would answer for the first).
-  logic        w0_fb, w1_fb;
-  always_comb begin
-    alloc_a_vld = 1'b0;
-    alloc_a_pr  = '0;
-    alloc_b_vld = 1'b0;
-    alloc_b_pr  = '0;
+  function automatic logic alloc_has_pr(input logic [PW-1:0] pr);
+    logic found;
+    begin
+      found = 1'b0;
+      for (int unsigned a = 0; a < NALLOC; a++)
+        if (alloc_vld[a] && (alloc_pr[a] == pr)) found = 1'b1;
+      return found;
+    end
+  endfunction
 
+  always_comb begin
+    logic fallback_found;
+    alloc_vld = '0;
+    alloc_ok  = '0;
+    alloc_pr  = '0;
+    alloc_idx = '0;
+    fallback_found = 1'b0;
+
+    // Primary A: VFU compute dispatch.
     if (clear_vld && !(|start_hit)) begin
-      alloc_a_vld = 1'b1;
-      alloc_a_pr  = PW'(pr_dst_i);
+      alloc_vld[0] = 1'b1;
+      alloc_pr[0]  = PW'(pr_dst_i);
     end
-    if (fill_start_i && !(|fill_hit) && !(alloc_a_vld && (alloc_a_pr == PW'(fill_start_pr_i)))) begin
-      alloc_b_vld = 1'b1;
-      alloc_b_pr  = PW'(fill_start_pr_i);
+    // Primary B: memory fill dispatch.
+    if (fill_start_i && !(|fill_hit) && !alloc_has_pr(PW'(fill_start_pr_i))) begin
+      alloc_vld[1] = 1'b1;
+      alloc_pr[1]  = PW'(fill_start_pr_i);
+    end
+    // Primary C: SFU compute dispatch.
+    if (clear_b_vld && !(|start_b_hit) && !alloc_has_pr(PW'(pr_dst_b_i))) begin
+      alloc_vld[2] = 1'b1;
+      alloc_pr[2]  = PW'(pr_dst_b_i);
     end
 
-    // The third and fourth sources are the same event observed where it happens: a first write at
-    // element 0 to a register nobody has started. They exist so a table that somehow missed a
-    // dispatch still tracks the producer instead of answering for it.
-    w0_fb = wr0_valid_i && (wr0_elem_i == '0) && !(|w0_hit) && !started_q[PW'(wr0_pr_i)] &&
-            !(alloc_a_vld && (alloc_a_pr == PW'(wr0_pr_i))) &&
-            !(alloc_b_vld && (alloc_b_pr == PW'(wr0_pr_i)));
-    w1_fb = wr1_valid_i[0] && (wr1_elem_i == '0) && !(|w1_hit) && !started_q[PW'(wr1_pr_i)] &&
-            !(alloc_a_vld && (alloc_a_pr == PW'(wr1_pr_i))) &&
-            !(alloc_b_vld && (alloc_b_pr == PW'(wr1_pr_i)));
+    // Write-without-dispatch fallbacks, one per write port, into the extra
+    // allocator entries.  Suppressed when any entry or primary already names
+    // the same register this cycle.
+    if (wr0_valid_i && (wr0_elem_i == '0) && !(|w0_hit) &&
+        !started_q[PW'(wr0_pr_i)] && !alloc_has_pr(PW'(wr0_pr_i))) begin
+      for (int unsigned a = 3; a < NALLOC; a++)
+        if (!fallback_found && !alloc_vld[a]) begin
+          alloc_vld[a] = 1'b1; alloc_pr[a] = PW'(wr0_pr_i); fallback_found = 1'b1;
+        end
+    end
+    fallback_found = 1'b0;
+    if (wr1_valid_i[0] && (wr1_elem_i == '0) && !(|w1_hit) &&
+        !started_q[PW'(wr1_pr_i)] && !alloc_has_pr(PW'(wr1_pr_i))) begin
+      for (int unsigned a = 3; a < NALLOC; a++)
+        if (!fallback_found && !alloc_vld[a]) begin
+          alloc_vld[a] = 1'b1; alloc_pr[a] = PW'(wr1_pr_i); fallback_found = 1'b1;
+        end
+    end
+    fallback_found = 1'b0;
+    if (wr_b_valid_i && (wr_b_elem_i == '0) && !(|wb_hit) &&
+        !started_q[PW'(wr_b_pr_i)] && !alloc_has_pr(PW'(wr_b_pr_i))) begin
+      for (int unsigned a = 3; a < NALLOC; a++)
+        if (!fallback_found && !alloc_vld[a]) begin
+          alloc_vld[a] = 1'b1; alloc_pr[a] = PW'(wr_b_pr_i); fallback_found = 1'b1;
+        end
+    end
 
-    if (!alloc_a_vld && w0_fb) begin
-      alloc_a_vld = 1'b1;
-      alloc_a_pr  = PW'(wr0_pr_i);
-    end
-    if (!alloc_b_vld && w1_fb && !(alloc_a_vld && (alloc_a_pr == PW'(wr1_pr_i)))) begin
-      alloc_b_vld = 1'b1;
-      alloc_b_pr  = PW'(wr1_pr_i);
-    end
-    if (!alloc_a_vld && w1_fb) begin
-      alloc_a_vld = 1'b1;
-      alloc_a_pr  = PW'(wr1_pr_i);
-    end
-  end
-
-  // Lowest two free entries, in one ascending pass: the first free entry goes to A, the next to B.
-  always_comb begin
-    alloc_a_ok  = 1'b0;
-    alloc_a_idx = '0;
-    alloc_b_ok  = 1'b0;
-    alloc_b_idx = '0;
-    for (int unsigned s = 0; s < SLOTS; s++) begin
-      if (!slot_vld_q[s]) begin
-        if (!alloc_a_ok) begin
-          alloc_a_ok  = 1'b1;
-          alloc_a_idx = SW'(s);
-        end else if (!alloc_b_ok) begin
-          alloc_b_ok  = 1'b1;
-          alloc_b_idx = SW'(s);
+    // Choose distinct free slots, ascending, in allocator order.
+    for (int unsigned a = 0; a < NALLOC; a++) begin
+      logic taken;
+      alloc_ok[a]  = 1'b0;
+      alloc_idx[a] = '0;
+      taken = 1'b0;
+      if (alloc_vld[a]) begin
+        for (int unsigned s = 0; s < SLOTS; s++) begin
+          taken = 1'b0;
+          for (int unsigned b = 0; b < a; b++)
+            if (alloc_ok[b] && (alloc_idx[b] == SW'(s))) taken = 1'b1;
+          if (!alloc_ok[a] && !slot_vld_q[s] && !taken) begin
+            alloc_ok[a]  = 1'b1;
+            alloc_idx[a] = SW'(s);
+          end
         end
       end
     end
@@ -354,29 +390,34 @@ module sxrv_groupscore #(
       slot_vld_q  <= '0;
     end else begin
       for (int unsigned s = 0; s < SLOTS; s++) begin
-        logic        alloc_a_this, alloc_b_this, alloc_this, reset_this, free_this;
+        logic        alloc_this, reset_this, free_this;
         logic [PW-1:0] this_pr;
         logic [CW-1:0] base, nxt;
 
-        alloc_a_this = alloc_a_vld && alloc_a_ok && (alloc_a_idx == SW'(s));
-        alloc_b_this = alloc_b_vld && alloc_b_ok && (alloc_b_idx == SW'(s));
-        alloc_this   = alloc_a_this || alloc_b_this;
+        alloc_this = 1'b0;
+        this_pr    = slot_tag_q[s];
+        for (int unsigned a = 0; a < NALLOC; a++)
+          if (alloc_vld[a] && alloc_ok[a] && (alloc_idx[a] == SW'(s))) begin
+            alloc_this = 1'b1;
+            this_pr    = alloc_pr[a];
+          end
         // A dispatch to a register that still has an entry restarts that entry's walk rather than
         // allocating a second one: one entry per register is an invariant of the table.
-        reset_this = (clear_vld && start_hit[s]) || (fill_start_i && fill_hit[s]);
+        reset_this = (clear_vld && start_hit[s]) || (fill_start_i && fill_hit[s]) ||
+                     (clear_b_vld && start_b_hit[s]);
         // The walk can finish in two ways. A compute producer has a lane done pulse that names
-        // its destination, which is `finish_i`. A memory producer (a load, gather or the bridge's
-        // `vmread`) has no lane done pulse, but its frontier reaches the top of the register when
-        // its last element is written: the register is whole with no entry, the same
-        // representation `finish_i` produces, and holding the entry would leak a live-set slot
-        // on every load whose physical destination is later renamed away. Free the entry in that
-        // cycle as well.
-        this_pr = alloc_a_this ? alloc_a_pr : (alloc_b_this ? alloc_b_pr : slot_tag_q[s]);
+        // its destination, which is `finish_i` (or `finish_b_i` for the SFU). A memory producer
+        // (a load, gather or the bridge's `vmread`) has no lane done pulse, but its frontier
+        // reaches the top of the register when its last element is written: the register is whole
+        // with no entry, the same representation `finish_i` produces, and holding the entry would
+        // leak a live-set slot on every load whose physical destination is later renamed away.
         base    = (alloc_this || reset_this) ? '0 : slot_cnt_q[s];
         nxt     = step(base, wr0_valid_i, PW'(wr0_pr_i), wr0_elem_i, this_pr);
+        nxt     = step(nxt, wr_b_valid_i, PW'(wr_b_pr_i), wr_b_elem_i, this_pr);
         for (int unsigned g = 0; g < FILL_GRANS; g++)
           nxt = step(nxt, wr1_valid_i[g], PW'(wr1_pr_i), EW'(int'(wr1_elem_i) + g), this_pr);
         free_this  = (finish_i && writes_vreg_i && fin_hit[s]) ||
+                     (finish_b_i && writes_vreg_b_i && fin_b_hit[s]) ||
                      (fill_finish_i && (slot_tag_q[s] == PW'(fill_finish_pr_i))) ||
                      (slot_vld_q[s] && !alloc_this && !reset_this && (nxt == CW_FULL));
 
@@ -394,10 +435,13 @@ module sxrv_groupscore #(
       for (int unsigned p = 0; p < PHYS; p++) begin
         logic first_write, clears, finishes, finishes_mem;
         first_write = (wr0_valid_i && (PW'(wr0_pr_i) == PW'(p)) && (wr0_elem_i == '0)) ||
+                      (wr_b_valid_i && (PW'(wr_b_pr_i) == PW'(p)) && (wr_b_elem_i == '0)) ||
                       (wr1_valid_i[0] && (PW'(wr1_pr_i) == PW'(p)) && (wr1_elem_i == '0));
         clears      = (clear_vld && (PW'(pr_dst_i) == PW'(p))) ||
+                      (clear_b_vld && (PW'(pr_dst_b_i) == PW'(p))) ||
                       (fill_start_i && (PW'(fill_start_pr_i) == PW'(p)));
-        finishes    = finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p));
+        finishes    = (finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p))) ||
+                      (finish_b_i && writes_vreg_b_i && (PW'(pr_dst_b_i) == PW'(p)));
         finishes_mem = fill_finish_i && (PW'(fill_finish_pr_i) == PW'(p));
         // A write that arrives with its own dispatch wins over the clear: it proves the lifetime has
         // begun, which is the only thing this bit is asked.
@@ -446,8 +490,10 @@ module sxrv_groupscore #(
       sim_wr_q     <= '0;
     end else begin
       if (start_i && writes_vreg_i) sim_wr_q[PW'(pr_dst_i)] <= '0;
+      if (start_b_i && writes_vreg_b_i) sim_wr_q[PW'(pr_dst_b_i)] <= '0;
       if (fill_start_i)             sim_wr_q[PW'(fill_start_pr_i)] <= '0;
       if (wr0_valid_i)              sim_wr_q[PW'(wr0_pr_i)][wr0_elem_i] <= 1'b1;
+      if (wr_b_valid_i)             sim_wr_q[PW'(wr_b_pr_i)][wr_b_elem_i] <= 1'b1;
       for (int unsigned g = 0; g < FILL_GRANS; g++)
         if (wr1_valid_i[g]) sim_wr_q[PW'(wr1_pr_i)][EW'(int'(wr1_elem_i) + g)] <= 1'b1;
       // Per port, into a temporary: several refused ports in one cycle are several events, and four
@@ -481,12 +527,12 @@ module sxrv_groupscore #(
   end
 
   always_ff @(posedge clk_i) begin
-    if (rst_ni && !flush_i && alloc_a_vld && !alloc_a_ok)
-      $fatal(1, "sxrv_groupscore: %0d entries busy, a producer was dispatched for register %0d",
-             SLOTS, alloc_a_pr);
-    if (rst_ni && !flush_i && alloc_b_vld && !alloc_b_ok)
-      $fatal(1, "sxrv_groupscore: %0d entries busy, a second producer was dispatched in the same cycle, for register %0d",
-             SLOTS, alloc_b_pr);
+    if (rst_ni && !flush_i) begin
+      for (int unsigned a = 0; a < NALLOC; a++)
+        if (alloc_vld[a] && !alloc_ok[a])
+          $fatal(1, "sxrv_groupscore: %0d entries busy, allocator %0d could not track register %0d",
+                 SLOTS, a, alloc_pr[a]);
+    end
   end
 `endif
 

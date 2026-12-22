@@ -2,7 +2,7 @@
 
 > GENERATED FILE — DO NOT EDIT. Regenerate with `make generator`, which runs
 > `generator/sxrvgen (python -m sxrvgen emit)` from `generator/config/baseline.json`
-> (design point 'SX-RV baseline', fingerprint `dea6529a65083e73`).
+> (design point 'SX-RV baseline', fingerprint `ec52d469db516817`).
 
 Numbers come from the vendored quantitative model in `generator/engine`; see
 `generator/engine/PROVENANCE.md` for its sources and known limitations.
@@ -36,6 +36,7 @@ Numbers come from the vendored quantitative model in `generator/engine`; see
 | link_kind | none |
 | dies | 1 |
 | memory_sharing | private |
+| sfu_mode | pwl |
 | frequency, GHz | 1.41 |
 | die area, mm² | 89.6 |
 | die power, W | 59.3 |

@@ -21,6 +21,7 @@ from engine import (MEMGENS, NODES, MemoryConfig, NoCConfig, ScalarConfig,
 LANE_CHOICES = (1, 2, 4, 8, 16, 32, 64)
 NODE_ORDER = tuple(NODES)
 MEM_ORDER = tuple(MEMGENS)
+SFU_MODE_CHOICES = ("pwl", "micro")
 
 
 @dataclass(frozen=True)
@@ -50,6 +51,9 @@ class DesignPoint:
     link_kind: str = "none"
     dies: int = 1
     memory_sharing: str = "private"
+    # SFU implementation option: "pwl" = path B fixed-point table (concurrent with VFU),
+    # "micro" = path A micro-sequenced through the lane FP macro (serialised with VFU).
+    sfu_mode: str = "pwl"
 
     # ------------------------------------------------------------------ validation
     def validate(self) -> None:
@@ -73,6 +77,8 @@ class DesignPoint:
             raise ValueError("freq_derate must be in (0.05, 1.0]")
         if not 0.0 <= self.dff_area_fraction <= 0.9:
             raise ValueError("dff_area_fraction must be in [0, 0.9]")
+        if self.sfu_mode not in SFU_MODE_CHOICES:
+            raise ValueError(f"sfu_mode must be one of {SFU_MODE_CHOICES}, got {self.sfu_mode!r}")
 
     # ------------------------------------------------------------------ conversion
     def to_config(self, **overrides) -> SystemConfig:

@@ -74,7 +74,7 @@
 // | 0x57 OP-V      | 111           | bits [31:25] = 1000000        | vsetvl       | OP_VSETVL | -     |
 // | 0x0B custom-0  | 000           | 000000 vv / 000001 vf         | vrec         | OP_VREC   | VFU   |
 // | 0x0B custom-0  | 001           |                               | vscan        | OP_VSCAN  | VFU   |
-// | 0x0B custom-0  | 010           |                               | vexpand      | OP_VEXPAND| SFU   |
+// | 0x0B custom-0  | 010           |                               | vexpand      | OP_VEXPAND| PERM  |
 // | 0x0B custom-0  | 011           |                               | vbrev        | OP_VBREV  | VFU   |
 // | 0x0B custom-0  | 100           |                               | vsfu         | OP_VSFU   | SFU   |
 // | 0x0B custom-0  | 101           |                               | vld.acc      | OP_VLD_ACC| HBLSU |
@@ -889,9 +889,12 @@ package sxrv_pkg;
               d.writes_vreg = 1'b1;
             end
             C0_VEXPAND: begin
+              // Kept separate from the SFU: vexpand has no non-linear datapath and
+              // must not silently acquire one just because both were once routed to
+              // FU_SFU.  The PERM slot faults until the permutation unit exists.
               d.valid       = 1'b1;
               d.op          = OP_VEXPAND;
-              d.fu          = FU_SFU;
+              d.fu          = FU_PERM;
               d.writes_vreg = 1'b1;
             end
             C0_VBREV: begin
@@ -901,10 +904,14 @@ package sxrv_pkg;
               d.writes_vreg = 1'b1;
             end
             C0_VSFU: begin
+              // The sub-op is funct6 and is checked by the SFU unit (legal-with-fault);
+              // the unary operand is vs2.  Alias vs1 to vs2 so the VIQ's source RAW
+              // check sees the vector dependency without inventing one on v0.
               d.valid       = 1'b1;
               d.op          = OP_VSFU;
               d.fu          = FU_SFU;
               d.writes_vreg = 1'b1;
+              d.vs1         = instr[24:20];
             end
             C0_VLD_ACC: begin
               d.valid       = 1'b1;

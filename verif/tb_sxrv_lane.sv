@@ -55,6 +55,11 @@ module tb_sxrv_lane;
   logic [2:0]   frm = 3'b000;   // rounding mode, as the scalar frm CSR would supply it
   logic         lane_fault;     // the macro cannot honour frm
   logic         vta = 1'b0;
+  // SFU sideband: this bench exercises the ordinary vector datapath only.
+  logic         sfu_busy_dbg, sfu_done_dbg;
+  logic [4:0]   sfu_flags_dbg;
+  logic [1:0][3:0] sfu_coeff_tbl_dbg;
+  logic [1:0][8:0] sfu_coeff_seg_dbg;
   int unsigned  cyc;
   int unsigned  last_cycles;
   // Writes granted in the cycle the kill arrives. The register bank cannot undo one, so a lane that
@@ -117,6 +122,19 @@ module tb_sxrv_lane;
       .drain_data_o (drain_data),
       .drain_win_ready_o(drain_win_ready),
       .vta_i         (vta),
+      .sfu_start_i   (1'b0),
+      .sfu_op_i      (sxrv_sfu_pkg::SFU_NONE),
+      .sfu_pr_src2_i ('0),
+      .sfu_pr_dst_i  ('0),
+      .sfu_pr_acc_i  ('0),
+      .sfu_elems_i   ('0),
+      .sfu_vta_i     (1'b0),
+      .sfu_busy_o    (sfu_busy_dbg),
+      .sfu_done_o    (sfu_done_dbg),
+      .sfu_flags_o   (sfu_flags_dbg),
+      .sfu_coeff_tbl_o(sfu_coeff_tbl_dbg),
+      .sfu_coeff_seg_o(sfu_coeff_seg_dbg),
+      .sfu_coeff_data_i('0),
       .frm_i         (frm),
       .fault_o       (lane_fault),
       .flags_o       (op_flags),

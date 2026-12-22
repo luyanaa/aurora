@@ -65,6 +65,8 @@ def _macros(dp: DesignPoint) -> list[tuple[str, int, str]]:
         ("TLB_ENTRIES", 64, "shared L2 TLB entries (128 when the die allows)"),
         ("TLB_WAYS", 4, "shared L2 TLB associativity"),
         ("PTW_PORTS", 3, "page-table walker arbitration ports"),
+        ("SFU_MODE", 1 if dp.sfu_mode == "micro" else 0,
+         "SFU implementation: 0 = PWL (path B), 1 = micro-sequenced (path A)"),
     ]
 
 

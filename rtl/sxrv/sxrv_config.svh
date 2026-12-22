@@ -3,7 +3,7 @@
 //
 // GENERATED FILE — DO NOT EDIT.
 // Produced by generator/sxrvgen (python -m sxrvgen emit) from generator/config/baseline.json.
-// Design point 'SX-RV baseline', fingerprint dea6529a65083e73.
+// Design point 'SX-RV baseline', fingerprint ec52d469db516817.
 //
 //   node 16/14nm, 4 cores x 8 lanes, VLEN 16384 (256 x 64-bit elements)
 //   1.41 GHz derated, 89.6 mm², 59.3 W, 90.1 GF peak
@@ -36,5 +36,6 @@
 `define SXRV_CFG_TLB_ENTRIES        64       // shared L2 TLB entries (128 when the die allows)
 `define SXRV_CFG_TLB_WAYS           4        // shared L2 TLB associativity
 `define SXRV_CFG_PTW_PORTS          3        // page-table walker arbitration ports
+`define SXRV_CFG_SFU_MODE           0        // SFU implementation: 0 = PWL (path B), 1 = micro-sequenced (path A)
 
 `endif // SXRV_CONFIG_SVH

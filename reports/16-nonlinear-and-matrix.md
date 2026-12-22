@@ -1,9 +1,11 @@
 # 16 — Non-linear primitives and the matrix extension: what to fuse, what to borrow
 
-**Status.** Proposal. No RTL, no generator change and no instruction is added by this chapter; the
-additions it argues for are listed in §16.4 with the files they would touch. Everything quoted from
-a dependency is at the pinned commit in `deps/README.md`; everything quantified for Aurora is
-labelled with one of the five confidence labels of [`00-baseline.md`](00-baseline.md).
+**Status.** Implemented in RTL and recorded here: §16.6 lists the matrix unit that landed, and
+§16.23 records the SFU subsystem, its two implementation options, reduction and the verification
+evidence. Sections 16.2–16.5 remain as the original design argument and rationale, with the
+proposal-to-RTL changes called out where they landed. Everything quoted from a dependency is at
+the pinned commit in `deps/README.md`; everything quantified for Aurora is labelled with one of
+the five confidence labels of [`00-baseline.md`](00-baseline.md).
 
 **Question.** Two non-linear artefacts arrived with the pinned dependencies and one with the
 literature: `deps/flex-sfu` (a non-uniform piecewise-linear LUT engine), and the DATE 2027 RVV
@@ -484,8 +486,9 @@ dependency graph forces:
 ## 16.6 What landed, and what it does not claim
 
 The matrix side of §16.3.3 and §16.3.4 is implemented as seven RTL files and six benches, and
-`vmmacc.k32` now reaches arithmetic instead of a fault. The SFU side of §16.2 is **not**
-implemented — it is still a proposal, and the order in §16.4 is unchanged.
+`vmmacc.k32` now reaches arithmetic instead of a fault. The SFU side of §16.2 landed after the
+matrix work; §16.23 records its RTL, the path A/path B options, the reduction helper and the
+remaining scope (illegal forms, table operations, reduction VRF/decode wiring).
 
 | file | lines | what it is |
 | --- | --- | --- |
@@ -522,7 +525,7 @@ ping-pong clean and under random AXI backpressure (T30), packed double-buffer pi
 the packed K = 8 comparison (T32), and the matrix-stream acceptance and error/replay suite
 (T33–T46, §16.21.4). It stays outside `make check` for the same compile-size
 reason: its Verilator build is ~394 MB of generated C++ and about 3.3 minutes (~50 s simulation).
-`make drivers` sees 40 modules, one driver per signal.
+`make drivers` sees 47 modules, one driver per signal.
 
 What the benches actually establish, in the terms §16.2.7 asked for:
 
@@ -2132,7 +2135,7 @@ All three implementation steps from the plan have landed:
    `tb_sxrv_sequencer` T21 and `tb_sxrv_core` T11b–T11d exercise the grant, wrong-path redirect,
    older-fault flush and committed-copy cases.
 
-`make lint`, `make drivers` (40 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
+`make lint`, `make drivers` (47 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
 the 32 x 32 shapes, now including `sxrv_mx_feed` at N = 32), `make sim-core32` (the full 32 x 32
 core acceptance run, 148 checks, 0 errors), `make overlay` (all five patches apply),
 `make sim-shim` (64 checks, 0 errors), and `make soc-elab` (the patched CVA6 core, shim, backend
@@ -2660,3 +2663,111 @@ synchronisation, which is the next DMA-front-end refactor target.
 | the AXI4 burst rules the port is held to (alignment, `arlen`, INCR, the 4 KiB boundary) | ARM IHI 0022 (AMBA AXI) §A3.4, §A4.1 | specification |
 | Aurora's own decisions being revised or upheld | [`04`](04-memory-matrix-and-prefill.md) §9, [`13`](13-phase1-rtl.md), [`15`](15-correctness-audit-and-m0.md) §15.96 | this repository |
 | the 8-cycle per-operation cost | `reports/15` §15.96, two-point fit `T = 97 + 72K` | measured |
+
+## 16.23 SFU subsystem, two implementation options, and reduction
+
+**Status.** The first SFU implementation is now RTL, integrated and verified; this
+section records what landed and keeps the remaining scope explicit. The independent
+`FU_SFU` dispatch slot, `C0_VSFU` custom-0 encoding (`funct3 = 100`, `funct6` sub-op),
+SEW-32/LMUL-1/unmasked-only restriction and `vmread`/`vst32` composition are real.
+`C0_VEXPAND` was moved out of `FU_SFU` to `FU_PERM` (the reserved null faults until
+the permutation unit exists), so SFU is not a catch-all slot.
+
+**Instruction subset and precise faults.** The supported sub-operations are
+`exp=0`, `exp2=1`, `log2=2`, `rcp=3`, `rsqrt=4`, `tanh=7`, `sigmoid=9`, `silu=10`,
+`gelu=11`. `sin`, `cos`, `cosh`, `tbl_sel` and `tbl_load` are deliberately not
+implemented yet and fault at the unit like any other illegal sub-op. Masked
+(`vm=0`), SEW!=32, LMUL!=1 and vill configurations complete with
+`done.fault = 1`, `done.cause = 2`, `done.tval = {32'h0, instr}`, without starting
+the lanes or touching the VRF; a legal `vl = 0` operation completes without fault
+and without writes. `C0_VSFU` aliases `vs1` to `vs2` in decode so the VIQ source
+RAW dependency and tail-undisturbed `reads_vd` dependency remain correct without
+inventing a dependency on `v0`.
+
+**Error contract and special values.** The published bound is
+`|approx(f) - f(x)| <= 2^-P |f(x)| + 2^-A` over the documented FP32 domain:
+core primitives `exp2/exp/log2/rcp/rsqrt` use **P=12, A=15**; bounded activations
+`tanh/sigmoid/silu/gelu` use **P=11, A=11** over `[-16, 16]` and clamp to their
+asymptotes outside it. The special-value/FTZ contract is in the
+`sxrv_sfu_range.sv` header: subnormal inputs flush to signed zero with NX;
+`exp/exp2` overflow to `+Inf(OF|NX)` and underflow to `+0(UF|NX)`; `log2(±0)` is
+`-Inf(DZ)` and negative input is qNaN(NV); `rcp(±0)` is `±Inf(DZ)`; `rsqrt(±0)`
+is `+Inf(DZ)` and negative/`-Inf` is qNaN(NV); NaN returns canonical
+`32'h7FC0_0000`; flags accumulate across elements and lanes as `{NV,DZ,OF,UF,NX}`.
+
+**Path B (PWL/LUT), selected by `SFU_MODE = SFU_IMPL_PWL` (generator
+`sfu_mode = "pwl"`).** The generated coefficient ROM
+`rtl/sxrv/sxrv_sfu_coeff.sv` (2 688 entries: five core tables x 128 segments,
+four activation tables x 512 segments; produced reproducibly by
+`scripts/gen_sfu_tables.py`) stores fixed-point endpoint pairs. `sxrv_sfu_range`
+does classification, range reduction, table/segment/residual selection and
+special values; `sxrv_sfu_pwl` performs the interpolation and FP32 reconstruction.
+Each SFU lane engine (`sxrv_sfu_lane.sv`) handles one 64-bit granule (two SEW-32
+FP32 elements) per cycle with a one-granule read look-ahead, so a full vector
+can reach **16 FP32 elements/cycle across eight lanes** in steady state. Tail
+policy supports `vta=0` old-vd copy and `vta=1` zero/untouched tail; directed
+tests cover a full 64-element/lane RCP vector in **34 cycles**.
+
+**Path A (micro-sequenced), selected by `SFU_MODE = SFU_IMPL_MICRO`
+(`sfu_mode = "micro"`).** The same range/classification data drives a per-lane
+micro-FSM that runs packed FP32 FMA (`y = a*t + b`) and, for `log2`, one extra
+packed ADD through the lane's shared `sxrv_fp_macro`. The FP32 coefficient pairs
+come from the same generated ROM in `MICRO_MODE=1`. Because the lane FP macro is
+shared, the backend serialises VFU and SFU in this option: a VFU offer waits
+while SFU is busy, an SFU offer waits while VFU is busy, and a same-cycle two-port
+contention resolves in port-0 (older) order. The same vector takes **417 cycles**
+in the Path A lane bench, which is the expected serial/element-wise latency.
+
+**Integration.** `FU_SFU` has its own controller (`sxrv_sfu.sv`) and completion
+channel; it starts all lanes together, partitions `vl` into per-lane element
+counts, aggregates lane flags and kill/reset state, and completes once. Distributed
+VRF access adds a fifth read port and a second SFU write port in `sxrv_vrf.sv`:
+read priority is **drain > SFU > VFU**, write priority is **fill > SFU > VFU**, so
+a bank collision retries without losing data. `sxrv_groupscore.sv` tracks the
+SFU as a second compute producer with a third allocator (VFU/fill/SFU plus
+write-fallback entries) and six query ports. `sxrv_lane.sv` instantiates
+`sxrv_sfu_lane`, muxes the shared FP macro in Path A, and exposes SFU sideband
+through the lane array (`sxrv_vfu.sv`), which hosts one shared coefficient ROM for
+all lanes. The backend instantiates `sxrv_sfu`, routes `FU_SFU`, and gates
+Path A serialisation. `sxrv_core`/`sxrv_backend` take `SFU_MODE`, whose default
+comes from the generated macro `SXRV_CFG_SFU_MODE`; the generator `sfu_mode`
+field validates `"pwl" | "micro"` and emits the header variable.
+
+**Reduction unit (standalone first pass).** `rtl/sxrv/sxrv_sfu_reduce.sv` implements
+the distributed reduction helper with a streamed element interface and an
+8-lane balanced heap tree. `SFU_RED_FREDOSUM` is strictly ordered FP32 addition
+from the scalar seed in element order; `SFU_RED_FREDUSUM` accumulates per lane and
+merges the lane partials through the tree, making reassociation observable (the
+bench's crafted vector produces 48 ordered vs 46 unordered). `FREDMAX/FREDMIN`
+include canonical qNaN propagation and signed-zero ordering; integer ops cover
+`REDSUM`, `REDAND`, `REDOR`, `REDXOR`, signed `REDMIN/MAX` and unsigned
+`REDMINU/MAXU` at a parameterised element width `EW` (32 and 64 supported by the
+same RTL). FP32 arithmetic matches the SFU FTZ/qNaN/flags contract; ordered and
+unordered flags accumulate `NX/OF/UF/NV` as appropriate. The standalone bench
+covers all twelve operations, flags, and EW=32/64 integer paths; wiring reduction into the OP-V decode and
+a streaming VRF read path remains the next integration step for the full Softmax
+milestone (not claimed here).
+
+**Verification evidence.**
+
+| bench / target | coverage | result |
+| --- | --- | --- |
+| `tb_sxrv_sfu_math` (`make sim-sfu`) | 1 586 directed/sampled vectors, bounds/exact/flags | **3 checks, 0 errors** (bound=0, exact=0, flags=0) |
+| `tb_sxrv_sfu_lane` (`make sim-sfu`) | same 1 586 vectors + full 64-elem RCP pipeline (34 cycles), vta=0/1 tails, elems=0 | **10 checks, 0 errors** |
+| `tb_sxrv_sfu_micro` (`make sim-sfu`) | same 1 586 vectors + full 64-elem RCP (417 cycles), vta=0/1 tails, elems=0 | **9 checks, 0 errors** |
+| `tb_sxrv_sfu_reduce` (`make sim-sfu`) | ordered vs unordered sum, max/min, NaN/Inf/FTZ flags, 8 integer ops at EW=32 plus EW=64 sum/min | **23 checks, 0 errors** |
+| `tb_sxrv_core` T33–T36, Path B | real `vld32 -> vsfu:exp2/rcp/silu -> vst32`, illegal subop/masked/SEW64/LMUL, `vl=0`, tail merge, VFU/SFU overlap, `vor` chain, kill/recovery | **188 checks, 0 errors** (171 existing + 17 SFU) |
+| `tb_sxrv_core` T33–T36, Path A (target `sim-sfu-core-micro`, `-GSFU_MODE_MICRO=1`) | same suite plus zero VFU/SFU overlap (backend serialisation) | **188 checks, 0 errors** |
+| `make gen-test` / `gen-check` / `make sfu-gen-check` | 16 generator unit tests + header/report drift + deterministic SFU ROM/vector regeneration | **pass** |
+
+The SFU tests run inside `tb_sxrv_core` against the real HBLSU load/drain, VRF
+readiness table, VIU dispatch, kill and retirement paths—not a mock. `sim-core32`
+and the existing matrix/DMA benches remain the regression gate for the shared
+backend changes.
+
+**What is not claimed yet.** Sin/cos/cosh and table-load operations remain
+unimplemented and fault precisely; masked FP and SEW 64 SFU forms remain illegal;
+Path A is intentionally serialised; reduction is verified standalone but has not
+yet been assigned OP-V decode entries or wired to a VRF streaming path; the full
+GEMM+Softmax kernel therefore remains a follow-on integration item, while the
+GEMM epilogue envelope is ready for element-wise SiLU/Sigmoid/exp2 using the SFU.

@@ -151,6 +151,12 @@ module vrf_geo_harness #(
       .wr0_data_i  (wr0_data),
       .wr0_be_i    ('1),      // whole granules: this walk is about the address map, not strobes
       .wr0_ready_o (wr0_ready),
+      .wr2_en_i    (1'b0),
+      .wr2_reg_i   ('0),
+      .wr2_elem_i  ('0),
+      .wr2_data_i  ('0),
+      .wr2_be_i    ('0),
+      .wr2_ready_o (),
       .wr1_en_i    (1'b0),
       .wr1_reg_i   ('0),
       .wr1_elem_i  ('0),

@@ -78,6 +78,14 @@ class EmitTest(unittest.TestCase):
         self.assertNotEqual(a, b)
         self.assertIn("SXRV_CFG_LANES              16", b)
 
+    def test_sfu_mode_emits_the_macro_and_validates(self):
+        a = emit.config_header(DesignPoint())
+        b = emit.config_header(DesignPoint(sfu_mode="micro"))
+        self.assertRegex(a, r"`define SXRV_CFG_SFU_MODE\s+0\s+//")
+        self.assertRegex(b, r"`define SXRV_CFG_SFU_MODE\s+1\s+//")
+        with self.assertRaises(ValueError):
+            DesignPoint(sfu_mode="bad").validate()
+
     def test_header_is_valid_verilog_macro_syntax(self):
         pattern = re.compile(r"^`define (SXRV_CFG_\w+)\s+(\d+)\s+// (\S.*)$")
         defines = [l for l in emit.config_header(DesignPoint()).splitlines()

@@ -55,7 +55,10 @@ module sxrv_core #(
     // sequencer's own vector CSR file instead - that is the wiring a standard RVV binary needs,
     // because a vsetvli updates the CSR and nothing else, and it becomes the default as soon as
     // the overlay reads vl back from the sequencer rather than keeping its own copy.
-    parameter bit          VL_FROM_PORT = 1'b1
+    parameter bit          VL_FROM_PORT = 1'b1,
+    // SFU implementation option: PWL (path B) or MICRO (path A), default from
+    // the generated design point (`SFU_MODE` generator option).
+    parameter sxrv_sfu_pkg::sfu_impl_e SFU_MODE = sxrv_sfu_pkg::sfu_impl_e'(`SXRV_CFG_SFU_MODE)
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -326,7 +329,8 @@ module sxrv_core #(
       .DISP_PORTS (DISP_PORTS),
       .NUM_FU     (NUM_FU),
       .MX_N       (MX_N),
-      .MX_EPW     (MX_EPW)
+      .MX_EPW     (MX_EPW),
+      .SFU_MODE   (SFU_MODE)
   ) i_backend (
       .clk_i             (clk_i),
       .rst_ni            (rst_ni),

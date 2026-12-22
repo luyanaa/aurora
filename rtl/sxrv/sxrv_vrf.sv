@@ -84,7 +84,11 @@ module sxrv_vrf #(
     // "request now, data next cycle" with no retry. Giving it the highest priority moves
     // the cost of a drain onto the datapath, which is what "a store costs register-file
     // bandwidth" means here.
-    parameter int unsigned DRAIN_PORT = sxrv_pkg::RD_PORT_DRAIN
+    parameter int unsigned DRAIN_PORT = sxrv_pkg::RD_PORT_DRAIN,
+    // Optional dedicated SFU read port.  Defaults to RD_PORTS (out of range) so
+    // existing 4-port instances keep their exact arbitration order; a lane that
+    // hosts an SFU passes RD_PORTS+1 and SFU_PORT=RD_PORTS.
+    parameter int unsigned SFU_PORT   = RD_PORTS
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -107,6 +111,16 @@ module sxrv_vrf #(
     // granules pass all ones and cost nothing in the storage.
     input  logic [ELEM_BITS/8-1:0]      wr0_be_i,
     output logic                        wr0_ready_o,
+    // ------------------------------------------------------- write port 2: SFU result
+    // One 64-bit element granule, like wr0.  Fill (wr1) has highest priority,
+    // then wr2, then the lane's compute port wr0; fixed priority keeps the ready
+    // path acyclic.
+    input  logic                        wr2_en_i,
+    input  logic [$clog2(REGS)-1:0]     wr2_reg_i,
+    input  logic [$clog2(ELEMS)-1:0]    wr2_elem_i,
+    input  logic [ELEM_BITS-1:0]        wr2_data_i,
+    input  logic [ELEM_BITS/8-1:0]      wr2_be_i,
+    output logic                        wr2_ready_o,
     // ------------------------------------------------------- write port 1: the memory port
     // Beat-wide: FILL_GRANS granules = FILL_WORDS words = FILL_GRANS*ELEM_BITS bits, addressed by
     // the *first* granule of the window, which must be window-aligned. The byte strobes say which of
@@ -196,7 +210,9 @@ module sxrv_vrf #(
   // to win because it has no way to retry a single read: a store that requested an element
   // gets it on the next cycle or the beat cadence stalls.
   function automatic int unsigned prio(input int unsigned p);
-    return (p == DRAIN_PORT) ? 0 : p + 1;
+    if (p == DRAIN_PORT) return 0;
+    if (p == SFU_PORT)   return 1;
+    return p + 2;
   endfunction
 
   always_comb begin
@@ -234,6 +250,9 @@ module sxrv_vrf #(
   logic [BANK_BITS-1:0] w0_bank;
   logic [OFF_BITS-1:0]  w0_off;
   logic [EPW_W-1:0]     w0_sub;
+  logic [BANK_BITS-1:0] w2_bank;
+  logic [OFF_BITS-1:0]  w2_off;
+  logic [EPW_W-1:0]     w2_sub;
   // The window the memory port writes: FILL_WORDS consecutive words, each its own bank and its own
   // word inside that bank. Consecutive words are consecutive banks under the hash, so these are
   // distinct by construction - which is what the structural check at the bottom asserts, because a
@@ -243,6 +262,7 @@ module sxrv_vrf #(
   logic [EPW_W-1:0]     w1_sub  [FILL_WORDS];
 
   always_comb decode_addr(wr0_reg_i, wr0_elem_i, w0_bank, w0_off, w0_sub);
+  always_comb decode_addr(wr2_reg_i, wr2_elem_i, w2_bank, w2_off, w2_sub);
   for (genvar fw = 0; fw < FILL_WORDS; fw++) begin : gen_w1_addr
     always_comb decode_addr(wr1_reg_i, $clog2(ELEMS)'(int'(wr1_elem_i) + fw * EPW),
                             w1_bank[fw], w1_off[fw], w1_sub[fw]);
@@ -252,17 +272,24 @@ module sxrv_vrf #(
   // readiness of a port must be a function of the *other* ports only, or wr0_en would
   // reach wr0_ready through the other port's arbitration and Verilator would report an
   // UNOPTFLAT loop (in silicon, a combinational path back to its own input).
-  logic w1_hits_w0;
+  logic w1_hits_w0, w1_hits_w2, w2_hits_w0;
   always_comb begin
     w1_hits_w0 = 1'b0;
-    for (int unsigned fw = 0; fw < FILL_WORDS; fw++)
+    w1_hits_w2 = 1'b0;
+    for (int unsigned fw = 0; fw < FILL_WORDS; fw++) begin
       if (w1_bank[fw] == w0_bank) w1_hits_w0 = 1'b1;
+      if (w1_bank[fw] == w2_bank) w1_hits_w2 = 1'b1;
+    end
+    w2_hits_w0 = (w2_bank == w0_bank);
   end
   assign wr1_ready_o = 1'b1;
-  assign wr0_ready_o = !(wr1_en_i && w1_hits_w0);
+  assign wr2_ready_o = !(wr1_en_i && w1_hits_w2);
+  assign wr0_ready_o = !((wr1_en_i && w1_hits_w0) ||
+                         (wr2_en_i && w2_hits_w0));
 
-  logic wr0_fire, wr1_fire;
+  logic wr0_fire, wr1_fire, wr2_fire;
   assign wr0_fire = wr0_en_i && wr0_ready_o;
+  assign wr2_fire = wr2_en_i && wr2_ready_o;
 
 `ifdef SXRV_TRACE
   // Element 0 of every register write: enough to answer "did the producer actually
@@ -295,6 +322,9 @@ module sxrv_vrf #(
     if (wr0_fire)
       for (int unsigned b = 0; b < BE_W; b++)
         if (wr0_be_i[b]) mem[w0_bank][w0_off][w0_sub * ELEM_BITS + b * 8 +: 8] <= wr0_data_i[b*8 +: 8];
+    if (wr2_fire)
+      for (int unsigned b = 0; b < BE_W; b++)
+        if (wr2_be_i[b]) mem[w2_bank][w2_off][w2_sub * ELEM_BITS + b * 8 +: 8] <= wr2_data_i[b*8 +: 8];
   end
 
   // -----------------------------------------------------------------------------

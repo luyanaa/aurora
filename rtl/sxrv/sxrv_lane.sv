@@ -65,7 +65,9 @@ module sxrv_lane #(
     // it - an entry occupies its slot for latency + 2 cycles. Eight covers the behavioural cell
     // (3) with room to spare; a longer macro wants a deeper queue, not a slower lane. Four was
     // measured at 1.59 cycles per element, eight at 1.12, for exactly this reason.
-    parameter int unsigned FPQ_DEPTH  = 8
+    parameter int unsigned FPQ_DEPTH  = 8,
+    // SFU implementation option selected at elaboration/core level.
+    parameter sxrv_sfu_pkg::sfu_impl_e SFU_MODE = sxrv_sfu_pkg::SFU_IMPL_PWL
 ) (
     input  logic                         clk_i,
     input  logic                         rst_ni,
@@ -94,6 +96,20 @@ module sxrv_lane #(
     input  logic                         sew32_i,      // vtype says 32-bit elements
     input  logic [2:0]                   frm_i,        // RISC-V rounding mode for FP operations
     input  logic                         vta_i,        // vtype[6]: 1 = tail agnostic
+    // ---------------------------------------------------------------- SFU lane sideband
+    input  logic                         sfu_start_i,
+    input  sxrv_sfu_pkg::sfu_op_e        sfu_op_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] sfu_pr_src2_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] sfu_pr_dst_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] sfu_pr_acc_i,
+    input  logic [$clog2(2*ELEMS+1)-1:0] sfu_elems_i,
+    input  logic                         sfu_vta_i,
+    output logic                         sfu_busy_o,
+    output logic                         sfu_done_o,
+    output logic [4:0]                   sfu_flags_o,
+    output logic [1:0][3:0]              sfu_coeff_tbl_o,
+    output logic [1:0][8:0]              sfu_coeff_seg_o,
+    input  logic [1:0][63:0]             sfu_coeff_data_i,
     // The requested rounding mode cannot be honoured by the compiled macro-cell. Raised on the
     // start cycle so the VFU turns it into a precise fault instead of a silently rounded result.
     output logic                         fault_o,
@@ -143,6 +159,8 @@ module sxrv_lane #(
   localparam int unsigned CW = $clog2(2*ELEMS + 1);
   localparam int unsigned BE_W = EBITS / 8;
   localparam int unsigned NP = sxrv_pkg::VRF_RD_PORTS;
+  localparam int unsigned NRD = NP + 1;             // dedicated SFU read port
+  localparam int unsigned SFU_PORT = NP;
   // Elements per word is two by construction: the fill port carries a word and the lane places
   // exactly one pair of granules in it. WSUB_W indexes that pair.
   localparam int unsigned EPW = WORD_BITS / EBITS;
@@ -229,23 +247,45 @@ module sxrv_lane #(
   logic [4:0]         flags_q;
 
   // Register-file ports
-  logic [NP-1:0]                        rd_en;
-  logic [NP-1:0][$clog2(REGS)-1:0]      rd_reg;
-  logic [NP-1:0][EW-1:0]                rd_elem;
-  logic [NP-1:0]                        rd_gnt, rd_valid;
+  logic [NRD-1:0]                       rd_en;
+  logic [NRD-1:0][$clog2(REGS)-1:0]     rd_reg;
+  logic [NRD-1:0][EW-1:0]               rd_elem;
+  logic [NRD-1:0]                       rd_gnt, rd_valid;
   // The datapath's view of the read results. A window read uses all four ports and comes back on all
   // four, so a collector that latched whatever arrived would take the store's granule for its own
   // operand - which is exactly what it did the first time the drain went wide.
   logic [NP-1:0]                        rd_valid_vfu;
   // The port returns the whole word and, registered with it, the sub-word the address selected.
-  logic [NP-1:0][WORD_BITS-1:0]         rd_word;
-  logic [NP-1:0][WSUB_W-1:0]            rd_sub;
-  logic [NP-1:0][EBITS-1:0]             rd_data;
+  logic [NRD-1:0][WORD_BITS-1:0]        rd_word;
+  logic [NRD-1:0][WSUB_W-1:0]           rd_sub;
+  logic [NRD-1:0][EBITS-1:0]            rd_data;
 
   logic          wr0_en, wr1_en;
   logic          wr0_ready, wr1_ready;
   logic [EBITS-1:0] wr0_data;
   logic [EW-1:0] wr0_elem;
+
+  // ---------------------------------------------------------------- SFU lane engine
+  localparam bit SFU_USES_FP = (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO);
+  logic [sxrv_pkg::PR_BITS-1:0] sfu_dst_q, sfu_dst_cur;
+  logic                         sfu_rd_en_req, sfu_rd_accept, sfu_rd_valid;
+  logic [$clog2(REGS)-1:0]      sfu_rd_reg_req;
+  logic [EW-1:0]                sfu_rd_elem_req;
+  logic [EBITS-1:0]             sfu_rd_data;
+  logic                         sfu_wr_en, sfu_wr_accept, sfu_wr_ready;
+  logic [EW-1:0]                sfu_wr_elem;
+  logic [EBITS-1:0]             sfu_wr_data;
+  logic [BE_W-1:0]              sfu_wr_be;
+  logic                         sfu_done_int, sfu_busy_int;
+  logic [4:0]                   sfu_flags_int;
+  logic                         sfu_src_ready;
+  logic [1:0][3:0]              sfu_coeff_tbl;
+  logic [1:0][8:0]              sfu_coeff_seg;
+  logic                         sfu_fp_valid, sfu_fp_ready, sfu_fp_valid_res;
+  logic [1:0]                   sfu_fp_op, sfu_fp_fmt;
+  logic [63:0]                  sfu_fp_a, sfu_fp_b, sfu_fp_c;
+  logic [63:0]                  sfu_fp_result_i;
+  logic [4:0]                   sfu_fp_status_i;
 
   // -----------------------------------------------------------------------------
   // Flow control
@@ -364,7 +404,30 @@ module sxrv_lane #(
   // The query element is req_elem for the three operand ports because that is the granule rd_elem
   // addresses, and the drain's own address for the fourth.
   // -----------------------------------------------------------------------------
-  logic [4:0]  src_ready;
+  logic [5:0]  src_ready;
+  logic [5:0][sxrv_pkg::PR_BITS-1:0] gs_q_pr;
+  logic [5:0][EW-1:0]                gs_q_elem;
+  always_comb begin
+    gs_q_pr[0] = pr_src1_i;
+    gs_q_pr[1] = pr_src2_i;
+    gs_q_pr[2] = pr_acc_i;
+    gs_q_pr[3] = sxrv_pkg::PR_BITS'(drain_reg_i);
+    gs_q_pr[4] = sxrv_pkg::PR_BITS'(drain_reg_i);
+    gs_q_pr[5] = sxrv_pkg::PR_BITS'(sfu_rd_reg_req);
+    gs_q_elem[0] = req_elem;
+    gs_q_elem[1] = req_elem;
+    gs_q_elem[2] = req_elem;
+    gs_q_elem[3] = drain_elem_i;
+    gs_q_elem[4] = EW'(int'(drain_elem_i) | (FILL_GRANS - 1));
+    gs_q_elem[5] = sfu_rd_elem_req;
+  end
+  assign sfu_src_ready = src_ready[5];
+  assign sfu_dst_cur   = sfu_start_i ? sfu_pr_dst_i : sfu_dst_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)          sfu_dst_q <= '0;
+    else if (sfu_start_i) sfu_dst_q <= sfu_pr_dst_i;
+  end
   // The per-register "written to at least its first element" vector. Nothing consumes it yet - the
   // queue gates chaining on `dispatched`, and the lanes gate it per element - so it is folded into
   // the lane's unused-signal sink rather than left as an open port (which is what PINCONNECTEMPTY
@@ -389,7 +452,7 @@ module sxrv_lane #(
       .ELEMS   (ELEMS),
       .PR_BITS (sxrv_pkg::PR_BITS),
       .FILL_GRANS (FILL_GRANS),
-      .NQ      (5),
+      .NQ      (6),
       // The live set is sized from the queue, so a design point cannot pick a VIQ depth its
       // readiness table cannot track.
       .NSLOT   (sxrv_pkg::GRP_LIVE_SLOTS),
@@ -407,6 +470,13 @@ module sxrv_lane #(
       .finish_i      (done_o),
       .writes_vreg_i (writes_vreg_i),
       .pr_dst_i      (pr_dst_i),
+      .start_b_i     (sfu_start_i),
+      .writes_vreg_b_i(1'b1),
+      .pr_dst_b_i    (sfu_dst_cur),
+      .finish_b_i    (sfu_done_int),
+      .wr_b_valid_i  (sfu_wr_accept),
+      .wr_b_pr_i     (sfu_dst_cur),
+      .wr_b_elem_i   (sfu_wr_elem),
       .wr0_valid_i   (wr0_en),
       .wr0_pr_i      (pr_dst_i),
       .wr0_elem_i    ($clog2(ELEMS)'(wr0_elem)),
@@ -417,13 +487,11 @@ module sxrv_lane #(
       .wr1_valid_i   (fill_gran_vld),
       .wr1_pr_i      (sxrv_pkg::PR_BITS'(fill_reg_i)),
       .wr1_elem_i    (fill_elem_i),
-      .q_pr_i        ({sxrv_pkg::PR_BITS'(drain_reg_i), sxrv_pkg::PR_BITS'(drain_reg_i),
-                       pr_acc_i, pr_src2_i, pr_src1_i}),
+      .q_pr_i        (gs_q_pr),
       // Two drain queries, for the two things a drain can mean: the granule addressed (the tail copy
       // and the mask fetch read one of them) and the whole window (a store writes all of them). The
       // frontier is ordered, so the window's *last* granule answers the second.
-      .q_elem_i      ({EW'(int'(drain_elem_i) | (FILL_GRANS - 1)), drain_elem_i,
-                       req_elem, req_elem, req_elem}),
+      .q_elem_i      (gs_q_elem),
       .q_ready_o     (src_ready),
       .started_o     (grp_started)
   );
@@ -478,6 +546,12 @@ module sxrv_lane #(
       rd_reg[P_DRN]  = $clog2(REGS)'(drain_reg_i);
       rd_elem[P_DRN] = EW'(drain_base + (OP_PORTS) * (WORD_BITS / EBITS));
     end
+    // Dedicated SFU read port: always presented (independent of drain/VFU).  The
+    // groupscore query port 5 gates it by source readiness; the bank arbiter gives
+    // drain first, then SFU, then the VFU ports, so a conflict simply retries.
+    rd_en[SFU_PORT]   = sfu_rd_en_req && sfu_src_ready && !flush_i;
+    rd_reg[SFU_PORT]  = sfu_rd_reg_req;
+    rd_elem[SFU_PORT] = sfu_rd_elem_req;
   end
 
   sxrv_vrf #(
@@ -485,8 +559,9 @@ module sxrv_lane #(
       .REGS      (REGS),
       .ELEMS     (ELEMS),
       .ELEM_BITS (EBITS),
-      .RD_PORTS  (NP),
-      .FILL_GRANS(FILL_GRANS)
+      .RD_PORTS  (NRD),
+      .FILL_GRANS(FILL_GRANS),
+      .SFU_PORT  (SFU_PORT)
   ) i_vrf (
       .clk_i       (clk_i),
       .rst_ni      (rst_ni),
@@ -503,6 +578,12 @@ module sxrv_lane #(
       .wr0_data_i  (wr0_data),
       .wr0_be_i    (wr0_be),
       .wr0_ready_o (wr0_ready),
+      .wr2_en_i    (sfu_wr_en && !flush_i),
+      .wr2_reg_i   (sfu_dst_cur[$clog2(REGS)-1:0]),
+      .wr2_elem_i  (sfu_wr_elem),
+      .wr2_data_i  (sfu_wr_data),
+      .wr2_be_i    (sfu_wr_be),
+      .wr2_ready_o (sfu_wr_ready),
       .wr1_en_i    (fill_en_i),
       .wr1_reg_i   (fill_reg_i),
       .wr1_elem_i  (fill_elem_i),
@@ -519,7 +600,7 @@ module sxrv_lane #(
   // when the collector has already advanced its element index - recomputing `elem % EPW` from the
   // address registers would select the neighbour element in exactly that cycle.
   always_comb
-    for (int unsigned p = 0; p < NP; p++)
+    for (int unsigned p = 0; p < NRD; p++)
       rd_data[p] = rd_word[p][rd_sub[p] * EBITS +: EBITS];
 
   // The window, word by word, in granule order: port p returned the word holding granules 2p and
@@ -539,8 +620,8 @@ module sxrv_lane #(
     if (!rst_ni) drain_q <= 1'b0;
     else         drain_q <= drain_en_i && drain_ready_o;
   end
-  assign drain_valid_o = drain_q && (&rd_valid);
-  assign rd_valid_vfu  = rd_valid & {NP{!drain_q}};
+  assign drain_valid_o = drain_q && (&rd_valid[NP-1:0]);
+  assign rd_valid_vfu  = rd_valid[NP-1:0] & {NP{!drain_q}};
 
   // -----------------------------------------------------------------------------
   // Operand select: what arrived this cycle, else what was captured earlier. The two can
@@ -554,52 +635,148 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   // FP macro-cell
   // -----------------------------------------------------------------------------
-  logic [1:0]  fp_op;
+  logic [1:0]  fp_op, vfu_fp_op;
   // The macro-cell's operands are 64 bits whatever this lane's element width is: a binary64
   // element, or two packed binary32 ones. `fp_fmt` tells it which, and at SEW 32 the answer is
   // always "packed" - the granule holds two elements and the cell computes both in the cycle the
   // lane reads one granule. One packed operation therefore retires two elements.
   logic [FP_BITS-1:0] fp_a, fp_b, fp_c, fp_result;
-  logic [1:0]  fp_fmt;
+  logic [FP_BITS-1:0] vfu_fp_a, vfu_fp_b, vfu_fp_c;
+  logic [1:0]  fp_fmt, vfu_fp_fmt;
   logic [4:0]  fp_status;
+  logic        fp_macro_valid, fp_macro_ready, fp_macro_valid_o;
+  logic [63:0] fp_macro_result;
+  logic [4:0]  fp_macro_status;
+  logic        sfu_fp_sel;
+  logic        vfu_fp_ready;
 
   localparam logic [BE_W-1:0] BE_FULL = '1;
   localparam logic [BE_W-1:0] BE_LOW  = {{(BE_W/2){1'b0}}, {(BE_W/2){1'b1}}};
 
-  assign fp_op = (op_q == sxrv_pkg::LOP_FSUB) ? 2'b01 :
-                 (op_q == sxrv_pkg::LOP_FMUL) ? 2'b10 :
-                 (op_q == sxrv_pkg::LOP_FFMA) ? 2'b11 : 2'b00;
+  assign vfu_fp_op = (op_q == sxrv_pkg::LOP_FSUB) ? 2'b01 :
+                     (op_q == sxrv_pkg::LOP_FMUL) ? 2'b10 :
+                     (op_q == sxrv_pkg::LOP_FFMA) ? 2'b11 : 2'b00;
   // Fed from the operand select, not from a capture register: the cell samples on the edge
   // that accepts the launch, so a registered copy would shift every result by one element.
-  assign fp_a  = op_vs2;     // a * b + c  ==  vs2 * vs1 + vd
-  assign fp_b  = op_vs1;
-  assign fp_c  = op_acc;
+  assign vfu_fp_a  = op_vs2;     // a * b + c  ==  vs2 * vs1 + vd
+  assign vfu_fp_b  = op_vs1;
+  assign vfu_fp_c  = op_acc;
   // 0 = binary64, 2 = two packed binary32. The granule is one element wide at SEW 64 and two at
   // SEW 32, and the cell is asked for everything the granule can hold either way.
-  assign fp_fmt = epg2_q ? 2'd2 : 2'd0;
+  assign vfu_fp_fmt = epg2_q ? 2'd2 : 2'd0;
+
+  // Path A shares the lane FP macro with the SFU engine and is serialised at the
+  // backend (one of VFU/SFU in flight), so the macro is owned by the SFU while
+  // the lane's SFU engine is busy. Path B never touches the macro.
+  assign sfu_fp_sel   = SFU_USES_FP && sfu_busy_int;
+  assign vfu_fp_ready = sfu_fp_sel ? 1'b0 : fp_macro_ready;
+  assign fp_ready     = vfu_fp_ready;
+  assign sfu_fp_ready = sfu_fp_sel ? fp_macro_ready : 1'b0;
+
+  always_comb begin
+    if (sfu_fp_sel) begin
+      fp_macro_valid = sfu_fp_valid;
+      fp_op          = sfu_fp_op;
+      fp_fmt         = sfu_fp_fmt;
+      fp_a           = sfu_fp_a;
+      fp_b           = sfu_fp_b;
+      fp_c           = sfu_fp_c;
+    end else begin
+      fp_macro_valid = fp_valid;
+      fp_op          = vfu_fp_op;
+      fp_fmt         = vfu_fp_fmt;
+      fp_a           = vfu_fp_a;
+      fp_b           = vfu_fp_b;
+      fp_c           = vfu_fp_c;
+    end
+  end
 
   sxrv_fp_macro u_fp (
       .clk_i    (clk_i),
       .rst_ni   (rst_ni),
       .flush_i  (flush_i),
-      .valid_i  (fp_valid),
-      .ready_o  (fp_ready),
+      .valid_i  (fp_macro_valid),
+      .ready_o  (fp_macro_ready),
       .op_i     (fp_op),
       .fmt_i    (fp_fmt),   // 0 binary64, 2 two packed binary32
       .rm_i     (frm_i),
       .a_i      (fp_a),
       .b_i      (fp_b),
       .c_i      (fp_c),
-      .valid_o  (fp_valid_o),
+      .valid_o  (fp_macro_valid_o),
       .ready_i  (1'b1),
-      .result_o (fp_result),
-      .status_o (fp_status)
+      .result_o (fp_macro_result),
+      .status_o (fp_macro_status)
   );
+
+  assign fp_result    = fp_macro_result[63:0];
+  assign fp_status    = fp_macro_status;
+  assign fp_valid_o   = sfu_fp_sel ? 1'b0 : fp_macro_valid_o;
+  assign sfu_fp_valid_res = sfu_fp_sel ? fp_macro_valid_o : 1'b0;
+  assign sfu_fp_result_i  = fp_macro_result;
+  assign sfu_fp_status_i  = fp_macro_status;
 
   // Launch: one element per cycle as long as the macro accepts and there is a queue slot for the
   // result. This is the change that makes II = 1 possible; the old form waited for the previous
   // result to come back, which cost one cycle per element no matter how good the macro was.
-  assign fp_valid = all_here && is_fp_op && fp_ready && !fp_q_full;
+  assign fp_valid = all_here && is_fp_op && vfu_fp_ready && !fp_q_full;
+
+  // ---------------------------------------------------------------- SFU lane engine
+  sxrv_sfu_lane #(
+      .REGS      (REGS),
+      .ELEMS     (ELEMS),
+      .ELEM_BITS (EBITS),
+      .SFU_MODE  (SFU_MODE)
+  ) u_sfu (
+      .clk_i        (clk_i),
+      .rst_ni       (rst_ni),
+      .flush_i      (flush_i),
+      .start_i      (sfu_start_i),
+      .op_i         (sfu_op_i),
+      .pr_src2_i    (sfu_pr_src2_i),
+      .pr_dst_i     (sfu_pr_dst_i),
+      .pr_acc_i     (sfu_pr_acc_i),
+      .elems_i      (sfu_elems_i),
+      .vta_i        (sfu_vta_i),
+      .rd_en_o      (sfu_rd_en_req),
+      .rd_reg_o     (sfu_rd_reg_req),
+      .rd_elem_o    (sfu_rd_elem_req),
+      .rd_accept_i  (sfu_rd_accept),
+      .rd_valid_i   (sfu_rd_valid),
+      .rd_data_i    (sfu_rd_data),
+      .wr_en_o      (sfu_wr_en),
+      .wr_elem_o    (sfu_wr_elem),
+      .wr_data_o    (sfu_wr_data),
+      .wr_be_o      (sfu_wr_be),
+      .wr_accept_i  (sfu_wr_accept),
+      .coeff_tbl_o  (sfu_coeff_tbl),
+      .coeff_seg_o  (sfu_coeff_seg),
+      .coeff_data_i (sfu_coeff_data_i),
+      .fp_valid_o   (sfu_fp_valid),
+      .fp_op_o      (sfu_fp_op),
+      .fp_fmt_o     (sfu_fp_fmt),
+      .fp_a_o       (sfu_fp_a),
+      .fp_b_o       (sfu_fp_b),
+      .fp_c_o       (sfu_fp_c),
+      .fp_ready_i   (sfu_fp_ready),
+      .fp_valid_i   (sfu_fp_valid_res),
+      .fp_result_i  (sfu_fp_result_i),
+      .fp_status_i  (sfu_fp_status_i),
+      .busy_o       (sfu_busy_int),
+      .done_o       (sfu_done_int),
+      .flags_o      (sfu_flags_int)
+  );
+
+  assign sfu_busy_o      = sfu_busy_int;
+  assign sfu_done_o      = sfu_done_int;
+  assign sfu_flags_o     = sfu_flags_int;
+  assign sfu_coeff_tbl_o = sfu_coeff_tbl;
+  assign sfu_coeff_seg_o = sfu_coeff_seg;
+
+  assign sfu_rd_accept = rd_gnt[SFU_PORT];
+  assign sfu_rd_valid  = rd_valid[SFU_PORT];
+  assign sfu_rd_data   = rd_data[SFU_PORT];
+  assign sfu_wr_accept = sfu_wr_ready && sfu_wr_en && !flush_i;
 
   // Rounding mode support. `is_fp_op` reads the registered op and is therefore stale on the
   // start cycle, so this decodes the instruction the lane is being started with instead.

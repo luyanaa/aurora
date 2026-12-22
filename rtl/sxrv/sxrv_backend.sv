@@ -57,7 +57,11 @@ module sxrv_backend #(
     parameter int unsigned MX_N       = 8,
     // Elements per word the array is built for: 4 is FP8/INT8, and a format that packs fewer
     // per word (bf16 at 2, tf32 at 1) leaves the spare slots zeroed by the unpack.
-    parameter int unsigned MX_EPW     = 4
+    parameter int unsigned MX_EPW     = 4,
+    // SFU implementation option: PWL (path B, concurrent with VFU) or MICRO
+    // (path A, serialised with VFU because the lane FP macro is shared). The
+    // default follows the generated design point (`SFU_MODE` config knob).
+    parameter sxrv_sfu_pkg::sfu_impl_e SFU_MODE = sxrv_sfu_pkg::sfu_impl_e'(`SXRV_CFG_SFU_MODE)
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -213,6 +217,18 @@ module sxrv_backend #(
   logic [31:0] vfu_done, vfu_elems, vfu_compute, vfu_stall;
   logic        vfu_busy;
 
+  // Distributed SFU sideband (controller <-> VFU/lanes).
+  localparam int unsigned SFU_CW = $clog2(2*ELEMS + 1);
+  logic                         sfu_start;
+  sxrv_sfu_pkg::sfu_op_e        sfu_op;
+  logic [sxrv_pkg::PR_BITS-1:0] sfu_src2, sfu_dst, sfu_acc;
+  logic [N_LANES-1:0][SFU_CW-1:0] sfu_elems;
+  logic                         sfu_vta;
+  logic [N_LANES-1:0]           sfu_lane_busy, sfu_lane_done;
+  logic [N_LANES-1:0][4:0]      sfu_lane_flags;
+  logic                         sfu_busy;
+  logic [31:0]                  sfu_perf_done;
+
   // The kill is the single gate: a fill or drain asserted in the kill cycle was computed from
   // state that is being discarded on the same edge, and the register file would have already
   // written it.
@@ -259,6 +275,14 @@ module sxrv_backend #(
   // queue still believed the store had never started (reports/15 section 15.47). The invariant this
   // restores is the only one that matters here: a unit accepts exactly what the queue counted.
   logic                unit_gate  [NUM_FU];
+  logic                vfu_offer, sfu_offer;
+
+  always_comb begin
+    vfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU)) ||
+                 (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_VFU)));
+    sfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU)) ||
+                 (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_SFU)));
+  end
 
   always_comb begin
     for (int unsigned f = 0; f < NUM_FU; f++) begin
@@ -278,6 +302,16 @@ module sxrv_backend #(
       else if (f == int'(sxrv_pkg::FU_MXU))
         unit_gate[f] = !(sxrv_pkg::sxrv_is_bridge(unit_req[f].op) &&
                          (hblsu_busy || holsu_busy));
+      else if ((SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO) &&
+               (f == int'(sxrv_pkg::FU_VFU)))
+        // Path A shares the lane FP macro: one of VFU/SFU at a time.  If
+        // both are offered while idle, the older port-0 entry wins.
+        unit_gate[f] = !sfu_busy &&
+                       !(sfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU));
+      else if ((SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO) &&
+               (f == int'(sxrv_pkg::FU_SFU)))
+        unit_gate[f] = !vfu_busy &&
+                       !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
       else
         unit_gate[f] = 1'b1;
       unit_valid[f] = ((disp_valid_i[0] && from_p0) || (disp_valid_i[1] && from_p1)) &&
@@ -357,7 +391,8 @@ module sxrv_backend #(
       .N_LANES (N_LANES),
       .REGS    (REGS),
       .ELEMS   (ELEMS),
-      .EBITS   (EBITS)
+      .EBITS   (EBITS),
+      .SFU_MODE(SFU_MODE)
   ) i_vfu (
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
@@ -373,6 +408,16 @@ module sxrv_backend #(
       .frm_i        (frm_i),
       .done_valid_o (done_valid_o[int'(sxrv_pkg::FU_VFU)]),
       .done_o       (done_o[int'(sxrv_pkg::FU_VFU)]),
+      .sfu_start_i  (sfu_start),
+      .sfu_op_i     (sfu_op),
+      .sfu_pr_src2_i(sfu_src2),
+      .sfu_pr_dst_i (sfu_dst),
+      .sfu_pr_acc_i (sfu_acc),
+      .sfu_elems_i  (sfu_elems),
+      .sfu_vta_i    (sfu_vta),
+      .sfu_lane_busy_o(sfu_lane_busy),
+      .sfu_lane_done_o(sfu_lane_done),
+      .sfu_lane_flags_o(sfu_lane_flags),
       .fill_en_i    (lane_fill_en),
       .fill_reg_i   (lane_fill_reg),
       .fill_elem_i  (lane_fill_elem),
@@ -391,6 +436,36 @@ module sxrv_backend #(
       .perf_elems_o (vfu_elems),
       .perf_compute_o(vfu_compute),
       .perf_stall_o (vfu_stall)
+  );
+
+  // ---------------------------------------------------------------------------
+  // FU_SFU: distributed special-function unit
+  // ---------------------------------------------------------------------------
+  sxrv_sfu #(
+      .N_LANES (N_LANES),
+      .ELEMS   (ELEMS),
+      .SFU_MODE(SFU_MODE)
+  ) i_sfu (
+      .clk_i        (clk_i),
+      .rst_ni       (rst_ni),
+      .flush_i      (kill),
+      .disp_valid_i (unit_valid[int'(sxrv_pkg::FU_SFU)]),
+      .disp_ready_o (unit_ready[int'(sxrv_pkg::FU_SFU)]),
+      .disp_req_i   (unit_req[int'(sxrv_pkg::FU_SFU)]),
+      .done_valid_o (done_valid_o[int'(sxrv_pkg::FU_SFU)]),
+      .done_o       (done_o[int'(sxrv_pkg::FU_SFU)]),
+      .busy_o       (sfu_busy),
+      .lane_start_o (sfu_start),
+      .lane_op_o    (sfu_op),
+      .lane_elems_o (sfu_elems),
+      .lane_vta_o   (sfu_vta),
+      .lane_src_o   (sfu_src2),
+      .lane_dst_o   (sfu_dst),
+      .lane_acc_o   (sfu_acc),
+      .lane_busy_i  (sfu_lane_busy),
+      .lane_done_i  (sfu_lane_done),
+      .lane_flags_i (sfu_lane_flags),
+      .perf_done_o  (sfu_perf_done)
   );
 
   // ---------------------------------------------------------------------------
@@ -861,7 +936,9 @@ module sxrv_backend #(
   /* verilator lint_on UNUSEDSIGNAL */
 
   for (genvar f = 0; f < NUM_FU; f++) begin : gen_reserved
-    if (f == int'(sxrv_pkg::FU_MXU)) begin : gen_mxu
+    if (f == int'(sxrv_pkg::FU_SFU)) begin : gen_sfu
+      assign fu_done[f] = sfu_perf_done;
+    end else if (f == int'(sxrv_pkg::FU_MXU)) begin : gen_mxu
       sxrv_mxu #(
           .N    (MX_N),
           .EPW  (MX_EPW),
@@ -1125,6 +1202,7 @@ module sxrv_backend #(
       // synopsys translate_on
     end else if ((f != int'(sxrv_pkg::FU_VFU)) && (f != int'(sxrv_pkg::FU_HBLSU)) &&
                  (f != int'(sxrv_pkg::FU_HOLSU)) &&
+                 (f != int'(sxrv_pkg::FU_SFU)) &&
                  // Belt and braces: the branch above owns FU_MXU, and a reader should not have to
                  // reason about which of two overlapping conditions a generate picks.
                  (f != int'(sxrv_pkg::FU_MXU)) &&

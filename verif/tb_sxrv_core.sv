@@ -28,7 +28,11 @@
 `ifndef TB_SXRV_CORE_SV
 `define TB_SXRV_CORE_SV
 
-module tb_sxrv_core;
+module tb_sxrv_core #(
+    // 0 = SFU path B (PWL), 1 = SFU path A (micro-sequenced through lane FP macro).
+    // Overridable at Verilator compile time with -GSFU_MODE_MICRO=1.
+    parameter bit SFU_MODE_MICRO = 1'b0
+);
 
   localparam int unsigned L4     = 4;
   localparam int unsigned L8     = 8;
@@ -130,7 +134,8 @@ module tb_sxrv_core;
       .N_LANES    (L4),
       .ELEMS      (ELEMS),
       .AXI_DATA_W (AXI_W),
-      .AXI_ID_W   (AXI_ID)
+      .AXI_ID_W   (AXI_ID),
+      .SFU_MODE   (SFU_MODE_MICRO ? sxrv_sfu_pkg::SFU_IMPL_MICRO : sxrv_sfu_pkg::SFU_IMPL_PWL)
   ) dut (
       .clk_i           (clk),
       .rst_ni          (rst_n),
@@ -450,7 +455,8 @@ module tb_sxrv_core;
       .N_LANES    (L8),
       .ELEMS      (ELEMS),
       .AXI_DATA_W (AXI_W),
-      .AXI_ID_W   (AXI_ID)
+      .AXI_ID_W   (AXI_ID),
+      .SFU_MODE   (SFU_MODE_MICRO ? sxrv_sfu_pkg::SFU_IMPL_MICRO : sxrv_sfu_pkg::SFU_IMPL_PWL)
   ) dut8 (
       .clk_i           (clk),
       .rst_ni          (rst_n),
@@ -680,6 +686,12 @@ module tb_sxrv_core;
   function automatic logic [31:0] enc_fence();
     return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 5'b0, sxrv_pkg::C0_FENCE_V, 5'b0,
             sxrv_pkg::OPC_CUSTOM0};
+  endfunction
+
+  // vsfu: custom-0, funct3 = 100, funct6 = sub-op, operand in vs2, vm in bit 25.
+  function automatic logic [31:0] enc_vsfu(input logic [5:0] subop, input logic vm,
+                                           input logic [4:0] vd, input logic [4:0] vs2);
+    return {subop, vm, vs2, 5'b0, sxrv_pkg::C0_VSFU, vd, sxrv_pkg::OPC_CUSTOM0};
   endfunction
 
   // ---------------------------------------------------------------------------------
@@ -1040,6 +1052,14 @@ module tb_sxrv_core;
     if (!rst_n) vfu_start_mask_q <= '0;
     else if (dut.i_backend.i_vfu.disp_valid_i && dut.i_backend.i_vfu.disp_ready_o)
       vfu_start_mask_q <= dut.i_backend.i_vfu.start;
+  end
+  // Cycles where the VFU and SFU are busy together: positive in path B, zero in
+  // path A where the backend serialises them over the shared lane FP macro.
+  int unsigned sfu_vfu_overlap_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) sfu_vfu_overlap_q <= 0;
+    else if (dut.i_backend.i_vfu.busy_o && dut.i_backend.sfu_busy)
+      sfu_vfu_overlap_q <= sfu_vfu_overlap_q + 1;
   end
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -3107,6 +3127,316 @@ module tb_sxrv_core;
       $display("  T27 random BP: wall=%0d cycles, stall=%0d, overlap=%0d, dma_busy=%0d, mxu_busy=%0d",
                cyc - t0, bp_stall_q - stall0, dma_mxu_overlap_q - ov0,
                dma_busy_cycles_q - dma_busy0, mxu_busy_cycles_q - mxu_busy0);
+    end
+
+
+    // ------------------------------------------------------ T33 SFU end-to-end (SEW 32)
+    // Load a 256-element FP32 vector through the real HBLSU, run vsfu.exp2 through
+    // FU_SFU, and store the result through the real drain.  This exercises the
+    // per-lane readiness query on the source, the shared coefficient ROM, the
+    // dedicated SFU write port, and the store's drain path back to memory.
+    begin
+      localparam logic [63:0] VT32 = 64'h0000_0000_0000_0010; // SEW=32, LMUL=1, vta=0
+      int unsigned fc0;
+      logic ok;
+      logic [63:0] got32;
+      int signed xx;
+      real apx, refv, err, bound;
+      logic [31:0] rbits;
+      fc0 = fault_cnt;
+      for (int unsigned j = 0; j < 128; j++) begin
+        logic [31:0] lo, hi;
+        int e0, e1;
+        e0 = int'(j*2) % 9 - 4;
+        e1 = int'(j*2 + 1) % 9 - 4;
+        lo = sxrv_pkg::sxrv_real_to_f32(real'(e0));
+        hi = sxrv_pkg::sxrv_real_to_f32(real'(e1));
+        poke64(32'h20000 + j*8, {hi, lo});
+        poke64(32'h21000 + j*8, 64'hDEAD_BEEF_DEAD_BEEF);
+      end
+      issue(enc_vld32(5'd1, 5'd0), 8'd200, 64'h20000, 64'd256, VT32);
+      issue(enc_vsfu(6'd1, 1'b1, 5'd2, 5'd1), 8'd201, 64'd0, 64'd256, VT32);
+      issue(enc_vst32(5'd2, 5'd0), 8'd202, 64'h21000, 64'd256, VT32);
+      wait_idle(60000);
+      repeat (4) @(negedge clk);
+      check("T33 SFU exp2 full-vector load/execute/store raised no fault", fault_cnt == fc0);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < 256; i++) begin
+        pk32(32'h21000 + i*4, got32);
+        xx  = int'(i % 9) - 4;
+        rbits = {1'b0, 8'(127 + xx), 23'h0};
+        apx = sxrv_pkg::sxrv_f32_to_real(got32[31:0]);
+        refv = sxrv_pkg::sxrv_f32_to_real(rbits);
+        err = (apx > refv) ? (apx - refv) : (refv - apx);
+        bound = refv / 4096.0 + 1.0 / 32768.0;
+        if (!(err <= bound)) begin
+          ok = 1'b0;
+          if (errors < 8) $display("  T33 elem %0d got %08h ref %08h err %g bound %g",
+                                   i, got32[31:0], rbits, err, bound);
+        end
+      end
+      check("T33 SFU exp2 256 elements meet the P=12/A=15 bound", ok);
+
+      // Partial vl with tail-undisturbed: old vd (v2) must be preserved for elements
+      // at/above vl across all lanes; below vl RCP of a power of two is exact.
+      for (int unsigned j = 0; j < 128; j++) begin
+        logic [31:0] a0, a1, s0, s1;
+        int ee0, ee1;
+        ee0 = int'(j*2) % 8 - 4;
+        ee1 = int'(j*2 + 1) % 8 - 4;
+        a0 = {1'b0, 8'(127 + ee0), 23'h0};
+        a1 = {1'b0, 8'(127 + ee1), 23'h0};
+        s0 = 32'hA500_0000 + 32'(j*2);
+        s1 = 32'h5A00_0000 + 32'(j*2 + 1);
+        poke64(32'h22000 + j*8, {a1, a0});
+        poke64(32'h23000 + j*8, {s1, s0});
+        poke64(32'h24000 + j*8, 64'h1111_2222_3333_4444);
+      end
+      issue(enc_vld32(5'd2, 5'd0), 8'd203, 64'h23000, 64'd256, VT32);
+      issue(enc_vld32(5'd1, 5'd0), 8'd204, 64'h22000, 64'd256, VT32);
+      issue(enc_vsfu(6'd3, 1'b1, 5'd2, 5'd1), 8'd205, 64'd0, 64'd37, VT32);
+      issue(enc_vst32(5'd2, 5'd0), 8'd206, 64'h24000, 64'd256, VT32);
+      wait_idle(60000);
+      repeat (4) @(negedge clk);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < 256; i++) begin
+        logic [31:0] want32;
+        int ee;
+        ee = int'(i % 8) - 4;
+        if (i < 37)
+          want32 = {1'b0, 8'(127 - ee), 23'h0};
+        else
+          want32 = ((i & 1) == 0) ? (32'hA500_0000 + 32'(i))
+                                   : (32'h5A00_0000 + 32'(i));
+        pk32(32'h24000 + i*4, got32);
+        if (got32[31:0] !== want32) begin
+          ok = 1'b0;
+          if (errors < 8) $display("  T33 tail elem %0d got %08h want %08h", i, got32[31:0], want32);
+        end
+      end
+      check("T33 SFU RCP partial vl with vta=0 merges the old vd tail across lanes", ok);
+    end
+
+    // ------------------------------------------------ T33b illegal VSFU encodings
+    begin
+      int unsigned fc0, fc1;
+      logic [31:0] bad_instr;
+      // Unsupported sub-op: sin (funct6 = 5).
+      bad_instr = enc_vsfu(6'd5, 1'b1, 5'd2, 5'd1);
+      fc0 = fault_cnt;
+      issue(bad_instr, 8'd210, 64'd0, 64'd256, 64'h10);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T33b unsupported vsfu sub-op faults precisely",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === bad_instr));
+      // Masked form (vm = 0).
+      bad_instr = enc_vsfu(6'd1, 1'b0, 5'd2, 5'd1);
+      fc0 = fault_cnt;
+      issue(bad_instr, 8'd211, 64'd0, 64'd256, 64'h10);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T33b masked vsfu faults precisely",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === bad_instr));
+      // SEW = 64 (vta = 0 means bit6=0, vill clear).
+      bad_instr = enc_vsfu(6'd1, 1'b1, 5'd2, 5'd1);
+      fc0 = fault_cnt;
+      issue(bad_instr, 8'd212, 64'd0, 64'd128, 64'h00);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T33b SEW=64 vsfu faults precisely",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === bad_instr));
+      // LMUL = 2 (vtype has vlmul=001: 0x11 in SEW32 -> vill set by resolve).
+      bad_instr = enc_vsfu(6'd1, 1'b1, 5'd2, 5'd1);
+      fc0 = fault_cnt;
+      issue(bad_instr, 8'd213, 64'd0, 64'd256, 64'h11);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T33b LMUL!=1 vsfu faults precisely",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === bad_instr));
+      // A legal vl=0 operation retires without writing and without fault.
+      fc1 = fault_cnt;
+      issue(enc_vsfu(6'd1, 1'b1, 5'd2, 5'd1), 8'd214, 64'd0, 64'd0, 64'h50);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T33b legal vsfu with vl=0 completes without fault", fault_cnt == fc1);
+    end
+
+    // --------------------------------- T34 VFU/SFU overlap and SFU-to-VFU chain
+    begin
+      localparam logic [63:0] VT32 = 64'h0000_0000_0000_0010;
+      localparam logic [63:0] VT32_VTA1 = 64'h0000_0000_0000_0050;
+      int unsigned fc0, ov0;
+      logic ok;
+      logic [63:0] got32;
+      real apx, refv, err, bound;
+      // Source vectors: integer A/B for vadd, FP32 for exp2, zero for vor.
+      for (int unsigned j = 0; j < 128; j++) begin
+        int e0, e1;
+        logic [31:0] f0, f1;
+        e0 = int'(j*2) % 8 - 4;
+        e1 = int'(j*2 + 1) % 8 - 4;
+        f0 = sxrv_pkg::sxrv_real_to_f32(real'(e0));
+        f1 = sxrv_pkg::sxrv_real_to_f32(real'(e1));
+        poke64(32'h25000 + j*8, {32'(32'h200 + 32'(j*2+1)), 32'(32'h200 + 32'(j*2))});
+        poke64(32'h25800 + j*8, {f1, f0});
+        poke64(32'h26000 + j*8, 64'h0);
+        poke64(32'h26800 + j*8, 64'h2222_3333_4444_5555);
+        poke64(32'h27000 + j*8, 64'h2222_3333_4444_5555);
+      end
+      fc0 = fault_cnt;
+      ov0 = sfu_vfu_overlap_q;
+      issue(enc_vld32(5'd1, 5'd0), 8'd220, 64'h20000, 64'd256, VT32);
+      issue(enc_vld32(5'd2, 5'd0), 8'd221, 64'h25000, 64'd256, VT32);
+      issue(enc_vld32(5'd5, 5'd0), 8'd222, 64'h25800, 64'd256, VT32);
+      issue(enc_vld32(5'd7, 5'd0), 8'd223, 64'h26000, 64'd256, VT32);
+      wait_idle(10000);
+      // Independent VFU add and SFU exp2 back-to-back; path B overlaps them.
+      push(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd3, 5'd1, 5'd2),
+           8'd224, 64'd0, 64'd256, VT32);
+      push(enc_vsfu(6'd1, 1'b1, 5'd4, 5'd5),
+           8'd225, 64'd0, 64'd256, VT32);
+      push_end();
+      wait_idle(60000);
+      repeat (4) @(negedge clk);
+      if (SFU_MODE_MICRO)
+        check("T34 path A serialises VFU and SFU (no overlap cycles)",
+              (sfu_vfu_overlap_q == ov0) && (fault_cnt == fc0));
+      else
+        check("T34 path B overlaps VFU and SFU on independent registers",
+              (sfu_vfu_overlap_q > ov0) && (fault_cnt == fc0));
+      // Consumer chain: VFU OR with zero consumes the SFU result before it is stored.
+      issue(enc_opv(sxrv_pkg::F6_VOR, 3'b111, 5'd6, 5'd4, 5'd7),
+            8'd226, 64'd0, 64'd256, VT32);
+      issue(enc_vst32(5'd3, 5'd0), 8'd227, 64'h26800, 64'd256, VT32);
+      issue(enc_vst32(5'd6, 5'd0), 8'd228, 64'h27000, 64'd256, VT32);
+      wait_idle(60000);
+      repeat (4) @(negedge clk);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < 256; i++) begin
+        logic [31:0] a_bits, b_bits, want_add;
+        pk32(32'h26800 + i*4, got32);
+        begin
+          int e9;
+          e9 = int'(i % 9) - 4;
+          a_bits = sxrv_pkg::sxrv_real_to_f32(real'(e9));
+          b_bits = 32'h200 + 32'(i);
+          want_add = a_bits + b_bits;
+        end
+        if (got32[31:0] !== want_add) ok = 1'b0;
+        pk32(32'h27000 + i*4, got32);
+        // The OR with zero preserves the SFU exp2 result; compare against the bound.
+        begin
+          real g, r;
+          int e;
+          e = int'(i % 8) - 4;
+          g = sxrv_pkg::sxrv_f32_to_real(got32[31:0]);
+          r = sxrv_pkg::sxrv_f32_to_real({1'b0, 8'(127 + e), 23'h0});
+          err = (g > r) ? (g - r) : (r - g);
+          if (!(err <= r / 4096.0 + 1.0 / 32768.0)) ok = 1'b0;
+        end
+      end
+      check("T33/T34 VFU add result and SFU-to-VFU chained copy are correct", ok);
+    end
+
+    // ------------------------------------------------ T35 SFU kill and recovery
+    begin
+      localparam logic [63:0] VT32 = 64'h0000_0000_0000_0010;
+      int unsigned fc0, kills_before;
+      bit was_busy;
+      logic ok;
+      logic [63:0] got32;
+      fc0 = fault_cnt;
+      issue(enc_vld32(5'd1, 5'd0), 8'd230, 64'h20000, 64'd256, VT32);
+      wait_idle(4000);
+      issue(enc_vsfu(6'd0, 1'b1, 5'd2, 5'd1), 8'd231, 64'd0, 64'd256, VT32);
+      was_busy = 1'b0;
+      for (int unsigned n = 0; n < 600; n++) begin
+        @(negedge clk);
+        if (dut.i_backend.sfu_busy) begin was_busy = 1'b1; break; end
+      end
+      kills_before = kill_cycles;
+      tb_flush = 1'b1;
+      @(negedge clk);
+      tb_flush = 1'b0;
+      check("T35 SFU operation was in flight when the redirect landed", was_busy);
+      check("T35 redirect raised the kill", kill_cycles > kills_before);
+      for (int unsigned n = 0; n < 8; n++) @(negedge clk);
+      check("T35 SFU is idle eight cycles after the redirect",
+            !dut.i_backend.sfu_busy && !dut.i_backend.i_vfu.busy_o);
+      wait_idle(1000);
+      check("T35 redirect raised no fault and left the queue empty",
+            (fault_cnt == fc0) && empty && !busy);
+      // Re-run a short SFU op to prove the lanes and readiness survived the kill.
+      for (int unsigned j = 0; j < 8; j++) begin
+        poke64(32'h28000 + j*8, {32'h3F80_0000, 32'h0000_0000}); // 1.0, 0.0
+        poke64(32'h28100 + j*8, 64'h0);
+      end
+      issue(enc_vld32(5'd1, 5'd0), 8'd232, 64'h28000, 64'd16, VT32);
+      issue(enc_vsfu(6'd1, 1'b1, 5'd2, 5'd1), 8'd233, 64'd0, 64'd16, VT32);
+      issue(enc_vst32(5'd2, 5'd0), 8'd234, 64'h28100, 64'd16, VT32);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < 16; i++) begin
+        pk32(32'h28100 + i*4, got32);
+        if (got32[31:0] !== ((i & 1) ? 32'h4000_0000 : 32'h3F80_0000)) ok = 1'b0;
+      end
+      check("T35 SFU works correctly on the first operation after a kill", ok && (fault_cnt == fc0));
+    end
+
+    // ------------------------------------- T36 SFU activation (SiLU) bound on 256 elements
+    begin
+      localparam logic [63:0] VT32 = 64'h0000_0000_0000_0010;
+      int unsigned fc0;
+      logic ok;
+      logic [63:0] got32;
+      real xv [0:8];
+      real rv [0:8];
+      int idx;
+      // Reference values computed offline in double precision for silu(x)=x/(1+exp(-x)).
+      xv[0] = -8.0; rv[0] = -0.00268313461419298;
+      xv[1] = -4.0; rv[1] = -0.0719485702227593;
+      xv[2] = -2.0; rv[2] = -0.238405844044671;
+      xv[3] = -1.0; rv[3] = -0.268941421369995;
+      xv[4] =  0.0; rv[4] =  0.0;
+      xv[5] =  1.0; rv[5] =  0.731058578630005;
+      xv[6] =  2.0; rv[6] =  1.76159415595576;
+      xv[7] =  4.0; rv[7] =  3.92805142977724;
+      xv[8] =  8.0; rv[8] =  7.99731686538581;
+      fc0 = fault_cnt;
+      for (int unsigned j = 0; j < 128; j++) begin
+        int i0, i1;
+        i0 = int'(j*2) % 9;
+        i1 = int'(j*2 + 1) % 9;
+        poke64(32'h28800 + j*8,
+               {sxrv_pkg::sxrv_real_to_f32(xv[i1]), sxrv_pkg::sxrv_real_to_f32(xv[i0])});
+        poke64(32'h29000 + j*8, 64'h5555_6666_7777_8888);
+      end
+      issue(enc_vld32(5'd1, 5'd0), 8'd240, 64'h28800, 64'd256, VT32);
+      issue(enc_vsfu(6'd10, 1'b1, 5'd2, 5'd1), 8'd241, 64'd0, 64'd256, VT32);
+      issue(enc_vst32(5'd2, 5'd0), 8'd242, 64'h29000, 64'd256, VT32);
+      wait_idle(60000);
+      repeat (4) @(negedge clk);
+      check("T36 SFU silu full vector raised no fault", fault_cnt == fc0);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < 256; i++) begin
+        real apx, err, ab;
+        idx = int'(i % 9);
+        pk32(32'h29000 + i*4, got32);
+        apx = sxrv_pkg::sxrv_f32_to_real(got32[31:0]);
+        err = (apx > rv[idx]) ? (apx - rv[idx]) : (rv[idx] - apx);
+        ab  = (rv[idx] < 0.0) ? -rv[idx] : rv[idx];
+        if (!(err <= ab / 2048.0 + 1.0 / 2048.0)) begin
+          ok = 1'b0;
+          if (errors < 8) $display("  T36 silu elem %0d x=%g got=%08h ref=%g err=%g",
+                                   i, xv[idx], got32[31:0], rv[idx], err);
+        end
+      end
+      check("T36 SFU silu 256 elements meet the P=11/A=11 bound", ok);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

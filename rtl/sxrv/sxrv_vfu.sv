@@ -35,7 +35,8 @@ module sxrv_vfu #(
     parameter int unsigned N_LANES = sxrv_pkg::SIM_LANES,
     parameter int unsigned REGS    = sxrv_pkg::VRF_REGS,
     parameter int unsigned ELEMS   = sxrv_pkg::ELEMS_PER_LANE,
-    parameter int unsigned EBITS   = sxrv_pkg::ELEN_BITS
+    parameter int unsigned EBITS   = sxrv_pkg::ELEN_BITS,
+    parameter sxrv_sfu_pkg::sfu_impl_e SFU_MODE = sxrv_sfu_pkg::SFU_IMPL_PWL
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -58,6 +59,20 @@ module sxrv_vfu #(
     input  logic [2:0]              frm_i,          // rounding mode from the scalar CSR side band
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
+    // ------------------------------------------------------------ SFU lane sideband
+    // The SFU controller drives one distributed operation across the same lanes;
+    // its state is separate from the VFU operation slot so the two can overlap in
+    // the PWL option.  In MICRO mode the backend serialises them at dispatch.
+    input  logic                         sfu_start_i,
+    input  sxrv_sfu_pkg::sfu_op_e        sfu_op_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] sfu_pr_src2_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] sfu_pr_dst_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] sfu_pr_acc_i,
+    input  logic [N_LANES-1:0][$clog2(2*ELEMS+1)-1:0] sfu_elems_i,
+    input  logic                         sfu_vta_i,
+    output logic [N_LANES-1:0]           sfu_lane_busy_o,
+    output logic [N_LANES-1:0]           sfu_lane_done_o,
+    output logic [N_LANES-1:0][4:0]      sfu_lane_flags_o,
     // ------------------------------------------------------------ loader fill (per lane)
     input  logic [N_LANES-1:0]                        fill_en_i,
     input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      fill_reg_i,
@@ -193,13 +208,40 @@ module sxrv_vfu #(
   assign acc_lane   = start_now ? disp_req_i.pr_acc : acc_q;
 
   // ---------------------------------------------------------------------------
-  // Lanes
+  // Shared SFU coefficient ROM and lanes
   // ---------------------------------------------------------------------------
+  logic [N_LANES-1:0][1:0][3:0] lane_sfu_coeff_tbl;
+  logic [N_LANES-1:0][1:0][8:0] lane_sfu_coeff_seg;
+  logic [N_LANES-1:0][1:0][63:0] lane_sfu_coeff_data;
+  logic [2*N_LANES-1:0][3:0]    sfu_coeff_tbl_flat;
+  logic [2*N_LANES-1:0][8:0]    sfu_coeff_seg_flat;
+  logic [2*N_LANES-1:0][63:0]   sfu_coeff_data_flat;
+
+  always_comb begin
+    for (int unsigned l = 0; l < N_LANES; l++) begin
+      for (int unsigned q = 0; q < 2; q++) begin
+        sfu_coeff_tbl_flat[2*l + q] = lane_sfu_coeff_tbl[l][q];
+        sfu_coeff_seg_flat[2*l + q] = lane_sfu_coeff_seg[l][q];
+        lane_sfu_coeff_data[l][q]   = sfu_coeff_data_flat[2*l + q];
+      end
+    end
+  end
+
+  sxrv_sfu_coeff #(
+      .NQ        (2*N_LANES),
+      .MICRO_MODE(SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
+  ) u_sfu_coeff (
+      .tbl_i  (sfu_coeff_tbl_flat),
+      .seg_i  (sfu_coeff_seg_flat),
+      .coeff_o(sfu_coeff_data_flat)
+  );
+
   for (genvar l = 0; l < N_LANES; l++) begin : gen_lane
     sxrv_lane #(
         .LANE_ID (l),
         .REGS    (REGS),
-        .ELEMS   (ELEMS)
+        .ELEMS   (ELEMS),
+        .SFU_MODE(SFU_MODE)
     ) i_lane (
         .clk_i         (clk_i),
         .rst_ni        (rst_ni),
@@ -215,6 +257,19 @@ module sxrv_vfu #(
         .sew32_i       (sew32),
       .frm_i         (frm_i),
         .vta_i         (vta),
+        .sfu_start_i   (sfu_start_i),
+        .sfu_op_i      (sfu_op_i),
+        .sfu_pr_src2_i (sfu_pr_src2_i),
+        .sfu_pr_dst_i  (sfu_pr_dst_i),
+        .sfu_pr_acc_i  (sfu_pr_acc_i),
+        .sfu_elems_i   (sfu_elems_i[l]),
+        .sfu_vta_i     (sfu_vta_i),
+        .sfu_busy_o    (sfu_lane_busy_o[l]),
+        .sfu_done_o    (sfu_lane_done_o[l]),
+        .sfu_flags_o   (sfu_lane_flags_o[l]),
+        .sfu_coeff_tbl_o(lane_sfu_coeff_tbl[l]),
+        .sfu_coeff_seg_o(lane_sfu_coeff_seg[l]),
+        .sfu_coeff_data_i(lane_sfu_coeff_data[l]),
         .fault_o       (lane_fault[l]),
         .flags_o       (lane_flags[l]),
         .busy_o        (lane_busy[l]),

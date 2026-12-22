@@ -23,12 +23,13 @@
     "s_and_v": 7,
     "scalar_kind": "inorder",
     "scalar_time_fraction": 0.03,
+    "sfu_mode": "pwl",
     "vec_ports": 2,
     "viq_depth": 16,
     "vl_typical": 256,
     "vlen_bits": 16384
   },
-  "fingerprint": "dea6529a65083e73",
+  "fingerprint": "ec52d469db516817",
   "generated_by": "generator/sxrvgen (python -m sxrvgen emit)",
   "metrics": {
     "achieved_gflops": 90.11,

@@ -32,7 +32,11 @@ SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
         rtl/sxrv/sxrv_vtype_cache.sv rtl/sxrv/sxrv_store_gate.sv \
         rtl/sxrv/sxrv_ptw.sv rtl/sxrv/sxrv_xlate.sv
-EXEC := $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv
+SFU  := rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_coeff.sv \
+        rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv \
+        rtl/sxrv/sxrv_sfu_lane.sv rtl/sxrv/sxrv_sfu.sv rtl/sxrv/sxrv_sfu_reduce.sv
+EXEC := $(PKG) $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv \
+        rtl/sxrv/sxrv_groupscore.sv rtl/sxrv/sxrv_lane.sv
 # The mask register's layout, shared by every consumer of a predicate.
 MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 # The matrix unit: formats and alignment, the fused dot product, the accumulator tile and the
@@ -60,7 +64,8 @@ DMAX := $(DMA) rtl/sxrv/sxrv_dma_axi.sv
 PACK := $(PKG) rtl/sxrv/sxrv_dma_pack.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
-        rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
+        $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_groupscore.sv \
+        rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
@@ -91,7 +96,7 @@ SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
 # Example: make soc-build SOC_DEFS=-DSXRV_ST_FIFO=2
 SOC_DEFS   ?=
 
-.PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
+.PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim sim-sfu sim-sfu-core-micro sfu-gen-check deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
@@ -377,6 +382,52 @@ sim-fpu:
 	  -o sim_core_fpu $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_core_fpu/sim_core_fpu
 
+# Deterministic regeneration check for the SFU coefficient ROM and the 1586-row
+# vector table.  Both scripts accept an output-directory override so the check
+# never rewrites the tree.
+sfu-gen-check:
+	@mkdir -p $(TMPDIR)
+	@tmp=$$(mktemp -d) || exit 1; \
+	 SXRV_SFU_TABLE_OUT=$$tmp/sxrv_sfu_coeff.sv python3 scripts/gen_sfu_tables.py >/dev/null || { rm -rf $$tmp; exit 1; }; \
+	 cmp -s $$tmp/sxrv_sfu_coeff.sv rtl/sxrv/sxrv_sfu_coeff.sv || { echo "STALE rtl/sxrv/sxrv_sfu_coeff.sv - run scripts/gen_sfu_tables.py"; rm -rf $$tmp; exit 1; }; \
+	 SXRV_SFU_VECTOR_OUT=$$tmp/sfu_vectors.svh python3 scripts/gen_sfu_vectors.py >/dev/null || { rm -rf $$tmp; exit 1; }; \
+	 cmp -s $$tmp/sfu_vectors.svh verif/sfu_vectors.svh || { echo "STALE verif/sfu_vectors.svh - run scripts/gen_sfu_vectors.py"; rm -rf $$tmp; exit 1; }; \
+	 rm -rf $$tmp; echo "PASS SFU tables and vectors match their generators"
+
+# Standalone SFU benches: the shared math/reference comb, the lane engine in
+# both implementation options (path B PWL and path A micro-sequenced through the
+# lane FP macro).  The full core acceptance is in sim (tb_sxrv_core).
+sim-sfu:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) +incdir+verif --top-module tb_sxrv_sfu_math --Mdir $(BUILD)/obj_sfu_math \
+	  -o sim_sfu_math $(PKG) rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_coeff.sv \
+	  rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv verif/tb_sxrv_sfu_math.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_math/sim_sfu_math
+	$(VERILATOR) $(SIM_FLAGS) +incdir+verif --top-module tb_sxrv_sfu_lane --Mdir $(BUILD)/obj_sfu_lane \
+	  -o sim_sfu_lane $(PKG) rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_coeff.sv \
+	  rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv rtl/sxrv/sxrv_sfu_lane.sv \
+	  verif/tb_sxrv_sfu_lane.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_lane/sim_sfu_lane
+	$(VERILATOR) $(SIM_FLAGS) +incdir+verif --top-module tb_sxrv_sfu_micro --Mdir $(BUILD)/obj_sfu_micro \
+	  -o sim_sfu_micro $(PKG) rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_fp_macro.sv \
+	  rtl/sxrv/sxrv_sfu_coeff.sv rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv \
+	  rtl/sxrv/sxrv_sfu_lane.sv verif/tb_sxrv_sfu_micro.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_micro/sim_sfu_micro
+	$(VERILATOR) $(SIM_FLAGS) +incdir+verif --top-module tb_sxrv_sfu_reduce --Mdir $(BUILD)/obj_sfu_red \
+	  -o sim_sfu_red $(PKG) rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_reduce.sv \
+	  verif/tb_sxrv_sfu_reduce.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_red/sim_sfu_red
+
+# The same core-level SFU suite with the micro-sequenced SFU option selected:
+# proves path A through the real lane FP macro and that the backend serialises
+# VFU/SFU (zero overlap cycles) while producing identical results.
+sim-sfu-core-micro:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core -GSFU_MODE_MICRO=1 \
+	  --Mdir $(BUILD)/obj_sfu_core_micro -o sim_sfu_core_micro \
+	  $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_core_micro/sim_sfu_core_micro
+
 deps-fpu:
 	git -C deps/cva6 submodule update --init --recursive core/cvfpu
 
@@ -463,7 +514,7 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack area anchors overlay gen-check tc-encodings
+check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sfu-gen-check area anchors overlay gen-check tc-encodings
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

@@ -20,6 +20,7 @@
   "s_and_v": 7,
   "scalar_kind": "inorder",
   "scalar_time_fraction": 0.03,
+  "sfu_mode": "pwl",
   "vec_ports": 2,
   "viq_depth": 16,
   "vl_typical": 256,

@@ -24,6 +24,7 @@ dff_area_fraction,0.38
 link_kind,none
 dies,1
 memory_sharing,private
+sfu_mode,pwl
 "frequency, GHz",1.41
 "die area, mm²",89.6
 "die power, W",59.3
