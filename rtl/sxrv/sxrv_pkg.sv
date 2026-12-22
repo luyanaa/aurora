@@ -535,6 +535,8 @@ package sxrv_pkg;
     // commits rather than the ones it read.
     logic        is_vsetvl;
     logic        is_dmawait;
+    logic        is_mxwait;     // mxstream.wait: handled at the head like dma.wait, but the
+                                // completion comes from the stream group manager
     logic [2:0]  dma_tag;
     // The instruction is illegal in the configuration it was issued under - today that means a vector
     // operation under vill. It needs no unit: it completes at the head like a fence and retires with a
@@ -587,6 +589,55 @@ package sxrv_pkg;
     // unrelated register.
     logic        writes_vreg;
   } disp_req_t;
+
+  // ---------------------------------------------------------------------------
+  // Matrix-stream status and metadata (reports/16 section 16.21.4)
+  // ---------------------------------------------------------------------------
+  // The stream group manager owns the software-visible group slot. This packed status is the
+  // small query surface the VIQ uses to gate `vmmacc.s` and `mxstream.wait` candidates without
+  // occupying the MXU, and the feed uses the panel metadata to identify the logical block in a
+  // physical panel (tag + generation + block_seq).
+  typedef struct packed {
+    logic        valid;          // group slot allocated
+    logic        desc_valid;     // stream descriptor parsed and structurally valid
+    logic        failed;         // sticky producer error
+    logic        exhausted;      // consume_seq reached total_blocks
+    logic        producer_done;  // every block has been published by the producer
+    logic        pair_ready;     // expected A/B pair for consume_seq is READY in the feed
+    logic        consumer_fault; // a vmmacc.s for this tag/seq must fault precisely
+    logic        wait_complete;  // mxstream.wait may complete successfully
+    logic        wait_incomplete;// mxstream.wait reached the head before all blocks were consumed
+    logic [3:0]  fault_cause;
+    logic [15:0] fault_seq;
+    logic        fault_operand;
+    logic [3:0]  k_len;          // expected K words for consume_seq
+    logic [2:0]  format;
+    logic        panel_id;
+    logic [15:0] consume_seq;
+    logic [15:0] produced_blocks;
+    logic [15:0] total_blocks;
+  } mxstream_status_t;
+
+  // Per-buffer metadata carried from the stream producer through the panel feed. `seq` is the
+  // logical block sequence, `gen` distinguishes a recycled 3-bit tag, and `k` is the K length
+  // the producer wrote. The feed returns one of these for each of the four A/B panel buffers.
+  typedef struct packed {
+    logic        valid;
+    logic [2:0]  tag;
+    logic [7:0]  gen;
+    logic [15:0] seq;
+    logic [3:0]  k;
+  } mxstream_panel_meta_t;
+
+  // Parsed bytes of the 32-byte matrix-stream descriptor (same 32-byte memory layout as
+  // mx_dma_desc, reinterpreted when launched by mxstream.start).
+  typedef struct packed {
+    logic [15:0] blocks;
+    logic [3:0]  k_steps;
+    logic [3:0]  k_last;
+    logic [2:0]  format;
+    logic        first_panel;
+  } mxstream_desc_t;
 
   // Completion response from a function unit
   typedef struct packed {

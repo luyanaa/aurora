@@ -100,7 +100,16 @@ module tb_sxrv_dma;
       .dma_fault_o    (dma_fault),
       .dma_ack_i      (dma_ack),
       .perf_bytes_o   (perf_bytes),
-      .perf_ops_o     (perf_ops)
+      .perf_ops_o     (perf_ops),
+      .dst_panel_o    (),
+      .aux_valid_i    (1'b0),
+      .aux_exec_i     (1'b0),
+      .aux_addr_i     ('0),
+      .aux_desc_i     ('0),
+      .aux_ready_o    (),
+      .aux_done_o     (),
+      .aux_fault_o    (),
+      .aux_desc_o     ()
   );
 
   // ------------------------------------------------------------------ the memory model

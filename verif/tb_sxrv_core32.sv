@@ -1,19 +1,24 @@
 // Copyright 2025 Aurora / SX-RV contributors
 // SPDX-License-Identifier: SHL-2.0
 //
-// Full 32 x 32 core-level end-to-end tests (reports/16 T28, T29 and T30).
+// Full 32 x 32 core-level end-to-end tests (reports/16 T28-T46).
 //
 // This is the die geometry, not the reduced 8 x 8 simulation tile: eight lanes, ELEMS = 32
-// (VLEN = 16 384 bits), and the matrix unit built with MX_N = 32. The bench runs three programs:
+// (VLEN = 16 384 bits), and the matrix unit built with MX_N = 32. T28-T32 cover the explicit
+// DMA/panel double-buffer programs:
 //
-//   T28 expanded DMA -> A/B panels -> one 32 x 32 INT8 GEMM -> two RVV half-tile epilogues ->
-//       two vse32 stores, with all 1 024 result words checked against an independent matmul;
-//   T29 the same 32 x 32 GEMM from packed INT8 byte streams in the +0x1000 panel window,
-//       differentially compared against the expanded path and with the DMA byte reduction
-//       measured (128 B per packed operand instead of 512 B);
-//   T30 sixteen resident K-blocks with A/B panel 0/1 double buffering, first clean and then
-//       under pseudo-random AXI backpressure on both ports, checking the steady T_block
-//       interval, DMA/MXU overlap, zero feed stalls, panel recycling and all 1 024 words.
+//   T28 expanded DMA -> A/B panels -> one 32 x 32 INT8 GEMM -> RVV epilogue -> stores;
+//   T29 packed INT8 differential against expanded delivery;
+//   T30 sixteen resident blocks with explicit A/B panel double buffering, clean and random AXI BP;
+//   T31 packed INT8 double-buffer loop;
+//   T32 the K = 8 packed point and the K = 4/K = 8 fixed-overhead fit.
+//
+// T33-T46 cover the first matrix-stream architecture: one descriptor drives alternating
+// hardware-managed A/B panel production, software issues `vmmacc.s` per logical block and one
+// `mxstream.wait`, the group manager gates readiness at the VIQ, advances consume_seq only on
+// retirement, and faults precisely on K/format mismatch, overconsume, early/incomplete waits,
+// occupied-tag starts, descriptor errors, A/B bus faults and tag reuse. T38 recurs a killed
+// consumer, T45 checks wait ACK-on-retirement and kill retention, T46 runs RVV work concurrently.
 //
 // Kept outside `make check` like `sim-fpu` and `mx-elab`: the 1 024-FEDP array is hundreds of MB
 // of generated C++ and is the reason the ordinary benches run the 8 x 8 shape.
@@ -73,6 +78,8 @@ module tb_sxrv_core32;
   logic [31:0]      perf_bridge_busy, perf_bridge_fill_stall, perf_bridge_drain_stall;
   logic [31:0]      perf_bridge_copy_cycles, perf_bridge_lsu_conflict, perf_bridge_bytes;
   logic [sxrv_pkg::DMA_TAGS-1:0] dma_done, dma_fault;
+  logic             tb_flush = 1'b0;
+  logic             result_ready = 1'b1;
   logic [2:0]       frm = 3'b000;
   logic [4:0]       fflags;
 
@@ -119,9 +126,9 @@ module tb_sxrv_core32;
       .vtype_i         (i_vtype),
       .kill_valid_i    (1'b0),
       .kill_id_i       (8'h0),
-      .flush_i         (1'b0),
+      .flush_i         (tb_flush),
       .result_valid_o  (r_valid),
-      .result_ready_i  (1'b1),
+      .result_ready_i  (result_ready),
       .result_id_o     (r_id),
       .result_data_o   (r_data),
       .result_rd_o     (r_rd),
@@ -399,17 +406,50 @@ module tb_sxrv_core32;
 
   // ------------------------------------------------------------------ fault capture
   int unsigned fault_cnt;
+  logic [7:0]  last_fault_id;
   logic [63:0] last_fault_tval;
   logic [3:0]  last_fault_cause;
+  int unsigned mxstream_prod_events;
+  int unsigned mxstream_consume_events;
+  int unsigned mxstream_prod_fault_events;
+  logic [2:0]  last_mx_prod_fault_tag;
+  logic [15:0] last_mx_prod_fault_seq;
+  logic        last_mx_prod_fault_operand;
+  logic [3:0]  last_mx_prod_fault_cause;
+  logic [31:0] last_mx_prod_fault_addr;
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
-      fault_cnt        <= 0;
-      last_fault_tval  <= '0;
-      last_fault_cause <= 4'd0;
-    end else if (f_valid) begin
-      fault_cnt        <= fault_cnt + 1;
-      last_fault_tval  <= f_tval;
-      last_fault_cause <= f_cause;
+      fault_cnt          <= 0;
+      last_fault_id      <= '0;
+      last_fault_tval    <= '0;
+      last_fault_cause   <= 4'd0;
+      mxstream_prod_events <= 0;
+      mxstream_consume_events <= 0;
+      mxstream_prod_fault_events <= 0;
+      last_mx_prod_fault_tag <= '0;
+      last_mx_prod_fault_seq <= '0;
+      last_mx_prod_fault_operand <= 1'b0;
+      last_mx_prod_fault_cause <= 4'd0;
+      last_mx_prod_fault_addr <= '0;
+    end else begin
+      if (f_valid) begin
+        fault_cnt        <= fault_cnt + 1;
+        last_fault_id    <= f_id;
+        last_fault_tval  <= f_tval;
+        last_fault_cause <= f_cause;
+      end
+      if (dut.i_backend.mx_prod_block_valid)
+        mxstream_prod_events <= mxstream_prod_events + 1;
+      if (dut.ret_stream_valid)
+        mxstream_consume_events <= mxstream_consume_events + 1;
+      if (dut.i_backend.mx_prod_fault_valid) begin
+        mxstream_prod_fault_events <= mxstream_prod_fault_events + 1;
+        last_mx_prod_fault_tag     <= dut.i_backend.mx_prod_fault_tag;
+        last_mx_prod_fault_seq     <= dut.i_backend.mx_prod_fault_seq;
+        last_mx_prod_fault_operand <= dut.i_backend.mx_prod_fault_operand;
+        last_mx_prod_fault_cause   <= dut.i_backend.mx_prod_fault_cause;
+        last_mx_prod_fault_addr    <= dut.i_backend.mx_prod_fault_addr;
+      end
     end
   end
 
@@ -454,6 +494,27 @@ module tb_sxrv_core32;
   function automatic logic [31:0] enc_dmawait(input logic [2:0] tag, input logic [4:0] rd);
     return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'b0, 2'b0, tag, sxrv_pkg::C1_DMA_WAIT, rd,
             sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  // Matrix-stream instruction encodings (the C1 family with bit 31 set and the group tag in
+  // bits [30:28]). The stream consumer keeps the normal vmmacc shape; the VIQ replaces its
+  // explicit-panel bit 20 with the panel selected by the group's consume sequence.
+  function automatic logic [31:0] enc_mxstart(input logic [2:0] tag, input logic [4:0] rs1);
+    return {1'b1, tag, 2'b00, 1'b0, 5'b0, rs1, sxrv_pkg::C1_DMA2D, 5'b0,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  function automatic logic [31:0] enc_mxwait(input logic [2:0] tag, input logic [4:0] rd);
+    return {1'b1, tag, 2'b00, 1'b0, 5'b0, 5'b0, sxrv_pkg::C1_DMA_WAIT, rd,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  function automatic logic [31:0] enc_mxvmmacc(input logic [2:0] tag, input logic [4:0] k,
+                                               input logic [2:0] acc, input logic store,
+                                               input logic load,
+                                               input logic [2:0] fmt = 3'(sxrv_mx_pkg::MXF_INT8));
+    return {1'b1, tag, 2'b00, 1'b1, fmt, 1'b0, 1'b0, k, sxrv_pkg::C1_VMMACC,
+            {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
   function automatic logic [31:0] enc_mmacc_tile(input logic [4:0] k, input logic [2:0] acc,
@@ -529,6 +590,59 @@ module tb_sxrv_core32;
     poke64(a + 24, {8'd0, {5'd0, tag}, 8'd0, {5'd0, elem}, cols, rows});
   endtask
 
+  // Matrix-stream descriptor: the same 32-byte memory slot reinterpreted as one stream
+  // (a_base, b_base, a_stride, b_stride, blocks, k_steps, k_last, format, flags, tag, first_panel).
+  task automatic make_desc_stream(input int unsigned a, input logic [63:0] abase,
+                                  input logic [63:0] bbase,
+                                  input logic [31:0] astride, input logic [31:0] bstride,
+                                  input logic [15:0] blocks, input logic [7:0] ksteps,
+                                  input logic [7:0] klast, input logic [2:0] fmt,
+                                  input logic [2:0] tag, input logic first_panel,
+                                  input logic [7:0] flags = 8'd0);
+    poke64(a,      abase);
+    poke64(a + 8,  bbase);
+    poke64(a + 16, {bstride, astride});
+    poke64(a + 24, {{7'd0, first_panel}, {5'd0, tag}, flags, {5'd0, fmt},
+                    klast, ksteps, blocks});
+  endtask
+
+  // Read an accumulator through the RVV half-tile epilogue (+5) into two 2 KiB stores.
+  task automatic stream_epilogue(input logic [2:0] acc, input int unsigned out_base);
+    begin
+      issue(enc_vld32(5'd20, 5'd0), 8'd240, 64'h18000, 64'(VL32), 64'h10);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, acc, 1'b0),
+            8'd241, 64'd0, 64'(VL32), 64'h10);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd22, acc, 1'b1),
+            8'd242, 64'd0, 64'(VL32), 64'h10);
+      wait_idle(160000);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd23, 5'd21, 5'd20),
+            8'd243, 64'd0, 64'(VL32), 64'h10);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd24, 5'd22, 5'd20),
+            8'd244, 64'd0, 64'(VL32), 64'h10);
+      wait_idle(160000);
+      issue(enc_vst32(5'd23, 5'd0), 8'd245, 64'(out_base), 64'(VL32), 64'h10);
+      issue(enc_vst32(5'd24, 5'd0), 8'd246, 64'(out_base + 32'h800), 64'(VL32), 64'h10);
+      wait_idle(160000);
+      repeat (5) @(negedge clk);
+    end
+  endtask
+
+  // Compare the 1024 words written by `stream_epilogue` against mx_seq_c + 5.
+  task automatic compare_stream_result(input int unsigned out_base);
+    logic [63:0] got;
+    begin
+      stream_bad_words = 0;
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int unsigned addr;
+          addr = ((m < 16) ? out_base : (out_base + 32'h800)) +
+                 (((m % 16) * MX + c) * 4);
+          pk32(addr, got);
+          if (got[31:0] !== 32'(mx_seq_c[m][c] + 5)) stream_bad_words++;
+        end
+    end
+  endtask
+
   // ------------------------------------------------------------------ issue and drain
   int unsigned timeouts;
   task automatic issue(input logic [31:0] instr, input logic [7:0] id,
@@ -570,12 +684,33 @@ module tb_sxrv_core32;
     end
   endtask
 
+  task automatic wait_stream_clean(input int unsigned limit);
+    int unsigned n = 0;
+    while (busy || !empty || dut.i_backend.mx_group_any ||
+           dut.i_backend.mx_stream_busy_sink ||
+           (dut.i_backend.mx_feed_panel_state != '0) ||
+           dut.i_backend.i_mx_group.cleanup_q) begin
+      if (n >= limit) begin
+        $display("  wait_stream_clean: timed out after %0d cycles busy=%b empty=%b group=%b stream=%b panels=%b cleanup=%b",
+                 limit, busy, empty, dut.i_backend.mx_group_any,
+                 dut.i_backend.mx_stream_busy_sink,
+                 dut.i_backend.mx_feed_panel_state,
+                 dut.i_backend.i_mx_group.cleanup_q);
+        break;
+      end
+      @(negedge clk);
+      n++;
+    end
+  endtask
+
   // ------------------------------------------------------------------ matrices
   int signed mx_a_mat [MX][4];
   int signed mx_b_mat [4][MX];
   int signed mx_c_mat [MX][MX];
   int signed mx_seq_c [MX][MX];
   int signed mx_seq8_c [MX][MX];
+  int unsigned stream_k4_steady, stream_k4_wall;
+  int unsigned stream_bad_words;
 
   function automatic int signed seq_a(input int unsigned bi, input int unsigned m,
                                      input int unsigned s);
@@ -1392,6 +1527,864 @@ module tb_sxrv_core32;
                wall_cycles, steady_interval, block_cycles, dma_busy_delta, mxu_busy_delta,
                ov_delta, (mxu_busy_delta != 0) ? (ov_delta * 100 / mxu_busy_delta) : 0,
                stalls_delta, dbytes_delta, fedp_delta);
+    end
+
+    // ================================================================== T33..T46 matrix-stream
+    // --------------------------- T33 matrix stream basic: start, 16 x vmmacc.s, wait
+    // One stream descriptor owns all 16 packed A/B blocks. Software launches it once, issues one
+    // vmmacc.s per logical block with no per-block wait or fence, and synchronises the whole stream
+    // at the end with mxstream.wait. The hardware alternates the two physical panel pairs and the
+    // group manager advances consume_seq only on each consumer's successful retirement.
+    begin
+      logic [63:0] got, pack_a, pack_b;
+      int unsigned fc0, d0, t0, fedp0, reload0, cyc0, stalls0, dbytes0, ov0;
+      int unsigned dma_busy0, mxu_busy0, prod0, gen0;
+      int unsigned fedp_delta, reload_delta, block_cycles, stalls_delta, dbytes_delta;
+      int unsigned ov_delta, dma_busy_delta, mxu_busy_delta, wall_cycles, steady_interval;
+      int unsigned bad;
+
+      // 16 blocks x 128 B packed K-major A/B operands in a fresh region, and one stream descriptor.
+      for (int unsigned bi = 0; bi < 16; bi++) begin
+        for (int unsigned s = 0; s < 4; s++)
+          for (int unsigned g = 0; g < 4; g++) begin
+            for (int unsigned b = 0; b < 8; b++) begin
+              pack_a[b*8 +: 8] = 8'(seq_a(bi, g*8 + b, s));
+              pack_b[b*8 +: 8] = 8'(seq_b(bi, s, g*8 + b));
+            end
+            poke64(32'h34000 + bi * 128 + s * 32 + g * 8, pack_a);
+            poke64(32'h34800 + bi * 128 + s * 32 + g * 8, pack_b);
+          end
+      end
+      make_desc_stream(32'h36000, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd16, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd0, 1'b0);
+
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd40, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      repeat (3) @(negedge clk);
+      fc0 = fault_cnt;
+      d0 = mxu_done_seq_q;
+      t0 = cyc;
+      fedp0 = dut.i_backend.mxu_fedp_sink;
+      reload0 = dut.i_backend.mxu_reload_sink;
+      cyc0 = dut.i_backend.mxu_cycles_sink;
+      stalls0 = dut.i_backend.mx_feed_stalls;
+      dbytes0 = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes;
+      ov0 = dma_mxu_overlap_q;
+      dma_busy0 = dma_busy_cycles_q;
+      mxu_busy0 = mxu_busy_cycles_q;
+      prod0 = mxstream_prod_events;
+      gen0 = dut.i_backend.i_mx_group.generation_q[0];
+
+      issue(enc_mxstart(3'd0, 5'd0), 8'd41, 64'h36000, 64'd0, 64'h0);
+      for (int unsigned bi = 0; bi < 16; bi++)
+        issue(enc_mxvmmacc(3'd0, 5'd4, 3'd3, 1'b0, (bi == 0)),
+              8'(42 + bi), 64'd0, 64'(MX), vt32);
+      issue(enc_mxwait(3'd0, 5'd0), 8'd60, 64'd0, 64'd0, 64'h0);
+      wait_idle(80000);
+      wait_stream_clean(4000);
+      repeat (3) @(negedge clk);
+
+      fedp_delta = dut.i_backend.mxu_fedp_sink - fedp0;
+      reload_delta = dut.i_backend.mxu_reload_sink - reload0;
+      block_cycles = dut.i_backend.mxu_cycles_sink - cyc0;
+      stalls_delta = dut.i_backend.mx_feed_stalls - stalls0;
+      dbytes_delta = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes - dbytes0;
+      ov_delta = dma_mxu_overlap_q - ov0;
+      dma_busy_delta = dma_busy_cycles_q - dma_busy0;
+      mxu_busy_delta = mxu_busy_cycles_q - mxu_busy0;
+      wall_cycles = cyc - t0;
+      steady_interval = (mxu_done_cyc_q[d0 + 15] - mxu_done_cyc_q[d0 + 2]) / 13;
+      check("T33 matrix stream raised no fault", fault_cnt == fc0);
+      check("T33 sixteen stream vmmacc.s completed", mxu_done_seq_q >= d0 + 16);
+      check("T33 sixteen logical blocks were produced",
+            (mxstream_prod_events - prod0) == 16);
+      check("T33 FEDP active cycles are 16 x k=4", fedp_delta == 64);
+      check("T33 resident stream consumed caused no auto-reload", reload_delta == 0);
+      check("T33 stream delivered 16 x 256 packed DMA bytes", dbytes_delta == 4096);
+      check("T33 stream DMA and MXU overlapped", ov_delta > 0);
+      check("T33 stream overlap covers meaningful MXU busy time",
+            (mxu_busy_delta != 0) && (ov_delta * 2 >= mxu_busy_delta));
+      check("T33 group slot cleaned and generation advanced",
+            (!dut.i_backend.mx_group_any) &&
+            (!dut.i_backend.i_mx_group.cleanup_q) &&
+            (dut.i_backend.i_mx_group.generation_q[0] == 8'(gen0 + 1)) &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+
+      // Read out accumulator 3 through the RVV epilogue (+5 per word) and check all 1024 words.
+      issue(enc_vld32(5'd20, 5'd0), 8'd61, 64'h18000, 64'(VL32), vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, 3'd3, 1'b0),
+            8'd62, 64'd0, 64'(VL32), vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd22, 3'd3, 1'b1),
+            8'd63, 64'd0, 64'(VL32), vt32);
+      wait_idle(160000);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd23, 5'd21, 5'd20),
+            8'd64, 64'd0, 64'(VL32), vt32);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd24, 5'd22, 5'd20),
+            8'd65, 64'd0, 64'(VL32), vt32);
+      wait_idle(160000);
+      issue(enc_vst32(5'd23, 5'd0), 8'd66, 64'h38000, 64'(VL32), vt32);
+      issue(enc_vst32(5'd24, 5'd0), 8'd67, 64'h38800, 64'(VL32), vt32);
+      wait_idle(160000);
+      repeat (5) @(negedge clk);
+      bad = 0;
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int unsigned addr;
+          addr = ((m < 16) ? 32'h38000 : 32'h38800) +
+                 (((m % 16) * MX + c) * 4);
+          pk32(addr, got);
+          if (got[31:0] !== 32'(mx_seq_c[m][c] + 5)) bad++;
+        end
+      check("T33 matrix stream 16-block result matches reference", bad == 0);
+      stream_k4_steady = steady_interval;
+      stream_k4_wall = wall_cycles;
+    end
+
+    // --------------------------- T34 stream first_panel=1 and shorter final block (k_last)
+    begin
+      logic [63:0] got;
+      int unsigned fc0, prod0, cons0, fedp0, dbytes0, gen0, bad;
+      int unsigned fedp_delta, dbytes_delta, wall;
+      logic [63:0] instr0;
+      // Reference: 3 blocks of k=4 followed by a final block of k=2.
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int signed acc;
+          acc = 0;
+          for (int unsigned bi = 0; bi < 4; bi++)
+            for (int unsigned s = 0; s < ((bi == 3) ? 2 : 4); s++)
+              acc = acc + seq_a(bi, m, s) * seq_b(bi, s, c);
+          mx_seq_c[m][c] = acc;
+        end
+      make_desc_stream(32'h36480, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd4, 8'd4, 8'd2, 3'(sxrv_mx_pkg::MXF_INT8), 3'd2, 1'b1);
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd80, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      repeat (3) @(negedge clk);
+      fc0 = fault_cnt;
+      prod0 = mxstream_prod_events;
+      cons0 = mxstream_consume_events;
+      fedp0 = dut.i_backend.mxu_fedp_sink;
+      dbytes0 = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes;
+      gen0 = dut.i_backend.i_mx_group.generation_q[2];
+      wall = cyc;
+      issue(enc_mxstart(3'd2, 5'd0), 8'd81, 64'h36480, 64'd0, 64'h0);
+      for (int unsigned bi = 0; bi < 4; bi++)
+        issue(enc_mxvmmacc(3'd2, (bi == 3) ? 5'd2 : 5'd4, 3'd3, 1'b0, (bi == 0)),
+              8'(82 + bi), 64'd0, 64'(MX), vt32);
+      issue(enc_mxwait(3'd2, 5'd0), 8'd86, 64'd0, 64'd0, 64'h0);
+      wait_idle(80000);
+      wait_stream_clean(4000);
+      repeat (3) @(negedge clk);
+      wall = cyc - wall;
+      fedp_delta = dut.i_backend.mxu_fedp_sink - fedp0;
+      dbytes_delta = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes - dbytes0;
+      check("T34 first_panel/k_last stream raised no fault", fault_cnt == fc0);
+      check("T34 four logical blocks were produced",
+            (mxstream_prod_events - prod0) == 4);
+      check("T34 four stream consumer retirements consumed the group",
+            (mxstream_consume_events - cons0) == 4);
+      check("T34 FEDP active cycles are 3x4 + 2", fedp_delta == 14);
+      check("T34 DMA bytes are 3x256 + 128", dbytes_delta == 896);
+      check("T34 descriptor first_panel=1 and k_last=2 were parsed",
+            dut.i_backend.i_mx_stream.first_panel_q &&
+            (dut.i_backend.i_mx_stream.k_last_q == 4'd2) &&
+            (dut.i_backend.i_mx_group.generation_q[2] == 8'(gen0 + 1)));
+      check("T34 group cleaned and all panels free",
+            (!dut.i_backend.mx_group_any) &&
+            (!dut.i_backend.i_mx_group.cleanup_q) &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      stream_epilogue(3'd3, 32'h37000);
+      compare_stream_result(32'h37000);
+      bad = stream_bad_words;
+      check("T34 first_panel=1 stream result matches reference", bad == 0);
+      $display("  T34 stream first_panel=1: wall=%0d, FEDP=%0d, DMA bytes=%0d, bad=%0d",
+               wall, fedp_delta, dbytes_delta, bad);
+    end
+
+    // --------------------------- T35 matrix stream K=8 steady measurement and fixed-overhead fit
+    begin
+      logic [63:0] pack_a, pack_b;
+      int unsigned fc0, d0, t0, fedp0, reload0, cyc0, stalls0, dbytes0, ov0;
+      int unsigned dma_busy0, mxu_busy0, prod0, cons0, gen0, bad;
+      int unsigned fedp_delta, reload_delta, block_cycles, stalls_delta, dbytes_delta;
+      int unsigned ov_delta, dma_busy_delta, mxu_busy_delta, wall_cycles, steady_interval;
+      int unsigned fixed_est;
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int signed acc;
+          acc = 0;
+          for (int unsigned bi = 0; bi < 16; bi++)
+            for (int unsigned s = 0; s < 8; s++)
+              acc = acc + seq_a(bi, m, s) * seq_b(bi, s, c);
+          mx_seq_c[m][c] = acc;
+        end
+      for (int unsigned bi = 0; bi < 16; bi++) begin
+        for (int unsigned s = 0; s < 8; s++)
+          for (int unsigned g = 0; g < 4; g++) begin
+            for (int unsigned b = 0; b < 8; b++) begin
+              pack_a[b*8 +: 8] = 8'(seq_a(bi, g*8 + b, s));
+              pack_b[b*8 +: 8] = 8'(seq_b(bi, s, g*8 + b));
+            end
+            poke64(32'h2A000 + bi * 256 + s * 32 + g * 8, pack_a);
+            poke64(32'h2B000 + bi * 256 + s * 32 + g * 8, pack_b);
+          end
+      end
+      make_desc_stream(32'h36040, 64'h2A000, 64'h2B000, 32'd256, 32'd256,
+                       16'd16, 8'd8, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd0, 1'b0);
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd90, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      repeat (3) @(negedge clk);
+      fc0 = fault_cnt;
+      d0 = mxu_done_seq_q;
+      t0 = cyc;
+      fedp0 = dut.i_backend.mxu_fedp_sink;
+      reload0 = dut.i_backend.mxu_reload_sink;
+      cyc0 = dut.i_backend.mxu_cycles_sink;
+      stalls0 = dut.i_backend.mx_feed_stalls;
+      dbytes0 = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes;
+      ov0 = dma_mxu_overlap_q;
+      dma_busy0 = dma_busy_cycles_q;
+      mxu_busy0 = mxu_busy_cycles_q;
+      prod0 = mxstream_prod_events;
+      cons0 = mxstream_consume_events;
+      gen0 = dut.i_backend.i_mx_group.generation_q[0];
+      issue(enc_mxstart(3'd0, 5'd0), 8'd91, 64'h36040, 64'd0, 64'h0);
+      for (int unsigned bi = 0; bi < 16; bi++)
+        issue(enc_mxvmmacc(3'd0, 5'd8, 3'd3, 1'b0, (bi == 0)),
+              8'(92 + bi), 64'd0, 64'(MX), vt32);
+      issue(enc_mxwait(3'd0, 5'd0), 8'd110, 64'd0, 64'd0, 64'h0);
+      wait_idle(80000);
+      wait_stream_clean(4000);
+      repeat (3) @(negedge clk);
+      fedp_delta = dut.i_backend.mxu_fedp_sink - fedp0;
+      reload_delta = dut.i_backend.mxu_reload_sink - reload0;
+      block_cycles = dut.i_backend.mxu_cycles_sink - cyc0;
+      stalls_delta = dut.i_backend.mx_feed_stalls - stalls0;
+      dbytes_delta = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes - dbytes0;
+      ov_delta = dma_mxu_overlap_q - ov0;
+      dma_busy_delta = dma_busy_cycles_q - dma_busy0;
+      mxu_busy_delta = mxu_busy_cycles_q - mxu_busy0;
+      wall_cycles = cyc - t0;
+      steady_interval = (mxu_done_cyc_q[d0 + 15] - mxu_done_cyc_q[d0 + 2]) / 13;
+      fixed_est = (2 * stream_k4_steady > steady_interval) ?
+                  (2 * stream_k4_steady - steady_interval) : 0;
+      check("T35 K=8 stream raised no fault", fault_cnt == fc0);
+      check("T35 sixteen K=8 stream vmmacc.s completed", mxu_done_seq_q >= d0 + 16);
+      check("T35 sixteen K=8 logical blocks produced and consumed",
+            ((mxstream_prod_events - prod0) == 16) &&
+            ((mxstream_consume_events - cons0) == 16));
+      check("T35 K=8 FEDP active cycles are 16 x 8", fedp_delta == 128);
+      check("T35 K=8 resident stream caused no auto-reload", reload_delta == 0);
+      check("T35 K=8 packed payload is 16 x 512 bytes", dbytes_delta == 8192);
+      check("T35 K=8 DMA and MXU overlapped",
+            (ov_delta > 0) && (mxu_busy_delta != 0) &&
+            (ov_delta * 2 >= mxu_busy_delta));
+      check("T35 K=8 stream group cleaned and generation advanced",
+            (!dut.i_backend.mx_group_any) &&
+            (!dut.i_backend.i_mx_group.cleanup_q) &&
+            (dut.i_backend.i_mx_group.generation_q[0] == 8'(gen0 + 1)) &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      check("T35 stream fixed overhead is below the explicit double-buffer fit",
+            (fixed_est > 0) && (fixed_est < 33));
+      stream_epilogue(3'd3, 32'h39000);
+      compare_stream_result(32'h39000);
+      bad = stream_bad_words;
+      check("T35 K=8 stream result matches reference", bad == 0);
+      $display("  T35 stream K=8: wall=%0d cycles, steady=%0d cycles/block, fixed_est=%0d (K4 steady=%0d), block_cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d, feed_stall=%0d, DMA bytes=%0d, FEDP=%0d",
+               wall_cycles, steady_interval, fixed_est, stream_k4_steady, block_cycles,
+               dma_busy_delta, mxu_busy_delta, ov_delta, stalls_delta, dbytes_delta, fedp_delta);
+    end
+
+    // --------------------------- T36 matrix stream under random AXI backpressure
+    begin
+      int unsigned fc0, prod0, cons0, stalls0, stall_delta, bad, guard;
+      int unsigned wall0;
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int signed acc;
+          acc = 0;
+          for (int unsigned bi = 0; bi < 8; bi++)
+            for (int unsigned s = 0; s < 4; s++)
+              acc = acc + seq_a(bi, m, s) * seq_b(bi, s, c);
+          mx_seq_c[m][c] = acc;
+        end
+      make_desc_stream(32'h36080, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd8, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd1, 1'b0);
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd120, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      repeat (3) @(negedge clk);
+      fc0 = fault_cnt;
+      prod0 = mxstream_prod_events;
+      cons0 = mxstream_consume_events;
+      stalls0 = bp_stall_q;
+      wall0 = cyc;
+      bp_rand_en = 1'b1;
+      issue(enc_mxstart(3'd1, 5'd0), 8'd121, 64'h36080, 64'd0, 64'h0);
+      for (int unsigned bi = 0; bi < 8; bi++)
+        issue(enc_mxvmmacc(3'd1, 5'd4, 3'd3, 1'b0, (bi == 0)),
+              8'(122 + bi), 64'd0, 64'(MX), vt32);
+      issue(enc_mxwait(3'd1, 5'd0), 8'd130, 64'd0, 64'd0, 64'h0);
+      wait_idle(120000);
+      wait_stream_clean(8000);
+      bp_rand_en = 1'b0;
+      repeat (3) @(negedge clk);
+      stall_delta = bp_stall_q - stalls0;
+      check("T36 random-backpressure stream raised no fault", fault_cnt == fc0);
+      check("T36 eight logical blocks produced and consumed under backpressure",
+            ((mxstream_prod_events - prod0) == 8) &&
+            ((mxstream_consume_events - cons0) == 8));
+      check("T36 random backpressure blocked at least one AXI channel cycle",
+            stall_delta > 0);
+      check("T36 stream group cleaned and panels free after backpressure",
+            (!dut.i_backend.mx_group_any) &&
+            (!dut.i_backend.i_mx_group.cleanup_q) &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      stream_epilogue(3'd3, 32'h3A000);
+      compare_stream_result(32'h3A000);
+      bad = stream_bad_words;
+      check("T36 random-backpressure stream result matches reference", bad == 0);
+      $display("  T36 stream random BP: wall=%0d, stall=%0d, bad=%0d",
+               cyc - wall0, stall_delta, bad);
+    end
+
+    // --------------------------- T37 early/incomplete mxstream.wait faults (no deadlock)
+    begin
+      int unsigned fc0, cons0, guard;
+      logic [63:0] w_instr;
+      make_desc_stream(32'h360C0, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd2, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd2, 1'b0);
+      fc0 = fault_cnt;
+      cons0 = mxstream_consume_events;
+      w_instr = {32'd0, enc_mxwait(3'd2, 5'd0)};
+      issue(enc_mxstart(3'd2, 5'd0), 8'd140, 64'h360C0, 64'd0, 64'h0);
+      issue(enc_mxwait(3'd2, 5'd0), 8'd141, 64'd0, 64'd0, 64'h0);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 6000)) begin
+        @(negedge clk); guard++;
+      end
+      check("T37 early wait reached its precise INCOMPLETE_GROUP fault",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd141) &&
+            (last_fault_cause == 4'd2) && (last_fault_tval[2:0] == 3'd2));
+      wait_idle(4000);
+      wait_stream_clean(6000);
+      check("T37 early wait did not consume a block", (mxstream_consume_events == cons0));
+      check("T37 early wait did not deadlock and cleaned the group",
+            empty && !busy && !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+    end
+
+    // --------------------------- T38 killed stream consumer replays without consuming
+    begin
+      int unsigned fc0, cons0, guard, gen0, bad;
+      logic [63:0] got;
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int signed acc;
+          acc = 0;
+          for (int unsigned bi = 0; bi < 2; bi++)
+            for (int unsigned s = 0; s < 4; s++)
+              acc = acc + seq_a(bi, m, s) * seq_b(bi, s, c);
+          mx_seq_c[m][c] = acc;
+        end
+      make_desc_stream(32'h36100, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd2, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd3, 1'b0);
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd150, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      fc0 = fault_cnt;
+      cons0 = mxstream_consume_events;
+      gen0 = dut.i_backend.i_mx_group.generation_q[3];
+      issue(enc_mxstart(3'd3, 5'd0), 8'd151, 64'h36100, 64'd0, 64'h0);
+      issue(enc_mxvmmacc(3'd3, 5'd4, 3'd3, 1'b0, 1'b1),
+            8'd152, 64'd0, 64'(MX), vt32);
+      guard = 0;
+      while (!((dut.i_backend.mx_feed_panel_state[0] == 3'd3) &&
+               (dut.i_backend.mx_feed_panel_state[2] == 3'd3)) && (guard < 6000)) begin
+        @(negedge clk); guard++;
+      end
+      check("T38 stream consumer claimed panel 0 before the kill",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd3) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd3));
+      tb_flush = 1'b1;
+      @(negedge clk);
+      tb_flush = 1'b0;
+      wait_idle(4000);
+      repeat (3) @(negedge clk);
+      check("T38 kill returned the active panel pair to READY",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd2));
+      check("T38 kill did not consume a block or clear the group",
+            (fault_cnt == fc0) &&
+            (mxstream_consume_events == cons0) &&
+            (dut.i_backend.i_mx_group.allocated_q[3] == 1'b1) &&
+            (dut.i_backend.i_mx_group.consume_q[3] == 16'd0) &&
+            (dut.i_backend.i_mx_group.generation_q[3] == 8'(gen0 + 1)));
+      issue(enc_mxvmmacc(3'd3, 5'd4, 3'd3, 1'b0, 1'b1),
+            8'd153, 64'd0, 64'(MX), vt32);
+      issue(enc_mxvmmacc(3'd3, 5'd4, 3'd3, 1'b0, 1'b0),
+            8'd154, 64'd0, 64'(MX), vt32);
+      issue(enc_mxwait(3'd3, 5'd0), 8'd155, 64'd0, 64'd0, 64'h0);
+      wait_idle(80000);
+      wait_stream_clean(4000);
+      repeat (3) @(negedge clk);
+      check("T38 replay plus second block completed without fault",
+            (fault_cnt == fc0) &&
+            ((mxstream_consume_events - cons0) == 2) &&
+            empty && !busy && (dut.i_backend.mx_feed_panel_state === '0));
+      stream_epilogue(3'd3, 32'h3B000);
+      compare_stream_result(32'h3B000);
+      bad = stream_bad_words;
+      check("T38 replay consumed the preserved panel data correctly", bad == 0);
+    end
+
+    // --------------------------- T39 K and format mismatch fault precisely before dispatch
+    begin
+      int unsigned fc0, cons0, guard;
+      logic [31:0] badinstr;
+      // (a) consumer k does not match the descriptor's expected k
+      make_desc_stream(32'h36140, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd2, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd4, 1'b0);
+      fc0 = fault_cnt;
+      cons0 = mxstream_consume_events;
+      badinstr = enc_mxvmmacc(3'd4, 5'd3, 3'd3, 1'b0, 1'b1);
+      issue(enc_mxstart(3'd4, 5'd0), 8'd160, 64'h36140, 64'd0, 64'h0);
+      issue(badinstr, 8'd161, 64'd0, 64'(MX), vt32);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 6000)) begin
+        @(negedge clk); guard++;
+      end
+      check("T39 k mismatch faults precisely at the stream consumer",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd161) &&
+            (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === badinstr));
+      wait_idle(4000);
+      wait_stream_clean(6000);
+      check("T39 k mismatch fault consumed nothing and cleaned up",
+            (mxstream_consume_events == cons0) &&
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      // (b) consumer format does not match the stream descriptor
+      make_desc_stream(32'h36180, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd1, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd4, 1'b0);
+      fc0 = fault_cnt;
+      badinstr = enc_mxvmmacc(3'd4, 5'd4, 3'd3, 1'b0, 1'b1, 3'd3);
+      issue(enc_mxstart(3'd4, 5'd0), 8'd162, 64'h36180, 64'd0, 64'h0);
+      issue(badinstr, 8'd163, 64'd0, 64'(MX), vt32);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 6000)) begin
+        @(negedge clk); guard++;
+      end
+      check("T39 format mismatch faults precisely at the stream consumer",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd163) &&
+            (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === badinstr));
+      wait_idle(4000);
+      wait_stream_clean(6000);
+      check("T39 format mismatch fault cleaned up without consuming",
+            (mxstream_consume_events == cons0) &&
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+    end
+
+    // --------------------------- T40 overconsume: one extra vmmacc.s faults precisely
+    begin
+      int unsigned fc0, cons0, guard;
+      logic [31:0] extra;
+      make_desc_stream(32'h361C0, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd2, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd5, 1'b0);
+      fc0 = fault_cnt;
+      cons0 = mxstream_consume_events;
+      extra = enc_mxvmmacc(3'd5, 5'd4, 3'd3, 1'b0, 1'b1);
+      issue(enc_mxstart(3'd5, 5'd0), 8'd170, 64'h361C0, 64'd0, 64'h0);
+      issue(enc_mxvmmacc(3'd5, 5'd4, 3'd3, 1'b0, 1'b1),
+            8'd171, 64'd0, 64'(MX), vt32);
+      issue(enc_mxvmmacc(3'd5, 5'd4, 3'd3, 1'b0, 1'b0),
+            8'd172, 64'd0, 64'(MX), vt32);
+      issue(extra, 8'd173, 64'd0, 64'(MX), vt32);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 12000)) begin
+        @(negedge clk); guard++;
+      end
+      check("T40 overconsume faults precisely at the extra consumer",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd173) &&
+            (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === extra));
+      wait_idle(4000);
+      wait_stream_clean(6000);
+      check("T40 two valid blocks retired before the overconsume fault",
+            (mxstream_consume_events - cons0) == 2);
+      check("T40 overconsume fault cleaned the group and panels",
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+    end
+
+    // --------------------------- T41 start on occupied tag / busy, descriptor validation
+    begin
+      int unsigned fc0, guard, gen0;
+      logic [31:0] ins;
+      // (a) an unaligned stream descriptor pointer faults at stream start, before allocation.
+      ins = enc_mxstart(3'd1, 5'd0);
+      fc0 = fault_cnt;
+      issue(ins, 8'd180, 64'h36201, 64'd0, 64'h0);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 3000)) begin @(negedge clk); guard++; end
+      check("T41 unaligned stream descriptor pointer faults precisely at start",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd180) &&
+            (last_fault_cause == 4'd2) && (last_fault_tval[31:0] === ins));
+      wait_idle(2000);
+      check("T41 refused start allocated no group slot",
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      // (b) a second start on an occupied group tag faults while the first stream stays alive.
+      make_desc_stream(32'h36200, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd1, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd1, 1'b0);
+      fc0 = fault_cnt;
+      gen0 = dut.i_backend.i_mx_group.generation_q[1];
+      issue(enc_mxstart(3'd1, 5'd0), 8'd181, 64'h36200, 64'd0, 64'h0);
+      guard = 0;
+      while (!dut.i_backend.i_mx_group.desc_ok_q[1] && (guard < 4000)) begin
+        @(negedge clk); guard++;
+      end
+      check("T41 first stream acquired its group and descriptor",
+            dut.i_backend.mx_group_any && dut.i_backend.i_mx_group.desc_ok_q[1]);
+      ins = enc_mxstart(3'd1, 5'd0);
+      issue(ins, 8'd182, 64'h36200, 64'd0, 64'h0);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 3000)) begin @(negedge clk); guard++; end
+      check("T41 occupied-tag start faults instead of waiting",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd182) &&
+            (last_fault_cause == 4'd2) && (last_fault_tval[31:0] === ins));
+      wait_idle(2000);
+      check("T41 occupied start fault left the active stream intact",
+            (dut.i_backend.mx_group_any) &&
+            dut.i_backend.i_mx_group.allocated_q[1] &&
+            (dut.i_backend.i_mx_group.generation_q[1] == 8'(gen0 + 1)));
+      issue(enc_mxvmmacc(3'd1, 5'd4, 3'd3, 1'b0, 1'b1),
+            8'd183, 64'd0, 64'(MX), vt32);
+      issue(enc_mxwait(3'd1, 5'd0), 8'd184, 64'd0, 64'd0, 64'h0);
+      wait_idle(40000);
+      wait_stream_clean(4000);
+      check("T41 active stream completed after the occupied start fault",
+            (fault_cnt == fc0 + 1) &&
+            !dut.i_backend.mx_group_any &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      // (c) descriptor tag mismatch: failed group faults the wait with cause 2.
+      make_desc_stream(32'h36240, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd1, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd2, 1'b0);
+      fc0 = fault_cnt;
+      issue(enc_mxstart(3'd1, 5'd0), 8'd185, 64'h36240, 64'd0, 64'h0);
+      issue(enc_mxwait(3'd1, 5'd0), 8'd186, 64'd0, 64'd0, 64'h0);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 6000)) begin @(negedge clk); guard++; end
+      check("T41 descriptor tag mismatch faults the wait precisely",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd186) &&
+            (last_fault_cause == 4'd2) && (last_fault_tval[2:0] == 3'd1));
+      wait_idle(4000);
+      wait_stream_clean(4000);
+      // (d) nonzero descriptor flags: refused for forward compatibility, faults the wait.
+      make_desc_stream(32'h36280, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd1, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd1, 1'b0, 8'h01);
+      fc0 = fault_cnt;
+      issue(enc_mxstart(3'd1, 5'd0), 8'd187, 64'h36280, 64'd0, 64'h0);
+      issue(enc_mxwait(3'd1, 5'd0), 8'd188, 64'd0, 64'd0, 64'h0);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 6000)) begin @(negedge clk); guard++; end
+      check("T41 nonzero stream descriptor flags fault the wait precisely",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd188) &&
+            (last_fault_cause == 4'd2) && (last_fault_tval[2:0] == 3'd1));
+      wait_idle(4000);
+      wait_stream_clean(4000);
+      check("T41 refused descriptor streams left no panels or group",
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+    end
+
+    // --------------------------- T42 tag reuse, generation and back-to-back start after wait
+    begin
+      logic [63:0] pack_a, pack_b;
+      int unsigned fc0, cons0, gen0, bad;
+      for (int unsigned bi = 0; bi < 2; bi++) begin
+        for (int unsigned s = 0; s < 4; s++)
+          for (int unsigned g = 0; g < 4; g++) begin
+            for (int unsigned b = 0; b < 8; b++) begin
+              pack_a[b*8 +: 8] = 8'((((g*8 + b) * 2 + bi * 3 + s + 1) % 7) + 1);
+              pack_b[b*8 +: 8] = 8'((((g*8 + b) * 3 + s * 2 + bi + 2) % 7) + 1);
+            end
+            poke64(32'h33000 + bi * 128 + s * 32 + g * 8, pack_a);
+            poke64(32'h33400 + bi * 128 + s * 32 + g * 8, pack_b);
+          end
+      end
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int signed acc;
+          acc = 0;
+          for (int unsigned bi = 0; bi < 2; bi++)
+            for (int unsigned s = 0; s < 4; s++)
+              acc = acc + int'((((m * 2 + bi * 3 + s + 1) % 7) + 1)) *
+                          int'((((c * 3 + s * 2 + bi + 2) % 7) + 1));
+          mx_seq_c[m][c] = acc;
+        end
+      make_desc_stream(32'h362C0, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd2, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd0, 1'b0);
+      make_desc_stream(32'h36300, 64'h33000, 64'h33400, 32'd128, 32'd128,
+                       16'd2, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd0, 1'b1);
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd1, 1'b0),
+            8'd190, 64'd0, 64'(VL32), vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd191, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      fc0 = fault_cnt;
+      cons0 = mxstream_consume_events;
+      gen0 = dut.i_backend.i_mx_group.generation_q[0];
+      // First tag-0 stream on accumulator 1; its wait is followed immediately by the reuse start
+      // so the new start is already queued behind the retiring wait.
+      issue(enc_mxstart(3'd0, 5'd0), 8'd192, 64'h362C0, 64'd0, 64'h0);
+      issue(enc_mxvmmacc(3'd0, 5'd4, 3'd1, 1'b0, 1'b1),
+            8'd193, 64'd0, 64'(MX), vt32);
+      issue(enc_mxvmmacc(3'd0, 5'd4, 3'd1, 1'b0, 1'b0),
+            8'd194, 64'd0, 64'(MX), vt32);
+      issue(enc_mxwait(3'd0, 5'd0), 8'd195, 64'd0, 64'd0, 64'h0);
+      issue(enc_mxstart(3'd0, 5'd0), 8'd196, 64'h36300, 64'd0, 64'h0);
+      issue(enc_mxvmmacc(3'd0, 5'd4, 3'd3, 1'b0, 1'b1),
+            8'd197, 64'd0, 64'(MX), vt32);
+      issue(enc_mxvmmacc(3'd0, 5'd4, 3'd3, 1'b0, 1'b0),
+            8'd198, 64'd0, 64'(MX), vt32);
+      issue(enc_mxwait(3'd0, 5'd0), 8'd199, 64'd0, 64'd0, 64'h0);
+      wait_idle(80000);
+      wait_stream_clean(6000);
+      repeat (3) @(negedge clk);
+      check("T42 back-to-back same-tag stream reuse raised no fault", fault_cnt == fc0);
+      check("T42 both tag-0 streams produced and consumed their blocks",
+            ((mxstream_consume_events - cons0) == 4) &&
+            (!dut.i_backend.mx_group_any) &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      check("T42 generation advanced once per stream allocation",
+            (dut.i_backend.i_mx_group.generation_q[0] == 8'(gen0 + 2)) &&
+            (dut.i_backend.i_mx_stream.first_panel_q == 1'b1));
+      stream_epilogue(3'd3, 32'h3B000);
+      compare_stream_result(32'h3B000);
+      bad = stream_bad_words;
+      check("T42 reused tag consumed the second stream's data, not stale panels", bad == 0);
+    end
+
+    // --------------------------- T43 A-side operand fill read fault is precise
+    begin
+      int unsigned fc0, cons0, prod0, guard;
+      logic [31:0] cinstr;
+      make_desc_stream(32'h36340, 64'h40000, 64'h33000, 32'd128, 32'd128,
+                       16'd2, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd4, 1'b0);
+      fc0 = fault_cnt;
+      cons0 = mxstream_consume_events;
+      prod0 = mxstream_prod_fault_events;
+      cinstr = enc_mxvmmacc(3'd4, 5'd4, 3'd3, 1'b0, 1'b1);
+      issue(enc_mxstart(3'd4, 5'd0), 8'd200, 64'h36340, 64'd0, 64'h0);
+      issue(cinstr, 8'd201, 64'd0, 64'(MX), vt32);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 8000)) begin @(negedge clk); guard++; end
+      check("T43 A-side panel fault traps the stream consumer with cause 7",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd201) &&
+            (last_fault_cause == 4'd7) &&
+            (last_fault_tval[31:0] === cinstr));
+      check("T43 producer recorded an A operand fault at seq 0",
+            ((mxstream_prod_fault_events - prod0) == 1) &&
+            (last_mx_prod_fault_tag == 3'd4) &&
+            (last_mx_prod_fault_seq == 16'd0) &&
+            (last_mx_prod_fault_operand == 1'b0) &&
+            (last_mx_prod_fault_cause == 4'd7) &&
+            (last_mx_prod_fault_addr == 32'h40000));
+      wait_idle(4000);
+      wait_stream_clean(8000);
+      check("T43 A-side fault consumed nothing and cleaned up",
+            (mxstream_consume_events == cons0) &&
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+    end
+
+    // --------------------------- T44 B-side fault at seq 1 after seq 0 consumed
+    begin
+      int unsigned fc0, cons0, prod0, guard;
+      logic [31:0] cinstr0, cinstr1;
+      // B block 0 fits at 0x3FF80..0x3FFFF; B block 1 at 0x40000 is out of memory and errors.
+      make_desc_stream(32'h36380, 64'h33000, 64'h3FF80, 32'd128, 32'd128,
+                       16'd2, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd5, 1'b0);
+      fc0 = fault_cnt;
+      cons0 = mxstream_consume_events;
+      prod0 = mxstream_prod_fault_events;
+      cinstr0 = enc_mxvmmacc(3'd5, 5'd4, 3'd3, 1'b0, 1'b1);
+      cinstr1 = enc_mxvmmacc(3'd5, 5'd4, 3'd3, 1'b0, 1'b0);
+      issue(enc_mxstart(3'd5, 5'd0), 8'd210, 64'h36380, 64'd0, 64'h0);
+      issue(cinstr0, 8'd211, 64'd0, 64'(MX), vt32);
+      issue(cinstr1, 8'd212, 64'd0, 64'(MX), vt32);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 12000)) begin @(negedge clk); guard++; end
+      check("T44 B-side fault at seq 1 traps the second consumer with cause 7",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd212) &&
+            (last_fault_cause == 4'd7) &&
+            (last_fault_tval[31:0] === cinstr1));
+      check("T44 first block retired before the B fault",
+            (mxstream_consume_events - cons0) == 1);
+      check("T44 producer recorded a B operand fault at seq 1",
+            ((mxstream_prod_fault_events - prod0) == 1) &&
+            (last_mx_prod_fault_tag == 3'd5) &&
+            (last_mx_prod_fault_seq == 16'd1) &&
+            (last_mx_prod_fault_operand == 1'b1) &&
+            (last_mx_prod_fault_cause == 4'd7) &&
+            (last_mx_prod_fault_addr == 32'h40000));
+      wait_idle(4000);
+      wait_stream_clean(8000);
+      check("T44 B-side fault cleaned group and panels",
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+    end
+
+    // --------------------------- T45 killed wait does not ACK, and failed wait reports cause 7
+    begin
+      int unsigned fc0, cons0, pf0, guard;
+      // (a) A completed wait held before retirement by result backpressure; a kill must not ACK
+      // or clear its group, and a reissued wait still completes.
+      make_desc_stream(32'h363C0, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd1, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd6, 1'b0);
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd220, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      fc0 = fault_cnt;
+      cons0 = mxstream_consume_events;
+      issue(enc_mxstart(3'd6, 5'd0), 8'd221, 64'h363C0, 64'd0, 64'h0);
+      issue(enc_mxvmmacc(3'd6, 5'd4, 3'd3, 1'b0, 1'b1),
+            8'd222, 64'd0, 64'(MX), vt32);
+      result_ready = 1'b0;
+      issue(enc_mxwait(3'd6, 5'd8), 8'd223, 64'd0, 64'd0, 64'h0);
+      guard = 0;
+      while (!r_valid && (guard < 8000)) begin @(negedge clk); guard++; end
+      check("T45 wait completed at head and held for retirement",
+            r_valid && (fault_cnt == fc0));
+      check("T45 completed-but-unretired wait has not cleared its group",
+            dut.i_backend.i_mx_group.allocated_q[6] &&
+            (mxstream_consume_events - cons0) == 1);
+      tb_flush = 1'b1;
+      @(negedge clk);
+      tb_flush = 1'b0;
+      result_ready = 1'b1;
+      repeat (3) @(negedge clk);
+      check("T45 kill of completed wait does not clear the group",
+            (fault_cnt == fc0) &&
+            dut.i_backend.i_mx_group.allocated_q[6] &&
+            !r_valid);
+      issue(enc_mxwait(3'd6, 5'd0), 8'd224, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      wait_stream_clean(4000);
+      check("T45 reissued wait retired and cleared the group",
+            (fault_cnt == fc0) &&
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      // (b) A producer bus error faults an mxstream.wait with the group's cause 7.
+      make_desc_stream(32'h36400, 64'h40000, 64'h33000, 32'd128, 32'd128,
+                       16'd1, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd5, 1'b0);
+      fc0 = fault_cnt;
+      pf0 = mxstream_prod_fault_events;
+      issue(enc_mxstart(3'd5, 5'd0), 8'd225, 64'h36400, 64'd0, 64'h0);
+      guard = 0;
+      while ((mxstream_prod_fault_events == pf0) && (guard < 8000)) begin
+        @(negedge clk); guard++;
+      end
+      check("T45 failing group stayed active before its wait",
+            (fault_cnt == fc0) && dut.i_backend.mx_group_any &&
+            (mxstream_prod_fault_events == pf0 + 1));
+      issue(enc_mxwait(3'd5, 5'd0), 8'd226, 64'd0, 64'd0, 64'h0);
+      guard = 0;
+      while ((fault_cnt == fc0) && (guard < 6000)) begin @(negedge clk); guard++; end
+      check("T45 wait on a failed group faults with the producer cause 7",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd226) &&
+            (last_fault_cause == 4'd7) && (last_fault_tval[2:0] == 3'd5));
+      wait_idle(4000);
+      wait_stream_clean(6000);
+      check("T45 failed wait cleaned up the group and panels",
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+    end
+
+    // --------------------------- T46 RVV vector work concurrent with the matrix stream
+    begin
+      logic [63:0] got;
+      int unsigned fc0, dual0, dual_delta, prod0, cons0, elem0, elem_delta, badv, bad;
+      for (int unsigned m = 0; m < MX; m++)
+        for (int unsigned c = 0; c < MX; c++) begin
+          int signed acc;
+          acc = 0;
+          for (int unsigned bi = 0; bi < 8; bi++)
+            for (int unsigned s = 0; s < 4; s++)
+              acc = acc + seq_a(bi, m, s) * seq_b(bi, s, c);
+          mx_seq_c[m][c] = acc;
+        end
+      make_desc_stream(32'h36440, 64'h34000, 64'h34800, 32'd128, 32'd128,
+                       16'd8, 8'd4, 8'd0, 3'(sxrv_mx_pkg::MXF_INT8), 3'd7, 1'b0);
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+            8'd230, 64'd0, 64'(VL32), vt32);
+      wait_idle(80000);
+      repeat (3) @(negedge clk);
+      fc0 = fault_cnt;
+      dual0 = perf_dual;
+      elem0 = perf_elem;
+      prod0 = mxstream_prod_events;
+      cons0 = mxstream_consume_events;
+      issue(enc_mxstart(3'd7, 5'd0), 8'd231, 64'h36440, 64'd0, 64'h0);
+      issue(enc_vld32(5'd20, 5'd0), 8'd232, 64'h18000, 64'(VL32), vt32);
+      for (int unsigned bi = 0; bi < 8; bi++) begin
+        issue(enc_mxvmmacc(3'd7, 5'd4, 3'd3, 1'b0, (bi == 0)),
+              8'(233 + bi), 64'd0, 64'(MX), vt32);
+        // A dependent RVV add chain runs alongside the stream: v26 = v20 (5) doubled and then
+        // incremented by v20 once per block, so the final vector word is 5 * (8 + 1) = 45.
+        if (bi == 0)
+          issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd26, 5'd20, 5'd20),
+                8'(241 + bi), 64'd0, 64'(VL32), vt32);
+        else
+          issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd26, 5'd26, 5'd20),
+                8'(241 + bi), 64'd0, 64'(VL32), vt32);
+      end
+      issue(enc_vst32(5'd26, 5'd0), 8'd249, 64'h3C000, 64'(VL32), vt32);
+      issue(enc_mxwait(3'd7, 5'd0), 8'd250, 64'd0, 64'd0, 64'h0);
+      wait_idle(120000);
+      wait_stream_clean(6000);
+      repeat (3) @(negedge clk);
+      dual_delta = perf_dual - dual0;
+      elem_delta = perf_elem - elem0;
+      check("T46 RVV and matrix stream raised no fault", fault_cnt == fc0);
+      check("T46 stream produced and consumed eight blocks alongside RVV",
+            ((mxstream_prod_events - prod0) == 8) &&
+            ((mxstream_consume_events - cons0) == 8));
+      check("T46 concurrent RVV operations executed while the stream ran",
+            elem_delta > 0);
+      check("T46 group and panels cleaned after concurrent run",
+            !dut.i_backend.mx_group_any &&
+            !dut.i_backend.i_mx_group.cleanup_q &&
+            (dut.i_backend.mx_feed_panel_state === '0));
+      badv = 0;
+      for (int unsigned j = 0; j < 512; j++) begin
+        pk32(32'h3C000 + j * 4, got);
+        if (got[31:0] !== 32'd45) badv++;
+      end
+      check("T46 concurrent RVV vadd result is correct", badv == 0);
+      stream_epilogue(3'd3, 32'h3D000);
+      compare_stream_result(32'h3D000);
+      bad = stream_bad_words;
+      check("T46 matrix stream result matches reference", bad == 0);
+      $display("  T46 RVV+stream: elem_delta=%0d, dual_dispatches=%0d, vector_bad=%0d, stream_bad=%0d",
+               elem_delta, dual_delta, badv, bad);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

@@ -155,7 +155,18 @@ module sxrv_dma_axi #(
     output logic [31:0]             perf_ops_o,
     // Address-channel handshakes: what the port cost, which is the number the packing is measured
     // by. A copy of N beats should cost ceil(N / MAXB) of these, not N.
-    output logic [31:0]             perf_tx_o
+    output logic [31:0]             perf_tx_o,
+    // ---------------------------------------------------------------- matrix-stream auxiliary port
+    // Direct descriptor fetch and descriptor execution for the stream frontend. These never set
+    // the software DMA tag bitmap; their completions are the dedicated pulses below.
+    input  logic                    aux_valid_i,
+    input  logic                    aux_exec_i,
+    input  logic [ADDR_W-1:0]       aux_addr_i,
+    input  logic [255:0]            aux_desc_i,
+    output logic                    aux_ready_o,
+    output logic                    aux_done_o,
+    output logic                    aux_fault_o,
+    output logic [255:0]            aux_desc_o
 );
 
   import sxrv_pkg::*;
@@ -184,6 +195,7 @@ module sxrv_dma_axi #(
   logic                    d_mem_idle, d_mem_err;
   logic                    d_wr_last, d_fault_pulse;
   logic                    d_panel_dst;
+  logic                    d_start_ready;
 
   sxrv_dma #(
       .BYTES  (BYTES),
@@ -202,8 +214,8 @@ module sxrv_dma_axi #(
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
       .flush_i        (flush_i),
-      .start_valid_i  (start_valid_i),
-      .start_ready_o  (start_ready_o),
+      .start_valid_i  (start_valid_i && !aux_valid_i),
+      .start_ready_o  (d_start_ready),
       .desc_addr_i    (desc_addr_i),
       .busy_o         (busy_o),
       .rd_valid_o     (d_rd_valid),
@@ -226,8 +238,20 @@ module sxrv_dma_axi #(
       .perf_ops_o     (perf_ops_o),
       .wr_last_o      (d_wr_last),
       .fault_pulse_o  (d_fault_pulse),
-      .dst_panel_o    (d_panel_dst)
+      .dst_panel_o    (d_panel_dst),
+      .aux_valid_i    (aux_valid_i),
+      .aux_exec_i     (aux_exec_i),
+      .aux_addr_i     (aux_addr_i),
+      .aux_desc_i     (aux_desc_i),
+      .aux_ready_o    (aux_ready_o),
+      .aux_done_o     (aux_done_o),
+      .aux_fault_o    (aux_fault_o),
+      .aux_desc_o     (aux_desc_o)
   );
+
+  // The auxiliary stream frontend has priority on the descriptor/execution launch port; a normal
+  // dma.2d launch is held until the engine is free again (the engine itself is serial anyway).
+  assign start_ready_o = d_start_ready && !aux_valid_i;
 
   // ------------------------------------------------------------------ read side: the queue
   // Requests are addresses, not data, so the queue is a queue of addresses and the data path through

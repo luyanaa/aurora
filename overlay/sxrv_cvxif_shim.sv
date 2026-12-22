@@ -192,6 +192,15 @@ module sxrv_cvxif_shim #(
     end
   end
 
+  // This first matrix-stream version is exercised by the standalone SX-RV core bench. The CVA6
+  // shim has no path to the backend's stream group manager yet, so it presents all-zero status:
+  // ordinary instructions behave exactly as before and a stream instruction that reaches this
+  // shim resolves its vmmacc stream state as an invalid group rather than reading an X.
+  sxrv_pkg::mxstream_status_t mxstream_status_zero [sxrv_pkg::DMA_TAGS];
+  for (genvar z = 0; z < sxrv_pkg::DMA_TAGS; z++) begin : gen_mxzero
+    assign mxstream_status_zero[z] = '0;
+  end
+
   // ---------------------------------------------------------------------------
   // Sequencer
   // ---------------------------------------------------------------------------
@@ -239,7 +248,12 @@ module sxrv_cvxif_shim #(
       // trap that happens or not depending on the day.
       .dma_fault_i       ('0),
       .dma_kind_i        ('0),
+      .mxstream_status_i (mxstream_status_zero),
       .dma_ack_o         (),
+      .mxwait_ack_o      (),
+      .ret_stream_valid_o(),
+      .ret_stream_abort_o(),
+      .ret_stream_tag_o  (),
       .st_commit_valid_o (st_commit_valid_o),
       .st_commit_idx_o   (st_commit_idx_o),
       .st_commit_xid_o   (st_commit_xid_o),

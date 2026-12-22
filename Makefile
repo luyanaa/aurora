@@ -67,6 +67,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv \
         rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv \
         rtl/sxrv/sxrv_mx_bridge.sv rtl/sxrv/sxrv_mx_feed.sv rtl/sxrv/sxrv_mxu.sv \
+        rtl/sxrv/sxrv_mx_group.sv rtl/sxrv/sxrv_mx_stream.sv \
         rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
         rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_axi.sv \
         rtl/sxrv/sxrv_backend.sv rtl/sxrv/sxrv_core.sv
@@ -144,6 +145,10 @@ lint:
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_bridge.sv || exit 1
 	@echo "lint sxrv_mx_feed"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_feed \
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_feed.sv || exit 1
+	@echo "lint sxrv_mx_group"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_group \
+	  $(PKG) rtl/sxrv/sxrv_mx_group.sv || exit 1
+	@echo "lint sxrv_mx_stream"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_stream \
+	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_stream.sv || exit 1
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
 	@echo "lint sxrv_dma_pack"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_pack $(PACK) || exit 1
@@ -331,10 +336,10 @@ mx-elab:
 	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_feed -GN=32 -GBYTES=64 \
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_feed.sv
 
-# The full 32 x 32 core-level acceptance runs (reports/16 T28-T32): eight lanes, VLEN = 16 384,
+# The full 32 x 32 core-level acceptance runs (reports/16 T28-T46): eight lanes, VLEN = 16 384,
 # the 1 024-FEDP matrix block, expanded and packed DMA panels, GEMM, two RVV half-tile epilogues
 # and stores, sixteen-block A/B double-buffer ping-pong clean and under random AXI backpressure,
-# and the combined packed double-buffer K=4/K=8 comparison, all checked. Outside `check` for the same reason
+# the combined packed double-buffer K=4/K=8 comparison, and the matrix-stream T33-T46 suite, all checked. Outside `check` for the same reason
 # `mx-elab` is: hundreds of MB of generated C++ and minutes of compile time, while the routine
 # benches exercise the reduced 8 x 8 geometry.
 sim-core32:

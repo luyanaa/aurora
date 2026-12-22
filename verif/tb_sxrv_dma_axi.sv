@@ -178,7 +178,15 @@ module tb_sxrv_dma_axi;
       .dst_panel_idle_i (dst_panel_idle),
       .perf_bytes_o  (perf_bytes),
       .perf_ops_o    (perf_ops),
-      .perf_tx_o     (perf_tx)
+      .perf_tx_o     (perf_tx),
+      .aux_valid_i   (1'b0),
+      .aux_exec_i    (1'b0),
+      .aux_addr_i    ('0),
+      .aux_desc_i    ('0),
+      .aux_ready_o   (),
+      .aux_done_o    (),
+      .aux_fault_o   (),
+      .aux_desc_o    ()
   );
 
   // The real panel feed from the core, with both operand stores always ready and no consumer side.
@@ -202,6 +210,9 @@ module tb_sxrv_dma_axi;
       .dst_err_i            (dst_panel_err),
       .dst_fault_i          (dst_panel_fault),
       .dst_idle_o           (dst_panel_idle),
+      .fill_meta_i          ('0),
+      .clear_ready_i        (1'b0),
+      .panel_meta_o         (),
       .a_wr_en_o            (fa_en),
       .a_wr_start_o         (fa_start),
       .a_wr_commit_o        (fa_commit),

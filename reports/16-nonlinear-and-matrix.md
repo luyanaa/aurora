@@ -493,11 +493,13 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 | `rtl/sxrv/sxrv_mx_pe.sv` | 209 | one FEDP: `C + Σ a·b` over a word, `KW` words deep, **one rounding** |
 | `rtl/sxrv/sxrv_mx_acc.sv` | 115 | one accumulator tile: `bank = r ^ c`, `index = r`, any row or column in one cycle |
 | `rtl/sxrv/sxrv_mx_acc_pool.sv` | 79 | the eight-tile accumulator pool behind one coordinate port |
-| `rtl/sxrv/sxrv_mx_operand.sv` | 242 | the ping-pong operand panel store: epoch, commit, release and kill |
+| `rtl/sxrv/sxrv_mx_operand.sv` | 251 | the ping-pong operand panel store: epoch, commit, release and kill |
 | `rtl/sxrv/sxrv_mx_tilemap.sv` | 542 | eight accumulators, two slots, one pending version: allocation, publication, rollback, eviction, bridge pin/flush |
 | `rtl/sxrv/sxrv_mx_block.sv` | 752 | the block: PE array, active shadow, load / k-step / gate / store / copy sequencer, tails, counters, bridge row write |
 | `rtl/sxrv/sxrv_mx_bridge.sv` | 588 | VMRB half-tile gearbox: fill/drain windows, accepted-mask backpressure, COW row updates, zero, flush, kill, performance counters |
-| `rtl/sxrv/sxrv_mx_feed.sv` | 445 | DMA destination adapter and panel-state frontend: row assembly, packed-INT8 expansion, FREE/FILLING/READY/ACTIVE/RELEASE, cancel, abort and ping-pong |
+| `rtl/sxrv/sxrv_mx_feed.sv` | 482 | DMA destination adapter and panel-state frontend: row assembly, packed-INT8 expansion, FREE/FILLING/READY/ACTIVE/RELEASE, per-buffer identity metadata, cancel, abort and ping-pong |
+| `rtl/sxrv/sxrv_mx_group.sv` | 303 | matrix-stream group table: 3-bit group tags, generations, producer/consumer sequence, identity/K/READY pair checks, precise consumer faults, wait completion and cleanup level (§16.21.4) |
+| `rtl/sxrv/sxrv_mx_stream.sv` | 399 | matrix-stream producer: 32-byte stream descriptor parse/validate, auxiliary DMA descriptor fetch/execute, alternating A/B packed panel fills, provenance metadata and producer fault record (§16.21.4) |
 | `rtl/sxrv/sxrv_mxu.sv` | 1238 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, separate A/B panel stores, strict panel semantics, explicit panel select, claim/release/cancel, bridge observation |
 | `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
 | `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
@@ -517,9 +519,10 @@ the full 32 × 32 core-level T28–T32 runs under `make sim-core32`: eight lanes
 VLEN = 16 384, `MX_N = 32`, the real 1 024-FEDP block, and the complete programs for expanded
 DMA → GEMM → epilogue (T28), packed INT8 differential (T29), sixteen-block A/B double-buffer
 ping-pong clean and under random AXI backpressure (T30), packed double-buffer ping-pong (T31),
-and the packed K = 8 comparison (T32). It stays outside `make check` for the same compile-size
+the packed K = 8 comparison (T32), and the matrix-stream acceptance and error/replay suite
+(T33–T46, §16.21.4). It stays outside `make check` for the same compile-size
 reason: its Verilator build is ~394 MB of generated C++ and about 3.3 minutes (~50 s simulation).
-`make drivers` sees 38 modules, one driver per signal.
+`make drivers` sees 40 modules, one driver per signal.
 
 What the benches actually establish, in the terms §16.2.7 asked for:
 
@@ -2129,9 +2132,9 @@ All three implementation steps from the plan have landed:
    `tb_sxrv_sequencer` T21 and `tb_sxrv_core` T11b–T11d exercise the grant, wrong-path redirect,
    older-fault flush and committed-copy cases.
 
-`make lint`, `make drivers` (38 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
+`make lint`, `make drivers` (40 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
 the 32 x 32 shapes, now including `sxrv_mx_feed` at N = 32), `make sim-core32` (the full 32 x 32
-core acceptance run, 67 checks, 0 errors), `make overlay` (all five patches apply),
+core acceptance run, 148 checks, 0 errors), `make overlay` (all five patches apply),
 `make sim-shim` (64 checks, 0 errors), and `make soc-elab` (the patched CVA6 core, shim, backend
 and `tb_sxrv_soc`) pass; `make sim-fpu` also passes with the shared memory linked into its core
 build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches with **19 821 checks, 0 errors**
@@ -2140,7 +2143,7 @@ build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches w
 the last three and the tile-map addition are described in §16.20.2–§16.21.1). `make check` exits 0
 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 200 checks, 0 errors after the
 T8/T21 fixes and the T22–T25 DMA/VIQ/kill-priority tests, `tb_sxrv_core` is **171** checks, 0
-errors after T11–T27, `tb_sxrv_core32` is 67 checks, 0 errors over T28–T32, `tb_sxrv_groupscore` is 56 checks,
+errors after T11–T27, `tb_sxrv_core32` is 148 checks, 0 errors over T28–T46, `tb_sxrv_groupscore` is 56 checks,
 0 errors, and the wrapper now propagates any bench failure into the make exit status.
 
 ## 16.20 The Vector–Matrix Register Bridge (VMRB)
@@ -2530,6 +2533,119 @@ half-tile, 1 024 B register; 2 176 B for T15's two fills and one drain) must not
 to the 32 × 32 target; T28–T32 now measure the 32 × 32 geometry directly (2 048 B half-tile, two
 2 KiB `vmread` fills = 4 096 B, 16 × 1 024 B expanded vs 16 × 256 B packed panel traffic, bridge
 busy 80 cycles for the T28 two-half epilogue).
+
+### 16.21.4 Matrix stream: one descriptor, hardware A/B production, and a group wait
+
+**What it is.** The first matrix-stream architecture lets software describe a complete
+stream of A/B panel blocks once and consume it with `vmmacc.s` instructions that name a
+3-bit group tag. The producer hardware, not the program, walks the blocks and alternates
+the two physical panel pairs; software issues one `vmmacc.s` per logical block and a single
+`mxstream.wait` at the end, with no per-block `dma.2d`, `dma.wait` or `fence`.
+
+The instruction encodings reuse the existing custom-1 space with bit 31 set:
+
+* `mxstream.start` is custom-1 `dma.2d` with bit 31 = 1, group tag in bits `[30:28]` and
+  the descriptor pointer in `rs1`. Its 32-byte memory descriptor reinterprets the DMA
+  layout: `a_base[63:0]`, `b_base[127:64]`, `a_stride[159:128]`, `b_stride[191:160]`,
+  `blocks[207:192]`, `k_steps[26]`, `k_last[27]`, `format[226:224]`, `flags[29]`,
+  matching tag `[30]` and `first_panel[31] bit 0`. The first version requires packed INT8,
+  64-byte-aligned bases/strides, `flags = 0`, `k_steps/k_last` in 1..8, matching
+  descriptor/start tags, non-overflowing addresses and one active stream.
+* `mxstream.wait` is custom-1 `dma.wait` with bit 31 = 1 and the group tag in bits
+  `[30:28]`. It is completed at the VIQ head without dispatch, and its group slot is
+  acknowledged only on retirement, through a separate `mxwait_ack` signal rather than the
+  ordinary DMA completion bitmap.
+* `vmmacc.s` is custom-1 `vmmacc` with bit 31 = 1 and the group tag in bits `[30:28]`. The
+  VIQ holds the candidate, never the MXU, until the group's expected logical block pair is
+  READY; on dispatch it overwrites instruction bit 20 with the panel id selected for that
+  consume sequence, so the MXU's existing explicit-panel path is unchanged.
+
+**Producer and group manager.** `sxrv_mx_stream` fetches the descriptor through a new
+auxiliary port on `sxrv_dma`/`sxrv_dma_axi` (descriptor-only fetch and synthetic-descriptor
+execute, neither touching the software DMA tag bitmap), validates it, and generates one
+packed A descriptor followed by one packed B descriptor for each block. It waits until the
+target physical panel pair is FREE before starting a block, so the producer paces itself
+against consumer retirement without software waits. Each fill's tag, generation,
+block sequence and K travel through `sxrv_mx_feed` metadata latched per physical buffer.
+`first_panel ^ block_seq[0]` picks the physical pair.
+
+`sxrv_mx_group` owns the 8-entry group table. Allocation increments a per-tag 8-bit
+generation, blocking ABA after a 3-bit tag is recycled. Pair readiness compares both A and
+B panel READY states and their metadata tag/generation/block sequence/K against the
+descriptor's expected block and K (`k_steps`, or `k_last` on the final block). A READY
+buffer whose identity or K does not match is a precise consumer fault (cause 2), not an
+indefinite hold; an exhausted sequence (`consume_seq >= blocks`) faults precisely too.
+Producer A/B bus errors record `fault_seq`, `fault_operand`, `fault_cause = 7` and the
+source address, and fault the consumer or wait at the exact failing block. `consume_seq`
+advances only on a successful stream-consumer **retirement** — not dispatch, MXU done or
+kill — so `store = 0` still consumes and releases, a killed speculative consumer returns
+the panel pair to READY for replay, and panel ownership survives until retirement. A wait
+with `consume_seq < blocks` faults immediately (INCOMPLETE_GROUP, cause 2) instead of
+deadlocking; a wait on a failed group reports the producer's cause; a wait that completes
+at the head but is killed before retirement does not clear the group. An occupied-tag or
+active-stream start faults immediately rather than waiting.
+
+Abort/wait cleanup is a level (`cleanup_q`) that stays asserted until the producer has no
+fill in flight and all four panels are FREE; it clears READY state and metadata in both the
+feed and `sxrv_mx_operand` (a new `clear_ready_i` path) so an in-flight fill cannot publish a
+stale READY panel after its group slot has gone. The group's active view masks the slot
+being cleared on the retirement edge, letting the producer return to IDLE in time for a
+back-to-back start on the next cycle. The CVA6 overlay shim ties the group status zero until
+the SoC has a path to the backend group manager; the standalone core exercises the full
+feature.
+
+**T33–T46 acceptance (`verif/tb_sxrv_core32.sv`, 81 new checks; 148 total).**
+
+* **T33 basic stream (16 blocks, K = 4).** One packed descriptor, one `mxstream.start`, 16
+  `vmmacc.s` store=0 resident passes with no per-block waits/fences, one `mxstream.wait`.
+  All 1 024 result words match `Σ_{i=0..15} A_i B_i` plus the RVV +5 epilogue; FEDP = 64,
+  DMA bytes = 4 096, reloads = 0, feed stalls = 0, overlap 90 cycles, panels free and
+  generation advanced. Measured **586 wall cycles, 35 steady cycles/block** (T31 explicit
+  double-buffer was 815/49), **64 block-active cycles**, DMA busy 487, MXU busy 144,
+  overlap 62%.
+* **T34 first_panel/k_last.** `first_panel = 1` and a final block with `k_last = 2` (three
+  K = 4 blocks plus one K = 2 block): 14 FEDP cycles, 896 DMA bytes, parsed fields and all
+  1 024 result words checked.
+* **T35 K = 8 stream and fixed-overhead fit.** The same 16-block loop at K = 8: **846 wall
+  cycles, 51 steady cycles/block, fixed estimate 19 cycles/block** versus 33 in T31/T32
+  (the stream removes the per-block descriptor fetch/wait/fence control), 128 FEDP, 8 192
+  packed bytes, 150 overlap cycles, all 1 024 words exact.
+* **T36 random AXI backpressure.** Eight blocks under pseudo-random backpressure on all
+  five AXI channels of both ports: 18 stalled channel cycles, 2 650 wall cycles, all result
+  words exact, no fault or deadlock.
+* **T37 early/incomplete wait.** A wait issued before any consumer reaches the head and
+  faults INCOMPLETE_GROUP (cause 2, group tag in `tval`); cleanup frees the group and any
+  in-flight fill without deadlock.
+* **T38 consumer kill and replay.** A `vmmacc.s` killed after claiming panel 0 returns the
+  pair to READY, leaves `consume_seq` unchanged and the group allocated; replay plus the
+  remaining block completes with the preserved data.
+* **T39 K/format mismatch.** A consumer with the wrong k, and one with the wrong format,
+  each fault precisely with cause 2 and the instruction word in `tval` before dispatch, with
+  no consume and full cleanup.
+* **T40 overconsume.** A third `vmmacc.s` on a two-block stream faults precisely (cause 2)
+  after exactly two consumes; the group and panels are cleaned.
+* **T41 start conflicts and descriptor validation.** Unaligned descriptor pointer,
+  occupied-tag start (faults without waiting and leaves the active stream intact and able
+  to finish), descriptor tag mismatch and nonzero flags all fault precisely and leave no
+  stale group or panels.
+* **T42 tag reuse and back-to-back start.** Two streams reuse one 3-bit tag with the second
+  start queued directly behind the first wait: generation advances twice, no spurious busy
+  fault, and the second stream's distinct data — not stale panels — matches the reference.
+* **T43/T44 A/B producer bus faults.** Out-of-memory source reads fault at cause 7 with the
+  precise `fault_seq`/`fault_operand`/address (A at seq 0; B at seq 1 after seq 0 retired),
+  trap the expected consumer, and clean up.
+* **T45 wait ACK/kill and failed-wait cause.** A completed wait held before retirement is
+  killed without clearing the group; a reissued wait succeeds. A wait on a failed group
+  reports the producer's cause 7 with the tag in `tval`.
+* **T46 RVV concurrency.** Interleaved RVV load/add/store operations and the stream run
+  together without fault (2 048 vector elements moved); the 512-word RVV result and all
+  1 024 stream result words match. (Dual-dispatch count is reported but not required; the
+  scheduling can dispatch the vector chain while the stream candidate is held.)
+
+T33/T35 therefore lower the fixed per-block control cost from ~33 to ~19 cycles/block while
+keeping the 4-cycle K-step and 16 B/cycle marginal packed rate; the remaining fixed cost is
+now the per-block synthetic-descriptor handoff through the DMA engine rather than software
+synchronisation, which is the next DMA-front-end refactor target.
 
 ## 16.22 Sources
 

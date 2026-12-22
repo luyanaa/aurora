@@ -215,6 +215,7 @@ module sxrv_core #(
   // The DMA's completion bitmap and its retirement: the unit sets a bit, the queue's `dma.wait`
   // consumes it. Both are levels, so an instruction that waits long after the copy still sees it.
   logic [sxrv_pkg::DMA_TAGS-1:0]            dma_done, dma_fault, dma_kind, dma_ack;
+  logic [sxrv_pkg::DMA_TAGS-1:0]            mxwait_ack;
   assign dma_done_o  = dma_done;
   assign dma_fault_o = dma_fault;
   logic                                     st_commit_valid;
@@ -225,6 +226,11 @@ module sxrv_core #(
   logic                                     ret_commit_valid;
   logic [sxrv_pkg::IDX_W-1:0]               ret_commit_idx;
   logic [sxrv_pkg::XID_W-1:0]               ret_commit_xid;
+  // Matrix-stream group status into the VIQ and the retirement observation back to the group
+  // manager. Both are internal to the core composition; the CVA6 shim ties the status zero.
+  sxrv_pkg::mxstream_status_t               mxstream_status [sxrv_pkg::DMA_TAGS];
+  logic                                     ret_stream_valid, ret_stream_abort;
+  logic [2:0]                               ret_stream_tag;
 
   // ---------------------------------------------------------------------------
   // Blocking assignments into the unit ports are driven per port below; the array form
@@ -283,7 +289,12 @@ module sxrv_core #(
       .dma_done_i     (dma_done),
       .dma_fault_i    (dma_fault),
       .dma_kind_i     (dma_kind),
+      .mxstream_status_i(mxstream_status),
       .dma_ack_o      (dma_ack),
+      .mxwait_ack_o   (mxwait_ack),
+      .ret_stream_valid_o(ret_stream_valid),
+      .ret_stream_abort_o(ret_stream_abort),
+      .ret_stream_tag_o  (ret_stream_tag),
       .busy_o         (busy_o),
       .fflags_o       (fflags_o),
       .fflags_clear_i (fflags_clear_i),
@@ -332,6 +343,11 @@ module sxrv_core #(
       .ret_commit_valid_i(ret_commit_valid),
       .ret_commit_idx_i  (ret_commit_idx),
       .ret_commit_xid_i  (ret_commit_xid),
+      .mxstream_status_o(mxstream_status),
+      .mxwait_ack_i      (mxwait_ack),
+      .ret_stream_valid_i(ret_stream_valid),
+      .ret_stream_abort_i(ret_stream_abort),
+      .ret_stream_tag_i  (ret_stream_tag),
       .axi_arid_o        (axi_arid_o),
       .axi_araddr_o      (axi_araddr_o),
       .axi_arlen_o       (axi_arlen_o),

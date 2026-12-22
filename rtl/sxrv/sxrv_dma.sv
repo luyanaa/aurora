@@ -198,7 +198,20 @@ module sxrv_dma #(
     // The destination domain of the current accepted transfer, latched with the descriptor and
     // cleared on a new launch. A bus port uses it to scope its panel error/idle sideband to the
     // panel destination, so an ordinary memory copy's AXI error can never reach the panel feed.
-    output logic                    dst_panel_o
+    output logic                    dst_panel_o,
+    // ---------------------------------------------------------------- matrix-stream auxiliary port
+    // A stream frontend needs two operations that software DMA does not: fetch a 32-byte
+    // descriptor without executing it, and execute a descriptor already held in a register.
+    // Their completions are reported on aux_done_o / aux_fault_o and never touch the software
+    // dma tag bitmap, which belongs to ordinary dma.2d descriptors.
+    input  logic                    aux_valid_i,
+    input  logic                    aux_exec_i,     // 1 = execute aux_desc_i, 0 = fetch aux_addr_i
+    input  logic [ADDR_W-1:0]       aux_addr_i,
+    input  logic [255:0]            aux_desc_i,
+    output logic                    aux_ready_o,
+    output logic                    aux_done_o,
+    output logic                    aux_fault_o,
+    output logic [255:0]            aux_desc_o
 );
 
   import sxrv_pkg::*;
@@ -531,6 +544,8 @@ module sxrv_dma #(
   // so the copy runs to the end and the error is what the completion reports.
   logic                          err_q, err_now, killed_q;
   logic                          dst_panel_q;
+  logic                          aux_fetch_q, aux_exec_q;
+  assign aux_ready_o = (state_q == S_IDLE);
 
   assign err_now = err_q | mem_err_i;
 
@@ -579,11 +594,11 @@ module sxrv_dma #(
       dma_kind_o  <= '0;
     end else begin
       for (int unsigned t = 0; t < NTAGS; t++) begin
-        if (done_pulse && (done_tag == 3'(t)))
+        if (done_pulse && !aux_fetch_q && !aux_exec_q && (done_tag == 3'(t)))
           dma_done_o[t] <= 1'b1;
         else if (dma_ack_i[t])
           dma_done_o[t] <= 1'b0;
-        if (fault_pulse && (done_tag == 3'(t))) begin
+        if (fault_pulse && !aux_fetch_q && !aux_exec_q && (done_tag == 3'(t))) begin
           dma_fault_o[t] <= 1'b1;
           // The drain is the only place a *bus* error becomes a fault: it is where the responses
           // land. A fault raised during the descriptor fetch, or on a descriptor that could not be
@@ -629,7 +644,14 @@ module sxrv_dma #(
       killed_q    <= 1'b0;
       pack_q      <= 1'b0;
       dst_panel_q <= 1'b0;
+      aux_fetch_q <= 1'b0;
+      aux_exec_q  <= 1'b0;
+      aux_done_o  <= 1'b0;
+      aux_fault_o <= 1'b0;
+      aux_desc_o  <= '0;
     end else begin
+      aux_done_o  <= 1'b0;
+      aux_fault_o <= 1'b0;
       // A kill during the fetch does not abandon it: the beats are already on the channel, and a
       // fetch dropped mid-flight would leave one for the next descriptor to swallow. It is
       // remembered instead, and the transfer is dropped where dropping is free - with the
@@ -638,12 +660,58 @@ module sxrv_dma #(
       if (mem_err_i) err_q <= 1'b1;
         case (state_q)
           S_IDLE: begin
-            if (start_valid_i && start_ready_o) begin
+            if (aux_valid_i && aux_ready_o) begin
+              aux_fetch_q <= 1'b0;
+              aux_exec_q  <= 1'b0;
+              err_q       <= 1'b0;
+              killed_q    <= 1'b0;
+              if (aux_exec_i) begin
+                if (desc_ok_f(aux_desc_i)) begin
+                  src_q       <= ADDR_W'(aux_desc_i[63:0]);
+                  dst_q       <= ADDR_W'(aux_desc_i[127:64]);
+                  sstr_q      <= aux_desc_i[159:128];
+                  dstr_q      <= aux_desc_i[191:160];
+                  rows_q      <= aux_desc_i[207:192];
+                  tag_q       <= aux_desc_i[242:240];
+                  pack_q      <= aux_desc_i[232];
+                  beats_row_q <= beats_f(row_bytes_f(aux_desc_i));
+                  rem_q       <= rem_f(row_bytes_f(aux_desc_i));
+                  row_q       <= '0;
+                  rbeat_q     <= '0;
+                  wrow_q      <= '0;
+                  wbeat_q     <= '0;
+                  fifo_cnt_q  <= '0;
+                  inflight_q  <= '0;
+                  rd_ptr_q    <= '0;
+                  wr_ptr_q    <= '0;
+                  desc_q      <= '0;
+                  dst_panel_q <= panel_dst_f(aux_desc_i);
+                  aux_exec_q  <= 1'b1;
+                  state_q     <= S_BODY;
+                end else begin
+                  dst_panel_q <= 1'b0;
+                  aux_fault_o <= 1'b1;
+                  state_q     <= S_IDLE;
+                end
+              end else begin
+                daddr_q     <= aux_addr_i;
+                dbeat_q     <= 2'd0;
+                dawait_q    <= 1'b0;
+                desc_q      <= '0;
+                dst_panel_q <= 1'b0;
+                aux_fetch_q <= 1'b1;
+                state_q     <= S_DESC;
+              end
+            end else if (start_valid_i && start_ready_o) begin
               daddr_q     <= desc_addr_i;
               dbeat_q     <= 2'd0;
               dawait_q    <= 1'b0;
               desc_q      <= '0;
               dst_panel_q <= 1'b0;
+              aux_fetch_q <= 1'b0;
+              aux_exec_q  <= 1'b0;
+              err_q       <= 1'b0;
+              killed_q    <= 1'b0;
               state_q     <= S_DESC;
             end
           end
@@ -655,40 +723,56 @@ module sxrv_dma #(
               desc_q <= desc_next;
               daddr_q <= daddr_q + ADDR_W'(DBYTES);
               if (dbeat_q == 2'(NDB - 1)) begin
-                // The last beat completes the descriptor, so the whole transfer can be latched
-                // and validated here rather than in a state of its own.
-                src_q       <= ADDR_W'(desc_next[63:0]);
-                dst_q       <= ADDR_W'(desc_next[127:64]);
-                sstr_q      <= desc_next[159:128];
-                dstr_q      <= desc_next[191:160];
-                rows_q      <= desc_next[207:192];
-                tag_q       <= desc_next[242:240];
-                pack_q      <= desc_next[232];
-                beats_row_q <= beats_f(row_bytes_f(desc_next));
-                rem_q       <= rem_f(row_bytes_f(desc_next));
-                row_q       <= '0;
-                rbeat_q     <= '0;
-                wrow_q      <= '0;
-                wbeat_q     <= '0;
-                fifo_cnt_q  <= '0;
-                inflight_q  <= '0;
-                rd_ptr_q    <= '0;
-                wr_ptr_q    <= '0;
-                desc_q      <= '0;
-                // A killed fetch stops here: the descriptor is in hand and nothing has been
-                // written, which is the last cycle in which dropping the transfer is free.
-                state_q     <= (killed_q || err_now || !desc_ok_f(desc_next)) ? S_IDLE : S_BODY;
-                // Latch the destination domain only for an accepted transfer. A rejected or
-                // errored descriptor must not expose a panel-side address to the port's error
-                // sideband.
-                dst_panel_q <= (!killed_q && !err_now && desc_ok_f(desc_next)) ?
-                               panel_dst_f(desc_next) : 1'b0;
-                // The two sticky flags belong to *this* descriptor, so they are dropped with it
-                // when it is dropped - otherwise a descriptor that was rejected for one would
-                // reject the next one for the same reason it no longer has.
-                if (killed_q || err_now || !desc_ok_f(desc_next)) begin
-                  killed_q <= 1'b0;
-                  err_q    <= 1'b0;
+                if (aux_fetch_q) begin
+                  // Descriptor-only fetch: return the raw 32 bytes to the stream frontend and
+                  // drop the transfer without entering the body or touching the tag bitmap.
+                  if (err_now || killed_q)
+                    aux_fault_o <= 1'b1;
+                  else begin
+                    aux_done_o <= 1'b1;
+                    aux_desc_o <= desc_next;
+                  end
+                  aux_fetch_q <= 1'b0;
+                  dst_panel_q <= 1'b0;
+                  killed_q    <= 1'b0;
+                  err_q       <= 1'b0;
+                  state_q     <= S_IDLE;
+                end else begin
+                  // The last beat completes the descriptor, so the whole transfer can be latched
+                  // and validated here rather than in a state of its own.
+                  src_q       <= ADDR_W'(desc_next[63:0]);
+                  dst_q       <= ADDR_W'(desc_next[127:64]);
+                  sstr_q      <= desc_next[159:128];
+                  dstr_q      <= desc_next[191:160];
+                  rows_q      <= desc_next[207:192];
+                  tag_q       <= desc_next[242:240];
+                  pack_q      <= desc_next[232];
+                  beats_row_q <= beats_f(row_bytes_f(desc_next));
+                  rem_q       <= rem_f(row_bytes_f(desc_next));
+                  row_q       <= '0;
+                  rbeat_q     <= '0;
+                  wrow_q      <= '0;
+                  wbeat_q     <= '0;
+                  fifo_cnt_q  <= '0;
+                  inflight_q  <= '0;
+                  rd_ptr_q    <= '0;
+                  wr_ptr_q    <= '0;
+                  desc_q      <= '0;
+                  // A killed fetch stops here: the descriptor is in hand and nothing has been
+                  // written, which is the last cycle in which dropping the transfer is free.
+                  state_q     <= (killed_q || err_now || !desc_ok_f(desc_next)) ? S_IDLE : S_BODY;
+                  // Latch the destination domain only for an accepted transfer. A rejected or
+                  // errored descriptor must not expose a panel-side address to the port's error
+                  // sideband.
+                  dst_panel_q <= (!killed_q && !err_now && desc_ok_f(desc_next)) ?
+                                 panel_dst_f(desc_next) : 1'b0;
+                  // The two sticky flags belong to *this* descriptor, so they are dropped with it
+                  // when it is dropped - otherwise a descriptor that was rejected for one would
+                  // reject the next one for the same reason it no longer has.
+                  if (killed_q || err_now || !desc_ok_f(desc_next)) begin
+                    killed_q <= 1'b0;
+                    err_q    <= 1'b0;
+                  end
                 end
               end else begin
                 dbeat_q <= dbeat_q + 2'd1;
@@ -755,6 +839,11 @@ module sxrv_dma #(
               state_q  <= S_IDLE;
               killed_q <= 1'b0;
               err_q    <= 1'b0;
+              if (aux_exec_q) begin
+                if (err_now) aux_fault_o <= 1'b1;
+                else         aux_done_o  <= 1'b1;
+                aux_exec_q <= 1'b0;
+              end
             end
           end
           default: state_q <= S_IDLE;

@@ -83,6 +83,13 @@ module sxrv_backend #(
     input  logic                        ret_commit_valid_i,
     input  logic [sxrv_pkg::IDX_W-1:0]  ret_commit_idx_i,
     input  logic [sxrv_pkg::XID_W-1:0]  ret_commit_xid_i,
+    // Matrix-stream group status for the sequencer's VIQ, plus the retirement observation that
+    // advances a stream's consume sequence (success) or aborts its slot (consumer fault).
+    output sxrv_pkg::mxstream_status_t mxstream_status_o [sxrv_pkg::DMA_TAGS],
+    input  logic [sxrv_pkg::DMA_TAGS-1:0] mxwait_ack_i,
+    input  logic                        ret_stream_valid_i,
+    input  logic                        ret_stream_abort_i,
+    input  logic [2:0]                  ret_stream_tag_i,
     // ------------------------------------------------------------- AXI4 master
     output logic [AXI_ID_W-1:0]         axi_arid_o,
     output logic [31:0]                 axi_araddr_o,
@@ -794,6 +801,39 @@ module sxrv_backend #(
   logic [31:0]               mx_feed_commits, mx_feed_aborts, mx_feed_stalls;
   logic [2:0]                mxu_tile_rd_id;
 
+  // Matrix-stream producer/group sideband, declared here because the DMA generate below connects
+  // the auxiliary descriptor engine port and the stream manager sits beside the feed.
+  logic                      mx_aux_valid, mx_aux_exec;
+  logic [31:0]               mx_aux_addr;
+  logic [255:0]              mx_aux_desc_i, mx_aux_desc_o;
+  logic                      mx_aux_ready, mx_aux_done, mx_aux_fault;
+  logic                      mx_stream_start_valid;
+  logic                      mx_stream_start_ready, mx_stream_start_fault;
+  logic [31:0]               mx_stream_start_desc_addr;
+  logic [2:0]                mx_stream_start_tag;
+  logic                      mx_stream_alloc_valid;
+  logic [2:0]                mx_stream_alloc_tag;
+  logic [sxrv_pkg::DMA_TAGS-1:0]       mx_group_tag_busy;
+  logic                      mx_group_any;
+  logic [sxrv_pkg::DMA_TAGS-1:0][7:0]  mx_group_gen;
+  logic                      mx_desc_valid, mx_desc_bad;
+  logic [2:0]                mx_desc_tag, mx_desc_bad_tag;
+  logic [3:0]                mx_desc_bad_cause;
+  sxrv_pkg::mxstream_desc_t  mx_desc_data;
+  logic                      mx_prod_block_valid, mx_producer_done_valid;
+  logic [2:0]                mx_prod_block_tag, mx_producer_done_tag;
+  logic [15:0]               mx_prod_block_seq;
+  logic                      mx_prod_fault_valid;
+  logic [2:0]                mx_prod_fault_tag;
+  logic [15:0]               mx_prod_fault_seq;
+  logic                      mx_prod_fault_operand;
+  logic [3:0]                mx_prod_fault_cause;
+  logic [31:0]               mx_prod_fault_addr;
+  sxrv_pkg::mxstream_panel_meta_t mx_fill_meta;
+  sxrv_pkg::mxstream_panel_meta_t mx_panel_meta [4];
+  logic                      mx_clear_ready;
+  logic                      mx_stream_busy_sink;
+
   // The tile readback names accumulator 0, which is what a `.h`/`.v` read of a one-tile program
   // wants; the field travels with `vld.acc` when that path is routed (§16.8).
   assign mxu_tile_rd_id   = 3'd0;
@@ -866,6 +906,7 @@ module sxrv_backend #(
           .ret_commit_xid_i  (ret_commit_xid_i),
           // The streaming frontend's two operand write ports and panel sideband.
           .op_abort_i     (mx_feed_abort),
+          .op_clear_ready_i(mx_clear_ready),
           .op_release_auto_i(1'b1),
           .op_strict_i    (1'b1),
           .op_a_wr_en_i   (mx_a_wr_en),
@@ -925,6 +966,10 @@ module sxrv_backend #(
       logic                 dma_ready_raw;
       logic                 dma_offer_valid;
       logic                 dma_start;
+      logic                 is_mxstart;
+      logic                 mx_start_offer;
+      logic                 mx_start_fire;
+      logic                 launch_fire;
       // Observation ports without a consumer in this build: the busy flag restates raw engine
       // readiness, and the three counters belong to a perf channel that has not been widened to
       // the DMA.
@@ -936,9 +981,23 @@ module sxrv_backend #(
       assign dma_commit_match = st_commit_valid_i &&
                                 (st_commit_idx_i == unit_req[f].idx) &&
                                 (st_commit_xid_i == unit_req[f].xid);
-      assign dma_offer_valid  = unit_valid[f] && dma_commit_match && !kill;
-      assign unit_ready[f]    = dma_ready_raw && dma_commit_match && !kill;
+      assign is_mxstart       = (unit_req[f].op == sxrv_pkg::OP_DMA2D) &&
+                                unit_req[f].instr[31];
+      // A normal dma.2d launch is held while a matrix stream owns the tag namespace; the stream
+      // start itself is always accepted so an occupied tag returns a precise start fault rather
+      // than waiting forever in the queue.
+      assign dma_offer_valid  = unit_valid[f] && dma_commit_match && !kill &&
+                                !is_mxstart && !mx_group_any;
+      assign mx_start_offer   = unit_valid[f] && dma_commit_match && !kill && is_mxstart;
+      assign unit_ready[f]    = dma_commit_match && !kill &&
+                                (is_mxstart ? mx_stream_start_ready
+                                            : (dma_ready_raw && !mx_group_any));
       assign dma_start        = dma_offer_valid && dma_ready_raw;
+      assign mx_start_fire    = mx_start_offer && mx_stream_start_ready;
+      assign launch_fire      = dma_start || mx_start_fire;
+      assign mx_stream_start_valid     = mx_start_offer;
+      assign mx_stream_start_desc_addr = unit_req[f].rs1[31:0];
+      assign mx_stream_start_tag       = unit_req[f].instr[30:28];
 
       // A unit's completion is a pulse with the index and the transaction id of the operation it
       // finished; the launch's is the cycle the descriptor was taken. The record is built in
@@ -953,15 +1012,16 @@ module sxrv_backend #(
           dma_done_vld      <= 1'b0;
           dma_done_rec      <= '0;
         end else begin
-          dma_done_vld      <= dma_start && !kill;
-          if (dma_start && !kill) begin
+          dma_done_vld      <= launch_fire && !kill;
+          if (launch_fire && !kill) begin
             dma_done_rec.idx  <= unit_req[f].idx;
             dma_done_rec.xid  <= unit_req[f].xid;
             dma_done_rec.data <= '0;
-            dma_done_rec.fault<= 1'b0;
-            dma_done_rec.cause<= 4'd0;
+            dma_done_rec.fault<= mx_start_fire && mx_stream_start_fault;
+            dma_done_rec.cause<= (mx_start_fire && mx_stream_start_fault) ? 4'd2 : 4'd0;
             dma_done_rec.flags<= '0;
-            dma_done_rec.tval <= '0;
+            dma_done_rec.tval <= (mx_start_fire && mx_stream_start_fault) ?
+                                 {32'h0, unit_req[f].instr} : '0;
           end
         end
       end
@@ -1032,6 +1092,14 @@ module sxrv_backend #(
           .perf_bytes_o   (dma_bytes),
           .perf_ops_o     (dma_ops),
           .perf_tx_o      (dma_tx),
+          .aux_valid_i    (mx_aux_valid),
+          .aux_exec_i     (mx_aux_exec),
+          .aux_addr_i     (mx_aux_addr),
+          .aux_desc_i     (mx_aux_desc_i),
+          .aux_ready_o    (mx_aux_ready),
+          .aux_done_o     (mx_aux_done),
+          .aux_fault_o    (mx_aux_fault),
+          .aux_desc_o     (mx_aux_desc_o),
           .dst_panel_valid_o(mx_dma_panel_valid),
           .dst_panel_ready_i(mx_dma_panel_ready),
           .dst_panel_addr_o (mx_dma_panel_addr),
@@ -1050,8 +1118,8 @@ module sxrv_backend #(
       // synopsys translate_off
       always_ff @(posedge clk_i) begin
         if (rst_ni)
-          assert (dma_start == (unit_valid[f] && unit_ready[f]))
-            else $error("sxrv_backend: DMA accept and queue dispatch disagree for idx=%0d",
+          assert ((dma_start || mx_start_fire) == (unit_valid[f] && unit_ready[f]))
+            else $error("sxrv_backend: DMA/stream accept and queue dispatch disagree for idx=%0d",
                         unit_req[f].idx);
       end
       // synopsys translate_on
@@ -1095,6 +1163,9 @@ module sxrv_backend #(
       .dst_err_i            (mx_dma_panel_err),
       .dst_fault_i          (mx_dma_panel_fault),
       .dst_idle_o           (mx_dma_panel_idle),
+      .fill_meta_i          (mx_fill_meta),
+      .clear_ready_i        (mx_clear_ready),
+      .panel_meta_o         (mx_panel_meta),
       .a_wr_en_o            (mx_a_wr_en),
       .a_wr_start_o         (mx_a_wr_start),
       .a_wr_commit_o        (mx_a_wr_commit),
@@ -1120,6 +1191,96 @@ module sxrv_backend #(
       .perf_commits_o       (mx_feed_commits),
       .perf_aborts_o        (mx_feed_aborts),
       .perf_stalls_o        (mx_feed_stalls)
+  );
+
+  // ---------------------------------------------------------------------------
+  // Matrix-stream group manager and producer
+  // ---------------------------------------------------------------------------
+  sxrv_mx_group #(
+      .TAGS (sxrv_pkg::DMA_TAGS)
+  ) i_mx_group (
+      .clk_i                 (clk_i),
+      .rst_ni                (rst_ni),
+      .alloc_valid_i         (mx_stream_alloc_valid),
+      .alloc_tag_i           (mx_stream_alloc_tag),
+      .tag_busy_o            (mx_group_tag_busy),
+      .group_any_o           (mx_group_any),
+      .gen_table_o           (mx_group_gen),
+      .desc_valid_i          (mx_desc_valid),
+      .desc_tag_i            (mx_desc_tag),
+      .desc_i                (mx_desc_data),
+      .desc_bad_i            (mx_desc_bad),
+      .desc_bad_tag_i        (mx_desc_bad_tag),
+      .desc_bad_cause_i      (mx_desc_bad_cause),
+      .prod_block_valid_i    (mx_prod_block_valid),
+      .prod_block_tag_i      (mx_prod_block_tag),
+      .prod_block_seq_i      (mx_prod_block_seq),
+      .producer_done_valid_i (mx_producer_done_valid),
+      .producer_done_tag_i   (mx_producer_done_tag),
+      .prod_fault_valid_i    (mx_prod_fault_valid),
+      .prod_fault_tag_i      (mx_prod_fault_tag),
+      .prod_fault_seq_i      (mx_prod_fault_seq),
+      .prod_fault_operand_i  (mx_prod_fault_operand),
+      .prod_fault_cause_i    (mx_prod_fault_cause),
+      .prod_fault_addr_i     (mx_prod_fault_addr),
+      .consume_valid_i       (ret_stream_valid_i),
+      .consume_tag_i         (ret_stream_tag_i),
+      .wait_ack_i            (mxwait_ack_i),
+      .abort_valid_i         (ret_stream_abort_i),
+      .abort_tag_i           (ret_stream_tag_i),
+      .panel_state_i         (mx_feed_panel_state),
+      .panel_meta_i          (mx_panel_meta),
+      .producer_busy_i       (mx_stream_busy_sink),
+      .status_o              (mxstream_status_o),
+      .clear_ready_o         (mx_clear_ready)
+  );
+
+  sxrv_mx_stream #(
+      .N      (MX_N),
+      .BYTES  (AXI_DATA_W / 8),
+      .ADDR_W (32),
+      .TAGS   (sxrv_pkg::DMA_TAGS)
+  ) i_mx_stream (
+      .clk_i                 (clk_i),
+      .rst_ni                (rst_ni),
+      .start_valid_i         (mx_stream_start_valid),
+      .start_ready_o         (mx_stream_start_ready),
+      .start_desc_addr_i     (mx_stream_start_desc_addr),
+      .start_tag_i           (mx_stream_start_tag),
+      .start_fault_o         (mx_stream_start_fault),
+      .alloc_valid_o         (mx_stream_alloc_valid),
+      .alloc_tag_o           (mx_stream_alloc_tag),
+      .group_tag_busy_i      (mx_group_tag_busy),
+      .group_any_i           (mx_group_any),
+      .group_gen_i           (mx_group_gen),
+      .aux_valid_o           (mx_aux_valid),
+      .aux_exec_o            (mx_aux_exec),
+      .aux_addr_o            (mx_aux_addr),
+      .aux_desc_o            (mx_aux_desc_i),
+      .aux_ready_i           (mx_aux_ready),
+      .aux_done_i            (mx_aux_done),
+      .aux_fault_i           (mx_aux_fault),
+      .aux_desc_data_i       (mx_aux_desc_o),
+      .desc_valid_o          (mx_desc_valid),
+      .desc_tag_o            (mx_desc_tag),
+      .desc_o                (mx_desc_data),
+      .desc_bad_o            (mx_desc_bad),
+      .desc_bad_tag_o        (mx_desc_bad_tag),
+      .desc_bad_cause_o      (mx_desc_bad_cause),
+      .prod_block_valid_o    (mx_prod_block_valid),
+      .prod_block_tag_o      (mx_prod_block_tag),
+      .prod_block_seq_o      (mx_prod_block_seq),
+      .producer_done_valid_o (mx_producer_done_valid),
+      .producer_done_tag_o   (mx_producer_done_tag),
+      .prod_fault_valid_o    (mx_prod_fault_valid),
+      .prod_fault_tag_o      (mx_prod_fault_tag),
+      .prod_fault_seq_o      (mx_prod_fault_seq),
+      .prod_fault_operand_o  (mx_prod_fault_operand),
+      .prod_fault_cause_o    (mx_prod_fault_cause),
+      .prod_fault_addr_o     (mx_prod_fault_addr),
+      .fill_meta_o           (mx_fill_meta),
+      .panel_state_i         (mx_feed_panel_state),
+      .busy_o                (mx_stream_busy_sink)
   );
 
   assign perf_elem_o    = vfu_elems;

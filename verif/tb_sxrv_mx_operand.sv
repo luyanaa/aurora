@@ -76,6 +76,7 @@ module tb_sxrv_mx_operand;
       .clk_i       (clk),
       .rst_ni      (rst_n),
       .flush_i     (flush),
+      .clear_ready_i(1'b0),
       .wr_valid_i  (wr_valid),
       .wr_ready_o  (wr_ready),
       .wr_panel_i  (wr_panel),

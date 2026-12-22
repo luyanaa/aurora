@@ -91,7 +91,15 @@ module sxrv_sequencer #(
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done_i,
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_fault_i,
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_kind_i,
+    input  sxrv_pkg::mxstream_status_t mxstream_status_i [sxrv_pkg::DMA_TAGS],
     output logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_o,
+    output logic [sxrv_pkg::DMA_TAGS-1:0] mxwait_ack_o,
+    // Matrix-stream retirement observation. A successful `vmmacc.s` retirement consumes one
+    // logical block; a faulting stream instruction aborts the group slot so software does not
+    // have to recover it with an instruction that does not exist in this first version.
+    output logic                        ret_stream_valid_o,
+    output logic                        ret_stream_abort_o,
+    output logic [2:0]                  ret_stream_tag_o,
     // ---------------------------------------------------------------- status
     // FP exception flags accumulated since the last clear, {NV, DZ, OF, UF, NX}, sticky. RVV
     // keeps these in the scalar `fflags` CSR, which the integrated machine owns: the vector side
@@ -222,6 +230,14 @@ module sxrv_sequencer #(
                               sxrv_pkg::sxrv_commits_tile(retire_entry.op);
   assign ret_commit_idx_o   = commit_idx;
   assign ret_commit_xid_o   = commit_xid;
+  assign ret_stream_valid_o = retire_fire && !retire_fault &&
+                              (retire_entry.op == sxrv_pkg::OP_VMMACC) &&
+                              retire_entry.instr[31];
+  assign ret_stream_abort_o = retire_fire && retire_fault &&
+                              (((retire_entry.op == sxrv_pkg::OP_VMMACC) &&
+                                retire_entry.instr[31]) || retire_entry.is_mxwait);
+  assign ret_stream_tag_o   = retire_entry.is_mxwait ? retire_entry.dma_tag :
+                              retire_entry.instr[30:28];
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) fault_recover_q <= 1'b0;
@@ -441,7 +457,8 @@ module sxrv_sequencer #(
     // instruction that orders anything.
     entry_in.is_fence     = (dec.op == sxrv_pkg::OP_FENCE_V);
     entry_in.is_vsetvl    = (dec.op == sxrv_pkg::OP_VSETVL);
-    entry_in.is_dmawait   = (dec.op == sxrv_pkg::OP_DMA_WAIT);
+    entry_in.is_dmawait   = (dec.op == sxrv_pkg::OP_DMA_WAIT) && !issue_instr_i[31];
+    entry_in.is_mxwait    = (dec.op == sxrv_pkg::OP_DMA_WAIT) &&  issue_instr_i[31];
     // vill: a vector instruction issued under a configuration this datapath rejected is an illegal
     // instruction, and RVV says so at execution rather than at configuration. Only vsetvl can clear
     // vill, and a fence or a dma.wait touches no vector state, so those three are exempt. The check
@@ -449,8 +466,9 @@ module sxrv_sequencer #(
     // vsetvl needs its own exemption now that it is no longer a fence: a vsetvli issued under a
     // vill configuration is the instruction that clears it, not one that faults.
     entry_in.fault_imm    = sxrv_pkg::sxrv_vtype_vill(vtype_src) && dec.valid &&
-                            !entry_in.is_fence && !entry_in.is_vsetvl && !entry_in.is_dmawait;
-    entry_in.dma_tag      = dec.dma_tag;
+                            !entry_in.is_fence && !entry_in.is_vsetvl && !entry_in.is_dmawait &&
+                            !entry_in.is_mxwait;
+    entry_in.dma_tag      = entry_in.is_mxwait ? issue_instr_i[30:28] : dec.dma_tag;
     entry_in.rs1          = issue_rs1_i;
     entry_in.rs2          = issue_rs2_i;
     entry_in.vl           = vl_src;
@@ -487,7 +505,9 @@ module sxrv_sequencer #(
       .dma_done_i     (dma_done_i),
       .dma_fault_i    (dma_fault_i),
       .dma_kind_i     (dma_kind_i),
+      .mxstream_status_i(mxstream_status_i),
       .dma_ack_o      (dma_ack_o),
+      .mxwait_ack_o   (mxwait_ack_o),
       .retire_valid_o (retire_valid),
       .retire_ack_i   (retire_ack),
       .retire_entry_o (retire_entry),

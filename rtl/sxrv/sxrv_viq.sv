@@ -50,9 +50,15 @@ module sxrv_viq #(
     // different causes, because the two are not the same bug in software.
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_fault_i,
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_kind_i,
+    // Matrix-stream group status per 3-bit group tag. Candidate gating for `vmmacc.s` and the head
+    // completion of `mxstream.wait` read this without occupying the MXU.
+    input  sxrv_pkg::mxstream_status_t mxstream_status_i [sxrv_pkg::DMA_TAGS],
     // Retires the tag: the wait consuming a completion is what clears the level, so a tag can be
     // reused once its wait has retired and not before (reports/16 section 16.10.3).
     output logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_o,
+    // A matrix-stream wait acknowledges its group slot separately from the DMA completion bitmap.
+    // The two wait instructions share an encoding family but not a namespace.
+    output logic [sxrv_pkg::DMA_TAGS-1:0] mxwait_ack_o,
     // Retire
     output logic                    retire_valid_o,
     input  logic                    retire_ack_i,
@@ -114,6 +120,16 @@ module sxrv_viq #(
   // Per older entry, for the consumer being considered: this consumer may follow that producer
   // element by element instead of waiting for it to complete.
   logic                 chainable [DEPTH];
+  logic                 is_mx_start [DEPTH];
+  logic                 is_mx_vmmacc [DEPTH];
+  logic                 is_mx_wait [DEPTH];
+  logic                 mx_older_start [DEPTH];
+  logic                 mx_fault_c [DEPTH];
+  logic                 mx_hold_c [DEPTH];
+  logic                 mx_panel_c [DEPTH];
+  logic [3:0]           mx_cause_c [DEPTH];
+  logic                 mxwait_head_complete, mxwait_head_fault;
+  logic [3:0]           mxwait_head_cause;
   logic                 sel_valid [PORTS];
   logic [IDX_W-1:0]     sel_idx [PORTS];
   logic [CNT_W-1:0]     sel_age [PORTS];
@@ -186,6 +202,82 @@ module sxrv_viq #(
   end
 
   // ---------------------------------------------------------------------------
+  // Matrix-stream entry classification and status lookup
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    for (int unsigned i = 0; i < DEPTH; i++) begin
+      is_mx_start[i]  = ent[i].valid && (ent[i].op == sxrv_pkg::OP_DMA2D) &&
+                        ent[i].instr[31];
+      is_mx_vmmacc[i] = ent[i].valid && (ent[i].op == sxrv_pkg::OP_VMMACC) &&
+                        ent[i].instr[31];
+      is_mx_wait[i]   = ent[i].valid && ent[i].is_mxwait;
+    end
+  end
+
+  always_comb begin
+    for (int unsigned i = 0; i < DEPTH; i++) begin
+      mx_older_start[i] = 1'b0;
+      for (int unsigned j = 0; j < DEPTH; j++) begin
+        if ((i != j) && ent[j].valid && (age[j] < age[i]) && is_mx_start[j])
+          mx_older_start[i] = 1'b1;
+      end
+      mx_fault_c[i] = 1'b0;
+      mx_hold_c[i]  = 1'b0;
+      mx_panel_c[i] = 1'b0;
+      mx_cause_c[i] = 4'd2;
+      if (is_mx_vmmacc[i]) begin
+        if (!mxstream_status_i[ent[i].instr[30:28]].valid) begin
+          if (mx_older_start[i]) mx_hold_c[i] = 1'b1;
+          else                   mx_fault_c[i] = 1'b1;
+        end else if (mxstream_status_i[ent[i].instr[30:28]].consumer_fault) begin
+          mx_fault_c[i] = 1'b1;
+          mx_cause_c[i] = mxstream_status_i[ent[i].instr[30:28]].fault_cause;
+        end else if (mxstream_status_i[ent[i].instr[30:28]].desc_valid &&
+                     ((ent[i].instr[19:15] !=
+                        {1'b0, mxstream_status_i[ent[i].instr[30:28]].k_len}) ||
+                      (ent[i].instr[24:22] !=
+                        mxstream_status_i[ent[i].instr[30:28]].format))) begin
+          mx_fault_c[i] = 1'b1;
+          mx_cause_c[i] = 4'd2;
+        end else if (!mxstream_status_i[ent[i].instr[30:28]].desc_valid ||
+                     !mxstream_status_i[ent[i].instr[30:28]].pair_ready) begin
+          mx_hold_c[i] = 1'b1;
+        end else begin
+          mx_panel_c[i] = mxstream_status_i[ent[i].instr[30:28]].panel_id;
+        end
+      end
+    end
+  end
+
+  // mxstream.wait completes or faults only at the head, like dma.wait. It reads the group status:
+  // descriptor fetch in progress is a legitimate wait; all blocks consumed and the producer
+  // drained is success; an error is the group's precise cause; reaching the head before all blocks
+  // have been consumed is INCOMPLETE_GROUP (an illegal/early wait, never a deadlock).
+  always_comb begin
+    mxwait_head_complete = 1'b0;
+    mxwait_head_fault    = 1'b0;
+    mxwait_head_cause    = 4'd2;
+    if (ent[head].valid && ent[head].is_mxwait) begin
+      if (!mxstream_status_i[ent[head].dma_tag].valid) begin
+        mxwait_head_fault = 1'b1;
+      end else if (mxstream_status_i[ent[head].dma_tag].failed) begin
+        mxwait_head_fault = 1'b1;
+        mxwait_head_cause = mxstream_status_i[ent[head].dma_tag].fault_cause;
+      end else if (mxstream_status_i[ent[head].dma_tag].desc_valid) begin
+        if (mxstream_status_i[ent[head].dma_tag].consume_seq >
+            mxstream_status_i[ent[head].dma_tag].total_blocks) begin
+          mxwait_head_fault = 1'b1;
+        end else if (mxstream_status_i[ent[head].dma_tag].consume_seq <
+                     mxstream_status_i[ent[head].dma_tag].total_blocks) begin
+          mxwait_head_fault = 1'b1;
+        end else if (mxstream_status_i[ent[head].dma_tag].producer_done) begin
+          mxwait_head_complete = 1'b1;
+        end
+      end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
   // Eligibility
   // ---------------------------------------------------------------------------
   always_comb begin
@@ -200,8 +292,12 @@ module sxrv_viq #(
       // A dma.wait joins them: it has no unit to dispatch to, it is not a barrier, and the queue is
       // what waits. The old gate here held it out of the candidates until `dma_done_i` was set and
       // then let it dispatch - to an FU slot it does not have (reports/16 section 16.11.2).
-      if (ent[i].is_fence || ent[i].is_vsetvl || ent[i].is_dmawait) cand[i] = 1'b0;
+      if (ent[i].is_fence || ent[i].is_vsetvl || ent[i].is_dmawait ||
+          ent[i].is_mxwait) cand[i] = 1'b0;
       if (ent[i].fault_imm) cand[i] = 1'b0;
+      // A stream consumer neither jumps the stream sequence nor enters the MXU while its logical
+      // A/B pair is still being produced; a stream fault completes at the head as a precise fault.
+      if (is_mx_vmmacc[i] && (mx_hold_c[i] || mx_fault_c[i])) cand[i] = 1'b0;
       // Barrier: younger entries wait for the oldest live fence. Ages are unique within
       // the window [head, head+count), so this compares exactly - no wrap, no window
       // argument, and every fence in the queue is represented, not just the first.
@@ -352,6 +448,11 @@ module sxrv_viq #(
       disp_req_o[p]               = '0;
       disp_req_o[p].idx           = IDX_W'(sel_idx[p]);
       disp_req_o[p].instr         = ent[sel_idx[p]].instr;
+      // A stream vmmacc carries a logical group tag instead of a physical panel id; the group
+      // manager's expected consume_seq selects the panel, so present that panel to the MXU in
+      // the existing explicit-panel instruction bit.
+      if (ent[sel_idx[p]].valid && is_mx_vmmacc[sel_idx[p]])
+        disp_req_o[p].instr[20]   = mx_panel_c[sel_idx[p]];
       disp_req_o[p].fu            = ent[sel_idx[p]].fu;
       disp_req_o[p].op            = ent[sel_idx[p]].op;
       disp_req_o[p].id            = ent[sel_idx[p]].id;
@@ -512,6 +613,36 @@ module sxrv_viq #(
         // The tag is the only identifying information a wait has: it holds no address of its own.
         result_tval[head]  <= 64'(ent[head].dma_tag);
       end
+      // Stream waits and precise stream-consumer faults complete at the head without dispatching
+      // to a unit. The tval is the group tag for a wait and the instruction word for a consumer.
+      if (ent[head].valid && ent[head].is_mxwait && !completed[head]) begin
+        if (mxwait_head_complete) begin
+          completed[head]     <= 1'b1;
+          result_data[head]   <= '0;
+          result_flags[head]  <= '0;
+          result_vstart[head] <= '0;
+          result_fault[head]  <= 1'b0;
+          result_cause[head]  <= 4'd0;
+          result_tval[head]   <= 64'(ent[head].dma_tag);
+        end else if (mxwait_head_fault) begin
+          completed[head]     <= 1'b1;
+          result_data[head]   <= '0;
+          result_flags[head]  <= '0;
+          result_vstart[head] <= '0;
+          result_fault[head]  <= 1'b1;
+          result_cause[head]  <= mxwait_head_cause;
+          result_tval[head]   <= 64'(ent[head].dma_tag);
+        end
+      end
+      if (ent[head].valid && is_mx_vmmacc[head] && !completed[head] && mx_fault_c[head]) begin
+        completed[head]     <= 1'b1;
+        result_data[head]   <= '0;
+        result_flags[head]  <= '0;
+        result_vstart[head] <= '0;
+        result_fault[head]  <= 1'b1;
+        result_cause[head]  <= mx_cause_c[head];
+        result_tval[head]   <= {32'h0, ent[head].instr};
+      end
       if (ent[head].valid && ent[head].fault_imm && !completed[head]) completed[head] <= 1'b1;
 
       // Accept
@@ -556,10 +687,14 @@ module sxrv_viq #(
   // The pulse is not gated by the entry's fault: a faulting wait consumes its fault bit at
   // retirement too, while the fault itself travels separately through the result/fault path.
   always_comb begin
-    dma_ack_o = '0;
-    if (!flush_i && retire_valid_o && retire_ack_i && ent[head].valid &&
-        ent[head].is_dmawait)
-      dma_ack_o[ent[head].dma_tag] = 1'b1;
+    dma_ack_o    = '0;
+    mxwait_ack_o = '0;
+    if (!flush_i && retire_valid_o && retire_ack_i && ent[head].valid) begin
+      if (ent[head].is_dmawait)
+        dma_ack_o[ent[head].dma_tag] = 1'b1;
+      if (ent[head].is_mxwait)
+        mxwait_ack_o[ent[head].dma_tag] = 1'b1;
+    end
   end
 
   // ---------------------------------------------------------------------------

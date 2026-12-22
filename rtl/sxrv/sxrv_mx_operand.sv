@@ -78,6 +78,11 @@ module sxrv_mx_operand #(
     // READY panel is not dropped - it is data that was delivered, and a kill of the consumer's pass
     // is not a reason to re-fetch it.
     input  logic                        flush_i,
+    // Stream abort cleanup: READY panels belong to an aborted group once its slot is gone, so they
+    // return to IDLE in step with the feed's panel state. FILL is left alone so an in-flight fill
+    // can finish and be discarded by the still-asserted cleanup level rather than wedging the
+    // feed's step emitter against a half-cleared store.
+    input  logic                        clear_ready_i,
     // ------------------------------------------------------------------ fill (the producer)
     input  logic                        wr_valid_i,
     output logic                        wr_ready_o,
@@ -212,6 +217,10 @@ module sxrv_mx_operand #(
       if (flush_i) begin
         for (int unsigned p = 0; p < PW; p++)
           if (pstate_q[p] == P_FILL) pstate_q[p] <= P_IDLE;
+      end
+      if (clear_ready_i) begin
+        for (int unsigned p = 0; p < PW; p++)
+          if (pstate_q[p] == P_READY) pstate_q[p] <= P_IDLE;
       end
       if (rd_valid_o) perf_read_q[rd_panel_i] <= perf_read_q[rd_panel_i] + 32'd1;
     end

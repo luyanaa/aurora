@@ -60,6 +60,12 @@ module sxrv_mx_feed #(
     input  logic                        dst_err_i,
     input  logic                        dst_fault_i,
     output logic                        dst_idle_o,
+    // Stream metadata and cleanup. `fill_meta_i` describes the panel currently being written
+    // when the fill comes from the stream producer; `panel_meta_o` returns the metadata latched
+    // per physical buffer so the group manager can identify the logical K-block in each panel.
+    input  sxrv_pkg::mxstream_panel_meta_t fill_meta_i,
+    input  logic                        clear_ready_i,
+    output sxrv_pkg::mxstream_panel_meta_t panel_meta_o [4],
     // ------------------------------------------------------------------ A panel write
     output logic                        a_wr_en_o,
     output logic                        a_wr_start_o,
@@ -108,6 +114,10 @@ module sxrv_mx_feed #(
   localparam logic [2:0] FS_RELEASE = 3'd4;
 
   logic [3:0][2:0]          st_q;
+  sxrv_pkg::mxstream_panel_meta_t meta_q [4];
+  for (genvar ms = 0; ms < 4; ms++) begin : gen_meta_out
+    assign panel_meta_o[ms] = meta_q[ms];
+  end
   logic                     row_partial_q;
   logic [N-1:0][31:0]       row_buf_q;
   logic [1:0]               row_buf_buf_q;
@@ -278,6 +288,7 @@ module sxrv_mx_feed #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       st_q                  <= '0;
+      for (int unsigned s = 0; s < 4; s++) meta_q[s] <= '0;
       row_partial_q         <= 1'b0;
       row_buf_q             <= '0;
       row_buf_buf_q         <= '0;
@@ -297,9 +308,22 @@ module sxrv_mx_feed #(
       aborts_q              <= '0;
       stalls_q              <= '0;
     end else begin
-      // A released buffer is held out of allocation for one cycle, then becomes FREE.
+      // A released buffer is held out of allocation for one cycle, then becomes FREE, and its
+      // logical block metadata is discarded with it.
       for (int unsigned s = 0; s < 4; s++)
-        if (st_q[s] == FS_RELEASE) st_q[s] <= FS_FREE;
+        if (st_q[s] == FS_RELEASE) begin
+          st_q[s]   <= FS_FREE;
+          meta_q[s] <= '0;
+        end
+      // Stream abort/wait cleanup: READY buffers have no consumer and return to FREE. An ACTIVE
+      // panel belongs to a live consumer and is left to its normal release path.
+      if (clear_ready_i) begin
+        for (int unsigned s = 0; s < 4; s++)
+          if (st_q[s] == FS_READY) begin
+            st_q[s]   <= FS_FREE;
+            meta_q[s] <= '0;
+          end
+      end
 
       // Error handling: abort every partial fill and swallow the rest of the transfer. The
       // store's FILL state is dropped by the abort pulse through the unit. A descriptor fault
@@ -313,7 +337,10 @@ module sxrv_mx_feed #(
         pack_emit_step_q<= '0;
         pack_steps_q    <= '0;
         for (int unsigned s = 0; s < 4; s++)
-          if (st_q[s] == FS_FILL) st_q[s] <= FS_FREE;
+          if (st_q[s] == FS_FILL) begin
+            st_q[s] <= FS_FREE;
+            meta_q[s] <= '0;
+          end
         if (dst_valid_i && !dst_last_i) discard_q <= 1'b1;
       end
       if (dst_fault_i) begin
@@ -326,8 +353,16 @@ module sxrv_mx_feed #(
         pack_emit_step_q<= '0;
         pack_steps_q    <= '0;
         for (int unsigned s = 0; s < 4; s++)
-          if (st_q[s] == FS_FILL) st_q[s] <= FS_FREE;
+          if (st_q[s] == FS_FILL) begin
+            st_q[s] <= FS_FREE;
+            meta_q[s] <= '0;
+          end
       end
+
+      // Capture the stream identity when a fill starts on a FREE buffer. Subsequent beats of
+      // the same row/fill keep it; returning to FREE clears it above.
+      if ((emit_c || partial_c) && (tgt_state_c == FS_FREE) && normal_c)
+        meta_q[buf_c] <= fill_meta_i;
 
       // Normal beat handshakes.
       if (emit_c) begin
@@ -350,6 +385,8 @@ module sxrv_mx_feed #(
       // Packed input beats fill the byte buffer; the expansion into panel steps starts after
       // the transfer's last beat has landed.
       if (pack_beat_c) begin
+        if ((tgt_state_c == FS_FREE) && normal_c)
+          meta_q[buf_c] <= fill_meta_i;
         for (int unsigned b = 0; b < BYTES; b++) begin
           automatic int unsigned idx;
           idx = int'(pack_addr_off_c) + b;
