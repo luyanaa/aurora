@@ -158,6 +158,7 @@ module tb_sxrv_mxu;
       .ret_commit_xid_i  (ret_commit_xid),
       .op_abort_i     (1'b0),
       .op_release_auto_i(1'b0),
+      .op_strict_i    (1'b0),
       .op_a_wr_en_i   (op_wr_en),
       .op_a_wr_start_i(op_wr_start),
       .op_a_wr_commit_i(op_wr_commit),
@@ -207,7 +208,9 @@ module tb_sxrv_mxu;
       .op_claim_valid_o(),
       .op_claim_panel_o(),
       .op_release_valid_o(),
-      .op_release_panel_o()
+      .op_release_panel_o(),
+      .op_cancel_valid_o(),
+      .op_cancel_panel_o()
   );
 
   int unsigned checks;

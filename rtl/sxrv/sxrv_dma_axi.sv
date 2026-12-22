@@ -85,7 +85,9 @@ module sxrv_dma_axi #(
     // instead of the AXI write queue; the read channel still fetches descriptor and source data.
     parameter bit          PANEL_DST  = 1'b0,
     parameter logic [63:0] PANEL_BASE = 64'h0000_0000_4000_0000,
-    parameter logic [63:0] PANEL_SPAN = 64'h0000_0000_0000_1000
+    parameter logic [63:0] PANEL_SPAN = 64'h0000_0000_0000_2000,
+    parameter int unsigned PANEL_WORDS = 8,
+    parameter int unsigned PANEL_MAX_STEPS = 8
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -189,7 +191,12 @@ module sxrv_dma_axi #(
       .ADDR_W (ADDR_W),
       // The two agree by construction: the generator refuses a descriptor this port could not put
       // on the wire, and it refuses it before the first beat.
-      .ALIGNW (BYTES)
+      .ALIGNW (BYTES),
+      .PANEL_DST(PANEL_DST),
+      .PANEL_BASE(PANEL_BASE),
+      .PANEL_SPAN(PANEL_SPAN),
+      .PANEL_WORDS(PANEL_WORDS),
+      .PANEL_MAX_STEPS(PANEL_MAX_STEPS)
   ) u_dma (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),

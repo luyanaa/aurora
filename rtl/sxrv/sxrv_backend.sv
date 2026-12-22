@@ -789,6 +789,7 @@ module sxrv_backend #(
   logic                      mx_feed_abort;
   logic                      mx_panel_claim_valid, mx_panel_claim_panel;
   logic                      mx_panel_release_valid, mx_panel_release_panel;
+  logic                      mx_panel_cancel_valid, mx_panel_cancel_panel;
   logic [3:0][2:0]           mx_feed_panel_state;
   logic [31:0]               mx_feed_commits, mx_feed_aborts, mx_feed_stalls;
   logic [2:0]                mxu_tile_rd_id;
@@ -866,6 +867,7 @@ module sxrv_backend #(
           // The streaming frontend's two operand write ports and panel sideband.
           .op_abort_i     (mx_feed_abort),
           .op_release_auto_i(1'b1),
+          .op_strict_i    (1'b1),
           .op_a_wr_en_i   (mx_a_wr_en),
           .op_a_wr_start_i(mx_a_wr_start),
           .op_a_wr_commit_i(mx_a_wr_commit),
@@ -884,6 +886,8 @@ module sxrv_backend #(
           .op_claim_panel_o(mx_panel_claim_panel),
           .op_release_valid_o(mx_panel_release_valid),
           .op_release_panel_o(mx_panel_release_panel),
+          .op_cancel_valid_o(mx_panel_cancel_valid),
+          .op_cancel_panel_o(mx_panel_cancel_panel),
           // The tile's `.h`/`.v` path. `vld.acc` decodes to `FU_HBLSU`, so nobody in this build
           // reads the tile; the port is tied off rather than left dangling so that the day the
           // load-store unit owns it, the connection is a name and not a redesign.
@@ -976,7 +980,9 @@ module sxrv_backend #(
           .MAXB   (4),
           .PANEL_DST(1'b1),
           .PANEL_BASE(64'h0000_0000_4000_0000),
-          .PANEL_SPAN(64'h0000_0000_0000_1000)
+          .PANEL_SPAN(64'h0000_0000_0000_2000),
+          .PANEL_WORDS(MX_N),
+          .PANEL_MAX_STEPS(8)
       ) u_dma (
           .clk_i          (clk_i),
           .rst_ni         (rst_ni),
@@ -1107,6 +1113,8 @@ module sxrv_backend #(
       .panel_claim_panel_i  (mx_panel_claim_panel),
       .panel_release_valid_i(mx_panel_release_valid),
       .panel_release_panel_i(mx_panel_release_panel),
+      .panel_cancel_valid_i  (mx_panel_cancel_valid),
+      .panel_cancel_panel_i  (mx_panel_cancel_panel),
       .abort_o              (mx_feed_abort),
       .panel_state_o        (mx_feed_panel_state),
       .perf_commits_o       (mx_feed_commits),

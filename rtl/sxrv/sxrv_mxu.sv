@@ -211,6 +211,10 @@ module sxrv_mxu #(
     // finish (or the pass is killed). A standalone producer that wants to reuse one committed
     // panel across several passes leaves this low.
     input  logic                    op_release_auto_i,
+    // Production policy: a vmmacc needs its explicitly named panel pair READY with at least k
+    // valid steps. A standalone unit bench that supplies no committed panels leaves this low to
+    // retain the legacy presented-zeros path. The explicit panel selector is instruction bit 20.
+    input  logic                    op_strict_i,
     input  logic                    op_a_wr_en_i,
     input  logic                    op_a_wr_start_i,
     input  logic                    op_a_wr_commit_i,
@@ -281,7 +285,9 @@ module sxrv_mxu #(
     output logic                    op_claim_valid_o,
     output logic                    op_claim_panel_o,
     output logic                    op_release_valid_o,
-    output logic                    op_release_panel_o
+    output logic                    op_release_panel_o,
+    output logic                    op_cancel_valid_o,
+    output logic                    op_cancel_panel_o
 );
 
   import sxrv_pkg::*;
@@ -441,10 +447,27 @@ module sxrv_mxu #(
   logic                 pass_ok_q;
   logic                 pass_claimed_q;
   logic                 op_release_now;
+  logic                 op_cancel_now;
   logic                 op_store_flush;
   logic                 a_commit_fire, b_commit_fire;
+  logic                 panel_f;
+  logic                 want_panel_f;
+  logic                 strict_panel_fault_f;
+  logic                 pass_fault_f;
+  logic                 retire_match_c;
 
-  assign op_store_flush = flush_i || op_abort_i;
+  // The producer owns the FILL lifecycle. A pipeline redirect cancels speculative Matrix
+  // consumers only; it must not drop an in-flight DMA panel fill, so the store's fill-kill input
+  // is the producer abort alone (`sxrv_dma` fault) and not the pipeline flush. Reset clears all.
+  assign op_store_flush = op_abort_i;
+  assign panel_f = disp_req_i.instr[20];
+  assign want_panel_f = op_strict_i ? panel_f : last_panel_q;
+  assign strict_panel_fault_f = op_strict_i &&
+      (disp_req_i.op == OP_VMMACC) && !illegal_f && !noop_f &&
+      (!(op_a_rdy[want_panel_f] && op_b_rdy[want_panel_f]) ||
+       (int'(k_f) > int'(op_a_len[want_panel_f])) ||
+       (int'(k_f) > int'(op_b_len[want_panel_f])));
+  assign pass_fault_f = illegal_f || strict_panel_fault_f;
   assign op_a_wr_valid  = op_a_wr_en_i;
   assign op_b_wr_valid  = op_b_wr_en_i;
   assign op_a_wr_ready_o = op_a_ready;
@@ -1001,15 +1024,22 @@ module sxrv_mxu #(
   // the duration of its pass. It releases the panel on the completion cycle of the operand reads
   // (`mx_done` in S_RUN) or on a kill, whichever comes first; an accepted pass that found no
   // committed panel has nothing to release.
+  assign retire_match_c = ret_commit_valid_i &&
+                          (ret_commit_idx_i == idx_q) &&
+                          (ret_commit_xid_i == xid_q);
   assign op_claim_valid_o = disp_valid_i && disp_ready_o && !flush_i &&
-                            (disp_req_i.op == OP_VMMACC) && !illegal_f && !noop_f &&
-                            op_a_rdy[last_panel_q] && op_b_rdy[last_panel_q];
-  assign op_claim_panel_o = last_panel_q;
-  assign op_release_now = op_release_auto_i && pass_claimed_q &&
-                          (((state_q == S_RUN) && mx_done && !flush_i) ||
-                           (flush_i && (state_q != S_IDLE)));
+                            (disp_req_i.op == OP_VMMACC) && !pass_fault_f && !noop_f &&
+                            op_a_rdy[want_panel_f] && op_b_rdy[want_panel_f];
+  assign op_claim_panel_o = want_panel_f;
+  // A successful pass consumes its panel pair only when it retires/publishes. A killed
+  // speculative consumer does not release the producer's panel: the replay needs it, so the
+  // feed is told to cancel ACTIVE back to READY instead.
+  assign op_release_now = op_release_auto_i && pass_claimed_q && retire_match_c;
   assign op_release_valid_o = op_release_now;
   assign op_release_panel_o = pass_panel_q;
+  assign op_cancel_now = flush_i && pass_claimed_q;
+  assign op_cancel_valid_o = op_cancel_now;
+  assign op_cancel_panel_o = pass_panel_q;
 
   assign disp_ready_o = (state_q == S_IDLE) && !mx_busy && !tm_pending && !tm_evict_valid &&
                         !br_busy;
@@ -1054,8 +1084,10 @@ module sxrv_mxu #(
         // The spill has already begun and writes a committed version home: a kill must not recall
         // it. Keep draining until the block is idle, acknowledge the tile map for one cycle, and
         // then abort the pass that was waiting for the slot instead of letting it restart.
-        if (flush_i)
+        if (flush_i) begin
           evict_abort_q <= 1'b1;
+          pass_claimed_q <= 1'b0;
+        end
         if (flush_i || evict_abort_q)
           committed_q <= 1'b0;
         else if (commit_valid_i && (commit_idx_i == idx_q) && (commit_xid_i == xid_q))
@@ -1090,13 +1122,14 @@ module sxrv_mxu #(
         if (commit_valid_i && (state_q != S_IDLE) &&
             (commit_idx_i == idx_q) && (commit_xid_i == xid_q))
           committed_q <= 1'b1;
+        if (retire_match_c) pass_claimed_q <= 1'b0;
         case (state_q)
           S_IDLE: begin
             if (disp_valid_i && disp_ready_o) begin
               idx_q    <= disp_req_i.idx;
               xid_q    <= disp_req_i.xid;
               instr_q  <= disp_req_i.instr;
-              fault_q  <= illegal_f;
+              fault_q  <= pass_fault_f;
               k_q      <= 4'(k_f);
               fmt_q    <= mx_fmt_e'(fmt_f);
               n_tail_q <= n_tail_f;
@@ -1113,13 +1146,13 @@ module sxrv_mxu #(
               // last, at which epoch, and whether it is there at all. A faulting or vl = 0 pass never
               // reaches the block, so its claim is irrelevant - but it is taken anyway, because the
               // panel is released on the same path and a claim of zero is the same as no claim.
-              pass_panel_q <= last_panel_q;
-              pass_epoch_a_q <= op_a_epoch[last_panel_q];
-              pass_epoch_b_q <= op_b_epoch[last_panel_q];
-              pass_ok_q    <= op_a_rdy[last_panel_q] && op_b_rdy[last_panel_q];
-              pass_claimed_q <= (disp_req_i.op == OP_VMMACC) && !illegal_f && !noop_f &&
-                                op_a_rdy[last_panel_q] && op_b_rdy[last_panel_q];
-              state_q  <= (illegal_f || noop_f) ? S_REPORT :
+              pass_panel_q <= want_panel_f;
+              pass_epoch_a_q <= op_a_epoch[want_panel_f];
+              pass_epoch_b_q <= op_b_epoch[want_panel_f];
+              pass_ok_q    <= op_a_rdy[want_panel_f] && op_b_rdy[want_panel_f];
+              pass_claimed_q <= (disp_req_i.op == OP_VMMACC) && !pass_fault_f && !noop_f &&
+                                op_a_rdy[want_panel_f] && op_b_rdy[want_panel_f];
+              state_q  <= (pass_fault_f || noop_f) ? S_REPORT :
                           (is_br_f ? S_BRIDGE_START : S_START);
             end
           end
@@ -1137,10 +1170,7 @@ module sxrv_mxu #(
             end
           end
           S_RUN: begin
-            if (mx_done) begin
-              state_q <= S_REPORT;
-              pass_claimed_q <= 1'b0;
-            end
+            if (mx_done) state_q <= S_REPORT;
           end
           S_BRIDGE_START: begin
             if (is_br_cow_op_q) begin

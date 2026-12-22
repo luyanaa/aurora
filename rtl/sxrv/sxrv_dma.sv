@@ -126,6 +126,15 @@ module sxrv_dma #(
     parameter bit          PACK    = 1'b0,
     parameter int unsigned PK_ROWS = 32,
     parameter int unsigned PK_WORDS = 8,
+    // Operand-panel destination geometry for the streaming frontend. With PANEL_DST a descriptor
+    // whose destination falls in the panel window must name a whole panel row: expanded rows are
+    // 4*PANEL_WORDS bytes with a matching destination stride and 1..PANEL_MAX_STEPS rows at a buffer
+    // base; packed rows are one contiguous byte transfer of PANEL_WORDS*steps bytes with elem = 1 B.
+    parameter bit          PANEL_DST        = 1'b0,
+    parameter logic [63:0] PANEL_BASE       = 64'h0000_0000_4000_0000,
+    parameter logic [63:0] PANEL_SPAN       = 64'h0000_0000_0000_2000,
+    parameter int unsigned PANEL_WORDS      = 8,
+    parameter int unsigned PANEL_MAX_STEPS  = 8,
     // One source row of a tile, and that row in beats: the geometry `pack_ok_f` enforces and the
     // shape the sim-only check below compares the transposer's tally against.
     localparam int unsigned PK_ROW_BYTES = PK_WORDS * 4,
@@ -274,6 +283,44 @@ module sxrv_dma #(
   //     faults on what it can see, and a response error is the channel's business;
   //   * a transfer that asks to be transposed by a unit that cannot, or in a geometry the tile
   //     cannot hold. `flags[0]` is the request and `pack_ok_f` is the answer.
+  // Operand-panel destination legality. An expanded row is 4*PANEL_WORDS bytes, must be a
+  // whole row with the destination stride equal to it, at one of the four 1 KiB buffer bases,
+  // with 1..PANEL_MAX_STEPS rows that stay in that buffer. A packed descriptor (the +0x1000
+  // window) is one contiguous transfer of PANEL_WORDS*steps one-byte elements, a multiple of
+  // PANEL_WORDS bytes, rows = 1, dst stride 0 and at a buffer base. A descriptor outside the
+  // panel window is unaffected.
+  function automatic logic panel_ok_f(input logic [255:0] d);
+    logic [63:0] dst, off;
+    logic [31:0] dstr;
+    logic [15:0] rows;
+    logic [16:0] rb;
+    logic [16:0] max_packed;
+    if (!PANEL_DST) return 1'b1;
+    dst  = d[127:64];
+    if (!((dst >= PANEL_BASE) && (dst < (PANEL_BASE + PANEL_SPAN)))) return 1'b1;
+    off  = dst - PANEL_BASE;
+    dstr = d[191:160];
+    rows = d[207:192];
+    rb   = row_bytes_f(d);
+    max_packed = 17'(PANEL_MAX_STEPS * PANEL_WORDS);
+    if ((off & 64'h3FF) != 0) return 1'b0;
+    if (off < 64'h1000) begin
+      if (rb != 17'(PANEL_WORDS * 4)) return 1'b0;
+      if (dstr != 32'(PANEL_WORDS * 4)) return 1'b0;
+      if ((rows == 16'd0) || (rows > 16'(PANEL_MAX_STEPS))) return 1'b0;
+      if ((off + 64'(rows) * 64'(dstr)) > 64'h1000) return 1'b0;
+    end else begin
+      if (rows != 16'd1) return 1'b0;
+      if (d[226:224] != 3'd0) return 1'b0;
+      if (dstr != 32'd0) return 1'b0;
+      if (rb < 17'(PANEL_WORDS)) return 1'b0;
+      if (rb > max_packed) return 1'b0;
+      if ((rb % 17'(PANEL_WORDS)) != 17'd0) return 1'b0;
+      if ((int'(off[9:0]) + int'(rb)) > 1024) return 1'b0;
+    end
+    return 1'b1;
+  endfunction
+
   function automatic logic desc_ok_f(input logic [255:0] d);
     logic [2:0]             e;
     logic [ADDR_W-1:0]      mask;
@@ -285,7 +332,8 @@ module sxrv_dma #(
            (d[255:248] == '0) &&
            ((d[239:232] == 8'd0) || ((d[239:232] == 8'd1) && pack_ok_f(d))) &&
            ((d[63:0] & 64'(mask)) == '0) && ((d[127:64] & 64'(mask)) == '0) &&
-           ((d[63:0] & 64'(amask)) == '0) && ((d[127:64] & 64'(amask)) == '0);
+           ((d[63:0] & 64'(amask)) == '0) && ((d[127:64] & 64'(amask)) == '0) &&
+           panel_ok_f(d);
   endfunction
 
   // `flags[0]` asks the writes to be transposed, and a transpose is only meaningful if the tile is

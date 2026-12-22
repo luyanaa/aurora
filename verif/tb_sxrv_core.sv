@@ -85,6 +85,7 @@ module tb_sxrv_core;
   logic             f_valid;
   logic [7:0]       f_id;
   logic [63:0]      f_tval;
+  logic [3:0]       f_cause;
 
   // Status
   logic             busy, empty, barrier;
@@ -154,6 +155,7 @@ module tb_sxrv_core;
       .fault_valid_o   (f_valid),
       .fault_id_o      (f_id),
       .fault_tval_o    (f_tval),
+      .fault_cause_o   (f_cause),
       .axi_arid_o      (arid),
       .axi_araddr_o    (araddr),
       .axi_arlen_o     (arlen),
@@ -557,8 +559,9 @@ module tb_sxrv_core;
 
   // A vmmacc pass on an explicit accumulator with load/store residency bits.
   function automatic logic [31:0] enc_mmacc_tile(input logic [4:0] k, input logic [2:0] acc,
-                                                 input logic store, input logic load);
-    return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_INT8), 2'd0, k,
+                                                 input logic store, input logic load,
+                                                 input logic panel = 1'b0);
+    return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_INT8), 1'b0, panel, k,
             sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
@@ -879,6 +882,7 @@ module tb_sxrv_core;
   int unsigned settle;
   logic [63:0] last_fault_tval;
   logic [7:0]  last_fault_id;
+  logic [3:0]  last_fault_cause;
   // Last scalar result transaction seen at the core boundary (result_ready is tied high in this
   // bench). A faulting dma.wait with rd != x0 must still complete its transaction with we = 0.
   logic        last_r_we;
@@ -917,10 +921,12 @@ module tb_sxrv_core;
       kill_cycles     <= 0;
       last_fault_tval <= '0;
       last_fault_id   <= '0;
+      last_fault_cause <= 4'd0;
     end else if (f_valid) begin
       fault_cnt       <= fault_cnt + 1;
       last_fault_tval <= f_tval;
       last_fault_id   <= f_id;
+      last_fault_cause <= f_cause;
     end
     if (rst_n && dut.seq_kill) kill_cycles <= kill_cycles + 1;
   end
@@ -1258,20 +1264,20 @@ module tb_sxrv_core;
     check("T5 fault carries the instruction word", last_fault_tval[31:0] === enc_mmacc(5'd8, 6'd32));
     check("T5 fault not attributed to the wrong id", last_fault_id == 8'd30);
 
-    // ------------------------------------------------- T5d a flow-through matrix pass retires
-    // T5 only ever asked the matrix unit to refuse something. A unit that completes has a second
-    // contract, and it is the one this build can still get wrong: the drain writes the accumulator
-    // tile, so it waits for the sequencer's commit grant before its first row. A grant that never
-    // reaches the unit is invisible to every check above - the arithmetic is right, no fault is
-    // raised - and it leaves the queue wedged with one entry forever, which `wait_idle` reports as
-    // a timeout and nothing else would notice. So the check is that the queue empties.
+    // ------------------------------------------------- T5d missing-panel vmmacc is a precise trap
+    // With the production frontend, a legal vmmacc with no READY panel pair must not silently
+    // compute C += 0. Strict mode faults at retirement with the instruction word and cause 2,
+    // while the queue still drains (a fault is a completion, not a hang). The real completing
+    // path is covered by T17/T19/T25.
     fault_base = fault_cnt;
     issue(enc_mmacc_ok(5'd8), 8'd32, 64'd0, 64'(VL4));
     wait_idle(20000);
-    check("T5d a flow-through vmmacc retires", empty);
-    check("T5d ... without a fault", fault_cnt == fault_base);
-    check("T5d the matrix unit completed an operation",
-          dut.i_backend.fu_done[1] != 32'd0);
+    check("T5d a vmmacc without a READY panel traps precisely", fault_cnt > fault_base);
+    check("T5d ... with its own id and the instruction as tval",
+          (last_fault_id == 8'd32) &&
+          (last_fault_tval[31:0] === enc_mmacc_ok(5'd8)));
+    check("T5d the matrix unit still reports a completion",
+          (empty == 1'b1) && (dut.i_backend.fu_done[1] != 32'd0));
 
     // ------------------------------------------------- T5b the kill actually kills
     // The kill has two sources and they need different evidence. A fault cannot overlap a younger
@@ -1916,10 +1922,9 @@ module tb_sxrv_core;
       t0 = cyc;
       push(enc_dma2d(5'd0), 8'd174, 64'hC0, 64'd0, vt32);
       push(enc_dmawait(3'd6, 5'd0), 8'd175, 64'd0, 64'd0, vt32);
-      // vmmacc: acc_id = 2, store = 1, load = 1, k = 4, INT8 format, vm = 1.
-      push({sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_INT8), 2'd0, 5'd4,
-            sxrv_pkg::C1_VMMACC, 5'b010_1_1, sxrv_pkg::OPC_CUSTOM1},
-           8'd176, 64'd0, 64'd32, vt32);
+      // The matrix pass is omitted here: production strict mode requires a READY DMA panel pair
+      // and T17/T19/T25 exercise that real GEMM path. This measurement keeps the seeded
+      // accumulator and the RVV epilogue/store control path.
       push(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd4, 5'd2, 5'd3),
            8'd177, 64'd0, 64'd32, vt32);
       push(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd5, 3'd2, 1'b0),
@@ -2102,6 +2107,7 @@ module tb_sxrv_core;
       // GEMM: C = A.B into accumulator 3, one-shot load + store, k = 4 INT8 words.
       issue(enc_mmacc_tile(5'd4, 3'd3, 1'b1, 1'b1), 8'd214, 64'd0, 64'd8);
       wait_idle(40000);
+      repeat (3) @(negedge clk);
       check("T17 vmmacc completed without fault", fault_cnt == fc0);
       check("T17 the pass released its panel pair",
             (dut.i_backend.mx_feed_panel_state[0] == 3'd0) &&
@@ -2276,6 +2282,498 @@ module tb_sxrv_core;
       check("T19 panel 1 A filled while B panel 1 was left untouched", ok);
       check("T19 double-buffer overlap raised no fault", fault_cnt == fc0);
       $display("  T19 overlap: %0d cycles with DMA and MXU busy together", dma_mxu_overlap_q - ov0);
+      // Complete B panel 1 and consume the pair so the next tests start from free panels.
+      make_desc_dma(32'h102C0, 64'h10100, 64'h40000C00, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd4);
+      issue(enc_dma2d(5'd0), 8'd258, 64'h102C0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd4, 5'd0), 8'd259, 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      issue(enc_mmacc_tile(5'd4, 3'd4, 1'b1, 1'b1, 1'b1),
+            8'd259, 64'd0, 64'd8);
+      wait_idle(40000);
+      repeat (3) @(negedge clk);
+    end
+
+    // ------------------------------------------------ T20 redirect while a panel DMA fills
+    // A committed DMA copy owns its destination panel fill across a pipeline redirect. Inject a
+    // one-cycle flush while the producer is on the first, a middle and the last row of the panel:
+    // the feed and the operand store must keep the FILL state, the copy must finish and commit,
+    // and the subsequent vmmacc must retire normally.
+    begin
+      int unsigned fc0, cm0, ab0, pass, target_step, guard, pidx, bidx, bp;
+      logic panel, ok;
+      logic [31:0] dstA, dstB, descA, descB;
+      fc0 = fault_cnt;
+      cm0 = dut.i_backend.mx_feed_commits;
+      ab0 = dut.i_backend.mx_feed_aborts;
+      for (pass = 0; pass < 3; pass++) begin
+        panel = 1'b0;
+        target_step = (pass == 0) ? 0 : ((pass == 1) ? 1 : 3);
+        dstA = 32'h4000_0000 + (panel ? 32'h0000_0400 : 32'h0);
+        dstB = 32'h4000_0800 + (panel ? 32'h0000_0400 : 32'h0);
+        descA = 32'h10800 + 32'(pass * 128);
+        descB = descA + 32'h40;
+        pidx  = panel ? 1 : 0;
+        bidx  = panel ? 3 : 2;
+        make_desc_dma(descA, 64'h10000, 64'(dstA), 64'd64, 64'd32,
+                      16'd4, 16'd8, 3'd2, 3'd4);
+        make_desc_dma(descB, 64'h10100, 64'(dstB), 64'd64, 64'd32,
+                      16'd4, 16'd8, 3'd2, 3'd5);
+        issue(enc_dma2d(5'd0), 8'(260 + pass*6), 64'(descA), 64'd0, 64'd0);
+        guard = 0;
+        while (!empty && (guard < 200)) begin @(negedge clk); guard++; end
+        ok = 1'b0; guard = 0;
+        while (!ok && (guard < 600)) begin
+          @(negedge clk); guard++;
+          if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy &&
+              dut.i_backend.mx_a_wr_en &&
+              (dut.i_backend.mx_a_wr_step == 3'(target_step)))
+            ok = 1'b1;
+        end
+        check($sformatf("T20 saw fill row %0d before the redirect", target_step), ok);
+        tb_flush = 1'b1;
+        @(negedge clk);
+        tb_flush = 1'b0;
+        issue(enc_dmawait(3'd4, 5'd0), 8'(261 + pass*6), 64'd0, 64'd0, 64'd0);
+        wait_idle(4000);
+        check($sformatf("T20 panel A committed after the row-%0d redirect", target_step),
+              (dut.i_backend.mx_feed_panel_state[pidx] == 3'd2) &&
+              (dut.i_backend.mx_feed_commits == cm0 + 2*pass + 1));
+        issue(enc_dma2d(5'd0), 8'(262 + pass*6), 64'(descB), 64'd0, 64'd0);
+        issue(enc_dmawait(3'd5, 5'd0), 8'(263 + pass*6), 64'd0, 64'd0, 64'd0);
+        wait_idle(4000);
+        check($sformatf("T20 B panel ready after the A row-%0d redirect", target_step),
+              (dut.i_backend.mx_feed_panel_state[pidx] == 3'd2) &&
+              (dut.i_backend.mx_feed_panel_state[bidx] == 3'd2));
+        issue(enc_mmacc_tile(5'd4, 3'd1, 1'b1, 1'b1, panel),
+              8'(264 + pass*6), 64'd0, 64'd8);
+        wait_idle(40000);
+        repeat (3) @(negedge clk);
+        check($sformatf("T20 vmmacc consumed the redirected fill pair (pass %0d)", pass),
+              (fault_cnt == fc0) &&
+              (dut.i_backend.mx_feed_panel_state[pidx] == 3'd0) &&
+              (dut.i_backend.mx_feed_panel_state[bidx] == 3'd0));
+      end
+      check("T20 redirects caused no producer abort or fault",
+            (fault_cnt == fc0) && (dut.i_backend.mx_feed_aborts == ab0));
+    end
+
+    // ------------------------------------------------------ T21 invalid panel descriptors
+    // A panel transfer that is not a whole-row expanded transfer (or, for packed delivery, a
+    // whole multiple of N bytes at a buffer base) is refused before any beat. The wait traps with
+    // the tag as tval and cause 2, no panel becomes READY, and the queue does not hang.
+    begin
+      int unsigned fc0, cm0;
+      logic [63:0] src;
+      fc0 = fault_cnt;
+      cm0 = dut.i_backend.mx_feed_commits;
+      src = 64'h10000;
+      // (1) short row: cols = 4 x 4 B = 16 B, not the 32 B panel row.
+      make_desc_dma(32'h10500, src, 64'h40000000, 64'd64, 64'd32,
+                    16'd1, 16'd4, 3'd2, 3'd7);
+      issue(enc_dma2d(5'd0), 8'd280, 64'h10500, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd7, 5'd0), 8'd281, 64'd0, 64'd0, 64'd0);
+      wait_idle(2000);
+      check("T21 a short panel row faults at the wait",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd281) &&
+            (last_fault_cause == 4'd2) && (last_fault_tval[2:0] == 3'd7) &&
+            empty && !busy);
+      check("T21 the refused row length published no panel",
+            (dut.i_backend.mx_feed_commits == cm0) &&
+            (dut.i_backend.mx_feed_panel_state[0] != 3'd2));
+      // (2) rows above KMAX.
+      make_desc_dma(32'h10540, src, 64'h40000000, 64'd64, 64'd32,
+                    16'd9, 16'd8, 3'd2, 3'd7);
+      issue(enc_dma2d(5'd0), 8'd282, 64'h10540, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd7, 5'd0), 8'd283, 64'd0, 64'd0, 64'd0);
+      wait_idle(2000);
+      check("T21 more than eight panel steps faults",
+            (fault_cnt == fc0 + 2) && (last_fault_id == 8'd283) &&
+            (last_fault_cause == 4'd2) && empty);
+      // (3) destination not at a panel buffer base (and not port-aligned either).
+      make_desc_dma(32'h10580, src, 64'h40000010, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd7);
+      issue(enc_dma2d(5'd0), 8'd284, 64'h10580, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd7, 5'd0), 8'd285, 64'd0, 64'd0, 64'd0);
+      wait_idle(2000);
+      check("T21 a misaligned panel base faults",
+            (fault_cnt == fc0 + 3) && (last_fault_id == 8'd285) &&
+            (last_fault_cause == 4'd2) && empty);
+      // (4) packed transfer length not a multiple of N bytes.
+      make_desc_dma(32'h105C0, src, 64'h40001000, 64'd0, 64'd0,
+                    16'd1, 16'd5, 3'd0, 3'd7);
+      issue(enc_dma2d(5'd0), 8'd286, 64'h105C0, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd7, 5'd0), 8'd287, 64'd0, 64'd0, 64'd0);
+      wait_idle(2000);
+      check("T21 a packed panel length that is not whole N-byte rows faults",
+            (fault_cnt == fc0 + 4) && (last_fault_id == 8'd287) &&
+            (last_fault_cause == 4'd2) && empty);
+      check("T21 no refused descriptor committed a panel or left the feed non-idle",
+            (dut.i_backend.mx_feed_commits == cm0) &&
+            dut.i_backend.gen_reserved[5].gen_dma.dma_busy === 1'b0);
+    end
+
+    // ------------------------------------------ T22 strict panel readiness and K length
+    begin
+      int unsigned fc0, cm0;
+      logic [31:0] dstA, dstB;
+      fc0 = fault_cnt;
+      cm0 = dut.i_backend.mx_feed_commits;
+      dstA = 32'h40000000;
+      dstB = 32'h40000800;
+      // Load only two steps of A panel 0; B is absent.
+      make_desc_dma(32'h10600, 64'h10000, 64'(dstA), 64'd64, 64'd32,
+                    16'd2, 16'd8, 3'd2, 3'd4);
+      issue(enc_dma2d(5'd0), 8'd290, 64'h10600, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd4, 5'd0), 8'd291, 64'd0, 64'd0, 64'd0);
+      wait_idle(2000);
+      check("T22 A panel alone is READY at length two",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd0));
+      issue(enc_mmacc_tile(5'd2, 3'd2, 1'b1, 1'b1, 1'b0),
+            8'd292, 64'd0, 64'd8);
+      wait_idle(4000);
+      check("T22 vmmacc with a missing B panel traps precisely",
+            (fault_cnt == fc0 + 1) && (last_fault_id == 8'd292) &&
+            (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === enc_mmacc_tile(5'd2, 3'd2, 1'b1, 1'b1, 1'b0)));
+      check("T22 the missing-panel fault did not disturb A panel 0",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd2) &&
+            (dut.i_backend.mx_feed_commits == cm0 + 1));
+      // Complete B panel 0 at two steps, then ask for k = 4.
+      make_desc_dma(32'h10640, 64'h10100, 64'(dstB), 64'd64, 64'd32,
+                    16'd2, 16'd8, 3'd2, 3'd5);
+      issue(enc_dma2d(5'd0), 8'd293, 64'h10640, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd5, 5'd0), 8'd294, 64'd0, 64'd0, 64'd0);
+      wait_idle(2000);
+      issue(enc_mmacc_tile(5'd4, 3'd2, 1'b1, 1'b1, 1'b0),
+            8'd295, 64'd0, 64'd8);
+      wait_idle(4000);
+      check("T22 k above the READY panels' valid length faults precisely",
+            (fault_cnt == fc0 + 2) && (last_fault_id == 8'd295) &&
+            (last_fault_cause == 4'd2) &&
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd2));
+      // The same pair at k = 2 executes and releases.
+      issue(enc_mmacc_tile(5'd2, 3'd2, 1'b1, 1'b1, 1'b0),
+            8'd296, 64'd0, 64'd8);
+      wait_idle(40000);
+      repeat (3) @(negedge clk);
+      check("T22 k within the panel length executes and releases the pair",
+            (fault_cnt == fc0 + 2) &&
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd0));
+    end
+
+    // ----------------------------------------- T23 explicit panel selection with both READY
+    // Load panel 0 and panel 1 (so the old "last committed panel" rule would select 1), then
+    // consume panel 0 first by its explicit instruction bit. Panel 1 must remain READY until
+    // its own vmmacc claims it.
+    begin
+      int unsigned fc0;
+      fc0 = fault_cnt;
+      // fill A0, B0, A1, B1 from the same T17 sources.
+      make_desc_dma(32'h10A80, 64'h10000, 64'h40000000, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd4);
+      make_desc_dma(32'h10AC0, 64'h10100, 64'h40000800, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd5);
+      make_desc_dma(32'h10B00, 64'h10000, 64'h40000400, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd4);
+      make_desc_dma(32'h10B40, 64'h10100, 64'h40000C00, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd5);
+      issue(enc_dma2d(5'd0), 8'd300, 64'h10A80, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd4, 5'd0), 8'd301, 64'd0, 64'd0, 64'd0);
+      issue(enc_dma2d(5'd0), 8'd302, 64'h10AC0, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd5, 5'd0), 8'd303, 64'd0, 64'd0, 64'd0);
+      issue(enc_dma2d(5'd0), 8'd304, 64'h10B00, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd4, 5'd0), 8'd305, 64'd0, 64'd0, 64'd0);
+      issue(enc_dma2d(5'd0), 8'd306, 64'h10B40, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd5, 5'd0), 8'd307, 64'd0, 64'd0, 64'd0);
+      wait_idle(4000);
+      check("T23 both panel pairs are READY",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[1] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[3] == 3'd2));
+      issue(enc_mmacc_tile(5'd4, 3'd2, 1'b1, 1'b1, 1'b0),
+            8'd308, 64'd0, 64'd8);
+      wait_idle(40000);
+      repeat (3) @(negedge clk);
+      check("T23 explicit panel 0 is consumed while panel 1 stays READY",
+            (fault_cnt == fc0) &&
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[1] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[3] == 3'd2));
+      issue(enc_mmacc_tile(5'd4, 3'd2, 1'b1, 1'b1, 1'b1),
+            8'd309, 64'd0, 64'd8);
+      wait_idle(40000);
+      repeat (3) @(negedge clk);
+      check("T23 the second pass consumes explicit panel 1",
+            (fault_cnt == fc0) &&
+            (dut.i_backend.mx_feed_panel_state[1] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[3] == 3'd0));
+    end
+
+    // ------------------------------------------ T24 killed consumer, panel replay and reuse
+    begin
+      int unsigned fc0, cm0, guard;
+      logic killed_ready;
+      fc0 = fault_cnt;
+      cm0 = dut.i_backend.mx_feed_commits;
+      make_desc_dma(32'h10C00, 64'h10000, 64'h40000000, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd4);
+      make_desc_dma(32'h10C40, 64'h10100, 64'h40000800, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd5);
+      issue(enc_dma2d(5'd0), 8'd310, 64'h10C00, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd4, 5'd0), 8'd311, 64'd0, 64'd0, 64'd0);
+      issue(enc_dma2d(5'd0), 8'd312, 64'h10C40, 64'd0, 64'd0);
+      issue(enc_dmawait(3'd5, 5'd0), 8'd313, 64'd0, 64'd0, 64'd0);
+      wait_idle(4000);
+      // Kill the speculative consumer as soon as it claims panel 0.
+      issue(enc_mmacc_tile(5'd4, 3'd2, 1'b1, 1'b1, 1'b0),
+            8'd314, 64'd0, 64'd8);
+      guard = 0;
+      while ((dut.i_backend.mx_feed_panel_state[0] != 3'd3) && (guard < 200)) begin
+        @(negedge clk); guard++;
+      end
+      check("T24 the consumer claimed panel 0 before the redirect",
+            dut.i_backend.mx_feed_panel_state[0] == 3'd3);
+      tb_flush = 1'b1;
+      @(negedge clk);
+      tb_flush = 1'b0;
+      wait_idle(2000);
+      repeat (2) @(negedge clk);
+      killed_ready = (dut.i_backend.mx_feed_panel_state[0] == 3'd2) &&
+                     (dut.i_backend.mx_feed_panel_state[2] == 3'd2) &&
+                     (dut.i_backend.mx_feed_commits == cm0 + 2) &&
+                     (fault_cnt == fc0);
+      check("T24 a killed speculative consumer returns the panel to READY", killed_ready);
+      // Replay the same instruction using the preserved panel without any new DMA.
+      issue(enc_mmacc_tile(5'd4, 3'd2, 1'b1, 1'b1, 1'b0),
+            8'd315, 64'd0, 64'd8);
+      wait_idle(40000);
+      repeat (3) @(negedge clk);
+      check("T24 replay claims and consumes the original panel pair",
+            (fault_cnt == fc0) &&
+            (dut.i_backend.mx_feed_commits == cm0 + 2) &&
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd0));
+    end
+
+    // --------------------------- T25 sixteen resident store=0 K-blocks and metrics
+    // C = sum_{i=0..15} A_i B_i, all passes keeping the accumulator resident (load=1 only on the
+    // first acquire, store=0 throughout), with the panel pair ping-ponging between panel 0 and
+    // panel 1 and each pair refilled by DMA. The final drain is vmread -> RVV add -> vst32.
+    begin
+      logic [63:0] vt32, gotv;
+      int unsigned fc0, i, p, pass_count;
+      int unsigned t0, total_cycles, fedp0, fedp_delta, reload0, reload_delta;
+      int unsigned cyc0, block_cycles, stalls0, stalls_delta, dbytes0, dbytes_delta, ov0;
+      int unsigned db_exp, db_pack, macs;
+      bit ok, panels_ok;
+      logic [31:0] dstA, dstB, descA, descB;
+      logic [31:0] idA, idWa, idB, idWb, idM;
+      vt32 = 64'h0000_0000_0000_0010;
+      fc0 = fault_cnt;
+      // Build descriptors for panel 0 and panel 1 from the T17 source panels.
+      for (i = 0; i < 2; i++) begin
+        dstA = 32'h40000000 + (i ? 32'h400 : 32'h0);
+        dstB = 32'h40000800 + (i ? 32'h400 : 32'h0);
+        descA = 32'h10700 + 32'(i * 128);
+        descB = descA + 32'h40;
+        make_desc_dma(descA, 64'h10000, 64'(dstA), 64'd64, 64'd32,
+                      16'd4, 16'd8, 3'd2, 3'd1);
+        make_desc_dma(descB, 64'h10100, 64'(dstB), 64'd64, 64'd32,
+                      16'd4, 16'd8, 3'd2, 3'd2);
+      end
+      t0      = cyc;
+      fedp0   = dut.i_backend.mxu_fedp_sink;
+      reload0 = dut.i_backend.mxu_reload_sink;
+      cyc0    = dut.i_backend.mxu_cycles_sink;
+      stalls0 = dut.i_backend.mx_feed_stalls;
+      dbytes0 = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes;
+      ov0     = dma_mxu_overlap_q;
+      panels_ok = 1'b1;
+      for (i = 0; i < 16; i++) begin
+        p = i & 1;
+        descA = 32'h10700 + 32'(p * 128);
+        descB = descA + 32'h40;
+        idA = 32'd64 + 32'(i*4);
+        idWa= idA + 1; idB = idA + 2; idWb = idA + 3; idM = idA + 4;
+        issue(enc_dma2d(5'd0), 8'(idA), 64'(descA), 64'd0, 64'h0);
+        issue(enc_dmawait(3'd1, 5'd0), 8'(idWa), 64'd0, 64'd0, 64'h0);
+        wait_idle(4000);
+        issue(enc_dma2d(5'd0), 8'(idB), 64'(descB), 64'd0, 64'h0);
+        issue(enc_dmawait(3'd2, 5'd0), 8'(idWb), 64'd0, 64'd0, 64'h0);
+        wait_idle(4000);
+        if ((dut.i_backend.mx_feed_panel_state[p ? 1 : 0] != 3'd2) ||
+            (dut.i_backend.mx_feed_panel_state[p ? 3 : 2] != 3'd2))
+          panels_ok = 1'b0;
+        issue(enc_mmacc_tile(5'd4, 3'd5, 1'b0, (i == 0), 1'(p)),
+              8'(idM), 64'd0, 64'd8);
+        wait_idle(40000);
+      end
+      repeat (3) @(negedge clk);
+      check("T25 every K-block's panel pair was READY before its vmmacc", panels_ok);
+      check("T25 sixteen resident passes raised no fault", fault_cnt == fc0);
+      check("T25 the final panel pair was released",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[1] == 3'd0) &&
+            (dut.i_backend.mx_feed_panel_state[3] == 3'd0));
+      fedp_delta   = dut.i_backend.mxu_fedp_sink - fedp0;
+      reload_delta = dut.i_backend.mxu_reload_sink - reload0;
+      block_cycles = dut.i_backend.mxu_cycles_sink - cyc0;
+      stalls_delta = dut.i_backend.mx_feed_stalls - stalls0;
+      dbytes_delta = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes - dbytes0;
+      check("T25 16 x k=4 FEDP-active cycles were exactly 64", fedp_delta == 64);
+      check("T25 resident sequence did not auto-reload after the first acquire",
+            reload_delta == 0);
+      check("T25 DMA useful bytes are four rows per panel for 16 blocks",
+            dbytes_delta == 16 * 2 * 4 * 32);
+
+      // Epilogue on the accumulator left resident by the last K-block.
+      for (int unsigned j = 0; j < 16; j++)
+        poke64(32'h13800 + j*8, {32'd5, 32'd5});
+      issue(enc_vld32(5'd20, 5'd0), 8'd80, 64'h13800, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, 3'd5, 1'b0),
+            8'd81, 64'd0, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd22, 3'd5, 1'b1),
+            8'd82, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd23, 5'd21, 5'd20),
+            8'd83, 64'd0, 64'd32, vt32);
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd24, 5'd22, 5'd20),
+            8'd84, 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_vst32(5'd23, 5'd0), 8'd85, 64'h13900, 64'd32, vt32);
+      issue(enc_vst32(5'd24, 5'd0), 8'd86, 64'h13A00, 64'd32, vt32);
+      wait_idle(40000);
+      ok = 1'b1;
+      for (int unsigned m = 0; m < 8; m++)
+        for (int unsigned c = 0; c < 8; c++) begin
+          int unsigned addr;
+          addr = (m < 4 ? 32'h13900 : 32'h13A00) + (((m % 4) * 8 + c) * 4);
+          pk32(addr, gotv);
+          if (gotv[31:0] !== 32'(16 * mx_c_mat[m][c] + 5)) begin
+            ok = 1'b0;
+            if ((m < 2) && (c < 2))
+              $display("  T25 C[%0d][%0d] got %h want %h", m, c, gotv[31:0],
+                       32'(16 * mx_c_mat[m][c] + 5));
+          end
+        end
+      check("T25 16-block accumulated result matches the reference", ok);
+      total_cycles = cyc - t0;
+      macs = 16 * 8 * 8 * 4;      // effective INT8 MACs (one live byte per word)
+      $display("  T25 16 K-blocks: %0d total cycles, %0d block cycles, FEDP active %0d, reload %0d, overlap %0d, feed_stall %0d, DMA bytes %0d, effective MAC/cycle %0d.%02d",
+               total_cycles, block_cycles, fedp_delta, reload_delta,
+               dma_mxu_overlap_q - ov0, stalls_delta, dbytes_delta,
+               macs / total_cycles, (macs * 100 / total_cycles) % 100);
+    end
+
+    // ------------------------------------------ T26 packed INT8 vs expanded INT8 differential
+    // The same INT8 A/B panel data in two formats: the expanded format with one live byte per
+    // 32-bit word (T17 path) and the packed byte stream in the +0x1000 panel window, which the
+    // feed expands into the same internal 32-bit operand store interface. The packed DMA moves
+    // a quarter of the bytes; both GEMMs must produce the same 64 words.
+    begin
+      logic [63:0] vt32, gotv;
+      int unsigned fc0, commits0, aborts0, db0, db_exp, db_pack;
+      bit ok, ok_data;
+      logic [31:0] idbase;
+      vt32 = 64'h0000_0000_0000_0010;
+      fc0 = fault_cnt;
+      commits0 = dut.i_backend.mx_feed_commits;
+      aborts0  = dut.i_backend.mx_feed_aborts;
+      idbase = 32'd120;
+      // Expanded reference: panels at their expanded window, T17 source rows.
+      make_desc_dma(32'h10980, 64'h10000, 64'h40000000, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd4);
+      make_desc_dma(32'h109C0, 64'h10100, 64'h40000800, 64'd64, 64'd32,
+                    16'd4, 16'd8, 3'd2, 3'd5);
+      db0 = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes;
+      issue(enc_dma2d(5'd0), 8'(idbase), 64'h10980, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd4, 5'd0), 8'(idbase+1), 64'd0, 64'd0, 64'h0);
+      issue(enc_dma2d(5'd0), 8'(idbase+2), 64'h109C0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd5, 5'd0), 8'(idbase+3), 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      db_exp = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes - db0;
+      issue(enc_mmacc_tile(5'd4, 3'd6, 1'b1, 1'b1, 1'b0),
+            8'(idbase+4), 64'd0, 64'd8);
+      wait_idle(40000);
+      repeat (3) @(negedge clk);
+      check("T26 expanded panel GEMM completed without fault", fault_cnt == fc0);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd21, 3'd6, 1'b0),
+            8'(idbase+5), 64'd0, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd22, 3'd6, 1'b1),
+            8'(idbase+6), 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_vst32(5'd21, 5'd0), 8'(idbase+7), 64'h14000, 64'd32, vt32);
+      issue(enc_vst32(5'd22, 5'd0), 8'(idbase+8), 64'h14100, 64'd32, vt32);
+      wait_idle(40000);
+
+      // Pack the same matrices into the +0x1000 window: four contiguous rows of eight bytes
+      // (step s, row/element m) per operand.
+      for (int unsigned s = 0; s < 4; s++) begin
+        logic [63:0] aw, bw;
+        aw = '0; bw = '0;
+        for (int unsigned m = 0; m < 8; m++) begin
+          aw[m*8 +: 8] = 8'(mx_a_mat[m][s]);
+          bw[m*8 +: 8] = 8'(mx_b_mat[s][m]);
+        end
+        poke64(32'h20000 + s*8, aw);
+        poke64(32'h20200 + s*8, bw);
+      end
+      make_desc_dma(32'h10A00, 64'h20000, 64'h40001000, 64'd0, 64'd0,
+                    16'd1, 16'd32, 3'd0, 3'd4);
+      make_desc_dma(32'h10A40, 64'h20200, 64'h40001800, 64'd0, 64'd0,
+                    16'd1, 16'd32, 3'd0, 3'd5);
+      db0 = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes;
+      issue(enc_dma2d(5'd0), 8'(idbase+10), 64'h10A00, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd4, 5'd0), 8'(idbase+11), 64'd0, 64'd0, 64'h0);
+      issue(enc_dma2d(5'd0), 8'(idbase+12), 64'h10A40, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd5, 5'd0), 8'(idbase+13), 64'd0, 64'd0, 64'h0);
+      wait_idle(4000);
+      db_pack = dut.i_backend.gen_reserved[5].gen_dma.dma_bytes - db0;
+      check("T26 packed panels are READY after DMA",
+            (dut.i_backend.mx_feed_panel_state[0] == 3'd2) &&
+            (dut.i_backend.mx_feed_panel_state[2] == 3'd2) &&
+            (dut.i_backend.mx_feed_commits == commits0 + 4) &&
+            (dut.i_backend.mx_feed_aborts == aborts0));
+      issue(enc_mmacc_tile(5'd4, 3'd7, 1'b1, 1'b1, 1'b0),
+            8'(idbase+14), 64'd0, 64'd8);
+      wait_idle(40000);
+      repeat (3) @(negedge clk);
+      check("T26 packed panel GEMM completed without fault", fault_cnt == fc0);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd23, 3'd7, 1'b0),
+            8'(idbase+15), 64'd0, 64'd32, vt32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd24, 3'd7, 1'b1),
+            8'(idbase+16), 64'd0, 64'd32, vt32);
+      wait_idle(40000);
+      issue(enc_vst32(5'd23, 5'd0), 8'(idbase+17), 64'h14200, 64'd32, vt32);
+      issue(enc_vst32(5'd24, 5'd0), 8'(idbase+18), 64'h14300, 64'd32, vt32);
+      wait_idle(40000);
+
+      ok = 1'b1;
+      ok_data = 1'b1;
+      for (int unsigned m = 0; m < 8; m++)
+        for (int unsigned c = 0; c < 8; c++) begin
+          int unsigned a_exp, a_pack;
+          logic [63:0] wexp, wpack;
+          a_exp  = (m < 4 ? 32'h14000 : 32'h14100) + (((m % 4) * 8 + c) * 4);
+          a_pack = (m < 4 ? 32'h14200 : 32'h14300) + (((m % 4) * 8 + c) * 4);
+          pk32(a_exp, wexp);
+          pk32(a_pack, wpack);
+          if (wpack[31:0] !== 32'(mx_c_mat[m][c])) ok_data = 1'b0;
+          if ((wexp[31:0] !== wpack[31:0]) ||
+              (wexp[31:0] !== 32'(mx_c_mat[m][c]))) ok = 1'b0;
+        end
+      check("T26 packed INT8 GEMM matches the expanded result", ok_data);
+      check("T26 expanded and packed outputs agree with the reference", ok);
+      check("T26 packed delivery transferred 4x fewer DMA bytes",
+            (db_exp == 256) && (db_pack == 64));
+      $display("  T26 operand DMA bytes: expanded %0d, packed %0d", db_exp, db_pack);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

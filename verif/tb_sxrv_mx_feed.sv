@@ -15,7 +15,8 @@
 //   C  claim moves READY -> ACTIVE, an active buffer refuses DMA beats until release, and
 //      release moves ACTIVE -> RELEASE -> FREE;
 //   D  a mid-transfer error aborts the fill without a commit and a clean refill succeeds;
-//   E  ping-pong: panel 1 can be claimed ACTIVE while panel 0 is refilled and committed.
+//   E  ping-pong: panel 1 can be claimed ACTIVE while panel 0 is refilled and committed;
+//   F  a packed INT8 byte stream in the +0x1000 window expands to one live byte per word.
 
 `timescale 1ns/1ps
 
@@ -58,6 +59,7 @@ module tb_sxrv_mx_feed;
   logic [2:0]  b_step;
   logic [N-1:0][31:0] b_data;
   logic        claim_valid, claim_panel, release_valid, release_panel;
+  logic        cancel_valid, cancel_panel;
   logic        abort;
   logic [3:0][2:0] panel_state;
   logic [31:0] perf_commits, perf_aborts, perf_stalls;
@@ -98,6 +100,8 @@ module tb_sxrv_mx_feed;
       .panel_claim_panel_i  (claim_panel),
       .panel_release_valid_i(release_valid),
       .panel_release_panel_i(release_panel),
+      .panel_cancel_valid_i (cancel_valid),
+      .panel_cancel_panel_i (cancel_panel),
       .abort_o              (abort),
       .panel_state_o        (panel_state),
       .perf_commits_o       (perf_commits),
@@ -297,6 +301,7 @@ module tb_sxrv_mx_feed;
     dst_valid = 0; dst_last = 0; dst_addr = '0; dst_data = '0; dst_strb = '0;
     dst_err = 0; dst_fault = 0;
     claim_valid = 0; claim_panel = 0; release_valid = 0; release_panel = 0;
+    cancel_valid = 0; cancel_panel = 0;
     flush = 0;
     rd_panel = '0; rd_epoch = '0; rd_step = '0; rd_release = 0;
     repeat (3) @(posedge clk);
@@ -360,6 +365,22 @@ module tb_sxrv_mx_feed;
       dst_valid = 1'b0;
       dst_strb  = '0;
       check("C blocked beats count bridge stalls", perf_stalls > s0);
+      // A cancelled speculative consumer returns the panel to READY without releasing the
+      // producer's committed contents; the store stays READY and the same panel can be claimed
+      // again for replay.
+      @(negedge clk);
+      cancel_valid = 1'b1;
+      cancel_panel = 1'b0;
+      @(negedge clk);
+      cancel_valid = 1'b0;
+      idle_cycle();
+      check("C cancel returns ACTIVE to READY and keeps the committed panel",
+            (panel_state[0] == 3'd2) && (panel_state[2] == 3'd2) &&
+            a_rdy[0] && b_rdy[0]);
+      do_claim(1'b0);
+      idle_cycle();
+      check("C a replayed claim takes the preserved panel again",
+            (panel_state[0] == 3'd3) && (panel_state[2] == 3'd3));
       // Release the claimed panel: RELEASE for one cycle, then FREE, and the store returns IDLE.
       do_release(1'b0, 4'd1);
       #0;
@@ -422,12 +443,65 @@ module tb_sxrv_mx_feed;
       check("E panel 0 refilled and READY while panel 1 is ACTIVE",
             (panel_state[0] == 3'd2) && (panel_state[2] == 3'd2) &&
             (panel_state[1] == 3'd3) && (panel_state[3] == 3'd3));
-      do_release(1'b1, 4'd2);
+      do_release(1'b1, 4'd1);
       idle_cycle();
       idle_cycle();
       check("E panel 1 free after release while panel 0 stays READY",
             (panel_state[1] == 3'd0) && (panel_state[3] == 3'd0) &&
+            !a_rdy[1] && !b_rdy[1] &&
             (panel_state[0] == 3'd2) && (panel_state[2] == 3'd2));
+    end
+
+    // ------------------------------------------------------------------ packed INT8 expansion
+    // Four 8-byte beats in the packed window supply four steps of eight packed bytes each.
+    // The feed accumulates the byte count across beats and expands every byte into the low byte
+    // of a 32-bit word in the internal panel store.
+    begin
+      logic [63:0] d;
+      int unsigned bad;
+      for (int unsigned st = 0; st < 4; st++) begin
+        d = '0;
+        for (int unsigned w = 0; w < 8; w++)
+          d[w*8 +: 8] = word_of(1'b0, 1'b1, st, w)[7:0];
+        send_beat(PANEL_BASE + 32'h1400 + st*8, d, (st == 3));
+      end
+      repeat (6) @(negedge clk);
+      check("F packed A panel expanded and committed with four steps",
+            (panel_state[1] == 3'd2) && a_rdy[1] && (a_len[1] == 4'd4) &&
+            (a_epoch[1] == 4'd2));
+      for (int unsigned st = 0; st < 4; st++) begin
+        d = '0;
+        for (int unsigned w = 0; w < 8; w++)
+          d[w*8 +: 8] = word_of(1'b1, 1'b1, st, w)[7:0];
+        send_beat(PANEL_BASE + 32'h1C00 + st*8, d, (st == 3));
+      end
+      repeat (6) @(negedge clk);
+      check("F packed B panel at the packed-window buffer 3 commits",
+            (panel_state[3] == 3'd2) && b_rdy[1] && (b_len[1] == 4'd4) &&
+            (b_epoch[1] == 4'd2));
+      bad = 0;
+      for (int unsigned st = 0; st < 4; st++) begin
+        @(negedge clk);
+        rd_panel = 1'b1;
+        rd_epoch = 4'd2;
+        rd_step  = 3'(st);
+        #0;
+        for (int unsigned w = 0; w < 8; w++) begin
+          if (!a_rvalid || (a_rdata[w] !== {24'd0, word_of(1'b0, 1'b1, st, w)[7:0]}))
+            bad++;
+          if (!b_rvalid || (b_rdata[w] !== {24'd0, word_of(1'b1, 1'b1, st, w)[7:0]}))
+            bad++;
+        end
+      end
+      check("F packed bytes expand to one live byte per 32-bit word", bad == 0);
+      do_claim(1'b1);
+      idle_cycle();
+      do_release(1'b1, 4'd2);
+      idle_cycle();
+      idle_cycle();
+      check("F packed panel pair releases to FREE",
+            (panel_state[1] == 3'd0) && (panel_state[3] == 3'd0) &&
+            !a_rdy[1] && !b_rdy[1]);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

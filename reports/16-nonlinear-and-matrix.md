@@ -497,8 +497,8 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 | `rtl/sxrv/sxrv_mx_tilemap.sv` | 542 | eight accumulators, two slots, one pending version: allocation, publication, rollback, eviction, bridge pin/flush |
 | `rtl/sxrv/sxrv_mx_block.sv` | 752 | the block: PE array, active shadow, load / k-step / gate / store / copy sequencer, tails, counters, bridge row write |
 | `rtl/sxrv/sxrv_mx_bridge.sv` | 588 | VMRB half-tile gearbox: fill/drain windows, accepted-mask backpressure, COW row updates, zero, flush, kill, performance counters |
-| `rtl/sxrv/sxrv_mx_feed.sv` | 313 | DMA destination adapter and panel-state frontend: row assembly, FREE/FILLING/READY/ACTIVE/RELEASE, abort and ping-pong |
-| `rtl/sxrv/sxrv_mxu.sv` | 1208 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, the separate A/B panel stores, the completion, bridge observation |
+| `rtl/sxrv/sxrv_mx_feed.sv` | 445 | DMA destination adapter and panel-state frontend: row assembly, packed-INT8 expansion, FREE/FILLING/READY/ACTIVE/RELEASE, cancel, abort and ping-pong |
+| `rtl/sxrv/sxrv_mxu.sv` | 1238 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, separate A/B panel stores, strict panel semantics, explicit panel select, claim/release/cancel, bridge observation |
 | `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
 | `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
 | `verif/tb_sxrv_mx_block.sv` | 964 | the pass, the accumulation, the tails, backpressure, residency, preserve copy, counters, 699 checks |
@@ -506,9 +506,9 @@ implemented — it is still a proposal, and the order in §16.4 is unchanged.
 | `verif/tb_sxrv_mx_tilemap.sv` | 986 | shadow lifetime, cold-store preservation, protocol precedence, 1024-operation stress, bridge pin/flush, 10 757 checks |
 | `verif/tb_sxrv_mxu.sv` | 1441 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, VMRB control and counters, 7 952 checks |
 | `verif/tb_sxrv_vmrb.sv` | 943 | decode and the 32 x 32 bridge gearbox, COW half preservation, zero, flush, per-lane backpressure, kill, performance counters, 132 checks |
-| `verif/tb_sxrv_mx_feed.sv` | 438 | the streaming frontend: row assembly, strict panel states, claim/active refusal, error abort, ping-pong, 25 checks |
+| `verif/tb_sxrv_mx_feed.sv` | 512 | the streaming frontend: row assembly, strict panel states, claim/active refusal, cancel, error abort, ping-pong, packed expansion, 31 checks |
 
-`make sim-mx` runs all eight: **19 815 checks, 0 errors**. `make lint` adds the modules and a
+`make sim-mx` runs all eight: **19 821 checks, 0 errors**. `make lint` adds the modules and a
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — plus the
 streaming frontend at N = 32 / 64-byte beats — and is deliberately **outside** `make check` for the
@@ -2023,7 +2023,7 @@ retire_wait=0, reload=462, evict=420, with every accumulator's final tile matchi
 resident K-blocks on one accumulator: 192 block cycles (3 per pass vs 11 one-shot; 6 per op including
 handshake), exact FEDP-active count, and zero reload/stall/retire-wait. `make sim-mx` ran six
 benches at that point - 161 + 50 + 699 + 39 + 10731 + 7940 = **19 620 checks, 0 errors**; with
-§16.20's bridge bench, §16.21's frontend bench and their additions the total is **19 815 checks, 0 errors**.
+§16.20's bridge bench, §16.21's frontend bench and their additions the total is **19 821 checks, 0 errors**.
 
 ### 16.19.6 What landed, and what remains
 
@@ -2077,14 +2077,14 @@ All three implementation steps from the plan have landed:
 `make lint`, `make drivers` (38 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
 the 32 x 32 shapes, now including `sxrv_mx_feed` at N = 32), `make overlay` (all five patches apply),
 `make sim-shim` (64 checks, 0 errors), and `make soc-elab` (the patched CVA6 core, shim, backend
-and `tb_sxrv_soc`) pass. `make sim-mx` runs the matrix benches with **19 815 checks, 0 errors**
+and `tb_sxrv_soc`) pass. `make sim-mx` runs the matrix benches with **19 821 checks, 0 errors**
 (`tb_sxrv_mx_pe` 161, `tb_sxrv_mx_acc` 50, `tb_sxrv_mx_block` 699, `tb_sxrv_mx_operand` 39,
-`tb_sxrv_mx_tilemap` 10 757, `tb_sxrv_mxu` 7 952, `tb_sxrv_vmrb` 132, `tb_sxrv_mx_feed` 25;
+`tb_sxrv_mx_tilemap` 10 757, `tb_sxrv_mxu` 7 952, `tb_sxrv_vmrb` 132, `tb_sxrv_mx_feed` 31;
 the last three and the tile-map addition are described in §16.20.2–§16.21.1). `make check` exits 0
 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 200 checks, 0 errors after the
-T8/T21 fixes and the T22–T25 DMA/VIQ/kill-priority tests, `tb_sxrv_core` is 118 checks, 0 errors
-after T11–T19, `tb_sxrv_groupscore` is 56 checks, 0 errors, and the wrapper now propagates any
-bench failure into the make exit status.
+T8/T21 fixes and the T22–T25 DMA/VIQ/kill-priority tests, `tb_sxrv_core` is **161** checks, 0
+errors after T11–T26, `tb_sxrv_groupscore` is 56 checks, 0 errors, and the wrapper now propagates
+any bench failure into the make exit status.
 
 ## 16.20 The Vector–Matrix Register Bridge (VMRB)
 
@@ -2276,17 +2276,15 @@ the architectural register is 1 024 bytes, so `vmread` fills that whole destinat
 drains only the 128-byte half-tile windows; T15's 2 176-byte measurement is two `vmread` fills
 (2 048) plus one `vmwrite` drain (128).
 
-**Fused-path benchmark skeleton (T15).** T15 measures a DMA copy and wait (tag 6), a GEMM-shaped
-resident `vmmacc` on accumulator 2, and the RVV epilogue `vmread -> vadd -> vmwrite`, followed by a
-final `vmread -> vst32` store, all back-to-back with the issue queue kept full. The accumulator was
-seeded by `vmwrite` and the epilogue result is checked element for element through the round trip.
-Measured at the reduced geometry: **128 cycles total, bridge busy 48 cycles, 2 176 bytes, 5 copy
-cycles, 0 fill stalls, 9 drain stalls, 0 LSU conflicts**. The 9 drain-stall cycles are the `vmwrite`
-drain chaining behind the `vadd` that produces its source, which is exactly the term the counter is
-there to separate. T15 itself predates the real operand path and still uses the seeded-accumulator
-skeleton; §16.21 lands the shared DMA/vector backing memory, the operand frontend and the real
-`DMA -> A/B panel -> GEMM -> epilogue -> store` acceptance test (T17), so T15's cycle count is kept
-as the fused control-path baseline rather than the GEMM measurement.
+**Fused-path benchmark skeleton (T15).** T15 measures a DMA copy and wait (tag 6), the RVV
+epilogue `vmread -> vadd -> vmwrite`, and a final `vmread -> vst32` store, all back-to-back with the
+issue queue kept full. The accumulator was seeded by `vmwrite` and the epilogue result is checked
+element for element through the round trip. Measured at the reduced geometry: **122 cycles total,
+bridge busy 43 cycles, 2 176 bytes, 5 copy cycles, 0 fill stalls, 4 drain stalls, 0 LSU conflicts**.
+The matrix pass is no longer part of T15 because strict production mode refuses a `vmmacc` with no
+READY panel pair; §16.21 lands the shared DMA/vector backing memory, the operand frontend and the
+real `DMA -> A/B panel -> GEMM -> epilogue -> store` acceptance test (T17), so T15 remains only the
+fused epilogue/control-path baseline.
 
 ## 16.21 Matrix operand streaming frontend
 
@@ -2303,32 +2301,45 @@ explicitly the stage-1 model the review asked for.
 ### 16.21.2 The operand frontend and its DMA destination adapter (stage 2)
 
 `rtl/sxrv/sxrv_mx_feed.sv` is the adapter between `sxrv_dma`'s byte-strobed write beats and the
-MXU's two operand panel stores. A DMA descriptor aimed at the panel window
-(`0x4000_0000 .. 0x4000_0FFF`) is routed away from the AXI write queue by `sxrv_dma_axi`'s
-`PANEL_DST` tap; the offset decodes four 1 KiB buffers by `{operand, panel}` in bits [11:10], with
-each row's offset from its panel base selecting the K-step and the byte lane inside the row. The
-adapter assembles a complete N-word row from one or more beats (a wide beat is zero-padded to the
-row; a narrow beat accumulates through a row buffer) and emits one beat to the selected store.
-`start` opens a panel, `commit` publishes it on the DMA's final write beat, and an error or fault
-pulse aborts the fill: the store's FILL state is dropped and no incomplete panel is ever published.
-The DMA's `mem_idle` waits for the adapter's commit, so `dma.wait` sees the panel only after it is
-READY.
+MXU's two operand panel stores. A DMA descriptor aimed at the expanded panel window
+(`0x4000_0000 .. 0x4000_0FFF`) or the packed window (`0x4000_1000 .. 0x4000_1FFF`) is routed away
+from the AXI write queue by `sxrv_dma_axi`'s `PANEL_DST` tap; the offset decodes four 1 KiB buffers
+by `{operand, panel}` in bits [11:10]. Expanded rows select the K-step by row offset and assemble
+complete N-word rows from one or more byte-strobed beats (wide beats zero-pad; narrow beats
+accumulate through a row buffer). Packed INT8 rows accumulate one contiguous byte stream and the
+feed expands each byte into a separate N-word panel step (one live byte in the low byte of each
+32-bit word) during the commit cadence, reducing external operand traffic 4x while keeping the
+internal 32-bit operand-store interface unchanged. `start` opens a panel, `commit` publishes it on
+the DMA's final write beat (or the last expanded step), and an error or fault pulse aborts the fill:
+the store's FILL state is dropped and no incomplete panel is ever published. The DMA's `mem_idle`
+waits for the adapter's commit/expansion, so `dma.wait` sees the panel only after it is READY.
 
 The state table is explicit per operand/panel buffer: **FREE** (producer may open), **FILLING**
 (producer only), **READY** (MXU claimant may claim), **ACTIVE** (MXU pass owns it), **RELEASE**
 (one cycle after the unit releases, then FREE). The MXU exposes separate A and B write ports,
-separate epochs, `op_abort_i`, and claim/release sideband; `last_panel` moves only once both
-operands of a panel are READY. In the backend the release is automatic at pass completion
-(`op_release_auto_i = 1`); the standalone MXU bench leaves it off so its existing single-panel
-reuse tests keep their contract. `sxrv_dma` exports `wr_last_o` and `fault_pulse_o`;
-`sxrv_dma_axi` exports the tap and `sxrv_backend` wires it to the feed and the MXU.
+separate epochs, `op_abort_i`, strict-panel mode, explicit panel selection in instruction bit 20,
+and claim/release/cancel sideband. `last_panel` moves only once both operands of a panel are READY;
+production strict mode instead selects the explicitly encoded panel. In the backend the release is
+automatic at the matching post-retire publication (`ret_commit_valid_i`), while a killed
+speculative consumer emits a cancel that returns ACTIVE to READY without releasing the producer's
+panel; the standalone MXU bench leaves strict mode and auto-release off so its existing tests keep
+their legacy contract. Critically, a pipeline flush no longer feeds the operand store's fill-kill
+input (`op_store_flush = op_abort_i` only): DMA producer lifetime is independent of speculative
+Matrix consumer kill, and global reset clears all state. `sxrv_dma` validates panel descriptors at
+decode (`panel_ok_f`): expanded panels require whole rows of `4*PANEL_WORDS` bytes, matching
+destination stride, 1..8 rows at a 1 KiB buffer base; packed panels require one contiguous transfer
+of a multiple of `PANEL_WORDS` bytes (1..`MAX_STEPS*N`) at a buffer base; illegal descriptors fault
+before any beat. The DMA also exports `wr_last_o` and `fault_pulse_o`; `sxrv_dma_axi` exports the
+tap and `sxrv_backend` wires it to the feed and the MXU.
 
-`verif/tb_sxrv_mx_feed.sv` (**25 checks**) drives N = 8, KM = 8, 8-byte beats with two real
+`verif/tb_sxrv_mx_feed.sv` (**31 checks**) drives N = 8, KM = 8, 8-byte beats with two real
 operand stores attached and proves: a four-step A panel assembled from 16 partial beats commits at
 epoch 1, length 4 with exact data; the same for B; claim moves both operands READY -> ACTIVE, an
-active panel refuses DMA beats until release, and release passes through RELEASE to FREE; an error
-mid-fill aborts without commit and a clean refill succeeds; and panel 1 can be ACTIVE while panel 0
-is refilled and committed (ping-pong). The feed is also elaborated at N = 32, BYTES = 64 in
+active panel refuses DMA beats until release, cancel returns ACTIVE to READY with the committed
+panel intact and a replay claim succeeds, and release passes through RELEASE to FREE; an error
+mid-fill aborts without commit and a clean refill succeeds; panel 1 can be ACTIVE while panel 0 is
+refilled and committed; and a four-beat packed stream in the +0x1000 window expands into four
+steps of eight live low bytes with exact data. The feed is also elaborated at N = 32, BYTES = 64 in
 `make mx-elab`.
 
 ### 16.21.3 Real GEMM acceptance and double-buffer overlap (stage 3)
@@ -2343,15 +2354,45 @@ All 64 result words match an independent integer matmul: this is a real
 
 **T19, overlap.** Panel 0 is READY while the DMA starts an A-panel-1 copy without waiting and a
 `vmmacc` on panel 0 is issued behind it. The DMA and MXU are observed busy simultaneously for
-**19 cycles**, after which A panel 1 is READY and B panel 1 is still untouched. This is the
-double-buffer ownership rule working in the real core; the full steady-state loop that keeps both
-A and B streams loading across successive K-blocks and drives `T_block` to
-`max(T_DMA, T_compute)` is the next benchmark, not claimed here. The core remains the reduced
-8 x 8 geometry in simulation; `mx-elab` covers the 32 x 32 feed row width and `tb_sxrv_vmrb` the
-32 x 32 bridge, but a full 32 x 32 core-level integration run is still open. Thus the 8 x 8 byte
-figures (128 B half-tile, 1 024 B register; 2 176 B for T15's two fills and one drain) must not be
-scaled linearly to the 32 x 32 target (2 048 B half-tile, 2 048 B register; 6 KiB for two reads and
-one write).
+**19 cycles**, after which A panel 1 is READY and B panel 1 is still untouched (then B panel 1 is
+filled and the pair consumed to leave the bench clean). This is the double-buffer ownership rule
+working in the real core.
+
+**T20-T24, producer/consumer lifetime closeout.** T20 injects a one-cycle pipeline redirect while a
+committed DMA panel fill is on the first, middle and last row; the fill survives, commits READY and
+the following `vmmacc` consumes it, with no producer abort. T21 drives four illegal panel
+descriptors (short row, rows > 8, misaligned/non-buffer base, packed length not a multiple of N):
+each faults at `dma.wait` with cause 2 and the tag as tval, publishes no panel, and never hangs.
+T22 proves strict mode: a missing B panel faults precisely (leaving A READY and unreleased), k
+above a panel's valid length (`len = 2`, k = 4) faults without disturbing the panels, and the same
+pair at k = 2 executes and releases. T23 loads both panel pairs READY and consumes explicit panel 0
+first, observing panel 1 remain READY until its own explicit vmmacc. T24 kills a speculative
+consumer as soon as it claims panel 0; the feed returns the pair to READY, the replay claims and
+consumes the original panel with no new DMA, and commits stay unchanged.
+
+**T25, sixteen resident store=0 K-blocks.** Sixteen blocks ping-pong panel 0/1, each pair refilled
+by DMA and consumed with `load = 1` only on the first acquire and `store = 0` on all sixteen,
+followed by `vmread -> vadd -> vst32`. All 64 result words match `sum_{i=0..15} A_i B_i`. Measured:
+**1 406 total cycles, 72 MXU block cycles, 64 FEDP-active cycles (16 x k=4), 0 auto-reloads, 0
+DMA/MXU overlap cycles, 0 feed stalls, 4 096 useful DMA write bytes, 2.91 effective MAC/cycle**;
+the expanded row format moves 50% useful bytes on the DMA bus (4 096 useful of 8 192 beat bytes).
+The 0 overlap is because this correctness test waits for each panel pair before issuing its
+`vmmacc`; T19 owns the overlap measurement.
+
+**T26, packed INT8 vs expanded differential.** The same matrices are delivered in the expanded
+window and as a packed byte stream in the +0x1000 window; the feed expands each packed byte into
+the internal 32-bit word representation. Both GEMM results equal the independent matmul and each
+other, while operand DMA write bytes fall from **256 to 64 (4x)**. `tb_sxrv_mx_feed` group F also
+checks multi-beat packed expansion at N = 8 / 8-byte beats.
+
+Remaining validation from the review's list: T27 (random AXI back-pressure during a sustained
+ping-pong) still needs a ready-randomising slave wrapper, and T28 (a full 32 x 32 core-level
+end-to-end run) is still open; `mx-elab` covers the 32 x 32 block/unit/feed elaboration and
+`tb_sxrv_vmrb` the 32 x 32 bridge, while core simulation remains 8 x 8. The full steady-state
+two-stream A/B overlap loop and its `max(T_DMA, T_compute)` ratio are the next benchmark, not
+claimed here. Thus the 8 x 8 byte figures (128 B half-tile, 1 024 B register; 2 176 B for T15's
+two fills and one drain) must not be scaled linearly to the 32 x 32 target (2 048 B half-tile,
+2 048 B register; 6 KiB for two reads and one write).
 
 ## 16.22 Sources
 
