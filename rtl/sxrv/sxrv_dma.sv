@@ -155,6 +155,15 @@ module sxrv_dma #(
     output logic                    rd_valid_o,
     input  logic                    rd_ready_i,
     output logic [ADDR_W-1:0]       rd_addr_o,
+    // Second request channel: the engine can request two consecutive beats in one cycle when
+    // the row has two beats left. The port still receives one read-data beat per cycle.
+    output logic                    rd_valid2_o,
+    input  logic                    rd_ready2_i,
+    output logic [ADDR_W-1:0]       rd_addr2_o,
+    // End-of-row hints let the port close a read burst at the row boundary without waiting for
+    // the next row's first request to prove the address discontinuity.
+    output logic                    rd_eol_o,
+    output logic                    rd_eol2_o,
     // The data return: `rd_data_i` belongs to an accepted read whenever this is high, and reads
     // return in the order they were accepted (which every bus this will sit behind guarantees,
     // and which is what lets one counter serve as the in-flight tally).
@@ -424,7 +433,8 @@ module sxrv_dma #(
   endfunction
 
   // ------------------------------------------------------------------ channel issue
-  logic                       rd_issue, wr_pop, rd_return;
+  logic                       rd_issue, rd_issue2, wr_pop, rd_return;
+  logic [1:0]                 rd_issue_n_c;
   logic [CNT:0]               occupancy;      // beats buffered plus beats still in flight
   // A parallel shift of the strobes, one entry per issued read, drained in the same order: the
   // write side has no other way to know which beat of which row it is draining.
@@ -433,8 +443,10 @@ module sxrv_dma #(
   logic [PTR-1:0]             sp_wr_q, sp_rd_q;
   logic                       err_row_q;
   logic [BW-1:0]              sh_beat;
-  logic [BYTES-1:0]           strb_now;
-  logic                       body_rd_ok, body_wr_ok;
+  logic [BYTES-1:0]           strb_now, strb_now2;
+  logic                       body_rd_ok, body_rd2_ok, body_wr_ok;
+  logic [BW-1:0]              rbeat_next1_c, row_next1_c, rbeat_next2_c, row_next2_c;
+  logic [ADDR_W-1:0]          rd_addr2_c;
 
   assign sh_beat = BW'(SH);
 
@@ -444,12 +456,49 @@ module sxrv_dma #(
   // buffer by exactly the memory's read latency.
   assign body_rd_ok = (row_q < BW'(rows_q)) && (rbeat_q < beats_row_q) &&
                       (occupancy < (CNT + 1)'(FIFO));
+  always_comb begin
+    if (beats_row_q != '0) begin
+      if (rbeat_q == (beats_row_q - BW'(1))) begin
+        rbeat_next1_c = '0;
+        row_next1_c   = row_q + BW'(1);
+      end else begin
+        rbeat_next1_c = rbeat_q + BW'(1);
+        row_next1_c   = row_q;
+      end
+      if (rbeat_next1_c == (beats_row_q - BW'(1))) begin
+        rbeat_next2_c = '0;
+        row_next2_c   = row_next1_c + BW'(1);
+      end else begin
+        rbeat_next2_c = rbeat_next1_c + BW'(1);
+        row_next2_c   = row_next1_c;
+      end
+    end else begin
+      rbeat_next1_c = rbeat_q;
+      row_next1_c   = row_q;
+      rbeat_next2_c = rbeat_q;
+      row_next2_c   = row_q;
+    end
+  end
+  assign rd_addr2_c = src_q + (ADDR_W'(row_next1_c) * ADDR_W'(sstr_q)) +
+                      ADDR_W'(rbeat_next1_c << sh_beat);
+  assign body_rd2_ok = (state_q == S_BODY) && body_rd_ok &&
+                       (row_next1_c < BW'(rows_q)) &&
+                       (rbeat_next1_c < beats_row_q) &&
+                       ((int'(occupancy) + 2) <= int'(FIFO));
   assign rd_valid_o = (state_q == S_DESC) ? !dawait_q
                     : (state_q == S_BODY) ? body_rd_ok
                     : 1'b0;
   assign rd_addr_o  = (state_q == S_DESC) ? daddr_q
                     : src_q + (ADDR_W'(row_q) * ADDR_W'(sstr_q)) + ADDR_W'(rbeat_q << sh_beat);
-  assign rd_issue   = (state_q == S_BODY) && rd_valid_o && rd_ready_i;
+  assign rd_valid2_o = body_rd2_ok;
+  assign rd_addr2_o  = rd_addr2_c;
+  assign rd_eol_o    = (state_q == S_BODY) && (beats_row_q != '0) &&
+                       (rbeat_q == (beats_row_q - BW'(1)));
+  assign rd_eol2_o   = (state_q == S_BODY) && (beats_row_q != '0) &&
+                       (rbeat_next1_c == (beats_row_q - BW'(1)));
+  assign rd_issue    = (state_q == S_BODY) && rd_valid_o && rd_ready_i;
+  assign rd_issue2   = rd_issue && rd_valid2_o && rd_ready2_i;
+  assign rd_issue_n_c = {1'b0, rd_issue} + {1'b0, rd_issue2};
 
   // The strobes travel with the beat in a pipe drained in issue order.
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -463,7 +512,12 @@ module sxrv_dma #(
         spipe_q[sp_wr_q] <= strb_now;
         srow_q[sp_wr_q]  <= row_q[0];
       end
-      if (rd_issue) sp_wr_q <= sp_wr_q + PTR'(1);
+      if (rd_issue2) begin
+        spipe_q[PTR'(sp_wr_q + PTR'(1))] <= strb_now2;
+        srow_q[PTR'(sp_wr_q + PTR'(1))]  <= row_next1_c[0];
+      end
+      if (rd_issue)
+        sp_wr_q <= sp_wr_q + (rd_issue2 ? PTR'(2) : PTR'(1));
       // Descriptor fetch returns use the same read data channel but not the body strobe/row
       // pipe; only a body return pops the pipe head.
       if ((state_q == S_BODY) && rd_return) sp_rd_q <= sp_rd_q + PTR'(1);
@@ -498,6 +552,8 @@ module sxrv_dma #(
   // which row it is; they travel through the buffer with the data so the write side cannot mix up
   // two rows that share a beat index.
   assign strb_now   = ((rbeat_q == (beats_row_q - BW'(1))) && (rem_q != '0))
+                    ? (BYTES'(1) << rem_q) - BYTES'(1) : '1;
+  assign strb_now2  = ((rbeat_next1_c == (beats_row_q - BW'(1))) && (rem_q != '0))
                     ? (BYTES'(1) << rem_q) - BYTES'(1) : '1;
 
   // The configuration travels with the descriptor: the source base and pitch, the destination base,
@@ -805,12 +861,8 @@ module sxrv_dma #(
             // The two channels move independently: the read side runs ahead by up to FIFO beats
             // and the write side drains. Neither can stall the other for longer than the buffer.
             if (rd_issue) begin
-              if (rbeat_q == (beats_row_q - BW'(1))) begin
-                rbeat_q <= '0;
-                row_q   <= row_q + BW'(1);
-              end else begin
-                rbeat_q <= rbeat_q + BW'(1);
-              end
+              rbeat_q <= rd_issue2 ? rbeat_next2_c : rbeat_next1_c;
+              row_q   <= rd_issue2 ? row_next2_c  : row_next1_c;
             end
             // The beat's strobes are computed when it is *issued*, which is the cycle the read
             // side knows which beat of which row it is, and carried through the buffer with the
@@ -825,13 +877,10 @@ module sxrv_dma #(
             // version had them as two assignments in this block and the second silently won, so
             // the tally drifted up by the number of overlapping cycles until the read side
             // believed the buffer was full and the write side had nothing to drain.
-            if (rd_issue && rd_return) begin
-              inflight_q <= inflight_q;
-            end else if (rd_issue) begin
-              inflight_q <= inflight_q + CNT'(1);
-            end else if (rd_return) begin
-              inflight_q <= inflight_q - CNT'(1);
-            end
+            if (rd_return)
+              inflight_q <= inflight_q + CNT'(rd_issue_n_c) - CNT'(1);
+            else if (rd_issue)
+              inflight_q <= inflight_q + CNT'(rd_issue_n_c);
             if (wr_pop) begin
               wr_ptr_q <= wr_ptr_q + PTR'(1);
               perf_b_q <= perf_b_q + 32'($countones(wr_strb_o));

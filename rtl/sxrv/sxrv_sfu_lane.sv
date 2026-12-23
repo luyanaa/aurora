@@ -513,6 +513,72 @@ module sxrv_sfu_lane_micro #(
     end
   endfunction
 
+  // One element's reconstruction from its packed FMA result and the range
+  // metadata of its half.  Inactive elements become the old vd tail (vta=0)
+  // or zero (vta=1); special elements bypass the FMA and use the range value.
+  function automatic logic [36:0] micro_recon_half(
+      input sfu_op_e op,
+      input logic [31:0] fr,
+      input logic signed [9:0] eadj,
+      input logic sgn,
+      input logic special,
+      input logic [31:0] spval,
+      input logic active,
+      input logic [31:0] oldh,
+      input logic vta);
+    logic [31:0] r, pin;
+    logic [4:0]  fl;
+    logic [36:0] rr;
+    begin
+      r = 32'd0;
+      fl = 5'd0;
+      rr = '0;
+      pin = fr;
+      if (!active) begin
+        r = vta ? 32'h0 : oldh;
+      end else if (special) begin
+        r = spval;
+      end else begin
+        case (op)
+          SFU_EXP2, SFU_EXP: begin
+            rr = sfu_f32_scale_exp(fr, eadj);
+            r  = rr[31:0];
+            fl = rr[36:32];
+          end
+          SFU_LOG2: begin
+            r = fr; // the packed ADD micro-op already added the integer exponent
+          end
+          SFU_RCP: begin
+            pin = sgn ? {1'b1, fr[30:0]} : fr;
+            rr = sfu_f32_scale_exp(pin, eadj);
+            r  = rr[31:0];
+            fl = rr[36:32];
+          end
+          SFU_RSQRT: begin
+            rr = sfu_f32_scale_exp(fr, eadj);
+            r  = rr[31:0];
+            fl = rr[36:32];
+          end
+          SFU_SIN, SFU_COS: begin
+            r = fr ^ {sgn, 31'b0};
+          end
+          SFU_COSH: begin
+            if (eadj != 10'sd0) begin
+              rr = sfu_f32_scale_exp(fr, eadj);
+              r  = rr[31:0];
+              fl = rr[36:32];
+            end else begin
+              r = fr;
+            end
+          end
+          default: begin // activations: FMA output is the result
+            r = fr;
+          end
+        endcase
+      end
+      return {fl, r};
+    end
+  endfunction
 
       typedef enum logic [3:0] {
         M_IDLE = 4'd0,
@@ -535,10 +601,9 @@ module sxrv_sfu_lane_micro #(
       logic [CW-1:0]       elems_q;
       logic                vta_q;
       logic [EW-1:0]       g_q;
-      logic                phase_q;
       logic [ELEM_BITS-1:0] src_q, old_q;
       logic [31:0]         low_res_q, high_res_q;
-      logic [31:0]         fp_res_q;
+      logic [63:0]         fp_res_q;
       logic [4:0]          fp_stat_q;
       logic [4:0]          flags_q;
       logic [EW:0]         active_q;
@@ -555,39 +620,49 @@ module sxrv_sfu_lane_micro #(
       assign has_next = (g_q < last_g);
       assign nxt_g    = g_q + 1'b1;
 
-      logic cur_comp;
-      logic [31:0] range_x;
-      assign cur_comp = phase_q ? cur_m[1] : cur_m[0];
-      assign range_x  = phase_q ? src_q[63:32] : src_q[31:0];
+      // Both SEW-32 elements of the granule are reduced in parallel.  The
+      // packed FMA cell computes both halves in one operation; active halves
+      // feed their real reduced operands and inactive/special halves feed zero
+      // so a discarded element cannot raise flags into the operation's word.
+      logic        special_lo, special_hi;
+      logic [31:0] special_val_lo, special_val_hi;
+      logic [4:0]  range_flags_lo, range_flags_hi;
+      sfu_tbl_e    tbl_lo, tbl_hi;
+      logic [8:0]  seg_lo, seg_hi;
+      logic [15:0] residual_lo, residual_hi;
+      logic [31:0] t_fp32_lo, t_fp32_hi;
+      logic signed [9:0] exp_adj_lo, exp_adj_hi;
+      logic        sign_lo, sign_hi;
+      logic        active_lo_unused, active_hi_unused;
 
-      logic        special;
-      logic [31:0] special_val;
-      logic [4:0]  range_flags;
-      sfu_tbl_e    tbl;
-      logic [8:0]  seg;
-      logic [15:0] residual;
-      logic [31:0] t_fp32;
-      logic signed [9:0] exp_adj;
-      logic        sign_v;
-      logic        active_r;
+      sxrv_sfu_range u_range_lo (
+          .op_i(op_q), .x_i(src_q[31:0]),
+          .special_o(special_lo), .special_val_o(special_val_lo),
+          .flags_o(range_flags_lo), .tbl_o(tbl_lo), .seg_o(seg_lo),
+          .residual_o(residual_lo), .t_fp32_o(t_fp32_lo),
+          .exp_adj_o(exp_adj_lo), .sign_o(sign_lo), .active_o(active_lo_unused));
+      sxrv_sfu_range u_range_hi (
+          .op_i(op_q), .x_i(src_q[63:32]),
+          .special_o(special_hi), .special_val_o(special_val_hi),
+          .flags_o(range_flags_hi), .tbl_o(tbl_hi), .seg_o(seg_hi),
+          .residual_o(residual_hi), .t_fp32_o(t_fp32_hi),
+          .exp_adj_o(exp_adj_hi), .sign_o(sign_hi), .active_o(active_hi_unused));
 
-      sxrv_sfu_range u_range (
-          .op_i(op_q), .x_i(range_x),
-          .special_o(special), .special_val_o(special_val), .flags_o(range_flags),
-          .tbl_o(tbl), .seg_o(seg), .residual_o(residual), .t_fp32_o(t_fp32),
-          .exp_adj_o(exp_adj), .sign_o(sign_v), .active_o(active_r));
+      assign coeff_tbl_o[0] = 4'(tbl_lo);
+      assign coeff_tbl_o[1] = 4'(tbl_hi);
+      assign coeff_seg_o[0] = seg_lo;
+      assign coeff_seg_o[1] = seg_hi;
 
-      // Only channel 0 is used by the micro-sequenced option.
-      assign coeff_tbl_o[0] = 4'(tbl);
-      assign coeff_tbl_o[1] = 4'd0;
-      assign coeff_seg_o[0] = seg;
-      assign coeff_seg_o[1] = 9'd0;
+      logic calc_lo, calc_hi, any_calc;
+      assign calc_lo  = cur_m[0] && !special_lo;
+      assign calc_hi  = cur_m[1] && !special_hi;
+      assign any_calc = calc_lo || calc_hi;
 
-      // Micro-sequenced FMA/ADD requests through the lane's FP macro.
+      // Micro-sequenced packed FMA/ADD requests through the lane's FP macro.
       logic fp_launch_fma, fp_launch_add;
       logic fp_fire;
       always_comb begin
-        fp_launch_fma = (state_q == M_EXEC) && cur_comp && !special && !flush_i;
+        fp_launch_fma = (state_q == M_EXEC) && any_calc && !flush_i;
         fp_launch_add = (state_q == M_ADD_LAUNCH) && !flush_i;
         fp_valid_o = (fp_launch_fma || fp_launch_add) && !flush_i;
         fp_fmt_o   = 2'd2;
@@ -596,12 +671,25 @@ module sxrv_sfu_lane_micro #(
         fp_b_o     = 64'd0;
         fp_c_o     = 64'd0;
         if (fp_launch_fma) begin
-          fp_a_o = {32'h0, t_fp32};
-          fp_b_o = {32'h0, coeff_data_i[0][31:0]};
-          fp_c_o = {32'h0, coeff_data_i[0][63:32]};
+          if (calc_lo) begin
+            fp_a_o[31:0] = t_fp32_lo;
+            fp_b_o[31:0] = coeff_data_i[0][31:0];
+            fp_c_o[31:0] = coeff_data_i[0][63:32];
+          end
+          if (calc_hi) begin
+            fp_a_o[63:32] = t_fp32_hi;
+            fp_b_o[63:32] = coeff_data_i[1][31:0];
+            fp_c_o[63:32] = coeff_data_i[1][63:32];
+          end
         end else if (fp_launch_add) begin
-          fp_a_o = {32'h0, fp_res_q};
-          fp_b_o = {32'h0, sfu_int_to_f32(exp_adj)};
+          if (calc_lo) begin
+            fp_a_o[31:0] = fp_res_q[31:0];
+            fp_b_o[31:0] = sfu_int_to_f32(exp_adj_lo);
+          end
+          if (calc_hi) begin
+            fp_a_o[63:32] = fp_res_q[63:32];
+            fp_b_o[63:32] = sfu_int_to_f32(exp_adj_hi);
+          end
         end
       end
       assign fp_fire = fp_valid_o && fp_ready_i;
@@ -633,52 +721,15 @@ module sxrv_sfu_lane_micro #(
         if (!flush_i && (state_q == M_WRITE)) wr_en_o = 1'b1;
       end
 
-      // Reconstruction combinational result for M_RECON.
-      logic [31:0] recon_res;
-      logic [4:0]  recon_fl;
+      // Reconstruction combinational results for both halves in M_RECON.
+      logic [36:0] recon_lo, recon_hi;
       always_comb begin
-        logic [36:0] rr;
-        logic [31:0] pin;
-        recon_res = fp_res_q;
-        recon_fl  = 5'd0;
-        rr = '0;
-        pin = fp_res_q;
-        case (op_q)
-          SFU_EXP2, SFU_EXP: begin
-            rr = sfu_f32_scale_exp(fp_res_q, exp_adj);
-            recon_res = rr[31:0];
-            recon_fl  = rr[36:32];
-          end
-          SFU_LOG2: begin
-            recon_res = fp_res_q; // the ADD micro-op already added e
-          end
-          SFU_RCP: begin
-            pin = sign_v ? {1'b1, fp_res_q[30:0]} : fp_res_q;
-            rr = sfu_f32_scale_exp(pin, exp_adj);
-            recon_res = rr[31:0];
-            recon_fl  = rr[36:32];
-          end
-          SFU_RSQRT: begin
-            rr = sfu_f32_scale_exp(fp_res_q, exp_adj);
-            recon_res = rr[31:0];
-            recon_fl  = rr[36:32];
-          end
-          SFU_SIN, SFU_COS: begin
-            recon_res = fp_res_q ^ {sign_v, 31'b0};
-          end
-          SFU_COSH: begin
-            if (exp_adj != 10'sd0) begin
-              rr = sfu_f32_scale_exp(fp_res_q, exp_adj);
-              recon_res = rr[31:0];
-              recon_fl  = rr[36:32];
-            end else begin
-              recon_res = fp_res_q;
-            end
-          end
-          default: begin // activations: FMA output is the result
-            recon_res = fp_res_q;
-          end
-        endcase
+        recon_lo = micro_recon_half(op_q, fp_res_q[31:0], exp_adj_lo, sign_lo,
+                                    special_lo, special_val_lo, cur_m[0],
+                                    old_q[31:0], vta_q);
+        recon_hi = micro_recon_half(op_q, fp_res_q[63:32], exp_adj_hi, sign_hi,
+                                    special_hi, special_val_hi, cur_m[1],
+                                    old_q[63:32], vta_q);
       end
 
       always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -691,7 +742,6 @@ module sxrv_sfu_lane_micro #(
           elems_q <= '0;
           vta_q   <= 1'b0;
           g_q     <= '0;
-          phase_q <= 1'b0;
           src_q   <= '0;
           old_q   <= '0;
           low_res_q <= '0;
@@ -713,7 +763,6 @@ module sxrv_sfu_lane_micro #(
                 elems_q  <= elems_i;
                 vta_q    <= vta_i;
                 g_q      <= '0;
-                phase_q  <= 1'b0;
                 flags_q  <= '0;
                 fp_stat_q <= '0;
                 low_res_q <= '0;
@@ -749,30 +798,12 @@ module sxrv_sfu_lane_micro #(
               end
             end
             M_EXEC: begin
-              if (!cur_comp) begin
-                if (phase_q) begin
-                  high_res_q <= vta_q ? 32'h0 : old_q[63:32];
-                  state_q <= M_WRITE;
-                end else begin
-                  low_res_q <= vta_q ? 32'h0 : old_q[31:0];
-                  phase_q <= 1'b1;
-                end
-              end else if (special) begin
-                flags_q <= flags_q | range_flags;
-                if (phase_q) begin
-                  high_res_q <= special_val;
-                  state_q <= M_WRITE;
-                end else begin
-                  low_res_q <= special_val;
-                  phase_q <= 1'b1;
-                end
-              end else if (fp_fire) begin
-                state_q <= M_FMA_WAIT;
-              end
+              if (!any_calc) state_q <= M_RECON;
+              else if (fp_fire) state_q <= M_FMA_WAIT;
             end
             M_FMA_WAIT: begin
               if (fp_valid_i) begin
-                fp_res_q  <= fp_result_i[31:0];
+                fp_res_q  <= fp_result_i;
                 fp_stat_q <= fp_stat_q | fp_status_i;
                 state_q   <= (op_q == SFU_LOG2) ? M_ADD_LAUNCH : M_RECON;
               end
@@ -782,21 +813,19 @@ module sxrv_sfu_lane_micro #(
             end
             M_ADD_WAIT: begin
               if (fp_valid_i) begin
-                fp_res_q  <= fp_result_i[31:0];
+                fp_res_q  <= fp_result_i;
                 fp_stat_q <= fp_stat_q | fp_status_i;
                 state_q   <= M_RECON;
               end
             end
             M_RECON: begin
-              flags_q <= flags_q | range_flags | recon_fl | fp_stat_q;
-              if (phase_q) begin
-                high_res_q <= recon_res;
-                state_q <= M_WRITE;
-              end else begin
-                low_res_q <= recon_res;
-                phase_q <= 1'b1;
-                state_q <= M_EXEC;
-              end
+              low_res_q  <= recon_lo[31:0];
+              high_res_q <= recon_hi[31:0];
+              flags_q <= flags_q |
+                         (cur_m[0] ? range_flags_lo : 5'd0) |
+                         (cur_m[1] ? range_flags_hi : 5'd0) |
+                         recon_lo[36:32] | recon_hi[36:32] | fp_stat_q;
+              state_q <= M_WRITE;
             end
             M_WRITE: begin
               if (wr_accept_i) begin
@@ -804,7 +833,6 @@ module sxrv_sfu_lane_micro #(
                   state_q <= M_DONE;
                 end else begin
                   g_q <= nxt_g;
-                  phase_q <= 1'b0;
                   state_q <= M_FETCH;
                 end
               end
