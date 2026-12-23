@@ -265,6 +265,75 @@ module tb_sxrv_sfu_micro;
       check("SFU micro: elems=0 vta=0 copies old vd completely", ok);
     end
 
+    // Directed packed-pair tests: the two halves of one granule now share a
+    // single packed FMA and carry independent range/reconstruction metadata
+    // (different exponents, signs, special values, and small/large cosh paths).
+    begin
+      logic ok;
+      logic [63:0] got;
+      real apx, refv, err, bound;
+      // exp2(0.0)=1, exp2(1.0)=2: two different exponents in one packed FMA.
+      mem[1][0] = {32'h3F80_0000, 32'h0000_0000};
+      run_one(4'd1, got, flags);
+      check("SFU micro packed: exp2 distinct exponents",
+            (got === {32'h4000_0000, 32'h3F80_0000}) && ((flags & ~5'b1) == 5'd0));
+      // log2(2)=1, log2(8)=3: packed ADD path with independent integer exponents.
+      mem[1][0] = {32'h4100_0000, 32'h4000_0000};
+      run_one(4'd2, got, flags);
+      check("SFU micro packed: log2 distinct exponents",
+            (got === {32'h4040_0000, 32'h3F80_0000}) && ((flags & ~5'b1) == 5'd0));
+      // rcp(+2)=+0.5, rcp(-2)=-0.5: independent per-half signs and scale.
+      mem[1][0] = {32'hC000_0000, 32'h4000_0000};
+      run_one(4'd3, got, flags);
+      check("SFU micro packed: rcp opposite signs",
+            (got === {32'hBF00_0000, 32'h3F00_0000}));
+      // sin(0)=0, sin(0.5)=0.4794...: independent table/quadrant metadata.
+      mem[1][0] = {32'h3F00_0000, 32'h0000_0000};
+      run_one(4'd5, got, flags);
+      apx = sxrv_pkg::sxrv_f32_to_real(got[63:32]);
+      refv = sxrv_pkg::sxrv_f32_to_real(32'h3EF5_7744);
+      err = (apx > refv) ? (apx - refv) : (refv - apx);
+      bound = refv / 4096.0 + 1.0 / 32768.0;
+      check("SFU micro packed: sin mixed zero/nonzero pair",
+            (got[31:0] === 32'h0000_0000) && (err <= bound));
+      // cosh(0.5) small-table and cosh(12.0) large exp2 path in one granule.
+      mem[1][0] = {32'h4140_0000, 32'h3F00_0000}; // 12.0, 0.5
+      run_one(4'd8, got, flags);
+      apx = sxrv_pkg::sxrv_f32_to_real(got[63:32]);
+      refv = sxrv_pkg::sxrv_f32_to_real(32'h479E_F0B3); // cosh(12) reference
+      err = (apx > refv) ? (apx - refv) : (refv - apx);
+      bound = refv / 4096.0 + 1.0 / 32768.0;
+      check("SFU micro packed: cosh mixed small/large pair",
+            (got[31:0] === 32'h3F90_560C) && (err <= bound));
+      // Special in one half and normal in the other: no flags from the masked half.
+      mem[1][0] = {32'h3F80_0000, 32'h7F80_0000}; // high 1.0 ->2, low +Inf -> +Inf
+      run_one(4'd1, got, flags);
+      check("SFU micro packed: exp2 special low + normal high",
+            (got === {32'h4000_0000, 32'h7F80_0000}) && (flags == 5'b00001));
+      // Special high half: cos(+Inf)=qNaN with NV and cos(0)=1 low.
+      mem[1][0] = {32'h7F80_0000, 32'h0000_0000};
+      run_one(4'd6, got, flags);
+      check("SFU micro packed: cos special Inf high + zero low",
+            (got[31:0] === 32'h3F80_0000) && (got[63:32] === 32'h7FC0_0000) &&
+            ((flags & 5'b10000) != 5'd0));
+      // Inactive high half with hostile max-finite bits must not leak OF/NX or
+      // be computed: elems=1, vta=1 leaves high zero and flags only from low.
+      begin
+        logic ok2;
+        ok2 = 1'b1;
+        for (int g = 0; g < ELEMS; g++) begin
+          mem[1][g] = 64'h0;
+          mem[2][g] = 64'h1111_2222_3333_4444;
+          mem[3][g] = 64'hCAFE_BABE_1234_5678;
+        end
+        mem[1][0] = {32'h7F7F_FFFF, 32'h3F80_0000}; // hostile high, low 1.0
+        launch_wait(SFU_EXP2, 1, 1'b1);
+        if (mem[3][0] !== {32'd0, 32'h4000_0000}) ok2 = 1'b0;
+        if (flags !== 5'b00001) ok2 = 1'b0;
+        check("SFU micro packed: inactive high half masked, no OF leak", ok2);
+      end
+    end
+
     $display("SFU micro: vectors=%0d checks=%0d errors=%0d (bound=%0d exact=%0d flags=%0d)",
              SFU_NVEC, checks, errors, bad_bound, bad_exact, bad_flags);
     if (errors != 0) $fatal(1, "tb_sxrv_sfu_micro: %0d failure(s)", errors);

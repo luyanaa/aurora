@@ -2809,13 +2809,19 @@ for the large range). The FP32 coefficient pairs come from the same generated RO
 in `MICRO_MODE=1`. Because the lane FP macro is shared, the backend serialises
 VFU and SFU in this option: a VFU offer waits while SFU is busy, an SFU offer waits
 while VFU is busy, and a same-cycle two-port contention resolves in port-0 (older)
-order. The full 64-element RCP vector takes **417 cycles** in the Path A lane
-bench (`make sim-sfu-core-micro`); the real cvfpu variant runs the same vector
-suite through `fpnew_top` and the new T38 VFU→SFU→VFU handoff / fflags /
-non-default `frm` test.  Path A currently issues one FP32 element per FMA in the
-low half (the VFU packed path already retires two FP32 elements per FMA, L20);
-packing both SFU elements would need dual range/reconstruction state and a second
-coefficient lookup per element pair, which is not implemented in this pass.
+order. The full 64-element RCP vector takes **257 cycles** in the Path A lane
+bench with the behavioural macro (193 cycles against real cvfpu; it was 417
+cycles before the packed pair path below); the real cvfpu variant runs the same
+vector suite through `fpnew_top` and the T38 VFU→SFU→VFU handoff / fflags /
+non-default `frm` test.  Path A now packs **both SEW-32 elements of a granule in
+one FP32 FMA**: two `sxrv_sfu_range` instances feed the two coefficient ports and
+the packed macro, with each half carrying its own sign, exponent adjustment and
+special/inactive mask; inactive or special halves feed zero operands so a
+discarded element cannot leak flags. `log2` uses one packed ADD for both integer
+exponents, `sin/cos` apply per-half sign flips and `cosh` applies per-half
+exponent scaling during reconstruction.  Directed packed-pair tests cover
+different exponents, opposite RCP signs, mixed zero/nonzero sin, mixed
+small/large cosh, special+normal halves, and an inactive hostile high half.
 `tb_sxrv_sfu_fpu` separately covers the macro's multi-cycle output stages,
 credit/backpressure, flush with an outstanding FMA, packed FP32 true-FMA, FP64
 `OF|NX`, and RUP rounding.
@@ -2901,7 +2907,7 @@ milestone (not claimed here).
 | --- | --- | --- |
 | `tb_sxrv_sfu_math` (`make sim-sfu`) | 2 536 directed/sampled vectors incl. sin/cos/cosh, bounds/exact/flags | **3 checks, 0 errors** (bound=0, exact=0, flags=0) |
 | `tb_sxrv_sfu_lane` (`make sim-sfu`) | same 2 536 vectors + full 64-elem RCP pipeline (34 cycles), vta=0/1 tails, elems=0 | **10 checks, 0 errors** |
-| `tb_sxrv_sfu_micro` (`make sim-sfu`) | same 2 536 vectors + full 64-elem RCP (417 cycles), vta=0/1 tails, elems=0 | **9 checks, 0 errors** |
+| `tb_sxrv_sfu_micro` (`make sim-sfu`) | same 2 536 vectors + full 64-elem RCP (257 cycles), vta=0/1 tails, elems=0, packed distinct-half/special cases | **17 checks, 0 errors** |
 | `tb_sxrv_sfu_reduce` (`make sim-sfu`) | ordered vs unordered sum, max/min, NaN/Inf/FTZ flags, 8 integer ops at EW=32 plus EW=64 sum/min | **23 checks, 0 errors** |
 | `tb_sxrv_sfu_fpu` (`make sim-sfu-micro-fpu`) | real cvfpu two-stage multi-cycle, credit/backpressure, flush with outstanding FMA, packed FP32 true-FMA, FP64 OF\|NX, RUP | **18 checks, 0 errors** |
 | `tb_sxrv_core` T33–T40, Path B | new sin/cos/cosh end-to-end, table directory load/select/faults, old SFU suite, vl=0, VFU/SFU overlap, kill | **230 checks, 0 errors** |
@@ -2919,9 +2925,8 @@ backend changes.
 **What is not claimed yet.** Table load is a first-pass embedded-ROM directory
 (no external memory descriptor/DMA transfer yet, and arithmetic does not consume
 the selected slot); masked FP and SEW 64 SFU forms remain illegal; Path A is
-intentionally serialised and processes one FP32 element per FMA (packed two-element
-FMA evaluated, not implemented); reduction is verified standalone but has not yet
-been assigned OP-V decode entries or wired to a VRF streaming path; the full
+intentionally serialised at the backend; reduction is verified standalone but has
+not yet been assigned OP-V decode entries or wired to a VRF streaming path; the full
 GEMM+Softmax kernel therefore remains a follow-on integration item, while the
 GEMM epilogue envelope is ready for element-wise SiLU/Sigmoid/exp2/sin/cos using
 the SFU.
