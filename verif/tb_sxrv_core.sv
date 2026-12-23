@@ -641,11 +641,172 @@ module tb_sxrv_core #(
     return {f6, 1'b1, vs2, vs1, fmt, vd, sxrv_pkg::OPC_OP_V};
   endfunction
 
+  // The compare group: vd[i] = (vs2[i] <op> vs1[i]). The operands are the ones the
+  // architecture names, so the reference below compares vs2 against vs1 and not the other
+  // way round: the group is not symmetric the way an equality test is.
+  function automatic logic [31:0] enc_vcmp(input logic [5:0] f6, input logic [4:0] vd,
+                                            input logic [4:0] vs1, input logic [4:0] vs2);
+    return {f6, 1'b1, vs2, vs1, sxrv_pkg::F3_OPIVV, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // The vector-vector integer operations with the format stated.
+  //
+  // The funct6 space is not global: vsll and vmul have the *same* funct6 (100101) and
+  // they are told apart by the format alone. enc_opv picks the format from the funct6,
+  // so a shift cannot be encoded through it - it would come out as a multiply, which is
+  // what a first version of the shift test did. This encoder says which format it means.
+  function automatic logic [31:0] enc_ivv(input logic [5:0] f6, input logic [4:0] vd,
+                                          input logic [4:0] vs1, input logic [4:0] vs2);
+    return {f6, 1'b1, vs2, vs1, sxrv_pkg::F3_OPIVV, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // The .vx and .vi forms of the shift group. The .vx form names a scalar register in the
+  // rs1 field and takes the *value* of that register from the side band; the .vi form puts
+  // the immediate in the same field. The vs2 field still names the source vector in both
+  // forms - the immediate replaces the *second* source, not the first - so it is a real
+  // operand here and not a zero.
+  function automatic logic [31:0] enc_vx(input logic [5:0] f6, input logic [4:0] vd,
+                                          input logic [4:0] vs2, input logic [4:0] rs1);
+    return {f6, 1'b1, vs2, rs1, sxrv_pkg::F3_OPIVX, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vi(input logic [5:0] f6, input logic [4:0] vd,
+                                          input logic [4:0] vs2, input logic [4:0] imm);
+    return {f6, 1'b1, vs2, imm, sxrv_pkg::F3_OPIVI, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
   // The FP arithmetic the shared funct6 values cannot express through enc_opv: OPFVV with
   // an explicit funct6.
   function automatic logic [31:0] enc_opv_fp(input logic [5:0] f6, input logic [4:0] vd,
                                              input logic [4:0] vs1, input logic [4:0] vs2);
     return {f6, 1'b1, vs2, vs1, sxrv_pkg::F3_OPFVV, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // ---------------------------------------------------------------------------------
+  // The reference for the compare group
+  //
+  // The reference is written here, in the bench, from the architecture's definition of the
+  // group - and not from the hardware's answer. The operands are named the way the
+  // architecture names them: the predicate is a question about vs2 against vs1.
+  //
+  // The signed comparison is written out rather than leaned on: the sign bit decides which
+  // of the two unsigned orderings holds, and when the two signs agree the unsigned
+  // comparison of the low bits is the signed one.
+  // ---------------------------------------------------------------------------------
+  // The operands of T41. Element i of A is i, element i of B is A's element moved by one
+  // in one direction or the other, and one element is put into the sign bit so that the
+  // signed and the unsigned comparison disagree about it.
+  function automatic logic [63:0] t41_a(input int unsigned idx);
+    t41_a = (idx == 100) ? 64'h8000_0000_0000_0000 : 64'(idx);
+  endfunction
+
+  function automatic logic [63:0] t41_b(input int unsigned idx);
+    if (idx == 100) return 64'd0;
+    case (idx % 3)
+      0:       return t41_a(idx);          // equal
+      1:       return t41_a(idx) + 64'd1;  // B above A
+      default: return t41_a(idx) - 64'd1;  // B below A
+    endcase
+  endfunction
+
+  // x < y, signed and unsigned, on 64-bit elements.
+  function automatic bit t41_lt_s(input logic [63:0] x, input logic [63:0] y);
+    t41_lt_s = (x[63] != y[63]) ? x[63] : (x[63:0] < y[63:0]);
+  endfunction
+
+  function automatic bit t41_lt_u(input logic [63:0] x, input logic [63:0] y);
+    t41_lt_u = (x[63:0] < y[63:0]);
+  endfunction
+
+  // The predicate of element idx for the compare named by kind: 0 = seq, 1 = sne,
+  // 2 = slt, 3 = sltu, 4 = sle, 5 = sleu. The question is always asked of vs2 against vs1.
+  function automatic bit t41_pred(input int unsigned kind, input int unsigned idx);
+    logic [63:0] x, y;
+    x = t41_b(idx);   // vs2
+    y = t41_a(idx);   // vs1
+    case (kind)
+      0:    t41_pred = (x == y);
+      1:    t41_pred = (x != y);
+      2:    t41_pred = t41_lt_s(x, y);
+      3:    t41_pred = t41_lt_u(x, y);
+      4:    t41_pred = t41_lt_s(x, y) || (x == y);
+      default: t41_pred = t41_lt_u(x, y) || (x == y);
+    endcase
+  endfunction
+
+  // ---------------------------------------------------------------------------------
+  // The reference for the shift group
+  //
+  // The shift group is the one group where the *order* of the two operands is easy to get
+  // wrong and where a mistake is silent: a shift by the wrong amount is a number, not a
+  // fault. The architecture's order is `vsll.vv vd, vs2, vs1` - the value is vs2 and the
+  // amount is vs1 - and the reference below keeps that order.
+  //
+  // The amount is masked to log2(SEW) bits, so at SEW 64 an amount of 64 is a shift by zero.
+  // The values put the sign bit up on half the elements, so a logical right shift and an
+  // arithmetic one cannot be confused with each other.
+  // ---------------------------------------------------------------------------------
+  function automatic logic [63:0] t42_val(input int unsigned idx);
+    t42_val = (idx % 2 == 0) ? 64'(idx) : (64'h8000_0000_0000_0000 | 64'(idx));
+  endfunction
+
+  // The per-element shift amount: 0 to 64, so the masking of the amount is exercised too.
+  function automatic logic [63:0] t42_amt(input int unsigned idx);
+    t42_amt = 64'(idx % 65);
+  endfunction
+
+  // The expected element: kind 0 = left, 1 = logical right, 2 = arithmetic right.
+  function automatic logic [63:0] t42_ref(input int unsigned kind, input int unsigned idx,
+                                          input logic [63:0] amt);
+    logic [63:0] v;
+    logic [5:0]  s;
+    v = t42_val(idx);
+    s = amt[5:0];
+    case (kind)
+      0:       t42_ref = v << s;
+      1:       t42_ref = v >> s;
+      default: t42_ref = $signed(v) >>> s;
+    endcase
+  endfunction
+
+  // ---------------------------------------------------------------------------------
+  // The reference for the compare group's scalar and immediate forms
+  //
+  // The compare group has three forms, and the second and the third are the interesting
+  // ones: their second operand is not another vector but a scalar or an immediate, and a
+  // mistake in the operand order or in the sign of the immediate is a wrong mask rather
+  // than a fault. The questions below are the questions the vector-vector form asks, with
+  // the second value supplied instead of read.
+  //
+  // The element is always the vector one - the group asks "vs2 against vs1" - and the
+  // second value is the scalar or the immediate, which is the vs1 side.
+  //
+  // The immediate is the *signed* five-bit one the specification gives every vector
+  // immediate, so 31 is -1 and 15 is 15. The unsigned member reads the same bits as an
+  // unsigned value, which is how vmsleu.vi reaches the range 2^SEW-16 to 2^SEW-1.
+  // ---------------------------------------------------------------------------------
+  function automatic logic [63:0] t43_val(input int unsigned idx);
+    t43_val = (idx == 100) ? 64'h8000_0000_0000_0000 : 64'(idx);
+  endfunction
+
+  function automatic logic [63:0] t43_imm(input logic [4:0] imm);
+    t43_imm = {{59{imm[4]}}, imm};
+  endfunction
+
+  // The predicate for the member named by kind: 0 = seq, 1 = sne, 2 = slt, 3 = sltu,
+  // 4 = sle, 5 = sleu - the same numbering T41 uses.
+  function automatic bit t43_pred(input int unsigned kind, input int unsigned idx,
+                                  input logic [63:0] second);
+    logic [63:0] x;
+    x = t43_val(idx);
+    case (kind)
+      0:    t43_pred = (x == second);
+      1:    t43_pred = (x != second);
+      2:    t43_pred = t41_lt_s(x, second);
+      3:    t43_pred = t41_lt_u(x, second);
+      4:    t43_pred = t41_lt_s(x, second) || (x == second);
+      default: t43_pred = t41_lt_u(x, second) || (x == second);
+    endcase
   endfunction
 
   // vmmacc.k32: custom-1, funct3 = 000, k in [19:15], fmt in [24:22], vm = inst[25].
@@ -1153,6 +1314,68 @@ module tb_sxrv_core #(
       issue(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd3, 5'd1, 5'd2), 8'd3, 64'd0, vl);
       issue(enc_vst(5'd3, 5'd0), 8'd4, 64'(c_addr), vl);
       wait_idle(20000);
+    end
+  endtask
+
+  // The check for the shift group: every element of a stored result against the reference.
+  // The amount is per element in the .vv form and one value for the whole vector in the
+  // .vx and .vi forms, and `fixed` says which of the two the test is looking at.
+  task automatic check_shift(input string tag, input int unsigned kind,
+                             input int unsigned base, input int unsigned elems,
+                             input logic [63:0] fixed_amt, input bit fixed);
+    logic [63:0] w;
+    logic [63:0] amt;
+    int unsigned bad;
+    int unsigned shown;
+    begin
+      bad   = 0;
+      shown = 0;
+      for (int unsigned j = 0; j < elems; j++) begin
+        peek64(base + j*8, w);
+        amt = fixed ? fixed_amt : t42_amt(j);
+        if (w !== t42_ref(kind, j, amt)) begin
+          bad++;
+          if (shown < 4) begin
+            $display("  %s element %0d: got %h expected %h", tag, j, w, t42_ref(kind, j, amt));
+            shown++;
+          end
+        end
+      end
+      check(tag, bad == 0);
+    end
+  endtask
+
+  // The check for a mask: the sixteen bytes of the mask against the predicates the bench
+  // computed. The mask is stored as two granules of the destination register, so byte j of
+  // the mask is byte (j mod 8) of word (j / 8).
+  task automatic check_mask(input string tag, input int unsigned base,
+                            input int unsigned kind, input logic [63:0] second);
+    logic [7:0] exp_byte [16];
+    logic [63:0] w64;
+    int unsigned bad;
+    int unsigned shown;
+    begin
+      for (int unsigned jb = 0; jb < 16; jb++) begin
+        exp_byte[jb] = '0;
+        for (int unsigned ib = 0; ib < 8; ib++)
+          if (t43_pred(kind, 8*jb + ib, second)) exp_byte[jb] = exp_byte[jb] | (8'h01 << ib);
+      end
+      bad   = 0;
+      shown = 0;
+      for (int unsigned jb = 0; jb < 16; jb += 8) begin
+        peek64(base + jb, w64);
+        for (int unsigned ib = 0; ib < 8; ib++) begin
+          if (w64[8*ib +: 8] !== exp_byte[jb + ib]) begin
+            bad++;
+            if (shown < 4) begin
+              $display("  %s byte %0d: got %h expected %h", tag, jb + ib,
+                       w64[8*ib +: 8], exp_byte[jb + ib]);
+              shown++;
+            end
+          end
+        end
+      end
+      check(tag, bad == 0);
     end
   endtask
 
@@ -3833,6 +4056,244 @@ module tb_sxrv_core #(
               (last_fault_tval[31:0] === bad_instr));
         check("T40 Path A table operations allocate no VRF register", free_pr == free_before);
       end
+    end
+
+    // ------------------- T41 the compare group and the mask destination
+    //
+    // The compare group's result is a mask: one bit per element, packed, and every bit of the
+    // mask lives in lane 0's slice of the destination register. The test loads two vectors,
+    // compares them, and stores the destination's first two granules - which is the whole
+    // 128-bit mask at SEW 64, because a granule of the mask holds eight bytes and the mask
+    // has sixteen of them. The bytes are then compared against the predicates the bench
+    // computed itself, so the check is about the packed layout and not about a copy of the
+    // hardware's own answer.
+    //
+    // Six comparisons are run, one per member of the group, and each one is stored on its
+    // own so that a fault in one of them cannot hide behind another's answer.
+    begin
+      localparam int unsigned MASK_BYTES = VL4 / 8;   // 16: one bit per element, eight per byte
+      // The specification's funct6 codes, written out rather than taken from the package:
+      // the numbers are the point of the test, and a test that reads the machine's own
+      // constants cannot notice the machine numbering them differently. The group is
+      // vmseq, vmsne, vmsltu, vmslt, vmsleu, vmsle - the unsigned form of each pair first.
+      localparam logic [5:0] CMP_F6 [6] = '{6'h18,   // vmseq.vv
+                                           6'h19,   // vmsne.vv
+                                           6'h1B,   // vmslt.vv
+                                           6'h1A,   // vmsltu.vv
+                                           6'h1D,   // vmsle.vv
+                                           6'h1C};  // vmsleu.vv
+      logic [7:0]  exp_byte [MASK_BYTES];
+      logic [63:0] w64;
+      bit          ok;
+      int unsigned jb, ib, k, base;
+      int unsigned fc0;
+
+      // The operands.
+      for (i = 0; i < VL4; i++) begin
+        poke64(32'h5000 + i*8, t41_a(i));
+        poke64(32'h6000 + i*8, t41_b(i));
+      end
+
+      // The two sources. They are loaded once and every comparison reads them.
+      issue(enc_vld(5'd1, 5'd0), 8'd200, 64'h5000, 64'(VL4));
+      issue(enc_vld(5'd2, 5'd0), 8'd201, 64'h6000, 64'(VL4));
+      wait_idle(20000);
+
+      for (k = 0; k < 6; k++) begin
+        base = 32'h7000 + k * 32'h100;
+        fc0  = fault_cnt;
+        issue(enc_vcmp(CMP_F6[k], 5'd0, 5'd1, 5'd2), 8'(210 + k), 64'd0, 64'(VL4));
+        wait_idle(20000);
+        check($sformatf("T41 the comparison %0d does not fault", k), fault_cnt == fc0);
+        // The destination is the mask register, and the store reads it as an ordinary
+        // vector register: the first two granules of lane 0's slice are the whole mask.
+        issue(enc_vst(5'd0, 5'd0), 8'(220 + k), 64'(base), 64'd2);
+        wait_idle(20000);
+        // The expected bytes: the predicate of element i is bit i of the mask, and the mask
+        // is little-endian in the register, so element 8j+k is bit k of byte j.
+        for (jb = 0; jb < MASK_BYTES; jb++) begin
+          exp_byte[jb] = '0;
+          for (ib = 0; ib < 8; ib++)
+            if (t41_pred(k, 8*jb + ib)) exp_byte[jb] = exp_byte[jb] | (8'h01 << ib);
+        end
+        ok = 1'b1;
+        // The mask's bytes are the bytes of the destination's first granules: eight of them
+        // per granule, so byte j of the mask is byte (j mod 8) of word (j / 8).
+        for (jb = 0; jb < MASK_BYTES; jb += 8) begin
+          peek64(base + jb, w64);
+          for (ib = 0; ib < 8; ib++) begin
+            if (w64[8*ib +: 8] !== exp_byte[jb + ib]) begin
+              ok = 1'b0;
+              if (jb < 8)
+                $display("  T41 cmp %0d byte %0d: got %h expected %h", k, jb + ib,
+                         w64[8*ib +: 8], exp_byte[jb + ib]);
+            end
+          end
+        end
+        check($sformatf("T41 the comparison %0d wrote the packed mask", k), ok);
+      end
+
+      // The signed and the unsigned comparison disagree about one element - the one in the
+      // sign bit - so the two answers are not the same answer.
+      begin
+        logic [7:0] s_byte, u_byte;
+        // Element 100 is in byte 12, at bit 4. Byte 12 is byte 4 of the second word.
+        peek64(32'h7000 + 2 * 32'h100 + 8, w64);
+        s_byte = w64[32 +: 8];
+        peek64(32'h7000 + 3 * 32'h100 + 8, w64);
+        u_byte = w64[32 +: 8];
+        check("T41 the signed comparison says the sign-bit element is not below",
+              s_byte[4] == 1'b0);
+        check("T41 the unsigned comparison says the sign-bit element is below",
+              u_byte[4] == 1'b1);
+      end
+    end
+
+    // ------------------- T42 the shift group, end to end
+    //
+    // The shift group is the one group whose second operand is not another element to
+    // combine but an *amount*, so it is the group in which a mistake in the operand order
+    // is silent: a shift by the wrong amount is a number, not a fault. The test therefore
+    // drives all three forms - .vv with a per-element amount, .vx with a scalar amount and
+    // .vi with an immediate - and compares the stored results against a reference the bench
+    // computes from the operands.
+    //
+    // The immediate is the interesting form: the shift group takes an *unsigned* five-bit
+    // immediate, so 31 is 31 and not -1. Since the amount is masked to six bits at SEW 64,
+    // the two readings of 31 differ - 31 against 63 - and the test says so.
+    begin
+      localparam int unsigned SH_ELEMS = VL4;   // 128 elements at SEW 64
+      localparam logic [5:0] SH_F6 [3] = '{sxrv_pkg::F6_VSLL, sxrv_pkg::F6_VSRL,
+                                          sxrv_pkg::F6_VSRA};
+      int unsigned base;
+      int unsigned fc0;
+
+      // The values and the per-element amounts.
+      for (int unsigned j = 0; j < SH_ELEMS; j++) begin
+        poke64(32'h8000 + j*8, t42_val(j));
+        poke64(32'h9000 + j*8, t42_amt(j));
+      end
+      issue(enc_vld(5'd1, 5'd0), 8'd230, 64'h8000, 64'(SH_ELEMS));
+      issue(enc_vld(5'd2, 5'd0), 8'd231, 64'h9000, 64'(SH_ELEMS));
+      wait_idle(20000);
+
+      // The three vector-vector shifts: vsll.vv, vsrl.vv and vsra.vv. The value is v1 and
+      // the amount is v2, which is the architecture's order.
+      for (int unsigned k = 0; k < 3; k++) begin
+        base = 32'hA000 + k * 32'h400;
+        fc0  = fault_cnt;
+        issue(enc_ivv(SH_F6[k], 5'd4, 5'd2, 5'd1), 8'(240 + k), 64'd0, 64'(SH_ELEMS));
+        wait_idle(20000);
+        check($sformatf("T42 the shift %0d does not fault", k), fault_cnt == fc0);
+        issue(enc_vst(5'd4, 5'd0), 8'(250 + k), 64'(base), 64'(SH_ELEMS));
+        wait_idle(20000);
+        check_shift($sformatf("T42 the shift %0d produced the expected elements", k), k,
+                    base, SH_ELEMS, 64'd0, 1'b0);
+      end
+
+      // The scalar form: vsrl.vx with the amount in a scalar register. The value of the
+      // register comes through the side band, the way the machine receives it.
+      base = 32'hB000;
+      fc0  = fault_cnt;
+      issue(enc_vx(sxrv_pkg::F6_VSRL, 5'd4, 5'd1, 5'd10), 8'd260, 64'd5, 64'(SH_ELEMS));
+      wait_idle(20000);
+      check("T42 the scalar shift does not fault", fault_cnt == fc0);
+      issue(enc_vst(5'd4, 5'd0), 8'd261, 64'(base), 64'(SH_ELEMS));
+      wait_idle(20000);
+      check_shift("T42 the scalar shift produced the expected elements", 1, base, SH_ELEMS,
+                  64'd5, 1'b1);
+
+      // The immediate form: vsll.vi with an immediate of 31. An unsigned immediate of 31 is
+      // a shift by 31; a signed one would be a shift by -1, which the six-bit mask turns
+      // into 63, and the two answers are not the same.
+      base = 32'hC000;
+      fc0  = fault_cnt;
+      issue(enc_vi(sxrv_pkg::F6_VSLL, 5'd4, 5'd1, 5'd31), 8'd262, 64'd0, 64'(SH_ELEMS));
+      wait_idle(20000);
+      check("T42 the immediate shift does not fault", fault_cnt == fc0);
+      issue(enc_vst(5'd4, 5'd0), 8'd263, 64'(base), 64'(SH_ELEMS));
+      wait_idle(20000);
+      check_shift("T42 the immediate shift produced the expected elements", 0, base, SH_ELEMS,
+                  64'd31, 1'b1);
+    end
+
+    // ------------------- T43 the compare group's scalar and immediate forms
+    //
+    // The compare group has three forms, and the other two are the interesting ones: their
+    // second operand is not another vector but a scalar or an immediate. A mistake in the
+    // operand order, or in the sign of the immediate, is a wrong mask and not a fault, so
+    // the test asks every member of the group about the same vector and checks the mask
+    // against the predicates the bench computed itself.
+    //
+    // The vector has one element with the sign bit up, so the signed and the unsigned
+    // members disagree about it - and the two answers are not the same answer.
+    //
+    // The immediate form is the sharper one. The specification's five-bit vector immediate
+    // is signed, so 31 is -1 and not 31; and the unsigned member reads those same bits as
+    // an unsigned value, which is how vmsleu.vi reaches the range 2^SEW-16 to 2^SEW-1.
+    // Both readings of the field are tried, and the four members that have an immediate
+    // form are the four the specification gives one: vmseq, vmsne, vmsleu and vmsle.
+    begin
+      localparam int unsigned T43_ELEMS = VL4;    // 128 elements at SEW 64
+      localparam logic [63:0] T43_SCALAR = 64'd100;
+      // The funct6 of each member, in T41's order: vmseq, vmsne, vmslt, vmsltu, vmsle,
+      // vmsleu. The kind says which question each one asks, in the same numbering.
+      localparam logic [5:0]  T43_F6 [6]   = '{6'h18, 6'h19, 6'h1B, 6'h1A, 6'h1D, 6'h1C};
+      localparam logic [2:0]  T43_KIND[6] = '{3'd0, 3'd1, 3'd2, 3'd3, 3'd4, 3'd5};
+      // The immediate form: four members, twice, against an immediate of 15 and against an
+      // immediate of -1 (the field's 31).
+      localparam logic [5:0]  T43_VIF6 [8]   = '{6'h18, 6'h19, 6'h1D, 6'h1C,
+                                                  6'h18, 6'h19, 6'h1D, 6'h1C};
+      localparam logic [2:0]  T43_VIKIND[8] = '{3'd0, 3'd1, 3'd4, 3'd5,
+                                                  3'd0, 3'd1, 3'd4, 3'd5};
+      localparam logic [4:0]  T43_VIIMM[8]  = '{5'd15, 5'd15, 5'd15, 5'd15,
+                                                  5'd31, 5'd31, 5'd31, 5'd31};
+      int unsigned base;
+      int unsigned fc0;
+
+      // The vector: the elements are their indices, except one with the sign bit up.
+      for (int unsigned j = 0; j < T43_ELEMS; j++)
+        poke64(32'hD000 + j*8, t43_val(j));
+      issue(enc_vld(5'd1, 5'd0), 8'd330, 64'hD000, 64'(T43_ELEMS));
+      wait_idle(20000);
+
+      // The scalar form: every member of the group against the scalar 100. The scalar
+      // arrives through the side band, the way the machine receives it.
+      for (int unsigned k = 0; k < 6; k++) begin
+        base = 32'hE000 + k * 32'h100;
+        fc0  = fault_cnt;
+        issue(enc_vx(T43_F6[k], 5'd0, 5'd1, 5'd10), 8'(331 + k), T43_SCALAR,
+              64'(T43_ELEMS));
+        wait_idle(20000);
+        check($sformatf("T43 the scalar comparison %0d does not fault", k), fault_cnt == fc0);
+        issue(enc_vst(5'd0, 5'd0), 8'(337 + k), 64'(base), 64'd2);
+        wait_idle(20000);
+        check_mask($sformatf("T43 the scalar comparison %0d wrote the packed mask", k),
+                   base, T43_KIND[k], T43_SCALAR);
+      end
+
+      // The immediate form: the four members that have one, against the two immediates.
+      for (int unsigned k = 0; k < 8; k++) begin
+        base = 32'hF000 + k * 32'h100;
+        fc0  = fault_cnt;
+        issue(enc_vi(T43_VIF6[k], 5'd0, 5'd1, T43_VIIMM[k]), 8'(343 + k), 64'd0,
+              64'(T43_ELEMS));
+        wait_idle(20000);
+        check($sformatf("T43 the immediate comparison %0d does not fault", k), fault_cnt == fc0);
+        issue(enc_vst(5'd0, 5'd0), 8'(351 + k), 64'(base), 64'd2);
+        wait_idle(20000);
+        check_mask($sformatf("T43 the immediate comparison %0d wrote the packed mask", k),
+                   base, T43_VIKIND[k], t43_imm(T43_VIIMM[k]));
+      end
+
+      // The two forms of the comparison that the specification does *not* give an immediate
+      // to - vmslt and vmsltu - are not encodings, and an instruction the datapath cannot
+      // execute is an illegal instruction rather than a wrong answer.
+      fc0 = fault_cnt;
+      issue(enc_vi(6'h1B, 5'd0, 5'd1, 5'd15), 8'd359, 64'd0, 64'(T43_ELEMS));
+      wait_idle(20000);
+      check("T43 the undecoded immediate comparison faults precisely",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2));
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

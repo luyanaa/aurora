@@ -16,8 +16,14 @@
 // function that masks the operands to the element width, computes, and masks the result.
 // The two agree only if the DUT's per-width code is right.
 //
+// The compare group is proved on its own port. It does not produce a vector of elements
+// - it produces a mask, one bit per element - so the reference produces a bit per
+// element too, and the harness compares the two bit vectors. Proving it as a vector
+// result would prove something else: a mask that arrived as 64-bit elements with the
+// predicate in the low bit of each.
+//
 // The harness is combinational: every input is free, so the proof covers all four widths,
-// all fourteen functions, both signednesses, and every pair of operands.
+// all twenty functions, both signednesses, and every pair of operands.
 
 module fv_int_alu (
     input logic [63:0] a,
@@ -30,20 +36,26 @@ module fv_int_alu (
   // The function codes as plain numbers. They mirror the package's enumeration, and the
   // harness deliberately does not import it: a reference that reads the same constants
   // as the DUT proves less than one that reads its own.
-  localparam logic [4:0] F_NONE = 5'd0;
-  localparam logic [4:0] F_ADD  = 5'd1;
-  localparam logic [4:0] F_SUB  = 5'd2;
-  localparam logic [4:0] F_RSUB = 5'd3;
-  localparam logic [4:0] F_AND  = 5'd4;
-  localparam logic [4:0] F_OR   = 5'd5;
-  localparam logic [4:0] F_XOR  = 5'd6;
-  localparam logic [4:0] F_SLL  = 5'd7;
-  localparam logic [4:0] F_SRL  = 5'd8;
-  localparam logic [4:0] F_SRA  = 5'd9;
-  localparam logic [4:0] F_MIN  = 5'd10;
-  localparam logic [4:0] F_MAX  = 5'd11;
-  localparam logic [4:0] F_MUL  = 5'd12;
-  localparam logic [4:0] F_MOVE = 5'd13;
+  localparam logic [4:0] F_NONE  = 5'd0;
+  localparam logic [4:0] F_ADD   = 5'd1;
+  localparam logic [4:0] F_SUB   = 5'd2;
+  localparam logic [4:0] F_RSUB  = 5'd3;
+  localparam logic [4:0] F_AND   = 5'd4;
+  localparam logic [4:0] F_OR    = 5'd5;
+  localparam logic [4:0] F_XOR   = 5'd6;
+  localparam logic [4:0] F_SLL   = 5'd7;
+  localparam logic [4:0] F_SRL   = 5'd8;
+  localparam logic [4:0] F_SRA   = 5'd9;
+  localparam logic [4:0] F_MIN   = 5'd10;
+  localparam logic [4:0] F_MAX   = 5'd11;
+  localparam logic [4:0] F_MUL   = 5'd12;
+  localparam logic [4:0] F_MOVE  = 5'd13;
+  localparam logic [4:0] F_MSEQ  = 5'd18;
+  localparam logic [4:0] F_MSNE  = 5'd19;
+  localparam logic [4:0] F_MSLT  = 5'd20;
+  localparam logic [4:0] F_MSLTU = 5'd21;
+  localparam logic [4:0] F_MSLE  = 5'd22;
+  localparam logic [4:0] F_MSLEU = 5'd23;
 
   // One element, computed generically: the operands are masked to the element width,
   // the operation is done in 64 bits, and the result is masked back.
@@ -76,33 +88,76 @@ module fv_int_alu (
         F_MAX:  r = (s ? ($signed(amx) > $signed(bmx)) : (am > bm)) ? am : bm;
         F_MUL:  r = am * bm;
         F_MOVE: r = bm;
-        default: r = am;
+        // The compare group has no vector result: its result is the mask.
+        F_MSEQ, F_MSNE, F_MSLT, F_MSLTU, F_MSLE, F_MSLEU: r = '0;
+        // A function the ALU does not implement has no result either. Zero and not the
+        // operand: the operand would be a plausible-looking answer to an operation that
+        // was never decoded, and the datapath is told which class of operation it is
+        // running, so an unimplemented function is a mistake rather than a request.
+        default: r = '0;
       endcase
       ref_elem = r & mask;
     end
   endfunction
 
+  // One element's predicate. The comparison is vs2 against vs1, and "less than or equal"
+  // is the order or the equality - the reference does not use a third comparison, and
+  // neither does the DUT.
+  function automatic logic ref_pred(input int unsigned w,
+                                    input logic [4:0]  f,
+                                    input logic [63:0] av,
+                                    input logic [63:0] bv);
+    logic [63:0] mask, am, bm, amx, bmx;
+    begin
+      mask = (64'(1) << w) - 64'(1);
+      am   = av & mask;
+      bm   = bv & mask;
+      amx  = am[w-1] ? (am | ~mask) : am;
+      bmx  = bm[w-1] ? (bm | ~mask) : bm;
+      case (f)
+        F_MSEQ:  ref_pred = (am == bm);
+        F_MSNE:  ref_pred = (am != bm);
+        F_MSLT:  ref_pred = ($signed(amx) < $signed(bmx));
+        F_MSLTU: ref_pred = (am < bm);
+        F_MSLE:  ref_pred = ($signed(amx) <= $signed(bmx));
+        F_MSLEU: ref_pred = (am <= bm);
+        default: ref_pred = 1'b0;
+      endcase
+    end
+  endfunction
+
   // The whole granule, one element at a time. Each width has its own loop over the
   // elements, and each loop has a constant bound: the number of elements is what the
-  // width says it is, not something the loop has to discover.
+  // width says it is, not something the loop has to discover. The slots past the
+  // width's element count are not elements, and the reference leaves them alone - the
+  // DUT's adder reports no flag for a slot that holds no element.
   logic [63:0] exp;
+  logic [7:0]  exp_mask;
   always_comb begin
-    exp = '0;
+    exp      = '0;
+    exp_mask = '0;
     case (ew)
       3'b000: begin
-        for (int k = 0; k < 8; k++)
+        for (int k = 0; k < 8; k++) begin
           exp[k*8 +: 8] = ref_elem(8, func, sgn, a[k*8 +: 8], b[k*8 +: 8]);
+          exp_mask[k]   = ref_pred(8, func, a[k*8 +: 8], b[k*8 +: 8]);
+        end
       end
       3'b001: begin
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < 4; k++) begin
           exp[k*16 +: 16] = ref_elem(16, func, sgn, a[k*16 +: 16], b[k*16 +: 16]);
+          exp_mask[k]     = ref_pred(16, func, a[k*16 +: 16], b[k*16 +: 16]);
+        end
       end
       3'b010: begin
-        for (int k = 0; k < 2; k++)
+        for (int k = 0; k < 2; k++) begin
           exp[k*32 +: 32] = ref_elem(32, func, sgn, a[k*32 +: 32], b[k*32 +: 32]);
+          exp_mask[k]     = ref_pred(32, func, a[k*32 +: 32], b[k*32 +: 32]);
+        end
       end
       default: begin
         exp[63:0] = ref_elem(64, func, sgn, a[63:0], b[63:0]);
+        exp_mask[0] = ref_pred(64, func, a[63:0], b[63:0]);
       end
     endcase
   end
@@ -112,13 +167,15 @@ module fv_int_alu (
   assign f = func;
 
   logic [63:0] got;
+  logic [7:0]  got_mask;
   sxrv_int_alu dut (
       .a_i(a), .b_i(b), .elem_bits_i(ew), .func_i(f), .signed_i(sgn),
-      .result_o(got)
+      .result_o(got), .mask_o(got_mask)
   );
 
   always_comb begin
     assert (got === exp);
+    assert (got_mask === exp_mask);
   end
 
 endmodule

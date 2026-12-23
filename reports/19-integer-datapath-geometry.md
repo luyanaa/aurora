@@ -471,3 +471,27 @@ now out of date:
 
 The current milestone table, the measurements and the current boundaries are in
 [`20-integer-add-sub.md`](20-integer-add-sub.md).
+
+## 19.13 An update, after milestone I2
+
+Three more things in the table above moved, and the boundary in §19.10 that named two of
+them is now out of date:
+
+- **The shifter is in the lane**, inside the ALU leaf, as a composition like the adder -
+  and it came a milestone earlier than §19.10 expected, because the shift group does not
+  need the fixed-point group to be executed, only to be *rounded*. The guard, the sticky
+  and the retained LSB are computed now and land in the ALU's documented sink until I3
+  picks them up.
+- **The compare group is in the lane**, and its result is not a vector of elements: it is
+  one bit per element, packed, and every bit of it lives in lane 0's slice of the
+  destination register while the elements it was computed from are spread over all of
+  them. The specification's rule - bit *i* is element *i*, independent of SEW or LMUL -
+  makes the mask's gather arithmetic rather than a copy, because the geometry says how
+  many predicates a lane owns.
+- **The adder's flags now have two consumers** instead of none: min/max in I1 and the
+  compare group in I2. The equality flag and the two "less" flags answer all six members
+  of the group, and the flags that remain without a consumer are the carry, the borrow
+  and the overflow - which belong to the carry and the saturating groups.
+
+The current milestone table, the measurements and the current boundaries are in
+[`21-integer-shift-compare-mask.md`](21-integer-shift-compare-mask.md).

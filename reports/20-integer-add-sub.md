@@ -239,3 +239,8 @@ dependent rather than always zero.
 Min and max moved from I2 to I1: they need nothing but the adder's comparison, and the
 adder is in the lane from I1 onwards, so leaving them for I2 would have meant the
 comparison flags were computed and thrown away for a milestone.
+
+I2 has since landed - the shift, the compare-to-mask group and the mask destination - and
+its report is [`21-integer-shift-compare-mask.md`](21-integer-shift-compare-mask.md). The
+row above is left as it was written, because a milestone table that is edited to agree
+with a later milestone is not a record.

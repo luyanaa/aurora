@@ -1098,6 +1098,61 @@ module tb_sxrv_lane;
         end
         check($sformatf("L23 SEW %0d: VXOR uses the element width's mask", W), bad == 0);
 
+        // ---- the shift group: the amount is per element and masked to log2(W) bits ----
+        // vs2 = mask - k in element k (the value that is shifted), vs1 = the amount k+1 in
+        // element k, so every element shifts by a different amount. At 8 bits the last
+        // element's amount (8) is masked to zero, which is the check that the amount is
+        // masked at all: a shifter that took the raw amount would shift that element by
+        // eight and differ.
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          ga = '0;
+          gb = '0;
+          for (int unsigned k = 0; k < E; k++) begin
+            ga = ga | (64'(k + 1) << (k * W));              // vs1: the amount
+            gb = gb | ((wmask - 64'(k)) << (k * W));        // vs2: the value
+          end
+          fill(R_A, e, ga);
+          fill(R_B, e, gb);
+        end
+
+        for (int unsigned op = 0; op < 3; op++) begin
+          logic [63:0] src, amt;
+          case (op)
+            0: begin f6 = sxrv_pkg::F6_VSLL; nm = "VSLL"; end
+            1: begin f6 = sxrv_pkg::F6_VSRL; nm = "VSRL"; end
+            default: begin f6 = sxrv_pkg::F6_VSRA; nm = "VSRA"; end
+          endcase
+          run(enc(f6, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, n);
+          bad = 0;
+          for (int unsigned e = 0; e < ELEMS; e++) begin
+            drain_read(R_C, e, got_w);
+            for (int unsigned k = 0; k < E; k++) begin
+              src = (wmask - 64'(k)) & wmask;
+              amt = 64'(k + 1) & (64'(W) - 64'd1);
+              act = (got_w >> (k * W)) & wmask;
+              case (op)
+                0: mexp = (src << amt) & wmask;
+                1: mexp = (src >> amt) & wmask;
+                // The arithmetic shift: the sign comes down into the element, which is
+                // what an arithmetic right shift does and what a logical one does not.
+                // The sign bit is at the element's top, and the bits that come down are
+                // the ones above the element - so they are the element's own sign bits.
+                default: begin
+                  if ((amt != 0) && src[W-1]) mexp = ((src >> amt) | (wmask << (W - amt))) & wmask;
+                  else                       mexp = (src >> amt) & wmask;
+                end
+              endcase
+              if (act !== mexp) begin
+                bad++;
+                $display("  L23 SEW %0d %0s elem %0d (granule %0d slot %0d): got %h expected %h",
+                         W, nm, e * E + k, e, k, act, mexp);
+              end
+            end
+          end
+          check($sformatf("L23 SEW %0d: %0s shifts each element by its own amount", W, nm),
+                bad == 0);
+        end
+
         // ---- signed and unsigned min/max ----
         // Every element's operands straddle the sign bit: vs2 and vs1 alternate signbit and
         // mask>>1, so each pair is the same two values at every slot. min/max are commutative,

@@ -6,7 +6,7 @@
 // Three properties are easy to get wrong and are pinned by the bench:
 //   - elements are independent: a shift in element k never moves a bit into or out of
 //     element k+1, including the rounding increment, which must not carry across;
-//   - the shift amount is per element and masked to log2(W) bits (3/4/5/6 bits for
+//   - the shift amount is per element and is masked to log2(W) bits (3/4/5/6 bits for
 //     8/16/32/64), so an amount of 64 at SEW 64 is a shift by zero;
 //   - the guard/sticky flags describe the bits discarded by the shift. They are defined
 //     in the bit-reversed domain for a left shift (the implementation reverses each
@@ -23,14 +23,26 @@
 //     sticky_o is reported as 0 when round_i is 0 (no rounding decision is made);
 //     guard_o and retained_lsb_o are computed from the definition in both modes.
 //
+// The sticky bit is the OR of the bits below the guard, and it is computed by masking
+// rather than by accumulating: `sticky = |(x & ((1 << (s-1)) - 1))`. The accumulating form
+// - one OR per bit position, in a chain - is smaller by about two hundred cells per
+// element but it is 64 levels of logic deep, and it makes the *flag* the deepest path in
+// the leaf by a factor of five. The masked form is one variable shift and one reduction,
+// so the leaf's depth is the depth of the shift rather than the depth of the bit count.
+//
 // `elem_bits_i` is the 3-bit RVV vsew code (000 = 8, 001 = 16, 010 = 32, 011 = 64); any
 // other code selects 64 bits, because a 3-bit port cannot carry the literal widths.
+//
+// The per-element function returns a packed vector rather than a structure, and that is not
+// a style choice: the formal flow reads this file through the yosys front end, and yosys
+// does not give a struct returned from a function a driver for its fields. The packed form
+// is {guard, sticky, retained_lsb, result[63:0]}, and the caller unpacks it.
 
 `ifndef SXRV_INT_SHIFT_SV
 `define SXRV_INT_SHIFT_SV
 
 module sxrv_int_shift #(
-    parameter int unsigned MAX_EPG = 8   // elements per granule at the narrowest width
+    parameter integer MAX_EPG = 8   // elements per granule at the narrowest width
 ) (
     input  logic [63:0]        a_i,
     input  logic [63:0]        b_i,           // the shift amount, one element per slot
@@ -44,34 +56,27 @@ module sxrv_int_shift #(
     output logic [MAX_EPG-1:0] retained_lsb_o // the result's LSB *before* rounding
 );
 
-  typedef struct packed {
-    logic [63:0] result;
-    logic        guard;
-    logic        sticky;
-    logic        lsb;
-  } shift_elem_t;
-
   // Reverse the low w bits of an element; bits at or above w are dropped.
   function automatic logic [63:0] reverse_low(input logic [63:0] x,
-                                               input int unsigned w);
+                                               input integer w);
     logic [63:0] r;
     begin
       r = '0;
-      for (int unsigned i = 0; i < 64; i++) begin
+      for (integer i = 0; i < 64; i++) begin
         if (i < w) r[i] = x[w - 1 - i];
       end
-      return r;
+      reverse_low = r;
     end
   endfunction
 
   // One element. `sh` is already masked to log2(w) bits and lies in [0, w-1].
-  function automatic shift_elem_t shift_elem(input logic [63:0] e,
-                                             input logic [5:0]  sh,
-                                             input int unsigned w,
-                                             input logic [1:0]  op,
-                                             input logic [2:0]  rmode,
-                                             input logic        round);
-    shift_elem_t o;
+  // The result is packed: {guard, sticky, retained_lsb, result[63:0]}.
+  function automatic logic [66:0] shift_elem(input logic [63:0] e,
+                                              input logic [5:0]  sh,
+                                              input integer w,
+                                              input logic [1:0]  op,
+                                              input logic [2:0]  rmode,
+                                              input logic        round);
     logic [63:0] mask;
     logic [63:0] t;
     logic [63:0] fill;
@@ -80,7 +85,8 @@ module sxrv_int_shift #(
     logic        g;
     logic        st;
     logic        inc;
-    int unsigned sh_u;
+    logic        lsb;
+    integer sh_u;
     begin
       mask = (w == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << w) - 64'd1);
       e    = e & mask;
@@ -96,9 +102,7 @@ module sxrv_int_shift #(
           trev = rev >> sh;
           t    = reverse_low(trev & mask, w) & mask;
           g    = rev[sh_u - 1];
-          for (int unsigned i = 0; i + 1 < 64; i++) begin
-            if (i + 1 < sh_u) st = st | rev[i];
-          end
+          st   = |(rev & ((64'd1 << (sh_u - 1)) - 64'd1));
         end else begin
           t = e;
         end
@@ -112,15 +116,15 @@ module sxrv_int_shift #(
             t    = (e >> sh) & mask;
           end
           g = e[sh_u - 1];
-          for (int unsigned i = 0; i + 1 < 64; i++) begin
-            if (i + 1 < sh_u) st = st | e[i];
-          end
+          st = |(e & ((64'd1 << (sh_u - 1)) - 64'd1));
         end else begin
           t = e;
         end
       end
 
-      o.lsb = t[0];
+      // The retained LSB is the LSB *before* the rounding increment: it is what tells the
+      // rounding rule whether the result sits on a tie.
+      lsb = t[0];
 
       inc = 1'b0;
       if (round) begin
@@ -134,27 +138,28 @@ module sxrv_int_shift #(
       end
       if (inc) t = (t + 64'd1) & mask;
 
-      o.result = t;
-      o.guard  = g;
-      o.sticky = round ? st : 1'b0;
-      return o;
+      shift_elem = {g, round ? st : 1'b0, lsb, t};
     end
   endfunction
 
   always_comb begin
-    int unsigned w;
-    int unsigned epg;
+    integer w;
+    integer epg;
     logic [63:0] mask;
     logic [5:0]  sh_mask;
     logic [63:0] e;
     logic [63:0] be;
     logic [5:0]  sh;
-    shift_elem_t r;
+    logic [66:0] r;
 
     result_o       = '0;
     guard_o        = '0;
     sticky_o       = '0;
     retained_lsb_o = '0;
+    e              = '0;
+    be             = '0;
+    sh             = 6'd0;
+    r              = '0;
 
     case (elem_bits_i)
       3'b000: begin w = 8;  sh_mask = 6'h07; end
@@ -166,16 +171,16 @@ module sxrv_int_shift #(
     epg  = 64 / w;
     mask = (w == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << w) - 64'd1);
 
-    for (int unsigned k = 0; k < MAX_EPG; k++) begin
+    for (integer k = 0; k < MAX_EPG; k++) begin
       if (k < epg) begin
         e  = (a_i >> (k * w)) & mask;
         be = (b_i >> (k * w)) & mask;
         sh = be[5:0] & sh_mask;
         r  = shift_elem(e, sh, w, op_i, rmode_i, round_i);
-        result_o = result_o | ((r.result & mask) << (k * w));
-        guard_o[k]        = r.guard;
-        sticky_o[k]       = r.sticky;
-        retained_lsb_o[k] = r.lsb;
+        result_o = result_o | ((r[63:0] & mask) << (k * w));
+        guard_o[k]        = r[66];
+        sticky_o[k]       = r[65];
+        retained_lsb_o[k] = r[64];
       end
     end
   end

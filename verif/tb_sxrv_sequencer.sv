@@ -836,6 +836,101 @@ module tb_sxrv_sequencer;
             sxrv_decode(32'h26154157).op == OP_VALU &&
             (sxrv_lane_ctrl(32'h26154157).func == AF_AND) &&
             (sxrv_lane_ctrl(32'h26154157).src_mode == SM_VX));
+      // vmseq.vv v2, v1, v3
+      check("TC vmseq.vv -> OP_VALU, an equality comparison and a mask destination",
+            sxrv_decode(32'h62118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h62118157).func == AF_MSEQ) &&
+            sxrv_lane_ctrl(32'h62118157).mask_dest &&
+            sxrv_is_mask_dest(32'h62118157));
+      // vmsne.vv v2, v1, v3
+      check("TC vmsne.vv -> OP_VALU, an inequality comparison and a mask destination",
+            sxrv_decode(32'h66118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h66118157).func == AF_MSNE) &&
+            sxrv_lane_ctrl(32'h66118157).mask_dest);
+      // vmslt.vv v2, v1, v3
+      check("TC vmslt.vv -> OP_VALU, a signed less-than and a mask destination",
+            sxrv_decode(32'h6e118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h6e118157).func == AF_MSLT) &&
+            sxrv_lane_ctrl(32'h6e118157).mask_dest);
+      // vmsltu.vv v2, v1, v3
+      check("TC vmsltu.vv -> OP_VALU, an unsigned less-than and a mask destination",
+            sxrv_decode(32'h6a118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h6a118157).func == AF_MSLTU) &&
+            sxrv_lane_ctrl(32'h6a118157).mask_dest);
+      // vmsle.vv v2, v1, v3
+      check("TC vmsle.vv -> OP_VALU, a signed less-or-equal and a mask destination",
+            sxrv_decode(32'h76118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h76118157).func == AF_MSLE) &&
+            sxrv_lane_ctrl(32'h76118157).mask_dest);
+      // vmsleu.vv v2, v1, v3
+      check("TC vmsleu.vv -> OP_VALU, an unsigned less-or-equal and a mask destination",
+            sxrv_decode(32'h72118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h72118157).func == AF_MSLEU) &&
+            sxrv_lane_ctrl(32'h72118157).mask_dest);
+      // The compare group has a .vx form for every member and a .vi form for four of them,
+      // and in both the second operand is not a vector: it is a scalar or an immediate.
+      // vmslt.vx v2, v1, a0
+      check("TC vmslt.vx -> OP_VALU, a signed less-than against a scalar and a mask destination",
+            sxrv_decode(32'h6e154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h6e154157).func == AF_MSLT) &&
+            (sxrv_lane_ctrl(32'h6e154157).src_mode == SM_VX) &&
+            sxrv_lane_ctrl(32'h6e154157).mask_dest &&
+            sxrv_is_mask_dest(32'h6e154157));
+      // vmsltu.vx v2, v1, a0
+      check("TC vmsltu.vx -> OP_VALU, an unsigned less-than against a scalar",
+            sxrv_decode(32'h6a154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h6a154157).func == AF_MSLTU) &&
+            (sxrv_lane_ctrl(32'h6a154157).src_mode == SM_VX) &&
+            sxrv_lane_ctrl(32'h6a154157).mask_dest);
+      // vmsle.vx v2, v1, a0
+      check("TC vmsle.vx -> OP_VALU, a signed less-or-equal against a scalar",
+            sxrv_decode(32'h76154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h76154157).func == AF_MSLE) &&
+            (sxrv_lane_ctrl(32'h76154157).src_mode == SM_VX) &&
+            sxrv_lane_ctrl(32'h76154157).mask_dest);
+      // vmsleu.vx v2, v1, a0
+      check("TC vmsleu.vx -> OP_VALU, an unsigned less-or-equal against a scalar",
+            sxrv_decode(32'h72154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h72154157).func == AF_MSLEU) &&
+            (sxrv_lane_ctrl(32'h72154157).src_mode == SM_VX) &&
+            sxrv_lane_ctrl(32'h72154157).mask_dest);
+      // vmseq.vi v2, v1, 5
+      check("TC vmseq.vi -> OP_VALU, an equality comparison against an immediate",
+            sxrv_decode(32'h6212b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h6212b157).func == AF_MSEQ) &&
+            (sxrv_lane_ctrl(32'h6212b157).src_mode == SM_VI) &&
+            sxrv_lane_ctrl(32'h6212b157).mask_dest &&
+            sxrv_is_mask_dest(32'h6212b157));
+      // vmsne.vi v2, v1, 5
+      check("TC vmsne.vi -> OP_VALU, an inequality comparison against an immediate",
+            sxrv_decode(32'h6612b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h6612b157).func == AF_MSNE) &&
+            (sxrv_lane_ctrl(32'h6612b157).src_mode == SM_VI) &&
+            sxrv_lane_ctrl(32'h6612b157).mask_dest);
+      // vmsle.vi v2, v1, 5
+      check("TC vmsle.vi -> OP_VALU, a signed less-or-equal against an immediate",
+            sxrv_decode(32'h7612b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h7612b157).func == AF_MSLE) &&
+            (sxrv_lane_ctrl(32'h7612b157).src_mode == SM_VI) &&
+            sxrv_lane_ctrl(32'h7612b157).mask_dest);
+      // vmsleu.vi v2, v1, 5
+      check("TC vmsleu.vi -> OP_VALU, an unsigned less-or-equal against an immediate",
+            sxrv_decode(32'h7212b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h7212b157).func == AF_MSLEU) &&
+            (sxrv_lane_ctrl(32'h7212b157).src_mode == SM_VI) &&
+            sxrv_lane_ctrl(32'h7212b157).mask_dest);
+      // The immediate forms of vmslt and vmsltu are not encodings: the specification builds
+      // them out of vmsle and vmsleu with the immediate reduced by one, and the two OPIVI
+      // encodings that would carry them are left undecoded.
+      check("TC the undecoded immediate forms of vmslt and vmsltu have no datapath",
+            !sxrv_lane_supported(32'h6e12b157) && !sxrv_lane_supported(32'h6a12b157));
+      // The compare does not read the destination it writes: the result is a fresh mask.
+      check("TC a mask destination does not read its destination",
+            !sxrv_reads_vd(32'h62118157, 1'b0));
+      check("TC a scalar mask destination does not read its destination",
+            !sxrv_reads_vd(32'h6e154157, 1'b0));
+      check("TC an immediate mask destination does not read its destination",
+            !sxrv_reads_vd(32'h7612b157, 1'b0));
       // vfmacc.vv v2, v1, v3
       check("TC vfmacc.vv -> OP_VALU and a fused multiply-add",
             sxrv_decode(32'hb2309157).op == OP_VALU &&

@@ -104,6 +104,36 @@ module sxrv_vfu #(
   // geometry rather than from the width the machine accepts today.
   localparam int unsigned CW = sxrv_pkg::ELEM_COUNT_W;
 
+  // ---------------------------------------------------------------------------
+  // The mask destination: the compare group's result crosses the lanes
+  //
+  // A mask's bit for element i is bit i of the destination register, and every bit of the
+  // mask lives in lane 0's slice - the mask is a few hundred bits and one lane's slice is
+  // two thousand. So the predicates are computed in eight lanes and written in one, and
+  // this module is where that crossing happens.
+  //
+  // The unit of the crossing is a byte. The mask is a bit vector, so eight predicates are
+  // one byte of it, and a byte is the smallest piece of the mask that a write can move.
+  // Each lane hands over its bytes as its walk fills them, with the byte's own index; the
+  // byte of lane L with index j is the mask's byte (bytes per lane)*L + j, which is the
+  // mask's layout and nothing else.
+  //
+  // The bytes land in a buffer and the buffer is written into lane 0 a granule at a time,
+  // through the lane's ordinary write port, so the readiness table sees the mask's write
+  // exactly as it sees an element's write. A granule is eight bytes, and at SEW 64 a
+  // granule of the mask holds the last four elements of one lane and the first four of
+  // the next - which is why the assembly is a placement and not a copy.
+  // ---------------------------------------------------------------------------
+  // The bytes a lane holds: its element count over eight. The widest width the machine
+  // accepts today is SEW 32, where a lane holds 64 elements and therefore eight bytes.
+  // The narrower widths are not accepted yet, and the check on the support below says so
+  // rather than letting the buffer run past its end.
+  localparam int unsigned MBPL_MAX = 8;
+  localparam int unsigned MNBYTES   = N_LANES * MBPL_MAX;
+  localparam int unsigned MGRANS    = MNBYTES / 8;
+  localparam int unsigned MGRAN_W   = (MGRANS > 1) ? $clog2(MGRANS) : 1;
+  localparam int unsigned MGELEM_W  = (ELEMS > 1) ? $clog2(ELEMS) : 1;
+
   logic                         busy_q;
   logic [sxrv_pkg::IDX_W-1:0]   idx_q;
   logic [sxrv_pkg::XID_W-1:0]   xid_q;
@@ -133,6 +163,28 @@ module sxrv_vfu #(
   logic [N_LANES-1:0][CW-1:0]   walk;
 
   // ---------------------------------------------------------------------------
+  // The mask destination's state
+  // ---------------------------------------------------------------------------
+  logic [MNBYTES*8-1:0] mbuf_q;         // the mask's bytes, by their place in the mask
+  logic [MNBYTES-1:0]   mbuf_vld_q;     // which of them have arrived
+  logic [MGELEM_W-1:0]  mgran_q;        // the granule being written
+  logic                 mask_op_q;      // the operation in flight is a mask destination
+  logic                 mask_done_q;    // the last granule has been written
+  logic [1:0]           epg_shift_q;    // the width of the operation in flight
+  // The lanes' bytes.
+  logic [N_LANES-1:0]              mask_blk_valid;
+  logic [N_LANES-1:0][7:0]         mask_blk_data;
+  logic [N_LANES-1:0][MGELEM_W-1:0] mask_blk_idx;
+  // The mask's write into lane 0.
+  logic                 mask_wr_en;
+  logic                 mask_wr_fire;
+  logic [N_LANES-1:0]   mask_wr_done;   // the lanes' "I took it" pulses
+  logic [MGELEM_W-1:0]  mask_last_gran;
+  logic [63:0]          mgran_data;
+  logic                 mask_gran_ready;
+  logic                 mask_op_now;
+
+  // ---------------------------------------------------------------------------
   // Per-lane element counts, clamped to the vector length
   // ---------------------------------------------------------------------------
   // Elements per granule at the dispatched vtype's width, and therefore how many elements a lane
@@ -159,6 +211,69 @@ module sxrv_vfu #(
 
   assign vta = disp_req_i.vtype[6];
 
+  // ---------------------------------------------------------------------------
+  // The mask destination's combinational half
+  // ---------------------------------------------------------------------------
+  // The bytes a lane holds at this width: the lane's element count over eight. The lane
+  // holds ELEMS granules of 2^epg elements, so the count is ELEMS*epg and the bytes are
+  // ELEMS*epg/8.
+  logic [5:0] mbytes_per_lane;
+  assign mbytes_per_lane = 6'(ELEMS/8) << epg_shift_q;
+
+  // The mask's granule: eight bytes of the buffer. The mask is a bit vector, so byte 0 of
+  // the granule holds the predicates of the granule's first eight elements and its bit 0
+  // is the first of them.
+  always_comb begin
+    mgran_data = '0;
+    for (int unsigned g = 0; g < 8; g++)
+      mgran_data[g*8 +: 8] = mbuf_q[(int'(mgran_q) * 8 + g) * 8 +: 8];
+  end
+
+  // The granule is written when all eight of its bytes are in the buffer. A granule whose
+  // bytes are not all there is not written at all: a partial granule would leave the mask
+  // with holes, and the hole is a bit of the mask that says nothing about any element.
+  always_comb begin
+    mask_gran_ready = mask_op_q;
+    for (int unsigned g = 0; g < 8; g++)
+      if (!mbuf_vld_q[mgran_q*8 + g]) mask_gran_ready = 1'b0;
+  end
+
+  // The last granule of the mask: the mask is VLMAX bits, and at SEW 64 that is four
+  // granules of lane 0's slice, at SEW 32 eight.
+  assign mask_last_gran = MGELEM_W'(int'(mbytes_per_lane) * N_LANES / 8 - 1);
+  assign mask_wr_en    = mask_op_q && mask_gran_ready && !mask_done_q;
+  assign mask_wr_fire  = mask_wr_en && mask_wr_done[0];
+
+  // The operation being dispatched is a mask destination.
+  assign mask_op_now = sxrv_pkg::sxrv_is_mask_dest(disp_req_i.instr);
+
+  // ---------------------------------------------------------------------------
+  // The per-lane copies of the mask's write
+  //
+  // Only lane 0 holds the mask, so the write is offered to lane 0 and to nobody else.
+  // The copies are made here, outside the lane instantiation, and not in the
+  // instantiation's own connections: a connection that mentions the generate variable
+  // inside a written expression cannot be unrolled by the elaborator, and the
+  // elaborator gives up on the whole lane loop when it sees one. The same reason puts
+  // the "I took it" pulse on the lane's output as an indexed read rather than as an
+  // expression the loop variable takes part in.
+  // ---------------------------------------------------------------------------
+  logic [N_LANES-1:0]                mask_wr_en_l;
+  logic [N_LANES-1:0][63:0]           mask_wr_data_l;
+  logic [N_LANES-1:0][MGELEM_W-1:0]  mask_wr_elem_l;
+  logic [N_LANES-1:0]                mask_wr_last_l;
+  logic [N_LANES-1:0]                mask_target_l;
+
+  always_comb begin
+    for (int unsigned l = 0; l < N_LANES; l++) begin
+      mask_wr_en_l[l]   = (l == 0) && mask_wr_en;
+      mask_wr_data_l[l] = (l == 0) ? mgran_data : 64'd0;
+      mask_wr_elem_l[l] = (l == 0) ? mgran_q : MGELEM_W'(0);
+      mask_wr_last_l[l] = (l == 0) && (mgran_q == mask_last_gran);
+      mask_target_l[l]  = (l == 0);
+    end
+  end
+
 `ifdef SXRV_TRACE
   always_ff @(posedge clk_i)
     if (done_valid_o)
@@ -175,7 +290,12 @@ module sxrv_vfu #(
   // Phase 1 lanes implement OP_VALU only; everything else on this port faults.
   logic op_supported;
   assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
-                        sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr);
+                        sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr) &&
+                        // A mask destination is written through a buffer that holds the
+                        // bytes of the widest width the machine accepts today, SEW 32. A
+                        // narrower width would need a wider buffer, and saying so here
+                        // turns a would-be overflow into a precise fault.
+                        (!sxrv_pkg::sxrv_is_mask_dest(disp_req_i.instr) || (epg_shift <= 2'd1));
   // A rounding mode the macro-cell does not model is a property of the operation, not of the
   // datapath, so it is sampled once on the start cycle and reported as a precise fault.
   assign rm_fault = |lane_fault;
@@ -286,6 +406,17 @@ module sxrv_vfu #(
         .flags_o       (lane_flags[l]),
         .busy_o        (lane_busy[l]),
         .done_o        (lane_done[l]),
+        // The mask destination: the lanes hand their predicates over a byte at a time, and
+        // lane 0 takes the assembled mask back through its own write port.
+        .mask_blk_valid_o(mask_blk_valid[l]),
+        .mask_blk_o      (mask_blk_data[l]),
+        .mask_blk_idx_o  (mask_blk_idx[l]),
+        .mask_wr_en_i    (mask_wr_en_l[l]),
+        .mask_wr_data_i  (mask_wr_data_l[l]),
+        .mask_wr_elem_i  (mask_wr_elem_l[l]),
+        .mask_wr_last_i  (mask_wr_last_l[l]),
+        .mask_wr_done_o  (mask_wr_done[l]),
+        .mask_target_i   (mask_target_l[l]),
         .fill_en_i     (fill_en_i[l]),
         .fill_reg_i    (fill_reg_i[l]),
         .fill_elem_i   (fill_elem_i[l]),
@@ -344,6 +475,12 @@ module sxrv_vfu #(
       done_valid_o   <= 1'b0;
       done_o         <= '0;
       perf_q         <= '0;
+      mbuf_q         <= '0;
+      mbuf_vld_q     <= '0;
+      mgran_q        <= '0;
+      mask_op_q      <= 1'b0;
+      mask_done_q    <= 1'b0;
+      epg_shift_q    <= 2'd0;
     end else begin
       done_valid_o <= 1'b0;
       done_o       <= '0;
@@ -367,11 +504,35 @@ module sxrv_vfu #(
           op_supported_q <= op_supported;
           rm_fault_q     <= rm_fault;
           lane_done_q    <= '0;
+          // A new operation starts with an empty mask buffer and at the first granule.
+          mbuf_vld_q     <= '0;
+          mgran_q        <= '0;
+          mask_op_q      <= mask_op_now;
+          mask_done_q    <= 1'b0;
+          epg_shift_q    <= epg_shift;
           for (int unsigned l = 0; l < N_LANES; l++)
             lane_active_q[l] <= op_supported && !rm_fault && disp_req_i.writes_vreg;
         end else begin
           for (int unsigned l = 0; l < N_LANES; l++)
             if (lane_done[l]) lane_done_q[l] <= 1'b1;
+        end
+
+        // The mask's bytes: each lane's byte j is the mask's byte (bytes per lane)*lane + j.
+        // The lanes finish at different times, so the bytes arrive in no particular order and
+        // the buffer is what makes the order irrelevant.
+        if (!(disp_valid_i && disp_ready_o)) begin
+          for (int unsigned l = 0; l < N_LANES; l++) begin
+            if (mask_blk_valid[l]) begin
+              automatic int unsigned addr = int'(mbytes_per_lane) * l + int'(mask_blk_idx[l]);
+              mbuf_q[addr*8 +: 8] <= mask_blk_data[l];
+              mbuf_vld_q[addr]    <= 1'b1;
+            end
+          end
+          // The mask's write: one granule at a time into lane 0.
+          if (mask_wr_fire) begin
+            if (mgran_q == mask_last_gran) mask_done_q <= 1'b1;
+            else                         mgran_q     <= mgran_q + 1'b1;
+          end
         end
 
         if (done_now) begin
@@ -383,6 +544,11 @@ module sxrv_vfu #(
           // complete an arithmetic result.
           done_o.flags  <= fault_now ? 5'd0 : flags_all;
           done_o.fault   <= fault_now;
+          // 2 = illegal instruction. The VFU's fault is always "this encoding is not an
+          // operation the datapath can execute", and a unit that reports a fault without a
+          // cause has it read as a page fault at retirement, which is the one thing a
+          // decoder's fault must never look like. The matrix unit already says so.
+          done_o.cause   <= fault_now ? 4'd2 : 4'd0;
           done_o.tval   <= fault_now ? {32'h0, instr_q} : '0;
           done_o.xid    <= xid_q;
           busy_q        <= 1'b0;

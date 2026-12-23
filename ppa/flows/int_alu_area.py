@@ -156,9 +156,14 @@ def main(argv: list[str] | None = None) -> int:
 
     adder_srcs = [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_adder.sv",
                   "verif/formal/int_fixed_width.sv"]
+    # The ALU composes the adder *and* the shifter, so both are in its source list: a leaf
+    # that is left out of the list is read as a black box, and the row then counts the
+    # leaf's own cells and none of the composed one's.
     alu_srcs = [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_adder.sv",
-                "rtl/sxrv/sxrv_int_alu.sv",
+                "rtl/sxrv/sxrv_int_alu.sv", "rtl/sxrv/sxrv_int_shift.sv",
                 "verif/formal/int_fixed_width.sv"]
+    shift_srcs = [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_shift.sv",
+                  "verif/formal/int_fixed_width.sv"]
 
     rows = []
     # The widths, as the RVV vsew codes.
@@ -201,6 +206,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"  sxrv_int_alu     {('the generic leaf, ' + label):<16} all: "
               f"{st['total']:6d} cells per granule, {st['depth']:3d} levels, "
               f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
+
+    # The shifter, on its own: the partitioned barrel shifter is a leaf of its own, and
+    # the width-generic row is the one that says what it costs at a runtime width.
+    for code, bits in widths:
+        st = measure(f"int_shift_w{bits}", "int_shift_fixed", shift_srcs,
+                     ["EW", f"3'b{code:03b}"])
+        rows.append({"module": "sxrv_int_shift", "variant": "the shifter leaf", "mode": "",
+                     "sew": bits, "cells": st["total"], "depth": st["depth"],
+                     "per_lane": st["total"] * ELEMS_PER_LANE,
+                     "breakdown": st["cells"]})
+        print(f"  sxrv_int_shift   {'the shifter leaf':<16} SEW {bits:<3}: {st['total']:6d} "
+              f"cells per granule, {st['depth']:3d} levels, "
+              f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
+
+    st = measure("int_shift_generic", "sxrv_int_shift", shift_srcs)
+    rows.append({"module": "sxrv_int_shift", "variant": "the generic leaf", "mode": "",
+                 "sew": "all", "cells": st["total"], "depth": st["depth"],
+                 "per_lane": st["total"] * ELEMS_PER_LANE,
+                 "breakdown": st["cells"]})
+    print(f"  sxrv_int_shift   {'the generic leaf':<16} all: {st['total']:6d} cells "
+          f"per granule, {st['depth']:3d} levels, "
+          f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
 
     RESULTS.mkdir(parents=True, exist_ok=True)
     csv_path = RESULTS / "int_alu_area.csv"

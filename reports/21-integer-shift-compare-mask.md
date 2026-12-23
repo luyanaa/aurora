@@ -1,0 +1,381 @@
+# 21 — The shift, the comparison and the mask destination
+
+*Milestone I2: the partitioned shifter in the lane, the compare-to-mask group, and the
+mask destination — the register whose layout is not the layout of the elements it was
+computed from.*
+
+## 21.1 What this milestone is
+
+Milestone I1 put the add, the subtract and the logic into the lane and left three groups
+on the table: the shift, the comparison and the mask destination. This milestone puts all
+three in.
+
+| group | forms | where it happens |
+| --- | --- | --- |
+| `vsll`, `vsrl`, `vsra` | `.vv`, `.vx`, `.vi` | the shifter leaf `sxrv_int_shift`, inside the ALU leaf |
+| `vmseq`, `vmsne`, `vmslt`, `vmsltu`, `vmsle`, `vmsleu` | `.vv`, `.vx`, `.vi` (four of the six have a `.vi`) | the adder's per-element flags, inside the ALU leaf |
+| the mask destination | — | the lane assembles the predicates into bytes, the VFU collects them, lane 0 writes them |
+
+Two things in this milestone are not "an operation in the ALU", and they are the reason it
+is more than a decode table:
+
+- **The shift amount is not another element.** It is a number, masked to `log2(SEW)` bits,
+  and in the `.vi` form it is *unsigned* while every other vector immediate in the machine
+  is signed. A shift by the wrong amount is a number, not a fault, so nothing about a wrong
+  answer announces itself.
+- **The comparison's result is not a vector.** It is one bit per element, packed, and the
+  specification puts every bit of it in **lane 0's slice** of the destination register -
+  while the elements it was computed from are spread over all of them. The result
+  therefore crosses the lanes, and that crossing is the machine's own new question.
+
+## 21.2 The shifter is a leaf, and its flags have no consumer yet
+
+The shift group is the first group whose structure is not the adder's, so it became a leaf
+of its own: `sxrv_int_shift.sv`. It is instantiated inside `sxrv_int_alu`, and the lane's
+instantiation of the ALU did not change - the same arrangement as the adder in I1, for the
+same reason: the *choice* between structures belongs to the operation, and the operation
+is known at decode.
+
+The leaf computes, per element, the result and three flags:
+
+- the **guard** bit, the bit just below the result's LSB;
+- the **sticky** bit, the OR of everything below the guard;
+- the **retained LSB**, the result's LSB before any rounding.
+
+All three exist for the fixed-point group, which comes next: `vssra`, `vsrn`, `vssrl` and
+the narrowing shifts round on the guard and the sticky, and the retained LSB is what the
+rounding increment acts on. Nothing consumes them in this milestone, so they are folded
+into the ALU leaf's documented sink (`unused_flags`) rather than left as open ports - the
+same treatment the adder's four unused flags got in I1 (§20.6).
+
+The leaf's function returns a **packed** vector, `{guard, sticky, retained_lsb, result}`,
+rather than a structure. That is not a style choice: the formal flow reads this file
+through the yosys front end, and yosys does not give a struct returned from a function a
+driver for its fields. The leaf's own bench and the machine are indifferent; the tool is
+not.
+
+The amount is masked to `log2(SEW)` bits, as the specification requires: `vsll.vv` with an
+amount of 64 at SEW 64 shifts by zero. The amount comes from the corresponding element of
+`vs1`, so a `.vv` shift has a *different* amount in every element, and the leaf's per-element
+structure is what makes that natural.
+
+The `.vi` immediate of the shift group is the **unsigned** five-bit one the specification
+calls `uimm`, so 31 is 31 and not -1. This is the one place in the integer group where the
+immediate's sign matters, and the lane already had the distinction from I1: `imm_unsigned`
+in `sxrv_lane.sv` is true for exactly the three shift operations, and the arithmetic and
+bitwise forms keep the signed immediate. The mask is applied inside the ALU, so the lane
+does not pre-mask the amount and the immediate field keeps its architectural width.
+
+## 21.3 The comparison is the adder's flags
+
+The comparison group needs no hardware of its own. The adder already produces six
+per-element flags, and four of them answer the group's six questions:
+
+| operation | flag |
+| --- | --- |
+| `vmseq` | `equal` |
+| `vmsne` | `not equal` |
+| `vmslt` | `less_signed` |
+| `vmsltu` | `less_unsigned` |
+| `vmsle` | `less_signed or equal` |
+| `vmsleu` | `less_unsigned or equal` |
+
+This is the same argument as min/max in I1: the adder had already built the comparison, and
+a second copy of it in the ALU would be a second copy of hardware that was already there.
+
+The result leaves the ALU on a **separate port** (`mask_o`, one bit per element slot)
+rather than on the result port, because it is not a vector of elements. `result_o` is zero
+for the whole group, so a lane that merged the two would merge a zero.
+
+The qualifier `slot_valid` travels with the mask. At SEW 64 a granule holds one element
+and the other seven slots are not elements at all; at SEW 8 it holds eight. Without the
+qualifier, "this slot holds an element that is not equal" and "this slot holds no element"
+would be the same bit, and the mask would claim eight predicates where there is one. The
+qualifier is a wire - the number of elements in a granule is `1 << epg` - and it is what
+makes the mask's byte count come out right at every width.
+
+### The funct6 trap
+
+The specification numbers the group
+
+```
+vmseq  0x18      vmsltu 0x1A      vmsleu 0x1C
+vmsne  0x19      vmslt  0x1B      vmsle  0x1D
+```
+
+and the *unsigned* member of each pair comes first - the opposite of the order the names
+read in. Our first table had `vmslt` and `vmsltu` the other way round, and it had
+`vmsle`/`vmsleu` the other way round as well. The symptom would have been a comparison
+that answered the wrong question for four of the six members, which no unit bench can
+see: the lane, the ALU and the formal proof would all have agreed with each other.
+
+Two things caught it. The first is that the group was named **member by member** rather
+than as a range, which turned a swap of two constants into a visible list. The second is
+the toolchain: `verif/toolchain/rvv_encodings.S` is assembled with clang's RISC-V
+assembler and every word it emits must appear in the sequencer bench's decode table, so
+the table cannot be our own invention. The assembler's words are the ones above, and the
+table now matches them.
+
+## 21.4 The three forms of the comparison
+
+The group asks *"vs2 against vs1"*, which is the architecture's order, and the other two
+forms replace the vs1 side with something that is not a vector:
+
+| form | the second operand |
+| --- | --- |
+| `.vv` | the element of `vs1` |
+| `.vx` | the low SEW bits of `x[rs1]`, broadcast into every element |
+| `.vi` | the sign-extended five-bit immediate, broadcast into every element |
+
+The `.vx` and `.vi` forms need nothing new in the datapath. The lane already broadcasts a
+scalar or an immediate into every slot of the granule for the arithmetic group (§20.2 of
+report 18), and the comparison reads that broadcast as its second operand exactly as the
+add does. What they need is a decode, and the decode is where the two forms differ in one
+respect worth stating:
+
+**The immediate forms are not the same six.** The architecture gives every member a `.vx`
+form, and gives a `.vi` form to `vmseq`, `vmsne`, `vmsleu` and `vmsle` only. The immediate
+forms of `vmslt` and `vmsltu` are *not encodings*: the assembler builds them out of
+`vmsle` and `vmsleu` with the immediate reduced by one, because a five-bit immediate
+cannot say "strictly less than" on its own. The two OPIVI encodings that would carry them
+are therefore left undecoded, and an instruction the datapath cannot execute is an
+illegal instruction rather than a wrong answer.
+
+**The immediate is always sign-extended.** The specification's five-bit vector immediates
+are signed, so 31 is -1 in every form. `vmsleu.vi` reads those same bits as an unsigned
+value, which is how the form reaches the range `2^SEW-16` to `2^SEW-1`: an immediate of
+-1 is the unsigned value `2^SEW-1`, and `vmsleu.vi` against it is true for every element.
+Both readings of the field are in the bench.
+
+## 21.5 The mask destination: a cross-lane question
+
+The specification's rule is short: *"the mask bit for element i is located in bit i of the
+mask register, independent of SEW or LMUL"*. Two consequences follow, and together they
+are the whole problem.
+
+The first is that the mask's **size** is not the size of a vector register of elements. A
+mask is `VLMAX` bits - 128 bits at SEW 64 in the simulation's four-lane machine - and it
+is a *bit vector*, so at SEW 8 the same register holds eight times as many predicates.
+
+The second is that the mask's **place** is lane 0's slice, entirely, while the elements
+the predicates came from are spread over all the lanes. So the comparison is computed in
+parallel and the result is gathered in one place.
+
+The machine's geometry makes the gather cheap, and this is the one place where the
+geometry of I0 pays for itself directly. Each lane holds `ELEMS` granules of `2^epg`
+elements, so a lane's element count is `ELEMS * epg`, and a byte of mask is eight
+predicates - so a lane's share of the mask is `ELEMS * epg / 8` **bytes**, and every
+byte belongs to exactly one lane. The mapping is arithmetic:
+
+```
+lane L's byte j  =  the mask's byte (bytes per lane) * L + j
+```
+
+and it holds at every width, because `epg` is a power of two and `ELEMS` is a multiple of
+eight.
+
+**Option C** is the arrangement the machine uses: each lane assembles its own predicates
+into bytes, the VFU collects the bytes into a buffer indexed by their place in the mask,
+and lane 0 writes the mask into its own slice through the write port it already has. The
+alternatives were a new VRF port per lane (the register file's write bandwidth is the
+scarce resource in this design), a second write port on lane 0, and a new crossbar between
+the lanes. Option C needs none of them: the register file is unchanged, the backend is
+unchanged, and the fill protocol is unchanged.
+
+The write itself is a granule at a time. The mask is `VLMAX` bits, so it is four granules
+of lane 0's slice at SEW 64 and eight at SEW 32, and a granule is written when all eight
+of its bytes are in the buffer. A granule whose bytes are not all there is not written at
+all: a partial granule would leave the mask with holes, and a hole is a bit of the mask
+that says nothing about any element.
+
+Two details of the handshake are worth recording, because both were defects first:
+
+- The lane's write address is driven by the **request**, not by the fire. Driving it from
+  the fire is a combinational loop: the fire depends on the write port being ready, and
+  the port's ready depends on the address.
+- The lane's "I took it" pulse is a **combinational** signal rather than a registered
+  ready, because the lane's write port has no back-pressure of its own on this path: the
+  VFU offers the granule and the lane takes it.
+
+**The tail is tail-agnostic.** The specification makes a mask destination's tail agnostic
+whatever `vta` says, because a mask is not a vector of elements and there is no old tail
+to preserve: the mask's bits past the end of the vector are simply not written. The
+machine therefore *computes* the tail rather than merging it, and `sxrv_reads_vd` returns
+false for a mask destination - reading it would be a false dependency on a producer whose
+value the instruction cannot use.
+
+**The narrow widths are refused.** The VFU's mask buffer is sized for the widest width the
+machine accepts, SEW 32, and a narrower width would need a wider buffer. The VFU's
+`op_supported` gate says so, and a would-be overflow becomes a precise fault rather than a
+corrupted mask.
+
+## 21.6 The shifter's depth, and the sticky bit
+
+The shifter's sticky flag is the OR of the bits below the guard. The obvious
+implementation accumulates it - one OR per bit position, in a chain - and the chain is
+64 levels of logic deep at SEW 64, which makes the *flag* the deepest path in the leaf by
+a factor of five over the shift itself.
+
+The masked form computes the same value with one variable shift and one reduction:
+
+```
+sticky = |(x & ((1 << (s-1)) - 1))
+```
+
+and the leaf's depth becomes the depth of the shift rather than the depth of the bit count.
+The measurement, with the same flow (`ppa/flows/int_alu_area.py`, yosys, generic gates,
+one 64-bit granule):
+
+| the shifter leaf | accumulating sticky | masked sticky |
+| --- | --- | --- |
+| SEW 8 | 4694 cells, 182 levels | 7694 cells, 51 levels |
+| SEW 16 | 3422 cells, 184 levels | 4858 cells, 51 levels |
+| SEW 32 | 4016 cells, 280 levels | 3494 cells, 53 levels |
+| SEW 64 | 3202 cells, 282 levels | 2876 cells, 53 levels |
+| the generic leaf | 62 180 cells, 676 levels | 58 564 cells, 382 levels |
+
+At the two widths the machine accepts today the masked form is both **smaller** and five
+times **shallower** - the accumulating form's cells are not free, because the chain's
+input is a variable-width mask as well. At the two widths the machine does not accept yet
+it is 30 to 60 % larger, and shallower by three times; those are the widths the mask
+buffer and the fixed-point group will care about, and the trade is recorded rather than
+hidden.
+
+The generic leaf is the one the lane instantiates, and it fell from 62 180 cells and 676
+levels to 58 564 cells and 382 levels.
+
+## 21.7 The area
+
+Measured by `ppa/flows/int_alu_area.py` (yosys, generic gates, one 64-bit granule; the
+lane holds 32 granules):
+
+| leaf | SEW 8 | SEW 16 | SEW 32 | SEW 64 |
+| --- | --- | --- | --- | --- |
+| the adder, A0 per-element | 1163 (18) | 1203 (23) | 1233 (28) | 1253 (34) |
+| the adder, A1 guard72 | 1246 (28) | 1247 (30) | 1250 (32) | 1253 (34) |
+| the adder, A2 wide80 | 1163 (18) | 1203 (23) | 1233 (28) | 1253 (34) |
+| the ALU leaf (composite) | 5078 (37) | 7171 (40) | 10453 (44) | 16710 (52) |
+| the shifter leaf | 7694 (51) | 4858 (51) | 3494 (53) | 2876 (53) |
+
+(parentheses: logic levels)
+
+| the generic leaf | cells per granule | logic levels | cells per lane |
+| --- | --- | --- | --- |
+| A0 per-element | 87 489 | 386 | 2 799 648 |
+| A1 guard72 (the default) | 92 638 | 386 | 2 964 416 |
+| A2 wide80 | 87 489 | 386 | 2 799 648 |
+
+Two notes on reading these numbers against report 20:
+
+- **The ALU rows changed because the measurement changed, not because the ALU did.** The
+  flow's source list for the ALU leaf was missing `sxrv_int_shift.sv`, so the shifter was
+  read as a black box and its cells were not counted in the ALU's rows at all. The rows
+  above are the first ones that count it. The comparison against report 20's table is
+  therefore not a like-for-like, and report 20's numbers are left as they were rather than
+  rewritten - the flow has changed since, and a report that is edited to agree with a
+  later measurement is not a record.
+- **The generic leaf is still dominated by what comes next.** It holds the multiply path
+  in four width-specific copies, which I4 moves into `sxrv_int_mul.sv`, and the adder's
+  runtime-shift element extraction, which is a known and deferred cost (a constant-layout
+  expansion would remove it).
+
+## 21.8 The verification
+
+| check | what it proves |
+| --- | --- |
+| `verif/tb_sxrv_int_shift.sv` | 258 checks: the three shift operations at the four widths, the guard, the sticky and the retained LSB, and the element independence |
+| `verif/tb_sxrv_int_alu.sv` | 2205 checks over 65 975 vectors, including the six predicates of the compare group |
+| `verif/formal/fv_int_alu.sv` | the ALU equals an independent per-element reference - the vector result *and* the per-element predicate - for every function, both signednesses and all four widths |
+| `verif/formal/fv_int_adder.sv` | the three adder structures agree **and** all three equal a reference written from the specification - the result and all six flags |
+| `verif/tb_sxrv_lane.sv` (L23) | the shift group at SEW 8, 16, 32 and 64, every element of every granule |
+| `verif/tb_sxrv_core.sv` (T41) | the six comparisons, end to end: the packed mask's sixteen bytes against the predicates the bench computed |
+| `verif/tb_sxrv_core.sv` (T42) | the shift group end to end, in all three forms, 128 elements against the reference |
+| `verif/tb_sxrv_core.sv` (T43) | the compare group's `.vx` and `.vi` forms, all six members against a scalar and the four that have an immediate against two immediates |
+| `verif/tb_sxrv_sequencer.sv` | the decode table, whose encodings come from the assembler: 43 words now, 8 of them the compare group's new forms |
+| `scripts/check_toolchain_encodings.sh` | every word clang emits for `verif/toolchain/rvv_encodings.S` appears in the decode table |
+
+The machine-level tests are the ones that matter for this milestone, because both new
+questions - the amount and the mask's place - are machine-level questions.
+
+**T42** drives the three shift forms. The `.vv` form uses a per-element amount, the `.vx`
+form a scalar, and the `.vi` form an immediate of 31: at SEW 64 the amount is masked to six
+bits, so an *unsigned* 31 is a shift by 31 and a *signed* 31 would be a shift by -1, which
+the mask turns into 63. The two answers are not the same, so the test says which one the
+machine gives.
+
+**T43** drives the compare group's other two forms. The vector has one element with the
+sign bit up, so the signed and the unsigned members disagree about it, and the immediate
+form is tried with 15 and with -1 - the field's 31 - because the signed and the unsigned
+readings of that field are different numbers.
+
+Three defects were found, and all three were in the *bench*:
+
+- The bench's `enc_opv` picks the instruction's format from its funct6, because the
+  funct6 space is not global: **`vsll` and `vmul` have the same funct6** (100101) and are
+  told apart by the format alone. A shift encoded through that helper came out as a
+  multiply, and the first version of the shift test was comparing a product. The fix is a
+  helper that states its format.
+- The `.vi` encoder dropped the `vs2` field, so the machine read the source vector from a
+  register the test had not meant to name.
+- The mask checker counted its failures in a `bit`, which wrapped: a test that found 256
+  mismatches reported none.
+
+The two that mattered were found by the machine's *own* answer disagreeing with the
+reference, and neither could have been found by a unit bench - the first because the unit
+benches drive the shifter directly and never encode an instruction, the second because the
+mask's layout is a property of the register and the lanes.
+
+One defect was found in the machine: the VFU reported its faults with a **cause of zero**,
+and the sequencer reads a zero cause as "the unit did not say", which it maps to a page
+fault (13). An instruction the datapath cannot execute is an illegal instruction (2), and
+the matrix unit already said so in its own completion. The VFU now reports cause 2, which
+is what makes "not implemented" an illegal instruction rather than a page fault.
+
+## 21.9 The boundaries
+
+- **SEW 8 and SEW 16 are still `vill` in the machine.** The datapath is partitioned at all
+  four widths and the benches prove it, but the resolver accepts SEW 32 and 64 only. The
+  mask destination is *additionally* refused at the narrow widths, because the mask buffer
+  is sized for SEW 32.
+- **The mask operand is still not wired into the policy.** `mask_en_i` is tied to zero and
+  the mask input to all ones, so the masked forms (`vm = 0`) are rejected by the decode
+  rather than executed. A masked comparison would need the mask's granularity to agree
+  with the element's, which is the policy's question and not this milestone's.
+- **The shift group's flags have no consumer.** The guard, the sticky and the retained LSB
+  are computed and folded into the ALU's sink; the fixed-point group (I3) is what picks
+  them up, along with `vxrm` and `vxsat`.
+- **The adder still extracts its elements with a runtime shift.** The known fix is the
+  constant-layout expansion, deferred to the milestone that re-measures the ALU's cost
+  balance anyway.
+- **The multiplier is still in the ALU**, in four width-specific copies. I4 moves it into
+  `sxrv_int_mul.sv`.
+- **The mask destination does not go through the policy's byte map.** The policy's write map
+  is element-granular, because a vector's elements are what it maps; a mask's granule is
+  eight *bytes* of a bit vector, and the mask's write takes all the byte enables of the
+  granule it writes. The two are different shapes, and the mask's is the simpler one - but
+  it means the mask path is a second writer to the lane's write port that the policy does
+  not describe. It is the same kind of difference as the floating-point path's own strobe.
+- **The mask's write is serialised through lane 0.** Four granules at SEW 64, eight at
+  SEW 32, one per cycle. It is not a bottleneck today - the mask is 128 bits - but it is
+  the shape of the thing, and a design with more lanes would want the mask's write to be
+  wider than one granule per cycle.
+- **The indexed unit's fault still carries a cause of zero** (`sxrv_holsu.sv`), with the
+  same page-fault reading that the VFU had. The VFU's half of that defect is fixed here;
+  the HOLSU's is not, because that file belongs to the memory work.
+
+## 21.10 The milestone table
+
+| milestone | what it adds | state |
+| --- | --- | --- |
+| I0 | the geometry, the element policy and the leaves | done |
+| I1 | the partitioned add/sub/logic in the lane, the adder's flags, min/max, and the `.vx`/`.vi` forms of the whole group | done |
+| I2 | the shift, the compare-to-mask group, the mask destination | **done** |
+| I3 | the fixed-point group: `vxrm`, `vxsat`, the rounding modes and the saturating forms | next |
+| I4 | the partitioned multiply and the multiply-accumulate forms | |
+| I5 | the divide, and the widening and narrowing forms with `LMUL`/`EMUL` | |
+
+The compare group's `.vx` and `.vi` forms came out of I2's scope as the architecture
+defines them, and they cost a decode: the datapath already broadcast a scalar or an
+immediate for the arithmetic group, and the comparison reads that broadcast as its second
+operand. The two forms the architecture does *not* define - the immediates of `vmslt` and
+`vmsltu` - are left undecoded, and the machine says they are illegal instructions.
