@@ -96,6 +96,7 @@ module tb_sxrv_mx_tilemap;
       .base_saved_i    (base_saved),
       .auto_reload_o   (auto_reload),
       .evict_valid_o   (evict_valid),
+      .evict_busy_o    (),
       .evict_id_o      (evict_id),
       .evict_slot_o    (evict_slot),
       .evict_ack_i     (evict_ack),

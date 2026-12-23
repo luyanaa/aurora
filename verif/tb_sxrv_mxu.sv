@@ -49,18 +49,19 @@ module tb_sxrv_mxu;
   localparam int unsigned EW  = 2;      // elements per word this bench actually populates
   // The block's pass - N loads, k steps, N stores - and what one *operation* costs from the
   // accepting edge to its completion: that pass plus the three cycles around it, which are the
-  // start hand-off, the block's registered done and the unit's registered completion. Measured
-  // rather than assumed: the bench fails if either drifts, which is how it caught the three.
+  // block's own pass stages. The dispatch-cycle fast start and combinational completion remove
+  // the old S_START/S_REPORT hand-off cycles, so a normal pass costs exactly the block stages.
+  // Measured rather than assumed: the bench fails if either drifts.
   localparam int unsigned PASS_CYCLES = N + KM + N;
-  localparam int unsigned OP_CYCLES   = PASS_CYCLES + 3;
+  localparam int unsigned OP_CYCLES   = PASS_CYCLES;
   // A zeroed acquire skips the load stage: k + RN instead of RM + k + RN.
   localparam int unsigned ZPASS_CYCLES = KM + N;
-  localparam int unsigned ZOP_CYCLES   = ZPASS_CYCLES + 3;
-  // The same three stages around a pass that does not pay for one of its tile halves: an
+  localparam int unsigned ZOP_CYCLES   = ZPASS_CYCLES;
+  // The same block stages around a pass that does not pay for one of its tile halves: an
   // acquire loads but does not store, a K-block does neither, a drain only stores.
-  localparam int unsigned OP_ACQUIRE  = N + KM + 3;
-  localparam int unsigned OP_RESIDE   = KM + 3;
-  localparam int unsigned OP_DRAIN    = KM + N + 3;
+  localparam int unsigned OP_ACQUIRE  = N + KM;
+  localparam int unsigned OP_RESIDE   = KM;
+  localparam int unsigned OP_DRAIN    = KM + N;
 
   localparam int unsigned IB  = $clog2(N);
 
@@ -748,7 +749,7 @@ module tb_sxrv_mxu;
     // k = 1: one panel only. Proves the pass consumes exactly k panels and not the whole store,
     // which is the difference between a k loop and a fixed-depth multiply.
     run_op("D4 k=1", mk_req(5'd1, 3'(MXF_INT8), 1'b1, 5'd3, 64'(N), 5), 1'b0, 200,
-           int'(N + 1 + N + 3));
+           int'(N + 1 + N));
     golden_add(1);
     read_tile();
     expect_tile("D4 k=1");

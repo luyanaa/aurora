@@ -13,7 +13,7 @@
 //   A  a four-step A panel assembled from 16 beats commits at epoch 1, len 4, exact data;
 //   B  the same for B and the panel-state READY transitions;
 //   C  claim moves READY -> ACTIVE, an active buffer refuses DMA beats until release, and
-//      release moves ACTIVE -> RELEASE -> FREE;
+//      release moves ACTIVE -> FREE directly;
 //   D  a mid-transfer error aborts the fill without a commit and a clean refill succeeds;
 //   E  ping-pong: panel 1 can be claimed ACTIVE while panel 0 is refilled and committed;
 //   F  a packed INT8 byte stream in the +0x1000 window expands to one live byte per word.
@@ -388,13 +388,13 @@ module tb_sxrv_mx_feed;
       idle_cycle();
       check("C a replayed claim takes the preserved panel again",
             (panel_state[0] == 3'd3) && (panel_state[2] == 3'd3));
-      // Release the claimed panel: RELEASE for one cycle, then FREE, and the store returns IDLE.
+      // Release the claimed panel: it returns to FREE in one edge, and the store returns IDLE.
       do_release(1'b0, 4'd1);
       #0;
       check("C store released panel 0", !a_rdy[0] || !b_rdy[0]);
       idle_cycle();
-      check("C feed shows RELEASE then FREE",
-            (panel_state[0] == 3'd4) || (panel_state[0] == 3'd0));
+      check("C feed shows FREE after release",
+            (panel_state[0] == 3'd0) && (panel_state[2] == 3'd0));
       idle_cycle();
       check("C panel 0 is FREE after release",
             (panel_state[0] == 3'd0) && (panel_state[2] == 3'd0) &&
