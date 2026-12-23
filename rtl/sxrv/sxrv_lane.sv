@@ -88,12 +88,20 @@ module sxrv_lane #(
     input  logic                         fill_finish_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] fill_finish_pr_i,
     input  logic [31:0]                  instr_i,      // the vector instruction, decoded here
+    // The scalar operand of a .vx instruction: the value of x[rs1], captured by the scalar
+    // core at issue and carried here unchanged. It is the *value*, not a register number:
+    // the lane has no scalar register file, and the whole point of the .vx format is that
+    // the second source is one value for the whole vector.
+    input  logic [63:0]                  scalar_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_src1_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_src2_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_dst_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_acc_i,     // vd's value before this operation
-    input  logic [$clog2(2*ELEMS+1)-1:0] elems_i,      // elements this lane computes
-    input  logic                         sew32_i,      // vtype says 32-bit elements
+    // How many elements of the lane this operation computes. The count is in *elements*, not
+    // granules, so it is sized from the widest geometry: at SEW 8 a lane holds 256 elements in
+    // the 32 granules it owns.
+    input  logic [sxrv_pkg::ELEM_COUNT_W-1:0] elems_i,      // elements this lane computes
+    input  logic [1:0]                   epg_shift_i,  // log2(elements per granule): 0 = SEW 64 ... 3 = SEW 8
     input  logic [2:0]                   frm_i,        // RISC-V rounding mode for FP operations
     input  logic                         vta_i,        // vtype[6]: 1 = tail agnostic
     // ---------------------------------------------------------------- SFU lane sideband
@@ -153,10 +161,12 @@ module sxrv_lane #(
   localparam int unsigned EW = $clog2(ELEMS);         // granule index in this lane's slice
   // The FPU's operand width. Not EBITS: see the note at fp_a.
   localparam int unsigned FP_BITS = 64;
-  // The walk is counted in *elements*, and a granule holds up to two of them at SEW 32, so the
-  // counters are one bit wider than the granule index. Keeping the two apart is what stops an
-  // element count from being used as a granule address.
-  localparam int unsigned CW = $clog2(2*ELEMS + 1);
+  // The walk is counted in *elements*, and a granule holds as many of them as the width allows -
+  // one at SEW 64, two at SEW 32, four at SEW 16, eight at SEW 8 - so the counters are sized from
+  // the widest geometry rather than from the width the machine accepts today. Keeping the
+  // element count and the granule index apart is what stops an element count from being used as
+  // a granule address.
+  localparam int unsigned CW = sxrv_pkg::ELEM_COUNT_W;
   localparam int unsigned BE_W = EBITS / 8;
   localparam int unsigned NP = sxrv_pkg::VRF_RD_PORTS;
   localparam int unsigned NRD = NP + 1;             // dedicated SFU read port
@@ -176,10 +186,32 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   // Operation state
   // -----------------------------------------------------------------------------
-  sxrv_pkg::lane_op_e op_q;
+  // The control is the layered form: which datapath, which operation inside it, and where
+  // the second source comes from. The three formats of the integer group share one control
+  // and differ only in src_mode, so a .vx or .vi operation is not a new opcode - it is the
+  // same opcode with a different source.
+  sxrv_int_pkg::lane_ctrl_t ctrl_q;
+  // The scalar operand of a .vx operation and the immediate of a .vi operation, both
+  // captured on the start cycle and then held for the whole walk: they are one value for
+  // every element, so nothing reads them again.
+  logic [63:0]      scalar_q;
+  logic [4:0]       imm_q;
   logic [CW-1:0]      walk_q;        // elements to write: computed ones plus the tail
   logic [CW-1:0]      compute_q;     // elements below vl
-  logic               epg2_q;        // 1 = two 32-bit elements per granule (SEW 32)
+  // The element geometry of this operation: how many elements a granule holds and how wide each
+  // of them is. The shift is the logarithm, so it is what goes into an index computation, and the
+  // count and the width follow from it: one 64-bit element at shift 0, two 32-bit ones at
+  // shift 1, four 16-bit ones at shift 2, eight 8-bit ones at shift 3.
+  logic [1:0]         epg_shift_q;   // log2(elements per granule)
+  logic [3:0]         epg_q;         // elements per granule: 1, 2, 4 or 8
+  logic [6:0]         elem_bits_q;   // the width of one element, in bits
+  logic [2:0]         elem_vsew_q;   // the same width as an RVV vsew code, for the datapath
+
+  // The geometry of the operation being started, before it is registered. The port carries the
+  // logarithm of the elements per granule, so the count is one shift and the width is the other
+  // half of the same division.
+  logic [3:0]         epg_now;       // elements per granule of the incoming operation
+  assign epg_now = 4'd1 << epg_shift_i;
 
   // -----------------------------------------------------------------------------
   // Collector: the element being gathered
@@ -234,6 +266,7 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   logic               hold_valid_q;
   logic               hold_en_q;     // the parked element is a computed one, not a copy
+  logic [3:0]         hold_cnt_q;    // how many elements of the parked granule were computed
   logic [EBITS-1:0]   hold_data_q;
   logic [BE_W-1:0]    hold_be_q;     // a partial granule stays partial while it is parked
   logic [BE_W-1:0]    hold_be_d;
@@ -290,7 +323,7 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   // Flow control
   // -----------------------------------------------------------------------------
-  logic               is_fp_op, dat_en, fp_done;
+  logic               is_fp_op, fp_done;
   logic               element_done;
   logic [CW-1:0]      elem_next;
 
@@ -301,20 +334,26 @@ module sxrv_lane #(
   logic [OP_PORTS-1:0] req;          // operands this cycle's request covers
   logic [OP_PORTS-1:0] req_q;        // ... and the mask issued last cycle
 
-  assign is_fp_op = sxrv_pkg::sxrv_lane_is_fp(op_q);
-  // elem_q indexes the *granule*; compute_q and walk_q count *elements*. At SEW 64 the two are
-  // the same number and epg = 1, so this collapses to the single-element case. At SEW 32 a granule
-  // carries two elements and each is computed, merged or left alone on its own: that is the whole
-  // difference between 32 elements and 64 elements in the same storage.
+  assign is_fp_op = sxrv_int_pkg::sxrv_lane_is_fp(ctrl_q);
+  // elem_q indexes the *granule*; compute_q and walk_q count *elements*. The two are the same
+  // number at SEW 64, where a granule is one element, and they part company as the element gets
+  // narrower: a granule holds two 32-bit elements, four 16-bit ones or eight 8-bit ones, and each
+  // of them is computed, merged or left alone on its own. That is the whole difference between
+  // 32 elements and 256 elements in the same storage.
   logic [CW-1:0]    walk_g;      // granules to write
   logic [CW-1:0]    gap_e;       // index of this granule's first element
-  logic             dat_lo, dat_hi;
+  logic [sxrv_pkg::MAX_EPG-1:0] slot_done; // per slot of this granule: the datapath computes the element
+  logic             dat_en;      // at least one slot of this granule is computed
 
-  assign walk_g = epg2_q ? CW'((walk_q + 1'b1) >> 1) : walk_q;
-  assign gap_e  = epg2_q ? CW'(elem_q) * 2 : CW'(elem_q);
-  assign dat_lo = (gap_e < compute_q);
-  assign dat_hi = epg2_q && ((gap_e + 1'b1) < compute_q);
-  assign dat_en = dat_lo;
+  // The walk is counted in elements and the collector in granules, so the granule count is the
+  // element count rounded up to whole granules - the last granule of an operation can be half
+  // computed at every width below 64 bits.
+  assign walk_g = CW'((CW'(walk_q) + CW'(epg_q) - 1'b1) >> epg_shift_q);
+  // The element index of this granule's first slot: the granule index shifted by the log2 of the
+  // elements per granule. The compare against `compute_q` is what decides which slots are below
+  // vl, and it has to be done in elements because that is the unit `compute_q` is counted in.
+  assign gap_e  = CW'(elem_q) << epg_shift_q;
+  assign dat_en = |slot_done;
   assign fp_q_full = (fp_q_cnt == FPQ_FULL);
   // Arrival: the macro returns results in launch order, so the pulse belongs to the entry at the
   // arrival pointer, which is the oldest one still waiting for data. The write happens later.
@@ -352,10 +391,14 @@ module sxrv_lane #(
   // same cycle and the two must agree on the rule.
   function automatic logic acc_needed(input logic [CW-1:0] gran);
     logic [CW-1:0] gap;
-    gap = epg2_q ? CW'(gran) * 2 : CW'(gran);
-    // The low half needs it when the low element is a merge; so does the high half, at SEW 32.
-    return (op_q == sxrv_pkg::LOP_FFMA) || (gap >= compute_q) ||
-           (epg2_q && ((gap + 1'b1) >= compute_q));
+    gap = CW'(gran) << epg_shift_q;
+    // The accumulator is needed when the granule holds an element that has to be *merged*: one
+    // at or past vl that is written back from the old destination. The granule's *last* slot
+    // decides it, because the slots are consecutive: if the last one is a merge, so is at least
+    // one of them. Under the tail-agnostic policy the tail is not written at all, so there is
+    // nothing to merge and nothing to read.
+    return (ctrl_q.func == sxrv_int_pkg::AF_FFMA) ||
+           (!vta_i && ((gap + CW'(epg_q) - 1'b1) >= compute_q));
   endfunction
 
   // Two predicates, and the split is what keeps the collector acyclic. `need_acc_req` decides
@@ -367,6 +410,16 @@ module sxrv_lane #(
   assign need_acc_req = issue_next ? acc_needed(CW'(elem_next)) : acc_needed(CW'(elem_q));
   assign need_acc_cur = acc_needed(CW'(elem_q));
 
+  // Which source registers this operation reads at all.
+  //
+  // A .vx or .vi operation does not read vs1 from the register file: its second source is
+  // the broadcast scalar or the immediate. That is not only a mux - it is one *less bank
+  // access* per element, and the register file is where the collisions of a three-operand
+  // operation come from (reports/15 section 15.68). vmv.v.* does not read vs2 either.
+  logic need_vs1, need_vs2;
+  assign need_vs1 = (ctrl_q.src_mode == sxrv_int_pkg::SM_VV);
+  assign need_vs2 = (ctrl_q.func != sxrv_int_pkg::AF_MOVE);
+
   // Requests cover either the operands still missing for this element, or all three for the
   // next one - less the accumulator, when this element has no use for it.
   logic [OP_PORTS-1:0] req_raw;
@@ -376,6 +429,8 @@ module sxrv_lane #(
   always_comb begin
     req           = req_raw;
     req[P_ACC]    = req_raw[P_ACC] && need_acc_req;
+    req[P_VS1]    = req_raw[P_VS1] && need_vs1;
+    req[P_VS2]    = req_raw[P_VS2] && need_vs2;
   end
   // The data arriving this cycle answers *last* cycle's request, so both the capture and
   // the operand select are qualified by req_q. Qualifying them by this cycle's req instead
@@ -386,6 +441,8 @@ module sxrv_lane #(
   always_comb begin
     opv_now        = opv_q | (rd_valid_vfu[OP_PORTS-1:0] & req_q);
     opv_now[P_ACC] = opv_now[P_ACC] | ~need_acc_cur;
+    opv_now[P_VS1] = opv_now[P_VS1] | ~need_vs1;
+    opv_now[P_VS2] = opv_now[P_VS2] | ~need_vs2;
   end
   assign all_here = collect_q && (&opv_now);
 
@@ -428,6 +485,7 @@ module sxrv_lane #(
     if (!rst_ni)          sfu_dst_q <= '0;
     else if (sfu_start_i) sfu_dst_q <= sfu_pr_dst_i;
   end
+
   // The per-register "written to at least its first element" vector. Nothing consumes it yet - the
   // queue gates chaining on `dispatched`, and the lanes gate it per element - so it is folded into
   // the lane's unused-signal sink rather than left as an open port (which is what PINCONNECTEMPTY
@@ -488,9 +546,6 @@ module sxrv_lane #(
       .wr1_pr_i      (sxrv_pkg::PR_BITS'(fill_reg_i)),
       .wr1_elem_i    (fill_elem_i),
       .q_pr_i        (gs_q_pr),
-      // Two drain queries, for the two things a drain can mean: the granule addressed (the tail copy
-      // and the mask fetch read one of them) and the whole window (a store writes all of them). The
-      // frontier is ordered, so the window's *last* granule answers the second.
       .q_elem_i      (gs_q_elem),
       .q_ready_o     (src_ready),
       .started_o     (grp_started)
@@ -633,6 +688,70 @@ module sxrv_lane #(
   assign op_acc = (rd_valid_vfu[P_ACC] && req_q[2]) ? rd_data[P_ACC] : opd_q[2];
 
   // -----------------------------------------------------------------------------
+  // The second source: a vector register, a broadcast scalar, or an immediate
+  // -----------------------------------------------------------------------------
+  // The .vx and .vi formats replace the vector source with one value for the whole
+  // vector, and the width of that value is the element width:
+  //
+  //   .vx  the *low SEW bits* of x[rs1]. The scalar is truncated, not sign-extended:
+  //        x[rs1] = 0x1FF at SEW 32 is 0xFF, not -1.
+  //   .vi  the 5-bit immediate of the rs1 field, sign-extended to SEW bits: 31 is -1 at
+  //        every width.
+  //
+  // At SEW 32 the value is replicated into both halves of the granule, because the two
+  // halves are two independent elements and each of them is an operation of its own.
+  logic [63:0] scalar_bcast;
+  logic [63:0] vs1_eff;
+
+  // The immediates come in two kinds, and the difference is a silent wrong answer rather
+  // than a fault. The arithmetic group (vadd, vsub, vrsub, the bitwise logicals, vmv)
+  // takes a *signed* 5-bit immediate - the specification calls it `imm` - so 31 is -1.
+  // The shift group takes an *unsigned* 5-bit immediate - the specification calls it
+  // `uimm` - so 31 is 31 and 16 is 16. Only the low lg2(SEW) bits of the shift amount are
+  // used, and the ALU masks them, so the shift amount never has to be pre-masked here.
+  logic imm_unsigned;
+  assign imm_unsigned = (ctrl_q.func == sxrv_int_pkg::AF_SLL) ||
+                        (ctrl_q.func == sxrv_int_pkg::AF_SRL) ||
+                        (ctrl_q.func == sxrv_int_pkg::AF_SRA);
+
+  // The value of *one* element, right-justified in a 64-bit word: the .vx scalar truncated to
+  // the element width, or the .vi immediate sign-extended (or zero-extended, for the shift
+  // group) to the element width. Truncating a 64-bit sign-extended immediate to the element
+  // width gives the same bits as sign-extending the 5-bit immediate to that width, so the
+  // arithmetic and the bitwise formats share one path.
+  logic [63:0] elem_mask;   // the element width as a mask
+  logic [63:0] src_val;     // the value of one element
+  logic [63:0] src_rep;     // the value in every slot of the granule
+
+  assign elem_mask = 64'hFFFF_FFFF_FFFF_FFFF >> (64 - elem_bits_q);
+
+  always_comb begin
+    case (ctrl_q.src_mode)
+      sxrv_int_pkg::SM_VX: src_val = scalar_q & elem_mask;
+      sxrv_int_pkg::SM_VI: src_val = imm_unsigned ? ({59'b0, imm_q} & elem_mask)
+                                              : ({{59{imm_q[4]}}, imm_q} & elem_mask);
+      default:         src_val = '0;
+    endcase
+  end
+
+  // The same value in every slot of the granule. The slots are a power of two, so the pattern
+  // is a replication of the element-width value: one copy at SEW 64, two at SEW 32, four at
+  // SEW 16 and eight at SEW 8. Each slot is an element of its own, and the value is the same
+  // in all of them - that is what a broadcast is.
+  always_comb begin
+    case (epg_shift_q)
+      2'd1:    src_rep = src_val | (src_val << 32);
+      2'd2:    src_rep = src_val | (src_val << 16) | (src_val << 32) | (src_val << 48);
+      2'd3:    src_rep = {8{src_val[7:0]}};
+      default: src_rep = src_val;
+    endcase
+  end
+
+  assign scalar_bcast = src_rep;
+
+  assign vs1_eff = (ctrl_q.src_mode == sxrv_int_pkg::SM_VV) ? op_vs1 : scalar_bcast;
+
+  // -----------------------------------------------------------------------------
   // FP macro-cell
   // -----------------------------------------------------------------------------
   logic [1:0]  fp_op, vfu_fp_op;
@@ -653,17 +772,19 @@ module sxrv_lane #(
   localparam logic [BE_W-1:0] BE_FULL = '1;
   localparam logic [BE_W-1:0] BE_LOW  = {{(BE_W/2){1'b0}}, {(BE_W/2){1'b1}}};
 
-  assign vfu_fp_op = (op_q == sxrv_pkg::LOP_FSUB) ? 2'b01 :
-                     (op_q == sxrv_pkg::LOP_FMUL) ? 2'b10 :
-                     (op_q == sxrv_pkg::LOP_FFMA) ? 2'b11 : 2'b00;
+  assign vfu_fp_op = (ctrl_q.func == sxrv_int_pkg::AF_FSUB) ? 2'b01 :
+                     (ctrl_q.func == sxrv_int_pkg::AF_FMUL) ? 2'b10 :
+                     (ctrl_q.func == sxrv_int_pkg::AF_FFMA) ? 2'b11 : 2'b00;
   // Fed from the operand select, not from a capture register: the cell samples on the edge
   // that accepts the launch, so a registered copy would shift every result by one element.
   assign vfu_fp_a  = op_vs2;     // a * b + c  ==  vs2 * vs1 + vd
-  assign vfu_fp_b  = op_vs1;
+  assign vfu_fp_b  = vs1_eff;    // the FP formats are vector-vector only, so this is vs1
   assign vfu_fp_c  = op_acc;
   // 0 = binary64, 2 = two packed binary32. The granule is one element wide at SEW 64 and two at
-  // SEW 32, and the cell is asked for everything the granule can hold either way.
-  assign vfu_fp_fmt = epg2_q ? 2'd2 : 2'd0;
+  // SEW 32, and the cell is asked for everything the granule can hold either way. There is no
+  // packed binary16 or binary8 format, so an FP operation below SEW 32 is refused rather than
+  // silently computed at the wrong width - see fault_o.
+  assign vfu_fp_fmt = (epg_q == 4'd2) ? 2'd2 : 2'd0;
 
   // Path A shares the lane FP macro with the SFU engine and is serialised at the
   // backend (one of VFU/SFU in flight), so the macro is owned by the SFU while
@@ -783,28 +904,34 @@ module sxrv_lane #(
   // Deliberately not qualified by start_i: the VFU has to know this *before* deciding to start
   // the lanes, and a start-qualified signal would close a combinational loop through it.
   // One reason left for a lane to refuse an operation: a rounding mode the compiled macro cannot
-  // honour. SEW 32 used to fault here as well, because the cell only did binary64; it now takes a
-  // packed binary32 format, so a SEW-32 FP operation is a legal two-element operation and the
-  // operation faults precisely only when the ISA asks for something the cell really cannot do.
-  assign fault_o = sxrv_pkg::sxrv_lane_is_fp(sxrv_pkg::sxrv_lane_decode(instr_i)) &&
-                   (!sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE));
+  // honour, and an element width the compiled macro cannot carry. SEW 32 used to fault here as
+  // well, because the cell only did binary64; it now takes a packed binary32 format, so a SEW-32
+  // FP operation is a legal two-element operation and the operation faults precisely only when
+  // the ISA asks for something the cell really cannot do. There is no packed format below
+  // binary32, so SEW 8 and SEW 16 are refused: the cell would otherwise compute a binary64
+  // result and the lane would write it as if it were eight 8-bit elements.
+  assign fault_o = sxrv_int_pkg::sxrv_lane_is_fp(sxrv_int_pkg::sxrv_lane_ctrl(instr_i)) &&
+                   ((epg_shift_i > 2'd1) ||
+                    (!sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE)));
 
   // -----------------------------------------------------------------------------
   // Element ALU (integer)
   // -----------------------------------------------------------------------------
-  function automatic logic [EBITS-1:0] int_alu(input sxrv_pkg::lane_op_e op,
-                                               input logic [EBITS-1:0] a,
-                                               input logic [EBITS-1:0] b);
-    unique case (op)
-      sxrv_pkg::LOP_ADD: int_alu = a + b;
-      sxrv_pkg::LOP_SUB: int_alu = a - b;
-      sxrv_pkg::LOP_AND: int_alu = a & b;
-      sxrv_pkg::LOP_OR:  int_alu = a | b;
-      sxrv_pkg::LOP_XOR: int_alu = a ^ b;
-      sxrv_pkg::LOP_MUL: int_alu = a * b;
-      default:           int_alu = a;
-    endcase
-  endfunction
+  // The integer ALU is a module of its own rather than a function in the lane, because it is
+  // the part of the datapath that will grow: a partitioned adder, a shifter and a comparator
+  // are three different structures, and a function would hide them inside one expression.
+  // It takes the *effective* second source, so the .vx and .vi formats are a mux in front of
+  // the ALU rather than three copies of it.
+  logic [EBITS-1:0] alu_result;
+
+  sxrv_int_alu u_int_alu (
+      .a_i       (op_vs2),
+      .b_i       (vs1_eff),
+      .elem_bits_i(elem_vsew_q),
+      .func_i    (ctrl_q.func),
+      .signed_i  (ctrl_q.signed_op),
+      .result_o  (alu_result)
+  );
 
   // -----------------------------------------------------------------------------
   // The accumulator is never the destination
@@ -834,34 +961,81 @@ module sxrv_lane #(
   logic [BE_W-1:0]  el_be;
   logic        wr_req;
 
+  // -----------------------------------------------------------------------------
+  // The element policy: one granule's worth of decisions
+  //
+  // Which slots of this granule are below vl, which of them are masked off, which of them the
+  // datapath computes and which of them keep the old destination is one question with one
+  // answer, and it is asked in one place: the policy module. The lane does not re-derive it,
+  // because a second copy of the rule is a second chance to get it wrong - and the rule has
+  // three parts (the element index is the granule index shifted plus the slot, a masked-off
+  // element is preserved rather than computed, and a tail element under `vta = 1` is neither
+  // preserved nor written).
+  //
+  // The mask is not wired yet: this machine executes unmasked vector arithmetic only, so the
+  // policy is told there is no mask and every active element is computed. The masked path is
+  // already inside the policy, and it is where the mask operand will arrive.
+  // -----------------------------------------------------------------------------
+  logic [sxrv_pkg::MAX_EPG-1:0] pol_active, pol_tail, pol_masked;
+  logic [sxrv_pkg::MAX_EPG-1:0] pol_computed, pol_preserve, pol_write;
+  logic [7:0]                   pol_byte_en, pol_comp_bytes;
+
+  sxrv_elem_policy #(
+      .MAX_EPG (sxrv_pkg::MAX_EPG),
+      .GRAN_W  (EW),
+      .COUNT_W (CW)
+  ) u_policy (
+      .epg_shift_i       (epg_shift_q),
+      .gran_i            (elem_q),
+      .compute_i         (compute_q),
+      .vta_i             (vta_i),
+      .mask_en_i         (1'b0),
+      .mask_i            ({sxrv_pkg::MAX_EPG{1'b1}}),
+      .active_o          (pol_active),
+      .tail_o            (pol_tail),
+      .masked_o          (pol_masked),
+      .computed_o        (pol_computed),
+      .preserve_o        (pol_preserve),
+      .write_o           (pol_write),
+      .byte_en_o         (pol_byte_en),
+      .computed_byte_en_o(pol_comp_bytes)
+  );
+
+  assign slot_done = pol_computed;
+
+  // How many elements of this granule the datapath computed. The counter is a sum of the
+  // per-slot decisions rather than a pair of half-granule bits, because at SEW 8 a granule
+  // holds eight elements and any subset of them can be computed.
+  logic [3:0] n_slot_done;
+  always_comb begin
+    n_slot_done = '0;
+    for (int unsigned k = 0; k < sxrv_pkg::MAX_EPG; k++)
+      n_slot_done = n_slot_done + {3'b0, slot_done[k]};
+  end
+
+  // The byte map is byte-granular: bit j of the map is the enable of *byte* j of the granule,
+  // so it has to be expanded to the eight bits of that byte before it can select a data bit.
+  // A 64-bit word carries eight bytes, and the expansion is the difference between a mask that
+  // selects the low byte and one that selects the whole granule.
+  logic [63:0] comp_bits;
+  always_comb begin
+    comp_bits = '0;
+    for (int j = 0; j < 8; j++)
+      comp_bits[j*8 +: 8] = {8{pol_comp_bytes[j]}};
+  end
+
   // An element below vl is computed; an element at or past vl keeps the accumulator, which is the
   // tail merge. A lane with no computed elements is therefore a pure copy.
   //
-  // At SEW 32 the two halves are independent: the low element can be computed while the high one is
-  // past vl, so the granule is assembled from the computed low half and the accumulator's high half.
-  // The strobe stays *full*, and that is the correction a bench without a renamer could not see: the
-  // earlier version strobed the low half only and left the high half to whatever the destination
-  // already held, which was the old value for exactly as long as the destination and the accumulator
-  // were the same register. A renamed destination is a fresh register - zero, or another operation's
-  // leftovers - so the partial strobe turned every SEW-32 tail into a hole. Writing the assembled
-  // granule is what the ISA asks for either way: the tail element below vl is the accumulator's, and
-  // the one above vl may keep its old value, which is what the copy supplies.
-  logic [31:0] lo, hi;
-
+  // The elements inside a granule are independent: each of them is either the datapath's result
+  // or the accumulator's old value, and the byte map says which is which. The strobe is the
+  // policy's write map, so a slot that is neither computed nor preserved - a tail element under
+  // `vta = 1` - is not written at all. Writing it would be allowed by the ISA, but it would put
+  // a value into a byte that belongs to nobody, and the byte is part of a *renamed* register,
+  // so what is there is whatever the register's previous owner left behind.
   always_comb begin
-    lo = op_acc[31:0];
-    hi = op_acc[63:32];
-    el_val = op_acc;
-    el_be  = {BE_W{1'b1}};
-    if (epg2_q) begin
-      lo = dat_lo ? int_alu(op_q, {32'b0, op_vs2[31:0]}, {32'b0, op_vs1[31:0]})[31:0] : op_acc[31:0];
-      hi = dat_hi ? int_alu(op_q, {32'b0, op_vs2[63:32]}, {32'b0, op_vs1[63:32]})[31:0]
-                  : op_acc[63:32];
-      el_val = {hi, lo};
-    end else begin
-      el_val = dat_en ? int_alu(op_q, op_vs2, op_vs1) : op_acc;
-      el_be  = {BE_W{1'b1}};
-    end
+    el_val = (alu_result & comp_bits) | (op_acc & ~comp_bits);
+    el_be  = pol_byte_en;
   end
 
   always_comb begin
@@ -1066,6 +1240,7 @@ module sxrv_lane #(
   logic [OP_PORTS-1:0] opv_d;
   logic [OP_PORTS-1:0][EBITS-1:0] opd_d;
   logic               hold_valid_d, hold_en_d;
+  logic [3:0]         hold_cnt_d;
   logic [EBITS-1:0]   hold_data_d;
   logic [EW-1:0]      hold_elem_d;
   logic [31:0]        perf_d, comp_d, stall_d;
@@ -1079,6 +1254,7 @@ module sxrv_lane #(
     hold_valid_d = hold_valid_q;
     hold_be_d    = hold_be_q;
     hold_en_d    = hold_en_q;
+    hold_cnt_d   = hold_cnt_q;
     hold_data_d  = hold_data_q;
     hold_elem_d  = hold_elem_q;
     req_d        = req;
@@ -1109,12 +1285,12 @@ module sxrv_lane #(
       perf_d = perf_q + 32'd1;
       if (hold_valid_q) begin
         hold_valid_d = 1'b0;
-        if (hold_en_q) comp_d = comp_q + (epg2_q ? 32'd2 : 32'd1);
+        if (hold_en_q) comp_d = comp_q + {28'd0, hold_cnt_q};
       end else if (fp_head_write) begin
         if (fp_q_en[fp_q_rd]) comp_d = comp_q + (fp_q_hi[fp_q_rd] ? 32'd2 : 32'd1);
       end else if (all_here && !is_fp_op) begin
-        // Two elements retired if the granule carried two computed ones.
-        comp_d = comp_q + (dat_lo ? 32'd1 : 32'd0) + (dat_hi ? 32'd1 : 32'd0);
+        // As many elements retired as the granule carried computed ones.
+        comp_d = comp_q + {28'd0, n_slot_done};
       end
     end
 
@@ -1145,6 +1321,7 @@ module sxrv_lane #(
     if (all_here && !is_fp_op && !wr0_en && !wr0_ready && !hold_valid_q) begin
       hold_valid_d = 1'b1;
       hold_en_d    = dat_en;
+      hold_cnt_d   = n_slot_done;
       hold_data_d  = el_val;
       hold_be_d    = el_be;
       hold_elem_d  = elem_q;
@@ -1160,7 +1337,9 @@ module sxrv_lane #(
   // -----------------------------------------------------------------------------
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      op_q         <= sxrv_pkg::LOP_NONE;
+      ctrl_q       <= '0;
+      scalar_q     <= '0;
+      imm_q        <= '0;
       walk_q       <= '0;
       compute_q    <= '0;
       collect_q    <= 1'b0;
@@ -1182,17 +1361,23 @@ module sxrv_lane #(
       fp_q_cnt     <= '0;
       hold_valid_q <= 1'b0;
       hold_en_q    <= 1'b0;
+      hold_cnt_q   <= '0;
       hold_data_q  <= '0;
       hold_be_q    <= '0;
       hold_elem_q  <= '0;
-      epg2_q       <= 1'b0;
+      epg_shift_q  <= 2'd0;
+      epg_q        <= 4'd1;
+      elem_bits_q  <= 7'd64;
+      elem_vsew_q  <= 3'd3;
       perf_q       <= '0;
       comp_q       <= '0;
       stall_q      <= '0;
       busy_o       <= 1'b0;
       done_o       <= 1'b0;
     end else if (flush_i) begin
-      op_q         <= sxrv_pkg::LOP_NONE;
+      ctrl_q       <= '0;
+      scalar_q     <= '0;
+      imm_q        <= '0;
       collect_q    <= 1'b0;
       opv_q        <= '0;
       req_q        <= '0;
@@ -1212,13 +1397,23 @@ module sxrv_lane #(
       done_o <= done_d;
 
       if (start_i) begin
-        op_q         <= sxrv_pkg::sxrv_lane_decode(instr_i);
-        // An element count and a granule count are different numbers at SEW 32, so the whole
-        // slice is 2*ELEMS elements there and ELEMS granules.
-        walk_q       <= vta_i ? CW'(elems_i) : (sew32_i ? CW'(2*ELEMS) : CW'(ELEMS));
+        // The control is decoded once, here: the lane does not decode the instruction again
+        // while it walks, so a change to the instruction word mid-operation cannot change the
+        // operation under way.
+        ctrl_q       <= sxrv_int_pkg::sxrv_lane_ctrl(instr_i);
+        // The scalar operand and the immediate are one value for the whole vector, so they are
+        // captured with the control and then held. Nothing reads the instruction word again.
+        scalar_q     <= scalar_i;
+        imm_q        <= instr_i[19:15];
+        // An element count and a granule count are different numbers at every width below 64
+        // bits, so the whole slice is ELEMS*epg elements there and ELEMS granules.
+        walk_q       <= vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now);
         compute_q    <= CW'(elems_i);
-        epg2_q       <= sew32_i;
-        collect_q    <= (vta_i ? CW'(elems_i) : (sew32_i ? CW'(2*ELEMS) : CW'(ELEMS))) != '0;
+        epg_shift_q  <= epg_shift_i;
+        epg_q        <= epg_now;
+        elem_bits_q  <= 7'(64 >> epg_shift_i);
+        elem_vsew_q  <= 3'd3 - {1'b0, epg_shift_i};
+        collect_q    <= (vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now)) != '0;
         elem_q       <= '0;
         flags_q      <= '0;
         opv_q        <= '0;
@@ -1242,8 +1437,8 @@ module sxrv_lane #(
           fp_q_en[fp_q_wr]    <= dat_en;
           // A granule writes both halves unless its high element is past vl, in which case the
           // packed result's upper half is arithmetic on data that must not be written.
-          fp_q_be[fp_q_wr]    <= (epg2_q && !dat_hi) ? BE_LOW : BE_FULL;
-          fp_q_hi[fp_q_wr]    <= epg2_q && dat_hi;
+          fp_q_be[fp_q_wr]    <= ((epg_q > 4'd1) && !slot_done[1]) ? BE_LOW : BE_FULL;
+          fp_q_hi[fp_q_wr]    <= (epg_q > 4'd1) && slot_done[1];
           fp_q_c[fp_q_wr]     <= op_acc;
           fp_q_wr             <= fp_q_wr + 1'b1;
         end
@@ -1260,6 +1455,7 @@ module sxrv_lane #(
         end
         hold_valid_q <= hold_valid_d;
         hold_en_q    <= hold_en_d;
+        hold_cnt_q   <= hold_cnt_d;
         hold_data_q  <= hold_data_d;
         hold_be_q    <= hold_be_d;
         hold_elem_q  <= hold_elem_d;
@@ -1309,7 +1505,7 @@ module sxrv_lane #(
       if (start_i && busy_o) $error("sxrv_lane %0d: start while busy", LANE_ID);
       if (wr0_en && 32'(wr0_elem) >= 32'(ELEMS))
         $error("sxrv_lane %0d: writing element %0d past the slice", LANE_ID, wr0_elem);
-      if (start_i && sxrv_pkg::sxrv_lane_decode(instr_i) == sxrv_pkg::LOP_NONE)
+      if (start_i && !sxrv_int_pkg::sxrv_lane_supported(instr_i))
         $error("sxrv_lane %0d: dispatched an instruction the lane cannot decode", LANE_ID);
       // One write source at a time, or the write port would silently lose an element.
       if (fp_valid && fp_q_full) $error("sxrv_lane %0d: FP launch with no queue slot", LANE_ID);

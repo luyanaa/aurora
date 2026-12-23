@@ -28,9 +28,13 @@ module tb_sxrv_lane;
   logic         flush = 1'b0;
   logic         start = 1'b0;
   logic [31:0]  instr = '0;
+  // The scalar operand of a .vx instruction. The harness drives it directly: the lane takes the
+  // *value*, because the scalar register file lives outside the vector unit.
+  logic [63:0]  scalar = '0;
   logic [sxrv_pkg::PR_BITS-1:0] pr_src1 = '0, pr_src2 = '0, pr_dst = '0, pr_acc = '0;
-  logic [$clog2(2*ELEMS+1)-1:0] elems = '0;
-  logic         sew32 = 1'b0;   // vtype says 32-bit elements
+  logic [sxrv_pkg::ELEM_COUNT_W-1:0] elems = '0;
+  // The geometry of the operation: log2(elements per granule). 0 = SEW 64, 1 = SEW 32.
+  logic [1:0]   epg_shift = 2'd0;
   logic         busy, done;
   logic         fill_en = 1'b0;
   logic [sxrv_pkg::PR_BITS-1:0] fill_reg = '0;
@@ -101,12 +105,13 @@ module tb_sxrv_lane;
       .fill_finish_i (1'b0),
       .fill_finish_pr_i('0),
       .instr_i      (instr),
+      .scalar_i     (scalar),
       .pr_src1_i    (pr_src1),
       .pr_src2_i    (pr_src2),
       .pr_dst_i     (pr_dst),
       .pr_acc_i     (pr_acc),
       .elems_i      (elems),
-      .sew32_i      (sew32),
+      .epg_shift_i  (epg_shift),
       .busy_o       (busy),
       .done_o       (done),
       .fill_en_i    (fill_en),
@@ -222,7 +227,7 @@ module tb_sxrv_lane;
       pr_acc  = cur_pr(d);
       pr_dst  = next_pr[sxrv_pkg::PR_BITS-1:0];
       next_pr = (next_pr + 1 >= REGS) ? PR_POOL_LO : next_pr + 1;
-      elems   = n[$clog2(2*ELEMS+1)-1:0];
+      elems   = sxrv_pkg::ELEM_COUNT_W'(n);
       @(negedge clk);
       start   = 1'b0;
       cyc0    = cyc;
@@ -292,6 +297,15 @@ module tb_sxrv_lane;
   int unsigned acc_reads;
   always_ff @(posedge clk) begin
     if (watch_acc && dut.rd_en[sxrv_pkg::RD_PORT_ACC]) acc_reads <= acc_reads + 1;
+  end
+
+  // The same watcher for the vs1 port. A .vx or .vi operation has no vector source 1, so it must
+  // not ask the register file for one - not only because the answer would be wrong, but because
+  // the request is a bank access that competes with the operands that *are* needed.
+  bit          watch_vs1;
+  int unsigned vs1_reads;
+  always_ff @(posedge clk) begin
+    if (watch_vs1 && dut.rd_en[sxrv_pkg::RD_PORT_VS1]) vs1_reads <= vs1_reads + 1;
   end
 
   // ---------------------------------------------------------------------------------
@@ -648,7 +662,7 @@ module tb_sxrv_lane;
       // The low halves sum to 0x1_0000_0000, i.e. 0 in 32 bits; the high halves sum to 5.
       a_lo = 32'hFFFF_FFFF;  a_hi = 32'h0000_0002;
       b_lo = 32'h0000_0001;  b_hi = 32'h0000_0003;
-      sew32 = 1'b1;
+      epg_shift = 2'd1;
       for (int unsigned e = 0; e < ELEMS; e++) begin
         fill(R_A, e, {a_hi, a_lo});
         fill(R_B, e, {b_hi, b_lo});
@@ -675,7 +689,7 @@ module tb_sxrv_lane;
     begin
       logic [63:0] got;
       logic [63:0] keep;
-      sew32 = 1'b1;
+      epg_shift = 2'd1;
       keep  = 64'hDEAD_BEEF_AAAA_5555;
       fill(R_A, 2, 64'h0000_0007_1111_1111);
       fill(R_B, 2, 64'h0000_0002_2222_2222);
@@ -687,7 +701,7 @@ module tb_sxrv_lane;
             got[31:0] === (32'h1111_1111 + 32'h2222_2222));
       check("L18 SEW 32: element 5 is past vl and keeps its previous value",
             got[63:32] === keep[63:32]);
-      sew32 = 1'b0;
+      epg_shift = 2'd0;
     end
 
     // ---------------------------------- L19 packed binary32, and it no longer faults
@@ -699,7 +713,7 @@ module tb_sxrv_lane;
     // on which macro-cell is compiled in and the check is unconditional.
     begin
       logic [63:0] got;
-      sew32 = 1'b1;
+      epg_shift = 2'd1;
       fill(R_A, 0, {32'h40200000, 32'h3FC00000});   // high 2.5, low 1.5
       fill(R_B, 0, {32'h3F000000, 32'h3E800000});   // high 0.5, low 0.25
       run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 2);
@@ -708,7 +722,7 @@ module tb_sxrv_lane;
       $display("  L19 got = %h", got);
       check("L19 low element is 1.5 + 0.25 = 1.75", got[31:0] === 32'h3FE0_0000);
       check("L19 high element is 2.5 + 0.5 = 3.0", got[63:32] === 32'h4040_0000);
-      sew32 = 1'b0;
+      epg_shift = 2'd0;
     end
 
     // --------------------------------------- L20 packed FP32 throughput (two per granule)
@@ -726,7 +740,7 @@ module tb_sxrv_lane;
         fill(R_C, i, {f32(0.25 * i), f32(0.25 * i)});
       end
       comp0 = perf_compute;
-      sew32 = 1'b1;
+      epg_shift = 2'd1;
       run(enc(sxrv_pkg::F6_VFMA, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 2*ELEMS);
       check("L20 a 64-element packed FP32 FMA costs half a cycle per element",
             last_cycles <= (ELEMS + 8));
@@ -743,7 +757,135 @@ module tb_sxrv_lane;
       $display("  L20 %0d-element packed FP32 FMA: %0d cycles, %0d.%02d per element",
                2*ELEMS, last_cycles, last_cycles / (2*ELEMS),
                ((last_cycles * 100) / (2*ELEMS)) % 100);
-      sew32 = 1'b0;
+      epg_shift = 2'd0;
+    end
+
+    // ---------------------------------------- L22 the .vx and .vi formats
+    //
+    // The three formats of the integer group are one operation in three modes: the second
+    // source is a vector register, a scalar register, or a 5-bit immediate. What differs
+    // between them is the *width* of that source and how it reaches the element, so these
+    // checks cover the rules that belong to the mode:
+    //
+    //   * .vx takes the low SEW bits of the scalar - the scalar is truncated, not sign-extended;
+    //   * .vi takes the 5-bit immediate and sign-extends it, so 31 is -1;
+    //   * vrsub is the reversed subtraction (vs1 - vs2): the one place where the operand order
+    //     is not the usual one, and a silent wrong answer if it is got wrong;
+    //   * a shift amount is masked to log2(SEW) bits;
+    //   * a .vx or .vi operation has no vector source 1, so it must not read that register.
+    begin
+      logic [63:0] g;
+      // ------------------------------------------------------------------ the immediate
+      for (int unsigned i = 0; i < ELEMS; i++) fill(R_B, i, pat(i));
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVI, R_C, 5'd5, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vadd.vi adds the immediate to vs2", g === (pat(5) + 64'd5));
+      // 31 is the five-bit pattern of -1: the immediate is sign-extended, not taken as 31.
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVI, R_C, 5'd31, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vadd.vi sign-extends the immediate (31 is -1)", g === (pat(5) - 64'd1));
+      // vrsub.vi: vd = imm - vs2.
+      run(enc(sxrv_pkg::F6_VRSUB, sxrv_pkg::F3_OPIVI, R_C, 5'd7, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vrsub.vi is imm - vs2", g === (64'd7 - pat(5)));
+      // vsll.vi: the amount is the immediate, masked to log2(SEW) bits.
+      run(enc(sxrv_pkg::F6_VSLL, sxrv_pkg::F3_OPIVI, R_C, 5'd3, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vsll.vi shifts vs2 left", g === (pat(5) << 3));
+      run(enc(sxrv_pkg::F6_VSRL, sxrv_pkg::F3_OPIVI, R_C, 5'd3, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vsrl.vi shifts vs2 right", g === (pat(5) >> 3));
+      // The shift immediate is an *unsigned* 5-bit value, unlike every other immediate:
+      // 16 is 16 in a shift and -16 in an add. Only the low lg2(SEW) bits are used.
+      run(enc(sxrv_pkg::F6_VSLL, sxrv_pkg::F3_OPIVI, R_C, 5'd16, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 a shift immediate is unsigned (16 shifts by 16)", g === (pat(5) << 16));
+      run(enc(sxrv_pkg::F6_VSLL, sxrv_pkg::F3_OPIVI, R_C, 5'd31, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 a shift immediate of 31 shifts by 31", g === (pat(5) << 31));
+      // The same immediate in an add is -1, which is the other half of the same rule.
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVI, R_C, 5'd16, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 an arithmetic immediate is signed (16 is -16)", g === (pat(5) - 64'd16));
+
+      // -------------------------------------------------------------------- the scalar
+      scalar = 64'd1234;
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_C, 5'd10, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vadd.vx adds the scalar to vs2", g === (pat(5) + 64'd1234));
+      // vsub.vx: vd = vs2 - vs1, and vs1 is the scalar here.
+      run(enc(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVX, R_C, 5'd10, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vsub.vx is vs2 - scalar", g === (pat(5) - 64'd1234));
+      // vrsub.vx: vd = vs1 - vs2, and vs1 is the scalar here.
+      run(enc(sxrv_pkg::F6_VRSUB, sxrv_pkg::F3_OPIVX, R_C, 5'd10, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vrsub.vx is scalar - vs2", g === (64'd1234 - pat(5)));
+      // The shift amount is masked to log2(SEW) bits: 64 at SEW 64 shifts by zero.
+      scalar = 64'd64;
+      run(enc(sxrv_pkg::F6_VSLL, sxrv_pkg::F3_OPIVX, R_C, 5'd10, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 a shift amount of 64 at SEW 64 shifts by zero", g === pat(5));
+      scalar = 64'd3;
+      run(enc(sxrv_pkg::F6_VSLL, sxrv_pkg::F3_OPIVX, R_C, 5'd10, R_B), R_A, R_B, R_C, ELEMS);
+      drain_read(R_C, 5, g);
+      check("L22 vsll.vx shifts by the scalar", g === (pat(5) << 3));
+
+      // ------------------------------------------------------- the port that is not read
+      // A .vx operation reads vs2 and the accumulator, and nothing else. The vs1 port must
+      // stay untouched: a request for a register the operation does not use is a bank access
+      // that delays the operands it does use.
+      vs1_reads = 0;
+      watch_vs1 = 1'b1;
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_C, 5'd10, R_B), R_A, R_B, R_C, ELEMS);
+      watch_vs1 = 1'b0;
+      check("L22 a .vx operation never reads the vs1 register", vs1_reads == 0);
+      vs1_reads = 0;
+      watch_vs1 = 1'b1;
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+      watch_vs1 = 1'b0;
+      check("L22 a .vv operation does read it", vs1_reads > 0);
+
+      // ------------------------------------------------------- signed against unsigned
+      // One pattern, two answers: -1 is the largest unsigned value and the smallest signed
+      // one, so the same pair separates vmin from vminu.
+      fill(R_A, 0, 64'd1);
+      fill(R_B, 0, 64'hFFFF_FFFF_FFFF_FFFF);
+      run(enc(sxrv_pkg::F6_VMIN, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      drain_read(R_C, 0, g);
+      check("L22 vmin.vv compares signed", g === 64'hFFFF_FFFF_FFFF_FFFF);
+      run(enc(sxrv_pkg::F6_VMINU, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      drain_read(R_C, 0, g);
+      check("L22 vminu.vv compares unsigned", g === 64'd1);
+      run(enc(sxrv_pkg::F6_VMAX, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      drain_read(R_C, 0, g);
+      check("L22 vmax.vv compares signed", g === 64'd1);
+      run(enc(sxrv_pkg::F6_VMAXU, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      drain_read(R_C, 0, g);
+      check("L22 vmaxu.vv compares unsigned", g === 64'hFFFF_FFFF_FFFF_FFFF);
+
+      // ------------------------------------------------------------- SEW 32, two halves
+      // At SEW 32 a granule holds two elements, and each of them is an operation of its own:
+      // the immediate is added to both halves, and the two do not carry into each other.
+      epg_shift = 2'd1;
+      fill(R_B, 0, {32'h0000_0005, 32'hFFFF_FFFF});
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVI, R_C, 5'd1, R_B), R_A, R_B, R_C, 2);
+      drain_read(R_C, 0, g);
+      check("L22 SEW 32: vadd.vi adds to the low half", g[31:0] === 32'h0);
+      check("L22 SEW 32: vadd.vi adds to the high half", g[63:32] === 32'h6);
+      // The scalar is truncated to the element width: the bits above 32 do not reach the
+      // element, and the element is not sign-extended from them.
+      scalar = 64'hDEAD_0000_0000_0007;
+      run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_C, 5'd10, R_B), R_A, R_B, R_C, 2);
+      drain_read(R_C, 0, g);
+      check("L22 SEW 32: vadd.vx truncates the scalar to 32 bits",
+            g[31:0] === (32'hFFFF_FFFF + 32'd7) && g[63:32] === (32'h5 + 32'd7));
+      // The shift amount is masked to log2(SEW) = 5 bits at SEW 32, so 32 shifts by zero.
+      run(enc(sxrv_pkg::F6_VSLL, sxrv_pkg::F3_OPIVI, R_C, 5'd1, R_B), R_A, R_B, R_C, 2);
+      drain_read(R_C, 0, g);
+      check("L22 SEW 32: vsll.vi shifts each half on its own",
+            g[31:0] === (32'hFFFF_FFFF << 1) && g[63:32] === (32'h5 << 1));
+      epg_shift = 2'd0;
     end
 
     // ---------------------------------------------------------------- L13 flush
@@ -753,7 +895,7 @@ module tb_sxrv_lane;
     pr_src1 = R_A[sxrv_pkg::PR_BITS-1:0];
     pr_src2 = R_B[sxrv_pkg::PR_BITS-1:0];
     pr_dst  = R_C[sxrv_pkg::PR_BITS-1:0];
-    elems   = ELEMS[$clog2(2*ELEMS+1)-1:0];
+    elems   = sxrv_pkg::ELEM_COUNT_W'(ELEMS);
     @(negedge clk);
     start = 1'b0;
     // Kill it while it is writing, not before it starts: a flush that lands before the first element

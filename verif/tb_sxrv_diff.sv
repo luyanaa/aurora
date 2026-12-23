@@ -53,6 +53,7 @@
 module tb_sxrv_diff;
 
   import sxrv_pkg::*;
+  import sxrv_int_pkg::*;
 
   localparam int unsigned AXI_W    = 512;
   localparam int unsigned AXI_ID   = 4;
@@ -436,7 +437,7 @@ module tb_sxrv_diff;
     check("  word 1 is a vector load", (sxrv_decode(loop_words[1]).op == OP_VLD));
     check("  word 2 is a vector load", (sxrv_decode(loop_words[2]).op == OP_VLD));
     check("  word 3 is a vector load", (sxrv_decode(loop_words[3]).op == OP_VLD));
-    check("  word 4 is vfmacc",       (sxrv_lane_decode(loop_words[4]) == LOP_FFMA));
+    check("  word 4 is vfmacc",       (sxrv_lane_ctrl(loop_words[4]).func == AF_FFMA));
     check("  word 5 is a vector store", (sxrv_decode(loop_words[5]).op == OP_VST));
 
     // ---- the strip-mined loop ----------------------------------------------------------

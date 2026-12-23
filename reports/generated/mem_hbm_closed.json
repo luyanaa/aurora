@@ -1,0 +1,74 @@
+[
+ {
+  "policy": "hbmc-1ch",
+  "ratio": 1,
+  "log": "/tmp/memramu-hbm-r1-r3d259_3.log",
+  "rc": -6,
+  "checks": 0,
+  "errors": -1,
+  "tests": {}
+ },
+ {
+  "policy": "hbmc-1ch",
+  "ratio": 2,
+  "log": "/tmp/memramu-hbm-r2-48cltqz3.log",
+  "rc": -6,
+  "checks": 0,
+  "errors": -1,
+  "tests": {}
+ },
+ {
+  "policy": "hbmc-2ch",
+  "ratio": 1,
+  "log": "/tmp/memramu-hbm-r1-vu3uiuus.log",
+  "rc": -6,
+  "checks": 0,
+  "errors": -1,
+  "tests": {}
+ },
+ {
+  "policy": "hbmc-2ch",
+  "ratio": 2,
+  "log": "/tmp/memramu-hbm-r2-2cuciaes.log",
+  "rc": -6,
+  "checks": 0,
+  "errors": -1,
+  "tests": {}
+ },
+ {
+  "policy": "hbmc-4ch",
+  "ratio": 1,
+  "log": "/tmp/memramu-hbm-r1-0x1aefgq.log",
+  "rc": -6,
+  "checks": 0,
+  "errors": -1,
+  "tests": {}
+ },
+ {
+  "policy": "hbmc-4ch",
+  "ratio": 2,
+  "log": "/tmp/memramu-hbm-r2-tz7eigu3.log",
+  "rc": -6,
+  "checks": 0,
+  "errors": -1,
+  "tests": {}
+ },
+ {
+  "policy": "hbmc-8ch",
+  "ratio": 1,
+  "log": "/tmp/memramu-hbm-r1-a7m4fho5.log",
+  "rc": -6,
+  "checks": 0,
+  "errors": -1,
+  "tests": {}
+ },
+ {
+  "policy": "hbmc-8ch",
+  "ratio": 2,
+  "log": "/tmp/memramu-hbm-r2-_9vnq9c9.log",
+  "rc": -6,
+  "checks": 0,
+  "errors": -1,
+  "tests": {}
+ }
+]

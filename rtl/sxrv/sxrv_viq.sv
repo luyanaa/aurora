@@ -56,9 +56,6 @@ module sxrv_viq #(
     // Retires the tag: the wait consuming a completion is what clears the level, so a tag can be
     // reused once its wait has retired and not before (reports/16 section 16.10.3).
     output logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_o,
-    // A matrix-stream wait acknowledges its group slot separately from the DMA completion bitmap.
-    // The two wait instructions share an encoding family but not a namespace.
-    output logic [sxrv_pkg::DMA_TAGS-1:0] mxwait_ack_o,
     // Retire
     output logic                    retire_valid_o,
     input  logic                    retire_ack_i,
@@ -364,9 +361,16 @@ module sxrv_viq #(
           chainable[j] = dispatched[j] && (ent[j].vl_key == ent[i].vl_key) &&
                          !ent[j].uses_mask && !ent[i].uses_mask && !ent[j].fault_imm &&
                          (ent[i].fu != sxrv_pkg::FU_HOLSU);
+          // The vs1 field of a .vx or .vi instruction is a scalar register number or an
+          // immediate, not a vector register, so it is not a source of this operation and
+          // must not create a dependency on whichever vector register the number happens to
+          // name. That would make a .vx add wait for an unrelated producer - and the wait
+          // would be a false one, because the lane never reads that register.
           if (ent[j].writes_vreg && !chainable[j] &&
               sxrv_pkg::sxrv_uses_vrf_sources(ent[i].op) &&
-              ((ent[j].pr_dst == ent[i].pr_src1) || (ent[j].pr_dst == ent[i].pr_src2)))
+              ((ent[j].pr_dst == ent[i].pr_src2) ||
+               (sxrv_int_pkg::sxrv_src1_is_vreg(ent[i].instr) &&
+                (ent[j].pr_dst == ent[i].pr_src1))))
             cand[i] = 1'b0;
           // A read-modify-write operation also consumes the register vd names, so it
           // depends on the producer of the *old* mapping. Renaming removed the WAR hazard
@@ -687,14 +691,10 @@ module sxrv_viq #(
   // The pulse is not gated by the entry's fault: a faulting wait consumes its fault bit at
   // retirement too, while the fault itself travels separately through the result/fault path.
   always_comb begin
-    dma_ack_o    = '0;
-    mxwait_ack_o = '0;
-    if (!flush_i && retire_valid_o && retire_ack_i && ent[head].valid) begin
-      if (ent[head].is_dmawait)
-        dma_ack_o[ent[head].dma_tag] = 1'b1;
-      if (ent[head].is_mxwait)
-        mxwait_ack_o[ent[head].dma_tag] = 1'b1;
-    end
+    dma_ack_o = '0;
+    if (!flush_i && retire_valid_o && retire_ack_i && ent[head].valid &&
+        (ent[head].is_dmawait || ent[head].is_mxwait))
+      dma_ack_o[ent[head].dma_tag] = 1'b1;
   end
 
   // ---------------------------------------------------------------------------

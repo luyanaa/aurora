@@ -90,7 +90,6 @@ module sxrv_backend #(
     // Matrix-stream group status for the sequencer's VIQ, plus the retirement observation that
     // advances a stream's consume sequence (success) or aborts its slot (consumer fault).
     output sxrv_pkg::mxstream_status_t mxstream_status_o [sxrv_pkg::DMA_TAGS],
-    input  logic [sxrv_pkg::DMA_TAGS-1:0] mxwait_ack_i,
     input  logic                        ret_stream_valid_i,
     input  logic                        ret_stream_abort_i,
     input  logic [2:0]                  ret_stream_tag_i,
@@ -983,7 +982,6 @@ module sxrv_backend #(
           .ret_commit_xid_i  (ret_commit_xid_i),
           // The streaming frontend's two operand write ports and panel sideband.
           .op_abort_i     (mx_feed_abort),
-          .op_clear_ready_i(mx_clear_ready),
           .op_release_auto_i(1'b1),
           .op_strict_i    (1'b1),
           .op_a_wr_en_i   (mx_a_wr_en),
@@ -1067,8 +1065,7 @@ module sxrv_backend #(
                                 !is_mxstart && !mx_group_any;
       assign mx_start_offer   = unit_valid[f] && dma_commit_match && !kill && is_mxstart;
       assign unit_ready[f]    = dma_commit_match && !kill &&
-                                (is_mxstart ? mx_stream_start_ready
-                                            : (dma_ready_raw && !mx_group_any));
+                                (is_mxstart ? mx_stream_start_ready : dma_ready_raw);
       assign dma_start        = dma_offer_valid && dma_ready_raw;
       assign mx_start_fire    = mx_start_offer && mx_stream_start_ready;
       assign launch_fire      = dma_start || mx_start_fire;
@@ -1166,7 +1163,7 @@ module sxrv_backend #(
           .axi_bresp_i    (dma_bresp_i),
           .axi_bvalid_i   (dma_bvalid_i),
           .axi_bready_o   (dma_bready_o),
-          .perf_bytes_o   (dma_bytes),
+              .perf_bytes_o   (dma_bytes),
           .perf_ops_o     (dma_ops),
           .perf_tx_o      (dma_tx),
           .aux_valid_i    (mx_aux_valid),
@@ -1303,12 +1300,11 @@ module sxrv_backend #(
       .prod_fault_addr_i     (mx_prod_fault_addr),
       .consume_valid_i       (ret_stream_valid_i),
       .consume_tag_i         (ret_stream_tag_i),
-      .wait_ack_i            (mxwait_ack_i),
+      .wait_ack_i            (dma_ack_i),
       .abort_valid_i         (ret_stream_abort_i),
       .abort_tag_i           (ret_stream_tag_i),
       .panel_state_i         (mx_feed_panel_state),
       .panel_meta_i          (mx_panel_meta),
-      .producer_busy_i       (mx_stream_busy_sink),
       .status_o              (mxstream_status_o),
       .clear_ready_o         (mx_clear_ready)
   );

@@ -1,0 +1,34 @@
+# Same DDR4-3200AA single-channel operating point as ddr4_3200_1ch.yaml but with the
+# open-row policy. Exists to isolate the row-hit effect: with closed-row every access
+# pays tRCD afresh and address scattering wins through bank parallelism; open-row should
+# invert the clean/random ordering for sequential streams. See reports/17.
+Frontend:
+  impl: GEM5
+  clock_ratio: 1
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+
+  DRAM:
+    impl: DDR4
+    org:
+      preset: DDR4_8Gb_x8
+      channel: 1
+      rank: 1
+    timing:
+      preset: DDR4_3200AA
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: OpenRowPolicy
+      cap: 4
+    plugins:
+
+  AddrMapper:
+    impl: RoBaRaCoCh

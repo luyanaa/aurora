@@ -250,7 +250,6 @@ module sxrv_cvxif_shim #(
       .dma_kind_i        ('0),
       .mxstream_status_i (mxstream_status_zero),
       .dma_ack_o         (),
-      .mxwait_ack_o      (),
       .ret_stream_valid_o(),
       .ret_stream_abort_o(),
       .ret_stream_tag_o  (),

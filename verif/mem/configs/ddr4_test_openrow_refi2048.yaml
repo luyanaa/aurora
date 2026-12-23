@@ -1,0 +1,33 @@
+# DDR4-3200AA single-channel operating point for the DRAM-physics pattern bench
+# (tb_sxrv_mem_dram, T34-T36). Identical to the production config except open-row plus forced dense refresh (nREFI 2048) for the refresh-visibility test.
+Frontend:
+  impl: GEM5
+  clock_ratio: 1
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+
+  DRAM:
+    impl: DDR4
+    org:
+      preset: DDR4_8Gb_x8
+      channel: 1
+      rank: 1
+    timing:
+      preset: DDR4_3200AA
+      nREFI: 2048
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: OpenRowPolicy
+      cap: 4
+    plugins:
+
+  AddrMapper:
+    impl: RoBaRaCoCh

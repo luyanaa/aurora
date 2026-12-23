@@ -1,0 +1,34 @@
+# DDR4-3200AA single-channel operating point for the L2 oracle.
+# Driven externally through DPI: the frontend is the GEM5 external wrapper, which is a
+# pure pass-through to the memory system; the clock_ratio fields are unused because the
+# DPI wrapper ticks the memory system itself and owns the rate conversion.
+Frontend:
+  impl: GEM5
+  clock_ratio: 1
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+
+  DRAM:
+    impl: DDR4
+    org:
+      preset: DDR4_8Gb_x8
+      channel: 1
+      rank: 1
+    timing:
+      preset: DDR4_3200AA
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: ClosedRowPolicy
+      cap: 4
+    plugins:
+
+  AddrMapper:
+    impl: RoBaRaCoCh

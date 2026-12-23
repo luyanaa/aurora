@@ -11,6 +11,7 @@
 module tb_sxrv_sequencer;
 
   import sxrv_pkg::*;
+  import sxrv_int_pkg::*;
 
   localparam int unsigned LAT_VFU   = 4;
   localparam int unsigned LAT_MXU   = 6;
@@ -85,13 +86,6 @@ module tb_sxrv_sequencer;
   logic [NUM_FU-1:0] fu_valid;
   disp_req_t         fu_req [NUM_FU];
 
-  // Matrix-stream sideband is unused by this bench; present an all-zero status so stream
-  // instructions would resolve as invalid rather than X.
-  sxrv_pkg::mxstream_status_t mxstream_status_zero [DMA_TAGS];
-  for (genvar z = 0; z < DMA_TAGS; z++) begin : gen_mxz
-    assign mxstream_status_zero[z] = '0;
-  end
-
   sxrv_sequencer dut (
       .clk_i             (clk),
       .rst_ni            (rst_n),
@@ -134,12 +128,7 @@ module tb_sxrv_sequencer;
       // No copy engine behind this bench: the completion bitmaps are driven by the test itself.
       .dma_fault_i       (dma_fault),
       .dma_kind_i        (dma_kind),
-      .mxstream_status_i (mxstream_status_zero),
       .dma_ack_o         (dma_ack),
-      .mxwait_ack_o      (),
-      .ret_stream_valid_o(),
-      .ret_stream_abort_o(),
-      .ret_stream_tag_o  (),
       .st_commit_valid_o (st_commit_valid),
       .st_commit_idx_o   (st_commit_idx),
       .st_commit_xid_o   (st_commit_xid),
@@ -555,25 +544,89 @@ module tb_sxrv_sequencer;
       d = sxrv_decode(enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3));
       check("T0 vadd.vv -> OP_VALU on the VFU", d.valid && (d.op == OP_VALU) && (d.fu == FU_VFU));
       d = sxrv_decode(enc_vfull(sxrv_pkg::F3_OPMVV, sxrv_pkg::F6_VMUL, 1'b1, 5'd1, 5'd2, 5'd3));
-      check("T0 vmul.vv (OPMVV) -> OP_VALU and LOP_MUL",
+      check("T0 vmul.vv (OPMVV) -> OP_VALU and a multiply in the lane",
             d.valid && (d.op == OP_VALU) &&
-            (sxrv_lane_decode(enc_vfull(sxrv_pkg::F3_OPMVV, sxrv_pkg::F6_VMUL, 1'b1,
-                                        5'd1, 5'd2, 5'd3)) == LOP_MUL));
+            (sxrv_lane_ctrl(enc_vfull(sxrv_pkg::F3_OPMVV, sxrv_pkg::F6_VMUL, 1'b1,
+                                      5'd1, 5'd2, 5'd3)).func == AF_MUL));
       w = enc_vfull(sxrv_pkg::F3_OPFVV, sxrv_pkg::F6_VFADD, 1'b1, 5'd1, 5'd2, 5'd3);
       check("T0 vfadd.vv and vadd.vv share funct6 and differ in funct3",
-            (sxrv_decode(w).op == OP_VALU) && (sxrv_lane_decode(w) == LOP_FADD) &&
-            (sxrv_lane_decode(enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3)) == LOP_ADD));
+            (sxrv_decode(w).op == OP_VALU) && (sxrv_lane_ctrl(w).func == AF_FADD) &&
+            (sxrv_lane_ctrl(enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3)).func == AF_ADD));
       // legal RVV that the datapath does not implement: valid, unit faults
       w = enc_vfull(sxrv_pkg::F3_OPFVV, sxrv_pkg::F6_VFDIV, 1'b1, 5'd1, 5'd2, 5'd3);
       check("T0 vfdiv.vv decodes as legal and has no datapath",
             sxrv_decode(w).valid && (sxrv_decode(w).op == OP_VALU) &&
-            (sxrv_lane_decode(w) == LOP_NONE));
+            !sxrv_lane_supported(w));
       w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 1'b0, 5'd1, 5'd2, 5'd3);
       check("T0 masked vadd decodes as legal and has no datapath",
-            sxrv_decode(w).valid && (sxrv_lane_decode(w) == LOP_NONE));
+            sxrv_decode(w).valid && !sxrv_lane_supported(w));
+      // The three formats of the integer group are one operation in three modes: the same
+      // funct6, a different funct3, and a different source.
       w = enc_vfull(sxrv_pkg::F3_OPIVX, sxrv_pkg::F6_VADD, 1'b1, 5'd1, 5'd2, 5'd3);
-      check("T0 vadd.vx decodes as legal and has no datapath",
-            sxrv_decode(w).valid && (sxrv_lane_decode(w) == LOP_NONE));
+      check("T0 vadd.vx is implemented, in the scalar-source mode",
+            sxrv_decode(w).valid && (sxrv_decode(w).op == OP_VALU) &&
+            sxrv_lane_supported(w) &&
+            (sxrv_lane_ctrl(w).func == AF_ADD) &&
+            (sxrv_lane_ctrl(w).src_mode == SM_VX));
+      w = enc_vfull(sxrv_pkg::F3_OPIVI, sxrv_pkg::F6_VADD, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vadd.vi is implemented, in the immediate-source mode",
+            sxrv_decode(w).valid && sxrv_lane_supported(w) &&
+            (sxrv_lane_ctrl(w).func == AF_ADD) &&
+            (sxrv_lane_ctrl(w).src_mode == SM_VI));
+      // vrsub is the one subtraction that is not vsub: its result is vs1 - vs2.
+      w = enc_vfull(sxrv_pkg::F3_OPIVX, sxrv_pkg::F6_VRSUB, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vrsub.vx is implemented and is not a plain subtract",
+            sxrv_lane_supported(w) &&
+            (sxrv_lane_ctrl(w).func == AF_RSUB) &&
+            (sxrv_lane_ctrl(w).src_mode == SM_VX));
+      // vsub has no .vi form and vrsub has no .vv form: those encodings are not RVV, and
+      // answering "implemented" for them would execute something the specification does not
+      // define.
+      w = enc_vfull(sxrv_pkg::F3_OPIVI, sxrv_pkg::F6_VSUB, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vsub.vi is not an encoding the datapath implements", !sxrv_lane_supported(w));
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VRSUB, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vrsub.vv is not an encoding the datapath implements", !sxrv_lane_supported(w));
+      // min and max are signed or unsigned on the same bit pattern, so the signedness is a
+      // field of the control rather than a second operation.
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VMIN, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vmin.vv is a signed minimum",
+            sxrv_lane_supported(w) && (sxrv_lane_ctrl(w).func == AF_MIN) &&
+            sxrv_lane_ctrl(w).signed_op);
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VMINU, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vminu.vv is an unsigned minimum",
+            sxrv_lane_supported(w) && (sxrv_lane_ctrl(w).func == AF_MIN) &&
+            !sxrv_lane_ctrl(w).signed_op);
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VMAX, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vmax.vv is a signed maximum",
+            sxrv_lane_supported(w) && (sxrv_lane_ctrl(w).func == AF_MAX) &&
+            sxrv_lane_ctrl(w).signed_op);
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VMAXU, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vmaxu.vv is an unsigned maximum",
+            sxrv_lane_supported(w) && (sxrv_lane_ctrl(w).func == AF_MAX) &&
+            !sxrv_lane_ctrl(w).signed_op);
+      // The shifts are in the same funct6 space as the multiplies, and the two are told apart
+      // by the format: vmul is OPMVV, vsll is OPIVV.
+      w = enc_vfull(sxrv_pkg::F3_OPIVI, sxrv_pkg::F6_VSLL, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vsll.vi is implemented and shifts left",
+            sxrv_lane_supported(w) && (sxrv_lane_ctrl(w).func == AF_SLL));
+      w = enc_vfull(sxrv_pkg::F3_OPIVX, sxrv_pkg::F6_VSRA, 1'b1, 5'd1, 5'd2, 5'd3);
+      check("T0 vsra.vx is implemented and shifts right arithmetically",
+            sxrv_lane_supported(w) && (sxrv_lane_ctrl(w).func == AF_SRA));
+      // The .vx and .vi formats do not name a vector register in the vs1 field, so the queue
+      // must not invent a dependency on whichever register the number happens to name.
+      check("T0 the vs1 field of a .vx instruction is not a vector register",
+            !sxrv_src1_is_vreg(enc_vfull(sxrv_pkg::F3_OPIVX, sxrv_pkg::F6_VADD, 1'b1,
+                                         5'd1, 5'd2, 5'd3)));
+      check("T0 the vs1 field of a .vi instruction is not a vector register",
+            !sxrv_src1_is_vreg(enc_vfull(sxrv_pkg::F3_OPIVI, sxrv_pkg::F6_VADD, 1'b1,
+                                         5'd1, 5'd2, 5'd3)));
+      check("T0 the vs1 field of a .vv instruction is a vector register",
+            sxrv_src1_is_vreg(enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3)));
+      // A masked .vx is legal RVV that the datapath does not implement: executing the unmasked
+      // form of a masked instruction is a wrong answer, not a missing feature.
+      w = enc_vfull(sxrv_pkg::F3_OPIVX, sxrv_pkg::F6_VADD, 1'b0, 5'd1, 5'd2, 5'd3);
+      check("T0 masked vadd.vx decodes as legal and has no datapath",
+            sxrv_decode(w).valid && !sxrv_lane_supported(w));
 
       // ------------------------------------------------------------ configuration
       // vsetvli x1, x2, e64, m1, tu, mu  = 0x018170d7 (assembler-verified)
@@ -690,14 +743,93 @@ module tb_sxrv_sequencer;
       check("TC vle16.v is not decoded", !sxrv_decode(32'h0205d107).valid);
       // vadd.vv v2, v1, v1
       check("TC vadd.vv -> OP_VALU and an integer add in the lane",
-            sxrv_decode(32'h02108157).op == OP_VALU && (sxrv_lane_decode(32'h02108157) == LOP_ADD));
+            sxrv_decode(32'h02108157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h02108157).func == AF_ADD));
+      // vadd.vx v2, v1, a0
+      check("TC vadd.vx -> OP_VALU, an integer add and the scalar source",
+            sxrv_decode(32'h02154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h02154157).func == AF_ADD) &&
+            (sxrv_lane_ctrl(32'h02154157).src_mode == SM_VX));
+      // vadd.vi v2, v1, 5
+      check("TC vadd.vi -> OP_VALU, an integer add and the immediate source",
+            sxrv_decode(32'h0212b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h0212b157).func == AF_ADD) &&
+            (sxrv_lane_ctrl(32'h0212b157).src_mode == SM_VI));
+      // vsub.vx v2, v1, a0
+      check("TC vsub.vx -> OP_VALU and a subtract in the lane",
+            sxrv_decode(32'h0a154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h0a154157).func == AF_SUB));
+      // vrsub.vx v2, v1, a0
+      check("TC vrsub.vx -> OP_VALU and the reversed subtract",
+            sxrv_decode(32'h0e154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h0e154157).func == AF_RSUB));
+      // vrsub.vi v2, v1, 5
+      check("TC vrsub.vi -> OP_VALU, the reversed subtract and the immediate source",
+            sxrv_decode(32'h0e12b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h0e12b157).func == AF_RSUB) &&
+            (sxrv_lane_ctrl(32'h0e12b157).src_mode == SM_VI));
+      // vsll.vi v2, v1, 5
+      check("TC vsll.vi -> OP_VALU, a left shift and the immediate source",
+            sxrv_decode(32'h9612b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h9612b157).func == AF_SLL) &&
+            (sxrv_lane_ctrl(32'h9612b157).src_mode == SM_VI));
+      // vsrl.vi v2, v1, 5
+      check("TC vsrl.vi -> OP_VALU, a logical right shift and the immediate source",
+            sxrv_decode(32'ha212b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'ha212b157).func == AF_SRL) &&
+            (sxrv_lane_ctrl(32'ha212b157).src_mode == SM_VI));
+      // vsra.vx v2, v1, a0
+      check("TC vsra.vx -> OP_VALU, an arithmetic right shift and the scalar source",
+            sxrv_decode(32'ha6154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'ha6154157).func == AF_SRA) &&
+            (sxrv_lane_ctrl(32'ha6154157).src_mode == SM_VX));
+      // vmin.vv v2, v1, v3
+      check("TC vmin.vv -> OP_VALU and a signed minimum",
+            sxrv_decode(32'h16118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h16118157).func == AF_MIN) &&
+            sxrv_lane_ctrl(32'h16118157).signed_op);
+      // vminu.vv v2, v1, v3
+      check("TC vminu.vv -> OP_VALU and an unsigned minimum",
+            sxrv_decode(32'h12118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h12118157).func == AF_MIN) &&
+            !sxrv_lane_ctrl(32'h12118157).signed_op);
+      // vmax.vv v2, v1, v3
+      check("TC vmax.vv -> OP_VALU and a signed maximum",
+            sxrv_decode(32'h1e118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h1e118157).func == AF_MAX) &&
+            sxrv_lane_ctrl(32'h1e118157).signed_op);
+      // vmaxu.vv v2, v1, v3
+      check("TC vmaxu.vv -> OP_VALU and an unsigned maximum",
+            sxrv_decode(32'h1a118157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h1a118157).func == AF_MAX) &&
+            !sxrv_lane_ctrl(32'h1a118157).signed_op);
+      // vmv.v.v v2, v1
+      check("TC vmv.v.v -> OP_VALU and a move of the vector source",
+            sxrv_decode(32'h5e008157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h5e008157).func == AF_MOVE) &&
+            (sxrv_lane_ctrl(32'h5e008157).src_mode == SM_VV));
+      // vmv.v.x v2, a0
+      check("TC vmv.v.x -> OP_VALU, a move and the scalar source",
+            sxrv_decode(32'h5e054157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h5e054157).func == AF_MOVE) &&
+            (sxrv_lane_ctrl(32'h5e054157).src_mode == SM_VX));
+      // vmv.v.i v2, 5
+      check("TC vmv.v.i -> OP_VALU, a move and the immediate source",
+            sxrv_decode(32'h5e02b157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h5e02b157).func == AF_MOVE) &&
+            (sxrv_lane_ctrl(32'h5e02b157).src_mode == SM_VI));
+      // vand.vx v2, v1, a0
+      check("TC vand.vx -> OP_VALU, an and and the scalar source",
+            sxrv_decode(32'h26154157).op == OP_VALU &&
+            (sxrv_lane_ctrl(32'h26154157).func == AF_AND) &&
+            (sxrv_lane_ctrl(32'h26154157).src_mode == SM_VX));
       // vfmacc.vv v2, v1, v3
       check("TC vfmacc.vv -> OP_VALU and a fused multiply-add",
             sxrv_decode(32'hb2309157).op == OP_VALU &&
-            (sxrv_lane_decode(32'hb2309157) == LOP_FFMA));
+            (sxrv_lane_ctrl(32'hb2309157).func == AF_FFMA));
       // vredsum.vs v6, v1, v0  - legal RVV, no reduction datapath: faults at the unit
       check("TC vredsum.vs decodes as legal and has no datapath",
-            sxrv_decode(32'h02102357).valid && (sxrv_lane_decode(32'h02102357) == LOP_NONE));
+            sxrv_decode(32'h02102357).valid && !sxrv_lane_supported(32'h02102357));
       // vse64.v v2, (a2)
       check("TC vse64.v -> OP_VST with the data register in vs3 and no destination",
             (sxrv_decode(32'h02067127).op == OP_VST) && !sxrv_decode(32'h02067127).writes_vreg);

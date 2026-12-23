@@ -146,7 +146,7 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
         # is a bigger change than this measurement needs. The relaxation is stated here rather than
         # hidden, and it is the only one the flow uses.
         f"read_slang --allow-use-before-declare -DSXRV_SYNTH -Irtl/sxrv{g} --top {top} "
-        f"rtl/sxrv/sxrv_pkg.sv "
+        f"rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_int_pkg.sv "
         f"{reads}",
         f"hierarchy -top {top}",
         f"synth -top {top} -flatten",

@@ -93,7 +93,6 @@ module sxrv_sequencer #(
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_kind_i,
     input  sxrv_pkg::mxstream_status_t mxstream_status_i [sxrv_pkg::DMA_TAGS],
     output logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_o,
-    output logic [sxrv_pkg::DMA_TAGS-1:0] mxwait_ack_o,
     // Matrix-stream retirement observation. A successful `vmmacc.s` retirement consumes one
     // logical block; a faulting stream instruction aborts the group slot so software does not
     // have to recover it with an instruction that does not exist in this first version.
@@ -507,7 +506,6 @@ module sxrv_sequencer #(
       .dma_kind_i     (dma_kind_i),
       .mxstream_status_i(mxstream_status_i),
       .dma_ack_o      (dma_ack_o),
-      .mxwait_ack_o   (mxwait_ack_o),
       .retire_valid_o (retire_valid),
       .retire_ack_i   (retire_ack),
       .retire_entry_o (retire_entry),

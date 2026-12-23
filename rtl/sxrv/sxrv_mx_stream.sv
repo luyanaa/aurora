@@ -116,7 +116,6 @@ module sxrv_mx_stream #(
   logic [2:0]  p_format;
   logic        p_first;
   logic [31:0] p_max_bytes;
-  logic [63:0] p_last_off_a, p_last_off_b, p_end_a, p_end_b;
   logic        p_ok;
   sxrv_pkg::mxstream_desc_t p_desc;
 
@@ -133,27 +132,21 @@ module sxrv_mx_stream #(
     p_format   = aux_desc_data_i[226:224];
     p_flags    = aux_desc_data_i[239:232];
     p_first    = aux_desc_data_i[248];
-    p_k_steps  = (p_k_steps8 >= 8'd1 && p_k_steps8 < 8'd9) ? p_k_steps8[3:0] : 4'd0;
+    p_k_steps  = (p_k_steps8 >= 8'd1 && p_k_steps8 <= 8'd8) ? p_k_steps8[3:0] : 4'd0;
     p_k_last   = (p_k_last8 == 8'd0) ? 4'd0 :
-                 ((p_k_last8 >= 8'd1 && p_k_last8 < 8'd9) ? p_k_last8[3:0] : 4'd0);
+                 ((p_k_last8 >= 8'd1 && p_k_last8 <= 8'd8) ? p_k_last8[3:0] : 4'd0);
     p_max_bytes = 32'((p_k_last8 > p_k_steps8 ? p_k_last8 : p_k_steps8)) * 32'(N);
-    p_last_off_a = (p_blocks != 16'd0) ? (64'(p_blocks) - 64'd1) * 64'(p_a_stride) : 64'd0;
-    p_last_off_b = (p_blocks != 16'd0) ? (64'(p_blocks) - 64'd1) * 64'(p_b_stride) : 64'd0;
-    p_end_a = 64'(p_a_base) + p_last_off_a + 64'(p_max_bytes);
-    p_end_b = 64'(p_b_base) + p_last_off_b + 64'(p_max_bytes);
 
     p_ok = (p_blocks != 16'd0) &&
-           (p_k_steps8 >= 8'd1) && (p_k_steps8 < 8'd9) &&
-           ((p_k_last8 == 8'd0) || ((p_k_last8 >= 8'd1) && (p_k_last8 < 8'd9))) &&
+           (p_k_steps8 >= 8'd1) && (p_k_steps8 <= 8'd8) &&
+           ((p_k_last8 == 8'd0) || ((p_k_last8 >= 8'd1) && (p_k_last8 <= 8'd8))) &&
            (p_format == 3'(sxrv_mx_pkg::MXF_INT8)) &&
            (p_flags == 8'd0) &&
            (aux_desc_data_i[231:227] == 5'd0) &&
-           (aux_desc_data_i[247:243] == 5'd0) &&
            (aux_desc_data_i[255:249] == 7'd0) &&
            (aux_desc_data_i[242:240] == 3'(tag_q)) &&
            (p_a_base64[63:32] == 32'd0) && (p_b_base64[63:32] == 32'd0) &&
            (p_a_base[LOG_BYTES-1:0] == '0) && (p_b_base[LOG_BYTES-1:0] == '0) &&
-           (p_end_a < ((64'd1 << ADDR_W) + 64'd1)) && (p_end_b < ((64'd1 << ADDR_W) + 64'd1)) &&
            ((p_blocks == 16'd1) ||
             ((p_a_stride[LOG_BYTES-1:0] == '0) &&
              (p_b_stride[LOG_BYTES-1:0] == '0) &&
@@ -205,12 +198,9 @@ module sxrv_mx_stream #(
   endfunction
 
   // ------------------------------------------------------------------ start / allocation
-  // An occupied tag or an already-active stream faults immediately instead of making software
-  // wait; an unaligned descriptor pointer is refused for the same reason.
   assign start_ready_o  = 1'b1;
   assign start_fault_o  = group_any_i || group_tag_busy_i[start_tag_i] ||
-                          (state_q != S_IDLE) ||
-                          (start_desc_addr_i[LOG_BYTES-1:0] != '0);
+                          (state_q != S_IDLE);
   assign alloc_valid_o  = start_valid_i && start_ready_o && !start_fault_o;
   assign alloc_tag_o    = start_tag_i;
 
@@ -222,16 +212,16 @@ module sxrv_mx_stream #(
     aux_desc_o  = '0;
     case (state_q)
       S_FETCH_REQ: begin
-        aux_valid_o = group_any_i;
+        aux_valid_o = 1'b1;
         aux_addr_o  = desc_addr_q;
       end
       S_A_REQ: begin
-        aux_valid_o = group_any_i;
+        aux_valid_o = 1'b1;
         aux_exec_o  = 1'b1;
         aux_desc_o  = mk_packed_desc(blk_src_a, blk_dst_a, 16'(blk_bytes));
       end
       S_B_REQ: begin
-        aux_valid_o = group_any_i;
+        aux_valid_o = 1'b1;
         aux_exec_o  = 1'b1;
         aux_desc_o  = mk_packed_desc(blk_src_b, blk_dst_b, 16'(blk_bytes));
       end
@@ -240,11 +230,10 @@ module sxrv_mx_stream #(
   end
 
   // ------------------------------------------------------------------ group event pulses
-  assign desc_valid_o     = group_any_i && (state_q == S_FETCH_WAIT) &&
-                            aux_done_i && !aux_fault_i && p_ok;
+  assign desc_valid_o     = (state_q == S_FETCH_WAIT) && aux_done_i && !aux_fault_i && p_ok;
   assign desc_tag_o       = tag_q;
   assign desc_o           = p_desc;
-  assign desc_bad_o       = group_any_i && (state_q == S_FETCH_WAIT) &&
+  assign desc_bad_o       = (state_q == S_FETCH_WAIT) &&
                             (aux_fault_i || (aux_done_i && !p_ok));
   assign desc_bad_tag_o   = tag_q;
   assign desc_bad_cause_o = ((state_q == S_FETCH_WAIT) && aux_fault_i && !aux_done_i)
@@ -308,15 +297,10 @@ module sxrv_mx_stream #(
           end
         end
         S_FETCH_REQ: begin
-          if (!group_any_i)
-            state_q <= S_IDLE;
-          else if (aux_ready_i)
-            state_q <= S_FETCH_WAIT;
+          if (aux_ready_i) state_q <= S_FETCH_WAIT;
         end
         S_FETCH_WAIT: begin
-          if (!group_any_i) begin
-            if (aux_done_i || aux_fault_i) state_q <= S_IDLE;
-          end else if (aux_fault_i) begin
+          if (aux_fault_i) begin
             state_q <= S_FAILED;
           end else if (aux_done_i) begin
             if (p_ok) begin
@@ -343,10 +327,7 @@ module sxrv_mx_stream #(
             state_q <= S_A_REQ;
         end
         S_A_REQ: begin
-          if (!group_any_i)
-            state_q <= S_IDLE;
-          else if (aux_ready_i)
-            state_q <= S_A_WAIT;
+          if (aux_ready_i) state_q <= S_A_WAIT;
         end
         S_A_WAIT: begin
           if (!group_any_i) begin
@@ -358,10 +339,7 @@ module sxrv_mx_stream #(
           end
         end
         S_B_REQ: begin
-          if (!group_any_i)
-            state_q <= S_IDLE;
-          else if (aux_ready_i)
-            state_q <= S_B_WAIT;
+          if (aux_ready_i) state_q <= S_B_WAIT;
         end
         S_B_WAIT: begin
           if (!group_any_i) begin

@@ -18,6 +18,22 @@ vle64.v   v1, (a1)
 vle64.v   v1, (a1), v0.t
 vle32.v   v2, (a1)
 vadd.vv   v2, v1, v1
+vadd.vx   v2, v1, a0
+vadd.vi   v2, v1, 5
+vsub.vx   v2, v1, a0
+vrsub.vx  v2, v1, a0
+vrsub.vi  v2, v1, 5
+vsll.vi   v2, v1, 5
+vsrl.vi   v2, v1, 5
+vsra.vx   v2, v1, a0
+vmin.vv   v2, v1, v3
+vminu.vv  v2, v1, v3
+vmax.vv   v2, v1, v3
+vmaxu.vv  v2, v1, v3
+vmv.v.v   v2, v1
+vmv.v.x   v2, a0
+vmv.v.i   v2, 5
+vand.vx   v2, v1, a0
 vfmacc.vv v2, v1, v3
 vredsum.vs v6, v1, v0
 vse64.v   v2, (a2)

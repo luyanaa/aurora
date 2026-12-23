@@ -15,6 +15,7 @@
 
 VERILATOR ?= verilator
 PYTHON    ?= python3
+YOSYS     ?= yosys
 
 BUILD := build
 
@@ -26,7 +27,9 @@ BUILD := build
 TMPDIR ?= $(CURDIR)/$(BUILD)/tmp
 export TMPDIR
 
-PKG  := rtl/sxrv/sxrv_pkg.sv
+# The machine's package, and the integer datapath's own. The order matters: the integer
+# package imports the machine's, so the machine's has to be elaborated first.
+PKG  := rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_int_pkg.sv
 SEQ  := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv
 PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
@@ -35,10 +38,16 @@ PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
 SFU  := rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_coeff.sv \
         rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv \
         rtl/sxrv/sxrv_sfu_lane.sv rtl/sxrv/sxrv_sfu.sv rtl/sxrv/sxrv_sfu_reduce.sv
-EXEC := $(PKG) $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv \
+EXEC := $(PKG) $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_alu.sv \
+        rtl/sxrv/sxrv_elem_policy.sv \
         rtl/sxrv/sxrv_groupscore.sv rtl/sxrv/sxrv_lane.sv
 # The mask register's layout, shared by every consumer of a predicate.
 MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
+# The integer datapath leaves. They are leaves for now: nothing in the core instantiates
+# the adder or the shifter yet, so they carry their own benches, their own lint and their
+# own formal targets, and the lane still uses the width-generic ALU.
+INTD := rtl/sxrv/sxrv_int_alu.sv rtl/sxrv/sxrv_int_adder.sv rtl/sxrv/sxrv_int_shift.sv \
+        rtl/sxrv/sxrv_elem_policy.sv
 # The matrix unit: formats and alignment, the fused dot product, the accumulator tile and the
 # block that sequences them, and the FU adapter that decodes `vmmacc.k32` onto the block.
 # `sxrv_mxu` is in `$(CORE)` because `sxrv_backend` instantiates it on the FU_MXU port, so every
@@ -65,7 +74,9 @@ PACK := $(PKG) rtl/sxrv/sxrv_dma_pack.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_groupscore.sv \
-        rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_lane.sv \
+        rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_alu.sv \
+        rtl/sxrv/sxrv_elem_policy.sv \
+        rtl/sxrv/sxrv_lane.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
@@ -103,6 +114,7 @@ SOC_DEFS   ?=
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
+        sim-int-alu sim-int-adder sim-int-shift sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -157,6 +169,9 @@ lint:
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
 	@echo "lint sxrv_dma_pack"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_pack $(PACK) || exit 1
+	@for top in sxrv_int_alu sxrv_int_adder sxrv_int_shift sxrv_elem_policy; do \
+	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top $(PKG) $(INTD) || exit 1; \
+	done
 
 sim:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -209,12 +224,85 @@ sim:
 	  -o sim_core $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_core/sim_core
 
+# ---------------------------------------------------------------------------------------
+# The integer datapath: the width-generic ALU, the partitioned adder with per-element
+# flags, the shifter with guard and sticky, and the element policy that says which element
+# of a granule is written.
+#
+# The leaves have their own benches because they are leaves: the adder and the shifter are
+# not in the core yet, so what checks them is their own bench and their own formal proof.
+# The lane bench and the core bench are the end-to-end checks, and they exercise the ALU
+# through the policy.
+# ---------------------------------------------------------------------------------------
+sim-int-alu:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_int_alu --Mdir $(BUILD)/obj_int_alu \
+	  -o sim_int_alu $(PKG) rtl/sxrv/sxrv_int_alu.sv verif/tb_sxrv_int_alu.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_int_alu/sim_int_alu
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_elem_policy --Mdir $(BUILD)/obj_int_pol \
+	  -o sim_int_pol $(PKG) rtl/sxrv/sxrv_elem_policy.sv verif/tb_sxrv_elem_policy.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_int_pol/sim_int_pol
+
+sim-int-adder:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_int_adder --Mdir $(BUILD)/obj_int_adder \
+	  -o sim_int_adder rtl/sxrv/sxrv_int_adder.sv verif/tb_sxrv_int_adder.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_int_adder/sim_int_adder
+
+sim-int-shift:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_int_shift --Mdir $(BUILD)/obj_int_shift \
+	  -o sim_int_shift rtl/sxrv/sxrv_int_shift.sv verif/tb_sxrv_int_shift.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_int_shift/sim_int_shift
+
+# The integer path end to end: the lane bench (the datapath under the element policy), the
+# core bench (the same thing with the sequencer, the queue and the register file around it)
+# and the differential bench (the same thing against Spike).
+sim-int-core:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_lane --Mdir $(BUILD)/obj_lane \
+	  -o sim_lane $(EXEC) verif/tb_sxrv_lane.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_lane/sim_lane
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core \
+	  -o sim_core $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_core/sim_core
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_diff --Mdir $(BUILD)/obj_diff \
+	  -o sim_diff $(CORE) verif/tb_sxrv_diff.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_diff/sim_diff
+
+# ---------------------------------------------------------------------------------------
+# Formal: the equivalence of the adder's three structures, and of the ALU against a
+# reference written the other way round.
+#
+# The flow is yosys' SAT solver rather than SymbiYosys: sby is not installed here, and a
+# combinational equivalence between two structures is a single unbounded proof, which
+# `sat -prove-asserts` does directly. The harnesses are combinational with free inputs, so
+# "proved" means "for every input" and not "for the inputs the bench chose".
+# ---------------------------------------------------------------------------------------
+formal-int-adder:
+	@mkdir -p $(BUILD)/formal
+	$(YOSYS) -p "read_verilog -sv rtl/sxrv/sxrv_int_adder.sv verif/formal/fv_int_adder.sv; \
+	  prep -top fv_int_adder -flatten; chformal -lower -assert; sat -verify -prove-asserts"
+
+formal-int-alu:
+	@mkdir -p $(BUILD)/formal
+	$(PYTHON) scripts/gen_alu_shim.py rtl/sxrv/sxrv_int_pkg.sv \
+	  $(BUILD)/formal/sxrv_alu_shim.sv sxrv_int_pkg
+	$(YOSYS) -p "read_verilog -sv $(BUILD)/formal/sxrv_alu_shim.sv rtl/sxrv/sxrv_int_alu.sv \
+	  verif/formal/fv_int_alu.sv; prep -top fv_int_alu -flatten; chformal -lower -assert; \
+	  sat -verify -prove-asserts"
+
+# The integer leaves by gate count: the three adder structures and the ALU. Host yosys and
+# no PDK, so the number answers which structure is smaller and not what the lane costs in
+# square microns; the PDK flow is ppa/flows/asic_ppa.py.
+ppa-int-alu:
+	$(PYTHON) ppa/flows/int_alu_area.py
+
 # The element-width geometry: the register file at 64, 32 and 16 bit elements, with the same
 # 2048-bit capacity per register in all three. Nothing else in the suite can distinguish a
 # datapath that follows the element width from one that has 64 baked in, because the two agree
 # at 64 - this is the only check that looks at a second width.
-sim-ptw:
-	@mkdir -p $(BUILD) $(TMPDIR)
+sim-ptw:	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_ptw --Mdir $(BUILD)/obj_ptw \
 	  -o sim_ptw $(PKG) rtl/sxrv/sxrv_ptw.sv verif/tb_sxrv_ptw.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_ptw/sim_ptw
@@ -341,10 +429,10 @@ mx-elab:
 	$(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mx_feed -GN=32 -GBYTES=64 \
 	  $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_feed.sv
 
-# The full 32 x 32 core-level acceptance runs (reports/16 T28-T46): eight lanes, VLEN = 16 384,
+# The full 32 x 32 core-level acceptance runs (reports/16 T28-T32): eight lanes, VLEN = 16 384,
 # the 1 024-FEDP matrix block, expanded and packed DMA panels, GEMM, two RVV half-tile epilogues
 # and stores, sixteen-block A/B double-buffer ping-pong clean and under random AXI backpressure,
-# the combined packed double-buffer K=4/K=8 comparison, and the matrix-stream T33-T46 suite, all checked. Outside `check` for the same reason
+# and the combined packed double-buffer K=4/K=8 comparison, all checked. Outside `check` for the same reason
 # `mx-elab` is: hundreds of MB of generated C++ and minutes of compile time, while the routine
 # benches exercise the reduced 8 x 8 geometry.
 sim-core32:
@@ -449,7 +537,8 @@ sim-shim:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) -Ideps/cva6/core/include +incdir+rtl/sxrv \
 	  --top-module tb_sxrv_shim --Mdir $(BUILD)/obj_shim -o sim_shim \
-	  $(SHIM_PKGS) rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv \
+	  $(SHIM_PKGS) rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_int_pkg.sv \
+	  rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv \
 	  rtl/sxrv/sxrv_sequencer.sv rtl/sxrv/sxrv_fu_null.sv overlay/sxrv_cvxif_shim.sv \
 	  verif/tb_sxrv_shim.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_shim/sim_shim
@@ -514,7 +603,11 @@ regress-cva6:
 regress-cva6-prepare:
 	$(PYTHON) regression/cva6/run.py --prepare
 
-check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sfu-gen-check area anchors overlay gen-check tc-encodings
+# The integer leaves' own benches and proofs are in `check`: they are cheap and they are the
+# only checks that look at the adder's three structures or at the ALU per width. The
+# end-to-end integer run (sim-int-core) is not, because `sim` and `sim-diff` already cover it.
+check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sfu-gen-check area anchors overlay gen-check tc-encodings \
+      sim-int-alu sim-int-adder sim-int-shift formal-int-adder formal-int-alu
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips
@@ -567,7 +660,7 @@ soc-target:
 # sxrv_mx_pkg is here rather than left to the wildcard for the same reason the wildcard cannot be
 # trusted with it: `sxrv_mx_block.sv` sorts before `sxrv_mx_pkg.sv`, so the block was compiled first
 # and the whole SoC stopped with PKGNODECL. The order of an unordered list is not an interface.
-SOC_PKG  := rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_mx_pkg.sv
+SOC_PKG  := rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_int_pkg.sv rtl/sxrv/sxrv_mx_pkg.sv
 SOC_SRCS := $(filter-out $(SOC_PKG),$(wildcard rtl/sxrv/*.sv)) overlay/sxrv_cvxif_shim.sv \
             verif/sxrv_soc_mem.sv verif/tb_sxrv_soc.sv
 

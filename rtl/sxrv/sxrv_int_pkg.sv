@@ -1,0 +1,229 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// The integer datapath's own vocabulary: what one lane executes, and the decode that
+// says so.
+//
+// The machine's package (`sxrv_pkg`) holds the encoding map and the structures the vector
+// sequencer and the CV-X-IF front end exchange. The integer datapath has a vocabulary of
+// its own - which operation an instruction is, where its second source comes from, and
+// the modifiers the specification attaches to an operation - and that vocabulary belongs
+// with the leaves that implement it (`sxrv_int_alu`, `sxrv_int_adder`, `sxrv_int_shift`)
+// rather than with the machine.
+//
+// The dependency runs one way: this package reads the encoding map from `sxrv_pkg`, and
+// `sxrv_pkg` does not read this one. The machine's package therefore stays free of the
+// integer group, and a unit that implements no vector arithmetic - the LSU, the mask unit,
+// the sequencer's queue - does not have to know what a lane control is.
+//
+// The formal flow reads a generated shim of this package rather than the file itself:
+// yosys cannot parse the machine package, and the ALU leaf needs exactly one thing from
+// here - the `alu_func_e` type and its constants. `scripts/gen_alu_shim.py` takes them
+// out of this file, so the proof cannot drift from what is built.
+
+package sxrv_int_pkg;
+
+  // The encoding map: the funct3 and funct6 constants and the opcode of the vector
+  // group. The names are used unqualified below, which is why this is an import and not
+  // a list of qualified references.
+  import sxrv_pkg::*;
+
+  // ---------------------------------------------------------------------------
+  // Lane control: what one lane executes for a dispatched OP_VALU
+  // ---------------------------------------------------------------------------
+  // The control is layered rather than one flat enumeration, because the encoding space of a
+  // flat enum is the encoding space of the *instruction set*, and the instruction set is
+  // bigger than four bits. The layers are:
+  //
+  //   op_class   which datapath the operation needs: the integer ALU or the FP macro-cell
+  //   func       which operation inside that datapath
+  //   src_mode   where the second source operand comes from
+  //
+  // The three formats of the integer group - .vv, .vx and .vi - are one execution operation
+  // in three modes, so a format costs two bits of control and no new datapath: .vx replaces
+  // the vector source with a broadcast scalar and .vi replaces it with a sign-extended
+  // immediate. That is the whole reason this is layered rather than a list of opcodes.
+  //
+  // The remaining fields are the modifiers the specification attaches to an *operation*
+  // rather than to a format: signedness, widening, narrowing, saturation, rounding, and
+  // whether the result is a mask rather than a vector of elements. They are carried here so
+  // that the datapath has one place to read them from, and so that the groups that need
+  // them - the compares, the carry group, the fixed-point group - do not each need a new
+  // enumeration value. The fields are carried but not yet acted on: an operation that sets
+  // one of them is not decoded.
+  // ---------------------------------------------------------------------------
+  typedef enum logic [1:0] {
+    OC_NONE = 2'd0,   // no datapath: the unit faults
+    OC_INT  = 2'd1,   // the integer ALU
+    OC_FP   = 2'd2    // the FP macro-cell
+  } op_class_e;
+
+  typedef enum logic [4:0] {
+    AF_NONE = 5'd0,
+    AF_ADD  = 5'd1,   // vd = vs2 + vs1
+    AF_SUB  = 5'd2,   // vd = vs2 - vs1
+    AF_RSUB = 5'd3,   // vd = vs1 - vs2
+    AF_AND  = 5'd4,   // vd = vs2 & vs1
+    AF_OR   = 5'd5,   // vd = vs2 | vs1
+    AF_XOR  = 5'd6,   // vd = vs2 ^ vs1
+    AF_SLL  = 5'd7,   // vd = vs2 << (vs1 & (SEW-1))
+    AF_SRL  = 5'd8,   // vd = vs2 >> (vs1 & (SEW-1)), logical
+    AF_SRA  = 5'd9,   // vd = vs2 >> (vs1 & (SEW-1)), arithmetic
+    AF_MIN  = 5'd10,  // vd = min(vs2, vs1); signed when ctrl.signed_op
+    AF_MAX  = 5'd11,  // vd = max(vs2, vs1); signed when ctrl.signed_op
+    AF_MUL  = 5'd12,  // vd = vs2 * vs1 (the low half of the product)
+    AF_MOVE = 5'd13,  // vd = vs1 (vmv.v.v / vmv.v.x / vmv.v.i)
+    AF_FADD = 5'd14,  // IEEE-754 binary64
+    AF_FSUB = 5'd15,
+    AF_FMUL = 5'd16,
+    AF_FFMA = 5'd17   // vd = vs2 * vs1 + vd, one rounding
+  } alu_func_e;
+
+  typedef enum logic [1:0] {
+    SM_VV = 2'd0,   // vs1 is a vector register
+    SM_VX = 2'd1,   // vs1 is x[rs1], truncated to SEW bits
+    SM_VI = 2'd2    // vs1 is the 5-bit immediate, sign-extended to SEW bits
+  } src_mode_e;
+
+  typedef struct packed {
+    op_class_e op_class;
+    alu_func_e func;
+    src_mode_e src_mode;
+    logic      signed_op;    // the comparison is signed rather than unsigned
+    logic      widening;     // the result is twice the element width
+    logic      narrowing;     // the result is half the element width
+    logic      saturating;    // the result saturates instead of wrapping
+    logic      rounding;      // the result rounds (the fixed-point group)
+    logic      mask_dest;     // the result is a mask, not a vector of elements
+  } lane_ctrl_t;
+
+  // The decode: one place that says "the datapath implements this".
+  //
+  // The table is per (funct3, funct6), because the funct6 space is not global: vadd and
+  // vfadd are both 000000, vsll and vmul are both 100101, and the floating-point group's
+  // scalar form (vfadd.vf) lives in the OPFVF format rather than beside its .vv form.
+  // A format that a
+  // given operation does not have - vmin and vmax have no .vx or .vi form, vsub has no
+  // .vi form, vrsub has no .vv form - is left undecoded, which is the correct answer: the
+  // encoding is not RVV, and the instruction is illegal rather than unimplemented.
+  //
+  // The masked forms (vm = 0) are not decoded either: a masked operation needs the mask
+  // register, and executing the unmasked form of a masked instruction is a wrong answer
+  // rather than a missing feature.
+  function automatic lane_ctrl_t sxrv_lane_ctrl(input logic [31:0] instr);
+    lane_ctrl_t c;
+    logic [2:0] f3;
+    logic [5:0] f6;
+    begin
+      c            = '0;
+      c.op_class   = OC_NONE;
+      c.func       = AF_NONE;
+      c.src_mode   = SM_VV;
+      f3           = instr[14:12];
+      f6           = instr[31:26];
+      if ((instr[6:0] != OPC_OP_V) || (instr[25] != 1'b1)) return c;
+      case (f3)
+        // -------------------------------------------------- integer, vector-vector
+        F3_OPIVV: begin
+          case (f6)
+            F6_VADD:  c.func = AF_ADD;
+            F6_VSUB:  c.func = AF_SUB;
+            F6_VMINU: begin c.func = AF_MIN; c.signed_op = 1'b0; end
+            F6_VMIN:  begin c.func = AF_MIN; c.signed_op = 1'b1; end
+            F6_VMAXU: begin c.func = AF_MAX; c.signed_op = 1'b0; end
+            F6_VMAX:  begin c.func = AF_MAX; c.signed_op = 1'b1; end
+            F6_VAND:  c.func = AF_AND;
+            F6_VOR:   c.func = AF_OR;
+            F6_VXOR:  c.func = AF_XOR;
+            F6_VMV:   c.func = AF_MOVE;
+            F6_VSLL:  c.func = AF_SLL;
+            F6_VSRL:  c.func = AF_SRL;
+            F6_VSRA:  c.func = AF_SRA;
+            default: ;
+          endcase
+        end
+        // -------------------------------------------------- integer, vector-scalar
+        F3_OPIVX: begin
+          c.src_mode = SM_VX;
+          case (f6)
+            F6_VADD:  c.func = AF_ADD;
+            F6_VSUB:  c.func = AF_SUB;
+            F6_VRSUB: c.func = AF_RSUB;
+            F6_VAND:  c.func = AF_AND;
+            F6_VOR:   c.func = AF_OR;
+            F6_VXOR:  c.func = AF_XOR;
+            F6_VMV:   c.func = AF_MOVE;
+            F6_VSLL:  c.func = AF_SLL;
+            F6_VSRL:  c.func = AF_SRL;
+            F6_VSRA:  c.func = AF_SRA;
+            default: ;
+          endcase
+        end
+        // -------------------------------------------------- integer, vector-immediate
+        F3_OPIVI: begin
+          c.src_mode = SM_VI;
+          case (f6)
+            F6_VADD:  c.func = AF_ADD;
+            F6_VRSUB: c.func = AF_RSUB;
+            F6_VAND:  c.func = AF_AND;
+            F6_VOR:   c.func = AF_OR;
+            F6_VXOR:  c.func = AF_XOR;
+            F6_VMV:   c.func = AF_MOVE;
+            F6_VSLL:  c.func = AF_SLL;
+            F6_VSRL:  c.func = AF_SRL;
+            F6_VSRA:  c.func = AF_SRA;
+            default: ;
+          endcase
+        end
+        // -------------------------------------------------- integer multiply group
+        F3_OPMVV: begin
+          case (f6)
+            F6_VMUL:  c.func = AF_MUL;
+            default: ;
+          endcase
+        end
+        // -------------------------------------------------- floating point
+        F3_OPFVV: begin
+          case (f6)
+            F6_VFADD:  c.func = AF_FADD;
+            F6_VFSUB:  c.func = AF_FSUB;
+            F6_VFMUL:  c.func = AF_FMUL;
+            F6_VFMACC: c.func = AF_FFMA;
+            default: ;
+          endcase
+        end
+        default: ;
+      endcase
+      // The class follows the format, and an operation that decoded to nothing has no class.
+      case (f3)
+        F3_OPFVV:                     c.op_class = OC_FP;
+        F3_OPIVV, F3_OPIVX, F3_OPIVI,
+        F3_OPMVV:                     c.op_class = OC_INT;
+        default: ;
+      endcase
+      if (c.func == AF_NONE) c.op_class = OC_NONE;
+      sxrv_lane_ctrl = c;
+    end
+  endfunction
+
+  // Does the datapath implement this instruction?
+  function automatic logic sxrv_lane_supported(input logic [31:0] instr);
+    return (sxrv_lane_ctrl(instr).op_class != OC_NONE);
+  endfunction
+
+  function automatic logic sxrv_lane_is_fp(input lane_ctrl_t c);
+    return (c.op_class == OC_FP);
+  endfunction
+
+  // Does the instruction's vs1 field name a vector register?
+  //
+  // In the .vx and .vi formats it does not: it is a scalar register number or a 5-bit
+  // immediate. The lane does not read that field from the register file, so the queue must
+  // not invent a dependency on whichever vector register the number happens to name - a
+  // false RAW that would make a .vx add wait for an unrelated producer.
+  function automatic logic sxrv_src1_is_vreg(input logic [31:0] instr);
+    if (instr[6:0] != OPC_OP_V) return 1'b1;
+    return !((instr[14:12] == F3_OPIVX) || (instr[14:12] == F3_OPIVI));
+  endfunction
+
+endpackage

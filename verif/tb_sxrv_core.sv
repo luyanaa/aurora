@@ -947,7 +947,7 @@ module tb_sxrv_core #(
       $display("  wait_idle: timed out after %0d cycles", limit);
       $display("  busy=%b empty=%b vfu_busy=%b", busy, empty, dut.i_backend.i_vfu.busy_o);
       $display("  lane0 op=%0d busy=%b collect=%b src_ready=%b q_pr=%0d/%0d/%0d/%0d/%0d",
-               dut.i_backend.i_vfu.gen_lane[0].i_lane.op_q,
+               dut.i_backend.i_vfu.gen_lane[0].i_lane.ctrl_q.func,
                dut.i_backend.i_vfu.gen_lane[0].i_lane.busy_o,
                dut.i_backend.i_vfu.gen_lane[0].i_lane.collect_q,
                dut.i_backend.i_vfu.gen_lane[0].i_lane.src_ready,

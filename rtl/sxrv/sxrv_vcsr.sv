@@ -73,9 +73,11 @@ module sxrv_vcsr #(
 
   localparam logic [63:0] VTYPE_RESET = 64'h0000_0000_0000_0018;   // vsew = 64, vlmul = 1
   // VLMAX of the configuration currently held, which is not a constant: the same register holds
-  // VLEN/64 elements at SEW 64 and twice as many at SEW 32.
+  // VLEN/64 elements at SEW 64 and twice as many at SEW 32. The width asked about is the
+  // implemented one, so that a configuration the resolver does not accept - vill, or a narrow
+  // width - reports the width the machine actually has rather than one it does not.
   function automatic logic [63:0] vlmax_of(input logic [63:0] vtype);
-    return 64'(VLEN_BITS) / 64'(sxrv_pkg::sxrv_vtype_sew(vtype));
+    return 64'(VLEN_BITS) / 64'(sxrv_pkg::sxrv_vtype_sew_impl(vtype));
   endfunction
 
   logic [63:0] vtype_spec, vl_spec;

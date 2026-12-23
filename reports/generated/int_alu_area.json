@@ -1,0 +1,290 @@
+[
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A0 per-element",
+    "mode": 0,
+    "sew": 8,
+    "cells_per_granule": 1163,
+    "logic_levels": 18,
+    "cells_per_lane": 37216,
+    "breakdown": {
+      "$_AND_": 440,
+      "$_MUX_": 89,
+      "$_NOT_": 97,
+      "$_OR_": 208,
+      "$_XOR_": 328,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A0 per-element",
+    "mode": 0,
+    "sew": 16,
+    "cells_per_granule": 1203,
+    "logic_levels": 23,
+    "cells_per_lane": 38496,
+    "breakdown": {
+      "$_AND_": 492,
+      "$_MUX_": 77,
+      "$_NOT_": 81,
+      "$_OR_": 228,
+      "$_XOR_": 324,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A0 per-element",
+    "mode": 0,
+    "sew": 32,
+    "cells_per_granule": 1233,
+    "logic_levels": 28,
+    "cells_per_lane": 39456,
+    "breakdown": {
+      "$_AND_": 526,
+      "$_MUX_": 71,
+      "$_NOT_": 73,
+      "$_OR_": 240,
+      "$_XOR_": 322,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A0 per-element",
+    "mode": 0,
+    "sew": 64,
+    "cells_per_granule": 1253,
+    "logic_levels": 34,
+    "cells_per_lane": 40096,
+    "breakdown": {
+      "$_AND_": 547,
+      "$_MUX_": 68,
+      "$_NOT_": 69,
+      "$_OR_": 247,
+      "$_XOR_": 321,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A1 guard72",
+    "mode": 1,
+    "sew": 8,
+    "cells_per_granule": 1246,
+    "logic_levels": 28,
+    "cells_per_lane": 39872,
+    "breakdown": {
+      "$_AND_": 496,
+      "$_MUX_": 89,
+      "$_NOT_": 97,
+      "$_OR_": 228,
+      "$_XOR_": 335,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A1 guard72",
+    "mode": 1,
+    "sew": 16,
+    "cells_per_granule": 1247,
+    "logic_levels": 30,
+    "cells_per_lane": 39904,
+    "breakdown": {
+      "$_AND_": 521,
+      "$_MUX_": 77,
+      "$_NOT_": 81,
+      "$_OR_": 240,
+      "$_XOR_": 327,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A1 guard72",
+    "mode": 1,
+    "sew": 32,
+    "cells_per_granule": 1250,
+    "logic_levels": 32,
+    "cells_per_lane": 40000,
+    "breakdown": {
+      "$_AND_": 537,
+      "$_MUX_": 71,
+      "$_NOT_": 73,
+      "$_OR_": 245,
+      "$_XOR_": 323,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A1 guard72",
+    "mode": 1,
+    "sew": 64,
+    "cells_per_granule": 1253,
+    "logic_levels": 34,
+    "cells_per_lane": 40096,
+    "breakdown": {
+      "$_AND_": 547,
+      "$_MUX_": 68,
+      "$_NOT_": 69,
+      "$_OR_": 247,
+      "$_XOR_": 321,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A2 wide80",
+    "mode": 2,
+    "sew": 8,
+    "cells_per_granule": 1163,
+    "logic_levels": 18,
+    "cells_per_lane": 37216,
+    "breakdown": {
+      "$_AND_": 440,
+      "$_MUX_": 89,
+      "$_NOT_": 97,
+      "$_OR_": 208,
+      "$_XOR_": 328,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A2 wide80",
+    "mode": 2,
+    "sew": 16,
+    "cells_per_granule": 1203,
+    "logic_levels": 23,
+    "cells_per_lane": 38496,
+    "breakdown": {
+      "$_AND_": 492,
+      "$_MUX_": 77,
+      "$_NOT_": 81,
+      "$_OR_": 228,
+      "$_XOR_": 324,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A2 wide80",
+    "mode": 2,
+    "sew": 32,
+    "cells_per_granule": 1233,
+    "logic_levels": 28,
+    "cells_per_lane": 39456,
+    "breakdown": {
+      "$_AND_": 526,
+      "$_MUX_": 71,
+      "$_NOT_": 73,
+      "$_OR_": 240,
+      "$_XOR_": 322,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_adder",
+    "variant": "A2 wide80",
+    "mode": 2,
+    "sew": 64,
+    "cells_per_granule": 1253,
+    "logic_levels": 34,
+    "cells_per_lane": 40096,
+    "breakdown": {
+      "$_AND_": 547,
+      "$_MUX_": 68,
+      "$_NOT_": 69,
+      "$_OR_": 247,
+      "$_XOR_": 321,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_alu",
+    "variant": "the ALU leaf",
+    "mode": "",
+    "sew": 8,
+    "cells_per_granule": 4752,
+    "logic_levels": 23,
+    "cells_per_lane": 152064,
+    "breakdown": {
+      "$_AND_": 1880,
+      "$_MUX_": 656,
+      "$_NOT_": 185,
+      "$_OR_": 1238,
+      "$_XOR_": 792,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_alu",
+    "variant": "the ALU leaf",
+    "mode": "",
+    "sew": 16,
+    "cells_per_granule": 6688,
+    "logic_levels": 33,
+    "cells_per_lane": 214016,
+    "breakdown": {
+      "$_AND_": 2820,
+      "$_MUX_": 800,
+      "$_NOT_": 165,
+      "$_OR_": 1550,
+      "$_XOR_": 1352,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_alu",
+    "variant": "the ALU leaf",
+    "mode": "",
+    "sew": 32,
+    "cells_per_granule": 10142,
+    "logic_levels": 42,
+    "cells_per_lane": 324544,
+    "breakdown": {
+      "$_AND_": 4506,
+      "$_MUX_": 940,
+      "$_NOT_": 155,
+      "$_OR_": 2106,
+      "$_XOR_": 2434,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_alu",
+    "variant": "the ALU leaf",
+    "mode": "",
+    "sew": 64,
+    "cells_per_granule": 16658,
+    "logic_levels": 52,
+    "cells_per_lane": 533056,
+    "breakdown": {
+      "$_AND_": 7716,
+      "$_MUX_": 1076,
+      "$_NOT_": 150,
+      "$_OR_": 3164,
+      "$_XOR_": 4551,
+      "$scopeinfo": 1
+    }
+  },
+  {
+    "module": "sxrv_int_alu",
+    "variant": "the width-generic leaf",
+    "mode": "",
+    "sew": "all",
+    "cells_per_granule": 27805,
+    "logic_levels": 53,
+    "cells_per_lane": 889760,
+    "breakdown": {
+      "$_AND_": 11878,
+      "$_MUX_": 2921,
+      "$_NOT_": 211,
+      "$_OR_": 6113,
+      "$_XOR_": 6682
+    }
+  }
+]

@@ -300,7 +300,6 @@ module tb_sxrv_soc;
       .ret_commit_idx_i  (vec_ret_commit_idx),
       .ret_commit_xid_i  (vec_ret_commit_xid),
       .mxstream_status_o (),
-      .mxwait_ack_i      ('0),
       .ret_stream_valid_i(1'b0),
       .ret_stream_abort_i(1'b0),
       .ret_stream_tag_i  (3'd0),

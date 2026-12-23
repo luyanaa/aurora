@@ -358,7 +358,7 @@ module sxrv_hblsu #(
   // queue entry at accept, so this is a per-instruction comparison and not a level comparison
   // against whatever the last configuration happened to be.
   logic             width_ok;
-  assign width_ok = (req_i.instr[14:12] == ((sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32)
+  assign width_ok = (req_i.instr[14:12] == ((sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32)
                                             ? sxrv_pkg::WIDTH_32 : sxrv_pkg::WIDTH_64));
 
   // A masked load under vma = 0 leaves the masked-off elements holding their previous architectural
@@ -1392,7 +1392,7 @@ module sxrv_hblsu #(
         // carried by the *request*: deriving one of them next cycle from a register this edge is
         // still writing gives the two counters different opinions of the operation's width, and a
         // 128-element load then arrives with a granule count that does not fit its counter.
-        sew32_q <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32);
+        sew32_q <= (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32);
         // The completion engine needs the old mapping of the destination, which the sequencer only
         // keeps alive for a tail-undisturbed destination - so pr_acc is valid exactly when tu_q is
         // set. vl = 0 never reaches it either: with no element to move the sequencer does not
@@ -1408,11 +1408,11 @@ module sxrv_hblsu #(
         for (int unsigned l = 0; l < LANES; l++) begin
           automatic int unsigned   cap;
           automatic logic [NW-1:0] ne;
-          cap = (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) ? 2*ELEMS : ELEMS;
+          cap = (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32) ? 2*ELEMS : ELEMS;
           ne  = vl_lane_elems(req_i.vl, 64'(l) * 64'(cap), cap);
           op_n_q[l] <= lane_granules(req_i.vl, 64'(l) * 64'(cap),
-                                     sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32);
-          op_odd[l] <= (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) && ne[0];
+                                     sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32);
+          op_odd[l] <= (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32) && ne[0];
         end
         // A masked operation reads v0 first, and only then starts its transfer: the mask phase
         // owns the drain port for as long as it runs.
@@ -2169,11 +2169,11 @@ module sxrv_hblsu #(
         if (64'(req_i.rs1) + op_bytes(req_i.vl) > 64'h1_0000_0000)
           $fatal(1, "sxrv_hblsu: request does not fit the 32-bit AXI address space");
         if ((op_is_ld || op_is_st) &&
-            (req_i.vl > 64'((sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) ?
+            (req_i.vl > 64'((sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32) ?
                             (2 * LANES * ELEMS) : (LANES * ELEMS))))
           $display("sxrv_hblsu: note: vl=%0d is past the %0d-element register; clamping",
                    req_i.vl,
-                   (sxrv_pkg::sxrv_vtype_sew(req_i.vtype) == 32) ?
+                   (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32) ?
                    (2 * LANES * ELEMS) : (LANES * ELEMS));
         if (op_is_ld && (32'(req_i.pr_dst) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: load destination %0d is outside the %0d-register VRF",

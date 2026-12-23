@@ -1,0 +1,374 @@
+[
+ {
+  "policy": "closed-row",
+  "ratio": 1,
+  "log": "/tmp/memramu-clo-r1-y_k6ohte.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 7751,
+    "steady": 491,
+    "block_cycles": 64,
+    "dma_busy": 7640,
+    "mxu_busy": 3924,
+    "overlap": 3900,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99
+   },
+   "T30ran": {
+    "wall": 7815,
+    "steady": 495,
+    "block_cycles": 64,
+    "stall": 277,
+    "dma_busy": 7704,
+    "mxu_busy": 3871,
+    "overlap": 3847,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0
+   },
+   "T31": {
+    "wall": 3681,
+    "steady": 234,
+    "block_cycles": 64,
+    "dma_busy": 3570,
+    "mxu_busy": 1941,
+    "overlap": 1917,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98
+   },
+   "T32": {
+    "wall": 4778,
+    "steady": 305,
+    "block_cycles": 128,
+    "dma_busy": 4663,
+    "mxu_busy": 2598,
+    "overlap": 2570,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98
+   }
+  },
+  "oracle": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "retries": 0,
+   "avg_rd_lat": 97.29
+  }
+ },
+ {
+  "policy": "closed-row",
+  "ratio": 2,
+  "log": "/tmp/memramu-clo-r2-99qpiy4g.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 4528,
+    "steady": 290,
+    "block_cycles": 64,
+    "dma_busy": 4417,
+    "mxu_busy": 1871,
+    "overlap": 1847,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98
+   },
+   "T30ran": {
+    "wall": 4033,
+    "steady": 250,
+    "block_cycles": 64,
+    "stall": 265,
+    "dma_busy": 3922,
+    "mxu_busy": 1929,
+    "overlap": 1905,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0
+   },
+   "T31": {
+    "wall": 1879,
+    "steady": 115,
+    "block_cycles": 64,
+    "dma_busy": 1768,
+    "mxu_busy": 913,
+    "overlap": 889,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 97
+   },
+   "T32": {
+    "wall": 3036,
+    "steady": 195,
+    "block_cycles": 128,
+    "dma_busy": 2921,
+    "mxu_busy": 1319,
+    "overlap": 1291,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 97
+   }
+  },
+  "oracle": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "retries": 0,
+   "avg_rd_lat": 96.32
+  }
+ },
+ {
+  "policy": "closed-row",
+  "ratio": 4,
+  "log": "/tmp/memramu-clo-r4-e87j7p_2.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 2475,
+    "steady": 145,
+    "block_cycles": 64,
+    "dma_busy": 2364,
+    "mxu_busy": 1256,
+    "overlap": 1232,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98
+   },
+   "T30ran": {
+    "wall": 2716,
+    "steady": 171,
+    "block_cycles": 64,
+    "stall": 223,
+    "dma_busy": 2605,
+    "mxu_busy": 1181,
+    "overlap": 1157,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0
+   },
+   "T31": {
+    "wall": 1402,
+    "steady": 88,
+    "block_cycles": 64,
+    "dma_busy": 1291,
+    "mxu_busy": 573,
+    "overlap": 549,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 95
+   },
+   "T32": {
+    "wall": 1815,
+    "steady": 103,
+    "block_cycles": 128,
+    "dma_busy": 1700,
+    "mxu_busy": 953,
+    "overlap": 925,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 97
+   }
+  },
+  "oracle": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "retries": 0,
+   "avg_rd_lat": 85.24
+  }
+ },
+ {
+  "policy": "open-row",
+  "ratio": 1,
+  "log": "/tmp/memramu-ope-r1-52brsoo0.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 5457,
+    "steady": 335,
+    "block_cycles": 64,
+    "dma_busy": 5346,
+    "mxu_busy": 2529,
+    "overlap": 2505,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99
+   },
+   "T30ran": {
+    "wall": 5861,
+    "steady": 341,
+    "block_cycles": 64,
+    "stall": 227,
+    "dma_busy": 5750,
+    "mxu_busy": 2577,
+    "overlap": 2553,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0
+   },
+   "T31": {
+    "wall": 3278,
+    "steady": 210,
+    "block_cycles": 64,
+    "dma_busy": 3167,
+    "mxu_busy": 1253,
+    "overlap": 1229,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98
+   },
+   "T32": {
+    "wall": 3327,
+    "steady": 203,
+    "block_cycles": 128,
+    "dma_busy": 3212,
+    "mxu_busy": 1543,
+    "overlap": 1515,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98
+   }
+  },
+  "oracle": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "retries": 0,
+   "avg_rd_lat": 49.56
+  }
+ },
+ {
+  "policy": "open-row",
+  "ratio": 2,
+  "log": "/tmp/memramu-ope-r2-zrqscveb.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 3120,
+    "steady": 191,
+    "block_cycles": 64,
+    "dma_busy": 3009,
+    "mxu_busy": 1449,
+    "overlap": 1425,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98
+   },
+   "T30ran": {
+    "wall": 3227,
+    "steady": 198,
+    "block_cycles": 64,
+    "stall": 216,
+    "dma_busy": 3116,
+    "mxu_busy": 1509,
+    "overlap": 1485,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0
+   },
+   "T31": {
+    "wall": 1648,
+    "steady": 99,
+    "block_cycles": 64,
+    "dma_busy": 1537,
+    "mxu_busy": 759,
+    "overlap": 735,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 96
+   },
+   "T32": {
+    "wall": 2384,
+    "steady": 150,
+    "block_cycles": 128,
+    "dma_busy": 2269,
+    "mxu_busy": 973,
+    "overlap": 945,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 97
+   }
+  },
+  "oracle": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "retries": 0,
+   "avg_rd_lat": 48.87
+  }
+ },
+ {
+  "policy": "open-row",
+  "ratio": 4,
+  "log": "/tmp/memramu-ope-r4-dbtxv8_v.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 2086,
+    "steady": 130,
+    "block_cycles": 64,
+    "dma_busy": 1975,
+    "mxu_busy": 1047,
+    "overlap": 1023,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 97
+   },
+   "T30ran": {
+    "wall": 2034,
+    "steady": 122,
+    "block_cycles": 64,
+    "stall": 233,
+    "dma_busy": 1923,
+    "mxu_busy": 934,
+    "overlap": 910,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0
+   },
+   "T31": {
+    "wall": 1274,
+    "steady": 79,
+    "block_cycles": 64,
+    "dma_busy": 1163,
+    "mxu_busy": 525,
+    "overlap": 501,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 95
+   },
+   "T32": {
+    "wall": 1590,
+    "steady": 99,
+    "block_cycles": 128,
+    "dma_busy": 1475,
+    "mxu_busy": 673,
+    "overlap": 645,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 95
+   }
+  },
+  "oracle": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "retries": 0,
+   "avg_rd_lat": 46.5
+  }
+ }
+]

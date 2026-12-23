@@ -1,0 +1,1226 @@
+[
+ {
+  "lat": 4,
+  "osd": 4,
+  "bw": 16,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l4-o4-b16-t0-yrh8wtok.log",
+  "tests": {
+   "T30cle": {
+    "wall": 2064,
+    "steady": 127,
+    "block_cycles": 64,
+    "dma_busy": 1953,
+    "mxu_busy": 969,
+    "overlap": 945,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 97,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 2204,
+    "steady": 136,
+    "block_cycles": 64,
+    "stall": 235,
+    "dma_busy": 2093,
+    "mxu_busy": 1040,
+    "overlap": 1016,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 1104,
+    "steady": 67,
+    "block_cycles": 64,
+    "dma_busy": 993,
+    "mxu_busy": 519,
+    "overlap": 495,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 95,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 1556,
+    "steady": 95,
+    "block_cycles": 128,
+    "dma_busy": 1441,
+    "mxu_busy": 733,
+    "overlap": 705,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 96,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 6184,
+   "latwait": 1275,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 4,
+  "osd": 4,
+  "bw": 32,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l4-o4-b32-t0-g4sdga6c.log",
+  "tests": {
+   "T30cle": {
+    "wall": 1520,
+    "steady": 93,
+    "block_cycles": 64,
+    "dma_busy": 1409,
+    "mxu_busy": 714,
+    "overlap": 690,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 96,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 1623,
+    "steady": 100,
+    "block_cycles": 64,
+    "stall": 211,
+    "dma_busy": 1512,
+    "mxu_busy": 761,
+    "overlap": 737,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 912,
+    "steady": 55,
+    "block_cycles": 64,
+    "dma_busy": 801,
+    "mxu_busy": 429,
+    "overlap": 405,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 94,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 1236,
+    "steady": 75,
+    "block_cycles": 128,
+    "dma_busy": 1121,
+    "mxu_busy": 583,
+    "overlap": 555,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 95,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 3092,
+   "latwait": 1264,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 4,
+  "osd": 4,
+  "bw": 64,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l4-o4-b64-t0-061wbwou.log",
+  "tests": {
+   "T30cle": {
+    "wall": 1168,
+    "steady": 71,
+    "block_cycles": 64,
+    "dma_busy": 1057,
+    "mxu_busy": 549,
+    "overlap": 525,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 95,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 1335,
+    "steady": 81,
+    "block_cycles": 64,
+    "stall": 205,
+    "dma_busy": 1224,
+    "mxu_busy": 619,
+    "overlap": 595,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 816,
+    "steady": 49,
+    "block_cycles": 64,
+    "dma_busy": 705,
+    "mxu_busy": 384,
+    "overlap": 360,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 93,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 1076,
+    "steady": 65,
+    "block_cycles": 128,
+    "dma_busy": 961,
+    "mxu_busy": 508,
+    "overlap": 480,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 94,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 1546,
+   "latwait": 1221,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 4,
+  "osd": 16,
+  "bw": 16,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l4-o16-b16-t0-5yyqqc8x.log",
+  "tests": {
+   "T30cle": {
+    "wall": 2064,
+    "steady": 127,
+    "block_cycles": 64,
+    "dma_busy": 1953,
+    "mxu_busy": 969,
+    "overlap": 945,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 97,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 2204,
+    "steady": 136,
+    "block_cycles": 64,
+    "stall": 237,
+    "dma_busy": 2093,
+    "mxu_busy": 1040,
+    "overlap": 1016,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 1104,
+    "steady": 67,
+    "block_cycles": 64,
+    "dma_busy": 993,
+    "mxu_busy": 519,
+    "overlap": 495,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 95,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 1556,
+    "steady": 95,
+    "block_cycles": 128,
+    "dma_busy": 1441,
+    "mxu_busy": 733,
+    "overlap": 705,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 96,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 6184,
+   "latwait": 1275,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 4,
+  "osd": 16,
+  "bw": 32,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l4-o16-b32-t0-g79tv3p8.log",
+  "tests": {
+   "T30cle": {
+    "wall": 1520,
+    "steady": 93,
+    "block_cycles": 64,
+    "dma_busy": 1409,
+    "mxu_busy": 714,
+    "overlap": 690,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 96,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 1623,
+    "steady": 100,
+    "block_cycles": 64,
+    "stall": 211,
+    "dma_busy": 1512,
+    "mxu_busy": 761,
+    "overlap": 737,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 912,
+    "steady": 55,
+    "block_cycles": 64,
+    "dma_busy": 801,
+    "mxu_busy": 429,
+    "overlap": 405,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 94,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 1236,
+    "steady": 75,
+    "block_cycles": 128,
+    "dma_busy": 1121,
+    "mxu_busy": 583,
+    "overlap": 555,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 95,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 3092,
+   "latwait": 1264,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 4,
+  "osd": 16,
+  "bw": 64,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l4-o16-b64-t0-hzfsy4at.log",
+  "tests": {
+   "T30cle": {
+    "wall": 1168,
+    "steady": 71,
+    "block_cycles": 64,
+    "dma_busy": 1057,
+    "mxu_busy": 549,
+    "overlap": 525,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 95,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 1335,
+    "steady": 81,
+    "block_cycles": 64,
+    "stall": 207,
+    "dma_busy": 1224,
+    "mxu_busy": 619,
+    "overlap": 595,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 816,
+    "steady": 49,
+    "block_cycles": 64,
+    "dma_busy": 705,
+    "mxu_busy": 384,
+    "overlap": 360,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 93,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 1076,
+    "steady": 65,
+    "block_cycles": 128,
+    "dma_busy": 961,
+    "mxu_busy": 508,
+    "overlap": 480,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 94,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 1546,
+   "latwait": 1219,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 40,
+  "osd": 4,
+  "bw": 16,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l40-o4-b16-t0-6y8y5cjo.log",
+  "tests": {
+   "T30cle": {
+    "wall": 6672,
+    "steady": 415,
+    "block_cycles": 64,
+    "dma_busy": 6561,
+    "mxu_busy": 3129,
+    "overlap": 3105,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 6775,
+    "steady": 422,
+    "block_cycles": 64,
+    "stall": 227,
+    "dma_busy": 6664,
+    "mxu_busy": 3174,
+    "overlap": 3150,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 3408,
+    "steady": 211,
+    "block_cycles": 64,
+    "dma_busy": 3297,
+    "mxu_busy": 1599,
+    "overlap": 1575,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 3860,
+    "steady": 239,
+    "block_cycles": 128,
+    "dma_busy": 3745,
+    "mxu_busy": 1813,
+    "overlap": 1785,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 6184,
+   "latwait": 16599,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 40,
+  "osd": 4,
+  "bw": 32,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l40-o4-b32-t0-id0ycdxl.log",
+  "tests": {
+   "T30cle": {
+    "wall": 6128,
+    "steady": 381,
+    "block_cycles": 64,
+    "dma_busy": 6017,
+    "mxu_busy": 2874,
+    "overlap": 2850,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 6254,
+    "steady": 390,
+    "block_cycles": 64,
+    "stall": 247,
+    "dma_busy": 6143,
+    "mxu_busy": 2923,
+    "overlap": 2899,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 3216,
+    "steady": 199,
+    "block_cycles": 64,
+    "dma_busy": 3105,
+    "mxu_busy": 1509,
+    "overlap": 1485,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 3540,
+    "steady": 219,
+    "block_cycles": 128,
+    "dma_busy": 3425,
+    "mxu_busy": 1663,
+    "overlap": 1635,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 3092,
+   "latwait": 17008,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 40,
+  "osd": 4,
+  "bw": 64,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l40-o4-b64-t0-3gc9wq7v.log",
+  "tests": {
+   "T30cle": {
+    "wall": 4624,
+    "steady": 287,
+    "block_cycles": 64,
+    "dma_busy": 4513,
+    "mxu_busy": 2169,
+    "overlap": 2145,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 5282,
+    "steady": 330,
+    "block_cycles": 64,
+    "stall": 176,
+    "dma_busy": 5171,
+    "mxu_busy": 2454,
+    "overlap": 2430,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 3120,
+    "steady": 193,
+    "block_cycles": 64,
+    "dma_busy": 3009,
+    "mxu_busy": 1464,
+    "overlap": 1440,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 3380,
+    "steady": 209,
+    "block_cycles": 128,
+    "dma_busy": 3265,
+    "mxu_busy": 1588,
+    "overlap": 1560,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 1546,
+   "latwait": 15250,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 40,
+  "osd": 16,
+  "bw": 16,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l40-o16-b16-t0-5v_mxsqj.log",
+  "tests": {
+   "T30cle": {
+    "wall": 6672,
+    "steady": 415,
+    "block_cycles": 64,
+    "dma_busy": 6561,
+    "mxu_busy": 3129,
+    "overlap": 3105,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 6775,
+    "steady": 422,
+    "block_cycles": 64,
+    "stall": 224,
+    "dma_busy": 6664,
+    "mxu_busy": 3174,
+    "overlap": 3150,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 3408,
+    "steady": 211,
+    "block_cycles": 64,
+    "dma_busy": 3297,
+    "mxu_busy": 1599,
+    "overlap": 1575,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 3860,
+    "steady": 239,
+    "block_cycles": 128,
+    "dma_busy": 3745,
+    "mxu_busy": 1813,
+    "overlap": 1785,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 6184,
+   "latwait": 16598,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 40,
+  "osd": 16,
+  "bw": 32,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l40-o16-b32-t0-zz0jicbv.log",
+  "tests": {
+   "T30cle": {
+    "wall": 6128,
+    "steady": 381,
+    "block_cycles": 64,
+    "dma_busy": 6017,
+    "mxu_busy": 2874,
+    "overlap": 2850,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 6254,
+    "steady": 390,
+    "block_cycles": 64,
+    "stall": 247,
+    "dma_busy": 6143,
+    "mxu_busy": 2923,
+    "overlap": 2899,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 3216,
+    "steady": 199,
+    "block_cycles": 64,
+    "dma_busy": 3105,
+    "mxu_busy": 1509,
+    "overlap": 1485,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 3540,
+    "steady": 219,
+    "block_cycles": 128,
+    "dma_busy": 3425,
+    "mxu_busy": 1663,
+    "overlap": 1635,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 3092,
+   "latwait": 16890,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 40,
+  "osd": 16,
+  "bw": 64,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l40-o16-b64-t0-rpsers2s.log",
+  "tests": {
+   "T30cle": {
+    "wall": 4624,
+    "steady": 287,
+    "block_cycles": 64,
+    "dma_busy": 4513,
+    "mxu_busy": 2169,
+    "overlap": 2145,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 5282,
+    "steady": 330,
+    "block_cycles": 64,
+    "stall": 178,
+    "dma_busy": 5171,
+    "mxu_busy": 2454,
+    "overlap": 2430,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 3120,
+    "steady": 193,
+    "block_cycles": 64,
+    "dma_busy": 3009,
+    "mxu_busy": 1464,
+    "overlap": 1440,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 3380,
+    "steady": 209,
+    "block_cycles": 128,
+    "dma_busy": 3265,
+    "mxu_busy": 1588,
+    "overlap": 1560,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 1546,
+   "latwait": 15045,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 80,
+  "osd": 4,
+  "bw": 16,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l80-o4-b16-t0-bx525_uq.log",
+  "tests": {
+   "T30cle": {
+    "wall": 11792,
+    "steady": 735,
+    "block_cycles": 64,
+    "dma_busy": 11681,
+    "mxu_busy": 5529,
+    "overlap": 5505,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 11918,
+    "steady": 742,
+    "block_cycles": 64,
+    "stall": 262,
+    "dma_busy": 11807,
+    "mxu_busy": 5595,
+    "overlap": 5571,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 5968,
+    "steady": 371,
+    "block_cycles": 64,
+    "dma_busy": 5857,
+    "mxu_busy": 2799,
+    "overlap": 2775,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 6420,
+    "steady": 399,
+    "block_cycles": 128,
+    "dma_busy": 6305,
+    "mxu_busy": 3013,
+    "overlap": 2985,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 6184,
+   "latwait": 34387,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 80,
+  "osd": 4,
+  "bw": 32,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l80-o4-b32-t0-7i7mxvae.log",
+  "tests": {
+   "T30cle": {
+    "wall": 11248,
+    "steady": 701,
+    "block_cycles": 64,
+    "dma_busy": 11137,
+    "mxu_busy": 5274,
+    "overlap": 5250,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 11310,
+    "steady": 704,
+    "block_cycles": 64,
+    "stall": 228,
+    "dma_busy": 11199,
+    "mxu_busy": 5345,
+    "overlap": 5321,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 5776,
+    "steady": 359,
+    "block_cycles": 64,
+    "dma_busy": 5665,
+    "mxu_busy": 2709,
+    "overlap": 2685,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 6100,
+    "steady": 379,
+    "block_cycles": 128,
+    "dma_busy": 5985,
+    "mxu_busy": 2863,
+    "overlap": 2835,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 3092,
+   "latwait": 34813,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 80,
+  "osd": 4,
+  "bw": 64,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l80-o4-b64-t0-bxk0as05.log",
+  "tests": {
+   "T30cle": {
+    "wall": 8464,
+    "steady": 527,
+    "block_cycles": 64,
+    "dma_busy": 8353,
+    "mxu_busy": 3969,
+    "overlap": 3945,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 9235,
+    "steady": 580,
+    "block_cycles": 64,
+    "stall": 203,
+    "dma_busy": 9124,
+    "mxu_busy": 4429,
+    "overlap": 4405,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 5680,
+    "steady": 353,
+    "block_cycles": 64,
+    "dma_busy": 5569,
+    "mxu_busy": 2664,
+    "overlap": 2640,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 5940,
+    "steady": 369,
+    "block_cycles": 128,
+    "dma_busy": 5825,
+    "mxu_busy": 2788,
+    "overlap": 2760,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 1546,
+   "latwait": 30460,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 80,
+  "osd": 16,
+  "bw": 16,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l80-o16-b16-t0-g_i7deet.log",
+  "tests": {
+   "T30cle": {
+    "wall": 11792,
+    "steady": 735,
+    "block_cycles": 64,
+    "dma_busy": 11681,
+    "mxu_busy": 5529,
+    "overlap": 5505,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 11918,
+    "steady": 742,
+    "block_cycles": 64,
+    "stall": 263,
+    "dma_busy": 11807,
+    "mxu_busy": 5595,
+    "overlap": 5571,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 5968,
+    "steady": 371,
+    "block_cycles": 64,
+    "dma_busy": 5857,
+    "mxu_busy": 2799,
+    "overlap": 2775,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 6420,
+    "steady": 399,
+    "block_cycles": 128,
+    "dma_busy": 6305,
+    "mxu_busy": 3013,
+    "overlap": 2985,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 6184,
+   "latwait": 34157,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 80,
+  "osd": 16,
+  "bw": 32,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l80-o16-b32-t0-mr_76917.log",
+  "tests": {
+   "T30cle": {
+    "wall": 11248,
+    "steady": 701,
+    "block_cycles": 64,
+    "dma_busy": 11137,
+    "mxu_busy": 5274,
+    "overlap": 5250,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 11310,
+    "steady": 704,
+    "block_cycles": 64,
+    "stall": 233,
+    "dma_busy": 11199,
+    "mxu_busy": 5345,
+    "overlap": 5321,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 5776,
+    "steady": 359,
+    "block_cycles": 64,
+    "dma_busy": 5665,
+    "mxu_busy": 2709,
+    "overlap": 2685,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 6100,
+    "steady": 379,
+    "block_cycles": 128,
+    "dma_busy": 5985,
+    "mxu_busy": 2863,
+    "overlap": 2835,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 3092,
+   "latwait": 34413,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ },
+ {
+  "lat": 80,
+  "osd": 16,
+  "bw": 64,
+  "turn": 0,
+  "rc": 0,
+  "log": "/tmp/memsweep-l80-o16-b64-t0-qe00aknk.log",
+  "tests": {
+   "T30cle": {
+    "wall": 8464,
+    "steady": 527,
+    "block_cycles": 64,
+    "dma_busy": 8353,
+    "mxu_busy": 3969,
+    "overlap": 3945,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T30ran": {
+    "wall": 9235,
+    "steady": 580,
+    "block_cycles": 64,
+    "stall": 212,
+    "dma_busy": 9124,
+    "mxu_busy": 4429,
+    "overlap": 4405,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 0,
+    "dma_bytes": 0
+   },
+   "T31": {
+    "wall": 5680,
+    "steady": 353,
+    "block_cycles": 64,
+    "dma_busy": 5569,
+    "mxu_busy": 2664,
+    "overlap": 2640,
+    "feed_stall": 0,
+    "fedp": 64,
+    "overlap_pct": 99,
+    "dma_bytes": 0
+   },
+   "T32": {
+    "wall": 5940,
+    "steady": 369,
+    "block_cycles": 128,
+    "dma_busy": 5825,
+    "mxu_busy": 2788,
+    "overlap": 2760,
+    "feed_stall": 0,
+    "fedp": 128,
+    "overlap_pct": 98,
+    "dma_bytes": 0
+   }
+  },
+  "timeout": false,
+  "checks": 67,
+  "errors": 0,
+  "pipe": {
+   "busy": 1546,
+   "latwait": 29982,
+   "turn": 0,
+   "committed_bytes": 28672
+  }
+ }
+]

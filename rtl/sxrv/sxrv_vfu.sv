@@ -100,13 +100,15 @@ module sxrv_vfu #(
 );
 
   // Element counts are elements, not granules: at SEW 32 a lane holds twice as many elements as
-  // it has granules, so this counter is one bit wider than the granule index.
-  localparam int unsigned CW = $clog2(2*ELEMS + 1);
+  // it has granules, and at SEW 8 eight times as many, so this counter is sized from the widest
+  // geometry rather than from the width the machine accepts today.
+  localparam int unsigned CW = sxrv_pkg::ELEM_COUNT_W;
 
   logic                         busy_q;
   logic [sxrv_pkg::IDX_W-1:0]   idx_q;
   logic [sxrv_pkg::XID_W-1:0]   xid_q;
   logic [31:0]                  instr_q;
+  logic [63:0]                  rs1_q;
   logic [sxrv_pkg::PR_BITS-1:0] src1_q, src2_q, dst_q, acc_q;
   logic                         op_supported_q;
   logic [N_LANES-1:0]           lane_active_q;   // lanes that must complete this operation
@@ -134,14 +136,15 @@ module sxrv_vfu #(
   // Per-lane element counts, clamped to the vector length
   // ---------------------------------------------------------------------------
   // Elements per granule at the dispatched vtype's width, and therefore how many elements a lane
-  // covers: 2*ELEMS at SEW 32 in the same storage that holds ELEMS at SEW 64. The element index
-  // space the sequencer hands down is in elements, so this is where the width has to be applied -
-  // a lane boundary computed at 64 bits would leave half the register uncomputed at SEW 32.
-  logic        sew32;
+  // covers: ELEMS at SEW 64, twice as many at SEW 32, and so on down to eight times as many at
+  // SEW 8, all in the same storage. The element index space the sequencer hands down is in
+  // elements, so this is where the width has to be applied - a lane boundary computed at 64 bits
+  // would leave half the register uncomputed at SEW 32.
+  logic [1:0] epg_shift;
   logic [31:0] cap_elems;
 
-  assign sew32     = (sxrv_pkg::sxrv_vtype_sew(disp_req_i.vtype) == 32);
-  assign cap_elems = sew32 ? 32'(2*ELEMS) : 32'(ELEMS);
+  assign epg_shift = sxrv_pkg::sxrv_vtype_epg_shift(disp_req_i.vtype);
+  assign cap_elems = 32'(ELEMS) << epg_shift;
 
   always_comb begin
     for (int unsigned l = 0; l < N_LANES; l++) begin
@@ -172,7 +175,7 @@ module sxrv_vfu #(
   // Phase 1 lanes implement OP_VALU only; everything else on this port faults.
   logic op_supported;
   assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
-                        (sxrv_pkg::sxrv_lane_decode(disp_req_i.instr) != sxrv_pkg::LOP_NONE);
+                        sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr);
   // A rounding mode the macro-cell does not model is a property of the operation, not of the
   // datapath, so it is sampled once on the start cycle and reported as a precise fault.
   assign rm_fault = |lane_fault;
@@ -198,10 +201,15 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   logic                    start_now;
   logic [31:0]             instr_lane;
+  logic [63:0]             scalar_lane;
   logic [sxrv_pkg::PR_BITS-1:0] src1_lane, src2_lane, dst_lane, acc_lane;
 
   assign start_now  = disp_valid_i && disp_ready_o;
   assign instr_lane = start_now ? disp_req_i.instr : instr_q;
+  // The scalar operand of a .vx instruction: the value of x[rs1], captured by the scalar core
+  // at issue and carried through the queue unchanged. The lane has no scalar register file,
+  // so this has to arrive as a value - the register number alone would not be enough.
+  assign scalar_lane = start_now ? disp_req_i.rs1 : rs1_q;
   assign src1_lane  = start_now ? disp_req_i.pr_src1 : src1_q;
   assign src2_lane  = start_now ? disp_req_i.pr_src2 : src2_q;
   assign dst_lane   = start_now ? disp_req_i.pr_dst : dst_q;
@@ -249,12 +257,13 @@ module sxrv_vfu #(
         .arch_bm_i     (arch_bm_i),
         .start_i       (start[l]),
         .instr_i       (instr_lane),
+        .scalar_i      (scalar_lane),
         .pr_src1_i     (src1_lane),
         .pr_src2_i     (src2_lane),
         .pr_dst_i      (dst_lane),
         .pr_acc_i      (acc_lane),
         .elems_i       (elems[l]),
-        .sew32_i       (sew32),
+        .epg_shift_i   (epg_shift),
       .frm_i         (frm_i),
         .vta_i         (vta),
         .sfu_start_i   (sfu_start_i),
@@ -321,6 +330,7 @@ module sxrv_vfu #(
       idx_q          <= '0;
       xid_q          <= '0;
       instr_q        <= '0;
+      rs1_q          <= '0;
       src1_q         <= '0;
       src2_q         <= '0;
       writes_vreg_q  <= 1'b0;
@@ -345,6 +355,7 @@ module sxrv_vfu #(
           idx_q          <= disp_req_i.idx;
           xid_q          <= disp_req_i.xid;
           instr_q        <= disp_req_i.instr;
+          rs1_q          <= disp_req_i.rs1;
           src1_q         <= disp_req_i.pr_src1;
           src2_q         <= disp_req_i.pr_src2;
           dst_q          <= disp_req_i.pr_dst;

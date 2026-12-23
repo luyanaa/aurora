@@ -1,0 +1,35 @@
+# HBM2 4-channel configuration for the L2 oracle, generated for the multi-channel
+# sweep (reports/17-layered-memory.md). HBM2_2Gbps: 1 GHz DRAM clock, tCK 1000 ps,
+# first-word latency nCL+nBL = 11 DRAM cycles - very fast, the interesting physics is
+# channel parallelism, pseudo-channel banking and refresh, not raw latency.
+# channel_width 128 = one true HBM2 channel (2 x 64-bit pseudo-channels).
+Frontend:
+  impl: GEM5
+  clock_ratio: 1
+
+MemorySystem:
+  impl: GenericDRAM
+  clock_ratio: 1
+
+  DRAM:
+    impl: HBM2
+    org:
+      preset: HBM2_4Gb
+      channel_width: 128
+      channel: 4
+    timing:
+      preset: HBM2_2Gbps
+
+  Controller:
+    impl: Generic
+    Scheduler:
+      impl: FRFCFS
+    RefreshManager:
+      impl: AllBank
+    RowPolicy:
+      impl: OpenRowPolicy
+      cap: 4
+    plugins:
+
+  AddrMapper:
+    impl: RoBaRaCoCh

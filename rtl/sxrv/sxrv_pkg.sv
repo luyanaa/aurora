@@ -122,11 +122,12 @@
 //
 // Consequences, all deliberate:
 //   * OP-V, funct3 = OPIVV/OPFVV/OPMVV/OPIVI/OPIVX/OPFVF/OPMVX: valid, op = OP_VALU.
-//     The implemented subset is a (funct3, funct6) pair with vm = 1 and the .vv form;
-//     anything else in those seven formats — the .vx/.vi/.vf forms, the masked forms,
-//     vfdiv, vfmin, vrgather, the reductions — is legal RVV that faults at the VFU
-//     instead of being mis-reported as illegal. sxrv_lane_decode() is the single place
-//     that decides "implemented"; a LOP_NONE answer is what makes the VFU fault.
+//     The implemented subset is a (funct3, funct6) pair with vm = 1; the .vv, .vx and .vi
+//     forms of the integer group share one execution operation and differ only in where
+//     the second source comes from. The masked forms, vfdiv, vfmin, vrgather, the
+//     reductions, the compare-to-mask group and the widening group are legal RVV that
+//     faults at the VFU instead of being mis-reported as illegal. sxrv_int_pkg::sxrv_lane_ctrl() is the
+//     single place that decides "implemented"; an OC_NONE answer is what makes the VFU fault.
 //   * OP-V, funct3 = 111: the three configuration instructions decode; the remainder of
 //     that encoding space (bit 31 = 1 with bits [29:25] != 00000, or bits [31:30] = 10)
 //     is *not* an RVV instruction and stays valid = 0.
@@ -210,6 +211,99 @@ package sxrv_pkg;
   function automatic int unsigned sxrv_elems_at(input int unsigned bits);
     return VRF_REG_BITS / bits;
   endfunction
+
+  // ---------------------------------------------------------------------------
+  // The element geometry: how many elements a granule holds, and how many a lane holds
+  // ---------------------------------------------------------------------------
+  // The storage unit is a 64-bit granule and the element is a view of it, so the number of
+  // elements in a granule is a *width-dependent* number: 1 at SEW 64, 2 at SEW 32, 4 at SEW 16,
+  // 8 at SEW 8. A datapath that hard-codes "one or two" can only ever be extended by adding a
+  // second boolean, and the third width would then need a third; the width-dependent count is
+  // a number, and a number has one definition.
+  //
+  // Everything that counts elements is sized from MAX_EPG rather than from the widths the
+  // machine happens to accept today, so that adding a width does not mean re-deriving a counter
+  // width in every module that counts: the counters below already express a lane holding
+  // 256 elements, which is what SEW 8 needs.
+  parameter int unsigned MAX_EPG         = ELEN_BITS / 8;          // 8 at ELEN 64
+  parameter int unsigned MAX_ELEMS_LANE  = MAX_EPG * ELEMS_PER_LANE;
+  // The vsew field of vtype. Named here rather than next to the resolver because the geometry
+  // below is expressed in terms of them.
+  localparam logic [2:0]  VSEW_64   = 3'b011;
+  localparam logic [2:0]  VSEW_32   = 3'b010;
+  // The narrow widths the geometry knows how to describe. They are *not* accepted by the
+  // resolver yet - SEW 16 and SEW 8 need the mask unit, the load/store units and the element
+  // policy to agree on how many elements a granule holds - but naming them here means the
+  // geometry is expressed once, and enabling a width is a decision about the resolver rather
+  // than a new constant in every module that counts elements.
+  localparam logic [2:0]  VSEW_16   = 3'b001;
+  localparam logic [2:0]  VSEW_8    = 3'b000;
+  // The width of a count of elements: it has to hold MAX_ELEMS_LANE, and one more so that
+  // "all of them" is distinguishable from "one too many".
+  localparam int unsigned ELEM_COUNT_W   = $clog2(MAX_ELEMS_LANE + 1);
+  // The width of an element index: it addresses an element of the lane.
+  localparam int unsigned ELEM_IDX_W     = $clog2(MAX_ELEMS_LANE);
+  // The width of a granule index inside a lane: the granule count does not depend on the
+  // width, so this one does not move when a narrower width arrives.
+  localparam int unsigned GRAN_IDX_W     = $clog2(ELEMS_PER_LANE);
+  // The element width of a vtype, in bits. This is the *architectural* width and it is
+  // total: it answers for every width the geometry knows, including the ones the resolver
+  // does not accept.
+  //
+  // A unit that moves the elements asks a different question - "is this configuration one I
+  // can serve?", and the answer to that is the *implemented* width, sxrv_vtype_sew_impl().
+  // The two differ for a narrow vtype, and the difference is not academic: a vtype field of
+  // zero is SEW 8 by the architectural definition, and this machine has no SEW 8. A unit that
+  // asked the architectural question would move one byte per element where the machine moves
+  // eight, which is a wrong answer rather than a fault.
+  function automatic int unsigned sxrv_vtype_sew(input logic [63:0] vtype);
+    case (vtype[5:3])
+      VSEW_8:    sxrv_vtype_sew = 8;
+      VSEW_16:   sxrv_vtype_sew = 16;
+      VSEW_32:   sxrv_vtype_sew = 32;
+      default:   sxrv_vtype_sew = ELEN_BITS;
+    endcase
+  endfunction
+
+  // The element width this machine *implements* for a vtype: 32 or 64.
+  //
+  // The architectural width and the implemented one differ for a narrow vtype, and the
+  // difference matters in a way that is easy to get wrong. A unit that moves 8-byte
+  // elements, or a datapath that divides a granule into elements, has to ask "is this
+  // configuration one I can serve?", and the answer is the implemented width rather than
+  // the architectural one. A narrow vtype never reaches such a unit through the machine -
+  // the resolver rejects it - but it does reach it from a bench, where an unset vtype
+  // field reads as zero, and zero is SEW 8 by the architectural definition and 64 by the
+  // machine's own set of widths.
+  function automatic int unsigned sxrv_vtype_sew_impl(input logic [63:0] vtype);
+    return (vtype[5:3] == VSEW_32) ? 32 : ELEN_BITS;
+  endfunction
+
+  // The shift that divides a granule into elements: the log2 of the number of elements in
+  // it. One element at SEW 64, two at SEW 32, four at SEW 16, eight at SEW 8 - the whole
+  // table in one line, and the capacity of the geometry (MAX_EPG) is the narrow end of it.
+  //
+  // The width that decides the shift is the *implemented* one, so that the datapath's
+  // geometry and the width of the arithmetic it performs cannot disagree. Enabling a
+  // narrow width is then one change in sxrv_vtype_sew_impl() and one in the resolver,
+  // rather than a second definition of the geometry elsewhere.
+  function automatic logic [1:0] sxrv_vtype_epg_shift(input logic [63:0] vtype);
+    case (sxrv_vtype_sew_impl(vtype))
+      8:        sxrv_vtype_epg_shift = 2'd3;
+      16:       sxrv_vtype_epg_shift = 2'd2;
+      32:       sxrv_vtype_epg_shift = 2'd1;
+      default:  sxrv_vtype_epg_shift = 2'd0;
+    endcase
+  endfunction
+
+  // How many elements a 64-bit storage granule holds at this width. The register file's
+  // addressing does not change with the width - the granule is the storage unit and the
+  // element is a view of it - so this is the number that turns an element index into the
+  // granule the lane actually reads and writes.
+  function automatic int unsigned sxrv_vtype_epg(input logic [63:0] vtype);
+    return 1 << int'(sxrv_vtype_epg_shift(vtype));
+  endfunction
+
   parameter int unsigned VIQ_DEPTH   = `SXRV_CFG_VIQ_DEPTH;   // chaining/issue window
   // Size of each lane's live-set readiness table. Derived, not a second knob: a register needs an
   // entry only while a producer is writing it, and at most one producer per queue entry can be
@@ -417,11 +511,20 @@ package sxrv_pkg;
   // vfadd are both 000000, vsub and vfsub are both 000010, and only (funct3, funct6)
   // identifies an operation. That is the whole reason funct3 exists in OP-V.
   localparam logic [5:0] F6_VADD      = 6'h00;        // OPIVV: vd = vs2 + vs1
-  localparam logic [5:0] F6_VSUB      = 6'h02;        // OPIVV
+  localparam logic [5:0] F6_VSUB      = 6'h02;        // OPIVV: vd = vs2 - vs1
+  localparam logic [5:0] F6_VRSUB     = 6'h03;        // OPIVX/OPIVI: vd = vs1 - vs2
+  localparam logic [5:0] F6_VMINU     = 6'h04;        // OPIVV: vd = min(vs2, vs1), unsigned
+  localparam logic [5:0] F6_VMIN      = 6'h05;        // OPIVV: vd = min(vs2, vs1), signed
+  localparam logic [5:0] F6_VMAXU     = 6'h06;        // OPIVV: vd = max(vs2, vs1), unsigned
+  localparam logic [5:0] F6_VMAX      = 6'h07;        // OPIVV: vd = max(vs2, vs1), signed
   localparam logic [5:0] F6_VAND      = 6'h09;        // OPIVV
   localparam logic [5:0] F6_VOR       = 6'h0A;        // OPIVV
   localparam logic [5:0] F6_VXOR      = 6'h0B;        // OPIVV
+  localparam logic [5:0] F6_VMV       = 6'h17;        // OPIVV/OPIVX/OPIVI with vm = 1: vmv.v.*
+  localparam logic [5:0] F6_VSLL      = 6'h25;        // OPIVV: vd = vs2 << (vs1 & (SEW-1))
   localparam logic [5:0] F6_VMUL      = 6'h25;        // OPMVV: vd = vs2 * vs1 (low)
+  localparam logic [5:0] F6_VSRL      = 6'h28;        // OPIVV
+  localparam logic [5:0] F6_VSRA      = 6'h29;        // OPIVV
   localparam logic [5:0] F6_VFADD     = 6'h00;        // OPFVV: vd = vs2 + vs1, binary64
   localparam logic [5:0] F6_VFSUB     = 6'h02;        // OPFVV
   localparam logic [5:0] F6_VFMACC    = 6'h2C;        // OPFVV: vd = vs2 * vs1 + vd, fused
@@ -662,73 +765,12 @@ package sxrv_pkg;
     logic [XID_W-1:0] xid;     // must match the live entry's transaction id
   } done_t;
 
-  // ---------------------------------------------------------------------------
-  // Lane operation: what one lane executes for a dispatched OP_VALU
-  // ---------------------------------------------------------------------------
-  typedef enum logic [3:0] {
-    LOP_NONE = 4'd0,
-    LOP_ADD  = 4'd1,   // 64-bit integer
-    LOP_SUB  = 4'd2,
-    LOP_AND  = 4'd3,
-    LOP_OR   = 4'd4,
-    LOP_XOR  = 4'd5,
-    LOP_MUL  = 4'd6,
-    LOP_FADD = 4'd7,   // IEEE-754 binary64
-    LOP_FSUB = 4'd8,
-    LOP_FMUL = 4'd9,
-    LOP_FFMA = 4'd10   // vd = vs2 * vs1 + vd, one rounding
-  } lane_op_e;
-
-  function automatic lane_op_e sxrv_lane_decode(input logic [31:0] instr);
-    logic [2:0] f3;
-    logic [5:0] f6;
-    begin
-      f3 = instr[14:12];
-      f6 = instr[31:26];
-      sxrv_lane_decode = LOP_NONE;
-      // Only the unmasked .vv forms of the seven OP-V formats reach a lane. The .vx/.vi/
-      // .vf forms would need a scalar operand the lane is not given, and a masked form
-      // needs a mask; answering LOP_NONE is what makes the VFU (and the lane's own
-      // start check) report a precise fault instead of executing the unmasked form of a
-      // masked instruction. This function, not sxrv_decode, is the single place that
-      // says "the datapath implements this".
-      if ((instr[6:0] == OPC_OP_V) && (instr[25] == 1'b1)) begin
-        case (f3)
-          F3_OPIVV: begin
-            case (f6)
-              F6_VADD: sxrv_lane_decode = LOP_ADD;
-              F6_VSUB: sxrv_lane_decode = LOP_SUB;
-              F6_VAND: sxrv_lane_decode = LOP_AND;
-              F6_VOR:  sxrv_lane_decode = LOP_OR;
-              F6_VXOR: sxrv_lane_decode = LOP_XOR;
-              default: sxrv_lane_decode = LOP_NONE;
-            endcase
-          end
-          F3_OPMVV: sxrv_lane_decode = (f6 == F6_VMUL) ? LOP_MUL : LOP_NONE;
-          F3_OPFVV: begin
-            case (f6)
-              F6_VFADD:  sxrv_lane_decode = LOP_FADD;
-              F6_VFSUB:  sxrv_lane_decode = LOP_FSUB;
-              F6_VFMUL:  sxrv_lane_decode = LOP_FMUL;
-              F6_VFMACC: sxrv_lane_decode = LOP_FFMA;
-              default:   sxrv_lane_decode = LOP_NONE;   // vfdiv and the rest: no datapath
-            endcase
-          end
-          default: sxrv_lane_decode = LOP_NONE;
-        endcase
-      end
-    end
-  endfunction
-
-  function automatic logic sxrv_lane_is_fp(input lane_op_e op);
-    return (op == LOP_FADD) || (op == LOP_FSUB) || (op == LOP_FMUL) || (op == LOP_FFMA);
-  endfunction
 
   // ---------------------------------------------------------------------------
   // Decode
   // ---------------------------------------------------------------------------
   // Classifies an instruction into (op, unit, side effects). Whether the *datapath*
-  // implements the operation is not decided here: see sxrv_lane_decode and the
+  // implements the operation is not decided here: see sxrv_int_pkg::sxrv_lane_ctrl and the
   // "legal-with-fault" rule in the header.
   function automatic decoded_t sxrv_decode(input logic [31:0] instr);
     decoded_t d;
@@ -867,6 +909,13 @@ package sxrv_pkg;
             d.op          = OP_VALU;
             d.fu          = FU_VFU;
             d.writes_vreg = 1'b1;
+            // The vs1 field of the .vx and .vi formats does not name a vector register: it is
+            // a scalar register number or a 5-bit immediate. Zeroing it says so here, so that
+            // the renamer looks up a defined register instead of whatever vector register the
+            // number happens to name. The lane does not read that field at all in those
+            // formats - it uses the captured scalar value or the immediate - and the queue
+            // does not treat it as a source (see sxrv_int_pkg::sxrv_src1_is_vreg).
+            if ((f3 == F3_OPIVX) || (f3 == F3_OPIVI)) d.vs1 = 5'd0;
           end
         end
         // ---------------------------------------------------------------- custom-0
@@ -1172,7 +1221,7 @@ package sxrv_pkg;
   // merge a register that has not been written yet.
   //
   // vma (vtype bit 7, mask undisturbed) has the same effect for masked operations, but
-  // no masked form is implemented (sxrv_lane_decode rejects vm = 0, so the unit faults
+  // no masked form is implemented (sxrv_int_pkg::sxrv_lane_ctrl rejects vm = 0, so the unit faults
   // before any merge), which is why it is not an input here. It becomes one when the
   // masked forms land.
   //
@@ -1194,8 +1243,6 @@ package sxrv_pkg;
   //      implementation takes vlmax. That maximises the elements moved per strip-mine
   //      iteration, which is the direction a long-vector machine wants, and it is what a
   //      caller that passes an enormous AVL (rs1 = x0, i.e. AVL = all ones) is asking for.
-  localparam logic [2:0]  VSEW_64   = 3'b011;
-  localparam logic [2:0]  VSEW_32   = 3'b010;
   localparam logic [2:0]  VLMUL_1   = 3'b000;
   localparam logic [63:0] VTYPE_VILL = 64'h8000_0000_0000_0000;
   localparam logic [63:0] VTYPE_MASK = 64'h0000_0000_0000_00FF;   // vma, vta, vsew, vlmul
@@ -1263,20 +1310,6 @@ package sxrv_pkg;
         t = t | VTYPE_VILL;
       return t;
     end
-  endfunction
-
-  // Element width of a resolved vtype, in bits. Only called on a vtype the resolver accepted,
-  // so the default is the wide one: an unresolved or vill vtype never reaches an element walk.
-  function automatic int unsigned sxrv_vtype_sew(input logic [63:0] vtype);
-    return (vtype[5:3] == VSEW_32) ? 32 : ELEN_BITS;
-  endfunction
-
-  // How many elements a 64-bit storage granule holds at this width: 1 at SEW 64, 2 at SEW 32.
-  // The register file's addressing does not change with the width - the granule is the storage
-  // unit and the element is a view of it - so this is the number that turns an element index
-  // into the granule the lane actually reads and writes.
-  function automatic int unsigned sxrv_vtype_epg(input logic [63:0] vtype);
-    return ELEN_BITS / sxrv_vtype_sew(vtype);
   endfunction
 
   // A run of consecutive selected beats: first beat, and how many beats it covers. The memory units
@@ -1361,7 +1394,11 @@ package sxrv_pkg;
     logic [63:0] vlmax;
     begin
       if (vtype[63]) return 64'h0;                 // vill: no element is legal
-      vlmax = 64'(vlen_bits) / 64'(sxrv_vtype_sew(vtype));
+      // The maximum length is VLEN over the *implemented* element width, not the
+      // architectural one: the machine serves SEW 32 and SEW 64, and a vtype it cannot
+      // serve is read at the width it does serve. Asking the architectural question here
+      // would make a narrow vtype claim eight times the elements the machine can hold.
+      vlmax = 64'(vlen_bits) / 64'(sxrv_vtype_sew_impl(vtype));
       if (avl >= vlmax) return vlmax;
       return avl;
     end

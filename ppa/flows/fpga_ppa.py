@@ -115,7 +115,7 @@ def resolve_toolchain(requested: str) -> str:
 def synth(block: str, sources: list[str], device: str,
           toolchain: str = "docker") -> tuple[dict, str]:
     files = " ".join(sources)
-    cmd = (f"yosys -p \"read_slang -Irtl/sxrv --top {block} rtl/sxrv/sxrv_pkg.sv {files}; "
+    cmd = (f"yosys -p \"read_slang -Irtl/sxrv --top {block} rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_int_pkg.sv {files}; "
            f"synth_xilinx -family xc7 -top {block} -flatten; stat; "
            f"write_json -compat-int build/ppa/{block}_xc7.json\" 2>&1")
     out = run("host" if toolchain == "host" else "iic", cmd)

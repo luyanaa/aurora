@@ -1,0 +1,58 @@
+diff --git a/src/dram_controller/impl/generic_dram_controller.cpp b/src/dram_controller/impl/generic_dram_controller.cpp
+index 388a564..dabe144 100644
+--- a/third_party/ramulator/src/dram_controller/impl/generic_dram_controller.cpp
++++ b/third_party/ramulator/src/dram_controller/impl/generic_dram_controller.cpp
+@@ -209,7 +209,11 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
+             req_it->depart = m_clk + m_dram->m_read_latency;
+             pending.push_back(*req_it);
+           } else if (req_it->type_id == Request::Type::Write) {
+-            // TODO: Add code to update statistics
++            // aurora write-completion patch: a write completes nCWL + nBL after its final
++            // command, the same shape as a read, and is served through the pending queue so
++            // an external driver can observe it through the request callback.
++            req_it->depart = m_clk + m_dram->m_timing_vals("nCWL") + m_dram->m_timing_vals("nBL");
++            pending.push_back(*req_it);
+           }
+           buffer->remove(req_it);
+         } else {
+@@ -295,25 +299,24 @@ class GenericDRAMController final : public IDRAMController, public Implementatio
+      * If so, it finishes this request by calling its callback and poping it from the pending queue.
+      */
+     void serve_completed_reads() {
+-      if (pending.size()) {
+-        // Check the first pending request
+-        auto& req = pending[0];
+-        if (req.depart <= m_clk) {
+-          // Request received data from dram
+-          if (req.depart - req.arrive > 1) {
+-            // Check if this requests accesses the DRAM or is being forwarded.
+-            // TODO add the stats back
+-            s_read_latency += req.depart - req.arrive;
++      // aurora write-completion patch: scan the whole pending queue rather than only the
++      // head. With writes in the queue, an older write entry can sit ahead of a younger
++      // read that departs earlier, and head-only service would delay the read for no
++      // physical reason. Read requests still complete in issue order among themselves
++      // because their departs are monotonic in issue order.
++      for (auto it = pending.begin(); it != pending.end(); ) {
++        if (it->depart <= m_clk) {
++          if (it->type_id == Request::Type::Read && it->depart - it->arrive > 1) {
++            s_read_latency += it->depart - it->arrive;
+           }
+-
+-          if (req.callback) {
+-            // If the request comes from outside (e.g., processor), call its callback
+-            req.callback(req);
++          if (it->callback) {
++            it->callback(*it);
+           }
+-          // Finally, remove this request from the pending queue
+-          pending.pop_front();
++          it = pending.erase(it);
++        } else {
++          ++it;
+         }
+-      };
++      }
+     };
+ 
+ 

@@ -1,0 +1,821 @@
+[
+ {
+  "cell": "b1w512l2",
+  "banks": 1,
+  "width": 512,
+  "lat": 2,
+  "log": "/tmp/memspm-b1w512l2-bkw7u8_b.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1167,
+    "steady": 71,
+    "block_cycles": 64,
+    "dma_busy": 1056,
+    "mxu_busy": 549,
+    "overlap": 525,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T30ran": {
+    "wall": 1303,
+    "steady": 80,
+    "block_cycles": 64,
+    "stall": 171,
+    "dma_busy": 1192,
+    "mxu_busy": 613,
+    "overlap": 589,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T31": {
+    "wall": 815,
+    "steady": 49,
+    "block_cycles": 64,
+    "dma_busy": 704,
+    "mxu_busy": 384,
+    "overlap": 360,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 51
+   },
+   "T32": {
+    "wall": 1075,
+    "steady": 65,
+    "block_cycles": 128,
+    "dma_busy": 960,
+    "mxu_busy": 508,
+    "overlap": 480,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 50
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b2w512l2",
+  "banks": 2,
+  "width": 512,
+  "lat": 2,
+  "log": "/tmp/memspm-b2w512l2-g1f40lgm.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1167,
+    "steady": 71,
+    "block_cycles": 64,
+    "dma_busy": 1056,
+    "mxu_busy": 549,
+    "overlap": 525,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T30ran": {
+    "wall": 1303,
+    "steady": 80,
+    "block_cycles": 64,
+    "stall": 171,
+    "dma_busy": 1192,
+    "mxu_busy": 613,
+    "overlap": 589,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T31": {
+    "wall": 815,
+    "steady": 49,
+    "block_cycles": 64,
+    "dma_busy": 704,
+    "mxu_busy": 384,
+    "overlap": 360,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 51
+   },
+   "T32": {
+    "wall": 1075,
+    "steady": 65,
+    "block_cycles": 128,
+    "dma_busy": 960,
+    "mxu_busy": 508,
+    "overlap": 480,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 50
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b4w512l2",
+  "banks": 4,
+  "width": 512,
+  "lat": 2,
+  "log": "/tmp/memspm-b4w512l2-f4_mgv42.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1167,
+    "steady": 71,
+    "block_cycles": 64,
+    "dma_busy": 1056,
+    "mxu_busy": 549,
+    "overlap": 525,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T30ran": {
+    "wall": 1303,
+    "steady": 80,
+    "block_cycles": 64,
+    "stall": 171,
+    "dma_busy": 1192,
+    "mxu_busy": 613,
+    "overlap": 589,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T31": {
+    "wall": 815,
+    "steady": 49,
+    "block_cycles": 64,
+    "dma_busy": 704,
+    "mxu_busy": 384,
+    "overlap": 360,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 51
+   },
+   "T32": {
+    "wall": 1075,
+    "steady": 65,
+    "block_cycles": 128,
+    "dma_busy": 960,
+    "mxu_busy": 508,
+    "overlap": 480,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 50
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b8w512l2",
+  "banks": 8,
+  "width": 512,
+  "lat": 2,
+  "log": "/tmp/memspm-b8w512l2-cvha5o1l.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1167,
+    "steady": 71,
+    "block_cycles": 64,
+    "dma_busy": 1056,
+    "mxu_busy": 549,
+    "overlap": 525,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T30ran": {
+    "wall": 1303,
+    "steady": 80,
+    "block_cycles": 64,
+    "stall": 171,
+    "dma_busy": 1192,
+    "mxu_busy": 613,
+    "overlap": 589,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T31": {
+    "wall": 815,
+    "steady": 49,
+    "block_cycles": 64,
+    "dma_busy": 704,
+    "mxu_busy": 384,
+    "overlap": 360,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 51
+   },
+   "T32": {
+    "wall": 1075,
+    "steady": 65,
+    "block_cycles": 128,
+    "dma_busy": 960,
+    "mxu_busy": 508,
+    "overlap": 480,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 50
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b4w512l8",
+  "banks": 4,
+  "width": 512,
+  "lat": 8,
+  "log": "/tmp/memspm-b4w512l8-2354d1hl.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1743,
+    "steady": 107,
+    "block_cycles": 64,
+    "dma_busy": 1632,
+    "mxu_busy": 819,
+    "overlap": 795,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T30ran": {
+    "wall": 1925,
+    "steady": 120,
+    "block_cycles": 64,
+    "stall": 162,
+    "dma_busy": 1814,
+    "mxu_busy": 935,
+    "overlap": 911,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T31": {
+    "wall": 1199,
+    "steady": 73,
+    "block_cycles": 64,
+    "dma_busy": 1088,
+    "mxu_busy": 564,
+    "overlap": 540,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T32": {
+    "wall": 1459,
+    "steady": 89,
+    "block_cycles": 128,
+    "dma_busy": 1344,
+    "mxu_busy": 688,
+    "overlap": 660,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 49
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b4w512l16",
+  "banks": 4,
+  "width": 512,
+  "lat": 16,
+  "log": "/tmp/memspm-b4w512l16-q600tyiz.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 2511,
+    "steady": 155,
+    "block_cycles": 64,
+    "dma_busy": 2400,
+    "mxu_busy": 1179,
+    "overlap": 1155,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 48
+   },
+   "T30ran": {
+    "wall": 2822,
+    "steady": 174,
+    "block_cycles": 64,
+    "stall": 199,
+    "dma_busy": 2711,
+    "mxu_busy": 1307,
+    "overlap": 1283,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 47
+   },
+   "T31": {
+    "wall": 1711,
+    "steady": 105,
+    "block_cycles": 64,
+    "dma_busy": 1600,
+    "mxu_busy": 804,
+    "overlap": 780,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T32": {
+    "wall": 1971,
+    "steady": 121,
+    "block_cycles": 128,
+    "dma_busy": 1856,
+    "mxu_busy": 928,
+    "overlap": 900,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 48
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b1w128l2",
+  "banks": 1,
+  "width": 128,
+  "lat": 2,
+  "log": "/tmp/memspm-b1w128l2-5yks6vl6.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1455,
+    "steady": 89,
+    "block_cycles": 64,
+    "dma_busy": 1344,
+    "mxu_busy": 684,
+    "overlap": 660,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T30ran": {
+    "wall": 1633,
+    "steady": 101,
+    "block_cycles": 64,
+    "stall": 172,
+    "dma_busy": 1522,
+    "mxu_busy": 773,
+    "overlap": 749,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T31": {
+    "wall": 1007,
+    "steady": 61,
+    "block_cycles": 64,
+    "dma_busy": 896,
+    "mxu_busy": 474,
+    "overlap": 450,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T32": {
+    "wall": 1267,
+    "steady": 77,
+    "block_cycles": 128,
+    "dma_busy": 1152,
+    "mxu_busy": 598,
+    "overlap": 570,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 49
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b4w128l2",
+  "banks": 4,
+  "width": 128,
+  "lat": 2,
+  "log": "/tmp/memspm-b4w128l2-0gc634x3.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1455,
+    "steady": 89,
+    "block_cycles": 64,
+    "dma_busy": 1344,
+    "mxu_busy": 684,
+    "overlap": 660,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T30ran": {
+    "wall": 1633,
+    "steady": 101,
+    "block_cycles": 64,
+    "stall": 172,
+    "dma_busy": 1522,
+    "mxu_busy": 773,
+    "overlap": 749,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T31": {
+    "wall": 1007,
+    "steady": 61,
+    "block_cycles": 64,
+    "dma_busy": 896,
+    "mxu_busy": 474,
+    "overlap": 450,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T32": {
+    "wall": 1267,
+    "steady": 77,
+    "block_cycles": 128,
+    "dma_busy": 1152,
+    "mxu_busy": 598,
+    "overlap": 570,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 49
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b8w128l2",
+  "banks": 8,
+  "width": 128,
+  "lat": 2,
+  "log": "/tmp/memspm-b8w128l2-nx7c939x.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1455,
+    "steady": 89,
+    "block_cycles": 64,
+    "dma_busy": 1344,
+    "mxu_busy": 684,
+    "overlap": 660,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T30ran": {
+    "wall": 1633,
+    "steady": 101,
+    "block_cycles": 64,
+    "stall": 172,
+    "dma_busy": 1522,
+    "mxu_busy": 773,
+    "overlap": 749,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T31": {
+    "wall": 1007,
+    "steady": 61,
+    "block_cycles": 64,
+    "dma_busy": 896,
+    "mxu_busy": 474,
+    "overlap": 450,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 50
+   },
+   "T32": {
+    "wall": 1267,
+    "steady": 77,
+    "block_cycles": 128,
+    "dma_busy": 1152,
+    "mxu_busy": 598,
+    "overlap": 570,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 49
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b1w64l2",
+  "banks": 1,
+  "width": 64,
+  "lat": 2,
+  "log": "/tmp/memspm-b1w64l2-oksn08r9.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1839,
+    "steady": 113,
+    "block_cycles": 64,
+    "dma_busy": 1728,
+    "mxu_busy": 864,
+    "overlap": 840,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T30ran": {
+    "wall": 2110,
+    "steady": 131,
+    "block_cycles": 64,
+    "stall": 201,
+    "dma_busy": 1999,
+    "mxu_busy": 978,
+    "overlap": 954,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 48
+   },
+   "T31": {
+    "wall": 1263,
+    "steady": 77,
+    "block_cycles": 64,
+    "dma_busy": 1152,
+    "mxu_busy": 594,
+    "overlap": 570,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T32": {
+    "wall": 1523,
+    "steady": 93,
+    "block_cycles": 128,
+    "dma_busy": 1408,
+    "mxu_busy": 718,
+    "overlap": 690,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 49
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b2w64l2",
+  "banks": 2,
+  "width": 64,
+  "lat": 2,
+  "log": "/tmp/memspm-b2w64l2-ys4b6o01.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1839,
+    "steady": 113,
+    "block_cycles": 64,
+    "dma_busy": 1728,
+    "mxu_busy": 864,
+    "overlap": 840,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T30ran": {
+    "wall": 2110,
+    "steady": 131,
+    "block_cycles": 64,
+    "stall": 201,
+    "dma_busy": 1999,
+    "mxu_busy": 978,
+    "overlap": 954,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 48
+   },
+   "T31": {
+    "wall": 1263,
+    "steady": 77,
+    "block_cycles": 64,
+    "dma_busy": 1152,
+    "mxu_busy": 594,
+    "overlap": 570,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T32": {
+    "wall": 1523,
+    "steady": 93,
+    "block_cycles": 128,
+    "dma_busy": 1408,
+    "mxu_busy": 718,
+    "overlap": 690,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 49
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b4w64l2",
+  "banks": 4,
+  "width": 64,
+  "lat": 2,
+  "log": "/tmp/memspm-b4w64l2-iy2eux53.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1839,
+    "steady": 113,
+    "block_cycles": 64,
+    "dma_busy": 1728,
+    "mxu_busy": 864,
+    "overlap": 840,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T30ran": {
+    "wall": 2110,
+    "steady": 131,
+    "block_cycles": 64,
+    "stall": 201,
+    "dma_busy": 1999,
+    "mxu_busy": 978,
+    "overlap": 954,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 48
+   },
+   "T31": {
+    "wall": 1263,
+    "steady": 77,
+    "block_cycles": 64,
+    "dma_busy": 1152,
+    "mxu_busy": 594,
+    "overlap": 570,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T32": {
+    "wall": 1523,
+    "steady": 93,
+    "block_cycles": 128,
+    "dma_busy": 1408,
+    "mxu_busy": 718,
+    "overlap": 690,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 49
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ },
+ {
+  "cell": "b8w64l2",
+  "banks": 8,
+  "width": 64,
+  "lat": 2,
+  "log": "/tmp/memspm-b8w64l2-fhl4cb5a.log",
+  "rc": 0,
+  "checks": 67,
+  "errors": 0,
+  "tests": {
+   "T30cle": {
+    "wall": 1839,
+    "steady": 113,
+    "block_cycles": 64,
+    "dma_busy": 1728,
+    "mxu_busy": 864,
+    "overlap": 840,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T30ran": {
+    "wall": 2110,
+    "steady": 131,
+    "block_cycles": 64,
+    "stall": 201,
+    "dma_busy": 1999,
+    "mxu_busy": 978,
+    "overlap": 954,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 48
+   },
+   "T31": {
+    "wall": 1263,
+    "steady": 77,
+    "block_cycles": 64,
+    "dma_busy": 1152,
+    "mxu_busy": 594,
+    "overlap": 570,
+    "feed_stall": 0,
+    "FEDP": 64,
+    "overlap_pct": 49
+   },
+   "T32": {
+    "wall": 1523,
+    "steady": 93,
+    "block_cycles": 128,
+    "dma_busy": 1408,
+    "mxu_busy": 718,
+    "overlap": 690,
+    "feed_stall": 0,
+    "FEDP": 128,
+    "overlap_pct": 49
+   }
+  },
+  "spm": {
+   "rd": 1098,
+   "wr": 448,
+   "events": 1546,
+   "send_stalls": 0
+  }
+ }
+]

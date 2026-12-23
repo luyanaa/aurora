@@ -326,8 +326,13 @@ module sxrv_holsu #(
   // wrong. It is classified as unsupported here and faults precisely on the instruction word,
   // the same path an unclassified form takes, rather than moving eight bytes per four-byte
   // element. The gate comes off when the element width reaches the address arithmetic.
+  //
+  // The width asked about is the *implemented* one, not the architectural one: the narrow
+  // widths are not accepted by the resolver, so they never reach the unit through the machine,
+  // and an unset vtype field reads as zero - which is SEW 8 architecturally and 64 by the
+  // machine's own set of widths.
   logic       sew_ok;
-  assign sew_ok        = (sxrv_pkg::sxrv_vtype_sew(disp_req_i.vtype) == sxrv_pkg::ELEN_MAX);
+  assign sew_ok        = (sxrv_pkg::sxrv_vtype_sew_impl(disp_req_i.vtype) == sxrv_pkg::ELEN_MAX);
   assign disp_ok       = instr_indexed && sew_ok &&
                          ((instr_opc == sxrv_pkg::OPC_LOAD_FP) ||
                           (instr_opc == sxrv_pkg::OPC_STORE_FP) ||

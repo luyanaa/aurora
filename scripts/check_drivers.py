@@ -13,10 +13,18 @@ The rule this enforces is the one the review asked for: **one sequential owner p
 register**. Concretely, for each module:
 
   * a signal assigned with `<=` in two or more `always_ff` blocks is an error;
-  * a signal assigned with `<=` in one block and `=` in an `always_comb` block is an error
-    (a flop and a latch cannot be the same bit);
+  * a signal assigned with `<=` in one `always_ff` block and `=` in an `always_comb` block is
+       an error (a flop and a latch cannot be the same bit);
   * a signal assigned with `=` in two or more `always_comb` blocks is an error;
   * a signal assigned procedurally and also by a continuous `assign` is an error.
+
+The `<=` of a *comparison* is not an assignment, and the text matcher cannot tell the two
+apart inside an expression: `p_k_steps8 <= 8'd8` is a comparison and reads as a
+non-blocking assignment to the same matcher that reads `q <= d` as one. The block kind
+separates them, because a `<=` inside an `always_comb` is a comparison by construction -
+a non-blocking assignment in a combinational block is the style error, not the driver
+conflict - while a `<=` inside an `always_ff` is a flop. The rules that speak of a flop
+therefore read only the `always_ff` assignments.
 
 Local variables declared inside a block are attributed to that block only, so two blocks
 may each have their own `logic w;` loop temporary. Everything is matched by text, which is
@@ -89,9 +97,20 @@ def blocks_of(text: str) -> list[tuple[str, int, int]]:
                     depth -= 1
             if seen_begin and depth == 0:
                 break
-            if not seen_begin and i > start and ";" in code:
-                break  # single-statement always block
+            if not seen_begin and ";" in code:
+                # A single-statement block: the statement ends here. The header line itself
+                # carries it (`always_comb q = y;`), and a header without a `;` is followed
+                # by the statement on the next line. Stopping at the *first* `;` matters:
+                # the old scan looked for a `;` only on a later line, so two consecutive
+                # single-statement blocks were read as one and a real double driver in the
+                # second of them was not reported.
+                break
             i += 1
+        else:
+            # The file ended inside the block: the last always block is a single statement
+            # whose `;` is on its own line. Stop at the last line rather than reading past
+            # the end of the file.
+            i = len(lines) - 1
         out.append((kind, start, i))
         i += 1
     return out
@@ -152,7 +171,11 @@ def check_file(path: pathlib.Path) -> list[str]:
             for fm in FOR_DECL.finditer(code):
                 locals_here.add(fm.group(1))
             for name in NBA.findall(code):
-                if name not in KEYWORDS:
+                if name in KEYWORDS:
+                    continue
+                # A `<=` in a clocked block is a flop; a `<=` in a combinational block is
+                # a comparison, and only the former is a driver for the rules below.
+                if kind == "always_ff":
                     nba_here.add(name)
             if kind != "always_ff":
                 for name in BLK.findall(code):

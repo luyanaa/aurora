@@ -1,0 +1,18 @@
+module,variant,mode,sew,cells_per_granule,logic_levels,cells_per_lane
+sxrv_int_adder,A0 per-element,0,8,1163,18,37216
+sxrv_int_adder,A0 per-element,0,16,1203,23,38496
+sxrv_int_adder,A0 per-element,0,32,1233,28,39456
+sxrv_int_adder,A0 per-element,0,64,1253,34,40096
+sxrv_int_adder,A1 guard72,1,8,1246,28,39872
+sxrv_int_adder,A1 guard72,1,16,1247,30,39904
+sxrv_int_adder,A1 guard72,1,32,1250,32,40000
+sxrv_int_adder,A1 guard72,1,64,1253,34,40096
+sxrv_int_adder,A2 wide80,2,8,1163,18,37216
+sxrv_int_adder,A2 wide80,2,16,1203,23,38496
+sxrv_int_adder,A2 wide80,2,32,1233,28,39456
+sxrv_int_adder,A2 wide80,2,64,1253,34,40096
+sxrv_int_alu,the ALU leaf,,8,4752,23,152064
+sxrv_int_alu,the ALU leaf,,16,6688,33,214016
+sxrv_int_alu,the ALU leaf,,32,10142,42,324544
+sxrv_int_alu,the ALU leaf,,64,16658,52,533056
+sxrv_int_alu,the width-generic leaf,,all,27805,53,889760
