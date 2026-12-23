@@ -203,11 +203,13 @@ dependent rather than always zero.
 
 ## 20.9 The boundaries
 
-- **SEW 8 and SEW 16 are still `vill` in the machine.** The datapath is partitioned at
-  all four widths and the lane bench proves it, but the resolver accepts SEW 32 and 64
-  only. Enabling the narrow widths needs the resolver, the mask unit's predicate
-  granularity, the LSU's width decode and the groupscore's granularity to agree; that is
-  a separate piece of work and it is not this milestone's.
+- **SEW 8 is still `vill`; SEW 16 is legal, and the group runs at it.** The resolver now
+  accepts SEW 64, 32 and 16, so a narrow vtype is no longer refused outright, and the
+  datapath is partitioned at all four widths - the lane bench proves it - so an add or a
+  subtract issued at SEW 16 computes at SEW 16 rather than faulting. What is *not* finished
+  at that width is the machinery around the datapath: the mask unit reads the element
+  width with a single bit, so it knows SEW 64 and SEW 32 and not SEW 16, and the LSU still
+  decodes only 32- and 64-bit transfers.
 - **The mask operand is still not wired into the policy.** `mask_en_i` is tied to zero
   and the mask input to all ones. The masked path is present and unexercised.
 - **The compare-to-mask and carry groups are not implemented.** The adder's flags are

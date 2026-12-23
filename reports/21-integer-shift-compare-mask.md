@@ -204,10 +204,10 @@ machine therefore *computes* the tail rather than merging it, and `sxrv_reads_vd
 false for a mask destination - reading it would be a false dependency on a producer whose
 value the instruction cannot use.
 
-**The narrow widths are refused.** The VFU's mask buffer is sized for the widest width the
-machine accepts, SEW 32, and a narrower width would need a wider buffer. The VFU's
-`op_supported` gate says so, and a would-be overflow becomes a precise fault rather than a
-corrupted mask.
+**The narrow widths are refused.** The VFU's mask buffer is sized for the narrowest width
+the mask path accepts, SEW 32, where a lane holds eight mask bytes, and a narrower width
+would need a wider buffer. The VFU's `op_supported` gate says so, and a would-be overflow
+becomes a precise fault rather than a corrupted mask.
 
 ## 21.6 The shifter's depth, and the sticky bit
 
@@ -288,22 +288,35 @@ Two notes on reading these numbers against report 20:
 | `verif/formal/fv_int_alu.sv` | the ALU equals an independent per-element reference - the vector result *and* the per-element predicate - for every function, both signednesses and all four widths |
 | `verif/formal/fv_int_adder.sv` | the three adder structures agree **and** all three equal a reference written from the specification - the result and all six flags |
 | `verif/tb_sxrv_lane.sv` (L23) | the shift group at SEW 8, 16, 32 and 64, every element of every granule |
-| `verif/tb_sxrv_core.sv` (T41) | the six comparisons, end to end: the packed mask's sixteen bytes against the predicates the bench computed |
-| `verif/tb_sxrv_core.sv` (T42) | the shift group end to end, in all three forms, 128 elements against the reference |
-| `verif/tb_sxrv_core.sv` (T43) | the compare group's `.vx` and `.vi` forms, all six members against a scalar and the four that have an immediate against two immediates |
+| `verif/tb_sxrv_core.sv` (T42) | the six comparisons, end to end: the packed mask's sixteen bytes against the predicates the bench computed |
+| `verif/tb_sxrv_core.sv` (T43) | the shift group end to end, in all three forms, 128 elements against the reference |
+| `verif/tb_sxrv_core.sv` (T44) | the compare group's `.vx` and `.vi` forms, all six members against a scalar and the four that have an immediate against two immediates |
 | `verif/tb_sxrv_sequencer.sv` | the decode table, whose encodings come from the assembler: 43 words now, 8 of them the compare group's new forms |
 | `scripts/check_toolchain_encodings.sh` | every word clang emits for `verif/toolchain/rvv_encodings.S` appears in the decode table |
 
 The machine-level tests are the ones that matter for this milestone, because both new
 questions - the amount and the mask's place - are machine-level questions.
 
-**T42** drives the three shift forms. The `.vv` form uses a per-element amount, the `.vx`
+The three of them are numbered T42, T43 and T44, not T41, T42 and T43. T41 is the
+FP16/BF16 block that arrived with the upstream merge, and two blocks of one bench with
+the same number are two blocks that cannot be told apart in a log - so the integer tests
+moved up rather than colliding with it.
+
+The instruction id in the bench is eight bits wide - it is the CV-X-IF transaction id -
+so the ids T44 uses, which are written as 330 and up, arrive as their low eight bits,
+74 and up. The id attributes a fault to the instruction that raised it; it does not name
+an operation, and no two of the integer tests' instructions are in flight at the same
+time, so the numbers the earlier tests already used are harmless to reuse. The numbers
+are written as expressions rather than as literals so that a reader can see the range a
+test occupies.
+
+**T43** drives the three shift forms. The `.vv` form uses a per-element amount, the `.vx`
 form a scalar, and the `.vi` form an immediate of 31: at SEW 64 the amount is masked to six
 bits, so an *unsigned* 31 is a shift by 31 and a *signed* 31 would be a shift by -1, which
 the mask turns into 63. The two answers are not the same, so the test says which one the
 machine gives.
 
-**T43** drives the compare group's other two forms. The vector has one element with the
+**T44** drives the compare group's other two forms. The vector has one element with the
 sign bit up, so the signed and the unsigned members disagree about it, and the immediate
 form is tried with 15 and with -1 - the field's 31 - because the signed and the unsigned
 readings of that field are different numbers.
@@ -333,10 +346,16 @@ is what makes "not implemented" an illegal instruction rather than a page fault.
 
 ## 21.9 The boundaries
 
-- **SEW 8 and SEW 16 are still `vill` in the machine.** The datapath is partitioned at all
-  four widths and the benches prove it, but the resolver accepts SEW 32 and 64 only. The
-  mask destination is *additionally* refused at the narrow widths, because the mask buffer
-  is sized for SEW 32.
+- **SEW 8 is still `vill`; SEW 16 is legal, and the datapath runs at it.** The resolver
+  now accepts SEW 64, 32 and 16 - SEW 16 is what the FP16 and BF16 formats need - so the
+  statement that the narrow widths are `vill` is no longer true of SEW 16, and the integer
+  datapath is partitioned at all four widths anyway: an integer operation issued at SEW 16
+  executes at SEW 16, four elements to a granule, rather than faulting. Two things do not
+  follow it there. The mask destination is refused at SEW 16, because the mask buffer
+  holds eight bytes per lane and a lane holds sixteen mask bytes at that width; the
+  refusal is precise - the instruction is illegal, not wrong. And the memory units still
+  decode 32- and 64-bit transfers, so a load issued at SEW 16 has no 16-bit transfer to
+  name.
 - **The mask operand is still not wired into the policy.** `mask_en_i` is tied to zero and
   the mask input to all ones, so the masked forms (`vm = 0`) are rejected by the decode
   rather than executed. A masked comparison would need the mask's granularity to agree
@@ -379,3 +398,39 @@ defines them, and they cost a decode: the datapath already broadcast a scalar or
 immediate for the arithmetic group, and the comparison reads that broadcast as its second
 operand. The two forms the architecture does *not* define - the immediates of `vmslt` and
 `vmsltu` - are left undecoded, and the machine says they are illegal instructions.
+
+## 21.11 The merge
+
+Two upstream commits were waiting on the remote when this milestone was finished: the cut
+of the matrix-stream pipeline bubbles on the producer and consumer paths, and the SFU/FPU's
+FP16 and BF16 packed formats with the external table-load descriptor. Both are in the
+merge that carries this milestone.
+
+The merge had one conflict, and it was in `verif/tb_sxrv_core.sv`: upstream's new T41 -
+the FP16 and BF16 block at the core level - against this milestone's T41, the compare
+group. Both sides were kept. The renumbering that made the merge possible was a commit
+of its own, before the merge was attempted: this milestone's blocks became T42, T43 and
+T44, and upstream's T41 kept its number. Two blocks of one bench with the same number are
+two blocks that cannot be told apart in a log, and the number a reader searches for is
+the number the log prints.
+
+What the merge changed for this milestone is worth stating, because most of it is *not*
+the milestone's:
+
+- **The leaves did not move.** `sxrv_int_alu.sv`, `sxrv_int_adder.sv`,
+  `sxrv_int_shift.sv`, `sxrv_int_pkg.sv` and `sxrv_elem_policy.sv` are byte-identical to
+  the milestone's own commit.
+- **Three of the machine's files did.** The lane, the package and the VFU are files this
+  milestone touches as well, and upstream touched all three: the lane grew an `altfmt_i`
+  input and a packing path for four elements to a granule, the package's resolver was
+  rewritten, and the VFU drives the new input to the lanes. The mask path survived the
+  merge intact - the lane's byte assembly, the VFU's buffer and its `op_supported` gate.
+- **The resolver now accepts SEW 16**, which is what the FP16 and BF16 formats need, and
+  that makes the narrow-width statements of reports 19 and 20 stale: SEW 16 is no longer
+  `vill`. The datapath was already partitioned at that width, so the integer group runs at
+  SEW 16 rather than faulting there; what does not follow it are the mask destination,
+  which is refused, and the memory units' width decode, which still knows only 32 and 64
+  bits. The three reports were corrected rather than left to be wrong.
+
+The gate was re-run on the merged tree rather than on the milestone's own tree, because
+the merge touched three files the milestone's benches drive.

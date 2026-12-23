@@ -124,10 +124,11 @@ module sxrv_vfu #(
   // granule of the mask holds the last four elements of one lane and the first four of
   // the next - which is why the assembly is a placement and not a copy.
   // ---------------------------------------------------------------------------
-  // The bytes a lane holds: its element count over eight. The widest width the machine
-  // accepts today is SEW 32, where a lane holds 64 elements and therefore eight bytes.
-  // The narrower widths are not accepted yet, and the check on the support below says so
-  // rather than letting the buffer run past its end.
+  // The bytes a lane holds: its element count over eight. The narrowest width that
+  // reaches the mask path is SEW 32, where a lane holds 64 elements and therefore eight
+  // bytes; at SEW 64 a lane holds 32 elements and four bytes, which fits as well. The
+  // narrower widths are not accepted for a mask destination, and the check on the
+  // support below says so rather than letting the buffer run past its end.
   localparam int unsigned MBPL_MAX = 8;
   localparam int unsigned MNBYTES   = N_LANES * MBPL_MAX;
   localparam int unsigned MGRANS    = MNBYTES / 8;
@@ -292,7 +293,7 @@ module sxrv_vfu #(
   assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
                         sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr) &&
                         // A mask destination is written through a buffer that holds the
-                        // bytes of the widest width the machine accepts today, SEW 32. A
+                        // bytes of the narrowest width the mask path accepts, SEW 32. A
                         // narrower width would need a wider buffer, and saying so here
                         // turns a would-be overflow into a precise fault.
                         (!sxrv_pkg::sxrv_is_mask_dest(disp_req_i.instr) || (epg_shift <= 2'd1));

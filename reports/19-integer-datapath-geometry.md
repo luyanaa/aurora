@@ -66,8 +66,9 @@ different answers:
 - *What does the architecture say?* The vtype field encodes SEW 8, 16, 32 or 64, and the
   architectural answer is always one of them. `sxrv_vtype_sew()` answers that, and it is
   total: it answers for every field value, including the ones the machine refuses.
-- *What does this machine implement?* This machine implements SEW 32 and SEW 64; a narrow
-  vtype is `vill` and never reaches a datapath. `sxrv_vtype_sew_impl()` answers that.
+- *What does this machine implement?* This machine implements SEW 32, SEW 64 and - since the
+  FP16/BF16 work - SEW 16; SEW 8 is `vill` and never reaches a datapath.
+  `sxrv_vtype_sew_impl()` answers that.
 
 The two differ exactly where it hurts: a vtype field of zero is SEW 8 by the
 architectural definition and SEW 64 by this machine's. A unit that asks the
@@ -411,13 +412,16 @@ previous owner left there.
   missing one: it is a place where a leaf looks as if it exists. `sxrv_int_pkg.sv`,
   `sxrv_int_alu.sv`, `sxrv_int_adder.sv`, `sxrv_int_shift.sv` and
   `sxrv_elem_policy.sv` do exist.
-- **SEW 8 and SEW 16 are still `vill`.** The geometry knows the widths - the shift, the
-  count, the element width and the flags all have the right shape for them - but the
-  resolver accepts SEW 32 and 64 only, and three units outside the datapath have to
-  agree before a narrow width can be enabled: the mask unit (its predicate granularity),
-  the LSU (the width decode of the load and store forms) and the groupscore (its
-  granularity). Enabling SEW 8 is a change in the resolver plus those three, and this
-  round has only done the fourth.
+- **SEW 8 is still `vill`; SEW 16 was legalised after this round, and the geometry
+  carries it.** The geometry knows the widths - the shift, the count, the element width and
+  the flags all have the right shape for them - and when the resolver was widened to
+  accept SEW 16 (for the FP16 and BF16 formats) the datapath was already partitioned at
+  that width, so an operation issued at SEW 16 runs at SEW 16. What the widening did *not*
+  do is finish the units outside the datapath: the mask unit reads the element width with
+  a single bit, so it knows SEW 64 and SEW 32 and not SEW 16; the LSU decodes only 32- and
+  64-bit transfers; and the mask destination group refuses SEW 16 outright, because the
+  mask buffer holds eight bytes per lane and a lane holds sixteen mask bytes at that
+  width. Enabling SEW 8 is still a change in the resolver plus those three.
 - **The adder and the shifter are not in the lane.** The lane still computes its integer
   results with `sxrv_int_alu`. The adder arrives with the compare and carry group
   (vadc/vsbc and the mask forms), because those are the operations that need its flags;
