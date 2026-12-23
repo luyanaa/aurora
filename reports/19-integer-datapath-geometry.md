@@ -455,3 +455,19 @@ The milestones that follow this one, in the order they were set out:
 
 Each of them moves a leaf into the lane and turns the lane's own bench from a check of
 one width into a check of four.
+
+## 19.12 An update, after milestone I1
+
+Two things in the table above moved, and the boundaries in §19.10 that named them are
+now out of date:
+
+- **I1 has landed.** The adder is in the lane - inside the ALU leaf, as a composition
+  rather than as a second instantiation in the lane - and so are the add, the subtract,
+  the bitwise group and min/max. The statement in §19.10 that "the adder and the shifter
+  are not in the lane" was true when it was written and is not true now.
+- **min/max moved from I2 to I1.** They need nothing but the adder's comparison, and the
+  adder is present from I1 onwards, so leaving them for I2 would have meant the
+  comparison flags were computed and thrown away for a milestone.
+
+The current milestone table, the measurements and the current boundaries are in
+[`20-integer-add-sub.md`](20-integer-add-sub.md).

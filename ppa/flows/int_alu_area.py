@@ -156,7 +156,8 @@ def main(argv: list[str] | None = None) -> int:
 
     adder_srcs = [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_adder.sv",
                   "verif/formal/int_fixed_width.sv"]
-    alu_srcs = [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_alu.sv",
+    alu_srcs = [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_adder.sv",
+                "rtl/sxrv/sxrv_int_alu.sv",
                 "verif/formal/int_fixed_width.sv"]
 
     rows = []
@@ -186,16 +187,20 @@ def main(argv: list[str] | None = None) -> int:
               f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
 
     # The width-generic form, which is what the lane instantiates: all four widths and
-    # the selection between them.
-    st = measure("int_alu_generic", "sxrv_int_alu",
-                 [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_alu.sv"])
-    rows.append({"module": "sxrv_int_alu", "variant": "the width-generic leaf", "mode": "",
-                 "sew": "all", "cells": st["total"], "depth": st["depth"],
-                 "per_lane": st["total"] * ELEMS_PER_LANE,
-                 "breakdown": st["cells"]})
-    print(f"  sxrv_int_alu     {'the generic leaf':<16} all: {st['total']:6d} cells "
-          f"per granule, {st['depth']:3d} levels, "
-          f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
+    # the selection between them. The ALU composes the adder, so this row is also where
+    # the adder's structure is chosen - the three rows below are the same leaf with the
+    # three candidate structures inside it, which is the comparison the lane actually
+    # faces.
+    for mode, label in ((0, "A0 per-element"), (1, "A1 guard72"), (2, "A2 wide80")):
+        st = measure(f"int_alu_generic_m{mode}", "sxrv_int_alu", alu_srcs,
+                     ["ADDER_MODE", str(mode)])
+        rows.append({"module": "sxrv_int_alu", "variant": f"the generic leaf, {label}",
+                     "mode": mode, "sew": "all", "cells": st["total"], "depth": st["depth"],
+                     "per_lane": st["total"] * ELEMS_PER_LANE,
+                     "breakdown": st["cells"]})
+        print(f"  sxrv_int_alu     {('the generic leaf, ' + label):<16} all: "
+              f"{st['total']:6d} cells per granule, {st['depth']:3d} levels, "
+              f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
 
     RESULTS.mkdir(parents=True, exist_ok=True)
     csv_path = RESULTS / "int_alu_area.csv"

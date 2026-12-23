@@ -933,6 +933,223 @@ module tb_sxrv_lane;
       vta   = 1'b0;
     end
 
+    // ------------------------- L23 the integer group at every element width
+    //
+    // The element geometry is a runtime input, so the same integer datapath has to be
+    // element-partitioned at every SEW. Each width below drives epg_shift directly and checks
+    // every element of every granule, not one element per granule. The operands for the
+    // arithmetic and bitwise checks put element k = all-ones - k in vs2 and 1 in vs1 so the
+    // add of element 0 wraps to zero and must not carry into element 1. At SEW 64 there is one
+    // element per granule, so that add is a plain 64-bit add with no boundary to cross; the
+    // carry/borrow checks only have a boundary to cross at SEW 32, 16 and 8.
+    begin
+      int unsigned  W, E, n, bad;
+      logic [63:0]  wmask, signbit, half, ga, gb, got_w, act, mexp;
+      logic [31:0]  comp0;
+      logic [5:0]   f6;
+      string        nm;
+      for (int unsigned sh = 0; sh < 4; sh++) begin
+        W = 64 >> sh;
+        E = 1 << sh;
+        n = ELEMS * E;
+        epg_shift = sh[1:0];
+        wmask   = 64'hFFFF_FFFF_FFFF_FFFF >> (64 - W);
+        signbit = 64'd1 << (W - 1);
+        half    = wmask >> 1;
+
+        // vs2 = mask - k, vs1 = 1 in every element.
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          ga = '0;
+          gb = '0;
+          for (int unsigned k = 0; k < E; k++) begin
+            ga = ga | (64'd1 << (k * W));
+            gb = gb | ((wmask - 64'(k)) << (k * W));
+          end
+          fill(R_A, e, ga);
+          fill(R_B, e, gb);
+        end
+
+        // ---- vadd.vv: element 0 wraps inside the element ----
+        comp0 = perf_compute;
+        run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, n);
+        $display("  L23 SEW %0d (%0d-element VADD): %0d cycles, %0d.%02d per element (%0d granules)",
+                 W, n, last_cycles, last_cycles / n,
+                 ((last_cycles * 100) / n) % 100, ELEMS);
+        check($sformatf("L23 SEW %0d: VADD computed every element", W),
+              (perf_compute - comp0) == 32'(n));
+        bad = 0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          drain_read(R_C, e, got_w);
+          for (int unsigned k = 0; k < E; k++) begin
+            act = (got_w >> (k * W)) & wmask;
+            mexp = (wmask - 64'(k) + 64'd1) & wmask;
+            if (act !== mexp) begin
+              bad++;
+              $display("  L23 SEW %0d VADD elem %0d (granule %0d slot %0d): got %h expected %h",
+                       W, e * E + k, e, k, act, mexp);
+            end
+          end
+        end
+        check($sformatf("L23 SEW %0d: VADD wraps inside each element", W), bad == 0);
+
+        // ---- vsub.vv: element k = mask - k - 1 ----
+        run(enc(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, n);
+        bad = 0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          drain_read(R_C, e, got_w);
+          for (int unsigned k = 0; k < E; k++) begin
+            act = (got_w >> (k * W)) & wmask;
+            mexp = (wmask - 64'(k) - 64'd1) & wmask;
+            if (act !== mexp) begin
+              bad++;
+              $display("  L23 SEW %0d VSUB elem %0d (granule %0d slot %0d): got %h expected %h",
+                       W, e * E + k, e, k, act, mexp);
+            end
+          end
+        end
+        check($sformatf("L23 SEW %0d: VSUB keeps its element boundary", W), bad == 0);
+
+        // ---- vrsub.vx: the scalar minus vs2, truncated to the element width ----
+        scalar = 64'd5;
+        run(enc(sxrv_pkg::F6_VRSUB, sxrv_pkg::F3_OPIVX, R_C, 5'd10, R_B), R_A, R_B, R_C, n);
+        bad = 0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          drain_read(R_C, e, got_w);
+          for (int unsigned k = 0; k < E; k++) begin
+            act = (got_w >> (k * W)) & wmask;
+            mexp = (64'd5 - (wmask - 64'(k))) & wmask;
+            if (act !== mexp) begin
+              bad++;
+              $display("  L23 SEW %0d VRSUB.VX elem %0d (granule %0d slot %0d): got %h expected %h",
+                       W, e * E + k, e, k, act, mexp);
+            end
+          end
+        end
+        check($sformatf("L23 SEW %0d: VRSUB.VX is scalar minus vector in every element", W),
+              bad == 0);
+
+        // ---- vadd.vi with immediate -1 (5'b11111, sign-extended to SEW) ----
+        run(enc(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVI, R_C, 5'd31, R_B), R_A, R_B, R_C, n);
+        bad = 0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          drain_read(R_C, e, got_w);
+          for (int unsigned k = 0; k < E; k++) begin
+            act = (got_w >> (k * W)) & wmask;
+            mexp = (wmask - 64'(k) - 64'd1) & wmask;
+            if (act !== mexp) begin
+              bad++;
+              $display("  L23 SEW %0d VADD.VI elem %0d (granule %0d slot %0d): got %h expected %h",
+                       W, e * E + k, e, k, act, mexp);
+            end
+          end
+        end
+        check($sformatf("L23 SEW %0d: VADD.VI with -1 subtracts in every element", W),
+              bad == 0);
+
+        // ---- bitwise group: the result is computed against this width's mask ----
+        comp0 = perf_compute;
+        run(enc(sxrv_pkg::F6_VAND, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, n);
+        check($sformatf("L23 SEW %0d: VAND computed every element", W),
+              (perf_compute - comp0) == 32'(n));
+        bad = 0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          drain_read(R_C, e, got_w);
+          for (int unsigned k = 0; k < E; k++) begin
+            act = (got_w >> (k * W)) & wmask;
+            mexp = ((wmask - 64'(k)) & 64'd1) & wmask;
+            if (act !== mexp) begin
+              bad++;
+              $display("  L23 SEW %0d VAND elem %0d (granule %0d slot %0d): got %h expected %h",
+                       W, e * E + k, e, k, act, mexp);
+            end
+          end
+        end
+        check($sformatf("L23 SEW %0d: VAND uses the element width's mask", W), bad == 0);
+
+        run(enc(sxrv_pkg::F6_VOR, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, n);
+        bad = 0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          drain_read(R_C, e, got_w);
+          for (int unsigned k = 0; k < E; k++) begin
+            act = (got_w >> (k * W)) & wmask;
+            mexp = ((wmask - 64'(k)) | 64'd1) & wmask;
+            if (act !== mexp) begin
+              bad++;
+              $display("  L23 SEW %0d VOR elem %0d (granule %0d slot %0d): got %h expected %h",
+                       W, e * E + k, e, k, act, mexp);
+            end
+          end
+        end
+        check($sformatf("L23 SEW %0d: VOR uses the element width's mask", W), bad == 0);
+
+        run(enc(sxrv_pkg::F6_VXOR, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, n);
+        bad = 0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          drain_read(R_C, e, got_w);
+          for (int unsigned k = 0; k < E; k++) begin
+            act = (got_w >> (k * W)) & wmask;
+            mexp = ((wmask - 64'(k)) ^ 64'd1) & wmask;
+            if (act !== mexp) begin
+              bad++;
+              $display("  L23 SEW %0d VXOR elem %0d (granule %0d slot %0d): got %h expected %h",
+                       W, e * E + k, e, k, act, mexp);
+            end
+          end
+        end
+        check($sformatf("L23 SEW %0d: VXOR uses the element width's mask", W), bad == 0);
+
+        // ---- signed and unsigned min/max ----
+        // Every element's operands straddle the sign bit: vs2 and vs1 alternate signbit and
+        // mask>>1, so each pair is the same two values at every slot. min/max are commutative,
+        // so the expected result is the same in every element of the granule.
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          ga = '0;
+          gb = '0;
+          for (int unsigned k = 0; k < E; k++) begin
+            if ((k % 2) == 0) begin
+              ga = ga | (half    << (k * W));
+              gb = gb | (signbit << (k * W));
+            end else begin
+              ga = ga | (signbit << (k * W));
+              gb = gb | (half    << (k * W));
+            end
+          end
+          fill(R_A, e, ga);
+          fill(R_B, e, gb);
+        end
+
+        for (int unsigned op = 0; op < 4; op++) begin
+          case (op)
+            0: begin f6 = sxrv_pkg::F6_VMIN;  mexp = signbit; nm = "VMIN (signed)"; end
+            1: begin f6 = sxrv_pkg::F6_VMINU; mexp = half;    nm = "VMINU (unsigned)"; end
+            2: begin f6 = sxrv_pkg::F6_VMAX;  mexp = half;    nm = "VMAX (signed)"; end
+            default: begin f6 = sxrv_pkg::F6_VMAXU; mexp = signbit; nm = "VMAXU (unsigned)"; end
+          endcase
+          if (op == 0) comp0 = perf_compute;
+          run(enc(f6, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, n);
+          if (op == 0)
+            check($sformatf("L23 SEW %0d: VMIN computed every element", W),
+                  (perf_compute - comp0) == 32'(n));
+          bad = 0;
+          for (int unsigned e = 0; e < ELEMS; e++) begin
+            drain_read(R_C, e, got_w);
+            for (int unsigned k = 0; k < E; k++) begin
+              act = (got_w >> (k * W)) & wmask;
+              if (act !== mexp) begin
+                bad++;
+                $display("  L23 SEW %0d %0s elem %0d (granule %0d slot %0d): got %h expected %h",
+                         W, nm, e * E + k, e, k, act, mexp);
+              end
+            end
+          end
+          check($sformatf("L23 SEW %0d: %0s honours the element width and signedness", W, nm),
+                bad == 0);
+        end
+
+        epg_shift = 2'd0;
+      end
+    end
+
     // ---------------------------------------------------------------- L13 flush
     @(negedge clk);
     start   = 1'b1;
