@@ -59,7 +59,7 @@ module sxrv_sfu_lane #(
     // Shared lane FP macro ports (used by path A; tied idle by path B)
     output logic                         fp_valid_o,
     output logic [1:0]                   fp_op_o,
-    output logic [1:0]                   fp_fmt_o,
+    output logic [2:0]                   fp_fmt_o,
     output logic [63:0]                  fp_a_o,
     output logic [63:0]                  fp_b_o,
     output logic [63:0]                  fp_c_o,
@@ -130,7 +130,7 @@ module sxrv_sfu_lane_pwl #(
     // Shared lane FP macro ports (used by path A; tied idle by path B)
     output logic                         fp_valid_o,
     output logic [1:0]                   fp_op_o,
-    output logic [1:0]                   fp_fmt_o,
+    output logic [2:0]                   fp_fmt_o,
     output logic [63:0]                  fp_a_o,
     output logic [63:0]                  fp_b_o,
     output logic [63:0]                  fp_c_o,
@@ -426,7 +426,7 @@ module sxrv_sfu_lane_pwl #(
       // Path A control ports are unused in PWL mode.
       assign fp_valid_o = 1'b0;
       assign fp_op_o    = 2'b00;
-      assign fp_fmt_o   = 2'd2;
+      assign fp_fmt_o   = 3'd2;
       assign fp_a_o     = 64'd0;
       assign fp_b_o     = 64'd0;
       assign fp_c_o     = 64'd0;
@@ -469,7 +469,7 @@ module sxrv_sfu_lane_micro #(
     // Shared lane FP macro ports (used by path A; tied idle by path B)
     output logic                         fp_valid_o,
     output logic [1:0]                   fp_op_o,
-    output logic [1:0]                   fp_fmt_o,
+    output logic [2:0]                   fp_fmt_o,
     output logic [63:0]                  fp_a_o,
     output logic [63:0]                  fp_b_o,
     output logic [63:0]                  fp_c_o,
@@ -665,7 +665,7 @@ module sxrv_sfu_lane_micro #(
         fp_launch_fma = (state_q == M_EXEC) && any_calc && !flush_i;
         fp_launch_add = (state_q == M_ADD_LAUNCH) && !flush_i;
         fp_valid_o = (fp_launch_fma || fp_launch_add) && !flush_i;
-        fp_fmt_o   = 2'd2;
+        fp_fmt_o   = 3'd2;
         fp_op_o    = fp_launch_add ? 2'b00 : 2'b11;
         fp_a_o     = 64'd0;
         fp_b_o     = 64'd0;

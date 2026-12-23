@@ -13,7 +13,8 @@ module tb_sxrv_sfu_fpu;
   always #2 clk = ~clk;
 
   logic flush, valid, ready_i;
-  logic [1:0] op, fmt;
+  logic [1:0] op;
+  logic [2:0] fmt;
   logic [2:0] rm;
   logic [63:0] a, b, c, result;
   logic [4:0] status;
@@ -49,7 +50,7 @@ module tb_sxrv_sfu_fpu;
 
   // Push one operation while ready_i is low so result stays visible; return latency
   // from the acceptance edge to valid_o, the captured result/status.
-  task automatic push_hold(input logic [1:0] o, input logic [1:0] f, input logic [2:0] r,
+  task automatic push_hold(input logic [1:0] o, input logic [2:0] f, input logic [2:0] r,
                            input logic [63:0] va, vb, vc,
                            output logic [63:0] res, output logic [4:0] st,
                            output int unsigned lat);

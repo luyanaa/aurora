@@ -34,10 +34,11 @@ module sxrv_fp_macro #(
     input  logic        valid_i,
     output logic        ready_o,
     input  logic [1:0]  op_i,      // 00 add, 01 sub, 10 mul, 11 fused multiply-add
-    // 0 = binary64, 1 = one binary32 in the low half, 2 = two binary32, one per half. The third
-    // case is what a SEW-32 lane needs: a 64-bit granule carries two elements and the cell is
-    // asked for both at once, which is the whole point of a packed format.
-    input  logic [1:0]  fmt_i,
+    // 0 = binary64, 1 = one binary32 in the low half, 2 = two binary32 (one per half),
+    // 3 = four binary16 (FP16), 4 = four bfloat16 (BF16/FP16ALT), one per 16-bit lane.
+    // The packed formats are what a SEW-32 / SEW-16 lane needs: a 64-bit granule carries
+    // 2 or 4 elements and the cell is asked for all of them at once.
+    input  logic [2:0]  fmt_i,
     input  logic [2:0]  rm_i,      // RISC-V frm; only the cvfpu path can honour it
     input  logic [63:0] a_i,
     input  logic [63:0] b_i,
@@ -88,20 +89,20 @@ module sxrv_fp_macro #(
   // wrong is silent: a shifting shortcut turns every binary32 operand into a denormal double near
   // 1e-315 and every result into zero, and a test that only checks "the operation finished" passes
   // anyway. That is why the packed tests compare exact patterns.
-  function automatic real to_real(input logic [1:0] fmt, input logic [63:0] bits);
-    if (fmt == 2'd0) return $bitstoreal(bits);
+  function automatic real to_real(input logic [2:0] fmt, input logic [63:0] bits);
+    if (fmt == 3'd0) return $bitstoreal(bits);
     else             return sxrv_pkg::sxrv_f32_to_real(bits[31:0]);
   endfunction
 
-  function automatic logic [63:0] from_real(input logic [1:0] fmt, input real value);
-    if (fmt != 2'd0) return {32'h0, sxrv_pkg::sxrv_real_to_f32(value)};
+  function automatic logic [63:0] from_real(input logic [2:0] fmt, input real value);
+    if (fmt != 3'd0) return {32'h0, sxrv_pkg::sxrv_real_to_f32(value)};
     else             return $realtobits(value);
   endfunction
 
-  // One binary32 element, in the low half of the word. `fmt` says nothing here: the packer below
-  // decides, and this function always computes one element.
+  // One scalar element. `fmt` is 0 (binary64) or 1/2 (binary32) here; the packed
+  // half paths split the 64-bit word before calling this.
   function automatic logic [63:0] compute(input logic [1:0] op,
-                                          input logic [1:0] fmt,
+                                          input logic [2:0] fmt,
                                           input logic [63:0] a,
                                           input logic [63:0] b,
                                           input logic [63:0] c);
@@ -124,18 +125,55 @@ module sxrv_fp_macro #(
                                                  input logic [63:0] b,
                                                  input logic [63:0] c);
     logic [63:0] lo, hi;
-    lo = compute(op, 2'd1, a,                  b,                  c);
-    hi = compute(op, 2'd1, {32'h0, a[63:32]}, {32'h0, b[63:32]}, {32'h0, c[63:32]});
+    lo = compute(op, 3'd2, a,                  b,                  c);
+    hi = compute(op, 3'd2, {32'h0, a[63:32]}, {32'h0, b[63:32]}, {32'h0, c[63:32]});
     return {hi[31:0], lo[31:0]};
   endfunction
 
-  // What the cell actually evaluates: format 2 is two elements, everything else is one.
+  // Four packed 16-bit lanes (binary16 or bfloat16), calculated independently in
+  // the host double and narrowed with the package's RNE helpers.
+  function automatic logic [15:0] eval_half(input logic [1:0] op, input logic is_bf16,
+                                            input logic [15:0] a, input logic [15:0] b,
+                                            input logic [15:0] c);
+    real ra, rb, rc, ry;
+    begin
+      ra = is_bf16 ? sxrv_pkg::sxrv_bf16_to_real(a) : sxrv_pkg::sxrv_f16_to_real(a);
+      rb = is_bf16 ? sxrv_pkg::sxrv_bf16_to_real(b) : sxrv_pkg::sxrv_f16_to_real(b);
+      rc = is_bf16 ? sxrv_pkg::sxrv_bf16_to_real(c) : sxrv_pkg::sxrv_f16_to_real(c);
+      unique case (op)
+        2'b00:   ry = ra + rb;
+        2'b01:   ry = ra - rb;
+        2'b10:   ry = ra * rb;
+        default: ry = (ra * rb) + rc;
+      endcase
+      return is_bf16 ? sxrv_pkg::sxrv_real_to_bf16(ry) : sxrv_pkg::sxrv_real_to_f16(ry);
+    end
+  endfunction
+
+  function automatic logic [63:0] compute_packed16(input logic [1:0] op, input logic is_bf16,
+                                                   input logic [63:0] a, input logic [63:0] b,
+                                                   input logic [63:0] c);
+    logic [63:0] r;
+    begin
+      r = 64'd0;
+      for (int unsigned k = 0; k < 4; k++)
+        r[k*16 +: 16] = eval_half(op, is_bf16, a[k*16 +: 16], b[k*16 +: 16], c[k*16 +: 16]);
+      return r;
+    end
+  endfunction
+
+  // What the cell actually evaluates: fmt2 = 2xFP32, fmt3 = 4xFP16, fmt4 = 4xBF16.
   function automatic logic [63:0] eval(input logic [1:0] op,
-                                       input logic [1:0] fmt,
+                                       input logic [2:0] fmt,
                                        input logic [63:0] a,
                                        input logic [63:0] b,
                                        input logic [63:0] c);
-    return (fmt == 2'd2) ? compute_packed(op, a, b, c) : compute(op, fmt, a, b, c);
+    unique case (fmt)
+      3'd2:    return compute_packed(op, a, b, c);
+      3'd3:    return compute_packed16(op, 1'b0, a, b, c);
+      3'd4:    return compute_packed16(op, 1'b1, a, b, c);
+      default: return compute(op, fmt, a, b, c);
+    endcase
   endfunction
 
   logic [LATENCY-1:0]       vld_q;

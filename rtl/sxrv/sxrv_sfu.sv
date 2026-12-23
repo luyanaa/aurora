@@ -2,14 +2,19 @@
 // SPDX-License-Identifier: SHL-2.0
 //
 // Special-function unit (FU_SFU): VIQ dispatch, legality/configuration checks,
-// per-lane element partition, completion aggregation, flags and kill.
+// per-lane element partition, completion aggregation, flags and kill, plus the
+// Path-B resident-table directory and its external descriptor fetch.
 //
-// One operation is in flight at a time (one lane engine per lane, all started
-// together).  The unit accepts only OP_VSFU under SEW=32/LMUL=1 with vm=1 and
-// a supported sub-operation; all other encodings complete with a precise
-// illegal-instruction fault (cause 2, tval = instruction word) without touching
-// the lanes.  A kill drops the in-flight operation and waits for the lanes to
-// clear (the backend-wide flush also clears each lane's state).
+// One operation is in flight at a time.  Arithmetic and tbl_sel accept only
+// OP_VSFU under SEW=32/LMUL=1 with vm=1 and a supported sub-operation; all other
+// encodings complete with a precise illegal-instruction fault (cause 2, tval =
+// instruction word) without touching the lanes.  The Path-B tbl_load operation
+// fetches one 64-bit descriptor word from memory over the backend's shared AXI
+// master (a single 64-byte beat at a 64-byte-aligned rs1 address), validates it
+// and binds a resident slot; descriptor/bus errors complete precisely (cause 2
+// for a malformed descriptor, cause 5 for a read error).  A kill drops the
+// in-flight operation and waits for the lanes to clear (the backend-wide flush
+// also clears each lane's state).
 
 `ifndef SXRV_SFU_SV
 `define SXRV_SFU_SV
@@ -40,7 +45,19 @@ module sxrv_sfu #(
     input  logic [N_LANES-1:0]      lane_busy_i,
     input  logic [N_LANES-1:0]      lane_done_i,
     input  logic [N_LANES-1:0][4:0] lane_flags_i,
-    output logic [31:0]             perf_done_o
+    output logic [31:0]             perf_done_o,
+    // External table-load descriptor fetch (single AXI read beat; the low 64
+    // bits of the 64-byte beat carry the descriptor word).  The backend muxes
+    // this onto its shared AXI4 read master while tbl_busy_o is high.
+    output logic                    tbl_busy_o,
+    output logic                    desc_arvalid_o,
+    input  logic                    desc_arready_i,
+    output logic [31:0]             desc_araddr_o,
+    input  logic                    desc_rvalid_i,
+    input  logic [63:0]             desc_rdata_i,
+    input  logic [1:0]              desc_rresp_i,
+    input  logic                    desc_rlast_i,
+    output logic                    desc_rready_o
 );
 
   import sxrv_sfu_pkg::*;
@@ -60,20 +77,31 @@ module sxrv_sfu #(
   logic             vta_q;
   logic [sxrv_pkg::PR_BITS-1:0] src_q, dst_q, acc_q;
 
-  // First-pass resident-table directory (Path B only).  Slots 0..15 hold one of
-  // the 12 built-in coefficient tables; tbl_load binds a slot to an embedded table
-  // id from rs1[3:0] (slot = rs1[7:4]); tbl_sel activates a loaded slot from
-  // rs1[3:0].  Arithmetic operations keep using their own built-in tables; external
-  // memory descriptor transfer through DMA is the next integration step.
-  logic [15:0][3:0] tbl_slot_q;
-  logic [15:0]      tbl_loaded_q;
-  logic [3:0]       tbl_sel_q;
+  // Resident-table directory (Path B only).  Slots 0..15 hold one of the 12
+  // built-in coefficient tables.  tbl_load fetches an external descriptor word
+  // from memory (rs1 is a 64-byte-aligned address) and binds its slot/table id;
+  // tbl_sel activates a loaded slot from rs1[3:0].  The descriptor address is
+  // retained per slot as metadata for the future coefficient-data transfer.
+  logic [15:0][3:0]  tbl_slot_q;
+  logic [15:0]       tbl_loaded_q;
+  logic [3:0]        tbl_sel_q;
+  logic [15:0][31:0] tbl_desc_addr_q;
+
+  // External descriptor fetch state: IDLE -> AR -> R -> IDLE.
+  localparam logic [1:0] TBL_IDLE = 2'd0;
+  localparam logic [1:0] TBL_AR   = 2'd1;
+  localparam logic [1:0] TBL_R    = 2'd2;
+  logic [1:0]        tbl_state_q;
+  logic [31:0]       desc_addr_q;
+  logic [3:0]        fault_cause_q;
 
   logic             accept;
   sfu_op_e          op_f;
   logic             legal_f;
   logic             sew_ok, lmul_ok, vm_ok, op_ok, mode_ok, tbl_desc_ok;
   logic             is_tbl_admin_f;
+  logic [3:0]       desc_slot_f, desc_tbl_f;
+  logic             desc_ok_f;
   logic [N_LANES-1:0] done_now_vec;
   logic             fault_now;
   logic             all_done_now;
@@ -81,7 +109,7 @@ module sxrv_sfu #(
 
   // Ready only when no operation and no lane is in flight; this also keeps a
   // faulting encoding from racing the previous operation's lane drain.
-  assign disp_ready_o = !flush_i && !busy_q && !(|lane_busy_i);
+  assign disp_ready_o = !flush_i && !busy_q && (tbl_state_q == TBL_IDLE) && !(|lane_busy_i);
   assign accept       = disp_valid_i && disp_ready_o;
 
   assign op_f      = sfu_op_from_instr(disp_req_i.instr);
@@ -94,11 +122,19 @@ module sxrv_sfu #(
   always_comb begin
     tbl_desc_ok = 1'b1;
     if (op_f == SFU_TBL_LOAD) begin
-      // built-in table ids 0..11 are loadable; descriptor slot in rs1[7:4].
-      tbl_desc_ok = (disp_req_i.rs1[3:0] <= 4'd11);
+      // rs1 is the 64-byte-aligned memory address of the external descriptor word.
+      tbl_desc_ok = (disp_req_i.rs1[5:0] == 6'd0);
     end else if (op_f == SFU_TBL_SEL) begin
       tbl_desc_ok = tbl_loaded_q[disp_req_i.rs1[3:0]];
     end
+  end
+  always_comb begin
+    desc_slot_f = desc_rdata_i[23:20];
+    desc_tbl_f  = desc_rdata_i[19:16];
+    desc_ok_f   = (desc_rdata_i[63:32] == SFU_TBL_DESC_MAGIC) &&
+                  (desc_rdata_i[31:24] == SFU_TBL_DESC_VERSION) &&
+                  (desc_rdata_i[15:0]  == 16'h0) &&
+                  (desc_tbl_f <= 4'd11);
   end
   assign legal_f   = (disp_req_i.op == sxrv_pkg::OP_VSFU) && sew_ok && lmul_ok &&
                      vm_ok && op_ok && mode_ok && tbl_desc_ok && !disp_req_i.vtype[63];
@@ -138,13 +174,21 @@ module sxrv_sfu #(
   always_comb begin
     done_now_vec = lane_pending_q & ~lane_done_i;
     fault_now    = busy_q && fault_q;
-    all_done_now = busy_q && !fault_q && (done_now_vec == '0);
+    all_done_now = busy_q && !fault_q && (done_now_vec == '0) &&
+                   (tbl_state_q == TBL_IDLE);
     flags_all    = '0;
     for (int unsigned l = 0; l < N_LANES; l++)
       flags_all = flags_all | lane_flags_i[l];
   end
 
-  assign busy_o = busy_q || (|lane_busy_i);
+  assign busy_o = busy_q || (|lane_busy_i) || (tbl_state_q != TBL_IDLE);
+
+  // External descriptor fetch port: a single 64-byte AXI beat at desc_addr_q;
+  // the descriptor word is in the low 64 bits of the returned beat.
+  assign tbl_busy_o    = (tbl_state_q != TBL_IDLE);
+  assign desc_arvalid_o = (tbl_state_q == TBL_AR) && !flush_i;
+  assign desc_araddr_o  = desc_addr_q;
+  assign desc_rready_o  = (tbl_state_q == TBL_R) && !flush_i;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -167,6 +211,10 @@ module sxrv_sfu #(
       tbl_slot_q     <= '0;
       tbl_loaded_q   <= '0;
       tbl_sel_q      <= '0;
+      tbl_desc_addr_q <= '0;
+      tbl_state_q    <= TBL_IDLE;
+      desc_addr_q    <= '0;
+      fault_cause_q  <= 4'd0;
     end else begin
       done_valid_o <= 1'b0;
       done_o       <= '0;
@@ -175,14 +223,36 @@ module sxrv_sfu #(
         noop_q         <= 1'b0;
         fault_q        <= 1'b0;
         lane_pending_q <= '0;
+        tbl_state_q    <= TBL_IDLE;
       end else begin
+        // Descriptor read handshake runs independently of the completion FSM;
+        // a response validates the descriptor and either binds the slot or
+        // latches a precise fault for the following completion cycle.
+        if (tbl_state_q == TBL_AR && desc_arready_i)
+          tbl_state_q <= TBL_R;
+        if (tbl_state_q == TBL_R && desc_rvalid_i && desc_rready_o) begin
+          tbl_state_q <= TBL_IDLE;
+          if (desc_rresp_i != 2'b00 || !desc_rlast_i) begin
+            fault_q       <= 1'b1;
+            fault_cause_q <= 4'd5;
+          end else if (desc_ok_f) begin
+            tbl_slot_q[desc_slot_f]      <= desc_tbl_f;
+            tbl_loaded_q[desc_slot_f]    <= 1'b1;
+            tbl_desc_addr_q[desc_slot_f] <= desc_addr_q;
+          end else begin
+            fault_q       <= 1'b1;
+            fault_cause_q <= 4'd2;
+          end
+        end
         if (accept) begin
           busy_q         <= 1'b1;
           idx_q          <= disp_req_i.idx;
           xid_q          <= disp_req_i.xid;
           instr_q        <= disp_req_i.instr;
           fault_q        <= !legal_f;
-          noop_q         <= legal_f && !disp_req_i.writes_vreg;
+          fault_cause_q  <= 4'd2;
+          noop_q         <= legal_f && !disp_req_i.writes_vreg &&
+                            (op_f != SFU_TBL_LOAD);
           lane_pending_q <= (legal_f && disp_req_i.writes_vreg) ? {N_LANES{1'b1}} : '0;
           op_q           <= op_f;
           vl_q           <= disp_req_i.vl;
@@ -191,8 +261,8 @@ module sxrv_sfu #(
           dst_q          <= disp_req_i.pr_dst;
           acc_q          <= disp_req_i.pr_acc;
           if (legal_f && (op_f == SFU_TBL_LOAD)) begin
-            tbl_slot_q[disp_req_i.rs1[7:4]]   <= disp_req_i.rs1[3:0];
-            tbl_loaded_q[disp_req_i.rs1[7:4]] <= 1'b1;
+            desc_addr_q <= disp_req_i.rs1[31:0];
+            tbl_state_q <= TBL_AR;
           end else if (legal_f && (op_f == SFU_TBL_SEL)) begin
             tbl_sel_q <= disp_req_i.rs1[3:0];
           end
@@ -205,7 +275,7 @@ module sxrv_sfu #(
             done_o.xid   <= xid_q;
             done_o.data  <= '0;
             done_o.fault <= 1'b1;
-            done_o.cause <= 4'd2;
+            done_o.cause <= fault_cause_q;
             done_o.tval  <= {32'h0, instr_q};
             done_o.flags <= 5'd0;
             perf_q       <= perf_q + 32'd1;

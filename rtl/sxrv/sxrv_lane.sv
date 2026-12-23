@@ -104,6 +104,7 @@ module sxrv_lane #(
     input  logic [1:0]                   epg_shift_i,  // log2(elements per granule): 0 = SEW 64 ... 3 = SEW 8
     input  logic [2:0]                   frm_i,        // RISC-V rounding mode for FP operations
     input  logic                         vta_i,        // vtype[6]: 1 = tail agnostic
+    input  logic                         altfmt_i,     // vtype[8]: SEW16 uses BF16 when set
     // ---------------------------------------------------------------- SFU lane sideband
     input  logic                         sfu_start_i,
     input  sxrv_sfu_pkg::sfu_op_e        sfu_op_i,
@@ -257,6 +258,7 @@ module sxrv_lane #(
   // count and the width follow from it: one 64-bit element at shift 0, two 32-bit ones at
   // shift 1, four 16-bit ones at shift 2, eight 8-bit ones at shift 3.
   logic [1:0]         epg_shift_q;   // log2(elements per granule)
+  logic               altfmt_q;      // vtype[8] captured at start: SEW16 BF16 select
   logic [3:0]         epg_q;         // elements per granule: 1, 2, 4 or 8
   logic [6:0]         elem_bits_q;   // the width of one element, in bits
   logic [2:0]         elem_vsew_q;   // the same width as an RVV vsew code, for the datapath
@@ -372,7 +374,8 @@ module sxrv_lane #(
   logic [1:0][3:0]              sfu_coeff_tbl;
   logic [1:0][8:0]              sfu_coeff_seg;
   logic                         sfu_fp_valid, sfu_fp_ready, sfu_fp_valid_res;
-  logic [1:0]                   sfu_fp_op, sfu_fp_fmt;
+  logic [1:0]                   sfu_fp_op;
+  logic [2:0]                   sfu_fp_fmt;
   logic [63:0]                  sfu_fp_a, sfu_fp_b, sfu_fp_c;
   logic [63:0]                  sfu_fp_result_i;
   logic [4:0]                   sfu_fp_status_i;
@@ -835,7 +838,7 @@ module sxrv_lane #(
   // lane reads one granule. One packed operation therefore retires two elements.
   logic [FP_BITS-1:0] fp_a, fp_b, fp_c, fp_result;
   logic [FP_BITS-1:0] vfu_fp_a, vfu_fp_b, vfu_fp_c;
-  logic [1:0]  fp_fmt, vfu_fp_fmt;
+  logic [2:0]  fp_fmt, vfu_fp_fmt;
   logic [4:0]  fp_status;
   logic        fp_macro_valid, fp_macro_ready, fp_macro_valid_o;
   logic [63:0] fp_macro_result;
@@ -879,21 +882,37 @@ module sxrv_lane #(
           vb[63:32] = vs1_eff[63:32];
           vc[63:32] = op_acc[63:32];
         end
+      end else if (epg_q == 4'd4) begin
+        for (int unsigned k = 0; k < 4; k++) begin
+          if (slot_done[k]) begin
+            va[k*16 +: 16] = op_vs2[k*16 +: 16];
+            vb[k*16 +: 16] = vs1_eff[k*16 +: 16];
+            vc[k*16 +: 16] = op_acc[k*16 +: 16];
+          end
+        end
       end else begin
-        va = op_vs2;
-        vb = vs1_eff;
-        vc = op_acc;
+        if (slot_done[0]) begin
+          va = op_vs2;
+          vb = vs1_eff;
+          vc = op_acc;
+        end
       end
     end
     vfu_fp_a = va;     // a * b + c  ==  vs2 * vs1 + vd
     vfu_fp_b = vb;
     vfu_fp_c = vc;
   end
-  // 0 = binary64, 2 = two packed binary32. The granule is one element wide at SEW 64 and two at
-  // SEW 32, and the cell is asked for everything the granule can hold either way. There is no
-  // packed binary16 or binary8 format, so an FP operation below SEW 32 is refused rather than
-  // silently computed at the wrong width - see fault_o.
-  assign vfu_fp_fmt = (epg_q == 4'd2) ? 2'd2 : 2'd0;
+  // 0 = binary64, 2 = two packed binary32, 3 = four packed FP16, 4 = four packed BF16.
+  // The granule is one element wide at SEW 64, two at SEW 32 and four at SEW 16; an FP
+  // operation narrower than SEW 16 (epg 8) is refused by fault_o.
+  always_comb begin
+    unique case (epg_q)
+      4'd1:    vfu_fp_fmt = 3'd0;
+      4'd2:    vfu_fp_fmt = 3'd2;
+      4'd4:    vfu_fp_fmt = altfmt_q ? 3'd4 : 3'd3;
+      default: vfu_fp_fmt = 3'd0;
+    endcase
+  end
 
   // Path A shares the lane FP macro with the SFU engine and is serialised at the
   // backend (one of VFU/SFU in flight), so the macro is owned by the SFU while
@@ -1013,14 +1032,13 @@ module sxrv_lane #(
   // Deliberately not qualified by start_i: the VFU has to know this *before* deciding to start
   // the lanes, and a start-qualified signal would close a combinational loop through it.
   // One reason left for a lane to refuse an operation: a rounding mode the compiled macro cannot
-  // honour, and an element width the compiled macro cannot carry. SEW 32 used to fault here as
-  // well, because the cell only did binary64; it now takes a packed binary32 format, so a SEW-32
-  // FP operation is a legal two-element operation and the operation faults precisely only when
-  // the ISA asks for something the cell really cannot do. There is no packed format below
-  // binary32, so SEW 8 and SEW 16 are refused: the cell would otherwise compute a binary64
-  // result and the lane would write it as if it were eight 8-bit elements.
+  // honour, and an element width/format the compiled macro cannot carry. The cell takes packed
+  // binary32 (SEW 32) and packed binary16/bfloat16 (SEW 16, selected by altfmt_i); SEW 8 and an
+  // altfmt request at any other width are refused precisely instead of computing at the wrong
+  // width.
   assign fault_o = sxrv_int_pkg::sxrv_lane_is_fp(sxrv_int_pkg::sxrv_lane_ctrl(instr_i)) &&
-                   ((epg_shift_i > 2'd1) ||
+                   ((epg_shift_i > 2'd2) ||
+                    (altfmt_i && (epg_shift_i != 2'd2)) ||
                     (!sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE)));
 
   // -----------------------------------------------------------------------------
@@ -1239,6 +1257,11 @@ module sxrv_lane #(
         wr0_data = fp_q_data[fp_q_rd];
         if (!fp_q_done[fp_q_rd][0]) wr0_data[31:0]  = fp_q_c[fp_q_rd][31:0];
         if (!fp_q_done[fp_q_rd][1]) wr0_data[63:32] = fp_q_c[fp_q_rd][63:32];
+      end else if (epg_q == 4'd4) begin
+        wr0_data = fp_q_data[fp_q_rd];
+        for (int unsigned k = 0; k < 4; k++)
+          if (!fp_q_done[fp_q_rd][k])
+            wr0_data[k*16 +: 16] = fp_q_c[fp_q_rd][k*16 +: 16];
       end else begin
         wr0_data = fp_q_data[fp_q_rd];
       end
@@ -1623,6 +1646,7 @@ module sxrv_lane #(
       hold_be_q    <= '0;
       hold_elem_q  <= '0;
       epg_shift_q  <= 2'd0;
+      altfmt_q     <= 1'b0;
       epg_q        <= 4'd1;
       elem_bits_q  <= 7'd64;
       elem_vsew_q  <= 3'd3;
@@ -1683,6 +1707,7 @@ module sxrv_lane #(
                                  : (vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now));
         compute_q    <= mask_now ? CW'(ELEMS * epg_now) : CW'(elems_i);
         epg_shift_q  <= epg_shift_i;
+        altfmt_q     <= altfmt_i;
         epg_q        <= epg_now;
         elem_bits_q  <= 7'(64 >> epg_shift_i);
         elem_vsew_q  <= 3'd3 - {1'b0, epg_shift_i};

@@ -306,9 +306,6 @@ module sxrv_dma_axi #(
   end
 
   logic                        r_acc, r_acc2; // this cycle accepts one or two requests
-  logic [RQW-1:0]              rq_tail_c, rq_tail2_c;
-  assign rq_tail_c  = RQW'(int'(rq_cnt_q) - (ar_fire ? int'(ar_take) : 0));
-  assign rq_tail2_c = RQW'(int'(rq_cnt_q) - (ar_fire ? int'(ar_take) : 0) + 1);
   assign r_acc      = d_rd_valid && d_rd_ready;
   assign r_acc2     = r_acc && d_rd_valid2 && d_rd_ready2;
   assign d_rd_ready = (rq_cnt_q < CNTW'(MAXB));
@@ -316,6 +313,28 @@ module sxrv_dma_axi #(
     assign d_rd_ready2 = (rq_cnt_q <= CNTW'(MAXB - 2));
   end else begin : gen_no_rd2_room
     assign d_rd_ready2 = 1'b0;
+  end
+  // The queue as it will look after this cycle's accepted requests, including requests accepted
+  // now. The AR arbiter decides on this combined view, so a row whose EOL arrives on the second
+  // beat can launch its burst in the same cycle instead of spending a cycle waiting for the
+  // queue to register it.
+  logic [MAXB-1:0][ADDR_W-1:0] rq_eff_addr, rq_next_addr;
+  logic [MAXB-1:0]             rq_eff_eol,  rq_next_eol;
+  logic [CNTW-1:0]             rq_eff_cnt,  rq_next_cnt;
+  always_comb begin
+    rq_eff_addr = rq_addr_q;
+    rq_eff_eol  = rq_eol_q;
+    for (int unsigned i = 0; i < MAXB; i++) begin
+      if (r_acc && (int'(i) == int'(rq_cnt_q))) begin
+        rq_eff_addr[i] = d_rd_addr;
+        rq_eff_eol[i]  = d_rd_eol;
+      end
+      if (r_acc2 && (int'(i) == (int'(rq_cnt_q) + 1))) begin
+        rq_eff_addr[i] = d_rd_addr2;
+        rq_eff_eol[i]  = d_rd_eol2;
+      end
+    end
+    rq_eff_cnt = rq_cnt_q + CNTW'(r_acc) + CNTW'(r_acc2);
   end
 
   // The run: the largest prefix of the queue that is consecutive beats inside one 4 KiB page.
@@ -339,12 +358,12 @@ module sxrv_dma_axi #(
 
   logic [CNTW-1:0] r_run, r_run_lim;
   logic            r_eol_closed;
-  assign r_run = run_f(rq_addr_q, rq_cnt_q);
+  assign r_run = run_f(rq_eff_addr, rq_eff_cnt);
   always_comb begin
     r_run_lim    = r_run;
     r_eol_closed = 1'b0;
     for (int unsigned i = 0; i < MAXB; i++) begin
-      if (!r_eol_closed && (CNTW'(i) < r_run) && rq_eol_q[i]) begin
+      if (!r_eol_closed && (CNTW'(i) < r_run) && rq_eff_eol[i]) begin
         r_run_lim    = CNTW'(i + 1);
         r_eol_closed = 1'b1;
       end
@@ -366,25 +385,46 @@ module sxrv_dma_axi #(
   // A run is also closed as soon as the queue already contains a non-contiguous address after
   // it (the next row's first beat): waiting for the generator to stop or for MAXB entries would
   // hold the current row's AR behind the next row's request stream.
-  assign ar_settled = (rq_cnt_q == CNTW'(MAXB)) || !r_acc || r_eol_closed ||
-                      ((rq_cnt_q != '0) && (r_run_lim < rq_cnt_q));
+  assign ar_settled = (rq_eff_cnt == CNTW'(MAXB)) || (!r_acc && !r_acc2) || r_eol_closed ||
+                      ((rq_eff_cnt != '0) && (r_run_lim < rq_eff_cnt));
   // Room for one more outstanding burst. A burst that completes this cycle frees its slot *and* its
   // length is read this cycle, so the test is netted against the pop rather than left one cycle
   // pessimistic - at OUTST = 1 that is the difference between a back-to-back and a two-cycle gap
   // between bursts, which is most of what the sweep measures.
   logic ar_room;
   assign ar_room    = (ocnt_q < OUW'(OUTST)) || (r_pop && (ocnt_q != '0));
-  assign ar_go      = ar_room && !ar_hold_q && (rq_cnt_q != '0) && ar_settled;
+  assign ar_go      = ar_room && !ar_hold_q && (rq_eff_cnt != '0) && ar_settled;
   assign ar_take    = ar_hold_q ? ar_len_q : r_run_lim;
 
   assign axi_arvalid_o = ar_go || ar_hold_q;
-  assign axi_araddr_o  = ar_hold_q ? ar_addr_q : rq_addr_q[0];
+  assign axi_araddr_o  = ar_hold_q ? ar_addr_q : rq_eff_addr[0];
   assign axi_arlen_o   = 8'(ar_take - CNTW'(1));
   assign axi_arsize_o  = 3'(SH);
   assign axi_arburst_o = 2'b01;    // INCR: address increments, which is what a run of beats is
   assign axi_arid_o    = '0;
 
   assign ar_fire = axi_arvalid_o && axi_arready_i;
+
+  // Queue next state: the effective queue minus an accepted AR run. Both a run built from queued
+  // entries and one built directly from this cycle's accepted requests fall out of the same shift,
+  // and a held AR consumes its frozen prefix while new requests still append at the tail.
+  always_comb begin
+    rq_next_addr = rq_eff_addr;
+    rq_next_eol  = rq_eff_eol;
+    rq_next_cnt  = rq_eff_cnt;
+    if (ar_fire) begin
+      for (int unsigned i = 0; i < MAXB; i++) begin
+        if ((int'(i) + int'(ar_take)) < int'(rq_eff_cnt)) begin
+          rq_next_addr[i] = rq_eff_addr[i + int'(ar_take)];
+          rq_next_eol[i]  = rq_eff_eol[i + int'(ar_take)];
+        end else begin
+          rq_next_addr[i] = '0;
+          rq_next_eol[i]  = 1'b0;
+        end
+      end
+      rq_next_cnt = rq_eff_cnt - ar_take;
+    end
+  end
 
   // Read data. The inner unit pushes what it is given, so this side never has to hold a beat: the
   // beats of a burst are exactly the requests it made, in the order it made them.
@@ -469,8 +509,14 @@ module sxrv_dma_axi #(
 
   // ------------------------------------------------------------------ the interlock
   // "Nothing of mine is still in the memory": no request queued or unanswered on the read side, no
-  // beat buffered or undrained on the write side, no burst the bus has not answered.
-  assign d_mem_idle = (rq_cnt_q == '0) && (ocnt_q == '0) && !ar_hold_q && (r_left_q == '0) &&
+  // beat buffered or undrained on the write side, no burst the bus has not answered. The read side
+  // counts a final beat being taken on this edge as already drained, so a panel last beat can
+  // finish its transfer on the same cycle it lands instead of spending a cycle seeing `r_left` fall.
+  logic r_drain_now;
+  assign r_drain_now = (rq_cnt_q == '0) && !ar_hold_q && !ar_fire &&
+                       ((ocnt_q == '0) || (r_pop && (ocnt_q == OUW'(1)))) &&
+                       ((r_left_q == '0) || (r_got && (r_left_q == CNTW'(1))));
+  assign d_mem_idle = r_drain_now &&
                       (wq_cnt_q == '0) && !aw_busy_q && !aw_hold_q && (wb_cnt_q == '0) &&
                       (!PANEL_DST || !d_panel_dst ||
                        (d_aux_exec_busy ? dst_panel_write_idle_i : dst_panel_idle_i));
@@ -515,24 +561,17 @@ module sxrv_dma_axi #(
 
       // ---- read
       if (ar_fire) begin
-        // Drop the run from the head of the queue. Everything after it moves down, which costs
-        // MAXB multiplexers and is why MAXB is small.
         ar_hold_q <= 1'b0;
-        for (int unsigned i = 0; i < MAXB; i++) begin
-          if ((int'(i) + int'(ar_take)) < MAXB) begin
-            rq_addr_q[i] <= rq_addr_q[i + int'(ar_take)];
-            rq_eol_q[i]  <= rq_eol_q[i + int'(ar_take)];
-          end else begin
-            rq_addr_q[i] <= '0;
-            rq_eol_q[i]  <= 1'b0;
-          end
-        end
         // The burst joins the ring at the tail. Its length is *not* loaded into `r_left_q` here
         // unless nothing is outstanding: a later burst's beats are owed when the one in front of it
         // pops.
         olen_q[o_tail] <= ar_take;
-        tx_q <= tx_q + 32'd1;
       end
+      // The read queue moves once from the effective view that already appended this cycle's
+      // accepted requests; an AR run can consume old entries, the incoming ones, or both.
+      rq_addr_q <= rq_next_addr;
+      rq_eol_q  <= rq_next_eol;
+      rq_cnt_q  <= rq_next_cnt;
       // The head's remaining count. Three cases, and the bypass is the one that matters: a pop on
       // the same cycle as a push must load the burst that is being pushed, because a register read
       // of `olen_q` cannot see a write from the same cycle. Without it the ring advances to a length
@@ -553,32 +592,15 @@ module sxrv_dma_axi #(
       if (r_pop) ohead_q <= o_next;
       if (r_pop && !ar_fire)      ocnt_q <= ocnt_q - OUW'(1);
       else if (ar_fire && !r_pop) ocnt_q <= ocnt_q + OUW'(1);
-      // Accept after the shift, at the tail the shift leaves behind (one or two addresses).
-      if (r_acc) begin
-        rq_addr_q[rq_tail_c] <= d_rd_addr;
-        rq_eol_q[rq_tail_c]  <= d_rd_eol;
-      end
-      if (r_acc2) begin
-        rq_addr_q[rq_tail2_c] <= d_rd_addr2;
-        rq_eol_q[rq_tail2_c]  <= d_rd_eol2;
-      end
       if (ar_go && !axi_arready_i) begin
         ar_hold_q <= 1'b1;
         // The payload is frozen where it was: `arvalid` stays high and `araddr`/`arlen` stop
         // depending on a queue that the next accepted request would move. A master that let its
         // address change under a stalled handshake is the defect `reports/15` records against an
         // earlier arbiter, so it is written out here instead of emergent.
-        ar_addr_q <= rq_addr_q[0];
+        ar_addr_q <= rq_eff_addr[0];
         ar_len_q  <= r_run_lim;
       end
-      // A held AR can be accepted on a cycle that also accepts a request - that is what a frozen
-      // payload is for - so the two deltas have to be one statement. The first version had them as
-      // a case with a `default` and this exact pair fell through it: the count stopped matching the
-      // queue, and the copy lost a beat only when the bus was slow enough to hold an address.
-      if (ar_fire)
-        rq_cnt_q <= rq_cnt_q - ar_take + CNTW'(r_acc) + CNTW'(r_acc2);
-      else if (r_acc || r_acc2)
-        rq_cnt_q <= rq_cnt_q + CNTW'(r_acc) + CNTW'(r_acc2);
 
       // ---- write
       if (aw_go && !axi_awready_i) begin
@@ -590,10 +612,12 @@ module sxrv_dma_axi #(
         aw_hold_q <= 1'b0;
         aw_busy_q <= 1'b1;
         w_left_q  <= aw_take;
-        // `wb_cnt_q` is updated once, below, netted against this cycle's response: two statements
-        // for one counter is the whole family of defects this file keeps finding.
-        tx_q      <= tx_q + 32'd1;
       end
+      // One transaction counter for both channels. The old pair of separate increments lost one
+      // whenever a read and a write burst launched on the same cycle, which the earlier request
+      // pipeline made rare and a same-cycle AR launch can now expose.
+      if (ar_fire || aw_fire)
+        tx_q <= tx_q + 32'(ar_fire) + 32'(aw_fire);
       // One beat leaves per cycle, in order, so the buffer is a shift and the tail is where the
       // next accepted beat belongs.
       if (w_sent) begin

@@ -59,6 +59,7 @@ module tb_sxrv_lane;
   logic [2:0]   frm = 3'b000;   // rounding mode, as the scalar frm CSR would supply it
   logic         lane_fault;     // the macro cannot honour frm
   logic         vta = 1'b0;
+  logic         altfmt = 1'b0;   // vtype[8]: SEW16 BF16 select
   // SFU sideband: this bench exercises the ordinary vector datapath only.
   logic         sfu_busy_dbg, sfu_done_dbg;
   logic [4:0]   sfu_flags_dbg;
@@ -127,6 +128,7 @@ module tb_sxrv_lane;
       .drain_data_o (drain_data),
       .drain_win_ready_o(drain_win_ready),
       .vta_i         (vta),
+      .altfmt_i      (altfmt),
       .sfu_start_i   (1'b0),
       .sfu_op_i      (sxrv_sfu_pkg::SFU_NONE),
       .sfu_pr_src2_i ('0),
@@ -1203,6 +1205,76 @@ module tb_sxrv_lane;
 
         epg_shift = 2'd0;
       end
+    end
+
+    // ---------------------------- L24 SEW 16 packed FP16/BF16 (four elements per granule)
+    // The FP macro takes four 16-bit lanes in one 64-bit granule: fmt 3 is binary16,
+    // fmt 4 is bfloat16 (vtype altfmt).  The lane gates each 16-bit slot individually
+    // and merges every uncomputed slot from the old destination.
+    begin
+      logic [63:0] got;
+      epg_shift = 2'd2;
+      altfmt    = 1'b0;
+      vta       = 1'b0;
+      // FP16 add: four independent lanes, including signs and different exponents.
+      fill(R_A, 0, 64'h4500_3400_C000_3E00); // 1.5, -2.0, 0.25, 5.0
+      fill(R_B, 0, 64'hC800_BE00_3800_4080); // 2.25, 0.5, -1.5, -8.0
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B),
+          R_A, R_B, R_C, 4);
+      drain_read(R_C, 0, got);
+      check("L24 SEW16 FP16 packed four-lane add is exact",
+            got === 64'hC200_BD00_BE00_4380);
+      // FP16 FMA: (1+2^-10)^2 - (1+2^-9) = 2^-20 in lanes 0 and 1; lanes 2 and 3 are 1*1 and 2*2.
+      fill(R_A, 0, 64'h4000_3C00_3C01_3C01);
+      fill(R_B, 0, 64'h4000_3C00_3C01_3C01);
+      fill(R_C, 0, 64'h0000_0000_BC02_BC02);
+      run(enc(sxrv_pkg::F6_VFMACC, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B),
+          R_A, R_B, R_C, 4);
+      drain_read(R_C, 0, got);
+      check("L24 SEW16 FP16 packed FMA is fused per lane",
+            got === 64'h4400_3C00_0010_0010);
+      // BF16 altfmt: same lane geometry, binary16alt arithmetic.
+      altfmt = 1'b1;
+      fill(R_A, 0, 64'h40A0_3E80_C000_3FC0);
+      fill(R_B, 0, 64'hC100_BFC0_3F00_4010);
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B),
+          R_A, R_B, R_C, 4);
+      drain_read(R_C, 0, got);
+      check("L24 SEW16 BF16 altfmt packed add is exact",
+            got === 64'hC040_BFA0_BFC0_4070);
+`ifdef SXRV_USE_CVFPU
+      altfmt = 1'b1;
+      fill(R_A, 0, 64'hBF80_3F80_4000_7F7F);
+      fill(R_B, 0, 64'h3F80_3F80_7F7F_4000);
+      run(enc(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B),
+          R_A, R_B, R_C, 4);
+      drain_read(R_C, 0, got);
+      check("L24 SEW16 BF16 packed multiply overflow per lane",
+            (got === 64'hBF80_3F80_7F80_7F80) && (op_flags === 5'b00101));
+`endif
+      // Partial granule with vta=0: only slot 0 of granule 1 is computed; slots 1..3
+      // keep the old vd element, and later whole granules are copied unchanged.
+      altfmt = 1'b0;
+      for (int unsigned g = 0; g < ELEMS; g++) begin
+        fill(R_A, g, 64'h0);
+        fill(R_B, g, 64'h0);
+        fill(R_C, g, 64'hAAAA_BBBB_CCCC_0000 + 64'(g));
+      end
+      fill(R_A, 0, 64'h4500_3400_C000_3E00);
+      fill(R_B, 0, 64'hC800_BE00_3800_4080);
+      fill(R_A, 1, 64'hDEAD_BEEF_CAFE_4000); // slot0 = 2.0
+      fill(R_B, 1, 64'h1234_5678_9ABC_4200); // slot0 = 3.0 -> 5.0 = 0x4500
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B),
+          R_A, R_B, R_C, 5);
+      drain_read(R_C, 0, got);
+      check("L24 SEW16 partial vl full first granule", got === 64'hC200_BD00_BE00_4380);
+      drain_read(R_C, 1, got);
+      check("L24 SEW16 partial vl tail slots merge the old vd",
+            got === 64'hAAAA_BBBB_CCCC_4500);
+      drain_read(R_C, 5, got);
+      check("L24 SEW16 tail granule is the old vd", got === (64'hAAAA_BBBB_CCCC_0000 + 64'd5));
+      epg_shift = 2'd0;
+      altfmt    = 1'b0;
     end
 
     // ---------------------------------------------------------------- L13 flush

@@ -102,6 +102,17 @@ package sxrv_sfu_pkg;
   localparam int unsigned FF_DZ = 3;
   localparam int unsigned FF_NV = 4;
 
+  // External table-load descriptor: one 64-bit word in memory at the 64-byte-aligned
+  // address named by rs1, carried in the low 8 bytes of the single-beat AXI read.
+  // Layout of the descriptor word:
+  //   [63:32] magic 32'h5354_3031 ("ST01")
+  //   [31:24] version 8'h01
+  //   [23:20] resident slot (0..15)
+  //   [19:16] built-in table id (0..11 in this pass)
+  //   [15:0]  reserved, must be zero
+  localparam logic [31:0] SFU_TBL_DESC_MAGIC   = 32'h5354_3031;
+  localparam logic [7:0]  SFU_TBL_DESC_VERSION = 8'h01;
+
   localparam logic [31:0] SFU_QNAN     = 32'h7FC0_0000;
   localparam logic [31:0] SFU_INF_POS  = 32'h7F80_0000;
   localparam logic [31:0] SFU_INF_NEG  = 32'hFF80_0000;

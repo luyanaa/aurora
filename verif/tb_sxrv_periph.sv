@@ -634,6 +634,30 @@ module tb_sxrv_periph;
             sxrv_pkg::sxrv_vset_vl(vt32, 64'd37, 16384) == 64'd37);
       check("P9 vill forces vl = 0 whatever the AVL is",
             sxrv_pkg::sxrv_vset_vl(vt8, 64'd1000, 16384) == 64'd0);
+      // SEW 16 is now the FP16/BF16 arithmetic width (Zvfbfa altfmt selects BF16):
+      // resolver accepts e16 and e16alt, VLMAX follows 16-bit elements, and altfmt
+      // is reserved at every wider width.
+      begin
+        logic [63:0] vt16, vt16alt, vt32alt, vt64alt;
+        vt16    = sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0008); // e16, m1
+        vt16alt = sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0108); // e16alt, m1
+        vt32alt = sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0110); // altfmt + e32
+        vt64alt = sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0118); // altfmt + e64
+        check("P10 SEW 16 resolves without vill",
+              !sxrv_pkg::sxrv_vtype_vill(vt16) &&
+              (sxrv_pkg::sxrv_vtype_sew_impl(vt16) == 16));
+        check("P11 SEW 16 is four elements per granule",
+              sxrv_pkg::sxrv_vtype_epg(vt16) == 4);
+        check("P12 VLMAX at SEW 16 is VLEN/16",
+              sxrv_pkg::sxrv_vset_vl(vt16, 64'd100000, 16384) == 64'd1024);
+        check("P13 altfmt with SEW 16 resolves and selects BF16",
+              !sxrv_pkg::sxrv_vtype_vill(vt16alt) &&
+              sxrv_pkg::sxrv_vtype_altfmt(vt16alt) &&
+              (sxrv_pkg::sxrv_vtype_sew_impl(vt16alt) == 16));
+        check("P14 altfmt with SEW 32 or 64 is reserved (vill)",
+              sxrv_pkg::sxrv_vtype_vill(vt32alt) &&
+              sxrv_pkg::sxrv_vtype_vill(vt64alt));
+      end
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

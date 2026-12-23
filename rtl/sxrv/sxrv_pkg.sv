@@ -265,7 +265,7 @@ package sxrv_pkg;
     endcase
   endfunction
 
-  // The element width this machine *implements* for a vtype: 32 or 64.
+  // The element width this machine *implements* for a vtype: 16, 32 or 64.
   //
   // The architectural width and the implemented one differ for a narrow vtype, and the
   // difference matters in a way that is easy to get wrong. A unit that moves 8-byte
@@ -274,9 +274,20 @@ package sxrv_pkg;
   // the architectural one. A narrow vtype never reaches such a unit through the machine -
   // the resolver rejects it - but it does reach it from a bench, where an unset vtype
   // field reads as zero, and zero is SEW 8 by the architectural definition and 64 by the
-  // machine's own set of widths.
+  // machine's own set of widths.  SEW 16 is implemented for the FP16/BF16 (Zvfbfa altfmt)
+  // vector FP operations; memory units still decode only 32/64-bit transfers.
   function automatic int unsigned sxrv_vtype_sew_impl(input logic [63:0] vtype);
-    return (vtype[5:3] == VSEW_32) ? 32 : ELEN_BITS;
+    case (vtype[5:3])
+      VSEW_16: return 16;
+      VSEW_32: return 32;
+      default: return ELEN_BITS;
+    endcase
+  endfunction
+
+  // Zvfbfa altfmt: when SEW=16, vtype[8]=1 redefines vector FP operations to BF16
+  // (fpnew FP16ALT) instead of binary16.  It is reserved with any wider SEW.
+  function automatic logic sxrv_vtype_altfmt(input logic [63:0] vtype);
+    return vtype[8];
   endfunction
 
   // The shift that divides a granule into elements: the log2 of the number of elements in
@@ -1284,7 +1295,7 @@ package sxrv_pkg;
   //      caller that passes an enormous AVL (rs1 = x0, i.e. AVL = all ones) is asking for.
   localparam logic [2:0]  VLMUL_1   = 3'b000;
   localparam logic [63:0] VTYPE_VILL = 64'h8000_0000_0000_0000;
-  localparam logic [63:0] VTYPE_MASK = 64'h0000_0000_0000_00FF;   // vma, vta, vsew, vlmul
+  localparam logic [63:0] VTYPE_MASK = 64'h0000_0000_0000_01FF;   // altfmt, vma, vta, vsew, vlmul
 
   typedef enum logic [1:0] {
     VSET_NONE = 2'd0,
@@ -1343,10 +1354,17 @@ package sxrv_pkg;
     logic [63:0] t;
     begin
       t = vtypei & VTYPE_MASK;
-      // The two widths the datapath carries. Everything else is vill, and vill forces vl = 0 -
-      // the field existing is not the same as the datapath implementing it.
-      if (!(((t[5:3] == VSEW_64) || (t[5:3] == VSEW_32)) && (t[2:0] == VLMUL_1)))
+      // Implemented widths and LMUL: SEW 64/32 (FP32/FP64 and integer), and SEW 16
+      // (FP16 with altfmt=0, BF16 with altfmt=1).  altfmt is reserved for SEW >= 32
+      // (Zvfbfa), and SEW 8 still sets vill; vill forces vl = 0.
+      if (t[2:0] != VLMUL_1) begin
         t = t | VTYPE_VILL;
+      end else if (t[8]) begin
+        if (t[5:3] != VSEW_16) t = t | VTYPE_VILL;
+      end else begin
+        if (!((t[5:3] == VSEW_64) || (t[5:3] == VSEW_32) || (t[5:3] == VSEW_16)))
+          t = t | VTYPE_VILL;
+      end
       return t;
     end
   endfunction
@@ -1616,6 +1634,136 @@ package sxrv_pkg;
     end
     // subnormal result: biased exponent 0, fraction in units of 2^-149
     return {sign, 8'h0, quot[22:0]};
+  endfunction
+
+
+  // ---------------------------------------------------------------------------
+  // binary16 (FP16) and bfloat16 (BF16 / fpnew FP16ALT) <-> host real helpers.
+  // They are used by the behavioural FP macro-cell and by the benches; the
+  // correctly rounded cvfpu path is the sign-off implementation.
+  // ---------------------------------------------------------------------------
+  // FP16 -> binary64: expand to binary32 first (exact), then reuse the f32
+  // widening.
+  function automatic real sxrv_f16_to_real(input logic [15:0] h);
+    logic        sign;
+    logic [4:0]  e;
+    logic [9:0]  m;
+    logic [31:0] f;
+    logic [22:0] frac;
+    int          msb;
+    begin
+      sign = h[15];
+      e    = h[14:10];
+      m    = h[9:0];
+      if (e == 5'h1F) begin
+        // Infinity or NaN: keep the payload in the top mantissa bits.
+        f = {sign, 8'hFF, m, 13'h0};
+      end else if (e == 5'h00) begin
+        if (m == 10'h0) begin
+          f = {sign, 31'h0};
+        end else begin
+          // Subnormal binary16: value = m * 2^-24; normalise into binary32.
+          msb = 0;
+          for (int i = 0; i < 10; i++) if (m[i]) msb = i;
+          frac = (23'(m) << (23 - msb)) & 23'h7F_FFFF;
+          f = {sign, 8'(msb + 103), frac};
+        end
+      end else begin
+        f = {sign, 8'(e + 112), m, 13'h0};
+      end
+      return sxrv_f32_to_real(f);
+    end
+  endfunction
+
+  // BF16 is the top 16 bits of binary32, so widening is a shift.
+  function automatic real sxrv_bf16_to_real(input logic [15:0] h);
+    return sxrv_f32_to_real({h, 16'h0});
+  endfunction
+
+  // binary64 -> binary16, round-to-nearest-even (canonical qNaN 0x7E00).
+  function automatic logic [15:0] sxrv_real_to_f16(input real r);
+    logic [63:0] b, quot, mask;
+    logic [52:0] sig;
+    logic        sign, round_bit, sticky;
+    int          ex, drop;
+    begin
+      b    = $realtobits(r);
+      sign = b[63];
+      if (b[62:52] == 11'h7FF) begin
+        if (b[51:0] != 52'h0) return {sign, 5'h1F, 10'h200}; // canonical qNaN
+        return {sign, 5'h1F, 10'h0};                         // infinity
+      end
+      if (b[62:52] == 11'h000) return {sign, 15'h0};
+      ex  = int'(b[62:52]) - 1023;
+      sig = {1'b1, b[51:0]};
+      if (ex >= -14) begin
+        drop = 42;
+        quot = 64'(sig) >> drop;
+        round_bit = sig[drop-1];
+        mask = (64'h1 << (drop-1)) - 64'h1;
+        sticky = ((64'(sig) & mask) != 64'h0);
+        if (round_bit && (sticky || quot[0])) quot = quot + 64'h1;
+        if (quot[11]) begin
+          quot = quot >> 1;
+          ex   = ex + 1;
+        end
+        if (ex > 15) return {sign, 5'h1F, 10'h0};
+        return {sign, 5'(ex + 15), 10'(quot[9:0])};
+      end else begin
+        drop = 42 + (-14 - ex);
+        if (drop >= 64) return {sign, 15'h0};
+        quot = 64'(sig) >> drop;
+        round_bit = sig[drop-1];
+        mask = (64'h1 << (drop-1)) - 64'h1;
+        sticky = ((64'(sig) & mask) != 64'h0);
+        if (round_bit && (sticky || quot[0])) quot = quot + 64'h1;
+        if (quot[10]) return {sign, 5'd1, 10'h0}; // rounded up to smallest normal
+        return {sign, 5'd0, 10'(quot[9:0])};
+      end
+    end
+  endfunction
+
+  // binary64 -> bfloat16, round-to-nearest-even (canonical qNaN 0x7FC0).
+  function automatic logic [15:0] sxrv_real_to_bf16(input real r);
+    logic [63:0] b, quot, mask;
+    logic [52:0] sig;
+    logic        sign, round_bit, sticky;
+    int          ex, drop;
+    begin
+      b    = $realtobits(r);
+      sign = b[63];
+      if (b[62:52] == 11'h7FF) begin
+        if (b[51:0] != 52'h0) return {sign, 8'hFF, 7'h40};
+        return {sign, 8'hFF, 7'h0};
+      end
+      if (b[62:52] == 11'h000) return {sign, 15'h0};
+      ex  = int'(b[62:52]) - 1023;
+      sig = {1'b1, b[51:0]};
+      if (ex >= -126) begin
+        drop = 45;
+        quot = 64'(sig) >> drop;
+        round_bit = sig[drop-1];
+        mask = (64'h1 << (drop-1)) - 64'h1;
+        sticky = ((64'(sig) & mask) != 64'h0);
+        if (round_bit && (sticky || quot[0])) quot = quot + 64'h1;
+        if (quot[8]) begin
+          quot = quot >> 1;
+          ex   = ex + 1;
+        end
+        if (ex > 127) return {sign, 8'hFF, 7'h0};
+        return {sign, 8'(ex + 127), 7'(quot[6:0])};
+      end else begin
+        drop = 45 + (-126 - ex);
+        if (drop >= 64) return {sign, 15'h0};
+        quot = 64'(sig) >> drop;
+        round_bit = sig[drop-1];
+        mask = (64'h1 << (drop-1)) - 64'h1;
+        sticky = ((64'(sig) & mask) != 64'h0);
+        if (round_bit && (sticky || quot[0])) quot = quot + 64'h1;
+        if (quot[7]) return {sign, 8'd1, 7'h0};
+        return {sign, 8'd0, 7'(quot[6:0])};
+      end
+    end
   endfunction
 
 

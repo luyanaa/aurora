@@ -485,18 +485,65 @@ module sxrv_dma #(
                        (row_next1_c < BW'(rows_q)) &&
                        (rbeat_next1_c < beats_row_q) &&
                        ((int'(occupancy) + 2) <= int'(FIFO));
-  assign rd_valid_o = (state_q == S_DESC) ? !dawait_q
+  // A direct auxiliary descriptor executes immediately: its first row request (and the second
+  // beat when it fits) can go on the read channel on the same cycle the descriptor is accepted,
+  // removing the idle->body registration cycle from every stream block. Restricted to two-row,
+  // full-beat panel descriptors (the stream's packed A/B pair shape), where the row strobes are
+  // all ones and the first cursor arithmetic is fixed.
+  logic                    la_ok_c, la_valid2_c, la_eol1_c, la_eol2_c;
+  logic [BW-1:0]           la_beats_c, la_n1_rb_c, la_n1_row_c, la_n2_rb_c, la_n2_row_c;
+  logic [ADDR_W-1:0]       la_addr1_c, la_addr2_c;
+  always_comb begin
+    la_beats_c   = beats_f(row_bytes_f(aux_desc_i));
+    la_addr1_c   = ADDR_W'(aux_desc_i[63:0]);
+    la_eol1_c    = (la_beats_c == BW'(1));
+    la_n1_rb_c   = '0;
+    la_n1_row_c  = '0;
+    la_n2_rb_c   = '0;
+    la_n2_row_c  = '0;
+    if (la_beats_c != '0) begin
+      if (la_beats_c == BW'(1)) begin
+        la_n1_rb_c  = '0;
+        la_n1_row_c = BW'(1);
+      end else begin
+        la_n1_rb_c  = BW'(1);
+        la_n1_row_c = '0;
+      end
+      if (la_n1_rb_c == (la_beats_c - BW'(1))) begin
+        la_n2_rb_c  = '0;
+        la_n2_row_c = la_n1_row_c + BW'(1);
+      end else begin
+        la_n2_rb_c  = la_n1_rb_c + BW'(1);
+        la_n2_row_c = la_n1_row_c;
+      end
+    end
+    la_addr2_c = la_addr1_c + (ADDR_W'(la_n1_row_c) * ADDR_W'(aux_desc_i[159:128])) +
+                 ADDR_W'(la_n1_rb_c << sh_beat);
+    la_eol2_c  = (la_beats_c != '0) && (la_n1_rb_c == (la_beats_c - BW'(1)));
+    la_valid2_c = (int'(FIFO) >= 2) && (la_n1_row_c < BW'(2)) &&
+                  (la_n1_rb_c < la_beats_c);
+  end
+  assign la_ok_c = (state_q == S_IDLE) && aux_valid_i && aux_ready_o && aux_exec_i &&
+                   desc_ok_f(aux_desc_i) && panel_dst_f(aux_desc_i) &&
+                   !aux_desc_i[232] && (aux_desc_i[207:192] == 16'd2) &&
+                   (rem_f(row_bytes_f(aux_desc_i)) == RBW'(0));
+
+  assign rd_valid_o = la_ok_c ? 1'b1
+                    : (state_q == S_DESC) ? !dawait_q
                     : (state_q == S_BODY) ? body_rd_ok
                     : 1'b0;
-  assign rd_addr_o  = (state_q == S_DESC) ? daddr_q
+  assign rd_addr_o  = la_ok_c ? la_addr1_c
+                    : (state_q == S_DESC) ? daddr_q
                     : src_q + (ADDR_W'(row_q) * ADDR_W'(sstr_q)) + ADDR_W'(rbeat_q << sh_beat);
-  assign rd_valid2_o = body_rd2_ok;
-  assign rd_addr2_o  = rd_addr2_c;
-  assign rd_eol_o    = (state_q == S_BODY) && (beats_row_q != '0) &&
-                       (rbeat_q == (beats_row_q - BW'(1)));
-  assign rd_eol2_o   = (state_q == S_BODY) && (beats_row_q != '0) &&
-                       (rbeat_next1_c == (beats_row_q - BW'(1)));
-  assign rd_issue    = (state_q == S_BODY) && rd_valid_o && rd_ready_i;
+  assign rd_valid2_o = la_ok_c ? la_valid2_c : body_rd2_ok;
+  assign rd_addr2_o  = la_ok_c ? la_addr2_c : rd_addr2_c;
+  assign rd_eol_o    = la_ok_c ? la_eol1_c
+                    : (state_q == S_BODY) && (beats_row_q != '0) &&
+                      (rbeat_q == (beats_row_q - BW'(1)));
+  assign rd_eol2_o   = la_ok_c ? la_eol2_c
+                    : (state_q == S_BODY) && (beats_row_q != '0) &&
+                      (rbeat_next1_c == (beats_row_q - BW'(1)));
+  assign rd_issue    = ((state_q == S_BODY) || la_ok_c) && rd_valid_o && rd_ready_i;
   assign rd_issue2   = rd_issue && rd_valid2_o && rd_ready2_i;
   assign rd_issue_n_c = {1'b0, rd_issue} + {1'b0, rd_issue2};
 
@@ -509,12 +556,12 @@ module sxrv_dma #(
       sp_rd_q <= '0;
     end else begin
       if (rd_issue) begin
-        spipe_q[sp_wr_q] <= strb_now;
-        srow_q[sp_wr_q]  <= row_q[0];
+        spipe_q[sp_wr_q] <= (state_q == S_BODY) ? strb_now : '1;
+        srow_q[sp_wr_q]  <= (state_q == S_BODY) ? row_q[0] : 1'b0;
       end
       if (rd_issue2) begin
-        spipe_q[PTR'(sp_wr_q + PTR'(1))] <= strb_now2;
-        srow_q[PTR'(sp_wr_q + PTR'(1))]  <= row_next1_c[0];
+        spipe_q[PTR'(sp_wr_q + PTR'(1))] <= (state_q == S_BODY) ? strb_now2 : '1;
+        srow_q[PTR'(sp_wr_q + PTR'(1))]  <= (state_q == S_BODY) ? row_next1_c[0] : la_n1_row_c[0];
       end
       if (rd_issue)
         sp_wr_q <= sp_wr_q + (rd_issue2 ? PTR'(2) : PTR'(1));
@@ -539,12 +586,21 @@ module sxrv_dma #(
 
   assign pk_in_valid = (state_q == S_BODY) && body_wr_ok;
 
-  assign wr_valid_o = pack_q ? pk_out_valid : pk_in_valid;
+  // A body read beat can go straight to the destination write port when the elastic buffer is
+  // empty: the returned data and its issued strobe are already stable this cycle, and the write
+  // cursors name the same beat. If the destination stalls, the beat falls back into the normal
+  // FIFO entry path, so no beat can be lost. Packed transpose output keeps its own path.
+  logic wr_bypass_c;
+  assign wr_bypass_c = !pack_q && (state_q == S_BODY) && (fifo_cnt_q == '0) && rd_return;
+  assign wr_valid_o = pack_q ? pk_out_valid
+                    : (wr_bypass_c || body_wr_ok);
   assign wr_addr_o  = pack_q ? pk_out_addr
                     : dst_q + (ADDR_W'(wrow_q) * ADDR_W'(dstr_q)) + ADDR_W'(wbeat_q << sh_beat);
-  assign wr_data_o  = pack_q ? pk_out_data : fifo_data_q[wr_ptr_q];
-  assign wr_strb_o  = pack_q ? pk_out_strb : fifo_strb_q[wr_ptr_q];
-  assign wr_pop     = pack_q ? (pk_in_valid && pk_in_ready) : (pk_in_valid && wr_ready_i);
+  assign wr_data_o  = pack_q ? pk_out_data
+                    : (wr_bypass_c ? rd_data_i : fifo_data_q[wr_ptr_q]);
+  assign wr_strb_o  = pack_q ? pk_out_strb
+                    : (wr_bypass_c ? spipe_q[sp_rd_q] : fifo_strb_q[wr_ptr_q]);
+  assign wr_pop     = pack_q ? (pk_in_valid && pk_in_ready) : (wr_valid_o && wr_ready_i);
   assign rd_return  = rd_data_valid_i;
   assign occupancy  = {1'b0, fifo_cnt_q} + {1'b0, inflight_q};
 
@@ -765,6 +821,15 @@ module sxrv_dma #(
                   dst_panel_q <= panel_dst_f(aux_desc_i);
                   aux_exec_q  <= 1'b1;
                   state_q     <= S_BODY;
+                  // Same-cycle launch request(s): start the body cursors after what already
+                  // issued on this edge, and account for them in the in-flight occupancy.
+                  if (la_ok_c) begin
+                    if (rd_issue) begin
+                      rbeat_q    <= rd_issue2 ? la_n2_rb_c : la_n1_rb_c;
+                      row_q      <= rd_issue2 ? la_n2_row_c : la_n1_row_c;
+                      inflight_q <= rd_issue2 ? CNT'(2) : CNT'(1);
+                    end
+                  end
                 end else begin
                   dst_panel_q <= 1'b0;
                   aux_fault_o <= 1'b1;

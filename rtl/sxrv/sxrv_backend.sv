@@ -228,6 +228,13 @@ module sxrv_backend #(
   logic [N_LANES-1:0][4:0]      sfu_lane_flags;
   logic                         sfu_busy;
   logic [31:0]                  sfu_perf_done;
+  logic                         sfu_tbl_busy;
+  logic                         sfu_desc_arvalid, sfu_desc_arready;
+  logic [31:0]                  sfu_desc_araddr;
+  logic                         sfu_desc_rvalid, sfu_desc_rlast, sfu_desc_rready;
+  logic [63:0]                  sfu_desc_rdata;
+  logic [1:0]                   sfu_desc_rresp;
+  logic                         sfu_tbl_offer;
 
   // The kill is the single gate: a fill or drain asserted in the kill cycle was computed from
   // state that is being discarded on the same edge, and the register file would have already
@@ -282,6 +289,12 @@ module sxrv_backend #(
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_VFU)));
     sfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU)) ||
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_SFU)));
+    sfu_tbl_offer = 1'b0;
+    for (int unsigned p = 0; p < DISP_PORTS; p++)
+      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_SFU) &&
+          (disp_req_i[p].op == sxrv_pkg::OP_VSFU) &&
+          (disp_req_i[p].instr[31:26] == 6'd13))
+        sfu_tbl_offer = 1'b1;
   end
 
   always_comb begin
@@ -296,12 +309,20 @@ module sxrv_backend #(
       // memory offer waits for a bridge operation to finish; once accepted each owner cannot be
       // displaced mid-transfer.
       if (f == int'(sxrv_pkg::FU_HBLSU))
-        unit_gate[f] = holsu_ready && !mxu_bridge_busy;
+        unit_gate[f] = holsu_ready && !mxu_bridge_busy &&
+                       !sfu_tbl_busy && !sfu_tbl_offer;
       else if (f == int'(sxrv_pkg::FU_HOLSU))
-        unit_gate[f] = hblsu_ready && !mxu_bridge_busy;
+        unit_gate[f] = hblsu_ready && !mxu_bridge_busy &&
+                       !sfu_tbl_busy && !sfu_tbl_offer;
       else if (f == int'(sxrv_pkg::FU_MXU))
         unit_gate[f] = !(sxrv_pkg::sxrv_is_bridge(unit_req[f].op) &&
                          (hblsu_busy || holsu_busy));
+      else if ((f == int'(sxrv_pkg::FU_SFU)) &&
+               (unit_req[f].op == sxrv_pkg::OP_VSFU) &&
+               (unit_req[f].instr[31:26] == 6'd13))
+        // External table descriptor fetch owns the shared AXI read master while
+        // it is in flight and must not overlap a memory-unit transfer.
+        unit_gate[f] = !hblsu_busy && !holsu_busy && !mxu_bridge_busy;
       else if ((SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO) &&
                (f == int'(sxrv_pkg::FU_VFU)))
         // Path A shares the lane FP macro: one of VFU/SFU at a time.  If
@@ -465,7 +486,16 @@ module sxrv_backend #(
       .lane_busy_i  (sfu_lane_busy),
       .lane_done_i  (sfu_lane_done),
       .lane_flags_i (sfu_lane_flags),
-      .perf_done_o  (sfu_perf_done)
+      .perf_done_o  (sfu_perf_done),
+      .tbl_busy_o   (sfu_tbl_busy),
+      .desc_arvalid_o(sfu_desc_arvalid),
+      .desc_arready_i(sfu_desc_arready),
+      .desc_araddr_o (sfu_desc_araddr),
+      .desc_rvalid_i (sfu_desc_rvalid),
+      .desc_rdata_i  (sfu_desc_rdata),
+      .desc_rresp_i  (sfu_desc_rresp),
+      .desc_rlast_i  (sfu_desc_rlast),
+      .desc_rready_o (sfu_desc_rready)
   );
 
   // ---------------------------------------------------------------------------
@@ -812,26 +842,36 @@ module sxrv_backend #(
   // because a unit is not ready again until it has consumed every response of its own
   // operation. The read and write data inputs fan out to both, which is free because the idle
   // unit never asserts a ready.
-  assign mem_sel_holsu = holsu_busy;
+  logic mem_sel_sfu;
+  localparam logic [2:0] DESC_ARSIZE = 3'($clog2(AXI_DATA_W / 8));
 
-  assign axi_arid_o    = mem_sel_holsu ? holsu_axi_arid    : hb_axi_arid;
-  assign axi_araddr_o  = mem_sel_holsu ? holsu_axi_araddr  : hb_axi_araddr;
-  assign axi_arlen_o   = mem_sel_holsu ? holsu_axi_arlen   : hb_axi_arlen;
-  assign axi_arsize_o  = mem_sel_holsu ? holsu_axi_arsize  : hb_axi_arsize;
-  assign axi_arburst_o = mem_sel_holsu ? holsu_axi_arburst : hb_axi_arburst;
-  assign axi_arvalid_o = mem_sel_holsu ? holsu_axi_arvalid : hb_axi_arvalid;
-  assign axi_rready_o  = mem_sel_holsu ? holsu_axi_rready  : hb_axi_rready;
-  assign axi_awid_o    = mem_sel_holsu ? holsu_axi_awid    : hb_axi_awid;
-  assign axi_awaddr_o  = mem_sel_holsu ? holsu_axi_awaddr  : hb_axi_awaddr;
-  assign axi_awlen_o   = mem_sel_holsu ? holsu_axi_awlen   : hb_axi_awlen;
-  assign axi_awsize_o  = mem_sel_holsu ? holsu_axi_awsize  : hb_axi_awsize;
-  assign axi_awburst_o = mem_sel_holsu ? holsu_axi_awburst : hb_axi_awburst;
-  assign axi_awvalid_o = mem_sel_holsu ? holsu_axi_awvalid : hb_axi_awvalid;
-  assign axi_wdata_o   = mem_sel_holsu ? holsu_axi_wdata   : hb_axi_wdata;
-  assign axi_wstrb_o   = mem_sel_holsu ? holsu_axi_wstrb   : hb_axi_wstrb;
-  assign axi_wlast_o   = mem_sel_holsu ? holsu_axi_wlast   : hb_axi_wlast;
-  assign axi_wvalid_o  = mem_sel_holsu ? holsu_axi_wvalid  : hb_axi_wvalid;
-  assign axi_bready_o  = mem_sel_holsu ? holsu_axi_bready  : hb_axi_bready;
+  assign mem_sel_sfu   = sfu_tbl_busy;
+  assign mem_sel_holsu = holsu_busy && !mem_sel_sfu;
+
+  assign axi_arid_o    = mem_sel_sfu ? '0               : (mem_sel_holsu ? holsu_axi_arid    : hb_axi_arid);
+  assign axi_araddr_o  = mem_sel_sfu ? sfu_desc_araddr : (mem_sel_holsu ? holsu_axi_araddr  : hb_axi_araddr);
+  assign axi_arlen_o   = mem_sel_sfu ? 8'd0            : (mem_sel_holsu ? holsu_axi_arlen   : hb_axi_arlen);
+  assign axi_arsize_o  = mem_sel_sfu ? DESC_ARSIZE     : (mem_sel_holsu ? holsu_axi_arsize  : hb_axi_arsize);
+  assign axi_arburst_o = mem_sel_sfu ? 2'b01           : (mem_sel_holsu ? holsu_axi_arburst : hb_axi_arburst);
+  assign axi_arvalid_o = mem_sel_sfu ? sfu_desc_arvalid : (mem_sel_holsu ? holsu_axi_arvalid : hb_axi_arvalid);
+  assign axi_rready_o  = mem_sel_sfu ? sfu_desc_rready : (mem_sel_holsu ? holsu_axi_rready  : hb_axi_rready);
+  assign axi_awid_o    = mem_sel_sfu ? '0               : (mem_sel_holsu ? holsu_axi_awid    : hb_axi_awid);
+  assign axi_awaddr_o  = mem_sel_sfu ? 32'd0           : (mem_sel_holsu ? holsu_axi_awaddr  : hb_axi_awaddr);
+  assign axi_awlen_o   = mem_sel_sfu ? 8'd0            : (mem_sel_holsu ? holsu_axi_awlen   : hb_axi_awlen);
+  assign axi_awsize_o  = mem_sel_sfu ? DESC_ARSIZE     : (mem_sel_holsu ? holsu_axi_awsize  : hb_axi_awsize);
+  assign axi_awburst_o = mem_sel_sfu ? 2'b01           : (mem_sel_holsu ? holsu_axi_awburst : hb_axi_awburst);
+  assign axi_awvalid_o = mem_sel_sfu ? 1'b0            : (mem_sel_holsu ? holsu_axi_awvalid : hb_axi_awvalid);
+  assign axi_wdata_o   = mem_sel_sfu ? '0              : (mem_sel_holsu ? holsu_axi_wdata   : hb_axi_wdata);
+  assign axi_wstrb_o   = mem_sel_sfu ? '0              : (mem_sel_holsu ? holsu_axi_wstrb   : hb_axi_wstrb);
+  assign axi_wlast_o   = mem_sel_sfu ? 1'b0            : (mem_sel_holsu ? holsu_axi_wlast   : hb_axi_wlast);
+  assign axi_wvalid_o  = mem_sel_sfu ? 1'b0            : (mem_sel_holsu ? holsu_axi_wvalid  : hb_axi_wvalid);
+  assign axi_bready_o  = mem_sel_sfu ? 1'b0            : (mem_sel_holsu ? holsu_axi_bready  : hb_axi_bready);
+
+  assign sfu_desc_arready = mem_sel_sfu ? axi_arready_i : 1'b0;
+  assign sfu_desc_rvalid  = mem_sel_sfu ? axi_rvalid_i  : 1'b0;
+  assign sfu_desc_rdata   = axi_rdata_i[63:0];
+  assign sfu_desc_rresp   = axi_rresp_i;
+  assign sfu_desc_rlast   = axi_rlast_i;
 
   // ---------------------------------------------------------------------------
   // Units: the matrix unit, and the reserved slots (SFU, DMA, PERM and the encodings nothing
