@@ -2773,7 +2773,18 @@ section records what landed and keeps the remaining scope explicit. The independ
 `FU_SFU` dispatch slot, `C0_VSFU` custom-0 encoding (`funct3 = 100`, `funct6` sub-op),
 SEW-32/LMUL-1/unmasked-only restriction and `vmread`/`vst32` composition are real.
 `C0_VEXPAND` was moved out of `FU_SFU` to `FU_PERM` (the reserved null faults until
-the permutation unit exists), so SFU is not a catch-all slot.
+the permutation unit exists), so SFU is not a catch-all slot.  The P2 FP audit
+item is also closed in this pass: the lane FP macro now implements packed
+**4×FP16 (`fmt=3`) and 4×BF16 (`fmt=4`, fpnew `FP16ALT`)** alongside FP64/FP32,
+with the cvfpu configuration `FpFmtMask=5'b11101` plus per-format lane masking
+(FP64 lane 0, FP32 lanes 0-1, FP16/BF16 all four lanes) so inactive upper lanes
+no longer leak status flags.  The resolver implements SEW=16 and follows the
+Zvfbfa alternate-format contract: `vtype[8]` (altfmt) selects BF16 at SEW=16
+and is reserved (`vill`) for SEW>=32; SEW=8 remains unimplemented.  Element
+looping, operand staging and tail merge treat a granule as four 16-bit slots.
+End-to-end arithmetic is exercised with packed-granule SEW64 `vld`/`vst` data
+movement and OPFVV under SEW16/altfmt (`tb_sxrv_core` T41): native `vle16`/
+`vse16` memory encodings are still not decoded by the HBLSU in this pass.
 
 **Instruction subset and precise faults.** The supported sub-operations are
 `exp=0`, `exp2=1`, `log2=2`, `rcp=3`, `rsqrt=4`, `sin=5`, `cos=6`, `tanh=7`,
@@ -2811,21 +2822,34 @@ accumulate across elements and lanes as `{NV,DZ,OF,UF,NX}`; the special-value
 and FTZ rules for the older operations are unchanged from the header of
 `sxrv_sfu_range.sv`.
 
-**First-pass table directory (`tbl_sel`, `tbl_load`).** These are Path-B-only
-configuration operations and write no VRF destination (`writes_vreg = 0` in
-decode, so they never allocate a renamed register).  `tbl_load` uses the scalar
-operand `rs1` as an embedded-ROM descriptor: `rs1[7:4]` is a resident slot
-(0..15) and `rs1[3:0]` is a built-in table id (0..11); it binds the slot and
-marks it loaded.  `tbl_sel` uses `rs1[3:0]` as the slot to activate and completes
-only if that slot is loaded.  Invalid table ids and selection of an unloaded
-slot raise the precise illegal-instruction fault (`cause=2`, `tval=instr`); in
-Path-A mode both operations are rejected as LUT-path-only.  The no-write decode
-means table operations allocate no VRF register.  Arithmetic operations still
-use their own built-in tables in this pass: the external memory descriptor/DMA
-load and lookup dispatch that consumes the selected slot remain follow-on
-integration.  The state (`tbl_slot_q`, `tbl_loaded_q`, `tbl_sel_q`) lives in the
-SFU controller and is reset to empty/zero, survives non-kill execution, and is
-verified by `tb_sxrv_core` T40.
+**External-descriptor table directory (`tbl_sel`, `tbl_load`).** These are
+Path-B-only configuration operations and write no VRF destination
+(`writes_vreg = 0` in decode, so they never allocate a renamed register).
+`tbl_load` uses the scalar operand `rs1` as the **64-byte-aligned memory
+address of an external descriptor word**; the SFU controller fetches one
+single-beat AXI read over the backend's shared read master (the same master
+HBLSU/HOLSU use), parses the low 64 bits of the beat and binds a resident
+slot.  The descriptor word layout is `[63:32]` magic `32'h5354_3031` ("ST01"),
+`[31:24]` version `8'h01`, `[23:20]` resident slot (0..15), `[19:16]` built-in
+table id (0..11 in this pass), `[15:0]` reserved zero.  A wrong magic, version,
+nonzero reserved field or out-of-range table id completes with the precise
+illegal-instruction fault (`cause=2`, `tval=instr`) and leaves the slot
+unloaded; an AXI read error completes with `cause=5`; a misaligned `rs1` faults
+immediately without starting the fetch.  `tbl_sel` uses `rs1[3:0]` as the slot
+to activate and completes only if that slot is loaded; in Path-A mode both
+operations are rejected as LUT-path-only.  The no-write decode means table
+operations allocate no VRF register.  The fetch owns the shared AXI read master
+for its duration: the backend blocks HBLSU/HOLSU dispatch while a fetch is in
+flight or offered, and blocks `tbl_load` dispatch while either memory unit or
+a bridge operation is busy, so the fetch never overlaps a lane-memory transfer.
+The descriptor address is retained per slot (`tbl_desc_addr_q`) as metadata
+for the future coefficient-data transfer; arithmetic operations still use their
+own built-in tables in this pass, and lookup dispatch that consumes the
+selected slot remains follow-on integration.  The state (`tbl_slot_q`,
+`tbl_loaded_q`, `tbl_sel_q`, `tbl_desc_addr_q`) lives in the SFU controller,
+is reset to empty/zero, survives non-kill execution, and is verified by
+`tb_sxrv_core` T40 (in-memory descriptors at `0x2E000+`, malformed/misaligned
+faults, slots 3 and 15 end-to-end).
 
 **Path B (PWL/LUT), selected by `SFU_MODE = SFU_IMPL_PWL` (generator
 `sfu_mode = "pwl"`).** The generated coefficient ROM
@@ -2952,10 +2976,10 @@ milestone (not claimed here).
 | `tb_sxrv_sfu_micro` (`make sim-sfu`) | same 2 536 vectors + full 64-elem RCP (257 cycles), vta=0/1 tails, elems=0, packed distinct-half/special cases | **17 checks, 0 errors** |
 | `tb_sxrv_sfu_reduce` (`make sim-sfu`) | ordered vs unordered sum, max/min, NaN/Inf/FTZ flags, 8 integer ops at EW=32 plus EW=64 sum/min | **23 checks, 0 errors** |
 | `tb_sxrv_sfu_fpu` (`make sim-sfu-micro-fpu`) | real cvfpu two-stage multi-cycle, credit/backpressure, flush with outstanding FMA, packed FP32 true-FMA, FP64 OF\|NX, RUP | **18 checks, 0 errors** |
-| `tb_sxrv_core` T33–T40, Path B | new sin/cos/cosh end-to-end, table directory load/select/faults, old SFU suite, vl=0, VFU/SFU overlap, kill | **230 checks, 0 errors** |
-| `tb_sxrv_core` T33–T40, Path A behaviour (`sim-sfu-core-micro`) | same suite plus zero VFU/SFU overlap and Path-A table-op faults | **226 checks, 0 errors** |
-| `tb_sxrv_core` Path A real cvfpu (`sim-sfu-core-micro-fpu`) | T4c/T4d fflags/frm + T38 VFU→SFU→VFU handoff under RUP + T33–T40 | **224 checks, 0 errors** (real cvfpu) |
-| `sim-fpu` (`tb_sxrv_fp_fma` / `tb_sxrv_lane` / `tb_sxrv_core`) | 42 + 62 + 228 checks; real cvfpu Path-B core and L15/L16/L23 odd-vl masking | **all 0 errors** |
+| `tb_sxrv_core` T33–T41, Path B | new sin/cos/cosh end-to-end, external-descriptor table load/select/faults (T40), SEW16 FP16/BF16 arithmetic + BF16 overflow fflags (T41), old SFU suite, vl=0, VFU/SFU overlap, kill | **234 checks, 0 errors** |
+| `tb_sxrv_core` T33–T41, Path A behaviour (`sim-sfu-core-micro`) | same suite plus zero VFU/SFU overlap and Path-A table-op faults | **228 checks, 0 errors** |
+| `tb_sxrv_core` Path A real cvfpu (`sim-sfu-core-micro-fpu`) | T4c/T4d fflags/frm + T38 VFU→SFU→VFU handoff under RUP + T33–T41 | **228 checks, 0 errors** (real cvfpu) |
+| `sim-fpu` (`tb_sxrv_fp_fma` / `tb_sxrv_lane` / `tb_sxrv_core`) | 62 + 148 + 234 checks; real cvfpu Path-B core, L15/L16/L23 odd-vl masking, L24 packed FP16/BF16 lane checks, T40/T41 | **all 0 errors** |
 | `make gen-test` / `gen-check` / `make sfu-gen-check` | 16 generator unit tests + header/report drift + deterministic 3 456-entry ROM / 2 536-vector regeneration | **pass** |
 | `make ppa-sfu` | V0–V4 small-point sky130 measurements + conflict model + ROM option extrapolation | **prints comparison tables** |
 
@@ -2964,9 +2988,12 @@ readiness table, VIU dispatch, kill and retirement paths—not a mock. `sim-core
 and the existing matrix/DMA benches remain the regression gate for the shared
 backend changes.
 
-**What is not claimed yet.** Table load is a first-pass embedded-ROM directory
-(no external memory descriptor/DMA transfer yet, and arithmetic does not consume
-the selected slot); masked FP and SEW 64 SFU forms remain illegal; Path A is
+**What is not claimed yet.** Table load fetches and validates the external
+memory descriptor and binds its slot, but the coefficient-data transfer it
+describes is not implemented (slots bind to the built-in tables), arithmetic
+does not yet consume the selected slot, and native SEW16 `vle16`/`vse16` memory
+encodings remain undecoded (packed SEW64 loads/stores are the data-movement
+path for FP16/BF16); masked FP and SEW 64 SFU forms remain illegal; Path A is
 intentionally serialised at the backend; reduction is verified standalone but has
 not yet been assigned OP-V decode entries or wired to a VRF streaming path; the full
 GEMM+Softmax kernel therefore remains a follow-on integration item, while the

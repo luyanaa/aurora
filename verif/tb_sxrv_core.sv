@@ -3740,14 +3740,16 @@ module tb_sxrv_core #(
       check("T39 new ops with vl=0 complete without fault", fault_cnt == fc0);
     end
 
-    // ------------------- T40 first-pass vsfu.tbl_sel / vsfu.tbl_load directory
-    // First-pass table-directory semantics (documented in reports/16 §16.23):
-    //   tbl_load rs1[7:4] = resident slot (0..15), rs1[3:0] = built-in table id
-    //      (0..11); binds that slot in the Path-B table directory.
-    //   tbl_sel  rs1[3:0] = resident slot; succeeds only when the slot is loaded.
-    // Both are Path-B only; in Path-A mode they fault precisely with cause=2 and
-    // tval=instruction.  Arithmetic still uses its own built-in table until the
-    // external descriptor/DMA load and lookup dispatch are wired.
+    // ------------------- T40 external-descriptor vsfu.tbl_sel / vsfu.tbl_load
+    // Table-directory semantics (reports/16 §16.23):
+    //   tbl_load rs1 = 64-byte-aligned address of an external descriptor word in
+    //      memory.  The SFU fetches one AXI beat and parses the word:
+    //      [63:32] magic 0x53543031, [31:24] version 1, [23:20] slot,
+    //      [19:16] built-in table id (0..11), [15:0] reserved zero.  A malformed
+    //      descriptor faults with cause=2 and the instruction word in tval; a bus
+    //      read error faults with cause=5.
+    //   tbl_sel rs1[3:0] = resident slot; succeeds only when the slot is loaded.
+    // Both operations are Path-B only and write no VRF destination.
     begin
       localparam logic [63:0] VT32 = 64'h0000_0000_0000_0010;
       int unsigned fc0;
@@ -3765,44 +3767,70 @@ module tb_sxrv_core #(
         check("T40 tbl_sel of an unloaded slot faults precisely",
               (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
               (last_fault_tval[31:0] === bad_instr));
-        // Load slot 3 with built-in table 9 (SIN).
-        issue(enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0), 8'd193, 64'h39, 64'd64, VT32);
-        wait_idle(4000);
+        // Descriptor: magic ST01, version 1, slot 3, table 9 (SIN), reserved 0.
+        poke64(32'h2E000, 64'h5354_3031_0139_0000);
+        fc0 = fault_cnt;
+        issue(enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0), 8'd193, 64'h2E000, 64'd64, VT32);
+        wait_idle(8000);
         repeat (4) @(negedge clk);
-        check("T40 tbl_load binds slot 3 to built-in table SIN",
+        check("T40 external tbl_load fetches and binds slot 3 to SIN",
+              (fault_cnt == fc0) &&
               dut.i_backend.i_sfu.tbl_loaded_q[3] &&
-              (dut.i_backend.i_sfu.tbl_slot_q[3] == 4'd9));
+              (dut.i_backend.i_sfu.tbl_slot_q[3] == 4'd9) &&
+              (dut.i_backend.i_sfu.tbl_desc_addr_q[3] == 32'h0002_E000));
         // Select the loaded slot.
         issue(enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0), 8'd194, 64'h3, 64'd64, VT32);
         wait_idle(4000);
         repeat (4) @(negedge clk);
         check("T40 tbl_sel activates the loaded slot",
               dut.i_backend.i_sfu.tbl_sel_q == 4'd3);
-        // Invalid built-in table id 12 faults and leaves the slot unloaded.
+        // Descriptor with invalid built-in table id 12 faults and leaves slot 5 unloaded.
+        poke64(32'h2E040, 64'h5354_3031_015C_0000);
         bad_instr = enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0);
         fc0 = fault_cnt;
-        issue(bad_instr, 8'd195, 64'h5C, 64'd64, VT32); // slot 5 <<4 | 12
-        wait_idle(4000);
+        issue(bad_instr, 8'd195, 64'h2E040, 64'd64, VT32);
+        wait_idle(8000);
         repeat (4) @(negedge clk);
-        check("T40 tbl_load with table id 12 faults precisely",
+        check("T40 external descriptor with table id 12 faults precisely",
               (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
               (last_fault_tval[31:0] === bad_instr));
         check("T40 failed tbl_load leaves the slot unloaded",
               !dut.i_backend.i_sfu.tbl_loaded_q[5]);
+        // A descriptor with the wrong magic is rejected even with a valid slot/table pair.
+        poke64(32'h2E080, 64'hDEAD_BEEF_0121_0000);
+        bad_instr = enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0);
+        fc0 = fault_cnt;
+        issue(bad_instr, 8'd196, 64'h2E080, 64'd64, VT32);
+        wait_idle(8000);
+        repeat (4) @(negedge clk);
+        check("T40 malformed external descriptor faults precisely",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === bad_instr) &&
+              !dut.i_backend.i_sfu.tbl_loaded_q[6]);
+        // Misaligned descriptor address faults immediately (no AXI fetch).
+        bad_instr = enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0);
+        fc0 = fault_cnt;
+        issue(bad_instr, 8'd197, 64'h2E008, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 misaligned tbl_load descriptor address faults precisely",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === bad_instr));
         // Unloaded slot 7 still cannot be selected.
         bad_instr = enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0);
         fc0 = fault_cnt;
-        issue(bad_instr, 8'd196, 64'h7, 64'd64, VT32);
+        issue(bad_instr, 8'd198, 64'h7, 64'd64, VT32);
         wait_idle(4000);
         repeat (4) @(negedge clk);
         check("T40 tbl_sel of an unloaded slot 7 faults precisely",
               (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
               (last_fault_tval[31:0] === bad_instr));
         // Load and select the highest slot 15 with table 11 (COSH).
-        issue(enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0), 8'd197, 64'hFB, 64'd64, VT32);
-        wait_idle(4000);
+        poke64(32'h2E0C0, 64'h5354_3031_01FB_0000);
+        issue(enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0), 8'd199, 64'h2E0C0, 64'd64, VT32);
+        wait_idle(8000);
         repeat (4) @(negedge clk);
-        issue(enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0), 8'd198, 64'hF, 64'd64, VT32);
+        issue(enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0), 8'd235, 64'hF, 64'd64, VT32);
         wait_idle(4000);
         repeat (4) @(negedge clk);
         check("T40 tbl_load/tbl_sel slot 15 works",
@@ -3815,7 +3843,7 @@ module tb_sxrv_core #(
         // Path A rejects table-directory operations as LUT-path only.
         bad_instr = enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0);
         fc0 = fault_cnt;
-        issue(bad_instr, 8'd192, 64'h39, 64'd64, VT32);
+        issue(bad_instr, 8'd192, 64'h2E000, 64'd64, VT32);
         wait_idle(4000);
         repeat (4) @(negedge clk);
         check("T40 Path A rejects tbl_load precisely",
@@ -3833,6 +3861,85 @@ module tb_sxrv_core #(
               (last_fault_tval[31:0] === bad_instr));
         check("T40 Path A table operations allocate no VRF register", free_pr == free_before);
       end
+    end
+
+    // ---------------- T41 SEW16 FP16 / BF16 vector arithmetic end-to-end in the core
+    // The memory path still decodes only 64/32-bit transfers, so the test moves the
+    // packed 64-bit granules with vle64/vse64 (SEW 64) and executes the arithmetic
+    // under SEW 16 / zimm altfmt=1.  The vtype changes between instructions; the
+    // VRF holds the same bits and the lane repacks them as four 16-bit elements.
+    begin
+      localparam logic [63:0] VT64    = 64'h0000_0000_0000_0018; // SEW64 m1
+      localparam logic [63:0] VT16    = 64'h0000_0000_0000_0008; // SEW16 m1, FP16
+      localparam logic [63:0] VT16ALT = 64'h0000_0000_0000_0108; // SEW16 m1, BF16
+      int unsigned fc0;
+      logic ok;
+      logic [63:0] got64;
+      fc0 = fault_cnt;
+      for (int unsigned j = 0; j < 4; j++) begin
+        poke64(32'h39000 + j*8, 64'h4500_3400_C000_3E00); // FP16 A
+        poke64(32'h3A000 + j*8, 64'hC800_BE00_3800_4080); // FP16 B
+        poke64(32'h3B000 + j*8, 64'h0);
+        poke64(32'h3C000 + j*8, 64'h40A0_3E80_C000_3FC0); // BF16 A
+        poke64(32'h3D000 + j*8, 64'hC100_BFC0_3F00_4010); // BF16 B
+        poke64(32'h3E000 + j*8, 64'h0);
+      end
+      issue(enc_vld(5'd1, 5'd0), 8'd184, 64'h39000, 64'd4, VT64);
+      issue(enc_vld(5'd2, 5'd0), 8'd199, 64'h3A000, 64'd4, VT64);
+      issue(enc_vld(5'd4, 5'd0), 8'd235, 64'h3C000, 64'd4, VT64);
+      issue(enc_vld(5'd5, 5'd0), 8'd236, 64'h3D000, 64'd4, VT64);
+      wait_idle(20000);
+      issue(enc_opv_fp(sxrv_pkg::F6_VFADD, 5'd3, 5'd1, 5'd2),
+            8'd237, 64'd0, 64'd16, VT16);
+      issue(enc_opv_fp(sxrv_pkg::F6_VFADD, 5'd6, 5'd4, 5'd5),
+            8'd238, 64'd0, 64'd16, VT16ALT);
+      wait_idle(40000);
+      repeat (4) @(negedge clk);
+      issue(enc_vst(5'd3, 5'd0), 8'd239, 64'h3B000, 64'd4, VT64);
+      issue(enc_vst(5'd6, 5'd0), 8'd184, 64'h3E000, 64'd4, VT64);
+      wait_idle(40000);
+      repeat (4) @(negedge clk);
+      check("T41 SEW16 FP16/BF16 sequence raised no fault", fault_cnt == fc0);
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 4; j++) begin
+        peek64(32'h3B000 + j*8, got64);
+        if (got64 !== 64'hC200_BD00_BE00_4380) ok = 1'b0;
+        peek64(32'h3E000 + j*8, got64);
+        if (got64 !== 64'hC040_BFA0_BFC0_4070) ok = 1'b0;
+      end
+      check("T41 FP16 and BF16 altfmt results are exact across all four lanes", ok);
+`ifdef SXRV_USE_CVFPU
+      // Same shape with BF16 overflow: the packed multiply sets OF|NX in fflags and
+      // produces four per-lane infinities.
+      for (int unsigned j = 0; j < 4; j++) begin
+        poke64(32'h28000 + j*8, 64'hBF80_3F80_4000_7F7F);
+        poke64(32'h29000 + j*8, 64'h3F80_3F80_7F7F_4000);
+        poke64(32'h2A000 + j*8, 64'h0);
+      end
+      @(negedge clk);
+      fflags_clear = 1'b1;
+      @(negedge clk);
+      fflags_clear = 1'b0;
+      repeat (2) @(negedge clk);
+      issue(enc_vld(5'd7, 5'd0), 8'd235, 64'h28000, 64'd4, VT64);
+      issue(enc_vld(5'd8, 5'd0), 8'd236, 64'h29000, 64'd4, VT64);
+      wait_idle(20000);
+      issue(enc_opv_fp(sxrv_pkg::F6_VFMUL, 5'd9, 5'd7, 5'd8),
+            8'd237, 64'd0, 64'd16, VT16ALT);
+      wait_idle(40000);
+      repeat (4) @(negedge clk);
+      check("T41 BF16 packed overflow raises OF|NX in fflags",
+            (fflags & 5'b00101) == 5'b00101);
+      issue(enc_vst(5'd9, 5'd0), 8'd238, 64'h2A000, 64'd4, VT64);
+      wait_idle(40000);
+      repeat (4) @(negedge clk);
+      ok = 1'b1;
+      for (int unsigned j = 0; j < 4; j++) begin
+        peek64(32'h2A000 + j*8, got64);
+        if (got64 !== 64'hBF80_3F80_7F80_7F80) ok = 1'b0;
+      end
+      check("T41 BF16 packed overflow result is per-lane infinity", ok && (fault_cnt == fc0));
+`endif
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

@@ -269,6 +269,7 @@ module sxrv_vfu #(
         .epg_shift_i   (epg_shift),
       .frm_i         (frm_i),
         .vta_i         (vta),
+        .altfmt_i      (disp_req_i.vtype[8]),
         .sfu_start_i   (sfu_start_i),
         .sfu_op_i      (sfu_op_i),
         .sfu_pr_src2_i (sfu_pr_src2_i),

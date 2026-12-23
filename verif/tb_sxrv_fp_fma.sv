@@ -91,7 +91,7 @@ module tb_sxrv_fp_fma;
   // Shared stimulus: both engines see exactly the same inputs.
   logic        valid;
   logic [1:0]  op;
-  logic        fmt;
+  logic [2:0]  fmt;
   logic [63:0] a, b, c;
 
   logic        hw_ready, hw_valid;
@@ -178,7 +178,7 @@ module tb_sxrv_fp_fma;
   // ---------------------------------------------------------------------------
   task automatic run_vector(input string name,
                             input logic [1:0] vop,
-                            input logic vfmt,
+                            input logic [2:0] vfmt,
                             input logic [63:0] va, vb, vc,
                             input logic [63:0] exp_result,
                             input logic [4:0] exp_status,
@@ -212,15 +212,16 @@ module tb_sxrv_fp_fma;
     got_sw     = sw_result;
     got_status = hw_status;
 
-    // For FP32 only the low 32 result bits are meaningful.
-    exp_val = vfmt ? {32'h0, exp_result[31:0]} : exp_result;
-    got_hw = vfmt ? {32'h0, hw_result[31:0]}  : hw_result;
-    got_sw = vfmt ? {32'h0, sw_result[31:0]}  : sw_result;
+    // Scalar FP32 (fmt 1) keeps only its low 32 result bits; packed formats use all 64.
+    exp_val = (vfmt == 3'd1) ? {32'h0, exp_result[31:0]} : exp_result;
+    got_hw  = (vfmt == 3'd1) ? {32'h0, hw_result[31:0]}  : hw_result;
+    got_sw  = (vfmt == 3'd1) ? {32'h0, sw_result[31:0]}  : sw_result;
 
     vec_idx = vec_idx + 1;
     $display("");
     $display("[%0d] %-24s op=%b fmt=%s  a=%016h b=%016h c=%016h",
-             vec_idx, name, vop, vfmt ? "FP32" : "FP64", va, vb, vc);
+             vec_idx, name, vop, (vfmt == 3'd0) ? "FP64" : (vfmt == 3'd1) ? "FP32" :
+             (vfmt == 3'd2) ? "2xFP32" : (vfmt == 3'd3) ? "4xFP16" : "4xBF16", va, vb, vc);
 
     // ---- cvfpu: result bits and status flags ----
     hw_ok  = (got_hw == exp_val) && (got_status == exp_status);
@@ -256,7 +257,7 @@ module tb_sxrv_fp_fma;
   initial begin
     valid = 1'b0;
     op    = 2'b00;
-    fmt   = 1'b0;
+    fmt   = 3'd0;
     a     = 64'h0;
     b     = 64'h0;
     c     = 64'h0;
@@ -269,49 +270,76 @@ module tb_sxrv_fp_fma;
     $display("=== sxrv_fp_fma / sxrv_fp_fma_behav self-check ===");
 
     // FP64 -----------------------------------------------------------------
-    run_vector("fp64 add exact",      OP_ADD, 1'b0, 64'h3FF8000000000000, 64'h4002000000000000, 64'h0,
+    run_vector("fp64 add exact",      OP_ADD, 3'd0, 64'h3FF8000000000000, 64'h4002000000000000, 64'h0,
                64'h400E000000000000, ST_NONE, 1'b1);
-    run_vector("fp64 mul exact",      OP_MUL, 1'b0, 64'h4008000000000000, 64'h4014000000000000, 64'h0,
+    run_vector("fp64 mul exact",      OP_MUL, 3'd0, 64'h4008000000000000, 64'h4014000000000000, 64'h0,
                64'h402E000000000000, ST_NONE, 1'b1);
-    run_vector("fp64 mul exact neg",  OP_MUL, 1'b0, 64'hC004000000000000, 64'h4010000000000000, 64'h0,
+    run_vector("fp64 mul exact neg",  OP_MUL, 3'd0, 64'hC004000000000000, 64'h4010000000000000, 64'h0,
                64'hC024000000000000, ST_NONE, 1'b1);
     // fused a*b+c, result differs from a separately rounded mul then add
-    run_vector("fp64 fma fused",      OP_FMA, 1'b0, 64'h3FF0000002000000, 64'h3FF0000002000000, 64'hBFF0000000000000,
+    run_vector("fp64 fma fused",      OP_FMA, 3'd0, 64'h3FF0000002000000, 64'h3FF0000002000000, 64'hBFF0000000000000,
                64'h3E50000001000000, ST_NONE, 1'b0);
-    run_vector("fp64 sub sign flip",  OP_SUB, 1'b0, 64'h3FF8000000000000, 64'h4006000000000000, 64'h0,
+    run_vector("fp64 sub sign flip",  OP_SUB, 3'd0, 64'h3FF8000000000000, 64'h4006000000000000, 64'h0,
                64'hBFF4000000000000, ST_NONE, 1'b1);
-    run_vector("fp64 add tie even",   OP_ADD, 1'b0, 64'h3FF0000000000000, 64'h3CA0000000000000, 64'h0,
+    run_vector("fp64 add tie even",   OP_ADD, 3'd0, 64'h3FF0000000000000, 64'h3CA0000000000000, 64'h0,
                64'h3FF0000000000000, ST_NX, 1'b1);
-    run_vector("fp64 add inexact up", OP_ADD, 1'b0, 64'h3FF0000000000000, 64'h3CA8000000000000, 64'h0,
+    run_vector("fp64 add inexact up", OP_ADD, 3'd0, 64'h3FF0000000000000, 64'h3CA8000000000000, 64'h0,
                64'h3FF0000000000001, ST_NX, 1'b1);
-    run_vector("fp64 cancel to +0",   OP_ADD, 1'b0, 64'h3FF0000000000000, 64'hBFF0000000000000, 64'h0,
+    run_vector("fp64 cancel to +0",   OP_ADD, 3'd0, 64'h3FF0000000000000, 64'hBFF0000000000000, 64'h0,
                64'h0000000000000000, ST_NONE, 1'b1);
-    run_vector("fp64 sub cancel +0",  OP_SUB, 1'b0, 64'h4016000000000000, 64'h4016000000000000, 64'h0,
+    run_vector("fp64 sub cancel +0",  OP_SUB, 3'd0, 64'h4016000000000000, 64'h4016000000000000, 64'h0,
                64'h0000000000000000, ST_NONE, 1'b1);
-    run_vector("fp64 mul overflow",   OP_MUL, 1'b0, 64'h7FEFFFFFFFFFFFFF, 64'h4000000000000000, 64'h0,
+    run_vector("fp64 mul overflow",   OP_MUL, 3'd0, 64'h7FEFFFFFFFFFFFFF, 64'h4000000000000000, 64'h0,
                64'h7FF0000000000000, ST_OFNX, 1'b1);
-    run_vector("fp64 qnan propagate", OP_ADD, 1'b0, 64'h7FF8000000000000, 64'h3FF0000000000000, 64'h0,
+    run_vector("fp64 qnan propagate", OP_ADD, 3'd0, 64'h7FF8000000000000, 64'h3FF0000000000000, 64'h0,
                64'h7FF8000000000000, ST_NONE, 1'b1);
-    run_vector("fp64 snan raises NV", OP_ADD, 1'b0, 64'h7FF0000000000001, 64'h3FF0000000000000, 64'h0,
+    run_vector("fp64 snan raises NV", OP_ADD, 3'd0, 64'h7FF0000000000001, 64'h3FF0000000000000, 64'h0,
                64'h7FF8000000000000, ST_NV, 1'b0);
-    run_vector("fp64 inf times zero", OP_MUL, 1'b0, 64'h7FF0000000000000, 64'h0000000000000000, 64'h0,
+    run_vector("fp64 inf times zero", OP_MUL, 3'd0, 64'h7FF0000000000000, 64'h0000000000000000, 64'h0,
                64'h7FF8000000000000, ST_NV, 1'b0);
-    run_vector("fp64 inf minus inf",  OP_SUB, 1'b0, 64'h7FF0000000000000, 64'h7FF0000000000000, 64'h0,
+    run_vector("fp64 inf minus inf",  OP_SUB, 3'd0, 64'h7FF0000000000000, 64'h7FF0000000000000, 64'h0,
                64'h7FF8000000000000, ST_NV, 1'b0);
 
     // FP32 (result compared in the low 32 bits) -----------------------------
-    run_vector("fp32 add exact",      OP_ADD, 1'b1, 64'h000000003FC00000, 64'h0000000040100000, 64'h0,
+    run_vector("fp32 add exact",      OP_ADD, 3'd1, 64'h000000003FC00000, 64'h0000000040100000, 64'h0,
                64'h0000000040700000, ST_NONE, 1'b1);
-    run_vector("fp32 mul exact",      OP_MUL, 1'b1, 64'h0000000040400000, 64'h0000000040A00000, 64'h0,
+    run_vector("fp32 mul exact",      OP_MUL, 3'd1, 64'h0000000040400000, 64'h0000000040A00000, 64'h0,
                64'h0000000041700000, ST_NONE, 1'b1);
-    run_vector("fp32 sub sign flip",  OP_SUB, 1'b1, 64'h000000003FA00000, 64'h0000000040B00000, 64'h0,
+    run_vector("fp32 sub sign flip",  OP_SUB, 3'd1, 64'h000000003FA00000, 64'h0000000040B00000, 64'h0,
                64'h00000000C0880000, ST_NONE, 1'b1);
-    run_vector("fp32 add tie even",   OP_ADD, 1'b1, 64'h000000003F800000, 64'h0000000033800000, 64'h0,
+    run_vector("fp32 add tie even",   OP_ADD, 3'd1, 64'h000000003F800000, 64'h0000000033800000, 64'h0,
                64'h000000003F800000, ST_NX, 1'b1);
-    run_vector("fp32 mul overflow",   OP_MUL, 1'b1, 64'h000000007F7FFFFF, 64'h0000000040000000, 64'h0,
+    run_vector("fp32 mul overflow",   OP_MUL, 3'd1, 64'h000000007F7FFFFF, 64'h0000000040000000, 64'h0,
                64'h000000007F800000, ST_OFNX, 1'b1);
-    run_vector("fp32 qnan propagate", OP_ADD, 1'b1, 64'h000000007FC00000, 64'h000000003F800000, 64'h0,
+    run_vector("fp32 qnan propagate", OP_ADD, 3'd1, 64'h000000007FC00000, 64'h000000003F800000, 64'h0,
                64'h000000007FC00000, ST_NONE, 1'b1);
+
+    // FP16 packed (fmt 3: four 16-bit lanes, slot 0 is the low halfword) ---------
+    run_vector("fp16 add exact",      OP_ADD, 3'd3, 64'h45003400C0003E00, 64'hC800BE0038004080, 64'h0,
+               64'hC200BD00BE004380, ST_NONE, 1'b1);
+    run_vector("fp16 sub exact",      OP_SUB, 3'd3, 64'h45003400C0003E00, 64'hC800BE0038004080, 64'h0,
+               64'h4A803F00C100BA00, ST_NONE, 1'b1);
+    run_vector("fp16 mul exact",      OP_MUL, 3'd3, 64'h45003400C0003E00, 64'h4000C40038004100, 64'h0,
+               64'h4900BC00BC004380, ST_NONE, 1'b1);
+    run_vector("fp16 mul overflow",   OP_MUL, 3'd3, 64'hBC003C0040007BFF, 64'h3C003C007BFF4000, 64'h0,
+               64'hBC003C007C007C00, ST_OFNX, 1'b1);
+    // Fused FP16: (1+2^-10)^2 - (1+2^-9) = 2^-20 = 0x0010, while separate mul+add
+    // rounds the product to 1+2^-9 and annihilates to zero.
+    run_vector("fp16 fma fused",      OP_FMA, 3'd3, 64'h40003C003C013C01, 64'h40003C003C013C01,
+               64'h00000000BC02BC02, 64'h44003C0000100010, ST_NONE, 1'b1);
+
+    // BF16 packed (fmt 4: four 16-bit lanes, fpnew FP16ALT) ----------------------
+    run_vector("bf16 add exact",      OP_ADD, 3'd4, 64'h40A03E80C0003FC0, 64'hC100BFC03F004010, 64'h0,
+               64'hC040BFA0BFC04070, ST_NONE, 1'b1);
+    run_vector("bf16 sub exact",      OP_SUB, 3'd4, 64'h40A03E80C0003FC0, 64'hC100BFC03F004010, 64'h0,
+               64'h41503FE0C020BF40, ST_NONE, 1'b1);
+    run_vector("bf16 mul exact",      OP_MUL, 3'd4, 64'h40A03E80C0003FC0, 64'h4000C0803F004020, 64'h0,
+               64'h4120BF80BF804070, ST_NONE, 1'b1);
+    run_vector("bf16 mul overflow",   OP_MUL, 3'd4, 64'hBF803F8040007F7F, 64'h3F803F807F7F4000, 64'h0,
+               64'hBF803F807F807F80, ST_OFNX, 1'b1);
+    // Fused BF16: (1+2^-7)^2 - (1+2^-6) = 2^-14 = 0x3880.
+    run_vector("bf16 fma fused",      OP_FMA, 3'd4, 64'h40003F803F813F81, 64'h40003F803F813F81,
+               64'h00000000BF82BF82, 64'h40803F8038803880, ST_NONE, 1'b1);
 
     // ------------------------------------------------------- pipelined admission credit
     // Present one operation per cycle for long enough to overrun a four-entry buffer if admission were
@@ -330,7 +358,7 @@ module tb_sxrv_fp_fma;
       lost        = 1'b0;
       wrong       = 1'b0;
       op    = OP_ADD;
-      fmt   = 1'b0;
+      fmt   = 3'd0;
       a     = 64'h3FF0000000000000;        // 1.0
       b     = 64'h3FF0000000000000;        // 1.0
       c     = 64'h0;
@@ -404,7 +432,7 @@ module tb_sxrv_fp_fma;
       bit          got0, got1;
 
       op    = OP_ADD;
-      fmt   = 1'b0;
+      fmt   = 3'd0;
       a     = 64'h3FF0000000000000;        // 1.0
       b     = 64'h3FF0000000000000;        // 1.0
       c     = 64'h0;

@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: SHL-2.0
 //
 // SX-RV floating-point FMA for one lane: an integration wrapper around ETH Zurich's
-// cvfpu (FPnew) `fpnew_top`, restricted to scalar FP64 + FP32 fused multiply-add
-// (add / sub / mul / fma).  Division, square root, non-compute and conversion
-// operation groups are *disabled* at elaboration time through a locked
-// fpnew_pkg::fpu_implementation_t, so no div/sqrt, no noncomp/classify and no
-// casting hardware is generated; FP16/FP8/FP16ALT and all vectorial (SIMD)
-// support are switched off in the locked fpnew_pkg::fpu_features_t.
+// cvfpu (FPnew) `fpnew_top`, restricted to FP64, FP32, FP16 and BF16 (FP16ALT)
+// fused multiply-add (add / sub / mul / fma).  Division, square root, non-compute
+// and conversion operation groups are *disabled* at elaboration time through a
+// locked fpnew_pkg::fpu_implementation_t, so no div/sqrt, no noncomp/classify and
+// no casting hardware is generated.  Vectorial (SIMD) support is enabled so one
+// 64-bit granule carries two packed binary32, four packed binary16 or four packed
+// bfloat16 elements.
 //
 // Interface
 // ---------
@@ -34,8 +35,8 @@
 //   10 : result = a * b
 //   11 : result = a * b + c        (single rounding, true FMA)
 //
-// Format encoding (fmt_i)
-// -----------------------
+// Format encoding (fmt_i, 3 bits)
+// -------------------------------
 //   0 : FP64, a_i/b_i/c_i are IEEE-754 binary64 patterns.
 //   1 : FP32, the value is in the low 32 bits of a_i/b_i/c_i.  The upper 32 bits
 //       are forced to all ones (RISC-V NaN-boxing) so that fpnew's NaN-box check
@@ -45,6 +46,10 @@
 //       issued with vectorial_op_i high, which also *disables* the NaN-box check
 //       (fpnew_top forces is_boxed when vectorial), so the halves go in verbatim.
 //       One such operation retires two elements of a SEW-32 vector.
+//   3 : four packed binary16 (FP16), one per 16-bit lane.  Vectorial; retires
+//       four elements of a SEW-16 vector.
+//   4 : four packed bfloat16 (FP16ALT), one per 16-bit lane.  Vectorial; retires
+//       four elements of a SEW-16 altfmt vector.
 //
 // status_o is the fpnew status vector, {NV, DZ, OF, UF, NX} (status_o[0] = NX,
 // status_o[4] = NV).  Rounding is hard-wired to round-to-nearest-even.
@@ -69,7 +74,7 @@ module sxrv_fp_fma #(
     input  logic                valid_i,
     output logic                ready_o,
     input  logic [1:0]          op_i,       // 00 add, 01 sub, 10 mul, 11 fused multiply-add
-    input  logic [1:0]          fmt_i,      // 0 FP64, 1 one FP32 (low half), 2 two packed FP32
+    input  logic [2:0]          fmt_i,      // 0 FP64, 1 FP32, 2 2xFP32, 3 4xFP16, 4 4xBF16
     input  logic [2:0]          rm_i,       // RISC-V frm: 000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM
     input  logic [63:0]         a_i,
     input  logic [63:0]         b_i,
@@ -88,7 +93,7 @@ module sxrv_fp_fma #(
       Width:         int'(WIDTH), // 64: FP64 needs the full lane width
       EnableVectors: 1'b1,       // two binary32 lanes per 64-bit word, see fmt_i = 2
       EnableNanBox:  1'b1,       // RISC-V NaN-boxing check (handled below)
-      FpFmtMask:     5'b11000,   // FP32 and FP64 only (index 0 = FP32, 1 = FP64)
+      FpFmtMask:     5'b11101,   // FP64, FP32, FP16 and FP16ALT (BF16); FP8 off
       IntFmtMask:    4'b0000     // no integer formats: CONV is disabled
   };
 
@@ -128,18 +133,18 @@ module sxrv_fp_fma #(
   // Elements per 64-bit word: one binary64, or two binary32 once vectors are enabled. fpnew
   // derives the same number itself (`max_num_lanes = Width / min_fp_width`), and it sizes
   // simd_mask_i from it, so the two must agree or the port width is wrong.
-  localparam int unsigned NUM_LANES = WIDTH / 32;
+  localparam int unsigned NUM_LANES = fpnew_pkg::max_num_lanes(WIDTH, FPU_FEATURES.FpFmtMask, 1'b1);
 
-  // fmt_i = 2 means "two packed binary32": a vectorial operation, no NaN-boxing.
+  // Formats 2, 3 and 4 are packed vectorial operations; 0 and 1 are scalar.  Packed operands
+  // are passed through untouched: every lane is a live element, and fpnew skips the NaN-box
+  // check entirely when vectorial_op_i is high.
   logic is_vectorial;
-  assign is_vectorial = (fmt_i == 2'd2);
+  assign is_vectorial = (fmt_i >= 3'd2);
 
   function automatic logic [WIDTH-1:0] nan_box(input logic [63:0] value, input logic is_fp32);
     nan_box = is_fp32 ? {32'hFFFF_FFFF, value[31:0]} : value;
   endfunction
 
-  // Packed operands are passed through untouched: both halves are live elements, and fpnew
-  // skips the NaN-box check entirely when the operation is vectorial.
   function automatic logic [WIDTH-1:0] opnd(input logic [63:0] value, input logic is_fp32);
     opnd = (is_vectorial || !is_fp32) ? value : nan_box(value, is_fp32);
   endfunction
@@ -168,28 +173,36 @@ module sxrv_fp_fma #(
   always_comb begin : op_translate
     fpu_op      = fpnew_pkg::ADD;
     fpu_op_mod  = 1'b0;
-    // fpnew's ADDMUL selects the arithmetic from src_fmt + vectorial_op: FP32 with vectors
-    // enabled is a two-lane packed operation, FP32 without is the scalar NaN-boxed one.
-    fpu_fmt     = (fmt_i == 2'd0) ? fpnew_pkg::FP64 : fpnew_pkg::FP32;
+    // fpnew's ADDMUL selects the arithmetic from src_fmt and the lane count from the
+    // configured format mask; scalar FP32 still gets NaN-boxed, packed formats never are.
+    unique case (fmt_i)
+      3'd0:    fpu_fmt = fpnew_pkg::FP64;
+      3'd3:    fpu_fmt = fpnew_pkg::FP16;
+      3'd4:    fpu_fmt = fpnew_pkg::FP16ALT;
+      default: fpu_fmt = fpnew_pkg::FP32;
+    endcase
     fpu_operands = '{default: '0};
-
     unique case (op_i)
       2'b00: begin  // a + b : first addend in operands[1], second in operands[2]
         fpu_op      = fpnew_pkg::ADD;
-        fpu_operands = {opnd(b_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0)};
+        fpu_operands = {opnd(b_i, fmt_i == 3'd1), opnd(a_i, fmt_i == 3'd1),
+                        opnd(a_i, fmt_i == 3'd1)};
       end
       2'b01: begin  // a - b : ADD with the addend sign inverted (fpnew's SUB encoding)
         fpu_op      = fpnew_pkg::ADD;
         fpu_op_mod  = 1'b1;
-        fpu_operands = {opnd(b_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0)};
+        fpu_operands = {opnd(b_i, fmt_i == 3'd1), opnd(a_i, fmt_i == 3'd1),
+                        opnd(a_i, fmt_i == 3'd1)};
       end
       2'b10: begin  // a * b : addend unused, tied to a boxed zero
         fpu_op      = fpnew_pkg::MUL;
-        fpu_operands = {opnd(ZERO64, fmt_i != 2'd0), opnd(b_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0)};
+        fpu_operands = {opnd(ZERO64, fmt_i == 3'd1), opnd(b_i, fmt_i == 3'd1),
+                        opnd(a_i, fmt_i == 3'd1)};
       end
       default: begin  // 2'b11: a * b + c
         fpu_op      = fpnew_pkg::FMADD;
-        fpu_operands = {opnd(c_i, fmt_i != 2'd0), opnd(b_i, fmt_i != 2'd0), opnd(a_i, fmt_i != 2'd0)};
+        fpu_operands = {opnd(c_i, fmt_i == 3'd1), opnd(b_i, fmt_i == 3'd1),
+                        opnd(a_i, fmt_i == 3'd1)};
       end
     endcase
   end
@@ -206,13 +219,31 @@ module sxrv_fp_fma #(
   logic [WIDTH-1:0]   fpu_result;
   fpnew_pkg::status_t fpu_status;
 
+  // Enable the SIMD mask and select the lanes the requested format actually uses:
+  // FP64 uses lane 0, scalar/packed FP32 uses lanes 0..1, and packed FP16/BF16 uses
+  // all four 16-bit lanes.  Without this the wider formats leave the upper lanes
+  // unmasked; those lanes are not part of the result but their status word would be
+  // ORed into status_o (the L23 regression caught exactly that).
+  logic [NUM_LANES-1:0] fpu_lane_mask;
+  always_comb begin
+    fpu_lane_mask = '0;
+    unique case (fmt_i)
+      3'd0:    fpu_lane_mask[0] = 1'b1;
+      3'd1, 3'd2: begin
+        fpu_lane_mask[0] = 1'b1;
+        fpu_lane_mask[1] = 1'b1;
+      end
+      default: fpu_lane_mask = '1;
+    endcase
+  end
+
   fpnew_top #(
       .Features       (FPU_FEATURES),
       .Implementation (FPU_IMPL),
       .DivSqrtSel     (fpnew_pkg::PULP),  // inert: DIVSQRT is DISABLED
       .TagType        (logic),
       .TrueSIMDClass  (0),
-      .EnableSIMDMask (0)
+      .EnableSIMDMask (1)
   ) i_fpnew_top (
       .clk_i,
       .rst_ni,
@@ -225,7 +256,7 @@ module sxrv_fp_fma #(
       .int_fmt_i     (fpnew_pkg::INT64),  // unused: the CONV group is disabled
       .vectorial_op_i(is_vectorial),
       .tag_i         (1'b0),
-      .simd_mask_i   ({NUM_LANES{1'b1}}), // every lane active, masking is the lane's job
+      .simd_mask_i   (fpu_lane_mask), // lanes belonging to the selected format
       .in_valid_i    (fpu_in_valid),
       .in_ready_o    (fpu_in_ready),
       .flush_i       (flush_i),
@@ -431,6 +462,8 @@ endmodule
 //   * add/sub/mul are single-rounded IEEE-754 binary64 operations (that part is
 //     exact by construction: `real` is binary64);
 //   * packed FP32 (fmt_i = 2) is two such double-rounded binary32 operations;
+//   * packed FP16/BF16 (fmt_i = 3/4) uses the package's RNE binary16/bfloat16
+//     packers over host double arithmetic;
 //   * FP32 (fmt_i = 1) is computed in binary64 and then rounded to binary32,
 //     i.e. it is *double rounded*.  For every vector in verif/tb_sxrv_fp_fma.sv
 //     that is provably identical to a true binary32 operation, but binary32 FMA
@@ -454,7 +487,7 @@ module sxrv_fp_fma_behav #(
     input  logic                valid_i,
     output logic                ready_o,
     input  logic [1:0]          op_i,       // 00 add, 01 sub, 10 mul, 11 fused multiply-add
-    input  logic [1:0]          fmt_i,      // 0 FP64, 1 one FP32 (low half), 2 two packed FP32
+    input  logic [2:0]          fmt_i,      // 0 FP64, 1 FP32, 2 2xFP32, 3 4xFP16, 4 4xBF16
     input  logic [2:0]          rm_i,       // RISC-V frm: 000 RNE, 001 RTZ, 010 RDN, 011 RUP, 100 RMM
     input  logic [63:0]         a_i,
     input  logic [63:0]         b_i,
@@ -504,10 +537,46 @@ module sxrv_fp_fma_behav #(
     return {hi[31:0], lo[31:0]};
   endfunction
 
-  function automatic logic [63:0] eval_any(input logic [1:0] op, input logic [1:0] fmt,
+  // Four packed 16-bit lanes: binary16 (fmt 3) or bfloat16 (fmt 4).
+  function automatic logic [15:0] eval_half(input logic [1:0] op, input logic is_bf16,
+                                            input logic [15:0] a, input logic [15:0] b,
+                                            input logic [15:0] c);
+    real ra, rb, rc, ry;
+    begin
+      ra = is_bf16 ? sxrv_pkg::sxrv_bf16_to_real(a) : sxrv_pkg::sxrv_f16_to_real(a);
+      rb = is_bf16 ? sxrv_pkg::sxrv_bf16_to_real(b) : sxrv_pkg::sxrv_f16_to_real(b);
+      rc = is_bf16 ? sxrv_pkg::sxrv_bf16_to_real(c) : sxrv_pkg::sxrv_f16_to_real(c);
+      unique case (op)
+        2'b00:   ry = ra + rb;
+        2'b01:   ry = ra - rb;
+        2'b10:   ry = ra * rb;
+        default: ry = (ra * rb) + rc;
+      endcase
+      return is_bf16 ? sxrv_pkg::sxrv_real_to_bf16(ry) : sxrv_pkg::sxrv_real_to_f16(ry);
+    end
+  endfunction
+
+  function automatic logic [63:0] eval_packed16(input logic [1:0] op, input logic is_bf16,
+                                                input logic [63:0] a, input logic [63:0] b,
+                                                input logic [63:0] c);
+    logic [63:0] r;
+    begin
+      r = 64'd0;
+      for (int unsigned k = 0; k < 4; k++)
+        r[k*16 +: 16] = eval_half(op, is_bf16, a[k*16 +: 16], b[k*16 +: 16], c[k*16 +: 16]);
+      return r;
+    end
+  endfunction
+
+  function automatic logic [63:0] eval_any(input logic [1:0] op, input logic [2:0] fmt,
                                            input logic [63:0] a, input logic [63:0] b,
                                            input logic [63:0] c);
-    return (fmt == 2'd2) ? eval_packed(op, a, b, c) : eval_op(op, fmt != 2'd0, a, b, c);
+    unique case (fmt)
+      3'd2:    return eval_packed(op, a, b, c);
+      3'd3:    return eval_packed16(op, 1'b0, a, b, c);
+      3'd4:    return eval_packed16(op, 1'b1, a, b, c);
+      default: return eval_op(op, fmt != 3'd0, a, b, c);
+    endcase
   endfunction
 
   logic              out_valid_q;
