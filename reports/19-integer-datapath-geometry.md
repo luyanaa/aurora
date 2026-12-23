@@ -320,7 +320,90 @@ and it is the reason that defect is a section rather than a footnote.
    so every row measured the width-multiplexed structure. The flow now flattens before the
    mapping, and the four widths differ as they should.
 
-## 19.9 The boundaries
+## 19.9 The merge with the upstream work
+
+The local branch was two commits behind `origin/main`, and the two commits were the SFU
+(trig/cosh/table ops, the cvfpu validation path, the PPA comparison) and the matrix-stream
+rework. Merging them was not a merge of two different designs: the local tree turned out to
+be an *older snapshot* of both, because the same work had been left uncommitted here while
+it was committed elsewhere. The reconciliation was therefore mostly "take upstream's" - with
+three things that were not.
+
+**The FP fix had to be re-expressed.** Upstream's fix to the lane's floating-point path
+(arriving with the SFU commit) zeroes the operands of an inactive half of the granule, so
+that a discarded element cannot leak NV/OF/UF/NX into the operation's sticky flags, and it
+writes the whole granule with the old destination's element merged back into the half that
+was not computed. Both halves of that are written against the old two-halves geometry
+(`epg2_q`, `dat_hi`), which this round replaced. The port is per slot: the queue carries
+the mask of the slots the macro-cell computed, an uncomputed slot's operands are zeroed,
+and the write merge takes each uncomputed slot back from the old destination. The result is
+the same property as upstream's, expressed in the geometry the tree now has - and it closes
+the FP tail-merge gap this report listed a moment earlier as a boundary.
+
+**The matrix area had to be un-oldered.** The local snapshot had removed three things that
+upstream's rework depends on: the matrix wait's separate acknowledgement (`mxwait_ack_o`,
+a different namespace from the DMA completion bitmap), the operand store's `clear_ready`
+path, and the producer's `busy` input to the group manager. Those deletions were an
+in-progress state of work that upstream has since finished and validated; keeping them would
+have left the tree with upstream's group manager and upstream's operand store wired to a
+backend and a sequencer from before the rework. They are restored.
+
+**The Makefile needed both sides.** Upstream added the SFU targets and the SFU package to
+the SoC file list; this round added the integer targets and the integer package. Both lists
+are kept.
+
+What the merge did *not* touch is the integer work: the geometry, the element policy, the
+four leaves and the integer package are the same files with the same content as before the
+merge, except for the FP hunks in the lane. The one thing to watch in the merged tree is
+that the SFU and matrix benches now run upstream's code, so a green gate after the merge is
+a statement about upstream's state as much as about this round's.
+
+### 19.9.1 What the merged gate found
+
+The gate failed, and the failure was worth having.
+
+**The lane bench's SEW-32 tests had been dead on both sides.** Upstream renamed the lane's
+geometry port from `sew32_i` to `epg_shift_i` when it generalised the granule, but the bench
+kept driving the old name. Verilator reports a connection to a port that does not exist as
+`PINNOTFOUND`, which is a *warning*, so the bench still compiled - with the pin dangling.
+The consequence is worse than a build error: every check that wanted SEW 32 ran against a
+lane that was told SEW 64. Checked directly, in a worktree at upstream's tip (`73a01d3`),
+the lane bench reports `checks=60 errors=0` - and its floating-point block, which asks for
+SEW 32, passes at SEW 64, where there is no second element in the granule to be inactive in
+the first place. The check is green and it is checking nothing.
+
+This side had the same dangling name, for the same reason and with the same cause: the
+geometry port replaced the flag, and the bench was ported with it - except for one block,
+the L23 floating-point test, whose two `sew32 = ...` assignments were left behind. Here the
+declaration went away with the port, so Verilator stopped with `Can't find definition of
+variable: 'sew32'` and the merged gate stopped at `sim`. The pre-merge gate had been green
+because it ran *before* the last bench edit; the commit that carried the geometry outran its
+own gate. That is the cost of a gate that is run once at the end of a long session instead
+of once per change.
+
+**Porting L23 onto the geometry found a real gap.** The block is now driven by
+`epg_shift = 2'd1`, so it runs at SEW 32 for the first time, and at SEW 32 the test says
+something the lane was not saying: under `vta = 1` the inactive high element of the last
+granule must still hold the old destination's element in the renamed destination. The lane
+wrote the cell's arithmetic on zeroed operands there instead, because the old destination
+was never read: the accumulator - which *is* the old destination - was only requested when
+the tail had to be written back, and under `vta = 1` the tail is not written back. The
+floating-point path writes the whole granule, so it always needs the old destination when it
+did not compute every element of that granule, and the request rule now says so: the
+accumulator is read when the granule's last element is past `vl` and the operation is either
+tail-undisturbed or floating-point. The cost is one bank access, and only for a granule
+that really has an element the cell did not compute - never at `vl == VLMAX`, where every
+element is computed.
+
+The value the test now sees is the old destination's element, which is stronger than the
+architecture requires (under `vta = 1` the tail is agnostic) and consistent with what the
+tail-undisturbed case does. The alternative - letting the floating-point path write the
+policy's byte map, so that the agnostic tail is not written at all - is the shape the
+floating-point path will take when the mask arrives; it is a larger change than this
+round's, and it would make the renamed destination's tail hold whatever the register's
+previous owner left there.
+
+## 19.10 The boundaries
 
 - **Three of the eight files in the intended layout do not exist yet.**
   `sxrv_int_fixed.sv`, `sxrv_int_mul.sv` and `sxrv_int_div.sv` belong to the
@@ -344,15 +427,21 @@ and it is the reason that defect is a section rather than a footnote.
   mask input to all ones, so the policy's masked path is present and unexercised by the
   machine. Masked arithmetic is a separate piece of work, and it will arrive with the
   mask unit rather than with the geometry.
-- **The floating-point path still uses its own strobe.** The FP result queue keeps the
-  old `BE_LOW`/`BE_FULL` rule rather than the policy's byte map, because the macro-cell
-  returns two packed binary32 results and the queue holds them in their own format. The
-  integer path is the policy's; the FP path is not yet.
-- **The rename story is unchanged.** A masked-off or tail element takes its value from
-  the old destination mapping, and the accumulator read is issued only when a slot of the
-  granule has to be merged. That rule was in place before this round and has not moved.
+- **The floating-point path still keeps its own strobe.** The FP result queue does not use
+  the policy's byte map, because the macro-cell returns two packed binary32 results and the
+  queue holds them in their own format. What it *does* do now is the right thing per slot:
+  an uncomputed slot's operands are zeroed, so a discarded element cannot leak NV/OF/UF/NX
+  into the operation's sticky flags, and the write merge takes every uncomputed slot back
+  from the old destination instead of writing only the low half. The integer path is the
+  policy's; the FP path is not, and the difference is now a difference of *shape* rather
+  than of correctness.
+- **The rename story has moved by one case.** A masked-off or tail element takes its value
+  from the old destination mapping, and the accumulator read is issued only when a slot of
+  the granule has to be merged. The floating-point path is now part of that rule: it writes
+  the whole granule, so it reads the old destination whenever the cell did not compute every
+  element of the granule - which under `vta = 1` means the agnostic tail as well.
 
-## 19.10 What is next
+## 19.11 What is next
 
 The milestones that follow this one, in the order they were set out:
 

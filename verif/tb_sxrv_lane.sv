@@ -896,7 +896,7 @@ module tb_sxrv_lane;
     begin
       logic [63:0] got;
       logic [63:0] old_tail;
-      sew32 = 1'b1;
+      epg_shift = 2'd1;   // SEW 32: two elements per granule
       vta   = 1'b0;
       old_tail = 64'hA5A5_5A5A_1234_5678;
       // Low half 1.0 + 2.0 is exact; high half max-finite + max-finite would set OF|NX if the
@@ -929,7 +929,7 @@ module tb_sxrv_lane;
       check("L23 vta=1 odd-vl high tail is preserved in the renamed destination",
             got[63:32] === 32'hBEEF_0001);
       check("L23 vta=1 odd-vl inactive high half raises no flags", op_flags === 5'd0);
-      sew32 = 1'b0;
+      epg_shift = 2'd0;
       vta   = 1'b0;
     end
 

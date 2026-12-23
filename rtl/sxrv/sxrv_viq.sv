@@ -56,6 +56,9 @@ module sxrv_viq #(
     // Retires the tag: the wait consuming a completion is what clears the level, so a tag can be
     // reused once its wait has retired and not before (reports/16 section 16.10.3).
     output logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_o,
+    // A matrix-stream wait acknowledges its group slot separately from the DMA completion bitmap.
+    // The two wait instructions share an encoding family but not a namespace.
+    output logic [sxrv_pkg::DMA_TAGS-1:0] mxwait_ack_o,
     // Retire
     output logic                    retire_valid_o,
     input  logic                    retire_ack_i,
@@ -691,10 +694,14 @@ module sxrv_viq #(
   // The pulse is not gated by the entry's fault: a faulting wait consumes its fault bit at
   // retirement too, while the fault itself travels separately through the result/fault path.
   always_comb begin
-    dma_ack_o = '0;
-    if (!flush_i && retire_valid_o && retire_ack_i && ent[head].valid &&
-        (ent[head].is_dmawait || ent[head].is_mxwait))
-      dma_ack_o[ent[head].dma_tag] = 1'b1;
+    dma_ack_o    = '0;
+    mxwait_ack_o = '0;
+    if (!flush_i && retire_valid_o && retire_ack_i && ent[head].valid) begin
+      if (ent[head].is_dmawait)
+        dma_ack_o[ent[head].dma_tag] = 1'b1;
+      if (ent[head].is_mxwait)
+        mxwait_ack_o[ent[head].dma_tag] = 1'b1;
+    end
   end
 
   // ---------------------------------------------------------------------------

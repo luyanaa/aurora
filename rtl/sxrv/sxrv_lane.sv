@@ -400,8 +400,17 @@ module sxrv_lane #(
     // decides it, because the slots are consecutive: if the last one is a merge, so is at least
     // one of them. Under the tail-agnostic policy the tail is not written at all, so there is
     // nothing to merge and nothing to read.
+    //
+    // The floating-point path is the exception. It writes the *whole* granule - the packed cell
+    // returns two binary32 results and the queue holds them as one 64-bit word - so an element
+    // it did not compute still has to be filled from somewhere, and the old destination is where
+    // it comes from. That holds under `vta = 1` too, where the tail is agnostic and any value
+    // would be allowed: the old destination's element is the one that keeps the renamed
+    // register's tail meaningful, and it is the same rule the tail-undisturbed case uses. The
+    // accumulator costs a bank access, so it is asked for only when a granule really has an
+    // element the cell did not compute - which, at `vl == VLMAX`, is never.
     return (ctrl_q.func == sxrv_int_pkg::AF_FFMA) ||
-           (!vta_i && ((gap + CW'(epg_q) - 1'b1) >= compute_q));
+           (((gap + CW'(epg_q) - 1'b1) >= compute_q) && (!vta_i || is_fp_op));
   endfunction
 
   // Two predicates, and the split is what keeps the collector acyclic. `need_acc_req` decides
