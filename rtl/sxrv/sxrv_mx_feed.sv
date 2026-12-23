@@ -141,25 +141,35 @@ module sxrv_mx_feed #(
   logic [PLW-1:0]           pack_len_q [4];
   logic [3:0]               pack_rcv_q;
   logic [3:0]               pack_pend_q;
-  logic [1:0]               pack_pend_fifo_q [4];
-  logic [1:0]               pack_pend_wr_q, pack_pend_rd_q;
-  logic [2:0]               pack_pend_cnt_q;
-  logic [1:0]               emit_buf_q;
-  logic [STEP_W-1:0]        emit_step_q;
-  logic                     emit_active_q;
-  logic [1:0]               emit_sel_buf_c;
-  logic                     emit_valid_c;
-  logic [STEP_W-1:0]        emit_step_c;
-  logic [PW_COUNT-1:0]      emit_steps_c;
-  logic                     emit_fire_c, emit_last_c, pack_commit_c;
+  // Separate ordered queues for the A and B physical panels. Each operand has its own operand
+  // store and write port, so two independent emitters can unpack A and B concurrently at one
+  // step per cycle each.
+  logic                     pack_pend_a_fifo_q [2];
+  logic                     pack_pend_b_fifo_q [2];
+  logic                     pack_pend_a_wr_q, pack_pend_a_rd_q;
+  logic                     pack_pend_b_wr_q, pack_pend_b_rd_q;
+  logic [1:0]               pack_pend_a_cnt_q, pack_pend_b_cnt_q;
+  logic                     emit_a_active_q, emit_b_active_q;
+  logic [STEP_W-1:0]        emit_a_step_q, emit_b_step_q;
+  logic                     emit_a_panel_q, emit_b_panel_q;
+  logic [1:0]               emit_a_buf_c, emit_b_buf_c;
+  logic                     emit_a_sel_panel_c, emit_b_sel_panel_c;
+  logic                     emit_a_valid_c, emit_b_valid_c;
+  logic [STEP_W-1:0]        emit_a_step_c, emit_b_step_c;
+  logic [PW_COUNT-1:0]      emit_a_steps_c, emit_b_steps_c;
+  logic                     emit_a_last_c, emit_b_last_c;
+  logic                     emit_a_fire_c, emit_b_fire_c;
+  logic                     emit_a_commit_c, emit_b_commit_c;
+  logic                     pop_a_c, pop_b_c;
+  logic                     push_a_c, push_b_c;
   logic [9:0]               pack_addr_off_c;
   logic                     packed_c;
   logic [PLW-1:0]           pack_new_len_c;
-  logic [N-1:0][31:0]       pack_emit_data_c;
+  logic [N-1:0][31:0]       pack_emit_a_data_c, pack_emit_b_data_c;
   logic                     pack_beat_c, pack_eol_c;
   logic                     pack_buf_busy_c;
   logic [3:0]               pend_set_c, pend_clr_c;
-  logic                     pend_pop_c;
+  logic [2:0]               commit_inc_c;
 
   // ------------------------------------------------------------------ address decode
   logic [ADDR_W-1:0]        offset_c;
@@ -214,7 +224,8 @@ module sxrv_mx_feed #(
   assign sel_ready_c = op_c ? b_wr_ready_i : a_wr_ready_i;
 
   assign pack_buf_busy_c = pack_pend_q[buf_c] ||
-                           (emit_active_q && (emit_buf_q == buf_c));
+                           (emit_a_active_q && (emit_a_buf_c == buf_c)) ||
+                           (emit_b_active_q && (emit_b_buf_c == buf_c));
   assign dst_ready_o = !normal_c ? 1'b1
                       : packed_c  ? (state_ok_c && !pack_buf_busy_c)
                       :             (state_ok_c && (row_completes_c ? sel_ready_c : 1'b1));
@@ -238,35 +249,63 @@ module sxrv_mx_feed #(
     pack_new_len_c = base + PLW'(cnt);
   end
 
-  // Pending order FIFO push/pop.
+  // Select each active emitter or the next pending buffer of its operand. When idle the first
+  // step is presented combinationally, so a queued row starts without an extra setup cycle.
+  always_comb begin
+    emit_a_sel_panel_c = emit_a_active_q ? emit_a_panel_q :
+                         pack_pend_a_fifo_q[pack_pend_a_rd_q];
+    emit_a_buf_c       = {1'b0, emit_a_sel_panel_c};
+    emit_a_valid_c     = !clear_ready_i &&
+                         (emit_a_active_q || (pack_pend_a_cnt_q != '0));
+    emit_a_step_c      = emit_a_active_q ? emit_a_step_q : '0;
+    emit_a_steps_c     = PW_COUNT'(int'(pack_len_q[emit_a_buf_c]) >> LOG_N);
+    emit_a_last_c      = emit_a_valid_c && (emit_a_steps_c != '0) &&
+                         (int'(emit_a_step_c) == (int'(emit_a_steps_c) - 1));
+
+    emit_b_sel_panel_c = emit_b_active_q ? emit_b_panel_q :
+                         pack_pend_b_fifo_q[pack_pend_b_rd_q];
+    emit_b_buf_c       = {1'b1, emit_b_sel_panel_c};
+    emit_b_valid_c     = !clear_ready_i &&
+                         (emit_b_active_q || (pack_pend_b_cnt_q != '0));
+    emit_b_step_c      = emit_b_active_q ? emit_b_step_q : '0;
+    emit_b_steps_c     = PW_COUNT'(int'(pack_len_q[emit_b_buf_c]) >> LOG_N);
+    emit_b_last_c      = emit_b_valid_c && (emit_b_steps_c != '0) &&
+                         (int'(emit_b_step_c) == (int'(emit_b_steps_c) - 1));
+  end
+  assign emit_a_fire_c   = emit_a_valid_c && a_wr_ready_i;
+  assign emit_b_fire_c   = emit_b_valid_c && b_wr_ready_i;
+  assign emit_a_commit_c = emit_a_fire_c && emit_a_last_c;
+  assign emit_b_commit_c = emit_b_fire_c && emit_b_last_c;
+
+  // Pending queue push/pop masks.
   always_comb begin
     pend_set_c = '0;
     pend_clr_c = '0;
+    push_a_c   = pack_eol_c && !buf_c[1];
+    push_b_c   = pack_eol_c &&  buf_c[1];
+    pop_a_c    = emit_a_fire_c && !emit_a_active_q;
+    pop_b_c    = emit_b_fire_c && !emit_b_active_q;
     if (pack_eol_c) pend_set_c[buf_c] = 1'b1;
-    pend_pop_c = emit_fire_c && !emit_active_q;
-    if (pend_pop_c) pend_clr_c[emit_sel_buf_c] = 1'b1;
+    if (pop_a_c) pend_clr_c[emit_a_buf_c] = 1'b1;
+    if (pop_b_c) pend_clr_c[emit_b_buf_c] = 1'b1;
   end
 
-  // Select the active emitter or the next pending buffer. When idle the first step is presented
-  // combinationally, so a queued row starts without an extra setup cycle.
   always_comb begin
-    emit_sel_buf_c = emit_active_q ? emit_buf_q : pack_pend_fifo_q[pack_pend_rd_q];
-    emit_valid_c   = !clear_ready_i && (emit_active_q || (pack_pend_cnt_q != '0));
-    emit_step_c    = emit_active_q ? emit_step_q : '0;
-    emit_steps_c   = PW_COUNT'(int'(pack_len_q[emit_sel_buf_c]) >> LOG_N);
-    emit_last_c    = emit_valid_c && (emit_steps_c != '0) &&
-                     (int'(emit_step_c) == (int'(emit_steps_c) - 1));
+    commit_inc_c = 3'd0;
+    if (emit_c && dst_last_i) commit_inc_c = commit_inc_c + 3'd1;
+    if (emit_a_commit_c)      commit_inc_c = commit_inc_c + 3'd1;
+    if (emit_b_commit_c)      commit_inc_c = commit_inc_c + 3'd1;
   end
-  assign emit_fire_c   = emit_valid_c && (emit_sel_buf_c[1] ? b_wr_ready_i : a_wr_ready_i);
-  assign pack_commit_c = emit_fire_c && emit_last_c;
 
-  // Expand one packed step into N 32-bit words with the byte in lane 0 (upper lanes zero, as
-  // the INT8 FEDP reads all four bytes and the other three must be a zero product).
+  // Expand one packed step of each operand into N 32-bit words with the byte in lane 0 (upper
+  // lanes zero, as the INT8 FEDP reads all four bytes and the other three must be a zero product).
   always_comb begin
     for (int unsigned w = 0; w < N; w++) begin
       automatic int unsigned idx;
-      idx = int'(emit_sel_buf_c) * PACK_MAX_BYTES + int'(emit_step_c) * N + w;
-      pack_emit_data_c[w] = {24'd0, pack_buf_q[(idx < 4*PACK_MAX_BYTES) ? idx : 0]};
+      idx = int'(emit_a_buf_c) * PACK_MAX_BYTES + int'(emit_a_step_c) * N + w;
+      pack_emit_a_data_c[w] = {24'd0, pack_buf_q[(idx < 4*PACK_MAX_BYTES) ? idx : 0]};
+      idx = int'(emit_b_buf_c) * PACK_MAX_BYTES + int'(emit_b_step_c) * N + w;
+      pack_emit_b_data_c[w] = {24'd0, pack_buf_q[(idx < 4*PACK_MAX_BYTES) ? idx : 0]};
     end
   end
 
@@ -283,32 +322,31 @@ module sxrv_mx_feed #(
     b_wr_panel_o  = panel_c;
     b_wr_step_o   = step_c;
     b_wr_data_o   = row_full_c;
-    if (emit_valid_c) begin
-      if (!emit_sel_buf_c[1]) begin
-        a_wr_en_o     = 1'b1;
-        a_wr_start_o  = (emit_step_c == '0);
-        a_wr_commit_o = emit_last_c;
-        a_wr_panel_o  = emit_sel_buf_c[0];
-        a_wr_step_o   = emit_step_c;
-        a_wr_data_o   = pack_emit_data_c;
-      end else begin
-        b_wr_en_o     = 1'b1;
-        b_wr_start_o  = (emit_step_c == '0);
-        b_wr_commit_o = emit_last_c;
-        b_wr_panel_o  = emit_sel_buf_c[0];
-        b_wr_step_o   = emit_step_c;
-        b_wr_data_o   = pack_emit_data_c;
-      end
-    end else if (dst_valid_i && normal_c && !packed_c && row_completes_c && state_ok_c) begin
-      if (!op_c) begin
-        a_wr_en_o     = 1'b1;
-        a_wr_start_o  = start_c;
-        a_wr_commit_o = commit_c;
-      end else begin
-        b_wr_en_o     = 1'b1;
-        b_wr_start_o  = start_c;
-        b_wr_commit_o = commit_c;
-      end
+    if (emit_a_valid_c) begin
+      a_wr_en_o     = 1'b1;
+      a_wr_start_o  = (emit_a_step_c == '0);
+      a_wr_commit_o = emit_a_last_c;
+      a_wr_panel_o  = emit_a_buf_c[0];
+      a_wr_step_o   = emit_a_step_c;
+      a_wr_data_o   = pack_emit_a_data_c;
+    end else if (dst_valid_i && normal_c && !packed_c && row_completes_c &&
+                 state_ok_c && !op_c) begin
+      a_wr_en_o     = 1'b1;
+      a_wr_start_o  = start_c;
+      a_wr_commit_o = commit_c;
+    end
+    if (emit_b_valid_c) begin
+      b_wr_en_o     = 1'b1;
+      b_wr_start_o  = (emit_b_step_c == '0);
+      b_wr_commit_o = emit_b_last_c;
+      b_wr_panel_o  = emit_b_buf_c[0];
+      b_wr_step_o   = emit_b_step_c;
+      b_wr_data_o   = pack_emit_b_data_c;
+    end else if (dst_valid_i && normal_c && !packed_c && row_completes_c &&
+                 state_ok_c && op_c) begin
+      b_wr_en_o     = 1'b1;
+      b_wr_start_o  = start_c;
+      b_wr_commit_o = commit_c;
     end
   end
 
@@ -321,9 +359,11 @@ module sxrv_mx_feed #(
   // An error during a packed receive row cannot disturb a previously completed row that is
   // already being unpacked into an operand store (its FILL there must survive); only expanded
   // fills need the operand-store abort pulse. The abort counter still records every error.
-  assign abort_o    = (dst_err_i || dst_fault_i) && !emit_active_q;
+  assign abort_o    = (dst_err_i || dst_fault_i) &&
+                      !(emit_a_active_q || emit_b_active_q);
   assign dst_idle_o = !any_fill_c && !row_partial_q && !discard_q && !err_q &&
-                      !emit_active_q && (pack_pend_cnt_q == '0);
+                      !emit_a_active_q && !emit_b_active_q &&
+                      (pack_pend_a_cnt_q == '0) && (pack_pend_b_cnt_q == '0);
   assign dst_wr_idle_o = !row_partial_q && !discard_q && !err_q;
   assign panel_state_o = st_q;
 
@@ -340,18 +380,26 @@ module sxrv_mx_feed #(
       discard_q             <= 1'b0;
       err_q                 <= 1'b0;
       pack_buf_q            <= '0;
-      for (int unsigned s = 0; s < 4; s++) begin
-        pack_len_q[s]        <= '0;
-        pack_pend_fifo_q[s]  <= '0;
+      for (int unsigned s = 0; s < 4; s++)
+        pack_len_q[s] <= '0;
+      for (int unsigned s = 0; s < 2; s++) begin
+        pack_pend_a_fifo_q[s] <= 1'b0;
+        pack_pend_b_fifo_q[s] <= 1'b0;
       end
       pack_rcv_q            <= '0;
       pack_pend_q           <= '0;
-      pack_pend_wr_q        <= '0;
-      pack_pend_rd_q        <= '0;
-      pack_pend_cnt_q       <= '0;
-      emit_buf_q            <= '0;
-      emit_step_q           <= '0;
-      emit_active_q         <= 1'b0;
+      pack_pend_a_wr_q      <= 1'b0;
+      pack_pend_a_rd_q      <= 1'b0;
+      pack_pend_b_wr_q      <= 1'b0;
+      pack_pend_b_rd_q      <= 1'b0;
+      pack_pend_a_cnt_q     <= '0;
+      pack_pend_b_cnt_q     <= '0;
+      emit_a_active_q       <= 1'b0;
+      emit_a_step_q         <= '0;
+      emit_a_panel_q        <= 1'b0;
+      emit_b_active_q       <= 1'b0;
+      emit_b_step_q         <= '0;
+      emit_b_panel_q        <= 1'b0;
       commits_q             <= '0;
       aborts_q              <= '0;
       stalls_q              <= '0;
@@ -373,7 +421,8 @@ module sxrv_mx_feed #(
         pack_rcv_q      <= '0;
         for (int unsigned s = 0; s < 4; s++)
           if ((st_q[s] == FS_FILL) && !pack_pend_q[s] &&
-              !(emit_active_q && (emit_buf_q == 2'(s)))) begin
+              !(emit_a_active_q && (emit_a_buf_c == 2'(s))) &&
+              !(emit_b_active_q && (emit_b_buf_c == 2'(s)))) begin
             st_q[s]       <= FS_FREE;
             meta_q[s]     <= '0;
             pack_len_q[s] <= '0;
@@ -388,7 +437,8 @@ module sxrv_mx_feed #(
         pack_rcv_q      <= '0;
         for (int unsigned s = 0; s < 4; s++)
           if ((st_q[s] == FS_FILL) && !pack_pend_q[s] &&
-              !(emit_active_q && (emit_buf_q == 2'(s)))) begin
+              !(emit_a_active_q && (emit_a_buf_c == 2'(s))) &&
+              !(emit_b_active_q && (emit_b_buf_c == 2'(s)))) begin
             st_q[s]       <= FS_FREE;
             meta_q[s]     <= '0;
             pack_len_q[s] <= '0;
@@ -436,40 +486,70 @@ module sxrv_mx_feed #(
         pack_rcv_q[buf_c] <= !dst_eol_i;
       end
 
-      // Pending-order FIFO push on a row completion and count update.
-      if (pack_eol_c) begin
-        pack_pend_fifo_q[pack_pend_wr_q] <= buf_c;
-        pack_pend_wr_q <= pack_pend_wr_q + 2'd1;
+      // Per-operand pending FIFO pushes and pops.
+      if (push_a_c) begin
+        pack_pend_a_fifo_q[pack_pend_a_wr_q] <= buf_c[0];
+        pack_pend_a_wr_q <= ~pack_pend_a_wr_q;
       end
-      if (pend_pop_c)
-        pack_pend_rd_q <= pack_pend_rd_q + 2'd1;
-      if (pack_eol_c || pend_pop_c)
+      if (push_b_c) begin
+        pack_pend_b_fifo_q[pack_pend_b_wr_q] <= buf_c[0];
+        pack_pend_b_wr_q <= ~pack_pend_b_wr_q;
+      end
+      if (pop_a_c) pack_pend_a_rd_q <= ~pack_pend_a_rd_q;
+      if (pop_b_c) pack_pend_b_rd_q <= ~pack_pend_b_rd_q;
+      if (pack_eol_c || pop_a_c || pop_b_c)
         pack_pend_q <= (pack_pend_q & ~pend_clr_c) | pend_set_c;
-      case ({pack_eol_c, pend_pop_c})
-        2'b10:   pack_pend_cnt_q <= pack_pend_cnt_q + 3'd1;
-        2'b01:   pack_pend_cnt_q <= pack_pend_cnt_q - 3'd1;
-        default: pack_pend_cnt_q <= pack_pend_cnt_q;
+      case ({push_a_c, pop_a_c})
+        2'b10:   pack_pend_a_cnt_q <= pack_pend_a_cnt_q + 2'd1;
+        2'b01:   pack_pend_a_cnt_q <= pack_pend_a_cnt_q - 2'd1;
+        default: pack_pend_a_cnt_q <= pack_pend_a_cnt_q;
+      endcase
+      case ({push_b_c, pop_b_c})
+        2'b10:   pack_pend_b_cnt_q <= pack_pend_b_cnt_q + 2'd1;
+        2'b01:   pack_pend_b_cnt_q <= pack_pend_b_cnt_q - 2'd1;
+        default: pack_pend_b_cnt_q <= pack_pend_b_cnt_q;
       endcase
 
-      // Unpack emitter advance/commit.
-      if (emit_fire_c) begin
-        if (!emit_active_q) begin
-          if (emit_last_c) begin
-            st_q[emit_sel_buf_c]       <= FS_READY;
-            pack_len_q[emit_sel_buf_c] <= '0;
+      // Independent A/B unpack emitters, each one step per cycle into its operand store.
+      if (emit_a_fire_c) begin
+        if (!emit_a_active_q) begin
+          if (emit_a_last_c) begin
+            st_q[emit_a_buf_c]       <= FS_READY;
+            pack_len_q[emit_a_buf_c] <= '0;
           end else begin
-            emit_active_q <= 1'b1;
-            emit_buf_q    <= emit_sel_buf_c;
-            emit_step_q   <= STEP_W'(1);
+            emit_a_active_q <= 1'b1;
+            emit_a_panel_q  <= emit_a_sel_panel_c;
+            emit_a_step_q   <= STEP_W'(1);
           end
         end else begin
-          if (emit_last_c) begin
-            emit_active_q         <= 1'b0;
-            emit_step_q           <= '0;
-            st_q[emit_buf_q]      <= FS_READY;
-            pack_len_q[emit_buf_q]<= '0;
+          if (emit_a_last_c) begin
+            emit_a_active_q         <= 1'b0;
+            emit_a_step_q           <= '0;
+            st_q[emit_a_buf_c]      <= FS_READY;
+            pack_len_q[emit_a_buf_c]<= '0;
           end else begin
-            emit_step_q <= emit_step_q + STEP_W'(1);
+            emit_a_step_q <= emit_a_step_q + STEP_W'(1);
+          end
+        end
+      end
+      if (emit_b_fire_c) begin
+        if (!emit_b_active_q) begin
+          if (emit_b_last_c) begin
+            st_q[emit_b_buf_c]       <= FS_READY;
+            pack_len_q[emit_b_buf_c] <= '0;
+          end else begin
+            emit_b_active_q <= 1'b1;
+            emit_b_panel_q  <= emit_b_sel_panel_c;
+            emit_b_step_q   <= STEP_W'(1);
+          end
+        end else begin
+          if (emit_b_last_c) begin
+            emit_b_active_q         <= 1'b0;
+            emit_b_step_q           <= '0;
+            st_q[emit_b_buf_c]      <= FS_READY;
+            pack_len_q[emit_b_buf_c]<= '0;
+          end else begin
+            emit_b_step_q <= emit_b_step_q + STEP_W'(1);
           end
         end
       end
@@ -518,20 +598,26 @@ module sxrv_mx_feed #(
         end
         pack_rcv_q      <= '0;
         pack_pend_q     <= '0;
-        pack_pend_wr_q  <= '0;
-        pack_pend_rd_q  <= '0;
-        pack_pend_cnt_q <= '0;
-        emit_buf_q      <= '0;
-        emit_step_q     <= '0;
-        emit_active_q   <= 1'b0;
+        pack_pend_a_wr_q  <= 1'b0;
+        pack_pend_a_rd_q  <= 1'b0;
+        pack_pend_b_wr_q  <= 1'b0;
+        pack_pend_b_rd_q  <= 1'b0;
+        pack_pend_a_cnt_q <= '0;
+        pack_pend_b_cnt_q <= '0;
+        emit_a_active_q   <= 1'b0;
+        emit_a_step_q     <= '0;
+        emit_a_panel_q    <= 1'b0;
+        emit_b_active_q   <= 1'b0;
+        emit_b_step_q     <= '0;
+        emit_b_panel_q    <= 1'b0;
         row_partial_q   <= 1'b0;
         panel_started_q <= '0;
         discard_q       <= 1'b0;
         err_q           <= 1'b0;
       end
 
-      if ((emit_c && dst_last_i) || pack_commit_c)
-        commits_q <= commits_q + 32'd1;
+      if (commit_inc_c != 3'd0)
+        commits_q <= commits_q + 32'(commit_inc_c);
       if (dst_err_i || dst_fault_i) aborts_q <= aborts_q + 32'd1;
       if (dst_valid_i && !dst_ready_o) stalls_q <= stalls_q + 32'd1;
     end

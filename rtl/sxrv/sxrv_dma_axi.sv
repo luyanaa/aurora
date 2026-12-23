@@ -184,6 +184,7 @@ module sxrv_dma_axi #(
   // keeps the low bits and what is wanted is a wrap: at OUTST = 1 every index must be 0, and
   // `ohead + 1` truncated to one bit is 1, which is outside the array.
   localparam int unsigned OMSK = OUTST - 1;
+  localparam int unsigned RQW  = (MAXB > 1) ? $clog2(MAXB) : 1;
   localparam int unsigned SH   = (BYTES < 2) ? 0 : $clog2(BYTES);
   localparam int unsigned IDW  = AXI_ID_W;
 
@@ -191,7 +192,9 @@ module sxrv_dma_axi #(
   // Its beat channels are internal to this module: nothing outside sees a beat, which is the point
   // of the split.
   logic                    d_rd_valid, d_rd_ready;
-  logic [ADDR_W-1:0]       d_rd_addr;
+  logic                    d_rd_valid2, d_rd_ready2;
+  logic                    d_rd_eol, d_rd_eol2;
+  logic [ADDR_W-1:0]       d_rd_addr, d_rd_addr2;
   logic                    d_rd_dvalid;
   logic [BYTES*8-1:0]      d_rd_data;
   logic                    d_wr_valid, d_wr_ready;
@@ -229,6 +232,11 @@ module sxrv_dma_axi #(
       .rd_valid_o     (d_rd_valid),
       .rd_ready_i     (d_rd_ready),
       .rd_addr_o      (d_rd_addr),
+      .rd_valid2_o    (d_rd_valid2),
+      .rd_ready2_i    (d_rd_ready2),
+      .rd_addr2_o     (d_rd_addr2),
+      .rd_eol_o       (d_rd_eol),
+      .rd_eol2_o      (d_rd_eol2),
       .rd_data_valid_i(d_rd_dvalid),
       .rd_data_i      (d_rd_data),
       .wr_valid_o     (d_wr_valid),
@@ -269,6 +277,7 @@ module sxrv_dma_axi #(
   // it is combinational: an accepted request is a beat the inner buffer has already made room for,
   // and the response goes straight back to it. That is why nothing here can overflow.
   logic [MAXB-1:0][ADDR_W-1:0] rq_addr_q;
+  logic [MAXB-1:0]             rq_eol_q;
   logic [CNTW-1:0]             rq_cnt_q;
   logic [CNTW-1:0]             r_left_q;    // beats still owed by the *head* burst
   // The outstanding bursts' lengths, in the order the bus will return them. Reads carry one ID, and
@@ -296,9 +305,18 @@ module sxrv_dma_axi #(
     assign o_nlen = '0;
   end
 
-  logic                        r_acc;       // this cycle accepts a request
+  logic                        r_acc, r_acc2; // this cycle accepts one or two requests
+  logic [RQW-1:0]              rq_tail_c, rq_tail2_c;
+  assign rq_tail_c  = RQW'(int'(rq_cnt_q) - (ar_fire ? int'(ar_take) : 0));
+  assign rq_tail2_c = RQW'(int'(rq_cnt_q) - (ar_fire ? int'(ar_take) : 0) + 1);
   assign r_acc      = d_rd_valid && d_rd_ready;
+  assign r_acc2     = r_acc && d_rd_valid2 && d_rd_ready2;
   assign d_rd_ready = (rq_cnt_q < CNTW'(MAXB));
+  if (MAXB >= 2) begin : gen_rd2_room
+    assign d_rd_ready2 = (rq_cnt_q <= CNTW'(MAXB - 2));
+  end else begin : gen_no_rd2_room
+    assign d_rd_ready2 = 1'b0;
+  end
 
   // The run: the largest prefix of the queue that is consecutive beats inside one 4 KiB page.
   // Computed rather than assumed, because the generator's next request may belong to the next row
@@ -319,8 +337,19 @@ module sxrv_dma_axi #(
     return r;
   endfunction
 
-  logic [CNTW-1:0] r_run;
+  logic [CNTW-1:0] r_run, r_run_lim;
+  logic            r_eol_closed;
   assign r_run = run_f(rq_addr_q, rq_cnt_q);
+  always_comb begin
+    r_run_lim    = r_run;
+    r_eol_closed = 1'b0;
+    for (int unsigned i = 0; i < MAXB; i++) begin
+      if (!r_eol_closed && (CNTW'(i) < r_run) && rq_eol_q[i]) begin
+        r_run_lim    = CNTW'(i + 1);
+        r_eol_closed = 1'b1;
+      end
+    end
+  end
 
   // A run is finished when nothing more can join it: the queue is full, or the generator has stopped
   // asking. The second term is a cycle of latency at the end of every run and is the price of
@@ -337,8 +366,8 @@ module sxrv_dma_axi #(
   // A run is also closed as soon as the queue already contains a non-contiguous address after
   // it (the next row's first beat): waiting for the generator to stop or for MAXB entries would
   // hold the current row's AR behind the next row's request stream.
-  assign ar_settled = (rq_cnt_q == CNTW'(MAXB)) || !r_acc ||
-                      ((rq_cnt_q != '0) && (r_run < rq_cnt_q));
+  assign ar_settled = (rq_cnt_q == CNTW'(MAXB)) || !r_acc || r_eol_closed ||
+                      ((rq_cnt_q != '0) && (r_run_lim < rq_cnt_q));
   // Room for one more outstanding burst. A burst that completes this cycle frees its slot *and* its
   // length is read this cycle, so the test is netted against the pop rather than left one cycle
   // pessimistic - at OUTST = 1 that is the difference between a back-to-back and a two-cycle gap
@@ -346,7 +375,7 @@ module sxrv_dma_axi #(
   logic ar_room;
   assign ar_room    = (ocnt_q < OUW'(OUTST)) || (r_pop && (ocnt_q != '0));
   assign ar_go      = ar_room && !ar_hold_q && (rq_cnt_q != '0) && ar_settled;
-  assign ar_take    = ar_hold_q ? ar_len_q : r_run;
+  assign ar_take    = ar_hold_q ? ar_len_q : r_run_lim;
 
   assign axi_arvalid_o = ar_go || ar_hold_q;
   assign axi_araddr_o  = ar_hold_q ? ar_addr_q : rq_addr_q[0];
@@ -457,6 +486,7 @@ module sxrv_dma_axi #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       rq_addr_q  <= '0;
+      rq_eol_q   <= '0;
       rq_cnt_q   <= '0;
       olen_q     <= '0;
       ocnt_q     <= '0;
@@ -489,10 +519,13 @@ module sxrv_dma_axi #(
         // MAXB multiplexers and is why MAXB is small.
         ar_hold_q <= 1'b0;
         for (int unsigned i = 0; i < MAXB; i++) begin
-          if ((int'(i) + int'(ar_take)) < MAXB)
+          if ((int'(i) + int'(ar_take)) < MAXB) begin
             rq_addr_q[i] <= rq_addr_q[i + int'(ar_take)];
-          else
+            rq_eol_q[i]  <= rq_eol_q[i + int'(ar_take)];
+          end else begin
             rq_addr_q[i] <= '0;
+            rq_eol_q[i]  <= 1'b0;
+          end
         end
         // The burst joins the ring at the tail. Its length is *not* loaded into `r_left_q` here
         // unless nothing is outstanding: a later burst's beats are owed when the one in front of it
@@ -520,8 +553,15 @@ module sxrv_dma_axi #(
       if (r_pop) ohead_q <= o_next;
       if (r_pop && !ar_fire)      ocnt_q <= ocnt_q - OUW'(1);
       else if (ar_fire && !r_pop) ocnt_q <= ocnt_q + OUW'(1);
-      // Accept after the shift, at the tail the shift leaves behind.
-      if (r_acc) rq_addr_q[rq_cnt_q - (ar_fire ? ar_take : '0)] <= d_rd_addr;
+      // Accept after the shift, at the tail the shift leaves behind (one or two addresses).
+      if (r_acc) begin
+        rq_addr_q[rq_tail_c] <= d_rd_addr;
+        rq_eol_q[rq_tail_c]  <= d_rd_eol;
+      end
+      if (r_acc2) begin
+        rq_addr_q[rq_tail2_c] <= d_rd_addr2;
+        rq_eol_q[rq_tail2_c]  <= d_rd_eol2;
+      end
       if (ar_go && !axi_arready_i) begin
         ar_hold_q <= 1'b1;
         // The payload is frozen where it was: `arvalid` stays high and `araddr`/`arlen` stop
@@ -529,16 +569,16 @@ module sxrv_dma_axi #(
         // address change under a stalled handshake is the defect `reports/15` records against an
         // earlier arbiter, so it is written out here instead of emergent.
         ar_addr_q <= rq_addr_q[0];
-        ar_len_q  <= r_run;
+        ar_len_q  <= r_run_lim;
       end
       // A held AR can be accepted on a cycle that also accepts a request - that is what a frozen
       // payload is for - so the two deltas have to be one statement. The first version had them as
       // a case with a `default` and this exact pair fell through it: the count stopped matching the
       // queue, and the copy lost a beat only when the bus was slow enough to hold an address.
       if (ar_fire)
-        rq_cnt_q <= rq_cnt_q - ar_take + (r_acc ? CNTW'(1) : '0);
-      else if (r_acc)
-        rq_cnt_q <= rq_cnt_q + CNTW'(1);
+        rq_cnt_q <= rq_cnt_q - ar_take + CNTW'(r_acc) + CNTW'(r_acc2);
+      else if (r_acc || r_acc2)
+        rq_cnt_q <= rq_cnt_q + CNTW'(r_acc) + CNTW'(r_acc2);
 
       // ---- write
       if (aw_go && !axi_awready_i) begin
