@@ -22,7 +22,11 @@
 module sxrv_fp_macro #(
     // Issue-to-result latency of the behavioural model, in cycles. The cvfpu path has its own,
     // which is why the lane never assumes a number: it back-pressures on its own result queue.
-    parameter int unsigned LATENCY = 3
+    parameter int unsigned LATENCY = 3,
+    // cvfpu wrapper elaboration knobs (used by the Path A real-FPU testbench to exercise
+    // multi-cycle outputs and backpressure; defaults keep the production lane unchanged).
+    parameter int unsigned FP_PIPE_REGS = 0,
+    parameter int unsigned FP_OUT_STAGES = 0
 ) (
     input  logic        clk_i,
     input  logic        rst_ni,
@@ -48,7 +52,10 @@ module sxrv_fp_macro #(
 
   // Correctly rounded path. The wrapper fixes the feature set and the rounding mode; see
   // rtl/sxrv/sxrv_fp_fma.sv and rtl/sxrv/cvfpu_filelist.f.
-  sxrv_fp_fma u_fp (
+  sxrv_fp_fma #(
+      .PIPE_REGS (FP_PIPE_REGS),
+      .OUT_STAGES(FP_OUT_STAGES)
+  ) u_fp (
       .clk_i    (clk_i),
       .rst_ni   (rst_ni),
       .flush_i  (flush_i),

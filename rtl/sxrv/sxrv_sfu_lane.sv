@@ -663,6 +663,18 @@ module sxrv_sfu_lane_micro #(
             recon_res = rr[31:0];
             recon_fl  = rr[36:32];
           end
+          SFU_SIN, SFU_COS: begin
+            recon_res = fp_res_q ^ {sign_v, 31'b0};
+          end
+          SFU_COSH: begin
+            if (exp_adj != 10'sd0) begin
+              rr = sfu_f32_scale_exp(fp_res_q, exp_adj);
+              recon_res = rr[31:0];
+              recon_fl  = rr[36:32];
+            end else begin
+              recon_res = fp_res_q;
+            end
+          end
           default: begin // activations: FMA output is the result
             recon_res = fp_res_q;
           end

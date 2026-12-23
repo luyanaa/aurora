@@ -60,6 +60,18 @@ module sxrv_sfu_pwl (
         SFU_RSQRT: begin
           r = sfu_fixed_u_to_f32(32'(y), exp_adj_i, 23, 1'b0);
         end
+        SFU_SIN, SFU_COS: begin
+          // Table holds the positive magnitude in Q23; the quadrant sign is applied here.
+          r = sfu_fixed_s_to_f32(y, 23);
+          r[31] = r[31] ^ sign_i;
+        end
+        SFU_COSH: begin
+          if (exp_adj_i != 10'sd0) begin
+            r = sfu_fixed_u_to_f32(32'(y), exp_adj_i, 23, 1'b0);
+          end else begin
+            r = sfu_fixed_s_to_f32(y, 20);
+          end
+        end
         default: begin // tanh / sigmoid / silu / gelu: signed Q20 output
           r = sfu_fixed_s_to_f32(y, 20);
         end

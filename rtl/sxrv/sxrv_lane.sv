@@ -243,8 +243,11 @@ module sxrv_lane #(
   logic [FPQ-1:0]         fp_q_en;
   logic [FPQ-1:0][EBITS-1:0] fp_q_c;
   logic [FPQ-1:0][EBITS-1:0] fp_q_data;
-  logic [FPQ-1:0][BE_W-1:0] fp_q_be;    // which half of the granule the result belongs to
-  logic [FPQ-1:0]         fp_q_hi;      // 1 = this granule computed both of its SEW-32 elements
+  logic [FPQ-1:0][BE_W-1:0] fp_q_be;    // which bytes of the granule the result writes
+  // The slots the FP cell computed for this granule. The mask is the geometry's form of the
+  // old "both halves" bit: a granule can have any subset of its slots computed, and the write
+  // merge needs to know which.
+  logic [FPQ-1:0][sxrv_pkg::MAX_EPG-1:0] fp_q_done;
   logic [FPQ-1:0][4:0]    fp_q_flags;   // {NV, DZ, OF, UF, NX} of that element's result
   // Three pointers, because results arrive in order but are written when the port allows:
   // wr = next launch slot, ret = next entry waiting for its result, rd = oldest entry not yet
@@ -770,16 +773,51 @@ module sxrv_lane #(
   logic        vfu_fp_ready;
 
   localparam logic [BE_W-1:0] BE_FULL = '1;
-  localparam logic [BE_W-1:0] BE_LOW  = {{(BE_W/2){1'b0}}, {(BE_W/2){1'b1}}};
 
   assign vfu_fp_op = (ctrl_q.func == sxrv_int_pkg::AF_FSUB) ? 2'b01 :
                      (ctrl_q.func == sxrv_int_pkg::AF_FMUL) ? 2'b10 :
                      (ctrl_q.func == sxrv_int_pkg::AF_FFMA) ? 2'b11 : 2'b00;
   // Fed from the operand select, not from a capture register: the cell samples on the edge
   // that accepts the launch, so a registered copy would shift every result by one element.
-  assign vfu_fp_a  = op_vs2;     // a * b + c  ==  vs2 * vs1 + vd
-  assign vfu_fp_b  = vs1_eff;    // the FP formats are vector-vector only, so this is vs1
-  assign vfu_fp_c  = op_acc;
+  // The FP operands are gated per slot, not per half of the granule.
+  //
+  // The packed cell computes every element the granule holds and its status word covers every
+  // element, so an element that is *not* computed must not contribute to the operation: feeding
+  // it real data would leak NV/OF/UF/NX from a discarded element into the operation's sticky
+  // flags. Zeroing the operands of an uncomputed slot is enough, because 0*0+0 (and 0+0) is
+  // exact and quiet, while a computed slot keeps its real operands.
+  //
+  // The slots are the geometry's: at SEW 32 a granule holds two binary32 elements (slot 0 in
+  // the low half, slot 1 in the high half) and at SEW 64 it holds one binary64 element. The FP
+  // formats are vector-vector only, so the second operand is vs1 whatever the integer formats
+  // do with it.
+  always_comb begin
+    logic [63:0] va, vb, vc;
+    va = 64'd0;
+    vb = 64'd0;
+    vc = 64'd0;
+    if (dat_en) begin
+      if (epg_q == 4'd2) begin
+        if (slot_done[0]) begin
+          va[31:0] = op_vs2[31:0];
+          vb[31:0] = vs1_eff[31:0];
+          vc[31:0] = op_acc[31:0];
+        end
+        if (slot_done[1]) begin
+          va[63:32] = op_vs2[63:32];
+          vb[63:32] = vs1_eff[63:32];
+          vc[63:32] = op_acc[63:32];
+        end
+      end else begin
+        va = op_vs2;
+        vb = vs1_eff;
+        vc = op_acc;
+      end
+    end
+    vfu_fp_a = va;     // a * b + c  ==  vs2 * vs1 + vd
+    vfu_fp_b = vb;
+    vfu_fp_c = vc;
+  end
   // 0 = binary64, 2 = two packed binary32. The granule is one element wide at SEW 64 and two at
   // SEW 32, and the cell is asked for everything the granule can hold either way. There is no
   // packed binary16 or binary8 format, so an FP operation below SEW 32 is refused rather than
@@ -1003,6 +1041,16 @@ module sxrv_lane #(
 
   assign slot_done = pol_computed;
 
+  // How many elements the queued FP granule completed. It is the population count of the
+  // slots the cell computed: the element width does not matter for the count, only the
+  // number of elements does.
+  logic [3:0] fp_q_ndone;
+  always_comb begin
+    fp_q_ndone = '0;
+    for (int unsigned k = 0; k < sxrv_pkg::MAX_EPG; k++)
+      fp_q_ndone = fp_q_ndone + {3'b0, fp_q_done[fp_q_rd][k]};
+  end
+
   // How many elements of this granule the datapath computed. The counter is a sum of the
   // per-slot decisions rather than a pair of half-granule bits, because at SEW 8 a granule
   // holds eight elements and any subset of them can be computed.
@@ -1049,9 +1097,22 @@ module sxrv_lane #(
       wr0_be   = hold_be_q;
     end else if (fp_head_ready) begin
       wr0_elem = fp_q_elem[fp_q_rd];
-      wr0_data = fp_q_en[fp_q_rd] ? fp_q_data[fp_q_rd] : fp_q_c[fp_q_rd];
-      // The strobe was decided when the granule was launched: a binary64 element fills its
-      // granule, and at SEW 32 a granule whose high element is past vl writes only the low half.
+      if (!fp_q_en[fp_q_rd]) begin
+        // Nothing in this granule was computed: it is a copy of the old destination.
+        wr0_data = fp_q_c[fp_q_rd];
+      end else if (epg_q == 4'd2) begin
+        // The cell computed the whole granule, but a slot that was not computed holds the
+        // cell's arithmetic on zeroed operands rather than the old element.  Every such slot
+        // takes the old destination's element back, which is the tail merge (and, under
+        // vta = 1, the tail is architecturally undefined, so the old value is as good as
+        // any).  The write is a full granule because the renamed destination is a fresh
+        // physical register and has no old high half of its own.
+        wr0_data = fp_q_data[fp_q_rd];
+        if (!fp_q_done[fp_q_rd][0]) wr0_data[31:0]  = fp_q_c[fp_q_rd][31:0];
+        if (!fp_q_done[fp_q_rd][1]) wr0_data[63:32] = fp_q_c[fp_q_rd][63:32];
+      end else begin
+        wr0_data = fp_q_data[fp_q_rd];
+      end
       wr0_be   = fp_q_be[fp_q_rd];
     end else if (all_here && !is_fp_op) begin
       wr0_elem = elem_q;
@@ -1287,7 +1348,7 @@ module sxrv_lane #(
         hold_valid_d = 1'b0;
         if (hold_en_q) comp_d = comp_q + {28'd0, hold_cnt_q};
       end else if (fp_head_write) begin
-        if (fp_q_en[fp_q_rd]) comp_d = comp_q + (fp_q_hi[fp_q_rd] ? 32'd2 : 32'd1);
+        if (fp_q_en[fp_q_rd]) comp_d = comp_q + {28'd0, fp_q_ndone};
       end else if (all_here && !is_fp_op) begin
         // As many elements retired as the granule carried computed ones.
         comp_d = comp_q + {28'd0, n_slot_done};
@@ -1351,7 +1412,7 @@ module sxrv_lane #(
       fp_q_rdy     <= '0;
       fp_q_en      <= '0;
       fp_q_be      <= '0;
-      fp_q_hi      <= '0;
+      fp_q_done    <= '0;
       fp_q_c       <= '0;
       fp_q_flags   <= '0;
       flags_q      <= '0;
@@ -1385,7 +1446,7 @@ module sxrv_lane #(
       fp_q_valid   <= '0;
       fp_q_rdy     <= '0;
       fp_q_be      <= '0;
-      fp_q_hi      <= '0;
+      fp_q_done    <= '0;
       fp_q_wr      <= '0;
       fp_q_ret     <= '0;
       fp_q_rd      <= '0;
@@ -1435,10 +1496,14 @@ module sxrv_lane #(
           fp_q_rdy[fp_q_wr]   <= 1'b0;
           fp_q_elem[fp_q_wr]  <= elem_q;
           fp_q_en[fp_q_wr]    <= dat_en;
-          // A granule writes both halves unless its high element is past vl, in which case the
-          // packed result's upper half is arithmetic on data that must not be written.
-          fp_q_be[fp_q_wr]    <= ((epg_q > 4'd1) && !slot_done[1]) ? BE_LOW : BE_FULL;
-          fp_q_hi[fp_q_wr]    <= (epg_q > 4'd1) && slot_done[1];
+          // Every launched granule writes the full 64-bit granule: the packed result has both
+          // halves when the high element is active, and the write merge supplies the old
+          // element for a slot that was not.  Writing only the low strobe would leave the fresh
+          // renamed destination's high half stale instead of the old vd tail.
+          fp_q_be[fp_q_wr]    <= BE_FULL;
+          // The slots the cell computed, so that the write can tell a computed slot from one
+          // that holds the cell's arithmetic on zeroed operands.
+          fp_q_done[fp_q_wr]  <= slot_done;
           fp_q_c[fp_q_wr]     <= op_acc;
           fp_q_wr             <= fp_q_wr + 1'b1;
         end

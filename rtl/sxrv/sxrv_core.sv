@@ -218,6 +218,7 @@ module sxrv_core #(
   // The DMA's completion bitmap and its retirement: the unit sets a bit, the queue's `dma.wait`
   // consumes it. Both are levels, so an instruction that waits long after the copy still sees it.
   logic [sxrv_pkg::DMA_TAGS-1:0]            dma_done, dma_fault, dma_kind, dma_ack;
+  logic [sxrv_pkg::DMA_TAGS-1:0]            mxwait_ack;
   assign dma_done_o  = dma_done;
   assign dma_fault_o = dma_fault;
   logic                                     st_commit_valid;
@@ -293,6 +294,7 @@ module sxrv_core #(
       .dma_kind_i     (dma_kind),
       .mxstream_status_i(mxstream_status),
       .dma_ack_o      (dma_ack),
+      .mxwait_ack_o   (mxwait_ack),
       .ret_stream_valid_o(ret_stream_valid),
       .ret_stream_abort_o(ret_stream_abort),
       .ret_stream_tag_o  (ret_stream_tag),
@@ -346,6 +348,7 @@ module sxrv_core #(
       .ret_commit_idx_i  (ret_commit_idx),
       .ret_commit_xid_i  (ret_commit_xid),
       .mxstream_status_o(mxstream_status),
+      .mxwait_ack_i      (mxwait_ack),
       .ret_stream_valid_i(ret_stream_valid),
       .ret_stream_abort_i(ret_stream_abort),
       .ret_stream_tag_i  (ret_stream_tag),

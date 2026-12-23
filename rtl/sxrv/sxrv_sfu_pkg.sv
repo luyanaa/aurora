@@ -12,10 +12,13 @@
 // Error contract.  For each supported function f and FP32 input x in its
 // documented finite domain D:
 //     |approx(x) - f(x)| <= 2^-P * |f(x)| + 2^-A
-// Core primitives (exp2/exp/log2/rcp/rsqrt) target P=12, A=15.  The bounded
-// activations (tanh/sigmoid/silu/gelu, table domain [-16,16] and asymptotic
-// clamp outside it) target P=11, A=11.  NaN, infinities, signed zero, domain
-// errors and FTZ behaviour are defined by sxrv_sfu_range.sv per operation.
+// Core primitives (exp2/exp/log2/rcp/rsqrt), the trigonometric pair (sin/cos on
+// |x| < 256) and cosh (|x| < 128, with overflow to +Inf OF|NX) target P=12, A=15.
+// The bounded activations (tanh/sigmoid/silu/gelu, table domain [-16,16] and
+// asymptotic clamp outside it) target P=11, A=11.  NaN, infinities, signed zero,
+// domain errors and FTZ behaviour are defined by sxrv_sfu_range.sv per operation.
+// tbl_sel/tbl_load are Path-B-only table-directory operations; they write no VRF
+// destination and are described in sxrv_sfu.sv.
 
 `ifndef SXRV_SFU_PKG_SV
 `define SXRV_SFU_PKG_SV
@@ -52,7 +55,10 @@ package sxrv_sfu_pkg;
     SFU_TBL_TANH      = 4'd5,
     SFU_TBL_SIGMOID   = 4'd6,
     SFU_TBL_SILU      = 4'd7,
-    SFU_TBL_GELU      = 4'd8
+    SFU_TBL_GELU      = 4'd8,
+    SFU_TBL_SIN       = 4'd9,
+    SFU_TBL_COS       = 4'd10,
+    SFU_TBL_COSH      = 4'd11
   } sfu_tbl_e;
 
   typedef enum bit {
@@ -79,6 +85,9 @@ package sxrv_sfu_pkg;
   localparam logic [11:0] SFU_TBL_BASE_SIGMOID = 12'd1152;
   localparam logic [11:0] SFU_TBL_BASE_SILU    = 12'd1664;
   localparam logic [11:0] SFU_TBL_BASE_GELU    = 12'd2176;
+  localparam logic [11:0] SFU_TBL_BASE_SIN     = 12'd2688;
+  localparam logic [11:0] SFU_TBL_BASE_COS     = 12'd2816;
+  localparam logic [11:0] SFU_TBL_BASE_COSH    = 12'd2944;
 
   // Published error budgets: P and A bit counts.
   localparam int unsigned SFU_CORE_P_BITS = 12;
@@ -124,16 +133,24 @@ package sxrv_sfu_pkg;
     endcase
   endfunction
 
-  // Functions implemented by this milestone (P0/P1 list, without sin/cos/cosh/tbl).
+  // Functions implemented by this milestone.  Table management (tbl_sel/tbl_load) is
+  // accepted by the controller and executed as a directory operation; see sxrv_sfu.sv.
   function automatic logic sfu_op_supported(input sfu_op_e op);
     return (op == SFU_EXP) || (op == SFU_EXP2) || (op == SFU_LOG2) ||
-           (op == SFU_RCP) || (op == SFU_RSQRT) || (op == SFU_TANH) ||
+           (op == SFU_RCP) || (op == SFU_RSQRT) || (op == SFU_SIN) ||
+           (op == SFU_COS) || (op == SFU_COSH) || (op == SFU_TANH) ||
            (op == SFU_SIGMOID) || (op == SFU_SILU) || (op == SFU_GELU);
   endfunction
 
   function automatic logic sfu_op_is_activation(input sfu_op_e op);
     return (op == SFU_TANH) || (op == SFU_SIGMOID) ||
            (op == SFU_SILU) || (op == SFU_GELU);
+  endfunction
+
+  // Table-directory administration operations.  They are the two VSFU encodings
+  // that configure the resident table directory rather than compute elements.
+  function automatic logic sfu_op_is_tbl_admin(input sfu_op_e op);
+    return (op == SFU_TBL_SEL) || (op == SFU_TBL_LOAD);
   endfunction
 
   // -------------------------------------------------------------------------

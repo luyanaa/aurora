@@ -96,7 +96,7 @@ module tb_sxrv_dma_axi;
   logic                 bready;
 
   // Operand-panel tap and the real streaming frontend attached to it.
-  logic                 dst_panel_valid, dst_panel_ready, dst_panel_last;
+  logic                 dst_panel_valid, dst_panel_ready, dst_panel_last, dst_panel_eol;
   logic [ADDR_W-1:0]    dst_panel_addr;
   logic [BYTES*8-1:0]   dst_panel_data;
   logic [BYTES-1:0]     dst_panel_strb;
@@ -173,9 +173,11 @@ module tb_sxrv_dma_axi;
       .dst_panel_data_o (dst_panel_data),
       .dst_panel_strb_o (dst_panel_strb),
       .dst_panel_last_o (dst_panel_last),
+      .dst_panel_eol_o  (dst_panel_eol),
       .dst_panel_err_o  (dst_panel_err),
       .dst_panel_fault_o(dst_panel_fault),
       .dst_panel_idle_i (dst_panel_idle),
+      .dst_panel_write_idle_i(1'b1),
       .perf_bytes_o  (perf_bytes),
       .perf_ops_o    (perf_ops),
       .perf_tx_o     (perf_tx),
@@ -186,7 +188,8 @@ module tb_sxrv_dma_axi;
       .aux_ready_o   (),
       .aux_done_o    (),
       .aux_fault_o   (),
-      .aux_desc_o    ()
+      .aux_desc_o    (),
+      .aux_fault_row_o()
   );
 
   // The real panel feed from the core, with both operand stores always ready and no consumer side.
@@ -204,12 +207,14 @@ module tb_sxrv_dma_axi;
       .dst_valid_i          (dst_panel_valid),
       .dst_ready_o          (dst_panel_ready),
       .dst_last_i           (dst_panel_last),
+      .dst_eol_i            (dst_panel_eol),
       .dst_addr_i           (dst_panel_addr),
       .dst_data_i           (dst_panel_data),
       .dst_strb_i           (dst_panel_strb),
       .dst_err_i            (dst_panel_err),
       .dst_fault_i          (dst_panel_fault),
       .dst_idle_o           (dst_panel_idle),
+      .dst_wr_idle_o        (),
       .fill_meta_i          ('0),
       .clear_ready_i        (1'b0),
       .panel_meta_o         (),

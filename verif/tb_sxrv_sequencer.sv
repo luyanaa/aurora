@@ -452,6 +452,19 @@ module tb_sxrv_sequencer;
             sxrv_pkg::OPC_CUSTOM0};
   endfunction
 
+  // vsfu: custom-0 freedom, funct6 sub-op, operand in vs2, vm=1.
+  function automatic logic [31:0] enc_vsfu(input logic [5:0] subop, input logic [4:0] vd,
+                                           input logic [4:0] vs2);
+    return {subop, 1'b1, vs2, 5'b0, sxrv_pkg::C0_VSFU, vd, sxrv_pkg::OPC_CUSTOM0};
+  endfunction
+
+  // vmread: custom-1, funct3 = C1_VMREAD, vreg in [11:7], acc in [17:15], half in [20].
+  function automatic logic [31:0] enc_vmread(input logic [4:0] vreg, input logic [2:0] acc,
+                                             input logic half);
+    return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, sxrv_pkg::C1_VMREAD, vreg,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
   // ---------------------------------------------------------------------------
   // Decode table
   // ---------------------------------------------------------------------------
@@ -1663,6 +1676,91 @@ module tb_sxrv_sequencer;
             empty && (result_events == re0 + 1) && (dma_ack_events == a0 + 1) &&
             (last_dma_ack == 3'd3));
       dma_done = '0;
+    end
+
+    // ------------------- T26 vl=0 zero-length no-op allocation and rename policy
+    // Every vector-writing instruction whose architectural effect is empty at vl=0 must
+    // not allocate a fresh physical register: the lane/unit may write nothing (vta=1) or
+    // copy the old vd into a fresh register (vta=0), and either way committing a fresh
+    // register can lose the old architectural value or expose an unwritten one.  The
+    // exception is vmread, whose accumulator half-tile transfer is independent of vl.
+    begin
+      logic [7:0] base_free;
+      logic [sxrv_pkg::PR_BITS-1:0] m0;
+      logic [7:0] id0;
+      flush = 1'b1;
+      wait_cycles(1);
+      flush = 1'b0;
+      wait_cycles(1);
+      vl_valid = 1'b1;
+      vl = 64'd0;
+      base_free = free_pr;
+
+      // 1. SFU legal exp2, vd != vs2, vta=1.  No allocation, no rename, no writes.
+      vtype = 64'h0000_0000_0000_0050; // SEW=32, LMUL=1, vta=1
+      m0 = dut.i_rat.arch[8];
+      id0 = 8'd160;
+      issue(enc_vsfu(6'd1, 5'd8, 5'd9), id0);
+      check("T26 vsfu vl=0 vta=1 allocates no physical register",
+            (free_pr == base_free) && (dut.i_rat.spec[8] == m0) &&
+            (dut.i_rat.arch[8] == m0));
+      // A dependent consumer immediately behind it sees the original mapping and dispatches.
+      issue(enc_opv(sxrv_pkg::F6_VADD, 5'd10, 5'd8, 5'd9), 8'd161);
+      wait_dispatch(8'd161, 100);
+      check("T26 consumer of a vl=0 vsfu still reads the old physical mapping",
+            (dispatch_time[8'd161] != 0) && (disp_src1[8'd161] == m0));
+      wait_empty(300);
+      check("T26 vsfu vl=0 vta=1 drains and returns the free list", free_pr == base_free);
+
+      // 2. SFU vta=0: even the old-vd tail copy path must not rename/allocate.
+      vtype = 64'h0000_0000_0000_0010; // SEW=32, LMUL=1, vta=0
+      m0 = dut.i_rat.arch[8];
+      issue(enc_vsfu(6'd1, 5'd8, 5'd9), 8'd162);
+      check("T26 vsfu vl=0 vta=0 allocates no physical register",
+            (free_pr == base_free) && (dut.i_rat.spec[8] == m0) &&
+            (dut.i_rat.arch[8] == m0));
+      wait_empty(300);
+      check("T26 vsfu vl=0 vta=0 drains", free_pr == base_free);
+
+      // 3. SFU with vd == vs2, vta=1: destination must keep its old value.
+      vtype = 64'h0000_0000_0000_0050;
+      m0 = dut.i_rat.arch[8];
+      issue(enc_vsfu(6'd1, 5'd8, 5'd8), 8'd163);
+      check("T26 vsfu vd==vs2 vl=0 allocates no physical register",
+            (free_pr == base_free) && (dut.i_rat.spec[8] == m0) &&
+            (dut.i_rat.arch[8] == m0));
+      wait_empty(300);
+      check("T26 vsfu vd==vs2 vl=0 drains", free_pr == base_free);
+
+      // 4. Ordinary OP_VALU vadd, vta=1 and vta=0, vl=0: same policy.
+      vtype = 64'h0000_0000_0000_0058; // SEW=64, LMUL=1, vta=1
+      m0 = dut.i_rat.arch[8];
+      issue(enc_opv(sxrv_pkg::F6_VADD, 5'd8, 5'd9, 5'd10), 8'd164);
+      check("T26 vadd vl=0 vta=1 allocates no physical register",
+            (free_pr == base_free) && (dut.i_rat.spec[8] == m0) &&
+            (dut.i_rat.arch[8] == m0));
+      wait_empty(300);
+      vtype = 64'h0000_0000_0000_0018; // SEW=64, LMUL=1, vta=0
+      m0 = dut.i_rat.arch[8];
+      issue(enc_opv(sxrv_pkg::F6_VADD, 5'd8, 5'd9, 5'd10), 8'd165);
+      check("T26 vadd vl=0 vta=0 allocates no physical register",
+            (free_pr == base_free) && (dut.i_rat.spec[8] == m0) &&
+            (dut.i_rat.arch[8] == m0));
+      wait_empty(300);
+      check("T26 op_valu vl=0 drains", free_pr == base_free);
+
+      // 5. OP_VMREAD is deliberately retained: its tile length is independent of vl.
+      m0 = dut.i_rat.arch[8];
+      fu_hold[1] = 1'b1; // hold MXU so the allocation can be observed before retire
+      issue(enc_vmread(5'd8, 3'd0, 1'b0), 8'd166);
+      check("T26 vmread vl=0 still allocates a fresh physical register",
+            (free_pr == base_free - 8'd1) && (dut.i_rat.spec[8] != m0));
+      fu_hold[1] = 1'b0;
+      wait_empty(500);
+      check("T26 vmread vl=0 drains and returns the register",
+            (free_pr == base_free) && (dut.i_rat.arch[8] == m0));
+      vl = 64'd256;
+      vtype = 64'h0;
     end
 
     $display("---------------------------------------------");

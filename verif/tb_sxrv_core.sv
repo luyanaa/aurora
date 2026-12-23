@@ -1061,6 +1061,18 @@ module tb_sxrv_core #(
     else if (dut.i_backend.i_vfu.busy_o && dut.i_backend.sfu_busy)
       sfu_vfu_overlap_q <= sfu_vfu_overlap_q + 1;
   end
+  // Physical-register free-count watcher for the vl=0 no-op tests: a zero-length
+  // operation must never take a fresh physical register even temporarily.
+  logic       free_watch_en;
+  logic [7:0] free_min_seen;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      free_watch_en <= 1'b0;
+      free_min_seen <= '0;
+    end else if (free_watch_en && (free_pr < free_min_seen)) begin
+      free_min_seen <= free_pr;
+    end
+  end
   always_ff @(posedge clk) begin
     if (!rst_n) begin
       fault_cnt       <= 0;
@@ -3221,8 +3233,8 @@ module tb_sxrv_core #(
     begin
       int unsigned fc0, fc1;
       logic [31:0] bad_instr;
-      // Unsupported sub-op: sin (funct6 = 5).
-      bad_instr = enc_vsfu(6'd5, 1'b1, 5'd2, 5'd1);
+      // Unsupported/reserved sub-op: funct6 = 14 (sin=5 now implemented).
+      bad_instr = enc_vsfu(6'd14, 1'b1, 5'd2, 5'd1);
       fc0 = fault_cnt;
       issue(bad_instr, 8'd210, 64'd0, 64'd256, 64'h10);
       wait_idle(4000);
@@ -3437,6 +3449,390 @@ module tb_sxrv_core #(
         end
       end
       check("T36 SFU silu 256 elements meet the P=11/A=11 bound", ok);
+    end
+
+    // ------------------- T37 vl=0 no-op preserves the complete destination register
+    // A zero-length vsfu (both vta policies, vd==vs2 and vd!=vs2) and a zero-length
+    // ordinary OP_VALU must leave the old architectural destination in place, allocate
+    // no physical register at any cycle, and let an immediately following store read the
+    // old mapping.  The value comparison covers all 256 SEW-32 elements.
+    begin
+      localparam logic [63:0] VT32     = 64'h0000_0000_0000_0010; // SEW32 vta0
+      localparam logic [63:0] VT32_VTA1= 64'h0000_0000_0000_0050; // SEW32 vta1
+      logic [7:0] free_base;
+      logic ok;
+      logic [63:0] got32, want32;
+      int unsigned fc0;
+      fc0 = fault_cnt;
+      for (int unsigned j = 0; j < 128; j++) begin
+        logic [31:0] lo, hi, s0, s1;
+        // Sentinel destination built from two distinguishable element patterns.
+        lo = 32'hC000_0000 + 32'(2*j);
+        hi = 32'hC100_0000 + 32'(2*j + 1);
+        // Source operands for vadd/vsfu, distinct from the sentinel.
+        s0 = sxrv_pkg::sxrv_real_to_f32(real'(int'(2*j) % 9 - 4));
+        s1 = sxrv_pkg::sxrv_real_to_f32(real'(int'(2*j + 1) % 9 - 4));
+        poke64(32'h2A000 + j*8, {hi, lo});
+        poke64(32'h2B000 + j*8, {s1, s0});
+        poke64(32'h2C000 + j*8, {32'h5555_0000 + 32'(2*j+1), 32'h5555_0000 + 32'(2*j)});
+        poke64(32'h2D000 + j*8, {32'(32'h200 + 32'(2*j+1)), 32'(32'h200 + 32'(2*j))});
+      end
+      // Prime source registers v9/v10 (vl=256) once before measuring the free list.
+      issue(enc_vld32(5'd9, 5'd0), 8'd250, 64'h2B000, 64'd256, VT32);
+      issue(enc_vld32(5'd10, 5'd0), 8'd251, 64'h2D000, 64'd256, VT32);
+      wait_idle(20000);
+
+      for (int unsigned scenario = 0; scenario < 6; scenario++) begin
+        logic [63:0] vt;
+        logic [31:0] opword;
+        logic [7:0] sid;
+        // Use fresh IDs from the free low range (the bench's monitor arrays are 256 deep).
+        sid = 8'd160 + 8'(scenario * 4);
+        // Load the sentinel into the architectural destination v8.
+        issue(enc_vld32(5'd8, 5'd0), sid, 64'h2A000, 64'd256, VT32);
+        wait_idle(20000);
+        repeat (3) @(negedge clk);
+        free_base = free_pr;
+        free_min_seen = free_base;
+        free_watch_en = 1'b1;
+        case (scenario)
+          0: begin // SFU exp2, vd!=vs2, vta=1
+            vt = VT32_VTA1;
+            opword = enc_vsfu(6'd1, 1'b1, 5'd8, 5'd9);
+          end
+          1: begin // SFU exp2, vd!=vs2, vta=0
+            vt = VT32;
+            opword = enc_vsfu(6'd1, 1'b1, 5'd8, 5'd9);
+          end
+          2: begin // SFU rcp, vd==vs2, vta=1
+            vt = VT32_VTA1;
+            opword = enc_vsfu(6'd3, 1'b1, 5'd8, 5'd8);
+          end
+          3: begin // ordinary OP_VALU vadd, vta=1
+            vt = VT32_VTA1;
+            opword = enc_opv(sxrv_pkg::F6_VADD, 3'b000, 5'd8, 5'd9, 5'd10);
+          end
+          4: begin // ordinary OP_VALU vadd, vta=0
+            vt = VT32;
+            opword = enc_opv(sxrv_pkg::F6_VADD, 3'b000, 5'd8, 5'd9, 5'd10);
+          end
+          default: begin // SFU log2, vd==vs2, vta=0
+            vt = VT32;
+            opword = enc_vsfu(6'd2, 1'b1, 5'd8, 5'd8);
+          end
+        endcase
+        // Push the zero-length operation and an immediately dependent store to the same
+        // destination: the store is a real consumer of the old v8 mapping.
+        push(opword, sid + 8'd1, 64'd0, 64'd0, vt);
+        push(enc_vst32(5'd8, 5'd0), sid + 8'd2, 64'h2C000, 64'd256, VT32);
+        push_end();
+        wait_idle(40000);
+        repeat (4) @(negedge clk);
+        free_watch_en = 1'b0;
+        check($sformatf("T37 scenario %0d vl=0 no-op takes no physical register", scenario),
+              free_min_seen == free_base);
+        check($sformatf("T37 scenario %0d vl=0 no-op returned the free list", scenario),
+              free_pr == free_base);
+        ok = 1'b1;
+        for (int unsigned j = 0; j < 128; j++) begin
+          got32 = 64'd0;
+          // Compare both 32-bit halves of each granule.
+          pk32(32'h2C000 + j*8, got32);
+          if (got32[31:0] !== (32'hC000_0000 + 32'(2*j))) ok = 1'b0;
+          pk32(32'h2C000 + j*8 + 4, got32);
+          if (got32[31:0] !== (32'hC100_0000 + 32'(2*j + 1))) ok = 1'b0;
+        end
+        check($sformatf("T37 scenario %0d vl=0 no-op preserved all 256 destination elements", scenario),
+              ok);
+      end
+      check("T37 zero-length no-op tests raised no fault", fault_cnt == fc0);
+    end
+
+    // ------------- T38 SFU path A with the real FP macro: ownership switch, fflags, frm
+    // Interleave FP32 VFU operations with a Path A SFU exp2 on independent registers so
+    // the backend must hand the shared FP macro back and forth (VFU -> SFU -> VFU).  At
+    // RUP the real cvfpu path accepts the non-default rounding mode through the SFU as
+    // well as the VFU; the SFU inexact flag reaches the core fflags accumulator.
+    begin
+      localparam logic [63:0] VT32 = 64'h0000_0000_0000_0010;
+      int unsigned fc0, ov0;
+      logic ok;
+      logic [63:0] got32;
+      real apx, refv, err, bound;
+      fc0 = fault_cnt;
+      ov0 = sfu_vfu_overlap_q;
+      for (int unsigned j = 0; j < 128; j++) begin
+        poke64(32'h30000 + j*8, {32'h3F80_0000, 32'h3F80_0000}); // 1.0
+        poke64(32'h31000 + j*8, {32'h3F00_0000, 32'h3F00_0000}); // 0.5
+        poke64(32'h32000 + j*8, {32'h3F00_0000, 32'h3F00_0000}); // 0.5 (exp2 input)
+        poke64(32'h33000 + j*8, 64'h0);
+        poke64(32'h34000 + j*8, 64'h0);
+        poke64(32'h35000 + j*8, 64'h0);
+      end
+      @(negedge clk);
+      fflags_clear = 1'b1;
+      @(negedge clk);
+      fflags_clear = 1'b0;
+      repeat (2) @(negedge clk);
+      check("T38 fflags clear before SFU sequence", fflags == 5'b0);
+      issue(enc_vld32(5'd1, 5'd0), 8'd243, 64'h30000, 64'd256, VT32);
+      issue(enc_vld32(5'd2, 5'd0), 8'd244, 64'h31000, 64'd256, VT32);
+      issue(enc_vld32(5'd3, 5'd0), 8'd245, 64'h32000, 64'd256, VT32);
+      wait_idle(20000);
+      repeat (3) @(negedge clk);
+      fc0 = fault_cnt;
+      ov0 = sfu_vfu_overlap_q;
+`ifdef SXRV_USE_CVFPU
+      frm = sxrv_pkg::FRM_RUP;
+`endif
+      push(enc_opv_fp(sxrv_pkg::F6_VFADD, 5'd5, 5'd1, 5'd2),
+           8'd246, 64'd0, 64'd256, VT32);
+      push(enc_vsfu(6'd1, 1'b1, 5'd6, 5'd3),
+           8'd247, 64'd0, 64'd256, VT32);
+      push(enc_opv_fp(sxrv_pkg::F6_VFMUL, 5'd7, 5'd1, 5'd2),
+           8'd248, 64'd0, 64'd256, VT32);
+      push_end();
+      wait_idle(120000);
+      repeat (4) @(negedge clk);
+      check("T38 VFU->SFU->VFU sequence raised no fault", fault_cnt == fc0);
+      if (SFU_MODE_MICRO)
+        check("T38 Path A handoff serialises the shared FP macro",
+              sfu_vfu_overlap_q == ov0);
+      issue(enc_vst32(5'd5, 5'd0), 8'd249, 64'h33000, 64'd256, VT32);
+      wait_idle(20000);
+      repeat (4) @(negedge clk);
+      issue(enc_vst32(5'd6, 5'd0), 8'd243, 64'h34000, 64'd256, VT32);
+      wait_idle(20000);
+      repeat (4) @(negedge clk);
+      issue(enc_vst32(5'd7, 5'd0), 8'd244, 64'h35000, 64'd256, VT32);
+      wait_idle(20000);
+      repeat (4) @(negedge clk);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < 256; i++) begin
+        pk32(32'h33000 + i*4, got32);
+        if (got32[31:0] !== 32'h3FC0_0000) ok = 1'b0; // 1.5
+        pk32(32'h35000 + i*4, got32);
+        if (got32[31:0] !== 32'h3F00_0000) ok = 1'b0; // 1.0*0.5
+        pk32(32'h34000 + i*4, got32);
+        apx = sxrv_pkg::sxrv_f32_to_real(got32[31:0]);
+        refv = sxrv_pkg::sxrv_f32_to_real(32'h3FB5_04F3); // sqrt(2)
+        err = (apx > refv) ? (apx - refv) : (refv - apx);
+        bound = refv / 4096.0 + 1.0 / 32768.0;
+        if (!(err <= bound)) ok = 1'b0;
+      end
+      check("T38 VFU/SFU/VFU results correct across shared-macro handoff", ok);
+      check("T38 SFU inexact flag reached core fflags under non-default frm",
+            (fflags & 5'b00001) == 5'b00001);
+      frm = sxrv_pkg::FRM_RNE;
+    end
+
+    // ---------------- T39 sin/cos/cosh end-to-end with new tables and range reduction
+    // Each vector is 64 FP32 elements (one lane's slice) run through the real HBLSU,
+    // vsfu.<op>, and store path.  The expected values are FP32-rounded references;
+    // the published bound P=12, A=15 is checked element by element.
+    begin
+      localparam logic [63:0] VT32 = 64'h0000_0000_0000_0010;
+      localparam logic [63:0] VT32VTA1 = 64'h0000_0000_0000_0050;
+      logic [31:0] in_bits [0:8];
+      logic [31:0] ref_sin [0:8];
+      logic [31:0] ref_cos [0:8];
+      logic [31:0] ref_cosh[0:8];
+      int unsigned fc0;
+      logic ok;
+      logic [63:0] got32;
+      real apx, refv, err, bound;
+      in_bits[0] = 32'h0000_0000; // 0.0
+      in_bits[1] = 32'h3F00_0000; // 0.5
+      in_bits[2] = 32'h3F80_0000; // 1.0
+      in_bits[3] = 32'hBF80_0000; // -1.0
+      in_bits[4] = 32'h3FC9_0FDB; // pi/2
+      in_bits[5] = 32'h4049_0FDB; // pi
+      in_bits[6] = 32'h4120_0000; // 10.0
+      in_bits[7] = 32'hC2C8_0000; // -100.0
+      in_bits[8] = 32'h4348_0000; // 200.0
+      ref_sin[0] = 32'h0000_0000; ref_sin[1] = 32'h3EF5_7744;
+      ref_sin[2] = 32'h3F57_6AA4; ref_sin[3] = 32'hBF57_6AA4;
+      ref_sin[4] = 32'h3F80_0000; ref_sin[5] = 32'hB3BB_BD2E;
+      ref_sin[6] = 32'hBF0B_44F8; ref_sin[7] = 32'h3F01_A12E;
+      ref_sin[8] = 32'hBF5F_9069;
+      ref_cos[0] = 32'h3F80_0000; ref_cos[1] = 32'h3F60_A940;
+      ref_cos[2] = 32'h3F0A_5140; ref_cos[3] = 32'h3F0A_5140;
+      ref_cos[4] = 32'hB33B_BD2E; ref_cos[5] = 32'hBF80_0000;
+      ref_cos[6] = 32'hBF56_CD64; ref_cos[7] = 32'h3F5C_C0EE;
+      ref_cos[8] = 32'h3EF9_70AA;
+      ref_cosh[0] = 32'h3F80_0000; ref_cosh[1] = 32'h3F90_560C;
+      ref_cosh[2] = 32'h3F90_560C; ref_cosh[3] = 32'h3FC5_83AB;
+      ref_cosh[4] = 32'h41DA_7743; ref_cosh[5] = 32'h44BA_4F55;
+      ref_cosh[6] = 32'h479E_F0B3; ref_cosh[7] = 32'h549B_8238;
+      ref_cosh[8] = 32'h78AA_BBCE;
+      @(negedge clk);
+      fflags_clear = 1'b1;
+      @(negedge clk);
+      fflags_clear = 1'b0;
+      repeat (2) @(negedge clk);
+      for (int unsigned opi = 0; opi < 3; opi++) begin
+        logic [5:0] subop;
+        logic [4:0] dreg;
+        subop = (opi == 0) ? 6'd5 : (opi == 1) ? 6'd6 : 6'd8;
+        dreg  = (opi == 0) ? 5'd2 : (opi == 1) ? 5'd3 : 5'd4;
+        for (int unsigned j = 0; j < 32; j++) begin
+          logic [31:0] p0, p1;
+          if (opi == 2) begin
+            logic [31:0] pat [0:8];
+            pat[0]=32'h0000_0000; pat[1]=32'h3F00_0000; pat[2]=32'hBF00_0000;
+            pat[3]=32'h3F80_0000; pat[4]=32'h4080_0000; pat[5]=32'h4100_0000;
+            pat[6]=32'hC140_0000; pat[7]=32'h41F0_0000; pat[8]=32'hC2A0_0000;
+            p0 = pat[(2*j) % 9];
+            p1 = pat[(2*j + 1) % 9];
+          end else begin
+            p0 = in_bits[(2*j) % 9];
+            p1 = in_bits[(2*j + 1) % 9];
+          end
+          poke64(32'h36000 + j*8, {p1, p0});
+        end
+        for (int unsigned j = 0; j < 32; j++)
+          poke64(32'h37000 + j*8, 64'h0);
+        fc0 = fault_cnt;
+        issue(enc_vld32(5'd1, 5'd0), 8'd185, 64'h36000, 64'd64, VT32);
+        issue(enc_vsfu(subop, 1'b1, dreg, 5'd1), 8'd186, 64'd0, 64'd64, VT32);
+        issue(enc_vst32(dreg, 5'd0), 8'd187, 64'h37000, 64'd64, VT32);
+        wait_idle(60000);
+        repeat (4) @(negedge clk);
+        check($sformatf("T39 %0d SFU new-op vector raised no fault", opi),
+              fault_cnt == fc0);
+        ok = 1'b1;
+        for (int unsigned i = 0; i < 64; i++) begin
+          logic [31:0] refbits;
+          if (opi == 2) begin
+            logic [31:0] pat [0:8];
+            pat[0]=32'h0000_0000; pat[1]=32'h3F00_0000; pat[2]=32'hBF00_0000;
+            pat[3]=32'h3F80_0000; pat[4]=32'h4080_0000; pat[5]=32'h4100_0000;
+            pat[6]=32'hC140_0000; pat[7]=32'h41F0_0000; pat[8]=32'hC2A0_0000;
+            refbits = ref_cosh[i % 9];
+          end else if (opi == 0) begin
+            refbits = ref_sin[i % 9];
+          end else begin
+            refbits = ref_cos[i % 9];
+          end
+          pk32(32'h37000 + i*4, got32);
+          apx = sxrv_pkg::sxrv_f32_to_real(got32[31:0]);
+          refv = sxrv_pkg::sxrv_f32_to_real(refbits);
+          err = (apx > refv) ? (apx - refv) : (refv - apx);
+          bound = ((refv < 0.0) ? -refv : refv) / 4096.0 + 1.0 / 32768.0;
+          if (!(err <= bound)) begin
+            ok = 1'b0;
+            if (errors < 8) $display("  T39 op%0d elem %0d got %08h ref %08h",
+                                     opi, i, got32[31:0], refbits);
+          end
+        end
+        check($sformatf("T39 %0d new SFU op meets P=12/A=15 bound", opi), ok);
+        check($sformatf("T39 %0d new SFU op reports inexact flag", opi),
+              (fflags & 5'b00001) == 5'b00001);
+      end
+      // vl=0 forms of the new ops are legal no-ops that preserve the destination.
+      fc0 = fault_cnt;
+      issue(enc_vld32(5'd8, 5'd0), 8'd188, 64'h38000, 64'd64, VT32);
+      issue(enc_vsfu(6'd5, 1'b1, 5'd8, 5'd8), 8'd189, 64'd0, 64'd0, VT32);
+      issue(enc_vsfu(6'd6, 1'b1, 5'd8, 5'd8), 8'd190, 64'd0, 64'd0, VT32);
+      issue(enc_vsfu(6'd8, 1'b1, 5'd8, 5'd8), 8'd191, 64'd0, 64'd0, VT32);
+      wait_idle(10000);
+      repeat (4) @(negedge clk);
+      check("T39 new ops with vl=0 complete without fault", fault_cnt == fc0);
+    end
+
+    // ------------------- T40 first-pass vsfu.tbl_sel / vsfu.tbl_load directory
+    // First-pass table-directory semantics (documented in reports/16 §16.23):
+    //   tbl_load rs1[7:4] = resident slot (0..15), rs1[3:0] = built-in table id
+    //      (0..11); binds that slot in the Path-B table directory.
+    //   tbl_sel  rs1[3:0] = resident slot; succeeds only when the slot is loaded.
+    // Both are Path-B only; in Path-A mode they fault precisely with cause=2 and
+    // tval=instruction.  Arithmetic still uses its own built-in table until the
+    // external descriptor/DMA load and lookup dispatch are wired.
+    begin
+      localparam logic [63:0] VT32 = 64'h0000_0000_0000_0010;
+      int unsigned fc0;
+      logic [7:0] free_before;
+      logic [31:0] bad_instr;
+      free_before = free_pr;
+      if (!SFU_MODE_MICRO) begin
+        check("T40 table directory starts empty", dut.i_backend.i_sfu.tbl_loaded_q == 16'h0);
+        // Selecting an unloaded slot faults.
+        bad_instr = enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0);
+        fc0 = fault_cnt;
+        issue(bad_instr, 8'd192, 64'h0, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 tbl_sel of an unloaded slot faults precisely",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === bad_instr));
+        // Load slot 3 with built-in table 9 (SIN).
+        issue(enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0), 8'd193, 64'h39, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 tbl_load binds slot 3 to built-in table SIN",
+              dut.i_backend.i_sfu.tbl_loaded_q[3] &&
+              (dut.i_backend.i_sfu.tbl_slot_q[3] == 4'd9));
+        // Select the loaded slot.
+        issue(enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0), 8'd194, 64'h3, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 tbl_sel activates the loaded slot",
+              dut.i_backend.i_sfu.tbl_sel_q == 4'd3);
+        // Invalid built-in table id 12 faults and leaves the slot unloaded.
+        bad_instr = enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0);
+        fc0 = fault_cnt;
+        issue(bad_instr, 8'd195, 64'h5C, 64'd64, VT32); // slot 5 <<4 | 12
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 tbl_load with table id 12 faults precisely",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === bad_instr));
+        check("T40 failed tbl_load leaves the slot unloaded",
+              !dut.i_backend.i_sfu.tbl_loaded_q[5]);
+        // Unloaded slot 7 still cannot be selected.
+        bad_instr = enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0);
+        fc0 = fault_cnt;
+        issue(bad_instr, 8'd196, 64'h7, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 tbl_sel of an unloaded slot 7 faults precisely",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === bad_instr));
+        // Load and select the highest slot 15 with table 11 (COSH).
+        issue(enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0), 8'd197, 64'hFB, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        issue(enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0), 8'd198, 64'hF, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 tbl_load/tbl_sel slot 15 works",
+              dut.i_backend.i_sfu.tbl_loaded_q[15] &&
+              (dut.i_backend.i_sfu.tbl_slot_q[15] == 4'd11) &&
+              (dut.i_backend.i_sfu.tbl_sel_q == 4'd15));
+        // Directory operations are configuration-only: no VRF register is allocated.
+        check("T40 table operations allocate no VRF register", free_pr == free_before);
+      end else begin
+        // Path A rejects table-directory operations as LUT-path only.
+        bad_instr = enc_vsfu(6'd13, 1'b1, 5'd0, 5'd0);
+        fc0 = fault_cnt;
+        issue(bad_instr, 8'd192, 64'h39, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 Path A rejects tbl_load precisely",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === bad_instr));
+        check("T40 Path A leaves the table directory empty",
+              dut.i_backend.i_sfu.tbl_loaded_q == 16'h0);
+        bad_instr = enc_vsfu(6'd12, 1'b1, 5'd0, 5'd0);
+        fc0 = fault_cnt;
+        issue(bad_instr, 8'd193, 64'h0, 64'd64, VT32);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T40 Path A rejects tbl_sel precisely",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === bad_instr));
+        check("T40 Path A table operations allocate no VRF register", free_pr == free_before);
+      end
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

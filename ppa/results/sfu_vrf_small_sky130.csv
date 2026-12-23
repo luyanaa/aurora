@@ -1,0 +1,5 @@
+variant,configuration,regs,elems,bits,banks,rd_ports,wr_ports,area_um2,ge,kge,notes
+V0,original flop VRF (wr2 tied off),4,8,2048,4,4,2,164129.913600,43726.000,43.726,4x8x64 small-geometry point; wrapper ties wr2_active=0
+V1,SFU read port added (wr2 tied off),4,8,2048,4,5,2,183693.676800,48938.000,48.938,one extra 128-bit read port + output pipeline registers
+V2,SFU read + write (current RTL),4,8,2048,4,5,3,201400.659200,53655.333,53.655,adds wr2 SFU write port and priority arbitration
+V3,arbitration/port reuse (SFU shares read0/wr0),4,8,2048,4,4,2,162196.809600,43211.000,43.211,shared-port input muxes; serializes VFU/SFU traffic

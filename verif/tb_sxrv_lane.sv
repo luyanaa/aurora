@@ -888,6 +888,51 @@ module tb_sxrv_lane;
       epg_shift = 2'd0;
     end
 
+    // ------------------------- L23 inactive high FP32 half must not raise exceptions
+    // At SEW 32 with an odd vl, the high half of the last active granule is past vl and its
+    // result is discarded.  Its arbitrary VRF bits must not leak flags from the packed FP cell
+    // into the active element's exception word, and a vta=0 tail granule is a full old-vd copy
+    // even though it is past vl.
+    begin
+      logic [63:0] got;
+      logic [63:0] old_tail;
+      sew32 = 1'b1;
+      vta   = 1'b0;
+      old_tail = 64'hA5A5_5A5A_1234_5678;
+      // Low half 1.0 + 2.0 is exact; high half max-finite + max-finite would set OF|NX if the
+      // packed cell were allowed to see it while the high element is past vl.
+      fill(R_A, 0, {32'h7F7F_FFFF, f32(1.0)});
+      fill(R_B, 0, {32'h7F7F_FFFF, f32(2.0)});
+      fill(R_C, 0, {32'hCAFE_0000, 32'h1111_0000}); // old vd: low overwritten, high merged
+      // Tail granule: hostile operands and a distinct old destination.
+      fill(R_A, 1, {32'h7FC0_0001, 32'h7F80_0000}); // qNaN-ish / +Inf
+      fill(R_B, 1, {32'h7F80_0000, 32'h7F80_0000}); // +Inf / +Inf
+      fill(R_C, 1, old_tail);
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      drain_read(R_C, 0, got);
+      check("L23 odd-vl low FP32 element is computed", got[31:0] === f32(3.0));
+      check("L23 odd-vl inactive high FP32 element is merged from old vd",
+            got[63:32] === 32'hCAFE_0000);
+      check("L23 odd-vl inactive high half raises no flags on the active low element",
+            op_flags === 5'd0);
+      drain_read(R_C, 1, got);
+      check("L23 vta=0 tail granule is copied whole without computing FP", got === old_tail);
+      // vta=1 skips the tail: only the active granule is walked, and its merged high half must
+      // still be the old vd (the destination is freshly renamed).
+      vta = 1'b1;
+      fill(R_C, 0, {32'hBEEF_0001, 32'h2222_0000});
+      fill(R_A, 0, {32'h7F7F_FFFF, f32(4.0)});
+      fill(R_B, 0, {32'h7F7F_FFFF, f32(5.0)});
+      run(enc(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 1);
+      drain_read(R_C, 0, got);
+      check("L23 vta=1 odd-vl active low FP32 element is computed", got[31:0] === f32(9.0));
+      check("L23 vta=1 odd-vl high tail is preserved in the renamed destination",
+            got[63:32] === 32'hBEEF_0001);
+      check("L23 vta=1 odd-vl inactive high half raises no flags", op_flags === 5'd0);
+      sew32 = 1'b0;
+      vta   = 1'b0;
+    end
+
     // ---------------------------------------------------------------- L13 flush
     @(negedge clk);
     start   = 1'b1;

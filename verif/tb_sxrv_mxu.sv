@@ -157,6 +157,7 @@ module tb_sxrv_mxu;
       .ret_commit_idx_i  (ret_commit_idx),
       .ret_commit_xid_i  (ret_commit_xid),
       .op_abort_i     (1'b0),
+      .op_clear_ready_i(1'b0),
       .op_release_auto_i(1'b0),
       .op_strict_i    (1'b0),
       .op_a_wr_en_i   (op_wr_en),

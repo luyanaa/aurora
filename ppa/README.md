@@ -91,6 +91,17 @@ pypy3 /nextpnr-xilinx/xilinx/python/bbaexport.py --device xc7a35tcsg324-1 \
 hours, not minutes. That is why the repository records the recipe and the synthesis
 numbers, and marks place-and-route as not yet run on this host.
 
+### `flows/sfu_options.py` — SFU VRF ports and coefficient-ROM options
+
+`make ppa-sfu` prints the V0–V4 compare for the SFU VRF interface from measured
+sky130 small-geometry slices (`results/sfu_vrf_small_sky130.csv`), an exact
+conflict/arbitration model of the shipped bank hash, and the coefficient-ROM
+shared/replicated/FP16-BF16-width/single-lookup comparison extrapolated from
+`results/sfu_rom_small_sky130.csv` (32–256-entry slices, 32/64-bit entries,
+1/2/4 lookup ports).  The full 2688/3456-entry std-cell synthesis does not
+finish in a sitting; that inability is itself the SRAM-mapping argument.  The
+script needs no docker or PDK at run time.
+
 ### `flows/vrf_area.py` — the vector register file, small enough to map
 
 `asic_ppa.py` cannot measure `sxrv_vrf`: `synth` does not finish 8 kbit of it and ABC dies on

@@ -93,6 +93,7 @@ module sxrv_sequencer #(
     input  logic [sxrv_pkg::DMA_TAGS-1:0] dma_kind_i,
     input  sxrv_pkg::mxstream_status_t mxstream_status_i [sxrv_pkg::DMA_TAGS],
     output logic [sxrv_pkg::DMA_TAGS-1:0] dma_ack_o,
+    output logic [sxrv_pkg::DMA_TAGS-1:0] mxwait_ack_o,
     // Matrix-stream retirement observation. A successful `vmmacc.s` retirement consumes one
     // logical block; a faulting stream instruction aborts the group slot so software does not
     // have to recover it with an instruction that does not exist in this first version.
@@ -331,22 +332,24 @@ module sxrv_sequencer #(
   // gone - an empty load would have destroyed the value of its own destination, which is the
   // purest form of the tail-merge problem (reports/15, sections 15.8 and 15.12).
   //
-  // The fix at this boundary is to not rename at all: an operation whose destination is a load
-  // and whose vl is zero allocates nothing, commits nothing and frees nothing, so the
-  // architectural map keeps pointing where it did. Its entry is still pushed, so it still
-  // retires in order and the memory ordering rules still see it.
+  // The fix at this boundary is the single zero-length policy in
+  // sxrv_pkg::sxrv_vl0_is_noop: every operation that writes a vector register from vl and
+  // whose architectural effect is empty at vl = 0 -- loads, gathers, VALU, VSFU and the
+  // other unary/compute forms -- allocates nothing, commits nothing and frees nothing, so
+  // the architectural map keeps pointing where it did.  OP_VMREAD is retained because its
+  // transfer length is the matrix half-tile, independent of vl.
+  //
+  // Units that receive a legal zero-length operation still see writes_vreg = 0: the VFU
+  // and SFU treat it as a no-op completion (after their own legality/rounding checks) and
+  // never start the lanes, while the load/gather units naturally move no element.
   //
   // This covers vl = 0 exactly. The general case - vl > 0 with a tail that has to be preserved
   // from the old mapping - is a copy of the tail through the VRF, and is not this.
   logic eff_writes_vreg;
 
-  // Only the load forms need this. Arithmetic merges its own tail out of the old vd (that is
-  // what reads_vd is for), so a vl = 0 add still writes the whole destination correctly; the
-  // loads write only the elements they fetch.
   always_comb begin
     eff_writes_vreg = dec.writes_vreg;
-    if (dec.writes_vreg && (vl_src == 64'd0) &&
-        ((dec.op == sxrv_pkg::OP_VLD) || (dec.op == sxrv_pkg::OP_VGATHER)))
+    if (dec.writes_vreg && (vl_src == 64'd0) && sxrv_pkg::sxrv_vl0_is_noop(dec.op))
       eff_writes_vreg = 1'b0;
   end
 
@@ -506,6 +509,7 @@ module sxrv_sequencer #(
       .dma_kind_i     (dma_kind_i),
       .mxstream_status_i(mxstream_status_i),
       .dma_ack_o      (dma_ack_o),
+      .mxwait_ack_o   (mxwait_ack_o),
       .retire_valid_o (retire_valid),
       .retire_ack_i   (retire_ack),
       .retire_entry_o (retire_entry),

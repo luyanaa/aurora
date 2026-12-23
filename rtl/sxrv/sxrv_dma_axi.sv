@@ -149,7 +149,12 @@ module sxrv_dma_axi #(
     output logic                    dst_panel_last_o,
     output logic                    dst_panel_err_o,
     output logic                    dst_panel_fault_o,
+    output logic                    dst_panel_eol_o,
     input  logic                    dst_panel_idle_i,
+    // Write-side idle and early auxiliary completion: a stream pair fill is done from the DMA
+    // port's point of view once all write beats have entered the feed, even while the feed's
+    // unpack emitter is still turning them into operand steps.
+    input  logic                    dst_panel_write_idle_i,
     // ------------------------------------------------------------------ observation
     output logic [31:0]             perf_bytes_o,
     output logic [31:0]             perf_ops_o,
@@ -166,7 +171,8 @@ module sxrv_dma_axi #(
     output logic                    aux_ready_o,
     output logic                    aux_done_o,
     output logic                    aux_fault_o,
-    output logic [255:0]            aux_desc_o
+    output logic [255:0]            aux_desc_o,
+    output logic                    aux_fault_row_o
 );
 
   import sxrv_pkg::*;
@@ -193,8 +199,10 @@ module sxrv_dma_axi #(
   logic [BYTES*8-1:0]      d_wr_data;
   logic [BYTES-1:0]        d_wr_strb;
   logic                    d_mem_idle, d_mem_err;
-  logic                    d_wr_last, d_fault_pulse;
+  logic                    d_wr_last, d_wr_eol, d_fault_pulse;
   logic                    d_panel_dst;
+  logic                    d_fault_row;
+  logic                    d_aux_exec_busy;
   logic                    d_start_ready;
 
   sxrv_dma #(
@@ -237,6 +245,9 @@ module sxrv_dma_axi #(
       .perf_bytes_o   (perf_bytes_o),
       .perf_ops_o     (perf_ops_o),
       .wr_last_o      (d_wr_last),
+      .wr_eol_o       (d_wr_eol),
+      .fault_row_o    (d_fault_row),
+      .aux_exec_busy_o(d_aux_exec_busy),
       .fault_pulse_o  (d_fault_pulse),
       .dst_panel_o    (d_panel_dst),
       .aux_valid_i    (aux_valid_i),
@@ -268,8 +279,8 @@ module sxrv_dma_axi #(
   logic [OIW-1:0]              ohead_q;     // the ring's head, i.e. the burst being read
   logic [OIW-1:0]              o_tail;      // where the next burst's length goes: head + outstanding
   logic [OIW-1:0]              o_next;      // the head after a pop
-  assign o_tail = (ohead_q + OUW'(ocnt_q)) & OIW'(OMSK);
-  assign o_next = (ohead_q + 1'b1)            & OIW'(OMSK);
+  assign o_tail = OIW'(OUW'(ohead_q) + OUW'(ocnt_q)) & OIW'(OMSK);
+  assign o_next = OIW'(OUW'(ohead_q) + OUW'(1))      & OIW'(OMSK);
   // The length of the burst *behind* the head, or zero when there is none. Selected by the count
   // rather than written as `ocnt > 1 ? olen[o_next] : 0` so that the OUTST = 1 elaboration has no
   // comparison against a constant it cannot satisfy - `lint` refuses that shape, and it is right to:
@@ -323,7 +334,11 @@ module sxrv_dma_axi #(
   logic [CNTW-1:0]   ar_len_q;
   logic [CNTW-1:0]   ar_take;
 
-  assign ar_settled = (rq_cnt_q == CNTW'(MAXB)) || !r_acc;
+  // A run is also closed as soon as the queue already contains a non-contiguous address after
+  // it (the next row's first beat): waiting for the generator to stop or for MAXB entries would
+  // hold the current row's AR behind the next row's request stream.
+  assign ar_settled = (rq_cnt_q == CNTW'(MAXB)) || !r_acc ||
+                      ((rq_cnt_q != '0) && (r_run < rq_cnt_q));
   // Room for one more outstanding burst. A burst that completes this cycle frees its slot *and* its
   // length is read this cycle, so the test is netted against the pop rather than left one cycle
   // pessimistic - at OUTST = 1 that is the difference between a back-to-back and a two-cycle gap
@@ -384,6 +399,7 @@ module sxrv_dma_axi #(
   // and must not leave the panel feed waiting for a beat that will never come.
   assign dst_panel_err_o   = PANEL_DST && d_panel_dst && d_mem_err;
   assign dst_panel_fault_o = PANEL_DST && d_panel_dst && d_fault_pulse;
+  assign dst_panel_eol_o   = PANEL_DST && d_panel_dst && d_wr_eol;
 
   assign d_wr_ready = wr_panel_sel ? dst_panel_ready_i : (wq_cnt_q < CNTW'(MAXB));
   assign w_acc      = d_wr_valid && d_wr_ready && !wr_panel_sel;
@@ -427,7 +443,9 @@ module sxrv_dma_axi #(
   // beat buffered or undrained on the write side, no burst the bus has not answered.
   assign d_mem_idle = (rq_cnt_q == '0) && (ocnt_q == '0) && !ar_hold_q && (r_left_q == '0) &&
                       (wq_cnt_q == '0) && !aw_busy_q && !aw_hold_q && (wb_cnt_q == '0) &&
-                      (!PANEL_DST || !d_panel_dst || dst_panel_idle_i);
+                      (!PANEL_DST || !d_panel_dst ||
+                       (d_aux_exec_busy ? dst_panel_write_idle_i : dst_panel_idle_i));
+  assign aux_fault_row_o = d_fault_row;
   // Errors are pulses. The unit latches one into its own transfer and reports it at the end, so a
   // port that met an error does not have to keep a per-transfer flag of its own.
   assign d_mem_err  = (axi_rvalid_i && axi_rready_o && (axi_rresp_i != 2'b00)) ||

@@ -60,7 +60,8 @@ module sxrv_mx_group #(
     // ------------------------------------------------------------------ feed panel state and metadata
     input  logic [3:0][2:0]         panel_state_i,
     input  sxrv_pkg::mxstream_panel_meta_t panel_meta_i [4],
-    // ------------------------------------------------------------------ status and cleanup pulse
+    input  logic                    producer_busy_i,
+    // ------------------------------------------------------------------ status and cleanup
     output sxrv_pkg::mxstream_status_t status_o [TAGS],
     output logic                    clear_ready_o
 );
@@ -80,11 +81,33 @@ module sxrv_mx_group #(
   logic                        fault_operand_q [TAGS];
   logic [3:0]                  fault_cause_q [TAGS];
   logic [31:0]                 fault_addr_q [TAGS];
+  // Cleanup stays asserted after a wait acknowledgement or an abort until the producer has no
+  // transfer left in flight and every physical panel has returned to FREE. It is a level rather
+  // than a one-cycle pulse because an aborted stream may still have an A or B fill in the DMA
+  // engine; clearing READY state only once would leave that fill to publish a stale panel after
+  // the group slot had already gone away.
+  logic                        cleanup_q;
+  logic [TAGS-1:0]             slot_clear_c;
+  logic                        all_panels_free_c;
+  logic                        clear_any_c;
+
+  always_comb begin
+    for (int unsigned t = 0; t < TAGS; t++)
+      slot_clear_c[t] = allocated_q[t] &&
+                        (wait_ack_i[t] || (abort_valid_i && (abort_tag_i == 3'(t))));
+    clear_any_c      = |slot_clear_c;
+    all_panels_free_c = (panel_state_i[0] == 3'd0) && (panel_state_i[1] == 3'd0) &&
+                        (panel_state_i[2] == 3'd0) && (panel_state_i[3] == 3'd0);
+  end
 
   assign tag_busy_o   = allocated_q;
-  assign group_any_o  = |allocated_q;
-  assign clear_ready_o = (|(allocated_q & wait_ack_i)) ||
-                         (abort_valid_i && allocated_q[abort_tag_i]);
+  // The slot being cleared is already gone from the active-stream view on the clear edge, which
+  // lets the producer see the group disappear on the same clock edge as the wait/fault retirement
+  // and return to IDLE in time for a back-to-back start on the very next cycle.
+  assign group_any_o  = |(allocated_q & ~slot_clear_c);
+  // Wait for the producer to finish any auxiliary DMA transfer before clearing feed/operand
+  // state, so an in-flight fill is not torn out from under its beat handshakes.
+  assign clear_ready_o = cleanup_q && !producer_busy_i;
   for (genvar g = 0; g < TAGS; g++) begin : gen_gen_table
     assign gen_table_o[g] = generation_q[g];
   end
@@ -92,7 +115,9 @@ module sxrv_mx_group #(
   // Combinational status for the VIQ and the observation surface. The expected K is the
   // descriptor's k_steps for ordinary blocks and k_last (when non-zero) for the final block.
   // Pair readiness compares tag, generation, logical sequence and K against the feed metadata on
-  // both operands of the expected physical panel.
+  // both operands of the expected physical panel. A READY buffer whose metadata does not match the
+  // expected identity is a precise consumer fault rather than a readiness wait: the producer will
+  // never refill a buffer that is already READY, so waiting for the matching pair would deadlock.
   always_comb begin
     for (int unsigned t = 0; t < TAGS; t++) begin
       sxrv_pkg::mxstream_status_t st;
@@ -100,10 +125,12 @@ module sxrv_mx_group #(
       logic [3:0]  exp_k;
       logic        panel, pair;
       logic [1:0]  pidx, bidx;
+      logic        a_ready, b_ready, a_match, b_match, mismatch_c;
 
       st = '0;
       seq = 16'd0; total = 16'd0; exp_k = 4'd0; panel = 1'b0; pair = 1'b0;
       pidx = 2'd0; bidx = 2'd0;
+      a_ready = 1'b0; b_ready = 1'b0; a_match = 1'b0; b_match = 1'b0; mismatch_c = 1'b0;
       st.valid           = allocated_q[t];
       st.desc_valid      = desc_ok_q[t];
       st.failed          = failed_q[t];
@@ -130,23 +157,33 @@ module sxrv_mx_group #(
           st.panel_id   = panel;
           pidx = {1'b0, panel};
           bidx = {1'b1, panel};
-          pair = (seq < total) &&
-                 (panel_state_i[pidx] == FS_READY) &&
-                 (panel_state_i[bidx] == FS_READY) &&
-                 panel_meta_i[pidx].valid && panel_meta_i[bidx].valid &&
-                 (panel_meta_i[pidx].tag == 3'(t)) &&
-                 (panel_meta_i[bidx].tag == 3'(t)) &&
-                 (panel_meta_i[pidx].gen == generation_q[t]) &&
-                 (panel_meta_i[bidx].gen == generation_q[t]) &&
-                 (panel_meta_i[pidx].seq == seq) &&
-                 (panel_meta_i[bidx].seq == seq) &&
-                 (panel_meta_i[pidx].k == exp_k) &&
-                 (panel_meta_i[bidx].k == exp_k);
+          a_ready = (panel_state_i[pidx] == FS_READY);
+          b_ready = (panel_state_i[bidx] == FS_READY);
+          a_match = a_ready &&
+                    panel_meta_i[pidx].valid &&
+                    (panel_meta_i[pidx].tag == 3'(t)) &&
+                    (panel_meta_i[pidx].gen == generation_q[t]) &&
+                    (panel_meta_i[pidx].seq == seq) &&
+                    (panel_meta_i[pidx].k == exp_k);
+          b_match = b_ready &&
+                    panel_meta_i[bidx].valid &&
+                    (panel_meta_i[bidx].tag == 3'(t)) &&
+                    (panel_meta_i[bidx].gen == generation_q[t]) &&
+                    (panel_meta_i[bidx].seq == seq) &&
+                    (panel_meta_i[bidx].k == exp_k);
+          pair = (seq < total) && a_match && b_match;
+          mismatch_c = (seq < total) &&
+                       ((a_ready && !a_match) || (b_ready && !b_match));
           st.pair_ready = pair;
           st.consumer_fault = (failed_q[t] && (seq >= fault_seq_q[t])) ||
-                              (seq >= total);
+                              (seq >= total) || mismatch_c;
           if (failed_q[t] && (seq >= fault_seq_q[t]))
             st.fault_cause = fault_cause_q[t];
+          else if (mismatch_c) begin
+            st.fault_seq     = seq;
+            st.fault_operand = a_ready && !a_match ? 1'b0 : 1'b1;
+            st.fault_cause   = 4'd2;
+          end
           st.wait_complete   = !failed_q[t] && desc_ok_q[t] &&
                                producer_done_q[t] && (seq == total);
           st.wait_incomplete = !failed_q[t] && desc_ok_q[t] && (seq < total);
@@ -165,6 +202,7 @@ module sxrv_mx_group #(
       desc_ok_q       <= '0;
       failed_q        <= '0;
       producer_done_q <= '0;
+      cleanup_q       <= 1'b0;
       for (int unsigned t = 0; t < TAGS; t++) begin
         generation_q[t]    <= 8'd0;
         total_q[t]         <= 16'd0;
@@ -180,6 +218,12 @@ module sxrv_mx_group #(
         fault_addr_q[t]    <= 32'd0;
       end
     end else begin
+      // Cleanup level: triggered by the edge that clears the slot, held until the producer is
+      // idle and every panel is FREE.
+      if (clear_any_c)
+        cleanup_q <= 1'b1;
+      else if (cleanup_q && !producer_busy_i && all_panels_free_c)
+        cleanup_q <= 1'b0;
       if (alloc_valid_i && !allocated_q[alloc_tag_i]) begin
         allocated_q[alloc_tag_i]     <= 1'b1;
         desc_ok_q[alloc_tag_i]       <= 1'b0;
@@ -235,8 +279,7 @@ module sxrv_mx_group #(
         consume_q[consume_tag_i] <= consume_q[consume_tag_i] + 16'd1;
 
       for (int unsigned t = 0; t < TAGS; t++) begin
-        if ((wait_ack_i[t] || (abort_valid_i && (abort_tag_i == 3'(t)))) &&
-            allocated_q[t]) begin
+        if (slot_clear_c[t]) begin
           allocated_q[t]     <= 1'b0;
           desc_ok_q[t]       <= 1'b0;
           failed_q[t]        <= 1'b0;

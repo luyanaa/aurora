@@ -23,6 +23,10 @@
 //   rcp: x=+/-0 -> +/-Inf DZ; x=+/-Inf -> +/-0
 //   rsqrt: x=+/-0 -> +/-Inf DZ; x<0 or -Inf -> qNaN NV; +Inf -> +0
 //   activations: |x|>=16 clamp to the asymptote (silu/gelu -> x/0)
+//   sin/cos: |x|<256 reduced modulo pi/2; Inf or |x|>=256 -> qNaN NV;
+//            sin(±0)=±0, cos(±0)=+1 (subnormal FTZ still raises NX)
+//   cosh: even; |x|<8 uses Q20 cosh table, |x|>=8 uses 0.5*2^(x*log2e) via
+//         EXP2 table; ±Inf -> +Inf; overflow -> +Inf OF|NX; NaN -> qNaN
 // NaN inputs propagate as the canonical quiet NaN 0x7FC00000.
 
 `ifndef SXRV_SFU_RANGE_SV
@@ -45,9 +49,13 @@ module sxrv_sfu_range (
 
   import sxrv_sfu_pkg::*;
 
-  localparam logic [30:0] ABS_16 = 31'h4180_0000; // |16.0|
+  localparam logic [30:0] ABS_8   = 31'h4100_0000; // |8.0|
+  localparam logic [30:0] ABS_16  = 31'h4180_0000; // |16.0|
   localparam logic [30:0] ABS_128 = 31'h4300_0000; // |128.0|
+  localparam logic [30:0] ABS_256 = 31'h4380_0000; // |256.0|
   localparam logic signed [31:0] LOG2E_Q24 = 32'sd24204406;
+  // round(2/pi * 2^30): exact enough for |x| < 256 range reduction (angle error < 1e-7).
+  localparam logic signed [31:0] TWO_OVER_PI_Q30 = 32'sd683565276;
 
   always_comb begin
     logic [31:0] xe;
@@ -63,6 +71,9 @@ module sxrv_sfu_range (
     logic signed [32:0] uact;
     logic [8:0]  segc;
     logic [15:0] resc;
+    logic [31:0] xabs;
+    logic [31:0] uidx;
+    logic [1:0]  quad;
 
     xe      = x_i;
     ftz_in  = 1'b0;
@@ -77,6 +88,9 @@ module sxrv_sfu_range (
     uact    = '0;
     segc    = '0;
     resc    = '0;
+    xabs    = '0;
+    uidx    = '0;
+    quad    = 2'd0;
 
     special_o     = 1'b0;
     special_val_o = 32'd0;
@@ -294,6 +308,89 @@ module sxrv_sfu_range (
             sign_o     = 1'b0;
             active_o   = 1'b1;
             fl[FF_NX]  = 1'b1;
+          end
+        end
+        SFU_SIN, SFU_COS: begin
+          if (f32_is_zero(xe)) begin
+            // exact zeros preserve signed zero for sin and return +1 for cos.
+            special_o     = 1'b1;
+            special_val_o = (op_i == SFU_SIN) ? xe : SFU_ONE;
+          end else if (f32_is_inf(xe) || (xe[30:0] >= ABS_256)) begin
+            special_o     = 1'b1;
+            special_val_o = SFU_QNAN;
+            fl[FF_NV]     = 1'b1;
+          end else begin
+            // Reduce |x| modulo pi/2 in Q8.23: n = quadrant, f = reduced u in [0,1).
+            xabs = {1'b0, xe[30:0]};
+            xq   = sfu_f32_to_q(xabs, 23);
+            prod = 64'($signed(xq)) * 64'($signed(TWO_OVER_PI_Q30));
+            zq   = 32'((prod + 64'sd536870912) >>> 30);
+            quad = zq[24:23];
+            fbits = zq[22:0];
+            if (op_i == SFU_SIN) begin
+              tbl_o  = quad[0] ? SFU_TBL_COS : SFU_TBL_SIN;
+              sign_o = xe[31] ^ quad[1];
+            end else begin
+              tbl_o  = quad[0] ? SFU_TBL_SIN : SFU_TBL_COS;
+              sign_o = quad[1] ^ quad[0];
+            end
+            seg_o      = {2'b0, fbits[22:16]};
+            residual_o = fbits[15:0];
+            t_fp32_o   = sfu_frac23_to_f32(fbits);
+            exp_adj_o  = 10'sd0;
+            active_o   = 1'b1;
+            fl[FF_NX]  = 1'b1;
+          end
+        end
+        SFU_COSH: begin
+          if (f32_is_zero(xe)) begin
+            special_o     = 1'b1;
+            special_val_o = SFU_ONE;
+          end else if (f32_is_inf(xe)) begin
+            special_o     = 1'b1;
+            special_val_o = SFU_INF_POS;
+          end else if (xe[30:0] >= ABS_128) begin
+            special_o     = 1'b1;
+            special_val_o = SFU_INF_POS;
+            fl[FF_OF]     = 1'b1;
+            fl[FF_NX]     = 1'b1;
+          end else begin
+            xabs = {1'b0, xe[30:0]};
+            if (xabs[30:0] >= ABS_8) begin
+              // Large |x|: cosh(x) = 0.5*2^(x*log2(e)) with relative error < 1.1e-7 at 8.
+              xq   = sfu_f32_to_q(xabs, 23);
+              prod = 64'($signed(xq)) * 64'($signed(LOG2E_Q24));
+              zq   = 32'((prod + 64'sd8388608) >>> 24);
+              nval = int'($signed(zq) >>> 23);
+              if (nval >= 129) begin
+                special_o     = 1'b1;
+                special_val_o = SFU_INF_POS;
+                fl[FF_OF]     = 1'b1;
+                fl[FF_NX]     = 1'b1;
+              end else begin
+                fbits = zq[22:0];
+                tbl_o      = SFU_TBL_EXP2;
+                seg_o      = {2'b0, fbits[22:16]};
+                residual_o = fbits[15:0];
+                t_fp32_o   = sfu_frac23_to_f32(fbits);
+                exp_adj_o  = 10'(nval - 1);
+                sign_o     = 1'b0;
+                active_o   = 1'b1;
+                fl[FF_NX]  = 1'b1;
+              end
+            end else begin
+              // Small |x|: u = |x|/8 in [0,1); Q22 fixed gives a 25-bit table index.
+              xq   = sfu_f32_to_q(xabs, 22);
+              uidx = 32'(xq);
+              tbl_o      = SFU_TBL_COSH;
+              seg_o      = 9'(uidx[24:16]);
+              residual_o = uidx[15:0];
+              t_fp32_o   = sfu_frac23_to_f32(uidx[24:2]);
+              exp_adj_o  = 0;
+              sign_o     = 1'b0;
+              active_o   = 1'b1;
+              fl[FF_NX]  = 1'b1;
+            end
           end
         end
         default: begin

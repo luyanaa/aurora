@@ -496,13 +496,13 @@ remaining scope (illegal forms, table operations, reduction VRF/decode wiring).
 | `rtl/sxrv/sxrv_mx_pe.sv` | 209 | one FEDP: `C + Σ a·b` over a word, `KW` words deep, **one rounding** |
 | `rtl/sxrv/sxrv_mx_acc.sv` | 115 | one accumulator tile: `bank = r ^ c`, `index = r`, any row or column in one cycle |
 | `rtl/sxrv/sxrv_mx_acc_pool.sv` | 79 | the eight-tile accumulator pool behind one coordinate port |
-| `rtl/sxrv/sxrv_mx_operand.sv` | 251 | the ping-pong operand panel store: epoch, commit, release and kill |
+| `rtl/sxrv/sxrv_mx_operand.sv` | 252 | the ping-pong operand panel store: epoch, commit, release and kill |
 | `rtl/sxrv/sxrv_mx_tilemap.sv` | 542 | eight accumulators, two slots, one pending version: allocation, publication, rollback, eviction, bridge pin/flush |
 | `rtl/sxrv/sxrv_mx_block.sv` | 752 | the block: PE array, active shadow, load / k-step / gate / store / copy sequencer, tails, counters, bridge row write |
 | `rtl/sxrv/sxrv_mx_bridge.sv` | 588 | VMRB half-tile gearbox: fill/drain windows, accepted-mask backpressure, COW row updates, zero, flush, kill, performance counters |
-| `rtl/sxrv/sxrv_mx_feed.sv` | 482 | DMA destination adapter and panel-state frontend: row assembly, packed-INT8 expansion, FREE/FILLING/READY/ACTIVE/RELEASE, per-buffer identity metadata, cancel, abort and ping-pong |
-| `rtl/sxrv/sxrv_mx_group.sv` | 303 | matrix-stream group table: 3-bit group tags, generations, producer/consumer sequence, identity/K/READY pair checks, precise consumer faults, wait completion and cleanup level (§16.21.4) |
-| `rtl/sxrv/sxrv_mx_stream.sv` | 399 | matrix-stream producer: 32-byte stream descriptor parse/validate, auxiliary DMA descriptor fetch/execute, alternating A/B packed panel fills, provenance metadata and producer fault record (§16.21.4) |
+| `rtl/sxrv/sxrv_mx_feed.sv` | 562 | DMA destination adapter and panel-state frontend: row assembly, packed-INT8 expansion, FREE/FILLING/READY/ACTIVE/RELEASE, per-buffer identity metadata, cancel, abort and ping-pong |
+| `rtl/sxrv/sxrv_mx_group.sv` | 305 | matrix-stream group table: 3-bit group tags, generations, producer/consumer sequence, identity/K/READY pair checks, precise consumer faults, wait completion and cleanup level (§16.21.4) |
+| `rtl/sxrv/sxrv_mx_stream.sv` | 414 | matrix-stream producer: 32-byte stream descriptor parse/validate, auxiliary DMA descriptor fetch/execute, alternating A/B packed panel fills, provenance metadata and producer fault record (§16.21.4) |
 | `rtl/sxrv/sxrv_mxu.sv` | 1238 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, separate A/B panel stores, strict panel semantics, explicit panel select, claim/release/cancel, bridge observation |
 | `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
 | `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
@@ -517,13 +517,13 @@ remaining scope (illegal forms, table operations, reduction VRF/decode wiring).
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
 §16.3.4 sizes, block and unit both — 1 024 FEDPs, 493 MB of generated C++, 70 s — plus the
 streaming frontend at N = 32 / 64-byte beats — and is deliberately **outside** `make check` for the
-same reason `sim-fpu` is. The separate `verif/tb_sxrv_core32.sv` (1 404 lines, 67 checks) closes
-the full 32 × 32 core-level T28–T32 runs under `make sim-core32`: eight lanes, ELEMS = 32,
+same reason `sim-fpu` is. The separate `verif/tb_sxrv_core32.sv` closes the full 32 × 32
+core-level T28–T46 runs under `make sim-core32` — **152 checks, 0 errors**: eight lanes, ELEMS = 32,
 VLEN = 16 384, `MX_N = 32`, the real 1 024-FEDP block, and the complete programs for expanded
 DMA → GEMM → epilogue (T28), packed INT8 differential (T29), sixteen-block A/B double-buffer
 ping-pong clean and under random AXI backpressure (T30), packed double-buffer ping-pong (T31),
 the packed K = 8 comparison (T32), and the matrix-stream acceptance and error/replay suite
-(T33–T46, §16.21.4). It stays outside `make check` for the same compile-size
+(T33–T46, §16.21.4–§16.21.5). It stays outside `make check` for the same compile-size
 reason: its Verilator build is ~394 MB of generated C++ and about 3.3 minutes (~50 s simulation).
 `make drivers` sees 47 modules, one driver per signal.
 
@@ -2137,7 +2137,7 @@ All three implementation steps from the plan have landed:
 
 `make lint`, `make drivers` (47 modules, one driver per signal), `make mx-elab` (both 4 x 4 and
 the 32 x 32 shapes, now including `sxrv_mx_feed` at N = 32), `make sim-core32` (the full 32 x 32
-core acceptance run, 148 checks, 0 errors), `make overlay` (all five patches apply),
+core acceptance run, 152 checks, 0 errors), `make overlay` (all five patches apply),
 `make sim-shim` (64 checks, 0 errors), and `make soc-elab` (the patched CVA6 core, shim, backend
 and `tb_sxrv_soc`) pass; `make sim-fpu` also passes with the shared memory linked into its core
 build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches with **19 821 checks, 0 errors**
@@ -2146,7 +2146,7 @@ build (42, 55 and 169 checks, 0 errors). `make sim-mx` runs the matrix benches w
 the last three and the tile-map addition are described in §16.20.2–§16.21.1). `make check` exits 0
 with every bench reporting `errors=0`; `tb_sxrv_sequencer` is 200 checks, 0 errors after the
 T8/T21 fixes and the T22–T25 DMA/VIQ/kill-priority tests, `tb_sxrv_core` is **171** checks, 0
-errors after T11–T27, `tb_sxrv_core32` is 148 checks, 0 errors over T28–T46, `tb_sxrv_groupscore` is 56 checks,
+errors after T11–T27, `tb_sxrv_core32` is 152 checks, 0 errors over T28–T46; `tb_sxrv_groupscore` is 56 checks,
 0 errors, and the wrapper now propagates any bench failure into the make exit status.
 
 ## 16.20 The Vector–Matrix Register Bridge (VMRB)
@@ -2472,8 +2472,8 @@ match an independent integer matmul; panels commit READY and release at retireme
 = 4; bridge fill bytes = 4 096 (two full registers), bridge busy = 80 cycles, 11 dispatches and
 `perf_elem = 512` for the full half-tile vector operations. The T28 segment reports **11 checks,
 0 errors** (4 306 simulated cycles including the back-door preload); the same `make sim-core32`
-binary now also runs T29–T32 below and reports **67 checks, 0 errors** in ~50 s, outside `make
-check` because the 32 x 32 build is ~394 MB of generated C++ and ~3.3 minutes.
+binary now also runs T29–T32 below (152 checks after T33–T46) and reports 0 errors, outside
+`make check` because the 32 x 32 build is ~394 MB of generated C++ and minutes of compile time.
 
 **T29, 32 x 32 packed INT8 differential.** The same A/B matrices are delivered in the expanded
 window as 4 rows × 128 B = 512 B per operand and in the packed +0x1000 window as a contiguous
@@ -2488,12 +2488,13 @@ accumulate 16 independent A_i (32 × 4) and B_i (4 × 32) pairs over explicit pa
 next pair's 64 B-aligned descriptor pair issued before the current `vmmacc`, waits on both next
 tags (A tag 0 and B tag 1, each acknowledged) and a fence before the next pass; all 1 024 result
 words match `sum_{i=0..15} A_i B_i`.
-Measured clean: **1 167 wall cycles, 71 steady done-to-done cycles/block, 64 block-active cycles
-(4 per K-block), 1 056 DMA-busy cycles, 549 MXU-busy cycles, 525 overlap cycles (95% of MXU-busy
-time), 0 feed stalls, 16 384 useful DMA bytes (16 × 1 024), 64 FEDP-active cycles, 0 reloads**;
+Measured clean after the shared read-port/burst improvements of §16.21.5: **1 071 wall cycles,
+65 steady done-to-done cycles/block, 64 block-active cycles (4 per K-block), 960 DMA-busy
+cycles, 504 MXU-busy cycles, 480 overlap cycles (95% of MXU-busy time), 0 feed stalls, 16 384
+useful DMA bytes (16 × 1 024), 64 FEDP-active cycles, 0 reloads**;
 all four panel buffers are FREE afterwards. A random-backpressure phase gates all five channels of
-both AXI ports pseudo-randomly over the same 16 blocks: **162 stall cycles, 1 303 wall cycles, 80
-steady cycles/block, 64 block-active cycles, 1 192 DMA-busy cycles, 613 MXU-busy cycles, 589
+both AXI ports pseudo-randomly over the same 16 blocks: **156 stall cycles, 1 181 wall cycles, 72
+steady cycles/block, 64 block-active cycles, 1 070 DMA-busy cycles, 557 MXU-busy cycles, 533
 overlap cycles, 0 feed stalls, 16 384 DMA bytes, 64 FEDP-active cycles**, all 1 024 result words
 exact, no fault and no reload. The arithmetic (4 cycles/block) is hidden under the next panel-pair
 DMA; the ~71-cycle clean interval sits just above the ~66-cycle average DMA busy time, so the loop
@@ -2523,7 +2524,7 @@ pair payload, the marginal delivery rate is **64 B / 4 cycles = 16 B/cycle**, ag
 64 B/cycle ideal of a full 512-bit single channel. The fixed term dominates at both K = 4 and K = 8
 (33 vs 4/8 ideal compute and load cycles per block): the two descriptor launches/fetches, two
 waits, fence and VIQ/DMA scheduling are now the measured target of the DMA-frontend refactor.
-**11 checks, 0 errors**, making `tb_sxrv_core32` **67 checks, 0 errors**.
+**11 checks, 0 errors** (67 checks at that stage; 152 after T33–T46).
 
 The review's T27/T28 validation items, the 32 × 32 packed INT8 and A/B double-buffer validation, and
 the first K = 4 vs K = 8 performance comparison are therefore closed: T29/T31/T32 exercise packed
@@ -2597,24 +2598,27 @@ back-to-back start on the next cycle. The CVA6 overlay shim ties the group statu
 the SoC has a path to the backend group manager; the standalone core exercises the full
 feature.
 
-**T33–T46 acceptance (`verif/tb_sxrv_core32.sv`, 81 new checks; 148 total).**
+**T33–T46 acceptance (`verif/tb_sxrv_core32.sv`, 85 checks; 152 total).**
 
 * **T33 basic stream (16 blocks, K = 4).** One packed descriptor, one `mxstream.start`, 16
   `vmmacc.s` store=0 resident passes with no per-block waits/fences, one `mxstream.wait`.
   All 1 024 result words match `Σ_{i=0..15} A_i B_i` plus the RVV +5 epilogue; FEDP = 64,
-  DMA bytes = 4 096, reloads = 0, feed stalls = 0, overlap 90 cycles, panels free and
-  generation advanced. Measured **586 wall cycles, 35 steady cycles/block** (T31 explicit
-  double-buffer was 815/49), **64 block-active cycles**, DMA busy 487, MXU busy 144,
-  overlap 62%.
+  DMA bytes = 4 096, reloads = 0, feed stalls = 0, panels free and generation advanced.
+  Measured after the stream optimisation (§16.21.5): **279 wall cycles, 15 steady
+  cycles/block** (T31 explicit double-buffer is 815/49), 64 block-active cycles, DMA busy
+  215, MXU busy 144, overlap 119 cycles (82%), **234.9 MAC/cycle** and 26.7% steady FEDP
+  utilisation (22.9% over total wall).
 * **T34 first_panel/k_last.** `first_panel = 1` and a final block with `k_last = 2` (three
   K = 4 blocks plus one K = 2 block): 14 FEDP cycles, 896 DMA bytes, parsed fields and all
-  1 024 result words checked.
-* **T35 K = 8 stream and fixed-overhead fit.** The same 16-block loop at K = 8: **846 wall
-  cycles, 51 steady cycles/block, fixed estimate 19 cycles/block** versus 33 in T31/T32
-  (the stream removes the per-block descriptor fetch/wait/fence control), 128 FEDP, 8 192
-  packed bytes, 150 overlap cycles, all 1 024 words exact.
+  1 024 result words checked; 87 wall cycles after the paired-row handoff.
+* **T35 K = 8 stream and fixed-overhead fit.** The same 16-block loop at K = 8 after the
+  stream optimisation: **413 wall cycles, 23 steady cycles/block, fixed estimate 7
+  cycles/block** versus 33 in T31/T32, 128 FEDP, 8 192 packed bytes, 147 overlap cycles,
+  all 1 024 words exact; 317.4 MAC/cycle, 34.8% steady FEDP utilisation (31.0% over total
+  wall) and the 4-cycle-per-K difference from K4 is 2 cycles/K = **32 B/cycle** marginal
+  packed delivery, all inside the targets in §16.21.5.
 * **T36 random AXI backpressure.** Eight blocks under pseudo-random backpressure on all
-  five AXI channels of both ports: 18 stalled channel cycles, 2 650 wall cycles, all result
+  five AXI channels of both ports: 19 stalled channel cycles, 2 492 wall cycles, all result
   words exact, no fault or deadlock.
 * **T37 early/incomplete wait.** A wait issued before any consumer reaches the head and
   faults INCOMPLETE_GROUP (cause 2, group tag in `tval`); cleanup frees the group and any
@@ -2645,10 +2649,66 @@ feature.
   1 024 stream result words match. (Dual-dispatch count is reported but not required; the
   scheduling can dispatch the vector chain while the stream candidate is held.)
 
-T33/T35 therefore lower the fixed per-block control cost from ~33 to ~19 cycles/block while
-keeping the 4-cycle K-step and 16 B/cycle marginal packed rate; the remaining fixed cost is
-now the per-block synthetic-descriptor handoff through the DMA engine rather than software
-synchronisation, which is the next DMA-front-end refactor target.
+The first stream cut lowered the fixed per-block control cost from ~33 to ~19 cycles/block
+while keeping the 4-cycle K-step and 16 B/cycle marginal rate; §16.21.5 pairs the A/B rows
+and overlaps unpack to bring the fixed term to 7 cycles/block and the marginal rate to
+32 B/cycle.
+
+### 16.21.5 Stream performance: paired A/B rows, per-panel unpack and outstanding bursts
+
+The first stream (previous subsection) left a fixed 19 cycles/block and a 4-cycle/K marginal
+step, dominated by serialised A-then-B DMA transfers, blocking completion on feed unpack, and
+single-outstanding read bursts. The next stage targeted the metrics below and closes all of
+them at the 32 × 32 geometry:
+
+| metric | before | after | target |
+| --- | ---: | ---: | ---: |
+| K4 steady (cycles/block) | 35 | **15** | ≤ 20 |
+| K8 steady (cycles/block) | 51 | **23** | ≤ 28 |
+| fixed overhead (cycles/block) | 19 | **7** | ≤ 8 |
+| marginal packed delivery | 16 B/cycle | **32 B/cycle** | ≥ 32 |
+| K8 FEDP utilisation (steady) | 15.7% | **34.8%** | ≥ 28% |
+| T33 total MAC/cycle / FEDP util | 111.8 / 10.9% | **234.9 / 22.9%** | — |
+| T35 total MAC/cycle / FEDP util | 154.9 / 15.1% | **317.4 / 31.0%** | — |
+
+What produced the gain, in the order the bottleneck moved:
+
+1. **One paired A/B DMA row descriptor.** `sxrv_mx_stream` synthesises a two-row packed
+   descriptor per block: row 0 reads A and writes the panel's packed A buffer, row 1 reads B
+   (source stride = `b_src - a_src` modulo 32 bits) and writes the packed B buffer (fixed
+   +0x800 destination stride). The DMA panel validator accepts this packed pair shape, and
+   `sxrv_dma` exports a row-end sideband so the feed commits each row to its own buffer.
+   This removes the A/B transfer serialisation and one aux launch per block; the stream also
+   presents the next block's descriptor in the same cycle the previous transfer completes
+   when its panel pair is already FREE (back-to-back handoff).
+2. **Earlier AR issuance and in-flight row bursts.** `sxrv_dma_axi` now recognises a closed
+   run when a queued non-contiguous next-row address follows it, so row A's AR is issued
+   without waiting for the generator to stop/MAXB; the backend DMA port uses
+   `FIFO = MAXB = 8, OUTST = 2` so row A and row B bursts queue together and row B's AR can
+   be in flight while row A returns. The shared verification memory model
+   (`verif/sxrv_soc_mem.sv`) returns same-ID bursts oldest-first instead of round-robin
+   interleaving their beats, matching the single-ID ordered read path the port relies on;
+   this also improves the expanded explicit T30 loop to 65 steady cycles/block. The DMA
+   address generator also now applies full 32-bit strides for both row addresses rather than
+   truncating them to 17 bits.
+3. **Per-panel packed buffers and an independent unpack queue.** `sxrv_mx_feed` no longer
+   waits for global unpack completion before accepting another packed beat: each physical
+   buffer owns its byte store, completed rows queue in a small pending FIFO, and a
+   combinational emitter starts the next row's first step in the cycle after its row end.
+   The feed's new write-side idle (`dst_wr_idle_o`) lets the auxiliary DMA path finish on the
+   last write beat (no S_DRAIN wait for unpack), and the stream can refill from the DMA while
+   the previous pair is still unpacking. Single-emitter throughput is one A/B step per cycle,
+   i.e. 2 cycles per K-step pair = 64 B / 2 = 32 B/cycle, which is the new marginal rate;
+   fixed control is down to 7 cycles/block. Abort cleanup is coordinated with the producer's
+   in-flight transfer, clears READY/FILL in both the feed and operand stores, and preserves
+   already-completed earlier rows on a later-row read error so precise fault/replay semantics
+   in T37–T44 remain intact.
+
+The explicit T30/T31/T32 loop remains at 64 block-active cycles; T31/T32 wall/steady remain
+815/49 and 1 075/65 while the stream points are now 279/15 (K4) and 413/23 (K8). Pushing past
+the 32 B/cycle single-emitter rate would need a wider or dual A/B operand write path (two
+steps per cycle) or a deeper multi-block command queue; the current stage's targets are met
+with the single emitter and the paired-row/outstanding-burst DMA front end.
 
 ## 16.22 Sources
 
@@ -2674,64 +2734,151 @@ SEW-32/LMUL-1/unmasked-only restriction and `vmread`/`vst32` composition are rea
 the permutation unit exists), so SFU is not a catch-all slot.
 
 **Instruction subset and precise faults.** The supported sub-operations are
-`exp=0`, `exp2=1`, `log2=2`, `rcp=3`, `rsqrt=4`, `tanh=7`, `sigmoid=9`, `silu=10`,
-`gelu=11`. `sin`, `cos`, `cosh`, `tbl_sel` and `tbl_load` are deliberately not
-implemented yet and fault at the unit like any other illegal sub-op. Masked
-(`vm=0`), SEW!=32, LMUL!=1 and vill configurations complete with
-`done.fault = 1`, `done.cause = 2`, `done.tval = {32'h0, instr}`, without starting
-the lanes or touching the VRF; a legal `vl = 0` operation completes without fault
-and without writes. `C0_VSFU` aliases `vs1` to `vs2` in decode so the VIQ source
-RAW dependency and tail-undisturbed `reads_vd` dependency remain correct without
-inventing a dependency on `v0`.
+`exp=0`, `exp2=1`, `log2=2`, `rcp=3`, `rsqrt=4`, `sin=5`, `cos=6`, `tanh=7`,
+`cosh=8`, `sigmoid=9`, `silu=10`, `gelu=11`, and the two table-directory
+operations `tbl_sel=12`, `tbl_load=13`. Masked (`vm=0`), SEW!=32, LMUL!=1 and
+vill configurations complete with `done.fault = 1`, `done.cause = 2`,
+`done.tval = {32'h0, instr}`, without starting the lanes or touching the VRF; a
+legal `vl = 0` operation completes without fault and without writes. `C0_VSFU`
+aliases `vs1` to `vs2` in decode so the VIQ source RAW dependency and
+tail-undisturbed `reads_vd` dependency remain correct without inventing a
+dependency on `v0`.  The unified zero-length policy is
+`sxrv_pkg::sxrv_vl0_is_noop(op)` (loads, gather, VALU, VREC, VSCAN, VEXPAND,
+VBREV, VSFU); the sequencer suppresses `writes_vreg` only for those operations,
+so the destination mapping and free list are untouched and an immediately
+following consumer still reads the old physical register.  `OP_VMREAD` is
+deliberately excluded because its half-tile length is independent of `vl`.
 
-**Error contract and special values.** The published bound is
-`|approx(f) - f(x)| <= 2^-P |f(x)| + 2^-A` over the documented FP32 domain:
-core primitives `exp2/exp/log2/rcp/rsqrt` use **P=12, A=15**; bounded activations
-`tanh/sigmoid/silu/gelu` use **P=11, A=11** over `[-16, 16]` and clamp to their
-asymptotes outside it. The special-value/FTZ contract is in the
-`sxrv_sfu_range.sv` header: subnormal inputs flush to signed zero with NX;
-`exp/exp2` overflow to `+Inf(OF|NX)` and underflow to `+0(UF|NX)`; `log2(±0)` is
-`-Inf(DZ)` and negative input is qNaN(NV); `rcp(±0)` is `±Inf(DZ)`; `rsqrt(±0)`
-is `+Inf(DZ)` and negative/`-Inf` is qNaN(NV); NaN returns canonical
-`32'h7FC0_0000`; flags accumulate across elements and lanes as `{NV,DZ,OF,UF,NX}`.
+**New non-linear operations and error contract.** `sin`, `cos` and `cosh` use
+the same per-element `sxrv_sfu_range` reduction and the same LUT/FMA engines.
+`sin`/`cos` convert `|x|` to fixed Q8.23 (`sfu_f32_to_q(...,23)`) and multiply by
+`round(2/pi * 2^30)` to obtain quadrant `n = floor((2/pi)|x|)` and reduced
+`u = frac((2/pi)|x|) in [0,1)`.  Quadrant bits select the generated `SIN` or
+`COS` table and the output sign; the table stores Q23 `sin(pi/2*u)` and
+`cos(pi/2*u)` over 128 segments.  The documented `sin`/`cos` domain is
+`|x| < 256` with the published core bound **P=12, A=15**; outside that domain,
+or on `±Inf`, the result is canonical qNaN with NV, NaN propagates as qNaN, and
+`sin(±0)=±0`, `cos(±0)=+1` (subnormal input flushes to signed zero with NX).
+`cosh` is even: for `|x| < 8` it uses a 512-segment Q20 table over
+`u = |x|/8`; for `8 <= |x|` it evaluates `0.5*2^(|x|*log2(e))` through the
+existing EXP2 table with the exponent biased by `-1`, whose relative error to
+`cosh` is below `2^-23` at `|x|=8` and falls as `e^{-2|x|}`.  `cosh(±0)=1`,
+`cosh(±Inf)=+Inf`, NaN propagates as qNaN, and overflow (exponent past the FP32
+range) returns `+Inf(OF|NX)`; over `|x|<128` it meets **P=12, A=15**.  Flags
+accumulate across elements and lanes as `{NV,DZ,OF,UF,NX}`; the special-value
+and FTZ rules for the older operations are unchanged from the header of
+`sxrv_sfu_range.sv`.
+
+**First-pass table directory (`tbl_sel`, `tbl_load`).** These are Path-B-only
+configuration operations and write no VRF destination (`writes_vreg = 0` in
+decode, so they never allocate a renamed register).  `tbl_load` uses the scalar
+operand `rs1` as an embedded-ROM descriptor: `rs1[7:4]` is a resident slot
+(0..15) and `rs1[3:0]` is a built-in table id (0..11); it binds the slot and
+marks it loaded.  `tbl_sel` uses `rs1[3:0]` as the slot to activate and completes
+only if that slot is loaded.  Invalid table ids and selection of an unloaded
+slot raise the precise illegal-instruction fault (`cause=2`, `tval=instr`); in
+Path-A mode both operations are rejected as LUT-path-only.  The no-write decode
+means table operations allocate no VRF register.  Arithmetic operations still
+use their own built-in tables in this pass: the external memory descriptor/DMA
+load and lookup dispatch that consumes the selected slot remain follow-on
+integration.  The state (`tbl_slot_q`, `tbl_loaded_q`, `tbl_sel_q`) lives in the
+SFU controller and is reset to empty/zero, survives non-kill execution, and is
+verified by `tb_sxrv_core` T40.
 
 **Path B (PWL/LUT), selected by `SFU_MODE = SFU_IMPL_PWL` (generator
 `sfu_mode = "pwl"`).** The generated coefficient ROM
-`rtl/sxrv/sxrv_sfu_coeff.sv` (2 688 entries: five core tables x 128 segments,
-four activation tables x 512 segments; produced reproducibly by
-`scripts/gen_sfu_tables.py`) stores fixed-point endpoint pairs. `sxrv_sfu_range`
-does classification, range reduction, table/segment/residual selection and
-special values; `sxrv_sfu_pwl` performs the interpolation and FP32 reconstruction.
-Each SFU lane engine (`sxrv_sfu_lane.sv`) handles one 64-bit granule (two SEW-32
-FP32 elements) per cycle with a one-granule read look-ahead, so a full vector
-can reach **16 FP32 elements/cycle across eight lanes** in steady state. Tail
-policy supports `vta=0` old-vd copy and `vta=1` zero/untouched tail; directed
-tests cover a full 64-element/lane RCP vector in **34 cycles**.
+`rtl/sxrv/sxrv_sfu_coeff.sv` now has 3 456 entries (seven 128-segment tables:
+EXP2/LOG2/RCP/RSQRT_E/RSQRT_O/SIN/COS, plus five 512-segment tables:
+TANH/SIGMOID/SILU/GELU/COSH; 27 KiB nominal; originally 2 688 entries = 21 KiB;
+produced reproducibly by `scripts/gen_sfu_tables.py`) storing fixed-point endpoint
+pairs. `sxrv_sfu_range` does classification, range reduction, table/segment/
+residual selection and special values; `sxrv_sfu_pwl` performs interpolation and
+FP32 reconstruction for the new functions as well. Each SFU lane engine
+(`sxrv_sfu_lane.sv`) handles one 64-bit granule (two SEW-32 FP32 elements) per
+cycle with a one-granule read look-ahead, so a full vector can reach **16 FP32
+elements/cycle across eight lanes** in steady state. Tail policy supports `vta=0`
+old-vd copy and `vta=1` zero/untouched tail; directed tests cover a full
+64-element/lane RCP vector in **34 cycles**.
 
 **Path A (micro-sequenced), selected by `SFU_MODE = SFU_IMPL_MICRO`
 (`sfu_mode = "micro"`).** The same range/classification data drives a per-lane
 micro-FSM that runs packed FP32 FMA (`y = a*t + b`) and, for `log2`, one extra
-packed ADD through the lane's shared `sxrv_fp_macro`. The FP32 coefficient pairs
-come from the same generated ROM in `MICRO_MODE=1`. Because the lane FP macro is
-shared, the backend serialises VFU and SFU in this option: a VFU offer waits
-while SFU is busy, an SFU offer waits while VFU is busy, and a same-cycle two-port
-contention resolves in port-0 (older) order. The same vector takes **417 cycles**
-in the Path A lane bench, which is the expected serial/element-wise latency.
+packed ADD through the lane's shared `sxrv_fp_macro`; the new trig/cosh paths use
+the same FMA and reconstruction hooks (`sin/cos` sign flip, `cosh` exponent scale
+for the large range). The FP32 coefficient pairs come from the same generated ROM
+in `MICRO_MODE=1`. Because the lane FP macro is shared, the backend serialises
+VFU and SFU in this option: a VFU offer waits while SFU is busy, an SFU offer waits
+while VFU is busy, and a same-cycle two-port contention resolves in port-0 (older)
+order. The full 64-element RCP vector takes **417 cycles** in the Path A lane
+bench (`make sim-sfu-core-micro`); the real cvfpu variant runs the same vector
+suite through `fpnew_top` and the new T38 VFU→SFU→VFU handoff / fflags /
+non-default `frm` test.  Path A currently issues one FP32 element per FMA in the
+low half (the VFU packed path already retires two FP32 elements per FMA, L20);
+packing both SFU elements would need dual range/reconstruction state and a second
+coefficient lookup per element pair, which is not implemented in this pass.
+`tb_sxrv_sfu_fpu` separately covers the macro's multi-cycle output stages,
+credit/backpressure, flush with an outstanding FMA, packed FP32 true-FMA, FP64
+`OF|NX`, and RUP rounding.
 
-**Integration.** `FU_SFU` has its own controller (`sxrv_sfu.sv`) and completion
-channel; it starts all lanes together, partitions `vl` into per-lane element
-counts, aggregates lane flags and kill/reset state, and completes once. Distributed
-VRF access adds a fifth read port and a second SFU write port in `sxrv_vrf.sv`:
-read priority is **drain > SFU > VFU**, write priority is **fill > SFU > VFU**, so
-a bank collision retries without losing data. `sxrv_groupscore.sv` tracks the
-SFU as a second compute producer with a third allocator (VFU/fill/SFU plus
-write-fallback entries) and six query ports. `sxrv_lane.sv` instantiates
-`sxrv_sfu_lane`, muxes the shared FP macro in Path A, and exposes SFU sideband
-through the lane array (`sxrv_vfu.sv`), which hosts one shared coefficient ROM for
-all lanes. The backend instantiates `sxrv_sfu`, routes `FU_SFU`, and gates
-Path A serialisation. `sxrv_core`/`sxrv_backend` take `SFU_MODE`, whose default
-comes from the generated macro `SXRV_CFG_SFU_MODE`; the generator `sfu_mode`
-field validates `"pwl" | "micro"` and emits the header variable.
+**P0/P1 FP audit fixes landed with the SFU work.** The VFU now masks inactive
+FP32 sub-elements before the packed macro: at SEW 32 an odd `vl` leaves the
+renamed destination's high half as the old `vd`, so the packed operands are
+zeroed for the inactive half and the writeback merges the old high half while
+still writing the full granule (the previous low-only strobe could leave a fresh
+destination's high half stale).  The `tb_sxrv_lane` L23 check runs with real
+cvfpu and confirms the inactive max-finite operands no longer leak `OF|NX` into
+the active element's flags.  `tb_sxrv_sequencer` T26 and `tb_sxrv_core` T37 cover
+the unified `vl=0` policy for SFU/`OP_VALU` (both `vta`, `vd==vs2`, immediate
+consumer and full-register data preservation) and retain `OP_VMREAD` allocation.
+
+**PPA comparison: VRF port configurations (V0–V4) and SRAM banking.**
+`make ppa-sfu` (`ppa/flows/sfu_options.py`) reads measured sky130 small-geometry
+slices (`ppa/results/sfu_vrf_small_sky130.csv`, 4 regs x 8 elems x 64 bits = 2 kbit,
+4 banks, 128-bit words; host Yosys 0.70+slang, 5 000 ps ABC target):
+
+| config | ports | small-point kGE | delta vs V0 | result at baseline scope |
+| --- | --- | --- | --- | --- |
+| V0 original floppy VRF | 4R/2W | 43.7 | – | ~2 598 kGE/lane flop extrapolation (existing fit, lower bound) |
+| V1 SFU read port | 5R/2W | 48.9 | +5.2 kGE (+11.9%) | 5R fit extrapolation 2 603 kGE/lane (lower bound); depth 4→128 words/bank makes real word mux much larger |
+| V2 SFU read+write (shipped) | 5R/3W | 53.7 | +4.7 kGE vs V1 (+10.8% of V0) | extra wr2 mux; write priority fill > SFU(wr2) > VFU(wr0) |
+| V3 port/arbitration reuse | 4R/2W | 43.2 | −0.5 kGE (mapping noise) | shares read0/wr0 through ~84-bit 2:1 muxes; saves ~10.4 kGE vs V2 at small point but serialises SFU/VFU and forgoes dual-producer concurrency |
+| V4 SRAM banking + operand FIFO | 8×2 KiB 1R1W macros/lane | not flop-synthesised | huge storage win | 16 KiB/lane (64 KiB/4 lanes), 128 words x 128 bits/bank; mappable to 8 standard 1R1W macros; ledger macro row 196 kGE/lane + 1R SFU decoder ~26 kGE + 4×64-bit FIFO ~1.4 kGE + measured SFU write-mux lower bound ~4.7 kGE ≈ 228 kGE/lane |
+
+The conflict model (exact bank hash and fixed-priority rule, 1 000 random
+register triples x 32 elements) reports: VFU-only (V0) **66.4%** cycles grant all
+three reads; V2 with the SFU read port **39.1%** grant all four (any denied
+**60.9%**, SFU denied **0.0%** with drain idle because drain > SFU > VFU priority);
+writes with the fill window active have wr2 ready **50.0%**, wr0 ready **43.8%**,
+and both accepted **18.8%** of cycles; with fill idle both are accepted **87.5%**
+(same-bank VFU write stalls behind wr2, different banks both proceed in the same
+cycle).  V4 keeps the same arbitration contract per bank but moves the
+storage/word mux into 1R1W SRAM macros and adds a per-lane operand FIFO to hide
+SFU read stalls; it does not remove bank conflicts (they still need arbitration/
+retry), and same-cycle dual-producer writes still need `fill > SFU > VFU` bank
+ownership.  The full baseline-sized VRF was not synthesized in flops; the
+existing §15.81 fit and the ledger macro row are used as labelled lower-bound/
+assumption comparisons.  The V4 FIFO is an architectural estimate
+(4×64-bit granules = 256 flops/lane), not yet RTL-measured.
+
+**PPA comparison: SFU coefficient ROM options.** The full generated ROM is
+3 456 entries × 64 bits = 27 KiB (original 2 688 × 64 = 21 KiB); a full
+standard-cell synthesis does not finish in a sitting (it timed out in `opt_expr`
+after 180 s), which itself argues for SRAM.  Measured sky130 slices
+(`ppa/results/sfu_rom_small_sky130.csv`) show a single lookup port scales as
+**6.28 GE/entry + 148.7 GE** at 64-bit entry width (256 entries =1 734 GE) and
+**3.02 GE/entry + 45.5 GE** at 32-bit width (two FP16/BF16-width fields),
+with an extra lookup port at N=128 costing ~983 GE (P1=1.00, P2=1.98,
+P4=3.95 kGE).  Extrapolated to the current 3 456 entries and 16 lookups/cycle
+(8 lanes × two granules): shared combinational table ≈**350 kGE logic** and
+27 KiB nominal (logic is replicated per independent lookup in standard cells);
+one-lookup low-throughput ≈**22 kGE** logic and 27 KiB but 16× serialisation;
+32-bit narrowed table ≈**168 kGE** logic and 13.5 KiB (halves storage; would
+need a narrower published error/format contract than the current FP32 P/A);
+16 replicated single-port copies = 432 KiB nominal (original 336 KiB upper bound),
+and 8 two-port lane copies =216 KiB.  A shared single-port 1R1W SRAM is 27 KiB
+and mappable, but provides one lookup/cycle; a 16-lookup SRAM needs 16 copies
+(or a multiport macro), which is the 336/432 KiB upper bound.  The measured
+constant slices are data-dependent and are therefore labelled extrapolated.
 
 **Reduction unit (standalone first pass).** `rtl/sxrv/sxrv_sfu_reduce.sv` implements
 the distributed reduction helper with a streamed element interface and an
@@ -2752,22 +2899,29 @@ milestone (not claimed here).
 
 | bench / target | coverage | result |
 | --- | --- | --- |
-| `tb_sxrv_sfu_math` (`make sim-sfu`) | 1 586 directed/sampled vectors, bounds/exact/flags | **3 checks, 0 errors** (bound=0, exact=0, flags=0) |
-| `tb_sxrv_sfu_lane` (`make sim-sfu`) | same 1 586 vectors + full 64-elem RCP pipeline (34 cycles), vta=0/1 tails, elems=0 | **10 checks, 0 errors** |
-| `tb_sxrv_sfu_micro` (`make sim-sfu`) | same 1 586 vectors + full 64-elem RCP (417 cycles), vta=0/1 tails, elems=0 | **9 checks, 0 errors** |
+| `tb_sxrv_sfu_math` (`make sim-sfu`) | 2 536 directed/sampled vectors incl. sin/cos/cosh, bounds/exact/flags | **3 checks, 0 errors** (bound=0, exact=0, flags=0) |
+| `tb_sxrv_sfu_lane` (`make sim-sfu`) | same 2 536 vectors + full 64-elem RCP pipeline (34 cycles), vta=0/1 tails, elems=0 | **10 checks, 0 errors** |
+| `tb_sxrv_sfu_micro` (`make sim-sfu`) | same 2 536 vectors + full 64-elem RCP (417 cycles), vta=0/1 tails, elems=0 | **9 checks, 0 errors** |
 | `tb_sxrv_sfu_reduce` (`make sim-sfu`) | ordered vs unordered sum, max/min, NaN/Inf/FTZ flags, 8 integer ops at EW=32 plus EW=64 sum/min | **23 checks, 0 errors** |
-| `tb_sxrv_core` T33–T36, Path B | real `vld32 -> vsfu:exp2/rcp/silu -> vst32`, illegal subop/masked/SEW64/LMUL, `vl=0`, tail merge, VFU/SFU overlap, `vor` chain, kill/recovery | **188 checks, 0 errors** (171 existing + 17 SFU) |
-| `tb_sxrv_core` T33–T36, Path A (target `sim-sfu-core-micro`, `-GSFU_MODE_MICRO=1`) | same suite plus zero VFU/SFU overlap (backend serialisation) | **188 checks, 0 errors** |
-| `make gen-test` / `gen-check` / `make sfu-gen-check` | 16 generator unit tests + header/report drift + deterministic SFU ROM/vector regeneration | **pass** |
+| `tb_sxrv_sfu_fpu` (`make sim-sfu-micro-fpu`) | real cvfpu two-stage multi-cycle, credit/backpressure, flush with outstanding FMA, packed FP32 true-FMA, FP64 OF\|NX, RUP | **18 checks, 0 errors** |
+| `tb_sxrv_core` T33–T40, Path B | new sin/cos/cosh end-to-end, table directory load/select/faults, old SFU suite, vl=0, VFU/SFU overlap, kill | **230 checks, 0 errors** |
+| `tb_sxrv_core` T33–T40, Path A behaviour (`sim-sfu-core-micro`) | same suite plus zero VFU/SFU overlap and Path-A table-op faults | **226 checks, 0 errors** |
+| `tb_sxrv_core` Path A real cvfpu (`sim-sfu-core-micro-fpu`) | T4c/T4d fflags/frm + T38 VFU→SFU→VFU handoff under RUP + T33–T40 | **224 checks, 0 errors** (real cvfpu) |
+| `sim-fpu` (`tb_sxrv_fp_fma` / `tb_sxrv_lane` / `tb_sxrv_core`) | 42 + 62 + 228 checks; real cvfpu Path-B core and L15/L16/L23 odd-vl masking | **all 0 errors** |
+| `make gen-test` / `gen-check` / `make sfu-gen-check` | 16 generator unit tests + header/report drift + deterministic 3 456-entry ROM / 2 536-vector regeneration | **pass** |
+| `make ppa-sfu` | V0–V4 small-point sky130 measurements + conflict model + ROM option extrapolation | **prints comparison tables** |
 
 The SFU tests run inside `tb_sxrv_core` against the real HBLSU load/drain, VRF
 readiness table, VIU dispatch, kill and retirement paths—not a mock. `sim-core32`
 and the existing matrix/DMA benches remain the regression gate for the shared
 backend changes.
 
-**What is not claimed yet.** Sin/cos/cosh and table-load operations remain
-unimplemented and fault precisely; masked FP and SEW 64 SFU forms remain illegal;
-Path A is intentionally serialised; reduction is verified standalone but has not
-yet been assigned OP-V decode entries or wired to a VRF streaming path; the full
+**What is not claimed yet.** Table load is a first-pass embedded-ROM directory
+(no external memory descriptor/DMA transfer yet, and arithmetic does not consume
+the selected slot); masked FP and SEW 64 SFU forms remain illegal; Path A is
+intentionally serialised and processes one FP32 element per FMA (packed two-element
+FMA evaluated, not implemented); reduction is verified standalone but has not yet
+been assigned OP-V decode entries or wired to a VRF streaming path; the full
 GEMM+Softmax kernel therefore remains a follow-on integration item, while the
-GEMM epilogue envelope is ready for element-wise SiLU/Sigmoid/exp2 using the SFU.
+GEMM epilogue envelope is ready for element-wise SiLU/Sigmoid/exp2/sin/cos using
+the SFU.

@@ -48,6 +48,7 @@ module sxrv_sfu #(
   localparam int unsigned CW = $clog2(2*ELEMS + 1);
 
   logic             busy_q;
+  logic             noop_q;
   logic [sxrv_pkg::IDX_W-1:0] idx_q;
   logic [sxrv_pkg::XID_W-1:0] xid_q;
   logic [31:0]      instr_q;
@@ -59,10 +60,20 @@ module sxrv_sfu #(
   logic             vta_q;
   logic [sxrv_pkg::PR_BITS-1:0] src_q, dst_q, acc_q;
 
+  // First-pass resident-table directory (Path B only).  Slots 0..15 hold one of
+  // the 12 built-in coefficient tables; tbl_load binds a slot to an embedded table
+  // id from rs1[3:0] (slot = rs1[7:4]); tbl_sel activates a loaded slot from
+  // rs1[3:0].  Arithmetic operations keep using their own built-in tables; external
+  // memory descriptor transfer through DMA is the next integration step.
+  logic [15:0][3:0] tbl_slot_q;
+  logic [15:0]      tbl_loaded_q;
+  logic [3:0]       tbl_sel_q;
+
   logic             accept;
   sfu_op_e          op_f;
   logic             legal_f;
-  logic             sew_ok, lmul_ok, vm_ok, op_ok;
+  logic             sew_ok, lmul_ok, vm_ok, op_ok, mode_ok, tbl_desc_ok;
+  logic             is_tbl_admin_f;
   logic [N_LANES-1:0] done_now_vec;
   logic             fault_now;
   logic             all_done_now;
@@ -77,9 +88,20 @@ module sxrv_sfu #(
   assign sew_ok    = (disp_req_i.vtype[5:3] == 3'b010); // SEW=32
   assign lmul_ok   = (disp_req_i.vtype[2:0] == 3'b000); // LMUL=1
   assign vm_ok     = disp_req_i.instr[25];              // unmasked only
-  assign op_ok     = sfu_op_supported(op_f);
+  assign is_tbl_admin_f = sfu_op_is_tbl_admin(op_f);
+  assign op_ok     = sfu_op_supported(op_f) || is_tbl_admin_f;
+  assign mode_ok   = !is_tbl_admin_f || (SFU_MODE == SFU_IMPL_PWL);
+  always_comb begin
+    tbl_desc_ok = 1'b1;
+    if (op_f == SFU_TBL_LOAD) begin
+      // built-in table ids 0..11 are loadable; descriptor slot in rs1[7:4].
+      tbl_desc_ok = (disp_req_i.rs1[3:0] <= 4'd11);
+    end else if (op_f == SFU_TBL_SEL) begin
+      tbl_desc_ok = tbl_loaded_q[disp_req_i.rs1[3:0]];
+    end
+  end
   assign legal_f   = (disp_req_i.op == sxrv_pkg::OP_VSFU) && sew_ok && lmul_ok &&
-                     vm_ok && op_ok && !disp_req_i.vtype[63];
+                     vm_ok && op_ok && mode_ok && tbl_desc_ok && !disp_req_i.vtype[63];
 
   // Per-lane element counts: lane L owns elements [L*2*ELEMS, (L+1)*2*ELEMS)
   // at SEW 32, clamped by vl.  All lanes start even with zero work so the
@@ -106,7 +128,7 @@ module sxrv_sfu #(
   // copy for the rest of the operation.  The lanes themselves latch these on
   // start, so this is mostly a matter of keeping the wires well-defined while
   // the backend offers the next operation on the dispatch port.
-  assign lane_start_o = accept && legal_f;
+  assign lane_start_o = accept && legal_f && disp_req_i.writes_vreg;
   assign lane_op_o    = accept ? op_f : op_q;
   assign lane_vta_o   = accept ? disp_req_i.vtype[6] : vta_q;
   assign lane_src_o   = accept ? disp_req_i.pr_src2 : src_q;
@@ -127,6 +149,7 @@ module sxrv_sfu #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       busy_q         <= 1'b0;
+      noop_q         <= 1'b0;
       idx_q          <= '0;
       xid_q          <= '0;
       instr_q        <= '0;
@@ -141,11 +164,15 @@ module sxrv_sfu #(
       src_q          <= '0;
       dst_q          <= '0;
       acc_q          <= '0;
+      tbl_slot_q     <= '0;
+      tbl_loaded_q   <= '0;
+      tbl_sel_q      <= '0;
     end else begin
       done_valid_o <= 1'b0;
       done_o       <= '0;
       if (flush_i) begin
         busy_q         <= 1'b0;
+        noop_q         <= 1'b0;
         fault_q        <= 1'b0;
         lane_pending_q <= '0;
       end else begin
@@ -155,16 +182,24 @@ module sxrv_sfu #(
           xid_q          <= disp_req_i.xid;
           instr_q        <= disp_req_i.instr;
           fault_q        <= !legal_f;
-          lane_pending_q <= legal_f ? {N_LANES{1'b1}} : '0;
+          noop_q         <= legal_f && !disp_req_i.writes_vreg;
+          lane_pending_q <= (legal_f && disp_req_i.writes_vreg) ? {N_LANES{1'b1}} : '0;
           op_q           <= op_f;
           vl_q           <= disp_req_i.vl;
           vta_q          <= disp_req_i.vtype[6];
           src_q          <= disp_req_i.pr_src2;
           dst_q          <= disp_req_i.pr_dst;
           acc_q          <= disp_req_i.pr_acc;
+          if (legal_f && (op_f == SFU_TBL_LOAD)) begin
+            tbl_slot_q[disp_req_i.rs1[7:4]]   <= disp_req_i.rs1[3:0];
+            tbl_loaded_q[disp_req_i.rs1[7:4]] <= 1'b1;
+          end else if (legal_f && (op_f == SFU_TBL_SEL)) begin
+            tbl_sel_q <= disp_req_i.rs1[3:0];
+          end
         end else if (busy_q) begin
           if (fault_now) begin
             busy_q       <= 1'b0;
+            noop_q       <= 1'b0;
             done_valid_o <= 1'b1;
             done_o.idx   <= idx_q;
             done_o.xid   <= xid_q;
@@ -176,6 +211,7 @@ module sxrv_sfu #(
             perf_q       <= perf_q + 32'd1;
           end else if (all_done_now) begin
             busy_q       <= 1'b0;
+            noop_q       <= 1'b0;
             done_valid_o <= 1'b1;
             done_o.idx   <= idx_q;
             done_o.xid   <= xid_q;
@@ -183,7 +219,7 @@ module sxrv_sfu #(
             done_o.fault <= 1'b0;
             done_o.cause <= 4'd0;
             done_o.tval  <= '0;
-            done_o.flags <= flags_all;
+            done_o.flags <= noop_q ? 5'd0 : flags_all;
             perf_q       <= perf_q + 32'd1;
           end else begin
             lane_pending_q <= done_now_vec;

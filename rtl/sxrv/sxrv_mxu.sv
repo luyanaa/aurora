@@ -207,6 +207,8 @@ module sxrv_mxu #(
     // contract: `en` writes one row, `start` opens a panel, `commit` publishes it. `op_abort`
     // drops an in-progress fill without publishing it when the producing DMA transfer fails.
     input  logic                    op_abort_i,
+    // Stream-abort cleanup of READY operand panels, matched by the feed's clear_ready level.
+    input  logic                    op_clear_ready_i,
     // When set, the unit releases a claimed operand panel as soon as the pass's operand reads
     // finish (or the pass is killed). A standalone producer that wants to reuse one committed
     // panel across several passes leaves this low.
@@ -482,6 +484,7 @@ module sxrv_mxu #(
       .clk_i       (clk_i),
       .rst_ni      (rst_ni),
       .flush_i     (op_store_flush),
+      .clear_ready_i(op_clear_ready_i),
       .wr_valid_i  (op_a_wr_valid),
       .wr_ready_o  (op_a_ready),
       .wr_panel_i  (op_a_wr_panel_i),
@@ -511,6 +514,7 @@ module sxrv_mxu #(
       .clk_i       (clk_i),
       .rst_ni      (rst_ni),
       .flush_i     (op_store_flush),
+      .clear_ready_i(op_clear_ready_i),
       .wr_valid_i  (op_b_wr_valid),
       .wr_ready_o  (op_b_ready),
       .wr_panel_i  (op_b_wr_panel_i),

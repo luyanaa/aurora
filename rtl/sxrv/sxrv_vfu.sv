@@ -183,8 +183,11 @@ module sxrv_vfu #(
   always_comb begin
     start = '0;
     // A rounding mode the macro cannot honour stops the operation here: starting the lanes
-    // would make them write results for an instruction that is about to fault.
-    if (disp_valid_i && disp_ready_o && op_supported && !rm_fault) begin
+    // would make them write results for an instruction that is about to fault.  A legal
+    // zero-length no-op arrives with writes_vreg = 0: it completes without starting a lane,
+    // so no fresh physical register is written and no readiness lifetime is opened.
+    if (disp_valid_i && disp_ready_o && op_supported && !rm_fault &&
+        disp_req_i.writes_vreg) begin
       // Every lane participates even with a zero walk: the start/done pair is what restarts and
       // then completes the readiness-table lifetime of the destination in that lane.
       start = {N_LANES{1'b1}};
@@ -365,7 +368,7 @@ module sxrv_vfu #(
           rm_fault_q     <= rm_fault;
           lane_done_q    <= '0;
           for (int unsigned l = 0; l < N_LANES; l++)
-            lane_active_q[l] <= op_supported && !rm_fault;
+            lane_active_q[l] <= op_supported && !rm_fault && disp_req_i.writes_vreg;
         end else begin
           for (int unsigned l = 0; l < N_LANES; l++)
             if (lane_done[l]) lane_done_q[l] <= 1'b1;

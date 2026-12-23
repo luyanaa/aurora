@@ -955,11 +955,13 @@ package sxrv_pkg;
             C0_VSFU: begin
               // The sub-op is funct6 and is checked by the SFU unit (legal-with-fault);
               // the unary operand is vs2.  Alias vs1 to vs2 so the VIQ's source RAW
-              // check sees the vector dependency without inventing one on v0.
+              // check sees the vector dependency without inventing one on v0.  The two
+              // table-directory operations (funct6 12/13) write no VRF destination, so
+              // they must not allocate a renamed register that no unit will fill.
               d.valid       = 1'b1;
               d.op          = OP_VSFU;
               d.fu          = FU_SFU;
-              d.writes_vreg = 1'b1;
+              d.writes_vreg = !((f6 == 6'd12) || (f6 == 6'd13));
               d.vs1         = instr[24:20];
             end
             C0_VLD_ACC: begin
@@ -1094,6 +1096,20 @@ package sxrv_pkg;
   // respect to each other rather than only with memory operations.
   function automatic logic sxrv_is_acc(input op_e op);
     return (op == OP_VMMACC) || sxrv_is_bridge(op);
+  endfunction
+
+  // Does a vector-register-writing operation have no architectural effect when vl = 0?
+  //
+  // At vl = 0 RVV updates no elements.  Without renaming that is simply an empty walk;
+  // with a fresh physical destination it would allocate a register that no unit writes
+  // (or, under vta=0, ask the lane to copy an old register into a fresh one only to produce
+  // the same value).  The sequencer therefore suppresses the allocation for every such
+  // instruction.  OP_VMREAD is deliberately excluded: its accumulator-to-VRF length is the
+  // matrix half-tile, not vl, so it must still rename/write when vl = 0.
+  function automatic logic sxrv_vl0_is_noop(input op_e op);
+    return (op == OP_VLD) || (op == OP_VGATHER) || (op == OP_VALU) ||
+           (op == OP_VREC) || (op == OP_VSCAN) || (op == OP_VEXPAND) ||
+           (op == OP_VBREV) || (op == OP_VSFU);
   endfunction
 
   // Does this operation read the two R-type vector source fields (vs1/vs2)? Matrix operations
