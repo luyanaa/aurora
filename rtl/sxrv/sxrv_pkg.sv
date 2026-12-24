@@ -1351,14 +1351,15 @@ package sxrv_pkg;
       t = vtypei & VTYPE_MASK;
       // Implemented widths and LMUL: SEW 64/32 (FP32/FP64 and integer), SEW 16
       // (FP16 with altfmt=0, BF16 with altfmt=1) and SEW 8 (integer elements and the
-      // FP8 conversion bit container).  altfmt is reserved for SEW >= 32 (Zvfbfa),
-      // legal at SEW 16 (BF16) and SEW 8 (E5M2 vs E4M3, an SX-RV extension);
-      // vill forces vl = 0.
+      // FP8 conversion bit container).  altfmt is legal at SEW 16 (BF16), SEW 8 and
+      // SEW 32 (E5M2 vs E4M3 for the FP8 conversion group, an SX-RV extension -
+      // the conversion's wide side is at SEW 16/32, so the variant select cannot
+      // live only at SEW 8); it is reserved at SEW 64.  vill forces vl = 0.
       if ((t[2:0] != VLMUL_1) || (t[5:3] > VSEW_64)) begin
         // LMUL != 1 or a reserved vsew encoding (100-111) is vill regardless.
         t = t | VTYPE_VILL;
       end else if (t[8]) begin
-        if (!((t[5:3] == VSEW_16) || (t[5:3] == VSEW_8))) t = t | VTYPE_VILL;
+        if (t[5:3] == VSEW_64) t = t | VTYPE_VILL;
       end
       return t;
     end
