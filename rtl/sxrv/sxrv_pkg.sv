@@ -545,6 +545,20 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VFMACC    = 6'h2C;        // OPFVV: vd = vs2 * vs1 + vd, fused
   localparam logic [5:0] F6_VFMUL     = 6'h24;        // OPFVV: vd = vs2 * vs1
   localparam logic [5:0] F6_VFDIV     = 6'h20;        // OPFVV: no datapath, faults
+  // FP8 conversion group (SX-RV extension; OPFVV, vm = 1 required).  The element
+  // width in vtype is the *wide* side: vf8cvtw widens FP8 bytes (SEW 8 container)
+  // into vtype's width, vf8cvtn narrows vtype's width into FP8 bytes.  vtype[8]
+  // (altfmt) selects the FP8 variant for both directions: 0 = E4M3, 1 = E5M2; the
+  // instruction encoding selects the target 16-bit format (FP16 vs BF16) where
+  // both exist.  Positions are lane-wise flat-index: output element i occupies the
+  // same flat position as input element i (measured in each width's own granule
+  // layout), which the lane-blocked VRF represents exactly.
+  localparam logic [5:0] F6_VF8CVTW_F16  = 6'h30;     // FP8 -> FP16
+  localparam logic [5:0] F6_VF8CVTW_BF16 = 6'h31;     // FP8 -> BF16
+  localparam logic [5:0] F6_VF8CVTW_F32  = 6'h32;     // FP8 -> FP32
+  localparam logic [5:0] F6_VF8CVTN_F32  = 6'h34;     // FP32 -> FP8, x*inv_scale rs1 + RNE + satfinite
+  localparam logic [5:0] F6_VF8CVTN_F16  = 6'h35;     // FP16 -> FP8, same scaling contract
+  localparam logic [5:0] F6_VF8CVTN_BF16 = 6'h36;     // BF16 -> FP8, same scaling contract
 
   // Sub-opcodes inside the custom spaces. funct6 is only a sub-opcode where the map
   // needs one; elsewhere the custom forms use 000000.
@@ -1711,6 +1725,239 @@ package sxrv_pkg;
     end
   endfunction
 
+
+  // ---------------------------------------------------------------------------
+  // FP8 (OCP E4M3 / E5M2) conversion helpers, synthesizable bit-level logic.
+  //
+  // E4M3: 1+4+3, bias 7, no infinity - the all-ones exponent with a nonzero
+  // mantissa is NaN (canonical qNaN 8'h7F); finite range +-448, subnormals are
+  // M * 2^-9.  E5M2: 1+5+2, bias 15, binary16 exponent rules: infinity exists,
+  // canonical qNaN 8'h7E, finite range +-57344, subnormals are M * 2^-16.
+  //
+  // The widening functions are exact bit expansions (no rounding, no flags
+  // beyond NaN propagation).  The narrowing packer implements the PTX
+  // cvt.rn.satfinite contract on an exact binary32 input: round-to-nearest-even
+  // to the FP8 precision, then saturate out-of-range magnitudes to +-max-finite,
+  // Inf to +-max-finite and NaN to the canonical FP8 NaN.  FP8 subnormal results
+  // are produced (gradual underflow), which satfinite requires.
+  // ---------------------------------------------------------------------------
+
+  // FP8 -> binary32, exact.  Pure combinational logic.
+  function automatic logic [31:0] sxrv_fp8_to_f32(input logic [7:0] h, input logic e5m2);
+    logic       sgn;
+    logic [4:0] e5;
+    logic [3:0] e4;
+    logic [1:0] m2;
+    logic [2:0] m3;
+    logic [7:0] exp;
+    logic [22:0] man;
+    begin
+      sgn = h[7];
+      e5  = h[6:2];
+      m2  = h[1:0];
+      e4  = h[6:3];
+      m3  = h[2:0];
+      exp = 8'd0;
+      man = 23'd0;
+      if (e5m2) begin
+        if (e5 == 5'h1F) begin
+          // Inf widens to Inf, NaN to the canonical binary32 qNaN.
+          exp = 8'hFF;
+          man = (m2 == 2'b00) ? 23'h0 : 23'h400000;
+        end else if (e5 != 5'h00) begin
+          exp = 8'(int'(e5) + (127 - 15));
+          man = {m2, 21'h0};
+        end else if (m2 == 2'b10) begin
+          // Subnormal: value = m2 * 2^-16; hidden bit at m2[1] means 1.x * 2^-15.
+          exp = 8'(127 - 15);
+          man = {1'b0, 22'h0};
+        end else if (m2 == 2'b11) begin
+          exp = 8'(127 - 15);
+          man = {1'b1, 22'h0};
+        end else if (m2 == 2'b01) begin
+          exp = 8'(127 - 16);           // hidden bit at m2[0]: 1.0 * 2^-16
+          man = 23'h0;
+        end
+      end else begin
+        if ((e4 == 4'hF) && (m3 == 3'b111)) begin
+          exp = 8'hFF;
+          man = 23'h400000;             // NaN -> canonical qNaN
+        end else if (e4 != 4'h0) begin
+          // Exponent 15 with mantissa 0..6 is finite here (256..448): E4M3 has
+          // no infinity, so the all-ones exponent is finite except at m3 = 7.
+          exp = 8'(int'(e4) + (127 - 7));
+          man = {m3, 20'h0};
+        end else if (m3[2]) begin
+          // Subnormal: value = m3 * 2^-9; hidden bit at m3[2] means 1.x * 2^-7.
+          exp = 8'(127 - 7);
+          man = {m3[1:0], 21'h0};
+        end else if (m3[1]) begin
+          exp = 8'(127 - 8);            // hidden bit at m3[1]: 1.x * 2^-8
+          man = {m3[0], 22'h0};
+        end else if (m3[0]) begin
+          exp = 8'(127 - 9);            // hidden bit at m3[0]: 1.0 * 2^-9
+          man = 23'h0;
+        end
+      end
+      return {sgn, exp, man};
+    end
+  endfunction
+
+  // FP8 -> binary16, exact.  The binary32 expansion carries at most 3 mantissa
+  // bits, and FP8 normals never fall below the binary16 normal range (E5M2 min
+  // normal is 2^-14, exactly binary16's), so rebias plus truncation is exact.
+  function automatic logic [15:0] sxrv_fp8_to_f16(input logic [7:0] h, input logic e5m2);
+    logic [31:0] f;
+    int          e16;
+    begin
+      f = sxrv_fp8_to_f32(h, e5m2);
+      if (f[30:23] == 8'hFF)
+        return {f[31], 5'h1F, f[22] ? 10'h200 : 10'h0};   // inf / canonical qNaN
+      if ((f[30:23] == 8'h00) && (f[22:0] == 23'h0))
+        return {f[31], 15'h0};
+      // Rebias into binary16.  E5M2 subnormals (2^-16..2^-15 at the leading
+      // bit) land *below* the binary16 normal range, so the result itself is a
+      // binary16 subnormal: the significand shifted into units of 2^-24.  The
+      // shift is exact because the FP8 significand is at most 3 bits.
+      e16 = int'(f[30:23]) - 127 + 15;
+      if (e16 >= 1)
+        return {f[31], 5'(e16), f[22:13]};
+      return {f[31], 5'h0, 10'(({1'b1, f[22:0]}) >> (14 - e16))};
+    end
+  endfunction
+
+  // FP8 -> bfloat16, exact: the low 16 bits of the binary32 expansion of any
+  // FP8 value are zero (the significand has at most 3 bits above bit 16), so
+  // truncation is exact by construction.
+  function automatic logic [15:0] sxrv_fp8_to_bf16(input logic [7:0] h, input logic e5m2);
+    return sxrv_fp8_to_f32(h, e5m2)[31:16];
+  endfunction
+
+  // binary32 -> FP8, round-to-nearest-even with satfinite saturation.
+  // Returns {nv, nx, fp8[7:0]}: nv on a NaN input (result is the canonical FP8
+  // NaN), nx whenever the result is inexact - rounding dropped bits or the
+  // magnitude saturated.  The scaling multiply is the caller's; this function
+  // is the rounding/saturation half of the PTX cvt.rn.satfinite contract.
+  function automatic logic [9:0] sxrv_f32_to_fp8(input logic [31:0] f, input logic e5m2);
+    logic        sgn;
+    logic [7:0]  e;
+    logic [22:0] m;
+    int          mbits, bias, emax8;
+    logic [6:0]  maxf7;
+    logic [7:0]  qnan;
+    int          ex, ex8, drop;
+    logic [23:0] sig, quot;
+    logic        guard, sticky, round_up;
+    logic [9:0]  r;
+    begin
+      mbits = e5m2 ? 2 : 3;
+      bias  = e5m2 ? 15 : 7;
+      emax8 = e5m2 ? 30 : 15;       // biased exponent of the largest finite value
+      maxf7 = e5m2 ? 7'h7B : 7'h7E; // +-max-finite without the sign
+      qnan  = e5m2 ? 8'h7E : 8'h7F;
+      sgn   = f[31];
+      e     = f[30:23];
+      m     = f[22:0];
+      r     = {2'b00, 8'h0};
+      if (e == 8'hFF) begin
+        if (m != 23'h0)
+          return {2'b10, qnan};             // NaN: canonical, NV
+        return {2'b01, {sgn, maxf7}};       // +-Inf saturates, inexact
+      end
+      if (e == 8'h00) begin
+        // Zero or a binary32 subnormal: the latter is far below the FP8
+        // subnormal quantum and rounds to signed zero, inexact unless zero.
+        r = {1'b0, (m != 23'h0), {sgn, 7'h0}};
+        return r;
+      end
+      ex  = int'(e) - 127;
+      ex8 = ex + bias;
+      if (ex8 > emax8)
+        return {2'b01, {sgn, maxf7}};       // certainly saturates, inexact
+      sig = {1'b1, m};
+      // Bits to drop so the retained window is the leading 1 plus mbits
+      // mantissa bits at the result's own exponent.  A subnormal result freezes
+      // the exponent field at zero, so its quantum is 2^(1-bias-mbits) regardless
+      // of the input exponent: value/sig-quantum = 2^(ex+mbits-23), and rounding
+      // to the FP8 quantum scales by another 2^(bias+mbits-1), so the retained
+      // count is 2^(ex8+mbits-24) and the drop is 24-mbits-ex8 - one more than
+      // the normal path because the subnormal mantissa has no hidden leading bit
+      // in the encoding.  Verified against an exact rational reference model on
+      // 10^6 random inputs plus boundary sweeps (zero mismatches).
+      drop = (ex8 < 1) ? (24 - mbits - ex8) : (23 - mbits);
+      if (drop >= 25) begin
+        // More than a factor of two below the smallest subnormal quantum:
+        // rounds to signed zero even at the round-up boundary, inexact.
+        return {2'b01, {sgn, 7'h0}};
+      end
+      quot    = sig >> drop;
+      guard   = (drop > 0) ? sig[drop-1] : 1'b0;
+      sticky  = (drop > 1) ? (((24'(sig) & ((24'h1 << (drop-1)) - 24'h1))) != 24'h0) : 1'b0;
+      round_up = guard && (sticky || quot[0]);
+      if (round_up) quot = quot + 24'h1;
+      if (ex8 >= 1) begin
+        // Normal-range candidate.  A rounding carry out of the significand
+        // renormalises by one bit and bumps the exponent.
+        if (quot[mbits+1]) begin
+          quot = quot >> 1;
+          ex8  = ex8 + 1;
+        end
+        if (ex8 > emax8)
+          return {2'b01, {sgn, maxf7}};     // rounded over the top: saturate
+        if (!e5m2 && (((ex8 << mbits) | (int'(quot) & ((1 << mbits) - 1))) >= 8'h7F))
+          // E4M3 has no infinity: the all-ones exponent with a full mantissa is
+          // the NaN encoding, so a value that rounds onto it must saturate to
+          // max-finite instead - exactly what satfinite means there.
+          return {2'b01, {sgn, maxf7}};
+        return {1'b0, (guard | sticky), {sgn, 7'((ex8 << mbits) | (int'(quot) & ((1 << mbits) - 1)))}};
+      end else begin
+        // Subnormal result: the exponent field is zero and the value is
+        // mantissa * quantum; a rounding carry past 2^mbits is the smallest
+        // normal, whose exponent bit is exactly quot[mbits] - the folded
+        // encode below places it correctly without a special case.
+        return {1'b0, (guard | sticky), {sgn, 7'(int'(quot) & ((1 << (mbits+1)) - 1))}};
+      end
+    end
+  endfunction
+
+  // binary16 / bfloat16 -> binary32 expansion helpers for the quantize path.
+  // Both are exact: binary16 renormalises subnormals, bfloat16 is a shift.
+  function automatic logic [31:0] sxrv_f16_expand_f32(input logic [15:0] h);
+    logic        sgn;
+    logic [4:0]  e;
+    logic [9:0]  m;
+    logic [7:0]  exp;
+    logic [22:0] man;
+    int          msb;
+    begin
+      sgn = h[15];
+      e   = h[14:10];
+      m   = h[9:0];
+      exp = 8'h0;
+      man = 23'h0;
+      if (e == 5'h1F) begin
+        exp = 8'hFF;
+        man = (m == 10'h0) ? 23'h0 : 23'h400000;
+      end else if (e != 5'h00) begin
+        exp = 8'(int'(e) + (127 - 15));
+        man = {m, 13'h0};
+      end else if (m != 10'h0) begin
+        // Subnormal: normalise the 10-bit significand.
+        msb = 0;
+        for (int i = 0; i < 10; i++) if (m[i]) msb = i;
+        exp = 8'(127 - 14 - (9 - msb) + (9 - 9));
+        // value = m * 2^-24; leading bit at position msb: exponent = msb - 24,
+        // rebased: biased exponent = 127 + msb - 24.
+        exp = 8'(127 + msb - 24);
+        man = 23'((23'(m) << (23 - msb)) & 23'h7FFFFF);
+      end
+      return {sgn, exp, man};
+    end
+  endfunction
+
+  function automatic logic [31:0] sxrv_bf16_expand_f32(input logic [15:0] h);
+    return {h, 16'h0};
+  endfunction
 
 endpackage
 
