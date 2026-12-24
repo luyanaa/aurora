@@ -546,9 +546,13 @@ module tb_sxrv_sequencer;
       // the one no datapath will ever have before it exists: 8 and 16 bits.
       check("T0 32-bit width decodes to a unit-stride load",
             d.valid && (d.op == OP_VLD) && (d.fu == FU_HBLSU));
+      // 16-bit widths decode now as well: SEW 16 is the FP16/BF16 element width and the
+      // HBLSU serves it natively. The configuration still decides legality, exactly as
+      // for 32 bits.
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
                              1'b1, sxrv_pkg::LUMOP_NORMAL, 5'd2, 3'b101, 5'd1));
-      check("T0 16-bit width is not decoded", !d.valid);
+      check("T0 16-bit width decodes to a unit-stride load",
+            d.valid && (d.op == OP_VLD) && (d.fu == FU_HBLSU));
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
                              1'b1, 5'b01000, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
       check("T0 whole-register load (lumop != 0) is not decoded", !d.valid);
@@ -752,8 +756,10 @@ module tb_sxrv_sequencer;
       check("TC vle32.v decodes to OP_VLD on the HBLSU",
             sxrv_decode(32'h0205e107).valid && (sxrv_decode(32'h0205e107).op == OP_VLD) &&
             (sxrv_decode(32'h0205e107).fu == FU_HBLSU));
-      // vle16.v v2, (a1)        - SEW = 16, which no lane can split a granule into
-      check("TC vle16.v is not decoded", !sxrv_decode(32'h0205d107).valid);
+      // vle16.v v2, (a1)        - SEW = 16, served natively since the FP16/BF16 memory path
+      check("TC vle16.v decodes to OP_VLD on the HBLSU",
+            sxrv_decode(32'h0205d107).valid && (sxrv_decode(32'h0205d107).op == OP_VLD) &&
+            (sxrv_decode(32'h0205d107).fu == FU_HBLSU));
       // vadd.vv v2, v1, v1
       check("TC vadd.vv -> OP_VALU and an integer add in the lane",
             sxrv_decode(32'h02108157).op == OP_VALU &&
@@ -1255,11 +1261,12 @@ module tb_sxrv_sequencer;
     wait_cycles(40);
     check("T16 the doubled vl reaches the datapath", dis_vl == 2 * 64'(VL_ELEMS));
 
-    // The widths the lanes cannot split - 8 and 16 bits - are still vill, which is the half of
-    // the old contract that stays true and the one that must not be lost.
-    issue(enc_vsetvli(5'd5, 5'd0, 11'b000_0_0_000_000), 8'd207);
+    // SEW 8 and SEW 16 are legal widths now (integer elements, the FP16/BF16 formats and
+    // the FP8 conversion container), so the surviving half of the vill contract is the
+    // reserved encodings: altfmt (vtype[8]) at SEW 64 is one of them.
+    issue(enc_vsetvli(5'd5, 5'd0, 11'b001_0_0_011_000), 8'd207);
     wait_cycles(10);
-    check("T16 SEW 8 still sets vill and forces vl = 0",
+    check("T16 altfmt at SEW 64 still sets vill and forces vl = 0",
           dut.i_vcsr.vtype_spec_o[63] && (dut.i_vcsr.vl_spec_o == 64'd0));
     // A vector instruction issued under vill is an *illegal instruction*, so it traps instead of
     // reaching a unit with vl = 0. That is the half of the vill contract a CSR file cannot provide on

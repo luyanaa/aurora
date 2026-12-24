@@ -929,6 +929,20 @@ package sxrv_pkg;
             // No unit: see the retirement note in the header. writes_vreg stays 0, so no
             // vector register is renamed; wb = 1 means the *scalar* rd is written with vl
             // when the instruction retires.
+          end else if ((f3 == F3_OPFVV) &&
+                       ((f6 == F6_VF8CVTW_F16) || (f6 == F6_VF8CVTW_BF16) ||
+                        (f6 == F6_VF8CVTW_F32) || (f6 == F6_VF8CVTN_F32) ||
+                        (f6 == F6_VF8CVTN_F16) || (f6 == F6_VF8CVTN_BF16))) begin
+            // FP8 conversion group: OP-V/OPFVV, routed to the SFU controller
+            // (legal-with-fault: vm, SEW pairing, vs1=0 and the widening cap
+            // are checked there).  The source is vs2 (pr_src2) and the
+            // destination vd; vs1 is a reserved zero field.  Alias vs1 to vs2
+            // for the queue's RAW check, the same way custom-0 vsfu does.
+            d.valid       = 1'b1;
+            d.op          = OP_VSFU;
+            d.fu          = FU_SFU;
+            d.writes_vreg = 1'b1;
+            d.vs1         = instr[24:20];
           end else begin
             // Arithmetic: the seven formats. Every funct6 in them is a well-formed RVV
             // 1.0 encoding and the VFU is the unit that knows which ones it can execute,
@@ -1278,11 +1292,11 @@ package sxrv_pkg;
   // Three rules, and the third is a choice that has to be stated because the ISA leaves it
   // open:
   //   1. vtype carries vill in the top bit of the XLEN-wide register (bit 63 here) and
-  //      nothing above bit 7 otherwise. A vtype this datapath cannot honour - a SEW other
-  //      than 64 or 32, any LMUL other than 1 - sets vill, and vill forces vl = 0. The register
-  //      file stores 64-bit granules and a 32-bit element is half of one, which is why SEW = 32
-  //      costs a granule split rather than a second register file; a SEW the lanes cannot split
-  //      (8 or 16) is vill until they can.
+  //      nothing above bit 8 otherwise. A vtype this datapath cannot honour - a reserved
+  //      vsew encoding, any LMUL other than 1, altfmt at SEW 64 - sets vill, and vill
+  //      forces vl = 0. All four element widths are implemented: the register file stores
+  //      64-bit granules and a narrower element is a fraction of one, which is why SEW 32,
+  //      16 and 8 cost a granule split rather than a second register file.
   //   2. AVL <= vlmax sets vl = AVL; AVL above 2*vlmax sets vl = vlmax. Both are exact.
   //   3. vlmax < AVL <= 2*vlmax: the ISA permits any value in (AVL/2, vlmax], and this
   //      implementation takes vlmax. That maximises the elements moved per strip-mine
