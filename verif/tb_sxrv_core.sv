@@ -622,6 +622,27 @@ module tb_sxrv_core #(
             sxrv_pkg::WIDTH_64, vs3, sxrv_pkg::OPC_STORE_FP};
   endfunction
 
+  // SEW16/SEW8 unit-stride forms, same shape with the width field at 101/000.
+  function automatic logic [31:0] enc_vld16(input logic [4:0] vd, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_16, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vst16(input logic [4:0] vs3, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_16, vs3, sxrv_pkg::OPC_STORE_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vld8(input logic [4:0] vd, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_8, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vst8(input logic [4:0] vs3, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_8, vs3, sxrv_pkg::OPC_STORE_FP};
+  endfunction
+
   // OP-V arithmetic, .vv and unmasked. The funct3 argument is ignored: the format follows
   // from funct6, and the old 3'b111 at the call sites would now mean vsetvli. vfadd and
   // vfsub share funct6 with vadd and vsub, so a test that needs them has to state OPFVV

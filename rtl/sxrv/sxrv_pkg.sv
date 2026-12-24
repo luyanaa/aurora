@@ -275,9 +275,11 @@ package sxrv_pkg;
   // the resolver rejects it - but it does reach it from a bench, where an unset vtype
   // field reads as zero, and zero is SEW 8 by the architectural definition and 64 by the
   // machine's own set of widths.  SEW 16 is implemented for the FP16/BF16 (Zvfbfa altfmt)
-  // vector FP operations; memory units still decode only 32/64-bit transfers.
+  // vector FP operations, and SEW 8 is implemented as the integer element width the FP8
+  // conversion group uses as its bit container.  Memory units serve all four widths.
   function automatic int unsigned sxrv_vtype_sew_impl(input logic [63:0] vtype);
     case (vtype[5:3])
+      VSEW_8:  return 8;
       VSEW_16: return 16;
       VSEW_32: return 32;
       default: return ELEN_BITS;
@@ -285,7 +287,9 @@ package sxrv_pkg;
   endfunction
 
   // Zvfbfa altfmt: when SEW=16, vtype[8]=1 redefines vector FP operations to BF16
-  // (fpnew FP16ALT) instead of binary16.  It is reserved with any wider SEW.
+  // (fpnew FP16ALT) instead of binary16.  As an SX-RV extension, at SEW=8 it selects
+  // the FP8 variant the conversion group operates on (0 = E4M3, 1 = E5M2); it is
+  // reserved with SEW 32/64.
   function automatic logic sxrv_vtype_altfmt(input logic [63:0] vtype);
     return vtype[8];
   endfunction
@@ -815,7 +819,7 @@ package sxrv_pkg;
           // yet, and it rejects that *precisely* at accept instead of decoding it and computing a
           // wrong answer - the fault is a property of the vtype the instruction was issued under,
           // which the decoder does not have.
-          if (((f3 == WIDTH_64) || (f3 == WIDTH_32)) &&
+          if (((f3 == WIDTH_64) || (f3 == WIDTH_32) || (f3 == WIDTH_16) || (f3 == WIDTH_8)) &&
               (instr[31:29] == 3'b000) && (instr[28] == 1'b0)) begin
             case (instr[27:26])
               MOP_UNIT: begin
@@ -859,7 +863,7 @@ package sxrv_pkg;
         OPC_STORE_FP: begin
           // vm (bit 25) may be 0 here: a masked unit-stride store is a real operation, and the
           // only thing masking changes is which bytes of the beat are strobed.
-          if (((f3 == WIDTH_64) || (f3 == WIDTH_32)) &&
+          if (((f3 == WIDTH_64) || (f3 == WIDTH_32) || (f3 == WIDTH_16) || (f3 == WIDTH_8)) &&
               (instr[31:29] == 3'b000) && (instr[28] == 1'b0)) begin
             case (instr[27:26])
               MOP_UNIT: begin
@@ -1331,16 +1335,16 @@ package sxrv_pkg;
     logic [63:0] t;
     begin
       t = vtypei & VTYPE_MASK;
-      // Implemented widths and LMUL: SEW 64/32 (FP32/FP64 and integer), and SEW 16
-      // (FP16 with altfmt=0, BF16 with altfmt=1).  altfmt is reserved for SEW >= 32
-      // (Zvfbfa), and SEW 8 still sets vill; vill forces vl = 0.
-      if (t[2:0] != VLMUL_1) begin
+      // Implemented widths and LMUL: SEW 64/32 (FP32/FP64 and integer), SEW 16
+      // (FP16 with altfmt=0, BF16 with altfmt=1) and SEW 8 (integer elements and the
+      // FP8 conversion bit container).  altfmt is reserved for SEW >= 32 (Zvfbfa),
+      // legal at SEW 16 (BF16) and SEW 8 (E5M2 vs E4M3, an SX-RV extension);
+      // vill forces vl = 0.
+      if ((t[2:0] != VLMUL_1) || (t[5:3] > VSEW_64)) begin
+        // LMUL != 1 or a reserved vsew encoding (100-111) is vill regardless.
         t = t | VTYPE_VILL;
       end else if (t[8]) begin
-        if (t[5:3] != VSEW_16) t = t | VTYPE_VILL;
-      end else begin
-        if (!((t[5:3] == VSEW_64) || (t[5:3] == VSEW_32) || (t[5:3] == VSEW_16)))
-          t = t | VTYPE_VILL;
+        if (!((t[5:3] == VSEW_16) || (t[5:3] == VSEW_8))) t = t | VTYPE_VILL;
       end
       return t;
     end
