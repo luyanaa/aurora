@@ -81,6 +81,9 @@ module sxrv_mx_feed #(
     output logic                        a_wr_panel_o,
     output logic [$clog2(KM)-1:0]       a_wr_step_o,
     output logic [N-1:0][31:0]          a_wr_data_o,
+    output logic                        a_wr1_en_o,
+    output logic [$clog2(KM)-1:0]       a_wr1_step_o,
+    output logic [N-1:0][31:0]          a_wr1_data_o,
     input  logic                        a_wr_ready_i,
     // ------------------------------------------------------------------ B panel write
     output logic                        b_wr_en_o,
@@ -89,6 +92,9 @@ module sxrv_mx_feed #(
     output logic                        b_wr_panel_o,
     output logic [$clog2(KM)-1:0]       b_wr_step_o,
     output logic [N-1:0][31:0]          b_wr_data_o,
+    output logic                        b_wr1_en_o,
+    output logic [$clog2(KM)-1:0]       b_wr1_step_o,
+    output logic [N-1:0][31:0]          b_wr1_data_o,
     input  logic                        b_wr_ready_i,
     // ------------------------------------------------------------------ unit sideband
     input  logic                        panel_claim_valid_i,
@@ -165,12 +171,14 @@ module sxrv_mx_feed #(
   logic                     emit_a_last_c, emit_b_last_c;
   logic                     emit_a_fire_c, emit_b_fire_c;
   logic                     emit_a_commit_c, emit_b_commit_c;
+  logic                     emit_a_pair_c, emit_b_pair_c;
   logic                     pop_a_c, pop_b_c;
   logic                     push_a_c, push_b_c;
   logic [9:0]               pack_addr_off_c;
   logic                     packed_c;
   logic [PLW-1:0]           pack_new_len_c;
   logic [N-1:0][31:0]       pack_emit_a_data_c, pack_emit_b_data_c;
+  logic [N-1:0][31:0]       pack_emit_a_data1_c, pack_emit_b_data1_c;
   logic                     pack_beat_c, pack_eol_c;
   logic                     pack_buf_busy_c;
   logic [3:0]               pend_set_c, pend_clr_c;
@@ -277,8 +285,16 @@ module sxrv_mx_feed #(
                          (int'(emit_a_step_c) < int'(emit_a_steps_c)) &&
                          (pack_eol_q[emit_a_buf_c] ||
                           ((int'(emit_a_step_c) + 1) < int'(emit_a_steps_c)));
+    // Two adjacent steps fit in one write only when both are safe: with EOL known the pair must
+    // end at or before the last step; before EOL it must leave the newest complete step reserved.
+    emit_a_pair_c      = emit_a_valid_c &&
+                         (pack_eol_q[emit_a_buf_c] ?
+                          ((int'(emit_a_step_c) + 2) <= int'(emit_a_steps_c)) :
+                          ((int'(emit_a_step_c) + 2) < int'(emit_a_steps_c)));
     emit_a_last_c      = emit_a_valid_c && pack_eol_q[emit_a_buf_c] &&
-                         (int'(emit_a_step_c) == (int'(emit_a_steps_c) - 1));
+                         (emit_a_pair_c ?
+                          ((int'(emit_a_step_c) + 2) == int'(emit_a_steps_c)) :
+                          ((int'(emit_a_step_c) + 1) == int'(emit_a_steps_c)));
 
     emit_b_sel_panel_c = emit_b_active_q ? emit_b_panel_q :
                          pack_pend_b_fifo_q[pack_pend_b_rd_q];
@@ -290,8 +306,14 @@ module sxrv_mx_feed #(
                          (int'(emit_b_step_c) < int'(emit_b_steps_c)) &&
                          (pack_eol_q[emit_b_buf_c] ||
                           ((int'(emit_b_step_c) + 1) < int'(emit_b_steps_c)));
+    emit_b_pair_c      = emit_b_valid_c &&
+                         (pack_eol_q[emit_b_buf_c] ?
+                          ((int'(emit_b_step_c) + 2) <= int'(emit_b_steps_c)) :
+                          ((int'(emit_b_step_c) + 2) < int'(emit_b_steps_c)));
     emit_b_last_c      = emit_b_valid_c && pack_eol_q[emit_b_buf_c] &&
-                         (int'(emit_b_step_c) == (int'(emit_b_steps_c) - 1));
+                         (emit_b_pair_c ?
+                          ((int'(emit_b_step_c) + 2) == int'(emit_b_steps_c)) :
+                          ((int'(emit_b_step_c) + 1) == int'(emit_b_steps_c)));
   end
   assign emit_a_fire_c   = emit_a_valid_c && a_wr_ready_i;
   assign emit_b_fire_c   = emit_b_valid_c && b_wr_ready_i;
@@ -326,8 +348,14 @@ module sxrv_mx_feed #(
       automatic int unsigned idx;
       idx = int'(emit_a_buf_c) * PACK_MAX_BYTES + int'(emit_a_step_c) * N + w;
       pack_emit_a_data_c[w] = {24'd0, pack_buf_q[(idx < 4*PACK_MAX_BYTES) ? idx : 0]};
+      idx = int'(emit_a_buf_c) * PACK_MAX_BYTES +
+            (int'(emit_a_step_c) + 1) * N + w;
+      pack_emit_a_data1_c[w] = {24'd0, pack_buf_q[(idx < 4*PACK_MAX_BYTES) ? idx : 0]};
       idx = int'(emit_b_buf_c) * PACK_MAX_BYTES + int'(emit_b_step_c) * N + w;
       pack_emit_b_data_c[w] = {24'd0, pack_buf_q[(idx < 4*PACK_MAX_BYTES) ? idx : 0]};
+      idx = int'(emit_b_buf_c) * PACK_MAX_BYTES +
+            (int'(emit_b_step_c) + 1) * N + w;
+      pack_emit_b_data1_c[w] = {24'd0, pack_buf_q[(idx < 4*PACK_MAX_BYTES) ? idx : 0]};
     end
   end
 
@@ -338,12 +366,18 @@ module sxrv_mx_feed #(
     a_wr_panel_o  = panel_c;
     a_wr_step_o   = step_c;
     a_wr_data_o   = row_full_c;
+    a_wr1_en_o    = 1'b0;
+    a_wr1_step_o  = step_c;
+    a_wr1_data_o  = '0;
     b_wr_en_o     = 1'b0;
     b_wr_start_o  = 1'b0;
     b_wr_commit_o = 1'b0;
     b_wr_panel_o  = panel_c;
     b_wr_step_o   = step_c;
     b_wr_data_o   = row_full_c;
+    b_wr1_en_o    = 1'b0;
+    b_wr1_step_o  = step_c;
+    b_wr1_data_o  = '0;
     if (emit_a_valid_c) begin
       a_wr_en_o     = 1'b1;
       a_wr_start_o  = (emit_a_step_c == '0);
@@ -351,6 +385,9 @@ module sxrv_mx_feed #(
       a_wr_panel_o  = emit_a_buf_c[0];
       a_wr_step_o   = emit_a_step_c;
       a_wr_data_o   = pack_emit_a_data_c;
+      a_wr1_en_o    = emit_a_pair_c;
+      a_wr1_step_o  = emit_a_step_c + STEP_W'(1);
+      a_wr1_data_o  = pack_emit_a_data1_c;
     end else if (dst_valid_i && normal_c && !packed_c && row_completes_c &&
                  state_ok_c && !op_c) begin
       a_wr_en_o     = 1'b1;
@@ -364,6 +401,9 @@ module sxrv_mx_feed #(
       b_wr_panel_o  = emit_b_buf_c[0];
       b_wr_step_o   = emit_b_step_c;
       b_wr_data_o   = pack_emit_b_data_c;
+      b_wr1_en_o    = emit_b_pair_c;
+      b_wr1_step_o  = emit_b_step_c + STEP_W'(1);
+      b_wr1_data_o  = pack_emit_b_data1_c;
     end else if (dst_valid_i && normal_c && !packed_c && row_completes_c &&
                  state_ok_c && op_c) begin
       b_wr_en_o     = 1'b1;
@@ -541,7 +581,8 @@ module sxrv_mx_feed #(
         default: pack_pend_b_cnt_q <= pack_pend_b_cnt_q;
       endcase
 
-      // Independent A/B unpack emitters, each one step per cycle into its operand store.
+      // Independent A/B unpack emitters, each one or two adjacent steps per cycle into its
+      // operand store.
       if (emit_a_fire_c) begin
         if (!emit_a_active_q) begin
           if (emit_a_last_c) begin
@@ -551,7 +592,7 @@ module sxrv_mx_feed #(
           end else begin
             emit_a_active_q <= 1'b1;
             emit_a_panel_q  <= emit_a_sel_panel_c;
-            emit_a_step_q   <= STEP_W'(1);
+            emit_a_step_q   <= emit_a_pair_c ? STEP_W'(2) : STEP_W'(1);
           end
         end else begin
           if (emit_a_last_c) begin
@@ -561,7 +602,8 @@ module sxrv_mx_feed #(
             pack_len_q[emit_a_buf_c]<= '0;
             pack_eol_q[emit_a_buf_c]<= 1'b0;
           end else begin
-            emit_a_step_q <= emit_a_step_q + STEP_W'(1);
+            emit_a_step_q <= emit_a_step_q +
+                             (emit_a_pair_c ? STEP_W'(2) : STEP_W'(1));
           end
         end
       end
@@ -574,7 +616,7 @@ module sxrv_mx_feed #(
           end else begin
             emit_b_active_q <= 1'b1;
             emit_b_panel_q  <= emit_b_sel_panel_c;
-            emit_b_step_q   <= STEP_W'(1);
+            emit_b_step_q   <= emit_b_pair_c ? STEP_W'(2) : STEP_W'(1);
           end
         end else begin
           if (emit_b_last_c) begin
@@ -584,7 +626,8 @@ module sxrv_mx_feed #(
             pack_len_q[emit_b_buf_c]<= '0;
             pack_eol_q[emit_b_buf_c]<= 1'b0;
           end else begin
-            emit_b_step_q <= emit_b_step_q + STEP_W'(1);
+            emit_b_step_q <= emit_b_step_q +
+                             (emit_b_pair_c ? STEP_W'(2) : STEP_W'(1));
           end
         end
       end

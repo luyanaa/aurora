@@ -905,10 +905,16 @@ module sxrv_backend #(
   logic                      mx_a_wr_en, mx_a_wr_start, mx_a_wr_commit, mx_a_wr_panel;
   logic [2:0]                mx_a_wr_step;
   logic [MX_N-1:0][31:0]     mx_a_wr_data;
+  logic                      mx_a_wr1_en;
+  logic [2:0]                mx_a_wr1_step;
+  logic [MX_N-1:0][31:0]     mx_a_wr1_data;
   logic                      mx_a_wr_ready;
   logic                      mx_b_wr_en, mx_b_wr_start, mx_b_wr_commit, mx_b_wr_panel;
   logic [2:0]                mx_b_wr_step;
   logic [MX_N-1:0][31:0]     mx_b_wr_data;
+  logic                      mx_b_wr1_en;
+  logic [2:0]                mx_b_wr1_step;
+  logic [MX_N-1:0][31:0]     mx_b_wr1_data;
   logic                      mx_b_wr_ready;
   logic                      mx_feed_abort;
   logic                      mx_panel_claim_valid, mx_panel_claim_panel;
@@ -1034,6 +1040,9 @@ module sxrv_backend #(
           .op_a_wr_panel_i(mx_a_wr_panel),
           .op_a_wr_step_i (mx_a_wr_step),
           .op_a_wr_data_i (mx_a_wr_data),
+          .op_a_wr1_en_i  (mx_a_wr1_en),
+          .op_a_wr1_step_i(mx_a_wr1_step),
+          .op_a_wr1_data_i(mx_a_wr1_data),
           .op_a_wr_ready_o(mx_a_wr_ready),
           .op_b_wr_en_i   (mx_b_wr_en),
           .op_b_wr_start_i(mx_b_wr_start),
@@ -1041,6 +1050,9 @@ module sxrv_backend #(
           .op_b_wr_panel_i(mx_b_wr_panel),
           .op_b_wr_step_i (mx_b_wr_step),
           .op_b_wr_data_i (mx_b_wr_data),
+          .op_b_wr1_en_i  (mx_b_wr1_en),
+          .op_b_wr1_step_i(mx_b_wr1_step),
+          .op_b_wr1_data_i(mx_b_wr1_data),
           .op_b_wr_ready_o(mx_b_wr_ready),
           .op_claim_valid_o(mx_panel_claim_valid),
           .op_claim_panel_o(mx_panel_claim_panel),
@@ -1301,6 +1313,9 @@ module sxrv_backend #(
       .a_wr_panel_o         (mx_a_wr_panel),
       .a_wr_step_o          (mx_a_wr_step),
       .a_wr_data_o          (mx_a_wr_data),
+      .a_wr1_en_o           (mx_a_wr1_en),
+      .a_wr1_step_o         (mx_a_wr1_step),
+      .a_wr1_data_o         (mx_a_wr1_data),
       .a_wr_ready_i         (mx_a_wr_ready),
       .b_wr_en_o            (mx_b_wr_en),
       .b_wr_start_o         (mx_b_wr_start),
@@ -1308,6 +1323,9 @@ module sxrv_backend #(
       .b_wr_panel_o         (mx_b_wr_panel),
       .b_wr_step_o          (mx_b_wr_step),
       .b_wr_data_o          (mx_b_wr_data),
+      .b_wr1_en_o           (mx_b_wr1_en),
+      .b_wr1_step_o         (mx_b_wr1_step),
+      .b_wr1_data_o         (mx_b_wr1_data),
       .b_wr_ready_i         (mx_b_wr_ready),
       .panel_claim_valid_i  (mx_panel_claim_valid),
       .panel_claim_panel_i  (mx_panel_claim_panel),

@@ -496,22 +496,22 @@ remaining scope (illegal forms, table operations, reduction VRF/decode wiring).
 | `rtl/sxrv/sxrv_mx_pe.sv` | 209 | one FEDP: `C + Σ a·b` over a word, `KW` words deep, **one rounding** |
 | `rtl/sxrv/sxrv_mx_acc.sv` | 115 | one accumulator tile: `bank = r ^ c`, `index = r`, any row or column in one cycle |
 | `rtl/sxrv/sxrv_mx_acc_pool.sv` | 79 | the eight-tile accumulator pool behind one coordinate port |
-| `rtl/sxrv/sxrv_mx_operand.sv` | 252 | the ping-pong operand panel store: epoch, commit, release and kill |
+| `rtl/sxrv/sxrv_mx_operand.sv` | 272 | the ping-pong operand panel store: epoch, commit, release and kill |
 | `rtl/sxrv/sxrv_mx_tilemap.sv` | 547 | eight accumulators, two slots, one pending version: allocation, publication, rollback, eviction, bridge pin/flush |
 | `rtl/sxrv/sxrv_mx_block.sv` | 752 | the block: PE array, active shadow, load / k-step / gate / store / copy sequencer, tails, counters, bridge row write |
 | `rtl/sxrv/sxrv_mx_bridge.sv` | 588 | VMRB half-tile gearbox: fill/drain windows, accepted-mask backpressure, COW row updates, zero, flush, kill, performance counters |
-| `rtl/sxrv/sxrv_mx_feed.sv` | 690 | DMA destination adapter and panel-state frontend: row assembly, packed-INT8 expansion, FREE/FILLING/READY/ACTIVE/RELEASE, per-buffer identity metadata, cancel, abort and ping-pong |
+| `rtl/sxrv/sxrv_mx_feed.sv` | 733 | DMA destination adapter and panel-state frontend: row assembly, packed-INT8 expansion, FREE/FILLING/READY/ACTIVE/RELEASE, per-buffer identity metadata, cancel, abort and ping-pong |
 | `rtl/sxrv/sxrv_mx_group.sv` | 305 | matrix-stream group table: 3-bit group tags, generations, producer/consumer sequence, identity/K/READY pair checks, precise consumer faults, wait completion and cleanup level (§16.21.4) |
 | `rtl/sxrv/sxrv_mx_stream.sv` | 414 | matrix-stream producer: 32-byte stream descriptor parse/validate, auxiliary DMA descriptor fetch/execute, alternating A/B packed panel fills, provenance metadata and producer fault record (§16.21.4) |
-| `rtl/sxrv/sxrv_mxu.sv` | 1294 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, separate A/B panel stores, strict panel semantics, explicit panel select, claim/release/cancel, bridge observation |
+| `rtl/sxrv/sxrv_mxu.sv` | 1306 | the function unit: `vmmacc.k32` and VMRB operations, the block behind it, residency, eviction, separate A/B panel stores, strict panel semantics, explicit panel select, claim/release/cancel, bridge observation |
 | `verif/tb_sxrv_mx_pe.sv` | 480 | exact integer reference, 161 checks |
 | `verif/tb_sxrv_mx_acc.sv` | 187 | row and column mapping, bank distinctness, 50 checks |
 | `verif/tb_sxrv_mx_block.sv` | 964 | the pass, the accumulation, the tails, backpressure, residency, preserve copy, counters, 699 checks |
-| `verif/tb_sxrv_mx_operand.sv` | 378 | panel visibility, epochs, ping-pong, release and kill, 39 checks |
+| `verif/tb_sxrv_mx_operand.sv` | 602 | panel visibility, epochs, ping-pong, paired adjacent-step writes, release and kill, 39+ checks |
 | `verif/tb_sxrv_mx_tilemap.sv` | 987 | shadow lifetime, cold-store preservation, protocol precedence, 1024-operation stress, bridge pin/flush, 10 757 checks |
-| `verif/tb_sxrv_mxu.sv` | 1459 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, VMRB control and counters, 7 952 checks |
+| `verif/tb_sxrv_mxu.sv` | 1465 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, VMRB control and counters, 7 952 checks |
 | `verif/tb_sxrv_vmrb.sv` | 943 | decode and the 32 x 32 bridge gearbox, COW half preservation, zero, flush, per-lane backpressure, kill, performance counters, 132 checks |
-| `verif/tb_sxrv_mx_feed.sv` | 519 | the streaming frontend: row assembly, strict panel states, claim/active refusal, cancel, error abort, ping-pong, packed expansion, 31 checks |
+| `verif/tb_sxrv_mx_feed.sv` | 693 | the streaming frontend: row assembly, strict panel states, claim/active refusal, cancel, error abort, ping-pong, packed expansion, paired-step emission, 43 checks |
 
 `make sim-mx` runs all eight: **19 821 checks, 0 errors**. `make lint` adds the modules and a
 4 × 4 elaboration of the block and of the unit; `make mx-elab` elaborates the 32 × 32 tile that
@@ -523,7 +523,7 @@ VLEN = 16 384, `MX_N = 32`, the real 1 024-FEDP block, and the complete programs
 DMA → GEMM → epilogue (T28), packed INT8 differential (T29), sixteen-block A/B double-buffer
 ping-pong clean and under random AXI backpressure (T30), packed double-buffer ping-pong (T31),
 the packed K = 8 comparison (T32), and the matrix-stream acceptance and error/replay suite
-(T33–T46, §16.21.4–§16.21.7). It stays outside `make check` for the same compile-size
+(T33–T46, §16.21.4–§16.21.8). It stays outside `make check` for the same compile-size
 reason: its Verilator build is ~394 MB of generated C++ and about 3.3 minutes (~50 s simulation).
 `make drivers` sees 47 modules, one driver per signal.
 
@@ -2506,8 +2506,8 @@ with every A_i and B_i delivered from the +0x1000 packed window as a 128 B strea
 into the idle panel while the other panel computes, again waiting and acknowledging both tags per
 block. All 1 024 result words still match the same `sum_{i=0..15} A_i B_i` reference; panels are
 freed, no auto-reload or fault occurs, and the DMA useful bytes are **4 096 (16 × 256)** against
-16 384 for the expanded T30 loop. Measured after §16.21.7: **684 wall cycles, 41 steady
-cycles/block, 64 block-active cycles, 576 DMA-busy cycles, 321 MXU-busy cycles, 300 overlap
+16 384 for the expanded T30 loop. Measured after §16.21.8: **652 wall cycles, 39 steady
+cycles/block, 64 block-active cycles, 544 DMA-busy cycles, 306 MXU-busy cycles, 285 overlap
 cycles (93%), 0 feed stalls, 64 FEDP-active cycles**. **11 checks, 0 errors.** This closes the two features together,
 not only in isolation: packed refill of one panel overlaps consumption of the other at the full
 32 × 32 die geometry.
@@ -2515,9 +2515,9 @@ not only in isolation: packed refill of one panel overlaps consumption of the ot
 **T32, K = 8 packed comparison and fixed-overhead fit.** The same sixteen-block packed double-buffer
 loop is repeated with k = 8 words: 256 B per operand, 512 B per pair, eight feed-expansion steps
 (maximum `KM = 8`) and 128 FEDP-active cycles. All 1 024 result words match the independent
-`sum_{i=0..15} sum_{s=0..7} A_i[m,s] B_i[s,c]` reference. Measured after §16.21.7: **848 wall cycles, 51 steady
-cycles/block, 128 block-active cycles (8 per K-block), 736 DMA-busy cycles, 400 MXU-busy cycles,
-375 overlap cycles (94%), 0 feed stalls, 8 192 useful DMA bytes (16 × 512), 128 FEDP-active
+`sum_{i=0..15} sum_{s=0..7} A_i[m,s] B_i[s,c]` reference. Measured after §16.21.8: **752 wall cycles, 45 steady
+cycles/block, 128 block-active cycles (8 per K-block), 640 DMA-busy cycles, 355 MXU-busy cycles,
+330 overlap cycles (92%), 0 feed stalls, 8 192 useful DMA bytes (16 × 512), 128 FEDP-active
 cycles**, 0 reloads and all four buffers free. The two packed points give a controlled fit
 `T_block(K) ≈ T_fixed + K·T_step`: `49 = T_fixed + 4·T_step` and `65 = T_fixed + 8·T_step` yield
 **`T_fixed ≈ 33 cycles/block` and `T_step ≈ 4 cycles`**. Since each K-step adds 64 B of packed
@@ -2605,21 +2605,21 @@ feature.
   `vmmacc.s` store=0 resident passes with no per-block waits/fences, one `mxstream.wait`.
   All 1 024 result words match `Σ_{i=0..15} A_i B_i` plus the RVV +5 epilogue; FEDP = 64,
   DMA bytes = 4 096, reloads = 0, feed stalls = 0, panels free and generation advanced.
-  Measured after the stream optimisations (§16.21.5–§16.21.7): **179 wall cycles, 9 steady
-  cycles/block** (T31 explicit double-buffer is 684/41), 64 block-active cycles, DMA busy
-  135, MXU busy 96, overlap 82 cycles (85%), **366.1 MAC/cycle** and 44.4% steady FEDP
-  utilisation (35.8% over total wall).
+  Measured after the stream optimisations (§16.21.5–§16.21.8): **171 wall cycles, 9 steady
+  cycles/block** (T31 explicit double-buffer is 652/39), 64 block-active cycles, DMA busy
+  135, MXU busy 96, overlap 90 cycles (93%), **383.0 MAC/cycle** and 44.4% steady FEDP
+  utilisation (37.4% over total wall).
 * **T34 first_panel/k_last.** `first_panel = 1` and a final block with `k_last = 2` (three
   K = 4 blocks plus one K = 2 block): 14 FEDP cycles, 896 DMA bytes, parsed fields and all
-  1 024 result words checked; 61 wall cycles after the paired-row handoff and latency pass.
+  1 024 result words checked; 59 wall cycles after paired-step unpacking.
 * **T35 K = 8 stream and fixed-overhead fit.** The same 16-block loop at K = 8 after the
-  stream optimisations: **272 wall cycles, 14 steady cycles/block, fixed estimate 4
-  cycles/block** versus 33 in T31/T32, 128 FEDP, 8 192 packed bytes, 134 overlap cycles,
-  all 1 024 words exact; 481.9 MAC/cycle, 57.1% steady FEDP utilisation (47.1% over total
+  stream optimisations: **255 wall cycles, 14 steady cycles/block, fixed estimate 4
+  cycles/block** versus 33 in T31/T32, 128 FEDP, 8 192 packed bytes, 150 overlap cycles,
+  all 1 024 words exact; 513.7 MAC/cycle, 57.1% steady FEDP utilisation (50.2% over total
   wall) and the 4-K-step difference from K4 is 5 cycles = **51.2 B/cycle** marginal packed
   delivery.
 * **T36 random AXI backpressure.** Eight blocks under pseudo-random backpressure on all
-  five AXI channels of both ports: 17 stalled channel cycles, 2 438 wall cycles, all result
+  five AXI channels of both ports: 17 stalled channel cycles, 2 437 wall cycles, all result
   words exact, no fault or deadlock.
 * **T37 early/incomplete wait.** A wait issued before any consumer reaches the head and
   faults INCOMPLETE_GROUP (cause 2, group tag in `tval`); cleanup frees the group and any
@@ -2654,7 +2654,8 @@ The first stream cut lowered the fixed per-block control cost from ~33 to ~19 cy
 while keeping the 4-cycle K-step and 16 B/cycle marginal rate; §16.21.5 paired the A/B rows
 and overlapped unpack to bring the fixed term to 7 cycles/block and the marginal rate to
 32 B/cycle; §16.21.6 parallelised A/B unpack and request issue; §16.21.7 removed the remaining
-producer and consumer pipeline bubbles, reaching 9/14 steady cycles/block at K4/K8.
+producer and consumer pipeline bubbles; §16.21.8 paired adjacent-step unpacking, reaching
+9/14 steady cycles/block at K4/K8.
 
 ### 16.21.5 Stream performance: paired A/B rows, per-panel unpack and outstanding bursts
 
@@ -2706,8 +2707,8 @@ What produced the gain, in the order the bottleneck moved:
    already-completed earlier rows on a later-row read error so precise fault/replay semantics
    in T37–T44 remain intact.
 
-The explicit T30/T31/T32 loop remains at 64 block-active cycles; after §16.21.7 they are
-844/51, 684/41 and 848/51, while the stream points are 179/9 (K4) and 272/14 (K8).
+The explicit T30/T31/T32 loop remains at 64 block-active cycles; after §16.21.8 they are
+844/51, 652/39 and 752/45, while the stream points are 171/9 (K4) and 255/14 (K8).
 
 ### 16.21.6 Second pass: parallel A/B unpack and dual read-request issue
 
@@ -2801,10 +2802,50 @@ Measured at 32 × 32 (T33/T35, 16 blocks; final state):
 The remaining steady pair cycle is 19 cycles at K4 and 28 at K8: 7/11 consumer cycles
 plus 12/17 producer fill cycles (including the fixed 4-cycle memory latency and 4/8 read
 beats). Both explicit double-buffer loops benefit too: T30 clean is 844 wall / 51 steady
-(random-BP 982 / 60), T31 684 / 41, T32 848 / 51. Further gains need either a two-step-per-
-cycle operand-store write path for the unpack emitters, or a third staging pair/command queue
-so block N+2 reads can overlap block N's active panel. The stream path is now at 47% FEDP
-utilisation at K8.
+(random-BP 982 / 60), T31 652 / 39, T32 752 / 45. §16.21.8 evaluates the two named
+follow-ons.
+
+### 16.21.8 Fourth pass: paired adjacent-step unpack; third panel pair rejected
+
+Two follow-on experiments were tried one at a time against the 171/255 stream baseline:
+
+1. **Paired adjacent-step operand writes (kept).** `sxrv_mx_operand` now exposes a strict
+   subordinate second write lane: lane 1 requires lane 0, the same panel and the adjacent
+   step (`step+1`); both rows write atomically on one edge, `len` and commit refer to the
+   highest valid lane, and `perf_fill` still counts one committed panel. The packed A/B
+   emitters issue either one step or a safe adjacent pair: with EOL unknown the newest
+   complete step remains in reserve, so a pair requires at least one further complete step;
+   with EOL known a pair may terminate the row. Odd K values end with a single-step commit,
+   and error/clear cancellation gates both lanes together. This halves much of the unpack
+   tail without changing commit visibility.
+2. **Third packed-only panel pair (rejected).** A full implementation widened the stream to
+   six buffers and modulo-3 rotation, kept the single aux transfer/FREE-pair invariant, and
+   passed 159 core32 checks including rotation/replay/illegal-panel probes. It changed every
+   performance metric by exactly zero: T33 remained 171/9 and T35 255/14, because the single
+   serialized auxiliary DMA already occupies almost the whole steady window. The added panel
+   storage, wider control and cleanup complexity were therefore reverted. A descriptor-only
+   command queue was not tried further because prior prefetch showed zero gain; a speculative
+   multi-transfer DMA queue would violate the current cleanup/precise-fault model and is a
+   larger architectural change, not a small optimization.
+
+Measured final state at 32 × 32 (T33/T35, 16 blocks):
+
+| metric | first stream | paired-row (§16.21.5) | second pass (§16.21.6) | third pass (§16.21.7) | paired writes (§16.21.8) | target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| K4 steady (cycles/block) | 35 | 15 | 13 | 9 | **9** | ≤ 20 |
+| K8 steady (cycles/block) | 51 | 23 | 19 | 14 | **14** | ≤ 28 |
+| fixed overhead (cycles/block) | 19 | 7 | 7 | 4 | **4** | ≤ 8 |
+| marginal packed delivery | 16 B/cycle | 32 B/cycle | 42.7 B/cycle | 51.2 B/cycle | **51.2 B/cycle** | ≥ 32 |
+| K8 FEDP utilisation (steady) | 15.7% | 34.8% | 42.1% | 57.1% | **57.1%** | ≥ 28% |
+| T33 wall / MAC/cycle / total FEDP util | 586 / 111.8 / 10.9% | 279 / 234.9 / 22.9% | 245 / 267.5 / 26.1% | 179 / 366.1 / 35.8% | **171 / 383.0 / 37.4%** | — |
+| T35 wall / MAC/cycle / total FEDP util | 846 / 154.9 / 15.1% | 413 / 317.4 / 31.0% | 354 / 370.3 / 36.2% | 272 / 481.9 / 47.1% | **255 / 513.7 / 50.2%** | — |
+
+The paired write path improves the explicit packed loops most strongly (T31 684/41 → 652/39;
+T32 848/51 → 752/45) and shortens stream wall time, but it does not reduce the stream steady
+interval further: the remaining bottleneck is the serialized DMA fill plus consumer pipeline,
+not the operand write port. Further significant gains would need a carefully redesigned
+multi-transfer producer pipeline with cancellation and fault attribution, rather than another
+small latency removal.
 
 ## 16.22 Sources
 

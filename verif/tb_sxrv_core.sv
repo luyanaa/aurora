@@ -2709,7 +2709,9 @@ module tb_sxrv_core #(
           @(negedge clk); guard++;
           if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy &&
               dut.i_backend.mx_a_wr_en &&
-              (dut.i_backend.mx_a_wr_step == 3'(target_step)))
+              ((dut.i_backend.mx_a_wr_step == 3'(target_step)) ||
+               (dut.i_backend.mx_a_wr1_en &&
+                (dut.i_backend.mx_a_wr1_step == 3'(target_step)))))
             ok = 1'b1;
         end
         check($sformatf("T20 saw fill row %0d before the redirect", target_step), ok);
