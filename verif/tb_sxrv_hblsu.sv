@@ -1009,10 +1009,10 @@ module tb_hblsu_env #(
     // vm is bit 25 of the instruction word: 0 means "masked by v0".
     req.uses_mask = masked;
     req.pr_mask   = 8'(mask_reg);
-    // vsew = 010 is SEW 32 (bits [25:23]) and vta is bit 6.
+    // vsew = 010 is SEW 32 and vsew = 011 is SEW 64 (bits [5:3]); vta is bit 6.
     req.vtype = (vta ? 64'h0000_0000_0000_0040 : 64'h0000_0000_0000_0000) |
                 (vma ? 64'h0000_0000_0000_0080 : 64'h0000_0000_0000_0000) |
-                (sew32 ? 64'h0000_0000_0000_0010 : 64'h0);
+                (sew32 ? 64'h0000_0000_0000_0010 : 64'h0000_0000_0000_0018);
     // The unit checks that the width named by the instruction agrees with the SEW in vtype, so a
     // request has to carry a well-formed instruction word rather than zero: funct3 = 111 is the
     // 64-bit form, and rs1/reg carry no meaning to the check but keep the word realistic.

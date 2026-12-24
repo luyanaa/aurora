@@ -468,7 +468,7 @@ module tb_sxrv_core #(
       .issue_rs1_i     (i8_rs1),
       .issue_rs2_i     ('0),
       .vl_i            (i8_vl),
-      .vtype_i         (64'h0),
+      .vtype_i         (64'h18),
       .kill_valid_i    (1'b0),
       .kill_id_i       (8'h0),
       .flush_i         (1'b0),
@@ -641,6 +641,17 @@ module tb_sxrv_core #(
   function automatic logic [31:0] enc_vst8(input logic [4:0] vs3, input logic [4:0] rs1);
     return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
             sxrv_pkg::WIDTH_8, vs3, sxrv_pkg::OPC_STORE_FP};
+  endfunction
+
+  // Masked SEW16 unit-stride forms for the T42 load/store checks (vm = 0 selects v0).
+  function automatic logic [31:0] enc_vld16_mask(input logic [4:0] vd, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b0, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_16, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vst16_mask(input logic [4:0] vs3, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b0, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_16, vs3, sxrv_pkg::OPC_STORE_FP};
   endfunction
 
   // OP-V arithmetic, .vv and unmasked. The funct3 argument is ignored: the format follows
@@ -818,6 +829,58 @@ module tb_sxrv_core #(
     end
   endtask
 
+  // Two bytes, for the SEW16 masked checks.
+  task automatic pk16(input int unsigned addr, output logic [15:0] data);
+    logic [63:0] w;
+    begin
+      pk32(addr, w);
+      data = addr[1] ? w[31:16] : w[15:0];
+    end
+  endtask
+
+  // T42 memory pattern, byte i of seed s: reproducible on both the fill and check sides.
+  function automatic logic [7:0] t42_pat(input int unsigned i, input int unsigned seed);
+    return 8'((i * 37 + 11 + seed * 73) & 8'hFF);
+  endfunction
+
+  task automatic t42_fill_pat(input int unsigned addr, input int unsigned nbytes,
+                              input int unsigned seed);
+    logic [63:0] w;
+    begin
+      for (int unsigned base = 0; base < nbytes; base += 8) begin
+        w = '0;
+        for (int unsigned b = 0; b < 8; b++)
+          w[b*8 +: 8] = t42_pat(base + b, seed);
+        poke64(addr + base, w);
+      end
+    end
+  endtask
+
+  task automatic t42_check_pat(input string tag, input int unsigned addr,
+                               input int unsigned nbytes, input bit tail_check,
+                               input logic [7:0] tail_byte);
+    logic [63:0] w;
+    int unsigned bad;
+    bad = 0;
+    for (int unsigned base = 0; base < nbytes; base += 8) begin
+      peek64(addr + base, w);
+      for (int unsigned b = 0; b < 8; b++) begin
+        if ((base + b) < nbytes) begin
+          if (w[b*8 +: 8] !== t42_pat(base + b, 0)) begin
+            bad++;
+            if (bad < 4) $display("  %0s byte %0d got %02h want %02h",
+                                  tag, base + b, w[b*8 +: 8], t42_pat(base + b, 0));
+          end
+        end else if (tail_check && (w[b*8 +: 8] !== tail_byte)) begin
+          bad++;
+          if (bad < 4) $display("  %0s tail byte %0d got %02h want %02h",
+                                tag, base + b, w[b*8 +: 8], tail_byte);
+        end
+      end
+    end
+    check(tag, bad == 0);
+  endtask
+
   // Fill 32 aligned 32-bit words (128 bytes) with base + i, or check them back.
   task automatic fill_words32(input int unsigned addr, input logic [31:0] base);
     logic [63:0] pair;
@@ -882,7 +945,7 @@ module tb_sxrv_core #(
   int unsigned timeouts;
   task automatic issue(input logic [31:0] instr, input logic [7:0] id,
                        input logic [63:0] rs1, input logic [63:0] vl,
-                       input logic [63:0] vtype = 64'h0);
+                       input logic [63:0] vtype = 64'h18);
     begin
       @(negedge clk);
       i_valid = 1'b1;
@@ -925,7 +988,7 @@ module tb_sxrv_core #(
   // wherever the test wants to observe the core in a known state between instructions.
   task automatic push(input logic [31:0] instr, input logic [7:0] id,
                       input logic [63:0] rs1, input logic [63:0] vl,
-                      input logic [63:0] vtype = 64'h0);
+                      input logic [63:0] vtype = 64'h18);
     int unsigned n;
     begin
       i_valid = 1'b1;
@@ -2176,8 +2239,8 @@ module tb_sxrv_core #(
       issue(enc_dma2d(5'd0), 8'd200, 64'h11100, 64'd0, 64'h0);
       issue(enc_dmawait(3'd4, 5'd0), 8'd201, 64'd0, 64'd0, 64'h0);
       wait_idle(4000);
-      issue(enc_vld(5'd1, 5'd0), 8'd202, 64'h11200, 64'd4, 64'h0);
-      issue(enc_vst(5'd1, 5'd0), 8'd203, 64'h11400, 64'd4, 64'h0);
+      issue(enc_vld(5'd1, 5'd0), 8'd202, 64'h11200, 64'd4, 64'h18);
+      issue(enc_vst(5'd1, 5'd0), 8'd203, 64'h11400, 64'd4, 64'h18);
       wait_idle(4000);
       ok = 1'b1;
       for (int unsigned j = 0; j < 4; j++) begin
@@ -2187,7 +2250,7 @@ module tb_sxrv_core #(
       check("T16 DMA write is visible to a vector load", ok);
 
       // Vector store -> memory -> DMA read -> DMA write -> inspection.
-      issue(enc_vst(5'd1, 5'd0), 8'd204, 64'h11500, 64'd4, 64'h0);
+      issue(enc_vst(5'd1, 5'd0), 8'd204, 64'h11500, 64'd4, 64'h18);
       wait_idle(4000);
       make_desc_dma(32'h11140, 64'h11500, 64'h11600, 32'd32, 32'd32,
                     16'd1, 16'd32, 3'd0, 3'd5);
@@ -2207,8 +2270,8 @@ module tb_sxrv_core #(
       make_desc_dma(32'h11180, 64'h11700, 64'h11800, 32'd32, 32'd32,
                     16'd1, 16'd32, 3'd0, 3'd6);
       issue(enc_dma2d(5'd0), 8'd207, 64'h11180, 64'd0, 64'h0);
-      issue(enc_vld(5'd2, 5'd0), 8'd208, 64'h11200, 64'd4, 64'h0);
-      issue(enc_vst(5'd2, 5'd0), 8'd209, 64'h11900, 64'd4, 64'h0);
+      issue(enc_vld(5'd2, 5'd0), 8'd208, 64'h11200, 64'd4, 64'h18);
+      issue(enc_vst(5'd2, 5'd0), 8'd209, 64'h11900, 64'd4, 64'h18);
       wait_idle(4000);
       ok = 1'b1;
       for (int unsigned j = 0; j < 4; j++) begin
@@ -2349,14 +2412,14 @@ module tb_sxrv_core #(
       // copied from the old mapping, so a frontier-only release would leave an entry behind.
       poke64(32'h13000, 64'h1111_2222_3333_4444);
       for (int unsigned n = 0; n < 4; n++) begin
-        issue(enc_vld(5'(5 + n), 5'd0), 8'(220 + n), 64'h13000, 64'd1, 64'h0);
+        issue(enc_vld(5'(5 + n), 5'd0), 8'(220 + n), 64'h13000, 64'd1, 64'h18);
         wait_idle(4000);
         live = 0;
         for (int unsigned sl = 0; sl < 20; sl++)
           if (dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.slot_vld_q[sl]) live++;
         check($sformatf("T18 tail-undisturbed load %0d released its live entry", n), live == 0);
       end
-      issue(enc_vst(5'd5, 5'd0), 8'd224, 64'h13040, 64'd1, 64'h0);
+      issue(enc_vst(5'd5, 5'd0), 8'd224, 64'h13040, 64'd1, 64'h18);
       wait_idle(4000);
       peek64(32'h13040, gotv);
       check("T18 tail-undisturbed load produced its element", gotv === 64'h1111_2222_3333_4444);
@@ -2368,7 +2431,7 @@ module tb_sxrv_core #(
       for (int unsigned j = 0; j < 8; j++)
         poke64(32'h13200 + j*8, 64'h9000_0000_0000_0000 + 64'(j));
       // vtype = vma=1, vta=0, e64, m1 -> 0x98.
-      issue(enc_vld(5'd0, 5'd0), 8'd225, 64'h13100, 64'd2, 64'h0);
+      issue(enc_vld(5'd0, 5'd0), 8'd225, 64'h13100, 64'd2, 64'h18);
       wait_idle(4000);
       issue(enc_vld_mask(5'd6, 5'd0), 8'd226, 64'h13200, 64'd8, 64'h98);
       wait_idle(4000);
@@ -2390,15 +2453,15 @@ module tb_sxrv_core #(
         poke64(32'h13500 + j*8, 64'h5500_0000_0000_0000 + 64'(j));
         poke64(32'h13400 + j*8, 64'(32'h13500 + j*8));
       end
-      issue(enc_vld(5'd8, 5'd0), 8'd228, 64'h13400, 64'd4, 64'h0);
+      issue(enc_vld(5'd8, 5'd0), 8'd228, 64'h13400, 64'd4, 64'h18);
       issue(enc_opv(sxrv_pkg::F6_VGATHER, 3'b111, 5'd9, 5'd0, 5'd8),
-            8'd229, 64'd0, 64'd4, 64'h0);
+            8'd229, 64'd0, 64'd4, 64'h18);
       wait_idle(6000);
       live = 0;
       for (int unsigned sl = 0; sl < 20; sl++)
         if (dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.slot_vld_q[sl]) live++;
       check("T18 partial gather released its live entry", live == 0);
-      issue(enc_vst(5'd9, 5'd0), 8'd230, 64'h13600, 64'd4, 64'h0);
+      issue(enc_vst(5'd9, 5'd0), 8'd230, 64'h13600, 64'd4, 64'h18);
       wait_idle(4000);
       ok = 1'b1;
       for (int unsigned j = 0; j < 4; j++) begin
@@ -2413,7 +2476,7 @@ module tb_sxrv_core #(
       // the end.
       for (int unsigned n = 0; n < 48; n++) begin
         poke64(32'h13000, 64'h7700_0000_0000_0000 + 64'(n));
-        issue(enc_vld(5'd10, 5'd0), 8'(240 + n), 64'h13000, 64'd1, 64'h0);
+        issue(enc_vld(5'd10, 5'd0), 8'(240 + n), 64'h13000, 64'd1, 64'h18);
         wait_idle(4000);
       end
       live = 0;
@@ -2421,7 +2484,7 @@ module tb_sxrv_core #(
         if (dut.i_backend.i_vfu.gen_lane[0].i_lane.i_grp.slot_vld_q[sl]) live++;
       check("T18 a 48-deep partial-load sequence leaves no live entry", live == 0);
       check("T18 the long sequence restored the free list", free_pr == free0);
-      issue(enc_vst(5'd10, 5'd0), 8'd250, 64'h13700, 64'd1, 64'h0);
+      issue(enc_vst(5'd10, 5'd0), 8'd250, 64'h13700, 64'd1, 64'h18);
       wait_idle(4000);
       peek64(32'h13700, gotv);
       check("T18 the last renamed destination holds the last load",
@@ -3961,6 +4024,208 @@ module tb_sxrv_core #(
       end
       check("T41 BF16 packed overflow result is per-lane infinity", ok && (fault_cnt == fc0));
 `endif
+    end
+
+    // ---------------- T42 SEW16 / SEW8 unit-stride load and store support
+    // The unit-stride path now serves all four element widths: vse16/vle16 and vse8/vle8
+    // roundtrip through the real HBLSU, partial final granules write byte-exact, width
+    // mismatches fault at accept, and masked SEW16 loads keep both vma policies per slot.
+    begin
+      localparam logic [63:0] VT8    = 64'h0000_0000_0000_0000; // SEW8 m1
+      localparam logic [63:0] VT16   = 64'h0000_0000_0000_0008; // SEW16 m1, vma=0 vta=0
+      localparam logic [63:0] VT16MA = 64'h0000_0000_0000_0088; // SEW16 m1, vma=1 vta=0
+      localparam logic [63:0] VT32   = 64'h0000_0000_0000_0010; // SEW32 m1
+      localparam logic [63:0] VT64   = 64'h0000_0000_0000_0018; // SEW64 m1
+      int unsigned fc0, bad;
+      logic [63:0] got64, maskw;
+      logic [15:0] got16;
+      logic [15:0] want16;
+
+      // (a) SEW16 roundtrip. vl = 300 is a multiple of 4 and spans lanes 0..2 (lane0 128,
+      // lane1 128, lane2 44), so every lane's block-interleaved window is checked.
+      t42_fill_pat(32'h1C000, 600, 0);
+      for (int unsigned j = 0; j < 80; j++)
+        poke64(32'h1C400 + j*8, 64'hA5A5_A5A5_A5A5_A5A5);
+      fc0 = fault_cnt;
+      issue(enc_vld16(5'd1, 5'd0), 8'd1, 64'h1C000, 64'd300, VT16);
+      issue(enc_vst16(5'd1, 5'd0), 8'd2, 64'h1C400, 64'd300, VT16);
+      wait_idle(20000);
+      repeat (2) @(negedge clk);
+      check("T42 SEW16 multiple-of-4 roundtrip raised no fault", fault_cnt == fc0);
+      t42_check_pat("T42 SEW16 vl=300 roundtrip exact across lanes",
+                    32'h1C400, 600, 1'b0, 8'h00);
+      peek64(32'h1C400 + 600, got64);
+      check("T42 SEW16 vl=300 store does not write past vl",
+            got64 === 64'hA5A5_A5A5_A5A5_A5A5);
+
+      // Odd vl = 5: SEW16 packs four elements per granule, so the final granule has one
+      // valid slot and bytes 10..15 of the destination must stay untouched.
+      t42_fill_pat(32'h1C800, 10, 0);
+      poke64(32'h1C840, 64'h5A5A_5A5A_5A5A_5A5A);
+      poke64(32'h1C848, 64'h5A5A_5A5A_5A5A_5A5A);
+      fc0 = fault_cnt;
+      issue(enc_vld16(5'd2, 5'd0), 8'd3, 64'h1C800, 64'd5, VT16);
+      issue(enc_vst16(5'd2, 5'd0), 8'd4, 64'h1C840, 64'd5, VT16);
+      wait_idle(8000);
+      repeat (2) @(negedge clk);
+      check("T42 SEW16 odd vl=5 roundtrip raised no fault", fault_cnt == fc0);
+      t42_check_pat("T42 SEW16 vl=5 roundtrip exact with partial final granule",
+                    32'h1C840, 10, 1'b1, 8'h5A);
+
+      // (b) SEW8 roundtrip with a partial final granule: vl = 13 leaves slots 5..7 of
+      // granule 1 past vl, and bytes 13..15 of the destination untouched.
+      t42_fill_pat(32'h1CC00, 13, 0);
+      poke64(32'h1CC40, 64'h3C3C_3C3C_3C3C_3C3C);
+      poke64(32'h1CC48, 64'h3C3C_3C3C_3C3C_3C3C);
+      fc0 = fault_cnt;
+      issue(enc_vld8(5'd3, 5'd0), 8'd5, 64'h1CC00, 64'd13, VT8);
+      issue(enc_vst8(5'd3, 5'd0), 8'd6, 64'h1CC40, 64'd13, VT8);
+      wait_idle(8000);
+      repeat (2) @(negedge clk);
+      check("T42 SEW8 vl=13 roundtrip raised no fault", fault_cnt == fc0);
+      t42_check_pat("T42 SEW8 vl=13 byte-exact with partial final granule",
+                    32'h1CC40, 13, 1'b1, 8'h3C);
+
+      // (c) Width mismatches fault precisely at accept with cause 2 and the instruction word.
+      fc0 = fault_cnt;
+      issue(enc_vld16(5'd4, 5'd0), 8'd7, 64'h1D400, 64'd8, VT32);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T42 vle16 under SEW32 faults precisely at accept",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === enc_vld16(5'd4, 5'd0)));
+      fc0 = fault_cnt;
+      issue(enc_vld(5'd4, 5'd0), 8'd8, 64'h1D400, 64'd8, VT16);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T42 vle64 under SEW16 faults precisely at accept",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === enc_vld(5'd4, 5'd0)));
+      fc0 = fault_cnt;
+      issue(enc_vld16(5'd4, 5'd0), 8'd9, 64'h1D400, 64'd8, VT8);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T42 vle16 under SEW8 faults precisely at accept",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === enc_vld16(5'd4, 5'd0)));
+      fc0 = fault_cnt;
+      issue(enc_vld(5'd4, 5'd0), 8'd36, 64'h1D400, 64'd8, VT8);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T42 vle64 under SEW8 faults precisely at accept",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === enc_vld(5'd4, 5'd0)));
+      fc0 = fault_cnt;
+      issue(enc_vld8(5'd4, 5'd0), 8'd10, 64'h1D400, 64'd8, VT64);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T42 vle8 under SEW64 faults precisely at accept",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === enc_vld8(5'd4, 5'd0)));
+
+      // (d) Masked SEW16 load with a mask in v0. The mask selects 20 elements with a mix of
+      // slots: 0,2,3,5,6,8,9,11,12,14,15,17,18.
+      maskw = '0;
+      for (int unsigned e = 0; e < 20; e++)
+        if ((e % 3) != 1) maskw[e] = 1'b1;
+      poke64(32'h1D200, maskw);
+      poke64(32'h1D208, 64'h0);
+      t42_fill_pat(32'h1D000, 40, 0);   // source
+      t42_fill_pat(32'h1D100, 40, 1);   // old destination contents
+      for (int unsigned j = 0; j < 6; j++) begin
+        poke64(32'h1D300 + j*8, 64'h0);         // vma=0 destination
+        poke64(32'h1D340 + j*8, 64'h0);         // vma=1 destination
+        poke64(32'h1D380 + j*8, 64'hC3C3_C3C3_C3C3_C3C3); // masked store destination
+      end
+      fc0 = fault_cnt;
+      // v0 mask: three bytes of the packed bit vector at SEW8.
+      issue(enc_vld8(5'd0, 5'd0), 8'd11, 64'h1D200, 64'd3, VT8);
+      // Old v6 contents, then the masked load under vma=0/vta=0 into the same v6.
+      issue(enc_vld16(5'd6, 5'd0), 8'd12, 64'h1D100, 64'd20, VT16);
+      wait_idle(12000);
+      repeat (2) @(negedge clk);
+      issue(enc_vld16_mask(5'd6, 5'd0), 8'd13, 64'h1D000, 64'd20, VT16);
+      wait_idle(12000);
+      repeat (2) @(negedge clk);
+      issue(enc_vst16(5'd6, 5'd0), 8'd14, 64'h1D300, 64'd20, VT16);
+      wait_idle(12000);
+      repeat (2) @(negedge clk);
+      check("T42 masked SEW16 vma=0 load/store raised no fault", fault_cnt == fc0);
+      bad = 0;
+      for (int unsigned e = 0; e < 20; e++) begin
+        pk16(32'h1D300 + e*2, got16);
+        if ((e % 3) != 1)
+          want16 = {t42_pat(2*e + 1, 0), t42_pat(2*e, 0)};
+        else
+          want16 = {t42_pat(2*e + 1, 1), t42_pat(2*e, 1)};
+        if (got16 !== want16) begin
+          bad++;
+          if (bad < 4) $display("  T42 vma0 elem %0d got %04h want %04h", e, got16, want16);
+        end
+      end
+      check("T42 masked SEW16 vma=0 keeps unselected elements undisturbed", bad == 0);
+
+      // Masked SEW16 store: only the selected elements may be strobed into memory.
+      issue(enc_vst16_mask(5'd6, 5'd0), 8'd15, 64'h1D380, 64'd20, VT16);
+      wait_idle(12000);
+      repeat (2) @(negedge clk);
+      check("T42 masked SEW16 store raised no fault", fault_cnt == fc0);
+      bad = 0;
+      for (int unsigned e = 0; e < 20; e++) begin
+        pk16(32'h1D380 + e*2, got16);
+        if ((e % 3) != 1)
+          want16 = {t42_pat(2*e + 1, 0), t42_pat(2*e, 0)};
+        else
+          want16 = 16'hC3C3;
+        if (got16 !== want16) begin
+          bad++;
+          if (bad < 4) $display("  T42 masked store elem %0d got %04h want %04h",
+                                e, got16, want16);
+        end
+      end
+      check("T42 masked SEW16 store strobes only selected elements", bad == 0);
+
+      // Reload the old v6 contents, then the masked load under vma=1/vta=0: every
+      // unselected element must become all ones.
+      issue(enc_vld16(5'd6, 5'd0), 8'd16, 64'h1D100, 64'd20, VT16);
+      wait_idle(12000);
+      repeat (2) @(negedge clk);
+      issue(enc_vld16_mask(5'd6, 5'd0), 8'd17, 64'h1D000, 64'd20, VT16MA);
+      wait_idle(12000);
+      repeat (2) @(negedge clk);
+      issue(enc_vst16(5'd6, 5'd0), 8'd18, 64'h1D340, 64'd20, VT16);
+      wait_idle(12000);
+      repeat (2) @(negedge clk);
+      check("T42 masked SEW16 vma=1 load/store raised no fault", fault_cnt == fc0);
+      bad = 0;
+      for (int unsigned e = 0; e < 20; e++) begin
+        pk16(32'h1D340 + e*2, got16);
+        if ((e % 3) != 1)
+          want16 = {t42_pat(2*e + 1, 0), t42_pat(2*e, 0)};
+        else
+          want16 = 16'hFFFF;
+        if (got16 !== want16) begin
+          bad++;
+          if (bad < 4) $display("  T42 vma1 elem %0d got %04h want %04h", e, got16, want16);
+        end
+      end
+      check("T42 masked SEW16 vma=1 fills unselected elements with ones", bad == 0);
+
+      // (e) Full-capacity SEW8 vector: LANES * 8 * ELEMS = 1024 one-byte elements.
+      t42_fill_pat(32'h1E000, 1024, 0);
+      for (int unsigned j = 0; j < 129; j++)
+        poke64(32'h1E400 + j*8, 64'h7E7E_7E7E_7E7E_7E7E);
+      fc0 = fault_cnt;
+      issue(enc_vld8(5'd7, 5'd0), 8'd19, 64'h1E000, 64'd1024, VT8);
+      issue(enc_vst8(5'd7, 5'd0), 8'd20, 64'h1E400, 64'd1024, VT8);
+      wait_idle(40000);
+      repeat (2) @(negedge clk);
+      check("T42 full-capacity SEW8 vector roundtrip raised no fault", fault_cnt == fc0);
+      t42_check_pat("T42 full-capacity SEW8 1024-element roundtrip exact",
+                    32'h1E400, 1024, 1'b0, 8'h00);
+      peek64(32'h1E400 + 1024, got64);
+      check("T42 full-capacity SEW8 store does not write past vl",
+            got64 === 64'h7E7E_7E7E_7E7E_7E7E);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

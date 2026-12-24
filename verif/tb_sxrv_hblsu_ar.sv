@@ -355,7 +355,7 @@ module tb_sxrv_hblsu_ar;
     req.idx       = sxrv_pkg::IDX_W'(1);
     req.xid       = sxrv_pkg::XID_W'(0);
     // SEW 64, LMUL 1, vta = 1 (agnostic), vma = 1.
-    req.vtype     = 64'h0000_0000_0000_00C0;
+    req.vtype     = 64'h0000_0000_0000_00D8;
     // vle64.v v3, (a0), v0.t - vm = 0 because the mask is the point of the test.
     req.instr     = {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b0, sxrv_pkg::LUMOP_NORMAL, 5'd0,
                      5'd3, 3'b111, 5'd0, 7'b000_0111};

@@ -130,10 +130,11 @@ module sxrv_hblsu #(
     parameter int unsigned PAGE_BYTES = 4096,
     parameter int unsigned PAGE_BEATS = PAGE_BYTES / BUS_BYTES,
     // Mask geometry. The mask is one bit per element, packed, so a whole vector's mask is
-    // LANES*2*ELEMS bits at the narrowest width and they all live in lane 0's slice (see
-    // sxrv_mask_unit). MASK_WORDS is how many 64-bit granules of that slice the fetch reads.
-    parameter int unsigned MASK_BITS  = LANES * 2 * ELEMS,
-    parameter int unsigned MASK_WORDS = MASK_BITS / 64,
+    // LANES*MAX_EPG*ELEMS bits at the narrowest width (SEW 8) and they all live in lane 0's slice
+    // (see sxrv_mask_unit). MASK_WORDS is how many 64-bit granules of that slice the fetch reads.
+    parameter int unsigned MAX_EPG    = sxrv_pkg::MAX_EPG,
+    parameter int unsigned MASK_BITS  = LANES * MAX_EPG * ELEMS,
+    parameter int unsigned MASK_WORDS = (MASK_BITS + 63) / 64,
     parameter int unsigned MK_W       = $clog2(MASK_WORDS + 1),
     // Depth of the write-side beat buffer, in beats. It used to have to be BEATS - a whole lane
     // burst - because the gate that admits a new beat did not count the beat arriving in the same
@@ -262,16 +263,15 @@ module sxrv_hblsu #(
   // buffer layout - keeps counting granules, because a granule is what the bus carries and what
   // the register file stores; only the strobes and the last-element arithmetic need the element
   // count. `op_odd` marks a lane whose final granule carries one element rather than two.
-  localparam int unsigned NW = ELEM_W + 2;      // element counter: up to 2*ELEMS
+  localparam int unsigned NW = $clog2(MAX_EPG * ELEMS + 1);  // element counter: up to cap_e
 
-  logic [LANES-1:0]            op_odd;       // ... and its last granule is half filled
+  logic [LANES-1:0][3:0]       op_slots;     // valid slots in the last granule (0 = no elements)
   logic [LANES-1:0][ELEM_W:0]  op_n_q;       // granules this lane fills
   logic [LANES-1:0][CNT_W-1:0] op_beats;     // beats this lane bursts (0 .. BEATS)
   logic [LANES-1:0][SUB_W-1:0] op_last_sub;  // last valid granule of the final beat
 
-  logic                        sew32_q;      // this operation moves 32-bit elements
-  logic [31:0]                 epg;          // elements per granule: 1 or 2
-  logic [31:0]                 cap_e;        // elements per lane: ELEMS or 2*ELEMS
+  logic [1:0]                  epg_shift_q;  // log2(elements per granule): 0..3
+  logic [31:0]                 epg;          // elements per granule: 1, 2, 4 or 8
 
   // clamp(vl - first, 0, cap). The clamp is what makes vl beyond the register geometry
   // and vl short of a lane's window both safe, and what keeps LANE_BYTES an upper bound.
@@ -289,14 +289,26 @@ module sxrv_hblsu #(
     return CNT_W'((int'(n) + (EPB - 1)) >> SUB_W);
   endfunction
 
-  // Granules one lane writes for a given vl and width: one element per granule at SEW 64, and
-  // ceil(elements / 2) at SEW 32. The accept path and the fill-expectation check both call this, so
-  // the copy engine cannot disagree with the transfer about where the tail starts.
+  // Granules one lane writes for a given vl and width: ceil(elements / epg). The accept path and
+  // the fill-expectation check both call this, so the copy engine cannot disagree with the
+  // transfer about where the tail starts.
   function automatic logic [ELEM_W:0] lane_granules(input logic [63:0] vl, input logic [63:0] first,
-                                                    input bit sew32);
-    automatic int unsigned   cap = sew32 ? 2 * ELEMS : ELEMS;
+                                                    input logic [1:0] shift);
+    automatic int unsigned   cap = ELEMS << int'(shift);
+    automatic int unsigned   epl = 1 << int'(shift);
     automatic logic [NW-1:0] ne  = vl_lane_elems(vl, first, cap);
-    return sew32 ? (ELEM_W + 1)'((ne + 1'b1) >> 1) : (ELEM_W + 1)'(ne);
+    return (ELEM_W + 1)'((int'(ne) + epl - 1) >> int'(shift));
+  endfunction
+
+  // Number of valid slots in the lane's final granule: the element count modulo epg, with a
+  // non-empty count ending exactly on a granule boundary reporting a whole granule.
+  function automatic logic [3:0] lane_slots(input logic [63:0] vl, input logic [63:0] first,
+                                            input logic [1:0] shift);
+    automatic int unsigned   cap = ELEMS << int'(shift);
+    automatic int unsigned   epl = 1 << int'(shift);
+    automatic logic [NW-1:0] ne  = vl_lane_elems(vl, first, cap);
+    if (ne == '0) return 4'd0;
+    return 4'(((int'(ne) - 1) & (epl - 1)) + 1);
   endfunction
 
   // Index, inside its beat, of the last element this lane owns. Equal to EPB-1 whenever
@@ -306,8 +318,7 @@ module sxrv_hblsu #(
   endfunction
 
   always_comb begin
-    epg   = sew32_q ? 32'd2 : 32'd1;
-    cap_e = sew32_q ? 32'(2*ELEMS) : 32'(ELEMS);
+    epg = 32'd1 << int'(epg_shift_q);
     for (int unsigned l = 0; l < LANES; l++) begin
       op_beats[l]    = beats_of(op_n_q[l]);
       op_last_sub[l] = last_sub_of(op_n_q[l]);
@@ -336,13 +347,14 @@ module sxrv_hblsu #(
   // same value on reset is still a second driver, and Verilator does not report it.
   logic [MASK_BITS-1:0] packed_q;             // the mask bits, positionally
   logic             mk_done;
-  logic [LANES-1:0][2*ELEMS-1:0] mask_el;     // per-element predicate, from sxrv_mask_unit
+  logic [LANES-1:0][MAX_EPG*ELEMS-1:0] mask_el; // per-element predicate, from sxrv_mask_unit
+  logic [LANES-1:0][2*ELEMS-1:0] mask_el_legacy; // the unit's SEW 64/32-compatible view
   logic [LANES-1:0][ELEMS-1:0]   mask_gr;     // per-granule select
   // Completion engine: every granule of the destination ends up written (see the header note)
   logic             ta_q;      // tail-agnostic: the tail may be written with ones
   logic             tu_q;      // tail-undisturbed: the tail comes from the old mapping
   logic [REG_W-1:0] acc_q;
-  logic [LANES-1:0][2*ELEMS-1:0] wr_half;     // halves the destination already holds
+  logic [LANES-1:0][MAX_EPG*ELEMS-1:0] wr_half; // slots the destination already holds
   logic [LANES-1:0]           cp_phase_q;     // 0 = address the read, 1 = write the data back
   logic [sxrv_pkg::IDX_W-1:0] idx_q;
   logic [sxrv_pkg::XID_W-1:0] xid_q;
@@ -353,13 +365,23 @@ module sxrv_hblsu #(
   assign req_ready_o = !busy_q;
   assign accept      = req_valid_i && req_ready_o;
 
-  // The width field of a vector load/store is funct3: 111 for 64-bit, 110 for 32-bit. vtype's SEW
-  // is the configuration the instruction was issued under - the sequencer captures it into the
+  // The width field of a vector load/store is funct3: 111/110/101/000 for 64/32/16/8-bit. vtype's
+  // SEW is the configuration the instruction was issued under - the sequencer captures it into the
   // queue entry at accept, so this is a per-instruction comparison and not a level comparison
   // against whatever the last configuration happened to be.
+  logic [1:0]       req_shift;
   logic             width_ok;
-  assign width_ok = (req_i.instr[14:12] == ((sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32)
-                                            ? sxrv_pkg::WIDTH_32 : sxrv_pkg::WIDTH_64));
+  logic [2:0]       width_f3;
+  always_comb begin
+    case (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype))
+      8:       width_f3 = sxrv_pkg::WIDTH_8;
+      16:      width_f3 = sxrv_pkg::WIDTH_16;
+      32:      width_f3 = sxrv_pkg::WIDTH_32;
+      default: width_f3 = sxrv_pkg::WIDTH_64;
+    endcase
+    req_shift = sxrv_pkg::sxrv_vtype_epg_shift(req_i.vtype);
+  end
+  assign width_ok = (req_i.instr[14:12] == width_f3);
 
   // A masked load under vma = 0 leaves the masked-off elements holding their previous architectural
   // value. The completion engine already copies granules out of the old mapping for an undisturbed
@@ -429,14 +451,13 @@ module sxrv_hblsu #(
   logic [15:0] st_fault_elem;
 
   // Which element a fault belongs to: the first element of the burst that could not be issued.
-  // Block interleaving puts lane l's elements at l*ELEMS + [0, ELEMS) when a granule is an element,
-  // and at l*2*ELEMS + [0, 2*ELEMS) when two elements share one (SEW 32). A restart from the start
-  // of the offending burst re-does nothing the operation had not already finished, because the
-  // bursts before it are the ones that have completed.
+  // Block interleaving puts lane l's elements at l*(ELEMS<<shift) + [0, ELEMS<<shift), and each
+  // beat carries EPB granules of (1<<shift) elements. A restart from the start of the offending
+  // burst re-does nothing the operation had not already finished.
   function automatic logic [15:0] burst_elem(input logic [LANE_W-1:0] lane, input int unsigned beat,
-                                             input logic sew32);
-    automatic int unsigned base_first = sew32 ? 2*ELEMS : ELEMS;
-    automatic int unsigned per_beat  = sew32 ? 2*EPB   : EPB;
+                                             input logic [1:0] shift);
+    automatic int unsigned base_first = ELEMS << int'(shift);
+    automatic int unsigned per_beat  = EPB << int'(shift);
     return 16'(int'(lane) * base_first + beat * per_beat);
   endfunction
 
@@ -515,16 +536,19 @@ module sxrv_hblsu #(
   logic [LANES-1:0]         ld_fill_en;
 
   // The mask unit: one owner of the packed layout, shared with HOLSU and (later) the lane's
-  // arithmetic. It is a wire, not a register: sew32_q is fixed for the whole operation.
+  // arithmetic. It is a wire, not a register: epg_shift_q is fixed for the whole operation.
   sxrv_mask_unit #(
       .LANES    (LANES),
       .ELEMS    (ELEMS),
-      .ELEM_BITS(ELEM_BITS)
+      .ELEM_BITS(ELEM_BITS),
+      .MAX_EPG  (MAX_EPG)
   ) i_mask (
-      .packed_i(packed_q),
-      .sew32_i (sew32_q),
-      .elem_o  (mask_el),
-      .gran_o  (mask_gr)
+      .packed_i    (packed_q),
+      .epg_shift_i (epg_shift_q),
+      .sew32_i     (1'b0),
+      .elem_o      (mask_el_legacy),
+      .elem_all_o  (mask_el),
+      .gran_o      (mask_gr)
   );
 
   // The scan itself: the first run at or after the lane's cursor, clipped to the lane's beats.
@@ -698,7 +722,7 @@ module sxrv_hblsu #(
   // element it would have started at becomes the restart point. `!ar_lock_q` because a locked
   // payload was checked when it was offered.
   assign ld_unmapped   = ld_active_q && xl_map_on && ld_ar_any && !ar_lock_q && !xl_mapped;
-  assign ld_fault_elem = burst_elem(ld_ar_gnt, int'(run_b0[ld_ar_gnt]), sew32_q);
+  assign ld_fault_elem = burst_elem(ld_ar_gnt, int'(run_b0[ld_ar_gnt]), epg_shift_q);
   // Read credit guard: the outstanding counter is what makes OUTSTANDING a real limit rather than a
   // comment, so raising the parameter later does not need a new arbiter. A locked address is past the
   // gate already - it was offered when the credit was available.
@@ -786,38 +810,34 @@ module sxrv_hblsu #(
       // relationship is that they travel on one port.
       for (int unsigned k = 0; k < EPB; k++) begin
         automatic int unsigned gg = gi + k;
-        automatic logic        m_lo, m_hi, tail_hi, w_lo, w_hi;
         automatic logic [ELEM_BITS-1:0] gran, dat;
         automatic logic [G_BE-1:0]      be;
-        // The element predicate of this granule. At SEW 64 the granule is one element, at SEW 32 it
-        // carries two and each half is decided on its own.
-        if (!masked_q) begin
-          m_lo = 1'b1;
-          m_hi = 1'b1;
-        end else if (sew32_q) begin
-          m_lo = mask_el[l][2*gg];
-          m_hi = mask_el[l][2*gg + 1];
-        end else begin
-          m_lo = mask_gr[l][gg];
-          m_hi = m_lo;
-        end
-        // The last granule of an odd-length SEW-32 transfer carries one element; its upper half is
-        // the tail, so the *tail* policy decides it rather than the mask.
-        tail_hi = sew32_q && op_odd[l] && (gg == (int'(op_n_q[l]) - 1));
-        gran    = ld_buf[l][int'(ld_beat_ix[l])][k];
-        // A half is written when its element is selected, or when it is agnostic and gets all ones;
-        // only a masked-undisturbed half is left alone, and the accept cycle refuses that case.
-        w_lo = m_lo || vma_q;
-        w_hi = tail_hi ? ta_q : (m_hi || vma_q);
-        if (!sew32_q) begin
-          // One element per granule, so both halves move together.
-          be  = w_lo ? {G_BE{1'b1}} : '0;
-          dat = m_lo ? gran : {ELEM_BITS{1'b1}};
-        end else begin
-          be  = {(w_hi ? {(G_BE/2){1'b1}} : {(G_BE/2){1'b0}}),
-                 (w_lo ? {(G_BE/2){1'b1}} : {(G_BE/2){1'b0}})};
-          dat = {(m_hi && !tail_hi) ? gran[ELEM_BITS-1:ELEM_BITS/2] : {ELEM_BITS/2{1'b1}},
-                 m_lo ? gran[ELEM_BITS/2-1:0] : {ELEM_BITS/2{1'b1}}};
+        gran = ld_buf[l][int'(ld_beat_ix[l])][k];
+        dat  = '0;
+        be   = '0;
+        // Every byte of the granule belongs to one slot: slot s spans G_BE/epg bytes and the
+        // slot's element predicate is its own mask bit and its own tail question. The granule is
+        // ELEM_BITS/8 bytes, so a byte-level walk is exact for all four widths.
+        for (int unsigned b = 0; b < G_BE; b++) begin
+          automatic int unsigned s   = int'(b) >> (3 - int'(epg_shift_q));
+          automatic int unsigned idx = gg * int'(epg) + s;
+          automatic logic        in_op, sel, w;
+          automatic logic [7:0]  db;
+          // A slot at or past the operation's element count is tail, including the slots of the
+          // operation's final granule beyond its valid count; everything below that is masked-off
+          // or transferred. Tail uses the tail policy, masked-off uses the mask policy.
+          in_op = (gg < int'(op_n_q[l])) &&
+                  (!((gg + 1) == int'(op_n_q[l])) || (s < int'(op_slots[l])));
+          sel = masked_q ? mask_el[l][idx] : 1'b1;
+          if (!in_op) begin
+            w  = ta_q;
+            db = 8'hFF;
+          end else begin
+            w  = sel || vma_q;
+            db = sel ? gran[b*8 +: 8] : 8'hFF;
+          end
+          be[b] = w;
+          dat[b*8 +: 8] = db;
         end
         ld_fill_data[l][k*ELEM_BITS +: ELEM_BITS] = ld_gran_live[l][k] ? dat : '0;
         ld_fill_be[l][k*G_BE +: G_BE]             = ld_gran_live[l][k] ? be  : '0;
@@ -841,7 +861,7 @@ module sxrv_hblsu #(
   logic [MK_W-1:0]                    mk_words;
 
   // How many packed words this operation needs: one bit per element, ceil(LANES*ECUR/64).
-  assign mk_words = MK_W'(sew32_q ? MASK_WORDS : (MASK_WORDS / 2));
+  assign mk_words = MK_W'((int'(LANES) * int'(ELEMS) * int'(epg) + 63) / 64);
 
   always_comb begin
     mk_dr_en   = '0;
@@ -887,57 +907,52 @@ module sxrv_hblsu #(
   // Per granule of that window: is it missing (in whole or in half), and which halves of it have to
   // come from the old mapping rather than from ones. The engine writes the whole window in one
   // cycle, so these are EPB-wide rather than scalar - which is the whole point of the change.
-  logic [LANES-1:0][EPB-1:0]         cp_gr_miss;
-  logic [LANES-1:0][2*EPB-1:0]       cp_gr_old;     // one bit per *half*: needs the old value
-  logic [LANES-1:0]                  cp_read;       // some half of the window needs the old mapping
+  logic [LANES-1:0][EPB-1:0]           cp_gr_miss;
+  logic [LANES-1:0][EPB*MAX_EPG-1:0]   cp_slot_old;  // one bit per slot: needs the old value
+  logic [LANES-1:0]                    cp_read;      // some slot of the window needs the old mapping
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
       cp_vld[l] = 1'b0;
       cp_g[l]   = '0;
       // Descending, so the last assignment is the lowest missing granule.
-      for (int unsigned g = ELEMS; g > 0; g--)
-        if (wr_half[l][2*(g-1) +: 2] != 2'b11) begin
+      for (int unsigned g = ELEMS; g > 0; g--) begin
+        automatic logic miss_g;
+        miss_g = 1'b0;
+        for (int unsigned s = 0; s < MAX_EPG; s++)
+          if (s < int'(epg))
+            miss_g = miss_g || !wr_half[l][(g - 1) * MAX_EPG + s];
+        if (miss_g) begin
           cp_vld[l] = 1'b1;
           cp_g[l]   = ELEM_W'(g - 1);
         end
-      // Which policy owns the missing halves: anything at or past the operation's own granule count
-      // is the tail, including the upper half of the granule an odd SEW-32 transfer stopped in.
-      // Everything below that is a masked-off half, and those are agnostic because vma = 0 is
-      // refused at accept. Two policies, one rule: the undisturbed choice copies the old mapping and
-      // the agnostic choice writes ones, so the difference between "tail undisturbed" and "mask
-      // undisturbed" is which bit of vtype answers the question - not which engine does the work.
+      end
+      // Which policy owns a missing slot: a slot in the operation's element range is masked-off and
+      // uses the mask policy (vma); a slot past that range, including the unused slots of the last
+      // granule, is tail and uses the tail policy (tu). The undisturbed choice copies the old
+      // mapping and the agnostic choice writes ones.
       //
       // Measured against op_n_q, the per-lane granule count, and not against a lane's slice: a lane
-      // past vl has op_n = 0 and every granule of it is tail. Compared one bit wider than a granule
-      // index, because a full lane has ELEMS granules and ELEMS itself does not fit in ELEM_W bits -
-      // truncated it would read as zero and every granule of a full-length lane would look like a
-      // tail.
-      //
-      // The window the lowest missing granule lives in, and then the same two policy questions for
-      // every granule of it. A granule already written by the transfer is strobed off; one that is
-      // missing is written with ones or with the old mapping, half by half.
+      // past vl has op_n = 0 and every slot of it is tail. Compared one bit wider than a granule
+      // index, because a full lane has ELEMS granules and ELEMS itself does not fit in ELEM_W bits.
       cp_win[l] = ELEM_W'((int'(cp_g[l]) / EPB) * EPB);
       cp_read[l] = 1'b0;
+      cp_gr_miss[l] = '0;
+      cp_slot_old[l] = '0;
       for (int unsigned k = 0; k < EPB; k++) begin
         automatic int unsigned g = int'(cp_win[l]) + k;
-        automatic logic lo_below, hi_below, need_lo, need_hi, miss_lo, miss_hi;
-        // A granule at or past the operation's own count is the tail, including the upper half of the
-        // granule an odd SEW-32 transfer stopped in; everything below it that the mask cleared is a
-        // masked-off half, and those are agnostic because vma = 0 is refused at accept. Either way the
-        // undisturbed choice copies the old mapping and the agnostic choice writes ones, so the
-        // difference between the two policies is which bit of vtype answers the question.
-        lo_below = ((ELEM_W + 1)'(g) < op_n_q[l]) && (g < ELEMS);
-        hi_below = lo_below &&
-                   !(op_odd[l] && (((ELEM_W + 1)'(g) + (ELEM_W+1)'(1)) == op_n_q[l]));
-        miss_lo  = (g < ELEMS) && !wr_half[l][2*g];
-        miss_hi  = (g < ELEMS) && !wr_half[l][2*g + 1];
-        need_lo  = miss_lo && (lo_below ? !vma_q : tu_q);
-        need_hi  = miss_hi && (hi_below ? !vma_q : tu_q);
-        cp_gr_miss[l][k] = miss_lo || miss_hi;
-        cp_gr_old[l][2*k]     = need_lo;
-        cp_gr_old[l][2*k + 1] = need_hi;
-        cp_read[l] = cp_read[l] || need_lo || need_hi;
+        for (int unsigned s = 0; s < MAX_EPG; s++) begin
+          automatic logic valid_s, miss_s, below_s, need_old;
+          valid_s = (s < int'(epg)) && (g < ELEMS);
+          miss_s  = valid_s && !wr_half[l][g * MAX_EPG + s];
+          below_s = valid_s && ((ELEM_W + 1)'(g) < op_n_q[l]) &&
+                    (!(((ELEM_W + 1)'(g) + (ELEM_W + 1)'(1)) == op_n_q[l]) ||
+                     (s < int'(op_slots[l])));
+          need_old = miss_s && (below_s ? !vma_q : tu_q);
+          cp_gr_miss[l][k] = cp_gr_miss[l][k] || miss_s;
+          cp_slot_old[l][k * MAX_EPG + s] = need_old;
+          cp_read[l] = cp_read[l] || need_old;
+        end
       end
       cp_vld[l]  = cp_vld[l] && ld_touch;
     end
@@ -993,17 +1008,16 @@ module sxrv_hblsu #(
       cp_fill_data[l] = '0;
       cp_fill_be[l]   = '0;
       for (int unsigned k = 0; k < EPB; k++) begin
+        automatic int unsigned g = int'(cp_win[l]) + k;
         automatic logic [ELEM_BITS-1:0] old_g = cp_old[l][k*ELEM_BITS +: ELEM_BITS];
-        automatic logic                  o_lo  = cp_gr_old[l][2*k];
-        automatic logic                  o_hi  = cp_gr_old[l][2*k + 1];
-        cp_fill_data[l][k*ELEM_BITS +: ELEM_BITS] =
-            {(o_hi ? old_g[ELEM_BITS-1:ELEM_BITS/2] : {ELEM_BITS/2{1'b1}}),
-             (o_lo ? old_g[ELEM_BITS/2-1:0]        : {ELEM_BITS/2{1'b1}})};
-        cp_fill_be[l][k*G_BE +: G_BE] =
-            {((cp_gr_miss[l][k] && !wr_half[l][2*(int'(cp_win[l]) + k) + 1]) ?
-                  {(ELEM_BITS/16){1'b1}} : {(ELEM_BITS/16){1'b0}}),
-             ((cp_gr_miss[l][k] && !wr_half[l][2*(int'(cp_win[l]) + k)]) ?
-                  {(ELEM_BITS/16){1'b1}} : {(ELEM_BITS/16){1'b0}})};
+        for (int unsigned b = 0; b < G_BE; b++) begin
+          automatic int unsigned s = int'(b) >> (3 - int'(epg_shift_q));
+          automatic logic o = cp_slot_old[l][k * MAX_EPG + s];
+          automatic logic miss_s = (g < ELEMS) && (s < int'(epg)) &&
+                                   !wr_half[l][g * MAX_EPG + s];
+          cp_fill_data[l][k*ELEM_BITS + b*8 +: 8] = o ? old_g[b*8 +: 8] : 8'hFF;
+          cp_fill_be[l][k*G_BE + b] = miss_s;
+        end
       end
     end
   end
@@ -1171,7 +1185,7 @@ module sxrv_hblsu #(
   // store that no longer exists and fault the *next* load with a store's address. That is exactly
   // how this line was found - by a load that faulted at an address it never computed.
   assign st_unmapped   = st_active_q && (w_state == W_AW) && xl_map_on && !xl_mapped;
-  assign st_fault_elem = burst_elem(w_lane, int'(st_aw_beats[w_lane]), sew32_q);
+  assign st_fault_elem = burst_elem(w_lane, int'(st_aw_beats[w_lane]), epg_shift_q);
   // The grant is locked in w_lane for the whole burst, so the AW of the next lane
   // cannot appear until this lane's WLAST: W beats of one burst never interleave.
   assign axi_awvalid_o = (w_state == W_AW) && !st_unmapped;
@@ -1195,29 +1209,31 @@ module sxrv_hblsu #(
     wstrb_full = {AXI_DATA_W/8{1'b1}};
     wstrb_last = '0;
     for (int unsigned k = 0; k < EPB; k++)
-      // A granule inside the burst is full; the last one is full unless the operation ends on an
-      // odd element, in which case only its lower half is written.
-      wstrb_last[k*8 +: 8] = (k < int'(op_last_sub[w_lane]))
-                             ? BE_FULL
-                             : ((k > int'(op_last_sub[w_lane]))
-                                ? '0
-                                : (op_odd[w_lane] ? BE_LOW : BE_FULL));
+      // A granule inside the burst is full; the last one is full up to the byte of the operation's
+      // last valid slot, so a partial final granule writes exactly the elements it owns.
+      if (k < int'(op_last_sub[w_lane]))
+        wstrb_last[k*8 +: 8] = BE_FULL;
+      else if (k > int'(op_last_sub[w_lane]))
+        wstrb_last[k*8 +: 8] = '0;
+      else
+        for (int unsigned b = 0; b < G_BE; b++)
+          wstrb_last[k*8 + b] = (int'(b) <
+              int'(op_slots[w_lane]) * (G_BE >> int'(epg_shift_q)));
   end
 
-  // The element mask of the beat on the bus: one granule per -- k, and at SEW 32 each granule
-  // carries two elements, so each half of its eight bytes is gated on its own element.
+  // The element mask of the beat on the bus: each byte belongs to one slot of its granule, and
+  // that slot's predicate is the element's own mask bit.
   logic [AXI_DATA_W/8-1:0] wstrb_m;
 
   always_comb begin
     for (int unsigned k = 0; k < EPB; k++) begin
       automatic int unsigned g = (int'(w_beat) * EPB) + k;
-      if (!masked_q) begin
-        wstrb_m[k*8 +: 8] = 8'hFF;
-      end else if (sew32_q) begin
-        wstrb_m[k*8 +: 8] = {(mask_el[w_lane][2*g + 1] ? 4'hF : 4'h0),
-                             (mask_el[w_lane][2*g + 0] ? 4'hF : 4'h0)};
-      end else begin
-        wstrb_m[k*8 +: 8] = mask_gr[w_lane][g] ? 8'hFF : 8'h00;
+      for (int unsigned b = 0; b < G_BE; b++) begin
+        automatic int unsigned s = int'(b) >> (3 - int'(epg_shift_q));
+        if (!masked_q)
+          wstrb_m[k*8 + b] = 1'b1;
+        else
+          wstrb_m[k*8 + b] = mask_el[w_lane][g * int'(epg) + s];
       end
     end
   end
@@ -1312,7 +1328,9 @@ module sxrv_hblsu #(
       xid_q        <= '0;
       base_q       <= '0;
       reg_q        <= '0;
-      sew32_q      <= 1'b0;
+      epg_shift_q  <= 2'd0;
+      op_n_q       <= '0;
+      op_slots     <= '0;
       mk_active_q  <= 1'b0;
       masked_q     <= 1'b0;
       op_ld_q      <= 1'b0;
@@ -1392,7 +1410,7 @@ module sxrv_hblsu #(
         // carried by the *request*: deriving one of them next cycle from a register this edge is
         // still writing gives the two counters different opinions of the operation's width, and a
         // 128-element load then arrives with a granule count that does not fit its counter.
-        sew32_q <= (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32);
+        epg_shift_q <= req_shift;
         // The completion engine needs the old mapping of the destination, which the sequencer only
         // keeps alive for a tail-undisturbed destination - so pr_acc is valid exactly when tu_q is
         // set. vl = 0 never reaches it either: with no element to move the sequencer does not
@@ -1406,13 +1424,12 @@ module sxrv_hblsu #(
         vma_q   <= req_i.vtype[7];
         acc_q   <= REG_W'(req_i.pr_acc);
         for (int unsigned l = 0; l < LANES; l++) begin
+          automatic logic [1:0]    shift;
           automatic int unsigned   cap;
-          automatic logic [NW-1:0] ne;
-          cap = (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32) ? 2*ELEMS : ELEMS;
-          ne  = vl_lane_elems(req_i.vl, 64'(l) * 64'(cap), cap);
-          op_n_q[l] <= lane_granules(req_i.vl, 64'(l) * 64'(cap),
-                                     sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32);
-          op_odd[l] <= (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32) && ne[0];
+          shift = req_shift;
+          cap   = ELEMS << int'(shift);
+          op_n_q[l]   <= lane_granules(req_i.vl, 64'(l) * 64'(cap), shift);
+          op_slots[l] <= lane_slots(req_i.vl, 64'(l) * 64'(cap), shift);
         end
         // A masked operation reads v0 first, and only then starts its transfer: the mask phase
         // owns the drain port for as long as it runs.
@@ -1715,21 +1732,18 @@ module sxrv_hblsu #(
     end else if (accept && op_is_ld) begin
       wr_half <= '0;
     end else begin
-      // The byte's own position decides both questions, which is what makes one rule serve the
-      // transfer's beat-wide fill and the completion engine's single-granule one: byte b of the
-      // window belongs to granule b/G_BE, and inside that granule to half b%(G_BE)/(ELEM_BITS/16).
-      //
-      // The loop is over the *window*, not over a word. It was over a word when the port was a
-      // word, and leaving it there marks the first two granules of every beat and nothing else -
-      // which the completion engine then reads back as "still missing", writes, marks nothing again,
-      // and loops on for ever. It is the first thing a wider port can get wrong, so the bound is the
-      // port's own width rather than a constant that happens to match it.
+      // The byte's own position decides the slot: byte b of the window belongs to granule b/G_BE,
+      // and inside that granule to slot (b%G_BE)/(G_BE/epg). The loop is over the window, the
+      // port's own width, so a wider port cannot silently mark only its first granules.
       for (int unsigned l = 0; l < LANES; l++)
         if (fill_en_o[l] && fill_ready_i[l])
           for (int unsigned b = 0; b < FILL_BE_W; b++)
-            if (fill_be_o[l][b])
-              wr_half[l][2*(int'(fill_elem_o[l]) + int'(b / G_BE)) +
-                           int'((b % G_BE) / (ELEM_BITS/16))] <= 1'b1;
+            if (fill_be_o[l][b]) begin
+              automatic int unsigned granule = int'(fill_elem_o[l]) + int'(b / G_BE);
+              automatic int unsigned slot =
+                  int'(b % G_BE) >> (3 - int'(epg_shift_q));
+              wr_half[l][granule * MAX_EPG + slot] <= 1'b1;
+            end
     end
   end
 
@@ -1862,10 +1876,12 @@ module sxrv_hblsu #(
   // ---------------------------------------------------------------------------
   logic [63:0] xl_last;
   always_comb begin
-    // `vl` elements of G_BE bytes each, less the last byte. Cast to 64 bits first: the product is
-    // wider than 32 bits at the largest geometry, and a 32-bit product would wrap a long vector's
-    // range onto its own base.
-    xl_last = req_i.rs1 + (req_i.vl * 64'(G_BE)) - 64'(1);
+    automatic int unsigned shift = int'(req_shift);
+    automatic int unsigned bpe   = G_BE >> shift;
+    // `vl` elements of G_BE/epg bytes each, less the last byte. Cast to 64 bits first: the product
+    // is wider than 32 bits at the largest geometry, and a 32-bit product would wrap a long
+    // vector's range onto its own base.
+    xl_last = req_i.rs1 + (req_i.vl * 64'(bpe)) - 64'(1);
     if (req_i.vl == 64'd0) xl_last = req_i.rs1;
   end
 
@@ -1911,11 +1927,14 @@ module sxrv_hblsu #(
   // Bytes a request may touch and fills a load owes, both from its own vl rather than from
   // the register geometry: a short operation is allowed to sit where a full-width one would
   // run off the top of the address space, and it owes no fills past vl.
-  function automatic logic [63:0] op_bytes(input logic [63:0] vl);
-    // The lane window is a number of bytes and it does not change with the width: 32 elements of
-    // 8 bytes and 64 elements of 4 bytes are the same 256 bytes per lane.
-    return (vl > 64'(LANES * cap_e)) ? 64'(LANES * LANE_BYTES) :
-                                       (vl * 64'(32'(ELEM_BITS / 8) / epg));
+  function automatic logic [63:0] op_bytes(input logic [63:0] vl, input logic [1:0] shift);
+    // The lane window is a number of bytes and it does not change with the width: 32 granules of
+    // 8 bytes are 256 bytes per lane at every SEW, and an element is G_BE/elements-per-granule
+    // bytes. The shift comes from the request's vtype, not from the previous operation's state.
+    automatic int unsigned epl = 1 << int'(shift);
+    automatic int unsigned cap = ELEMS << int'(shift);
+    return (vl > 64'(LANES * cap)) ? 64'(LANES * LANE_BYTES) :
+                                     (vl * 64'(G_BE / epl));
   endfunction
 
   // The lane arbiter builds a one-hot grant by shifting a single bit, and the beat
@@ -1939,10 +1958,10 @@ module sxrv_hblsu #(
       $fatal(1, "sxrv_hblsu: a beat of %0d granules does not divide into words", EPB);
   end
 
-  // Duplicate-fill detector, per *half* granule: a tail copy legitimately writes the upper half of
-  // the half granule an odd-length SEW-32 transfer ended on, so "one write per granule" is the wrong
-  // invariant. "No byte written twice" is the right one.
-  logic [LANES-1:0][ELEMS-1:0][1:0] fill_seen;
+  // Duplicate-fill detector, per slot of a granule: a tail copy legitimately writes the slots of a
+  // granule a partial transfer ended in, so "one write per granule" is the wrong invariant. "No
+  // slot written twice" is the right one.
+  logic [LANES-1:0][ELEMS-1:0][MAX_EPG-1:0] fill_seen;
   logic                        req_owed;         // accepted, not yet completed
   int unsigned                 fills_this_op;
   int unsigned                 fills_now;        // fills granted in this cycle
@@ -1991,30 +2010,41 @@ module sxrv_hblsu #(
         // granule on purpose, because its destination physical register is being recycled.
         if (!done_o.fault && !killed_q && op_ld_q && ld_touch) begin
           for (int unsigned l = 0; l < LANES; l++)
-            for (int unsigned g = 0; g < ELEMS; g++)
-              if (wr_half[l][2*g +: 2] != 2'b11)
-                $fatal(1, "sxrv_hblsu: load completed with lane %0d granule %0d half-written (%b)",
-                       l, g, wr_half[l][2*g +: 2]);
+            for (int unsigned g = 0; g < ELEMS; g++) begin
+              automatic logic complete_g = 1'b1;
+              for (int unsigned s = 0; s < MAX_EPG; s++)
+                if (s < int'(epg))
+                  complete_g = complete_g && wr_half[l][g * MAX_EPG + s];
+              if (!complete_g)
+                $fatal(1, "sxrv_hblsu: load completed with lane %0d granule %0d missing a slot",
+                       l, g);
+            end
         end
         fills_this_op <= 0;
       end
       if (accept) req_owed <= 1'b1;
       else if (done_valid_o) req_owed <= 1'b0;
       if (fills_now != 0) fills_this_op <= fills_this_op + fills_now;
-      // A fill carries a word, so the detector walks its granules as well as its halves: two
-      // granules of two halves each, marked by their own byte strobes. The completion engine uses
-      // one granule of the word at a time, so "one write per half granule" is still the invariant and
-      // it still holds across both engines.
+      // A fill carries a beat-wide window, so the detector walks its granules and each granule's
+      // slots, marking one representative byte per slot (the slot's first byte) from its strobes.
+      // The completion engine uses the same port, so "no slot written twice" holds across both.
       for (int unsigned l = 0; l < LANES; l++) begin
         if (fill_fire[l]) begin
-          for (int unsigned g = 0; g < GPW; g++)
-            for (int unsigned h = 0; h < 2; h++)
-              if (fill_be_o[l][g*G_BE + h*(G_BE/2)]) begin
-                if (fill_seen[l][fill_elem_o[l] + ELEM_W'(g)][h])
-                  $fatal(1, "sxrv_hblsu: fill of lane %0d element %0d half %0d repeated", l,
-                         fill_elem_o[l] + ELEM_W'(g), h);
-                fill_seen[l][fill_elem_o[l] + ELEM_W'(g)][h] <= 1'b1;
+          for (int unsigned k = 0; k < EPB; k++) begin
+            automatic int unsigned granule = int'(fill_elem_o[l]) + k;
+            for (int unsigned s = 0; s < MAX_EPG; s++) begin
+              if (s < int'(epg)) begin
+                automatic int unsigned b =
+                    k * G_BE + (s << (3 - int'(epg_shift_q)));
+                if (fill_be_o[l][b]) begin
+                  if (fill_seen[l][granule][s])
+                    $fatal(1, "sxrv_hblsu: fill of lane %0d granule %0d slot %0d repeated",
+                           l, granule, s);
+                  fill_seen[l][granule][s] <= 1'b1;
+                end
               end
+            end
+          end
         end
       end
     end
@@ -2166,15 +2196,12 @@ module sxrv_hblsu #(
       end
       if (accept) begin
         // The footprint is the vl-bounded one, so a vl = 0 operation has none at all.
-        if (64'(req_i.rs1) + op_bytes(req_i.vl) > 64'h1_0000_0000)
+        if (64'(req_i.rs1) + op_bytes(req_i.vl, req_shift) > 64'h1_0000_0000)
           $fatal(1, "sxrv_hblsu: request does not fit the 32-bit AXI address space");
         if ((op_is_ld || op_is_st) &&
-            (req_i.vl > 64'((sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32) ?
-                            (2 * LANES * ELEMS) : (LANES * ELEMS))))
+            (req_i.vl > 64'(LANES) * (64'(ELEMS) << int'(req_shift))))
           $display("sxrv_hblsu: note: vl=%0d is past the %0d-element register; clamping",
-                   req_i.vl,
-                   (sxrv_pkg::sxrv_vtype_sew_impl(req_i.vtype) == 32) ?
-                   (2 * LANES * ELEMS) : (LANES * ELEMS));
+                   req_i.vl, LANES * (ELEMS << int'(req_shift)));
         if (op_is_ld && (32'(req_i.pr_dst) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: load destination %0d is outside the %0d-register VRF",
                    req_i.pr_dst, VRF_REGS);
