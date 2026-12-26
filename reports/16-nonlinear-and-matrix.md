@@ -2780,11 +2780,68 @@ with the cvfpu configuration `FpFmtMask=5'b11101` plus per-format lane masking
 (FP64 lane 0, FP32 lanes 0-1, FP16/BF16 all four lanes) so inactive upper lanes
 no longer leak status flags.  The resolver implements SEW=16 and follows the
 Zvfbfa alternate-format contract: `vtype[8]` (altfmt) selects BF16 at SEW=16
-and is reserved (`vill`) for SEW>=32; SEW=8 remains unimplemented.  Element
+and is reserved (`vill`) only at SEW=64 — see the FP8 note below.  Element
 looping, operand staging and tail merge treat a granule as four 16-bit slots.
-End-to-end arithmetic is exercised with packed-granule SEW64 `vld`/`vst` data
-movement and OPFVV under SEW16/altfmt (`tb_sxrv_core` T41): native `vle16`/
-`vse16` memory encodings are still not decoded by the HBLSU in this pass.
+The memory path is native end to end: the HBLSU and the mask unit are
+generalized to one/two/four/eight slots per granule, so `vle16`/`vse16` and
+`vle8`/`vse8` decode and execute with exact width agreement (the funct3 width
+must match the vtype SEW, mismatching pairs fault precisely at accept), and
+`tb_sxrv_core` T41 moves FP16/BF16 operands with `vle16`/`vse16` under the
+same SEW-16 vtype the arithmetic runs at.  T42 covers the memory path itself:
+cross-lane roundtrips, odd-vl partial final granules byte-exact at both narrow
+widths, full-capacity 1024-element SEW8 vectors, masked `vma = 0/1` behaviour
+per slot, and the strict width-mismatch fault matrix including `vle64` under
+SEW 8.
+
+**FP8 conversion group (`vf8cvtw`/`vf8cvtn`, SX-RV extension).** FP8 vectors
+live in SEW-8 containers — there is no new data type, only a conversion
+instruction group on the OP-V/OPFVV free funct6 slots that makes SEW-8 data
+"look like INT8 while doing FP8 scaling/quantization/unpacking".  Six
+encodings: `vf8cvtw.f16/bf16/f32` (funct6 `6'h30/31/32`) widen FP8 exactly into
+the target format, and `vf8cvtn.f32/f16/bf16` (`6'h34/35/36`) quantize down
+with the PTX `cvt.rn.satfinite` contract fused with scaling: each element is
+expanded exactly to binary32, multiplied by `inv_scale` (binary32 bit pattern
+carried in the scalar register `rs1`, the same delivery `tbl_load` uses) in
+round-to-nearest-even binary32, then rounded RNE to FP8 with saturation —
+out-of-range magnitudes and ±Inf become ±max-finite, NaN becomes the canonical
+FP8 NaN (NV), inexactness raises NX, and FP8 subnormals are produced with
+gradual underflow.  `vtype[8]` (altfmt) selects the FP8 variant (0 = E4M3,
+1 = E5M2); because the wide side of a conversion sits at SEW 16/32, the
+resolver now accepts altfmt at SEW 8/16/32 and reserves it only at SEW 64.
+For conversion instructions the vtype SEW always describes the *wide* side
+(output for widening, input for narrowing), `vl` counts output elements, and
+`vm = 0` / nonzero `vs1` / wrong SEW pairing fault precisely at accept; a
+widening `vl` beyond the destination capacity at the output width faults the
+same way.  The bit-level conversion helpers in `sxrv_pkg` were validated
+against an exact rational reference model before integration: widening
+exhaustively over all 256 FP8 patterns × 2 variants × 3 target widths, and
+narrowing over 10^6 random binary32 inputs plus subnormal-boundary sweeps,
+zero mismatches in both directions.
+
+**Layout and engine.** The conversion is a flat byte-stream transformation of
+the vector register: output element `i` occupies flat byte position
+`i × W_out`, which is exactly what a memory round-trip at the two widths would
+produce, and it is granule-position-preserving at byte granularity.  Because
+granule `g` of the VRF lives in lane `g/ELEMS`, a width-changing conversion
+inherently crosses lanes, so the engine (`sxrv_cvt`) is a VFU-level unit — a
+byte-stream width converter with a 64-byte input ring FIFO that reads source
+granules in flat order through the per-lane dedicated SFU read ports and
+writes output granules through the per-lane SFU write ports, muxed onto the
+same port wires the lane SFU engines use (which stay idle for conversions).
+Dispatch, legality, `vl`/altfmt/scalar capture, completion and flag folding
+reuse the SFU controller's infrastructure (`OP_VSFU` decode, FU_SFU routing),
+so cross-instruction dependencies are tracked by the existing per-lane
+groupscore frontier with no new hazard machinery.  The narrowing multiply runs
+on one packed 2×FP32 `sxrv_fp_macro` instance inside the VFU, validated in
+both the behavioural and the cvfpu configurations.  Tail policy mirrors the
+SFU lane engines at granule granularity: `vta = 1` zero-fills inactive slots
+of the final active granule, `vta = 0` merges inactive slots from the old
+mapping (`pr_acc`) and copies the remaining tail granules.  End-to-end
+coverage is `verif/tb_sxrv_fp8cvt.sv` (103 checks): exhaustive widening over
+all 256 byte patterns for every target format and both variants, narrowing
+across inv_scale 1.0/0.5 with RNE ties, saturation, Inf/NaN, subnormals and
+flags, cap/SEW/vm/vs1 faults, narrow↔widen dependency chains (no fences —
+groupscore tracking is exercised), and flat byte-layout verification.
 
 **Instruction subset and precise faults.** The supported sub-operations are
 `exp=0`, `exp2=1`, `log2=2`, `rcp=3`, `rsqrt=4`, `sin=5`, `cos=6`, `tanh=7`,
@@ -2976,9 +3033,10 @@ milestone (not claimed here).
 | `tb_sxrv_sfu_micro` (`make sim-sfu`) | same 2 536 vectors + full 64-elem RCP (257 cycles), vta=0/1 tails, elems=0, packed distinct-half/special cases | **17 checks, 0 errors** |
 | `tb_sxrv_sfu_reduce` (`make sim-sfu`) | ordered vs unordered sum, max/min, NaN/Inf/FTZ flags, 8 integer ops at EW=32 plus EW=64 sum/min | **23 checks, 0 errors** |
 | `tb_sxrv_sfu_fpu` (`make sim-sfu-micro-fpu`) | real cvfpu two-stage multi-cycle, credit/backpressure, flush with outstanding FMA, packed FP32 true-FMA, FP64 OF\|NX, RUP | **18 checks, 0 errors** |
-| `tb_sxrv_core` T33–T41, Path B | new sin/cos/cosh end-to-end, external-descriptor table load/select/faults (T40), SEW16 FP16/BF16 arithmetic + BF16 overflow fflags (T41), old SFU suite, vl=0, VFU/SFU overlap, kill | **234 checks, 0 errors** |
+| `tb_sxrv_core` T33–T42, Path B | new sin/cos/cosh end-to-end, external-descriptor table load/select/faults (T40), SEW16 FP16/BF16 arithmetic with native `vle16`/`vse16` + BF16 overflow fflags (T41), SEW16/SEW8 memory path, width-fault matrix, masked vma policies (T42), old SFU suite, vl=0, VFU/SFU overlap, kill | **255 checks, 0 errors** |
 | `tb_sxrv_core` T33–T41, Path A behaviour (`sim-sfu-core-micro`) | same suite plus zero VFU/SFU overlap and Path-A table-op faults | **228 checks, 0 errors** |
 | `tb_sxrv_core` Path A real cvfpu (`sim-sfu-core-micro-fpu`) | T4c/T4d fflags/frm + T38 VFU→SFU→VFU handoff under RUP + T33–T41 | **228 checks, 0 errors** (real cvfpu) |
+| `tb_sxrv_fp8cvt` (`make sim-fp8cvt`) | exhaustive FP8 widening (256 patterns × 3 formats × 2 variants), narrowing with inv_scale 1.0/0.5 incl. RNE ties/saturation/Inf/NaN/subnormals/flags, cap+SEW+vm+vs1 faults, narrow↔widen dependency chains, byte-layout | **103 checks, 0 errors** (behavioural and real cvfpu builds) |
 | `sim-fpu` (`tb_sxrv_fp_fma` / `tb_sxrv_lane` / `tb_sxrv_core`) | 62 + 148 + 234 checks; real cvfpu Path-B core, L15/L16/L23 odd-vl masking, L24 packed FP16/BF16 lane checks, T40/T41 | **all 0 errors** |
 | `make gen-test` / `gen-check` / `make sfu-gen-check` | 16 generator unit tests + header/report drift + deterministic 3 456-entry ROM / 2 536-vector regeneration | **pass** |
 | `make ppa-sfu` | V0–V4 small-point sky130 measurements + conflict model + ROM option extrapolation | **prints comparison tables** |
@@ -2991,9 +3049,11 @@ backend changes.
 **What is not claimed yet.** Table load fetches and validates the external
 memory descriptor and binds its slot, but the coefficient-data transfer it
 describes is not implemented (slots bind to the built-in tables), arithmetic
-does not yet consume the selected slot, and native SEW16 `vle16`/`vse16` memory
-encodings remain undecoded (packed SEW64 loads/stores are the data-movement
-path for FP16/BF16); masked FP and SEW 64 SFU forms remain illegal; Path A is
+does not yet consume the selected slot; masked FP and SEW 64 SFU forms remain
+illegal; the FP8 conversion group is a first-pass streaming engine
+(granule-granular tail policy, no register-pair EMUL widening, conversion
+`vl` counts output elements) rather than the full RVV widening/narrowing
+model; Path A is
 intentionally serialised at the backend; reduction is verified standalone but has
 not yet been assigned OP-V decode entries or wired to a VRF streaming path; the full
 GEMM+Softmax kernel therefore remains a follow-on integration item, while the

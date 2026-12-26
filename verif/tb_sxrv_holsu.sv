@@ -772,6 +772,10 @@ module tb_holsu_env #(
 
   task automatic clear_req();
     disp_req = '0;
+    // The indexed unit is element-width 64 only, and the vtype is its configuration:
+    // SEW 8 is vsew = 000 since the contract change, so an unset vtype would read as
+    // SEW 8 and be refused by the unit.  SEW 64, LMUL 1 (vsew = 011) is explicit here.
+    disp_req.vtype = 64'h0000_0000_0000_0018;
     disp_req.rs1 = drive_base;
     disp_req.vl  = drive_vl;
   endtask

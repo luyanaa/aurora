@@ -621,8 +621,9 @@ module tb_sxrv_periph;
       vt8  = sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0000);   // e8,  m1
       check("P1 SEW 64 resolves without vill",  !sxrv_pkg::sxrv_vtype_vill(vt64));
       check("P2 SEW 32 resolves without vill",  !sxrv_pkg::sxrv_vtype_vill(vt32));
-      check("P3 SEW 8 still sets vill: the lanes hold 64-bit granules, not bytes",
-            sxrv_pkg::sxrv_vtype_vill(vt8));
+      check("P3 SEW 8 resolves without vill: the lanes split a granule into bytes",
+            !sxrv_pkg::sxrv_vtype_vill(vt8) &&
+            (sxrv_pkg::sxrv_vtype_epg(vt8) == 8));
       check("P4 SEW 64 is one element per granule", sxrv_pkg::sxrv_vtype_epg(vt64) == 1);
       check("P5 SEW 32 is two elements per granule", sxrv_pkg::sxrv_vtype_epg(vt32) == 2);
       // VLMAX = VLEN/SEW with the same VLEN: the element count doubles, the storage does not.
@@ -633,7 +634,8 @@ module tb_sxrv_periph;
       check("P8 an AVL below VLMAX is honoured unchanged",
             sxrv_pkg::sxrv_vset_vl(vt32, 64'd37, 16384) == 64'd37);
       check("P9 vill forces vl = 0 whatever the AVL is",
-            sxrv_pkg::sxrv_vset_vl(vt8, 64'd1000, 16384) == 64'd0);
+            sxrv_pkg::sxrv_vset_vl(sxrv_pkg::sxrv_vtype_resolve(64'h0000_0000_0000_0118),
+                                   64'd1000, 16384) == 64'd0);
       // SEW 16 is now the FP16/BF16 arithmetic width (Zvfbfa altfmt selects BF16):
       // resolver accepts e16 and e16alt, VLMAX follows 16-bit elements, and altfmt
       // is reserved at every wider width.
@@ -654,9 +656,13 @@ module tb_sxrv_periph;
               !sxrv_pkg::sxrv_vtype_vill(vt16alt) &&
               sxrv_pkg::sxrv_vtype_altfmt(vt16alt) &&
               (sxrv_pkg::sxrv_vtype_sew_impl(vt16alt) == 16));
-        check("P14 altfmt with SEW 32 or 64 is reserved (vill)",
-              sxrv_pkg::sxrv_vtype_vill(vt32alt) &&
-              sxrv_pkg::sxrv_vtype_vill(vt64alt));
+        // altfmt is legal at SEW 32 as well: the FP8 conversion group reads it
+        // there as the E5M2/E4M3 variant select (an SX-RV extension), because a
+        // conversion's wide side is SEW 16/32 and the variant select cannot live
+        // only at SEW 8. SEW 64 remains the reserved case.
+        check("P14 altfmt is reserved at SEW 64 (vill) and legal at SEW 32",
+              sxrv_pkg::sxrv_vtype_vill(vt64alt) &&
+              !sxrv_pkg::sxrv_vtype_vill(vt32alt));
       end
     end
 

@@ -30,3 +30,4 @@ trace_hart_0.dasm
 # (shallow, with the .git directory removed), so it is a build input rather than a source
 # of this repository: it must never be committed.
 deps/ramu_ext/
+.slim/deepwork/

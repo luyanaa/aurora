@@ -3948,10 +3948,9 @@ module tb_sxrv_core #(
     end
 
     // ---------------- T41 SEW16 FP16 / BF16 vector arithmetic end-to-end in the core
-    // The memory path still decodes only 64/32-bit transfers, so the test moves the
-    // packed 64-bit granules with vle64/vse64 (SEW 64) and executes the arithmetic
-    // under SEW 16 / zimm altfmt=1.  The vtype changes between instructions; the
-    // VRF holds the same bits and the lane repacks them as four 16-bit elements.
+    // The memory path serves 16-bit transfers natively, so the operands move with
+    // vle16/vse16 at vl = 16 under the same SEW 16 vtype the arithmetic runs at -
+    // one width end to end, no repacking across vtype changes.
     begin
       localparam logic [63:0] VT64    = 64'h0000_0000_0000_0018; // SEW64 m1
       localparam logic [63:0] VT16    = 64'h0000_0000_0000_0008; // SEW16 m1, FP16
@@ -3968,10 +3967,10 @@ module tb_sxrv_core #(
         poke64(32'h3D000 + j*8, 64'hC100_BFC0_3F00_4010); // BF16 B
         poke64(32'h3E000 + j*8, 64'h0);
       end
-      issue(enc_vld(5'd1, 5'd0), 8'd184, 64'h39000, 64'd4, VT64);
-      issue(enc_vld(5'd2, 5'd0), 8'd199, 64'h3A000, 64'd4, VT64);
-      issue(enc_vld(5'd4, 5'd0), 8'd235, 64'h3C000, 64'd4, VT64);
-      issue(enc_vld(5'd5, 5'd0), 8'd236, 64'h3D000, 64'd4, VT64);
+      issue(enc_vld16(5'd1, 5'd0), 8'd184, 64'h39000, 64'd16, VT16);
+      issue(enc_vld16(5'd2, 5'd0), 8'd199, 64'h3A000, 64'd16, VT16);
+      issue(enc_vld16(5'd4, 5'd0), 8'd235, 64'h3C000, 64'd16, VT16ALT);
+      issue(enc_vld16(5'd5, 5'd0), 8'd236, 64'h3D000, 64'd16, VT16ALT);
       wait_idle(20000);
       issue(enc_opv_fp(sxrv_pkg::F6_VFADD, 5'd3, 5'd1, 5'd2),
             8'd237, 64'd0, 64'd16, VT16);
@@ -3979,8 +3978,8 @@ module tb_sxrv_core #(
             8'd238, 64'd0, 64'd16, VT16ALT);
       wait_idle(40000);
       repeat (4) @(negedge clk);
-      issue(enc_vst(5'd3, 5'd0), 8'd239, 64'h3B000, 64'd4, VT64);
-      issue(enc_vst(5'd6, 5'd0), 8'd184, 64'h3E000, 64'd4, VT64);
+      issue(enc_vst16(5'd3, 5'd0), 8'd239, 64'h3B000, 64'd16, VT16);
+      issue(enc_vst16(5'd6, 5'd0), 8'd184, 64'h3E000, 64'd16, VT16ALT);
       wait_idle(40000);
       repeat (4) @(negedge clk);
       check("T41 SEW16 FP16/BF16 sequence raised no fault", fault_cnt == fc0);
@@ -4005,8 +4004,8 @@ module tb_sxrv_core #(
       @(negedge clk);
       fflags_clear = 1'b0;
       repeat (2) @(negedge clk);
-      issue(enc_vld(5'd7, 5'd0), 8'd235, 64'h28000, 64'd4, VT64);
-      issue(enc_vld(5'd8, 5'd0), 8'd236, 64'h29000, 64'd4, VT64);
+      issue(enc_vld16(5'd7, 5'd0), 8'd235, 64'h28000, 64'd16, VT16ALT);
+      issue(enc_vld16(5'd8, 5'd0), 8'd236, 64'h29000, 64'd16, VT16ALT);
       wait_idle(20000);
       issue(enc_opv_fp(sxrv_pkg::F6_VFMUL, 5'd9, 5'd7, 5'd8),
             8'd237, 64'd0, 64'd16, VT16ALT);
@@ -4014,7 +4013,7 @@ module tb_sxrv_core #(
       repeat (4) @(negedge clk);
       check("T41 BF16 packed overflow raises OF|NX in fflags",
             (fflags & 5'b00101) == 5'b00101);
-      issue(enc_vst(5'd9, 5'd0), 8'd238, 64'h2A000, 64'd4, VT64);
+      issue(enc_vst16(5'd9, 5'd0), 8'd238, 64'h2A000, 64'd16, VT16ALT);
       wait_idle(40000);
       repeat (4) @(negedge clk);
       ok = 1'b1;
