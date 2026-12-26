@@ -540,6 +540,29 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VMUL      = 6'h25;        // OPMVV: vd = vs2 * vs1 (low)
   localparam logic [5:0] F6_VSRL      = 6'h28;        // OPIVV
   localparam logic [5:0] F6_VSRA      = 6'h29;        // OPIVV
+  // The compare group. These six produce a *mask* - one bit per element - rather than a
+  // vector of elements, so their destination's layout is the packed mask layout and not the
+  // element layout: the predicate of element i is bit i of the destination, whatever the
+  // element width is.
+  //
+  // The group has three forms, and the second operand of two of them is not a vector: every
+  // member has a .vx form (against the low SEW bits of x[rs1]) and four of them have a .vi
+  // form (vmseq, vmsne, vmsleu, vmsle). The immediate forms of vmslt and vmsltu are not
+  // encodings - the assembler builds them out of vmsle and vmsleu with the immediate reduced
+  // by one - so the two OPIVI codes that would carry them are left undecoded, which makes
+  // them an illegal instruction rather than a wrong answer.
+  //
+  // The four order comparisons are not in the order their names suggest: the specification
+  // numbers the group 011000 vmseq, 011001 vmsne, 011010 vmsltu, 011011 vmslt, 011100
+  // vmsleu, 011101 vmsle - the unsigned form of each pair comes first. The group is still a
+  // contiguous range of codes, but "from F6_VMSEQ to F6_VMSLEU" is not the whole of it, so
+  // sxrv_is_mask_dest names the six members rather than testing a range.
+  localparam logic [5:0] F6_VMSEQ     = 6'h18;        // OPIVV/OPIVX/OPIVI: vd[i] = (vs2[i] == vs1[i])
+  localparam logic [5:0] F6_VMSNE     = 6'h19;        // OPIVV/OPIVX/OPIVI: vd[i] = (vs2[i] != vs1[i])
+  localparam logic [5:0] F6_VMSLTU    = 6'h1A;        // OPIVV/OPIVX: vd[i] = (vs2[i] <  vs1[i]), unsigned
+  localparam logic [5:0] F6_VMSLT     = 6'h1B;        // OPIVV/OPIVX: vd[i] = (vs2[i] <  vs1[i]), signed
+  localparam logic [5:0] F6_VMSLEU    = 6'h1C;        // OPIVV/OPIVX/OPIVI: vd[i] = (vs2[i] <= vs1[i]), unsigned
+  localparam logic [5:0] F6_VMSLE     = 6'h1D;        // OPIVV/OPIVX/OPIVI: vd[i] = (vs2[i] <= vs1[i]), signed
   localparam logic [5:0] F6_VFADD     = 6'h00;        // OPFVV: vd = vs2 + vs1, binary64
   localparam logic [5:0] F6_VFSUB     = 6'h02;        // OPFVV
   localparam logic [5:0] F6_VFMACC    = 6'h2C;        // OPFVV: vd = vs2 * vs1 + vd, fused
@@ -1475,6 +1498,36 @@ package sxrv_pkg;
     return vtype[63];
   endfunction
 
+  // Does this instruction write a mask rather than a vector of elements?
+  //
+  // The compare group does, and the difference is not a detail of the encoding: a mask's
+  // destination holds one bit per element, packed, and the bit of element i is bit i of the
+  // register - the layout does not depend on the element width, and it is not the layout the
+  // register has when it holds elements. So the group is identified here, once, and the two
+  // places that care (the lane's decode and the dependency question below) ask this question
+  // rather than each spelling out a range of funct6 codes.
+  //
+  // The group is named member by member rather than as a range: the specification numbers it
+  // vmseq, vmsne, vmsltu, vmslt, vmsleu, vmsle, so the two members of each pair are the
+  // other way round from their names and "from F6_VMSEQ to F6_VMSLEU" would leave vmsle out.
+  //
+  // The format does not matter: the destination of a comparison is a mask in the .vv, the
+  // .vx and the .vi forms alike, and the mask's layout is the same in all three.
+  function automatic logic sxrv_is_mask_dest(input logic [31:0] instr);
+    logic [5:0] f6;
+    logic [2:0] f3;
+    begin
+      if (instr[6:0] != OPC_OP_V) return 1'b0;
+      f3 = instr[14:12];
+      if ((f3 != F3_OPIVV) && (f3 != F3_OPIVX) && (f3 != F3_OPIVI)) return 1'b0;
+      f6 = instr[31:26];
+      case (f6)
+        F6_VMSEQ, F6_VMSNE, F6_VMSLT, F6_VMSLTU, F6_VMSLE, F6_VMSLEU: return 1'b1;
+        default: return 1'b0;
+      endcase
+    end
+  endfunction
+
   function automatic logic sxrv_reads_vd(input logic [31:0] instr,
                                          input logic vta,
                                          input decoded_t dec = '0,
@@ -1483,6 +1536,12 @@ package sxrv_pkg;
     begin
       d = dec;
       if (!d.valid) d = sxrv_decode(instr);
+      // 0. a mask destination: the compare group's result is one bit per element, and the
+      // specification makes the mask's tail tail-agnostic whatever `vta` says - so the tail
+      // is *computed* rather than merged, and nothing of the old destination survives in the
+      // result. Reading it would be a false dependency: it would wait for a producer whose
+      // value the instruction cannot use.
+      if (sxrv_is_mask_dest(instr)) return 1'b0;
       // 1. read-modify-write: vfmacc, identified by its (funct3, funct6) pair so that
       // the answer does not depend on the mask or on whether the datapath exists.
       if ((instr[6:0] == OPC_OP_V) &&

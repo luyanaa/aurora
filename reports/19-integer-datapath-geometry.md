@@ -66,8 +66,9 @@ different answers:
 - *What does the architecture say?* The vtype field encodes SEW 8, 16, 32 or 64, and the
   architectural answer is always one of them. `sxrv_vtype_sew()` answers that, and it is
   total: it answers for every field value, including the ones the machine refuses.
-- *What does this machine implement?* This machine implements SEW 32 and SEW 64; a narrow
-  vtype is `vill` and never reaches a datapath. `sxrv_vtype_sew_impl()` answers that.
+- *What does this machine implement?* This machine implements SEW 32, SEW 64, SEW 16 (since
+  the FP16/BF16 work) and SEW 8 (since the FP8 conversion pass); SEW 8 was `vill` when
+  this defect was found, and `sxrv_vtype_sew_impl()` answers that.
 
 The two differ exactly where it hurts: a vtype field of zero is SEW 8 by the
 architectural definition and SEW 64 by this machine's. A unit that asks the
@@ -411,13 +412,20 @@ previous owner left there.
   missing one: it is a place where a leaf looks as if it exists. `sxrv_int_pkg.sv`,
   `sxrv_int_alu.sv`, `sxrv_int_adder.sv`, `sxrv_int_shift.sv` and
   `sxrv_elem_policy.sv` do exist.
-- **SEW 8 and SEW 16 are still `vill`.** The geometry knows the widths - the shift, the
-  count, the element width and the flags all have the right shape for them - but the
-  resolver accepts SEW 32 and 64 only, and three units outside the datapath have to
-  agree before a narrow width can be enabled: the mask unit (its predicate granularity),
-  the LSU (the width decode of the load and store forms) and the groupscore (its
-  granularity). Enabling SEW 8 is a change in the resolver plus those three, and this
-  round has only done the fourth.
+- **SEW 8 is still `vill`; SEW 16 was legalised after this round, and the geometry
+  carries it.** The geometry knows the widths - the shift, the count, the element width and
+  the flags all have the right shape for them - and when the resolver was widened to
+  accept SEW 16 (for the FP16 and BF16 formats) the datapath was already partitioned at
+  that width, so an operation issued at SEW 16 runs at SEW 16. What the widening did *not*
+  do is finish the units outside the datapath: the mask unit reads the element width with
+  a single bit, so it knows SEW 64 and SEW 32 and not SEW 16; the LSU decodes only 32- and
+  64-bit transfers; and the mask destination group refuses SEW 16 outright, because the
+  mask buffer holds eight bytes per lane and a lane holds sixteen mask bytes at that
+  width. Enabling SEW 8 is still a change in the resolver plus those three.
+  **Post-merge (FP8 conversion pass):** the resolver now accepts SEW 8 as well, and the
+  HBLSU and the mask unit are generalised to 8/16/32/64-bit transfers with exact width
+  agreement; the mask-destination group is still refused below SEW 32. The SEW-8 `vill`
+  and LSU-decode statements above are therefore historical, not current.
 - **The adder and the shifter are not in the lane.** The lane still computes its integer
   results with `sxrv_int_alu`. The adder arrives with the compare and carry group
   (vadc/vsbc and the mask forms), because those are the operations that need its flags;
@@ -471,3 +479,27 @@ now out of date:
 
 The current milestone table, the measurements and the current boundaries are in
 [`20-integer-add-sub.md`](20-integer-add-sub.md).
+
+## 19.13 An update, after milestone I2
+
+Three more things in the table above moved, and the boundary in §19.10 that named two of
+them is now out of date:
+
+- **The shifter is in the lane**, inside the ALU leaf, as a composition like the adder -
+  and it came a milestone earlier than §19.10 expected, because the shift group does not
+  need the fixed-point group to be executed, only to be *rounded*. The guard, the sticky
+  and the retained LSB are computed now and land in the ALU's documented sink until I3
+  picks them up.
+- **The compare group is in the lane**, and its result is not a vector of elements: it is
+  one bit per element, packed, and every bit of it lives in lane 0's slice of the
+  destination register while the elements it was computed from are spread over all of
+  them. The specification's rule - bit *i* is element *i*, independent of SEW or LMUL -
+  makes the mask's gather arithmetic rather than a copy, because the geometry says how
+  many predicates a lane owns.
+- **The adder's flags now have two consumers** instead of none: min/max in I1 and the
+  compare group in I2. The equality flag and the two "less" flags answer all six members
+  of the group, and the flags that remain without a consumer are the carry, the borrow
+  and the overflow - which belong to the carry and the saturating groups.
+
+The current milestone table, the measurements and the current boundaries are in
+[`21-integer-shift-compare-mask.md`](21-integer-shift-compare-mask.md).

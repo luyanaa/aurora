@@ -169,6 +169,45 @@ module sxrv_lane #(
     // its producer. The drain read has no other back-pressure - it owns its port - so this is what a
     // store uses to avoid reading a granule that is still being filled.
     output logic                         drain_ready_o,
+    // ---------------------------------------------------------------- mask destination
+    //
+    // The compare group's result is one bit per element, and the mask's layout is the packed
+    // one: the predicate of element i is bit i of the destination register, whatever the
+    // element width is. That is not the layout a register has when it holds elements, and in
+    // this machine it is not the lane's layout either - every mask bit of a register lives in
+    // lane 0's slice, while the elements are spread over all of them. The result therefore
+    // crosses the lanes, and this is the two ends of that crossing.
+    //
+    // The lane hands its own predicates to the VFU a byte at a time: a byte is eight
+    // predicates, and the byte's index says where it belongs. Eight predicates is one byte
+    // because the mask's unit is a bit, so a byte of the mask is the predicates of eight
+    // consecutive elements - and a byte is the smallest piece of the mask a write can move,
+    // which is what makes the assembly on the other side a placement rather than a
+    // repacking. The VFU collects the bytes of all the lanes, assembles the packed mask out
+    // of them and writes it into lane 0 through the port below.
+    output logic                         mask_blk_valid_o,
+    output logic [7:0]                   mask_blk_o,
+    // Which byte of this lane's mask the block is: the lane's own count, from zero.
+    output logic [$clog2(ELEMS)-1:0]     mask_blk_idx_o,
+    // The mask's write into this lane's register file: one granule at a time, through the
+    // lane's ordinary write port, so the readiness table sees the write exactly as it sees
+    // any other write of the destination. Only lane 0 is written - the mask's bits are all
+    // in lane 0's slice, and the other lanes' slices are past the end of the mask.
+    input  logic                         mask_wr_en_i,
+    input  logic [63:0]                  mask_wr_data_i,
+    input  logic [$clog2(ELEMS)-1:0]     mask_wr_elem_i,
+    // The last granule of the mask: the lane knows the mask is complete when it takes it,
+    // and the operation may only finish then.
+    input  logic                         mask_wr_last_i,
+    // The lane took the mask's granule: the write port was free and the granule went in.
+    // The pulse is combinational, so the unit that assembled the mask can offer the next
+    // granule in the cycle after this one - the write itself happens at the clock edge
+    // this pulse is high in.
+    output logic                         mask_wr_done_o,
+    // This lane is the one the mask is written into. Only that lane holds the operation
+    // open until the mask has landed: the other lanes' slices are past the end of the mask,
+    // so they have nothing to wait for.
+    input  logic                         mask_target_i,
     // ---------------------------------------------------------------- status
     output logic [4:0]                   flags_o,       // flags of the last finished operation
     output logic [31:0]                  perf_elem_o,   // elements written, tail copies included
@@ -209,6 +248,21 @@ module sxrv_lane #(
   // and differ only in src_mode, so a .vx or .vi operation is not a new opcode - it is the
   // same opcode with a different source.
   sxrv_int_pkg::lane_ctrl_t ctrl_q;
+  // The decode of the instruction that is on the port, computed once per cycle. The lane
+  // registers it on the start cycle, but the start cycle's own decisions - how many
+  // elements to walk - need to know what the operation is, and the registered control cannot
+  // answer that: on the start cycle it still holds the *previous* operation. Calling the
+  // decode twice would elaborate it twice, so it is called once and both users read it.
+  sxrv_int_pkg::lane_ctrl_t ctrl_now;
+  always_comb begin
+    ctrl_now = sxrv_int_pkg::sxrv_lane_ctrl(instr_i);
+  end
+  // The operation being started is a mask destination.
+  logic mask_now;
+  assign mask_now = ctrl_now.mask_dest;
+  // The operation in flight is a mask destination.
+  logic mask_op;
+  assign mask_op = ctrl_q.mask_dest;
   // The scalar operand of a .vx operation and the immediate of a .vi operation, both
   // captured on the start cycle and then held for the whole walk: they are one value for
   // every element, so nothing reads them again.
@@ -436,8 +490,16 @@ module sxrv_lane #(
     // register's tail meaningful, and it is the same rule the tail-undisturbed case uses. The
     // accumulator costs a bank access, so it is asked for only when a granule really has an
     // element the cell did not compute - which, at `vl == VLMAX`, is never.
-    return (ctrl_q.func == sxrv_int_pkg::AF_FFMA) ||
-           (((gap + CW'(epg_q) - 1'b1) >= compute_q) && (!vta_i || is_fp_op));
+    // A mask destination does not read the accumulator at all. Its result is the mask, and
+    // the old destination contributes nothing to it - not even in the tail, because the
+    // mask's tail is computed rather than merged (the specification makes the mask's tail
+    // tail-agnostic whatever `vta` says, and allows it to hold the value the operation
+    // would have produced with vl = VLMAX). Asking for the accumulator would cost a bank
+    // access per element for a value that is never used, and it would make the operation
+    // wait for a producer whose result it cannot use.
+    return !mask_op &&
+           ((ctrl_q.func == sxrv_int_pkg::AF_FFMA) ||
+            (((gap + CW'(epg_q) - 1'b1) >= compute_q) && (!vta_i || is_fp_op)));
   endfunction
 
   // Two predicates, and the split is what keeps the collector acyclic. `need_acc_req` decides
@@ -1032,6 +1094,12 @@ module sxrv_lane #(
   // It takes the *effective* second source, so the .vx and .vi formats are a mux in front of
   // the ALU rather than three copies of it.
   logic [EBITS-1:0] alu_result;
+  // The compare group's result: one bit per element slot of this granule. It is the
+  // predicate of each element, and it is the material the mask destination is written
+  // from. Nothing writes it yet: the destination is a cross-lane question (the mask
+  // layout puts every mask bit in one lane's slice, while the elements are spread over
+  // all of them), and until that is answered the bits have no home.
+  logic [sxrv_pkg::MAX_EPG-1:0] alu_mask;
 
   sxrv_int_alu u_int_alu (
       .a_i       (op_vs2),
@@ -1039,8 +1107,60 @@ module sxrv_lane #(
       .elem_bits_i(elem_vsew_q),
       .func_i    (ctrl_q.func),
       .signed_i  (ctrl_q.signed_op),
-      .result_o  (alu_result)
+      .result_o  (alu_result),
+      .mask_o    (alu_mask)
   );
+
+  // -----------------------------------------------------------------------------
+  // The mask's bytes
+  //
+  // The mask is a bit vector and its unit is a bit, so the piece of it that moves is a byte:
+  // the predicates of eight consecutive elements. The lane's walk produces the predicates
+  // of one granule at a time - one element at SEW 64, two at SEW 32 - and a byte fills up
+  // every 8/epg granules, so the lane keeps the byte it is building and hands it over when
+  // it is full.
+  //
+  // The byte's index is the lane's own count, and the VFU turns it into a place in the
+  // mask: the lane's byte j is the mask's byte (bytes per lane)*lane + j. That mapping is
+  // the mask's layout and nothing else - the predicate of element i is bit i of the mask
+  // whatever the element width is - and it is why the lane does not have to know where in
+  // the mask its own bytes end up.
+  // -----------------------------------------------------------------------------
+  logic [7:0]                mk_byte_q;   // the byte under construction
+  logic [2:0]                mk_bit_q;    // how many of its bits are filled
+  logic [$clog2(ELEMS)-1:0] mk_idx_q;    // which byte of this lane's mask it is
+  logic [7:0]                mk_byte_d;
+  logic [3:0]                mk_bit_d;
+  logic [$clog2(ELEMS)-1:0] mk_idx_d;
+  // The mask's write into this lane's register file took the write port this cycle.
+  logic                      mask_wr_fire;
+
+  // The predicates of this granule, appended to the byte under construction. The number of
+  // bits is the number of elements in the granule, which is a power of two, so the append is
+  // a case and not a variable-width part-select: the width of a part-select has to be a
+  // constant in Verilog, and the element count is a runtime value.
+  logic [7:0] mk_byte_app;
+  always_comb begin
+    mk_byte_app = mk_byte_q;
+    case (epg_q)
+      4'd1: mk_byte_app[mk_bit_q]      = alu_mask[0];
+      4'd2: mk_byte_app[mk_bit_q +: 2] = alu_mask[1:0];
+      4'd4: mk_byte_app[mk_bit_q +: 4] = alu_mask[3:0];
+      4'd8: mk_byte_app                 = alu_mask[7:0];
+      default: ;
+    endcase
+  end
+
+  // The byte is handed over in the cycle its last bit arrives. The bit count is the number
+  // of predicates in the granule, and the byte is full when the two add up to eight.
+  logic [4:0] mk_bit_sum;
+  assign mk_bit_sum = {2'b0, mk_bit_q} + {1'b0, epg_q};
+  logic mask_byte_full;
+  assign mask_byte_full = mk_bit_sum >= 5'd8;
+
+  assign mask_blk_valid_o = mask_op && element_done && mask_byte_full;
+  assign mask_blk_o       = mk_byte_app;
+  assign mask_blk_idx_o   = mk_idx_q;
 
   // -----------------------------------------------------------------------------
   // The accumulator is never the destination
@@ -1200,13 +1320,41 @@ module sxrv_lane #(
       wr0_data= '0;
       wr0_be  = '0;
     end
+    // A mask destination writes no element: the result of a comparison is the mask, and the
+    // mask is written by the unit that assembles it out of the lanes' predicates.
+    if (mask_op) wr_req = 1'b0;
+    // The mask's granule takes the port when it is offered one. The two cannot collide:
+    // the mask is written after the walk, and the walk writes nothing at all for a mask
+    // destination.
+    //
+    // The choice is made on the *request*, not on the write that follows it. The register
+    // file's readiness is a function of the address it is given, so the address has to be
+    // there before the readiness is known - choosing on the write would make the address
+    // depend on the readiness that depends on the address.
+    if (mask_op && mask_wr_en_i) begin
+      wr0_elem = mask_wr_elem_i;
+      wr0_data = mask_wr_data_i;
+      wr0_be   = {BE_W{1'b1}};
+    end
   end
+
+  // The mask's write and the element's write share the lane's one write port, and the port's
+  // readiness is the register file's: the mask is written like any other granule of the
+  // destination, so the readiness table sees it exactly as it sees an element write.
+  //
+  // The lane does not ask whether the port is free; it takes the granule when the port
+  // happens to be free and says so. Asking would mean the assembler waiting for the lane's
+  // readiness and the lane waiting for the assembler - a loop through the register file's
+  // address. Offering and taking keeps the two one-directional: the offer comes from the
+  // assembler, the pulse goes back.
+  assign mask_wr_fire   = mask_op && mask_wr_en_i && wr0_ready && !flush_i;
+  assign mask_wr_done_o = mask_wr_fire;
 
   // The kill closes the compute write port in the cycle it arrives, not only from the next one: the
   // element presented here was computed from state the flush is discarding, and the register bank
   // would take it on this edge. The loader's fill port is gated where it is muxed (sxrv_core and
   // sxrv_hblsu); this is the same rule for the port that has no mux in front of it.
-  assign wr0_en = wr_req && wr0_ready && !flush_i;
+  assign wr0_en = (wr_req && wr0_ready && !flush_i) || mask_wr_fire;
 
 `ifdef SXRV_TRACE
   // Per-cycle control view for lane 0. The useful signal is the pair (req, all_here): an
@@ -1220,7 +1368,12 @@ module sxrv_lane #(
 
   // The element is consumed in the cycle it completes: by its write for an integer op, by
   // the launch for an FP op. Nothing else may consume a completed element.
-  assign element_done = all_here && ((!is_fp_op && wr0_en) || (is_fp_op && fp_valid));
+  //
+  // A mask destination writes no element - its result is the mask, and the mask is written
+  // by the unit that assembles it - so its element is consumed as soon as its operands are
+  // here.
+  assign element_done = all_here && ((!is_fp_op && (mask_op ? 1'b1 : wr0_en)) ||
+                                     (is_fp_op && fp_valid));
 
 `ifndef SXRV_SYNTH
   // ---------------------------------------------------------------------------------------------
@@ -1382,6 +1535,9 @@ module sxrv_lane #(
   logic [EW-1:0]      hold_elem_d;
   logic [31:0]        perf_d, comp_d, stall_d;
   logic               busy_d, done_d;
+  // The mask has landed in this lane's register file: the last granule of the mask was
+  // taken. Only the lane that holds the mask waits for it.
+  logic               mask_landed_q, mask_landed_d;
 
   always_comb begin
     collect_d    = collect_q;
@@ -1400,6 +1556,10 @@ module sxrv_lane #(
     stall_d      = stall_q;
     busy_d       = busy_o;
     done_d       = 1'b0;
+    mk_byte_d    = mk_byte_q;
+    mk_bit_d     = {1'b0, mk_bit_q};
+    mk_idx_d     = mk_idx_q;
+    mask_landed_d = mask_landed_q | (mask_wr_fire && mask_wr_last_i);
 
     // The queue count follows the push/pop pair, not two independent assignments: a cycle that
     // launches one element and writes another would otherwise add one and subtract nothing.
@@ -1418,7 +1578,15 @@ module sxrv_lane #(
     if (collect_q && |(req & ~rd_gnt[OP_PORTS-1:0])) stall_d = stall_q + 32'd1;
 
     // The write port retired one element.
-    if (wr0_en) begin
+    //
+    // A mask destination writes no element: the elements it produces are the mask's bits,
+    // and they are counted when they are compared rather than when they are written.
+    if (mask_op) begin
+      if (element_done) begin
+        perf_d = perf_q + {28'd0, epg_q};
+        comp_d = comp_q + {28'd0, epg_q};
+      end
+    end else if (wr0_en) begin
       perf_d = perf_q + 32'd1;
       if (hold_valid_q) begin
         hold_valid_d = 1'b0;
@@ -1428,6 +1596,17 @@ module sxrv_lane #(
       end else if (all_here && !is_fp_op) begin
         // As many elements retired as the granule carried computed ones.
         comp_d = comp_q + {28'd0, n_slot_done};
+      end
+    end
+
+    // The mask's byte: the predicates of this granule are appended to the byte under
+    // construction, and the byte is handed over when it is full.
+    if (mask_op && element_done) begin
+      mk_byte_d = mk_byte_app;
+      mk_bit_d  = mk_bit_sum[3:0];
+      if (mask_byte_full) begin
+        mk_bit_d = '0;
+        mk_idx_d = mk_idx_q + 1'b1;
       end
     end
 
@@ -1454,8 +1633,10 @@ module sxrv_lane #(
       end
     end
 
-    // An integer element that completed but could not write takes the hold register.
-    if (all_here && !is_fp_op && !wr0_en && !wr0_ready && !hold_valid_q) begin
+    // An integer element that completed but could not write takes the hold register. A mask
+    // destination writes no element, so it never parks one: its element is consumed by the
+    // comparison itself.
+    if (all_here && !is_fp_op && !mask_op && !wr0_en && !wr0_ready && !hold_valid_q) begin
       hold_valid_d = 1'b1;
       hold_en_d    = dat_en;
       hold_cnt_d   = n_slot_done;
@@ -1465,7 +1646,13 @@ module sxrv_lane #(
     end
 
     // Completion: nothing collecting, no result in flight, nothing parked.
-    if (!start_i && !collect_d && (fp_q_cnt_d == '0) && !hold_valid_d) done_d = busy_o;
+    //
+    // The lane that holds the mask waits for the mask to land: the operation is not
+    // complete until its destination holds the result, and the destination of a mask
+    // destination *is* the mask. The other lanes' slices are past the end of the mask, so
+    // they have nothing to wait for and finish with their walk.
+    if (!start_i && !collect_d && (fp_q_cnt_d == '0) && !hold_valid_d)
+      done_d = busy_o && (!mask_op || !mask_target_i || mask_landed_d);
     if (done_d) busy_d = 1'b0;
   end
 
@@ -1512,6 +1699,10 @@ module sxrv_lane #(
       stall_q      <= '0;
       busy_o       <= 1'b0;
       done_o       <= 1'b0;
+      mk_byte_q    <= '0;
+      mk_bit_q     <= '0;
+      mk_idx_q     <= '0;
+      mask_landed_q<= 1'b0;
     end else if (flush_i) begin
       ctrl_q       <= '0;
       scalar_q     <= '0;
@@ -1519,6 +1710,10 @@ module sxrv_lane #(
       collect_q    <= 1'b0;
       opv_q        <= '0;
       req_q        <= '0;
+      mk_byte_q    <= '0;
+      mk_bit_q     <= '0;
+      mk_idx_q     <= '0;
+      mask_landed_q<= 1'b0;
       // The macro-cell is flushed too, so its pending results are discarded with the queue.
       fp_q_valid   <= '0;
       fp_q_rdy     <= '0;
@@ -1538,26 +1733,39 @@ module sxrv_lane #(
         // The control is decoded once, here: the lane does not decode the instruction again
         // while it walks, so a change to the instruction word mid-operation cannot change the
         // operation under way.
-        ctrl_q       <= sxrv_int_pkg::sxrv_lane_ctrl(instr_i);
+        ctrl_q       <= ctrl_now;
         // The scalar operand and the immediate are one value for the whole vector, so they are
         // captured with the control and then held. Nothing reads the instruction word again.
         scalar_q     <= scalar_i;
         imm_q        <= instr_i[19:15];
         // An element count and a granule count are different numbers at every width below 64
         // bits, so the whole slice is ELEMS*epg elements there and ELEMS granules.
-        walk_q       <= vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now);
-        compute_q    <= CW'(elems_i);
+        //
+        // A mask destination walks the *whole* lane, not the elements below vl. The mask's
+        // tail is tail-agnostic whatever `vta` says, and the specification allows the tail
+        // of a mask result to hold the value the operation would have produced with
+        // vl = VLMAX - so computing the whole lane is legal, and it is also what makes the
+        // mask the size the architecture says it is: a mask has one bit per element of the
+        // *vector*, not per element of the operation.
+        walk_q       <= mask_now ? CW'(ELEMS * epg_now)
+                                 : (vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now));
+        compute_q    <= mask_now ? CW'(ELEMS * epg_now) : CW'(elems_i);
         epg_shift_q  <= epg_shift_i;
         altfmt_q     <= altfmt_i;
         epg_q        <= epg_now;
         elem_bits_q  <= 7'(64 >> epg_shift_i);
         elem_vsew_q  <= 3'd3 - {1'b0, epg_shift_i};
-        collect_q    <= (vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now)) != '0;
+        collect_q    <= (mask_now ? CW'(ELEMS * epg_now)
+                                  : (vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now))) != '0;
         elem_q       <= '0;
         flags_q      <= '0;
         opv_q        <= '0;
         req_q        <= '0;
         hold_valid_q <= 1'b0;
+        mk_byte_q    <= '0;
+        mk_bit_q     <= '0;
+        mk_idx_q     <= '0;
+        mask_landed_q<= 1'b0;
         busy_o       <= 1'b1;
       end else begin
         collect_q    <= collect_d;
@@ -1565,6 +1773,10 @@ module sxrv_lane #(
         opv_q        <= opv_d;
         opd_q        <= opd_d;
         req_q        <= req_d;
+        mk_byte_q    <= mk_byte_d;
+        mk_bit_q     <= mk_bit_d[2:0];
+        mk_idx_q     <= mk_idx_d;
+        mask_landed_q<= mask_landed_d;
         fp_q_cnt     <= fp_q_cnt_d;
         if (fp_done) flags_q <= flags_q | fp_status;
         // Queue write and read pointers move independently: both can happen in one cycle, and

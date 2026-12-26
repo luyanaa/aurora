@@ -223,6 +223,9 @@ module sxrv_mxu #(
     input  logic                    op_a_wr_panel_i,
     input  logic [2:0]              op_a_wr_step_i,
     input  logic [N-1:0][31:0]      op_a_wr_data_i,
+    input  logic                    op_a_wr1_en_i,
+    input  logic [2:0]              op_a_wr1_step_i,
+    input  logic [N-1:0][31:0]      op_a_wr1_data_i,
     output logic                    op_a_wr_ready_o,
     input  logic                    op_b_wr_en_i,
     input  logic                    op_b_wr_start_i,
@@ -230,6 +233,9 @@ module sxrv_mxu #(
     input  logic                    op_b_wr_panel_i,
     input  logic [2:0]              op_b_wr_step_i,
     input  logic [N-1:0][31:0]      op_b_wr_data_i,
+    input  logic                    op_b_wr1_en_i,
+    input  logic [2:0]              op_b_wr1_step_i,
+    input  logic [N-1:0][31:0]      op_b_wr1_data_i,
     output logic                    op_b_wr_ready_o,
     // ------------------------------------------------------------------ accumulator readback
     // The tile's `.h`/`.v` path, passed straight to the banked tile by the block while it is
@@ -320,6 +326,14 @@ module sxrv_mxu #(
   } state_e;
 
   state_e              state_q;
+  // Completion path: arithmetic passes publish their completion combinationally in the cycle the
+  // block reports done (the field registers idx_q/xid_q/fault_q are already stable), so the VIQ
+  // captures them on the same edge the unit returns to IDLE. Bridge and immediate-fault completions
+  // still use S_REPORT and its registered completion fields.
+  logic                done_valid_reg_q;
+  sxrv_pkg::done_t     done_reg_q;
+  logic                done_norm_valid_c;
+  sxrv_pkg::done_t     done_norm_c;
   logic [IDX_W-1:0]    idx_q;
   logic [XID_W-1:0]    xid_q;
   logic [31:0]         instr_q;
@@ -492,6 +506,9 @@ module sxrv_mxu #(
       .wr_data_i   (op_a_wr_data_i),
       .wr_start_i  (op_a_wr_start_i),
       .wr_commit_i (op_a_wr_commit_i),
+      .wr1_valid_i (op_a_wr1_en_i),
+      .wr1_step_i  (op_a_wr1_step_i),
+      .wr1_data_i  (op_a_wr1_data_i),
       .rd_panel_i  (pass_panel_q),
       .rd_epoch_i  (pass_epoch_a_q),
       .rd_step_i   (mx_step[$clog2(KMAX)-1:0]),
@@ -522,6 +539,9 @@ module sxrv_mxu #(
       .wr_data_i   (op_b_wr_data_i),
       .wr_start_i  (op_b_wr_start_i),
       .wr_commit_i (op_b_wr_commit_i),
+      .wr1_valid_i (op_b_wr1_en_i),
+      .wr1_step_i  (op_b_wr1_step_i),
+      .wr1_data_i  (op_b_wr1_data_i),
       .rd_panel_i  (pass_panel_q),
       .rd_epoch_i  (pass_epoch_b_q),
       .rd_step_i   (mx_step[$clog2(KMAX)-1:0]),
@@ -587,6 +607,7 @@ module sxrv_mxu #(
   // the invariant hold - a squash can lose arithmetic, never state.
   logic                tm_start_valid;
   logic                tm_start_ready;
+  logic                tm_evict_busy;
   logic                tm_base_shadow;
   logic [SB-1:0]       tm_base_slot;
   logic [SB-1:0]       tm_dst_slot;
@@ -637,6 +658,13 @@ module sxrv_mxu #(
   assign is_br_op_q     = sxrv_pkg::sxrv_is_bridge(op_q);
   assign is_br_cow_op_q = (op_q == OP_VMWRITE) || (op_q == OP_VMZERO);
 
+  // Fast launch: a normal arithmetic pass tries to allocate and start its block in the dispatch
+  // cycle. The tile-map candidate fields are the dispatch decode rather than the registers, so
+  // the block enters S_STEP on the accept edge instead of spending a cycle in S_START.
+  logic fast_start_c;
+  assign fast_start_c = (state_q == S_IDLE) && disp_valid_i && disp_ready_o && !flush_i &&
+                        !pass_fault_f && !noop_f && !is_br_f;
+
   // Bookkeeping outputs without a consumer in the unit yet: the pending id/ready and the
   // publish/rollback/evict counters belong to the tile map's own bench. Declared as sinks rather
   // than left as open pins.
@@ -654,18 +682,24 @@ module sxrv_mxu #(
   // Bridge writes and zeroes use the same start protocol to allocate a COW working slot; the
   // command only launches on the edge the tile map accepts it, so the slot it names is held.
   assign tm_start_valid_i = !flush_i &&
-      ((state_q == S_START) ||
+      ((state_q == S_START) || fast_start_c ||
        ((state_q == S_BRIDGE_START) && is_br_cow_op_q && br_cmd_ready));
-  assign tm_start_load_i  = (state_q == S_START) ? load_q : (op_q == OP_VMWRITE);
-  assign tm_start_store_i = (state_q == S_START) ? store_q : 1'b0;
-  assign tm_start_zero_i  = (state_q == S_START) ? zero_q : (op_q == OP_VMZERO);
+  assign tm_start_load_i  = (state_q == S_START) ? load_q
+                          : fast_start_c ? tile_load_f
+                          : (state_q == S_BRIDGE_START) ? (op_q == OP_VMWRITE) : 1'b0;
+  assign tm_start_store_i = (state_q == S_START) ? store_q
+                          : fast_start_c ? tile_store_f : 1'b0;
+  assign tm_start_zero_i  = (state_q == S_START) ? zero_q
+                          : fast_start_c ? zero_f
+                          : (state_q == S_BRIDGE_START) ? (op_q == OP_VMZERO) : 1'b0;
   assign tm_start_valid   = tm_start_valid_i;
   // The normal pass launches on the tile map's acceptance; the eviction spill launches on the
   // tile map's request, and keeps `start_valid_i` asserted so the map latches the same victim on
   // this edge. The two are mutually exclusive: `start_ready_o` and `want_evict` disagree by
   // construction (`want_evict` requires `!start_ready_o`). Only the arithmetic pass starts the
   // block; a bridge COW start leaves the block idle for row-level writes.
-  assign mx_start_norm  = (state_q == S_START) && tm_start_valid && tm_start_ready;
+  assign mx_start_norm  = ((state_q == S_START) || fast_start_c) &&
+                          tm_start_valid && tm_start_ready;
   assign mx_start_spill = tm_start_valid && !tm_start_ready && tm_evict_valid;
   assign mx_start       = mx_start_norm || mx_start_spill;
   // The eviction write-back is done when the block returns idle; hold the ack for exactly one
@@ -734,12 +768,12 @@ module sxrv_mxu #(
       .q_map_o       (tm_q_map),
       .start_valid_i (tm_start_valid),
       .start_ready_o (tm_start_ready),
-      .start_id_i    (acc_id_q),
+      .start_id_i    (fast_start_c ? acc_id_f : acc_id_q),
       .start_load_i  (tm_start_load_i),
       .start_store_i (tm_start_store_i),
       .start_zero_i  (tm_start_zero_i),
-      .start_idx_i   (idx_q),
-      .start_xid_i   (xid_q),
+      .start_idx_i   (fast_start_c ? disp_req_i.idx : idx_q),
+      .start_xid_i   (fast_start_c ? disp_req_i.xid : xid_q),
       .base_shadow_o (tm_base_shadow),
       .base_slot_o   (tm_base_slot),
       .dst_slot_o    (tm_dst_slot),
@@ -747,6 +781,7 @@ module sxrv_mxu #(
       .base_saved_i  (tm_base_saved),
       .auto_reload_o (tm_auto_reload),
       .evict_valid_o (tm_evict_valid),
+      .evict_busy_o  (tm_evict_busy),
       .evict_id_o    (tm_evict_id),
       .evict_slot_o  (tm_evict_slot),
       .evict_ack_i   (tm_evict_ack),
@@ -778,15 +813,21 @@ module sxrv_mxu #(
   logic [SB-1:0]      mx_src_slot_c;
   logic [3:0]         mx_k_c;
 
-  assign mx_load_c        = mx_start_spill ? 1'b0 : (load_q || tm_auto_reload);
-  assign mx_store_c       = mx_start_spill ? 1'b0 : store_q;
-  assign mx_zero_c        = mx_start_spill ? 1'b0 : zero_q;
+  assign mx_load_c        = mx_start_spill ? 1'b0
+                          : fast_start_c ? (tile_load_f || tm_auto_reload)
+                          : (load_q || tm_auto_reload);
+  assign mx_store_c       = mx_start_spill ? 1'b0
+                          : fast_start_c ? tile_store_f : store_q;
+  assign mx_zero_c        = mx_start_spill ? 1'b0
+                          : fast_start_c ? zero_f : zero_q;
   assign mx_base_shadow_c = mx_start_spill ? 1'b0 : tm_base_shadow;
   assign mx_preserve_c    = mx_start_spill ? 1'b0 : tm_preserve_base;
-  assign mx_acc_id_c      = mx_start_spill ? tm_evict_id : acc_id_q;
+  assign mx_acc_id_c      = mx_start_spill ? tm_evict_id
+                          : fast_start_c ? acc_id_f : acc_id_q;
   assign mx_src_slot_c    = mx_start_spill ? tm_evict_slot : tm_base_slot;
   assign mx_spill_c       = mx_start_spill;
-  assign mx_k_c           = mx_start_spill ? 4'd1 : k_q;
+  assign mx_k_c           = mx_start_spill ? 4'd1
+                          : fast_start_c ? 4'(k_f) : k_q;
 
   // Where a readback request's committed version lives, from the map lookup for its accumulator.
   // The block's shadow read and the banked tile's read are both registered on the request edge,
@@ -845,7 +886,7 @@ module sxrv_mxu #(
       .rst_ni       (rst_ni),
       .flush_i      (flush_i),
       .start_i      (mx_start),
-      .fmt_i        (fmt_q),
+      .fmt_i        (fast_start_c ? mx_fmt_e'(fmt_f) : fmt_q),
       .k_i          (mx_k_c),
       .load_i       (mx_load_c),
       .store_i      (mx_store_c),
@@ -859,7 +900,7 @@ module sxrv_mxu #(
       .spill_i      (mx_spill_c),
       // The M window is the whole tile until the descriptor lands; 0 is the block's "all".
       .m_tail_i     ('0),
-      .n_tail_i     (n_tail_q),
+      .n_tail_i     (fast_start_c ? n_tail_f : n_tail_q),
       .busy_o       (mx_busy),
       .done_o       (mx_done),
       .commit_i     (mx_commit),
@@ -1045,7 +1086,7 @@ module sxrv_mxu #(
   assign op_cancel_valid_o = op_cancel_now;
   assign op_cancel_panel_o = pass_panel_q;
 
-  assign disp_ready_o = (state_q == S_IDLE) && !mx_busy && !tm_pending && !tm_evict_valid &&
+  assign disp_ready_o = (state_q == S_IDLE) && !mx_busy && !tm_pending && !tm_evict_busy &&
                         !br_busy;
   assign busy_o       = (state_q != S_IDLE) || mx_busy || tm_pending || tm_evict_valid || br_busy;
   assign commit_wait_o = mx_commit_wait;
@@ -1079,11 +1120,11 @@ module sxrv_mxu #(
       pass_epoch_b_q <= '0;
       pass_ok_q    <= 1'b0;
       pass_claimed_q <= 1'b0;
-      done_valid_o <= 1'b0;
-      done_o       <= '0;
+      done_valid_reg_q <= 1'b0;
+      done_reg_q       <= '0;
     end else begin
-      done_valid_o <= 1'b0;
-      done_o       <= '0;
+      done_valid_reg_q <= 1'b0;
+      done_reg_q       <= '0;
       if (state_q == S_EVICT) begin
         // The spill has already begun and writes a committed version home: a kill must not recall
         // it. Keep draining until the block is idle, acknowledge the tile map for one cycle, and
@@ -1157,7 +1198,8 @@ module sxrv_mxu #(
               pass_claimed_q <= (disp_req_i.op == OP_VMMACC) && !pass_fault_f && !noop_f &&
                                 op_a_rdy[want_panel_f] && op_b_rdy[want_panel_f];
               state_q  <= (pass_fault_f || noop_f) ? S_REPORT :
-                          (is_br_f ? S_BRIDGE_START : S_START);
+                          is_br_f ? S_BRIDGE_START :
+                          tm_start_ready ? S_RUN : S_EVICT;
             end
           end
           // One cycle between the accept and the block's start, because the block samples the
@@ -1174,7 +1216,12 @@ module sxrv_mxu #(
             end
           end
           S_RUN: begin
-            if (mx_done) state_q <= S_REPORT;
+            if (mx_done) begin
+              // The block's completion is the pass's completion; the combinational mux below
+              // presents it this cycle and the VIQ samples it on the edge back to IDLE.
+              perf_q       <= perf_q + 32'd1;
+              state_q      <= S_IDLE;
+            end
           end
           S_BRIDGE_START: begin
             if (is_br_cow_op_q) begin
@@ -1192,21 +1239,22 @@ module sxrv_mxu #(
             if (br_done_valid) state_q <= S_REPORT;
           end
           S_REPORT: begin
-            done_valid_o <= 1'b1;
-            done_o.idx   <= idx_q;
-            done_o.xid   <= xid_q;
-            done_o.data  <= '0;
-            done_o.fault <= fault_q;
+            done_valid_reg_q <= 1'b1;
+            done_reg_q.idx   <= idx_q;
+            done_reg_q.xid   <= xid_q;
+            done_reg_q.data  <= '0;
+            done_reg_q.fault <= fault_q;
             // 2 = illegal instruction. A unit that reports a fault without a cause has it read
             // as an access fault at retirement, which is the one thing a decoder's fault must
             // never look like.
-            done_o.cause <= fault_q ? 4'd2 : 4'd0;
+            done_reg_q.cause <= fault_q ? 4'd2 : 4'd0;
             // The matrix unit raises no FP flags: every rounding is RNE by construction and
             // overflow saturates rather than flagging (`sxrv_mx_pe`).
-            done_o.flags <= '0;
-            done_o.tval  <= fault_q ? {32'h0, instr_q} : '0;
-            perf_q       <= perf_q + 32'd1;
-            state_q      <= S_IDLE;
+            done_reg_q.flags <= '0;
+            done_reg_q.tval  <= fault_q ? {32'h0, instr_q} : '0;
+            done_reg_q.vstart<= '0;
+            perf_q           <= perf_q + 32'd1;
+            state_q          <= S_IDLE;
           end
           default: state_q <= S_IDLE;
         endcase
@@ -1214,7 +1262,23 @@ module sxrv_mxu #(
     end
   end
 
-  assign perf_done_o = perf_q;
+  assign done_norm_valid_c = (state_q == S_RUN) && mx_done && !flush_i;
+  always_comb begin
+    done_norm_c         = '0;
+    done_norm_c.idx     = idx_q;
+    done_norm_c.xid     = xid_q;
+    done_norm_c.data    = '0;
+    done_norm_c.fault   = fault_q;
+    done_norm_c.cause   = fault_q ? 4'd2 : 4'd0;
+    done_norm_c.flags   = '0;
+    done_norm_c.tval    = fault_q ? {32'h0, instr_q} : '0;
+    done_norm_c.vstart  = '0;
+  end
+  assign done_valid_o = done_norm_valid_c || done_valid_reg_q;
+  assign done_o       = done_norm_valid_c ? done_norm_c : done_reg_q;
+  // The normal completion is presented in the cycle before perf_q registers its increment, so
+  // the observation count includes it on the same edge a registered completion would.
+  assign perf_done_o  = perf_q + 32'(done_norm_valid_c);
 
   // synopsys translate_off
   initial begin

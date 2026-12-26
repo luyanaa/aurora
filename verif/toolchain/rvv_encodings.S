@@ -34,6 +34,20 @@ vmv.v.v   v2, v1
 vmv.v.x   v2, a0
 vmv.v.i   v2, 5
 vand.vx   v2, v1, a0
+vmseq.vv  v2, v1, v3
+vmsne.vv  v2, v1, v3
+vmslt.vv  v2, v1, v3
+vmsltu.vv v2, v1, v3
+vmsle.vv  v2, v1, v3
+vmsleu.vv v2, v1, v3
+vmslt.vx  v2, v1, a0
+vmsltu.vx v2, v1, a0
+vmsle.vx  v2, v1, a0
+vmsleu.vx v2, v1, a0
+vmseq.vi  v2, v1, 5
+vmsne.vi  v2, v1, 5
+vmsle.vi  v2, v1, 5
+vmsleu.vi v2, v1, 5
 vfmacc.vv v2, v1, v3
 vredsum.vs v6, v1, v0
 vse64.v   v2, (a2)

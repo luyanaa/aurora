@@ -69,6 +69,10 @@
 `define SXRV_INT_ALU_SV
 
 module sxrv_int_alu #(
+    // The number of element slots a granule can hold: eight, which is the narrowest width
+    // (SEW 8) over a 64-bit granule. It is the adder's MAX_EPG and the shifter's, and the
+    // three are tied together below, so they cannot drift apart.
+    parameter int unsigned MAX_EPG = 8,
     // The adder structure the arithmetic is built on: 0 = A0, one local adder per element;
     // 1 = A1, one expanded adder with a guard bit per element (the default); 2 = A2, one
     // 80-bit adder per element. The choice is a parameter rather than a decision in the
@@ -86,13 +90,19 @@ module sxrv_int_alu #(
     input  sxrv_int_pkg::alu_func_e   func_i,
     // Signed comparison, for the min/max functions.
     input  logic                  signed_i,
-    output logic [63:0]           result_o
+    output logic [63:0]           result_o,
+    // The compare group's result: one bit per element slot, the predicate of that element.
+    //
+    // The compare group does not produce a vector of elements - it produces a mask, and a
+    // mask is a bit per element, not an element per bit. The bits therefore come out of
+    // this leaf on their own port rather than through the result: a result port would have
+    // to carry them as 64-bit elements with the predicate in the low bit of each, and the
+    // consumer would then have to *extract* one bit out of every element slot - a shift by
+    // a runtime width, per slot, which is a barrel shifter per slot. A bit that arrives
+    // where it is wanted costs nothing; the same bit arriving in the wrong place costs a
+    // shifter per element.
+    output logic [MAX_EPG-1:0]    mask_o
 );
-
-  // The number of element slots a granule can hold: eight, which is the narrowest width
-  // (SEW 8) over a 64-bit granule. It is the adder's MAX_EPG, and the two are tied
-  // together below, so they cannot drift apart.
-  localparam int unsigned MAX_EPG = 8;
 
   // ---------------------------------------------------------------------------
   // The arithmetic core: the adder
@@ -186,102 +196,157 @@ module sxrv_int_alu #(
                    : ((a_i & less_mask) | (b_i & ~less_mask));
 
   // ---------------------------------------------------------------------------
-  // The shift and the multiply: the two that are not element-local
+  // The shift: a leaf of its own
   //
   // The shift amount is per element and is masked to log2(SEW) bits, so the amount of
-  // element k comes from element k of `b`. The multiplier is per element because a
-  // product's high half carries into the next element - see the header.
+  // element k comes from element k of `b`. The shifter is the leaf `sxrv_int_shift`, and
+  // the ALU instantiates it for the same reason it instantiates the adder: a structure
+  // that can be measured on its own belongs in a leaf of its own, and the selection
+  // between structures is a function of the operation, which is known at decode.
+  //
+  // The shifter also produces the guard bit, the sticky bit and the retained LSB - the
+  // three facts a rounding shift needs. They are computed here and not yet used: the
+  // rounding shifts (vssrl, vssra) belong to the fixed-point milestone, which is also
+  // where the rounding mode (vxrm) arrives. Computing them now costs nothing extra
+  // inside the shifter, and it means the fixed-point milestone has no reason to touch
+  // the shifter's structure at all.
   // ---------------------------------------------------------------------------
-  function automatic logic [63:0] alu64(input sxrv_int_pkg::alu_func_e f,
-                                        input logic [63:0]        a,
-                                        input logic [63:0]        b);
-    logic [63:0] r;
-    begin
-      case (f)
-        sxrv_int_pkg::AF_SLL:  r = a << b[5:0];          // the amount is masked to log2(SEW) bits
-        sxrv_int_pkg::AF_SRL:  r = a >> b[5:0];
-        sxrv_int_pkg::AF_SRA:  r = $signed(a) >>> b[5:0];
-        sxrv_int_pkg::AF_MUL:  r = a * b;
-        default:               r = a;
-      endcase
-      alu64 = r;
-    end
-  endfunction
+  logic [1:0]         shift_op;
+  logic [63:0]        shift_result;
+  logic [MAX_EPG-1:0] shift_guard, shift_sticky, shift_lsb;
 
-  // One 32-bit element. The halves of a granule are independent, so this is the same
-  // function at half the width - including the shift mask, which is one bit narrower.
-  function automatic logic [31:0] alu32(input sxrv_int_pkg::alu_func_e f,
-                                        input logic [31:0]        a,
-                                        input logic [31:0]        b);
-    logic [31:0] r;
-    begin
-      case (f)
-        sxrv_int_pkg::AF_SLL:  r = a << b[4:0];
-        sxrv_int_pkg::AF_SRL:  r = a >> b[4:0];
-        sxrv_int_pkg::AF_SRA:  r = $signed(a) >>> b[4:0];
-        sxrv_int_pkg::AF_MUL:  r = a * b;
-        default:               r = a;
-      endcase
-      alu32 = r;
-    end
-  endfunction
+  // The shifter's own encoding of the direction: 0 = logical right, 1 = arithmetic
+  // right, 2 = left. The mapping is the operation, so it is a case and not a parameter.
+  always_comb begin
+    case (func_i)
+      sxrv_int_pkg::AF_SLL:  shift_op = 2'd2;
+      sxrv_int_pkg::AF_SRA:  shift_op = 2'd1;
+      default:               shift_op = 2'd0;
+    endcase
+  end
 
-  // One 16-bit element: same operations, with a 4-bit shift mask.
-  function automatic logic [15:0] alu16(input sxrv_int_pkg::alu_func_e f,
-                                        input logic [15:0]        a,
-                                        input logic [15:0]        b);
-    logic [15:0] r;
-    begin
-      case (f)
-        sxrv_int_pkg::AF_SLL:  r = a << b[3:0];
-        sxrv_int_pkg::AF_SRL:  r = a >> b[3:0];
-        sxrv_int_pkg::AF_SRA:  r = $signed(a) >>> b[3:0];
-        sxrv_int_pkg::AF_MUL:  r = a * b;
-        default:               r = a;
-      endcase
-      alu16 = r;
-    end
-  endfunction
+  sxrv_int_shift #(
+      .MAX_EPG (MAX_EPG)
+  ) u_shift (
+      .a_i            (a_i),
+      .b_i            (b_i),
+      .elem_bits_i    (elem_bits_i),
+      .op_i           (shift_op),
+      // The rounding mode and the rounding decision belong to the fixed-point group.
+      // No rounding shift is decoded yet, so both are off: the guard and the sticky bit
+      // are reported, and nothing is rounded.
+      .rmode_i        (3'd0),
+      .round_i        (1'b0),
+      .result_o       (shift_result),
+      .guard_o        (shift_guard),
+      .sticky_o       (shift_sticky),
+      .retained_lsb_o (shift_lsb)
+  );
 
-  // One 8-bit element: same operations, with a 3-bit shift mask.
-  function automatic logic [7:0] alu8(input sxrv_int_pkg::alu_func_e f,
-                                      input logic [7:0]         a,
-                                      input logic [7:0]         b);
-    logic [7:0] r;
-    begin
-      case (f)
-        sxrv_int_pkg::AF_SLL:  r = a << b[2:0];
-        sxrv_int_pkg::AF_SRL:  r = a >> b[2:0];
-        sxrv_int_pkg::AF_SRA:  r = $signed(a) >>> b[2:0];
-        sxrv_int_pkg::AF_MUL:  r = a * b;
-        default:               r = a;
-      endcase
-      alu8 = r;
-    end
-  endfunction
-
-  // The width-generic path: each slice of the granule is an independent element, so the
-  // functions above only ever see one slice and no carry, borrow or shift can reach a
-  // neighbour.
-  logic [63:0] wide_result;
+  // ---------------------------------------------------------------------------
+  // The compare group: the adder's comparison, one bit per element
+  //
+  // The six comparisons are the adder's: the adder already builds the equality and the
+  // two orderings per element, so the compare group is a selection among flags the
+  // hardware has already produced. A second comparator here would be a second copy of
+  // hardware the adder has already built.
+  //
+  // The order is RVV's: the comparison is vs2 against vs1, so the predicate means
+  // "vs2 < vs1" (signed for vmslt and vmsle, unsigned for vmsltu and vmsleu). A
+  // comparison whose operands are the wrong way round is a silent wrong answer rather
+  // than a fault, so the order is worth stating.
+  //
+  // "Less than or equal" is the order or the equality, not a third comparison: the
+  // adder's order flag is strict, and a <= b is (a < b) or (a == b).
+  //
+  // The slots that hold an element. At SEW 64 only slot 0 holds one, and the adder
+  // reports no flag for a slot that holds no element - it reports "not equal", because
+  // it has no equality to report. That is the right answer to a question about an
+  // element and the wrong answer to a question about a slot, and the two differ for
+  // "not equal": a comparison that inverts a flag would otherwise turn "there is no
+  // element here" into "the two elements differ", a predicate about a value that does
+  // not exist. The qualifier is what tells the two apart.
+  logic [MAX_EPG-1:0] slot_valid;
 
   always_comb begin
     case (elem_bits_i)
-      3'b000: begin
-        for (int i = 0; i < 8; i++)
-          wide_result[i*8 +: 8] = alu8(func_i, a_i[i*8 +: 8], b_i[i*8 +: 8]);
+      3'b000: slot_valid = {MAX_EPG{1'b1}};
+      3'b001: slot_valid = {MAX_EPG{1'b1}} >> 4;
+      3'b010: slot_valid = {MAX_EPG{1'b1}} >> 6;
+      default: slot_valid = {MAX_EPG{1'b1}} >> 7;
+    endcase
+  end
+
+  always_comb begin
+    mask_o = '0;
+    case (func_i)
+      sxrv_int_pkg::AF_MSEQ:
+        for (int k = 0; k < MAX_EPG; k++) mask_o[k] = slot_valid[k] & add_equal[k];
+      sxrv_int_pkg::AF_MSNE:
+        for (int k = 0; k < MAX_EPG; k++) mask_o[k] = slot_valid[k] & ~add_equal[k];
+      sxrv_int_pkg::AF_MSLT:
+        for (int k = 0; k < MAX_EPG; k++) mask_o[k] = slot_valid[k] & add_less_s[k];
+      sxrv_int_pkg::AF_MSLTU:
+        for (int k = 0; k < MAX_EPG; k++) mask_o[k] = slot_valid[k] & add_less_u[k];
+      sxrv_int_pkg::AF_MSLE:
+        for (int k = 0; k < MAX_EPG; k++) mask_o[k] = slot_valid[k] & (add_less_s[k] | add_equal[k]);
+      sxrv_int_pkg::AF_MSLEU:
+        for (int k = 0; k < MAX_EPG; k++) mask_o[k] = slot_valid[k] & (add_less_u[k] | add_equal[k]);
+      default: ;
+    endcase
+  end
+
+  // ---------------------------------------------------------------------------
+  // The multiply: per element, because a product's high half carries into the next one
+  //
+  // The low half of an element's product is not the low half of the granule's product,
+  // so the multiply cannot be a granule-wide operation - see the header. The product is
+  // truncated to the element's width, which is the low half of the product: the high
+  // half belongs to the widening multiply (vmulh), not to this one.
+  //
+  // The multiplication is done at 64 bits and truncated afterwards, rather than at the
+  // element's width, because a multiply at the element's width in SystemVerilog is a
+  // multiply *in* that width: the operands would be widened by the assignment and the
+  // product would be a full-width one, whose high bits would land in the next element.
+  // ---------------------------------------------------------------------------
+  function automatic logic [63:0] mul_elem(input logic [63:0] a,
+                                           input logic [63:0] b,
+                                           input logic [6:0]  w);
+    logic [63:0] mask;
+    logic [63:0] r;
+    begin
+      mask = (w == 7'd64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << w) - 64'd1);
+      r    = ((a & mask) * (b & mask)) & mask;
+      mul_elem = r;
+    end
+  endfunction
+
+  logic [63:0] mul_result;
+  // The product of one element, at the width of the element. The multiplication is done at
+  // 64 bits and cut afterwards, so the caller's slice is the only thing that narrows it -
+  // a call that passed a narrow slice into a 64-bit argument would be widened first, and
+  // the widening is the warning the lint would (rightly) raise.
+  logic [63:0] mul_tmp;
+
+  always_comb begin
+    mul_result = '0;
+    mul_tmp    = '0;
+    case (elem_bits_i)
+      3'b000: for (int i = 0; i < 8; i++) begin
+        mul_tmp = mul_elem({56'd0, a_i[i*8 +: 8]}, {56'd0, b_i[i*8 +: 8]}, 7'd8);
+        mul_result[i*8 +: 8] = mul_tmp[7:0];
       end
-      3'b001: begin
-        for (int i = 0; i < 4; i++)
-          wide_result[i*16 +: 16] = alu16(func_i, a_i[i*16 +: 16], b_i[i*16 +: 16]);
+      3'b001: for (int i = 0; i < 4; i++) begin
+        mul_tmp = mul_elem({48'd0, a_i[i*16 +: 16]}, {48'd0, b_i[i*16 +: 16]}, 7'd16);
+        mul_result[i*16 +: 16] = mul_tmp[15:0];
       end
       3'b010: begin
-        wide_result[31:0]  = alu32(func_i, a_i[31:0],  b_i[31:0]);
-        wide_result[63:32] = alu32(func_i, a_i[63:32], b_i[63:32]);
+        mul_tmp = mul_elem({32'd0, a_i[31:0]},  {32'd0, b_i[31:0]},  7'd32);
+        mul_result[31:0] = mul_tmp[31:0];
+        mul_tmp = mul_elem({32'd0, a_i[63:32]}, {32'd0, b_i[63:32]}, 7'd32);
+        mul_result[63:32] = mul_tmp[31:0];
       end
-      default: begin
-        wide_result = alu64(func_i, a_i, b_i);
-      end
+      default: mul_result = mul_elem(a_i, b_i, 7'd64);
     endcase
   end
 
@@ -304,7 +369,14 @@ module sxrv_int_alu #(
       sxrv_int_pkg::AF_OR:    result_o = a_i | b_i;
       sxrv_int_pkg::AF_XOR:   result_o = a_i ^ b_i;
       sxrv_int_pkg::AF_MOVE:  result_o = b_i;
-      default:                 result_o = wide_result;
+      sxrv_int_pkg::AF_SLL,
+      sxrv_int_pkg::AF_SRL,
+      sxrv_int_pkg::AF_SRA:   result_o = shift_result;
+      sxrv_int_pkg::AF_MUL:   result_o = mul_result;
+      // The compare group has no vector result: its result is the mask, which leaves
+      // through `mask_o`. The result port is zero rather than the operand, so that a
+      // consumer that ignores the mask cannot mistake the operand for an answer.
+      default:                 result_o = '0;
     endcase
   end
 
@@ -312,15 +384,22 @@ module sxrv_int_alu #(
   // The flags that have no consumer yet
   //
   // The carry and the borrow are the carry group's, the overflow is the saturating
-  // group's and the equality is the compare group's; all three groups are later
-  // milestones, and all three read these flags rather than recomputing them. They are
-  // folded into a sink rather than left open, so that the port list stays honest and the
-  // sink is where the next milestone looks.
+  // group's; all three groups are later milestones, and all three read these flags
+  // rather than recomputing them. The equality and the two orderings are used - by the
+  // min/max select and by the compare group - so they are not here.
+  //
+  // The shifter's guard bit, sticky bit and retained LSB are the rounding group's, and
+  // they are folded into the same sink: the fixed-point milestone reads them out of
+  // the shifter rather than rebuilding them.
+  //
+  // They are folded into a sink rather than left open, so that the port list stays
+  // honest and the sink is where the next milestone looks.
   // ---------------------------------------------------------------------------
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_flags;
   /* verilator lint_on UNUSEDSIGNAL */
-  assign unused_flags = ^{add_carry, add_borrow, add_overflow, add_equal};
+  assign unused_flags = ^{add_carry, add_borrow, add_overflow,
+                          shift_guard, shift_sticky, shift_lsb};
 
 endmodule
 

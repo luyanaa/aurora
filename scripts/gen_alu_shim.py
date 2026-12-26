@@ -8,7 +8,7 @@ arguments) that the yosys front end does not accept. sxrv_int_pkg imports it, so
 cannot be read either.
 
 The ALU itself needs exactly two things from the integer package: the alu_func_e type
-and the eighteen AF_* constants. This script writes a package that contains only those,
+and the twenty-four AF_* constants. This script writes a package that contains only those,
 taken *from the real package* rather than copied out of it - a hand-written copy would
 drift, and a drifted copy would prove something other than what is built.
 
@@ -56,7 +56,8 @@ def main(argv):
     # The names the ALU uses have to be present, or the shim would elaborate into
     # something the proof does not talk about.
     needed = ["AF_NONE", "AF_ADD", "AF_SUB", "AF_RSUB", "AF_AND", "AF_OR", "AF_XOR",
-              "AF_SLL", "AF_SRL", "AF_SRA", "AF_MIN", "AF_MAX", "AF_MUL", "AF_MOVE"]
+              "AF_SLL", "AF_SRL", "AF_SRA", "AF_MIN", "AF_MAX", "AF_MUL", "AF_MOVE",
+              "AF_MSEQ", "AF_MSNE", "AF_MSLT", "AF_MSLTU", "AF_MSLE", "AF_MSLEU"]
     missing = [n for n in needed if not re.search(r"\b%s\b" % n, block)]
     if missing:
         print("gen_alu_shim: the enumeration is missing %s" % ", ".join(missing),

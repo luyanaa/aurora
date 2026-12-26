@@ -55,3 +55,23 @@ module int_alu_fixed #(
       .result_o(r)
   );
 endmodule
+
+
+module int_shift_fixed #(
+    parameter logic [2:0] EW = 3'b011
+) (
+    input  logic [63:0] a,
+    input  logic [63:0] b,
+    input  logic [1:0]  op,
+    input  logic [2:0]  rmode,
+    input  logic        round,
+    output logic [63:0] r,
+    output logic [7:0]  g,
+    output logic [7:0]  st,
+    output logic [7:0]  lsb
+);
+  sxrv_int_shift u (
+      .a_i(a), .b_i(b), .elem_bits_i(EW), .op_i(op), .rmode_i(rmode), .round_i(round),
+      .result_o(r), .guard_o(g), .sticky_o(st), .retained_lsb_o(lsb)
+  );
+endmodule

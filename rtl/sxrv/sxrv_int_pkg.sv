@@ -76,7 +76,19 @@ package sxrv_int_pkg;
     AF_FADD = 5'd14,  // IEEE-754 binary64
     AF_FSUB = 5'd15,
     AF_FMUL = 5'd16,
-    AF_FFMA = 5'd17   // vd = vs2 * vs1 + vd, one rounding
+    AF_FFMA = 5'd17,  // vd = vs2 * vs1 + vd, one rounding
+    // The compare group. These produce a mask - one bit per element - and not a vector of
+    // elements, so the datapath carries them out of the ALU on the mask port. The six are
+    // separate values rather than one value with a signedness bit, because the signedness
+    // is part of the *operation* (vmslt against vmsltu) and not a modifier of it: the
+    // specification attaches it to the opcode, and a decode that had to remember which
+    // opcode it came from would be a decode with two sources of truth.
+    AF_MSEQ  = 5'd18,  // vd[i] = (vs2[i] == vs1[i])
+    AF_MSNE  = 5'd19,  // vd[i] = (vs2[i] != vs1[i])
+    AF_MSLT  = 5'd20,  // vd[i] = (vs2[i] <  vs1[i]), signed
+    AF_MSLTU = 5'd21,  // vd[i] = (vs2[i] <  vs1[i]), unsigned
+    AF_MSLE  = 5'd22,  // vd[i] = (vs2[i] <= vs1[i]), signed
+    AF_MSLEU = 5'd23   // vd[i] = (vs2[i] <= vs1[i]), unsigned
   } alu_func_e;
 
   typedef enum logic [1:0] {
@@ -96,6 +108,30 @@ package sxrv_int_pkg;
     logic      rounding;      // the result rounds (the fixed-point group)
     logic      mask_dest;     // the result is a mask, not a vector of elements
   } lane_ctrl_t;
+
+  // The compare group, as a decode step.
+  //
+  // The six members share one question - is this funct6 a comparison, and which one? - and
+  // the question is asked in three formats, so it is asked once here. The answer is the
+  // operation, and AF_NONE means the funct6 is not a comparison at all.
+  //
+  // The *format* decides which members exist. The architecture gives every member a .vx
+  // form, and gives a .vi form to vmseq, vmsne, vmsleu and vmsle only: the immediate forms
+  // of vmslt and vmsltu are not encodings, because the assembler builds them out of vmsle
+  // and vmsleu with the immediate reduced by one. The two OPIVI encodings that would carry
+  // them are left undecoded, which makes them illegal instructions rather than wrong
+  // answers.
+  function automatic alu_func_e sxrv_cmp_func(input logic [5:0] f6);
+    case (f6)
+      F6_VMSEQ:  sxrv_cmp_func = AF_MSEQ;
+      F6_VMSNE:  sxrv_cmp_func = AF_MSNE;
+      F6_VMSLT:  sxrv_cmp_func = AF_MSLT;
+      F6_VMSLTU: sxrv_cmp_func = AF_MSLTU;
+      F6_VMSLE:  sxrv_cmp_func = AF_MSLE;
+      F6_VMSLEU: sxrv_cmp_func = AF_MSLEU;
+      default:   sxrv_cmp_func = AF_NONE;
+    endcase
+  endfunction
 
   // The decode: one place that says "the datapath implements this".
   //
@@ -139,6 +175,13 @@ package sxrv_int_pkg;
             F6_VSLL:  c.func = AF_SLL;
             F6_VSRL:  c.func = AF_SRL;
             F6_VSRA:  c.func = AF_SRA;
+            // The compare group. The destination is a mask, not a vector of elements, and
+            // the datapath has to be told so: the mask's layout is the packed one, and the
+            // result leaves the ALU on the mask port rather than the result port.
+            F6_VMSEQ, F6_VMSNE, F6_VMSLT, F6_VMSLTU, F6_VMSLE, F6_VMSLEU: begin
+              c.func      = sxrv_cmp_func(f6);
+              c.mask_dest = 1'b1;
+            end
             default: ;
           endcase
         end
@@ -156,6 +199,13 @@ package sxrv_int_pkg;
             F6_VSLL:  c.func = AF_SLL;
             F6_VSRL:  c.func = AF_SRL;
             F6_VSRA:  c.func = AF_SRA;
+            // The compare group has a .vx form for every one of its six members: the
+            // comparison is against the low SEW bits of x[rs1], which the lane broadcasts
+            // into every element. The destination is still a mask.
+            F6_VMSEQ, F6_VMSNE, F6_VMSLT, F6_VMSLTU, F6_VMSLE, F6_VMSLEU: begin
+              c.func      = sxrv_cmp_func(f6);
+              c.mask_dest = 1'b1;
+            end
             default: ;
           endcase
         end
@@ -172,6 +222,14 @@ package sxrv_int_pkg;
             F6_VSLL:  c.func = AF_SLL;
             F6_VSRL:  c.func = AF_SRL;
             F6_VSRA:  c.func = AF_SRA;
+            // The compare group has a .vi form for four of its six members: vmseq, vmsne,
+            // vmsleu and vmsle. The immediate is the signed five-bit one the specification
+            // gives every vector immediate, and vmsleu.vi reads it as an unsigned value -
+            // which is how the form reaches the range 2^SEW-16 to 2^SEW-1.
+            F6_VMSEQ, F6_VMSNE, F6_VMSLE, F6_VMSLEU: begin
+              c.func      = sxrv_cmp_func(f6);
+              c.mask_dest = 1'b1;
+            end
             default: ;
           endcase
         end

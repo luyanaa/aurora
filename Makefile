@@ -39,7 +39,7 @@ SFU  := rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_coeff.sv \
         rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv \
         rtl/sxrv/sxrv_sfu_lane.sv rtl/sxrv/sxrv_sfu.sv rtl/sxrv/sxrv_sfu_reduce.sv
 EXEC := $(PKG) $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_adder.sv \
-        rtl/sxrv/sxrv_int_alu.sv \
+        rtl/sxrv/sxrv_int_alu.sv rtl/sxrv/sxrv_int_shift.sv \
         rtl/sxrv/sxrv_elem_policy.sv \
         rtl/sxrv/sxrv_groupscore.sv rtl/sxrv/sxrv_lane.sv
 # The mask register's layout, shared by every consumer of a predicate.
@@ -76,6 +76,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_groupscore.sv \
         rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_adder.sv rtl/sxrv/sxrv_int_alu.sv \
+        rtl/sxrv/sxrv_int_shift.sv \
         rtl/sxrv/sxrv_elem_policy.sv \
         rtl/sxrv/sxrv_lane.sv \
         rtl/sxrv/sxrv_cvt.sv \
@@ -240,7 +241,7 @@ sim-int-alu:
 	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_int_alu --Mdir $(BUILD)/obj_int_alu \
 	  -o sim_int_alu $(PKG) rtl/sxrv/sxrv_int_adder.sv rtl/sxrv/sxrv_int_alu.sv \
-	  verif/tb_sxrv_int_alu.sv
+	  rtl/sxrv/sxrv_int_shift.sv verif/tb_sxrv_int_alu.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_int_alu/sim_int_alu
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_elem_policy --Mdir $(BUILD)/obj_int_pol \
 	  -o sim_int_pol $(PKG) rtl/sxrv/sxrv_elem_policy.sv verif/tb_sxrv_elem_policy.sv
@@ -292,7 +293,7 @@ formal-int-alu:
 	$(PYTHON) scripts/gen_alu_shim.py rtl/sxrv/sxrv_int_pkg.sv \
 	  $(BUILD)/formal/sxrv_alu_shim.sv sxrv_int_pkg
 	$(YOSYS) -p "read_verilog -sv $(BUILD)/formal/sxrv_alu_shim.sv rtl/sxrv/sxrv_int_adder.sv \
-	  rtl/sxrv/sxrv_int_alu.sv \
+	  rtl/sxrv/sxrv_int_alu.sv rtl/sxrv/sxrv_int_shift.sv \
 	  verif/formal/fv_int_alu.sv; prep -top fv_int_alu -flatten; chformal -lower -assert; \
 	  sat -verify -prove-asserts"
 

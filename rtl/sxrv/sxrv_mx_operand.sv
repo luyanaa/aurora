@@ -93,8 +93,14 @@ module sxrv_mx_operand #(
     // from "open a new one", and a store that guesses is a store that appends to a stale panel.
     input  logic                        wr_start_i,
     // The last beat of a panel: the commit. The panel becomes READY with `wr_step_i + 1` valid
-    // steps, so a pass may be shorter than the panel without the store having to know `k`.
+    // steps (or `wr1_step_i + 1` when the second lane is valid), so a pass may be shorter than
+    // the panel without the store having to know `k`.
     input  logic                        wr_commit_i,
+    // Second write lane: an adjacent step on the same panel, written atomically with lane 0.
+    // Lane 1 requires lane 0, must name `wr_step_i + 1`, and is tied low by single-beat users.
+    input  logic                        wr1_valid_i,
+    input  logic [$clog2(KM)-1:0]       wr1_step_i,
+    input  logic [N-1:0][31:0]          wr1_data_i,
     // ------------------------------------------------------------------ read (the consumer)
     input  logic [$clog2(PW)-1:0]       rd_panel_i,
     input  logic [EPW-1:0]              rd_epoch_i,
@@ -146,7 +152,10 @@ module sxrv_mx_operand #(
   logic                        wr_hit;
   logic                        step_fits;
 
-  assign step_fits = (32'(wr_step_i) < 32'(KM));
+  assign step_fits = (32'(wr_step_i) < 32'(KM)) &&
+                     (!wr1_valid_i ||
+                      ((32'(wr1_step_i) < 32'(KM)) &&
+                       (32'(wr1_step_i) == (32'(wr_step_i) + 32'd1))));
 
   // Ready is a statement about the panel the producer names, and it must not depend on `wr_valid_i`
   // - a producer that only presents `valid` when `ready` is high would deadlock against a store that
@@ -191,7 +200,8 @@ module sxrv_mx_operand #(
     end else begin
       if (wr_hit) begin
         mem_q[wr_panel_i][wr_step_i] <= wr_data_i;
-        len_q[wr_panel_i] <= LEW'(wr_step_i) + LEW'(1);
+        if (wr1_valid_i) mem_q[wr_panel_i][wr1_step_i] <= wr1_data_i;
+        len_q[wr_panel_i] <= (wr1_valid_i ? LEW'(wr1_step_i) : LEW'(wr_step_i)) + LEW'(1);
         if (wr_start_i) pstate_q[wr_panel_i] <= P_FILL;
         if (wr_commit_i) begin
           // Commit and start in the same cycle is a one-beat panel, which is legal: `start` opens
@@ -236,8 +246,18 @@ module sxrv_mx_operand #(
     if (rst_ni) begin
       // A beat whose step is past the panel is a caller that thinks the panel is deeper than it is;
       // it is dropped here rather than written past the end of the array, and said out loud.
-      if (wr_valid_i && wr_ready_o && !step_fits)
-        $fatal(1, "sxrv_mx_operand: write to step %0d of a %0d-step panel", wr_step_i, KM);
+      if (wr1_valid_i && !wr_valid_i)
+        $fatal(1, "sxrv_mx_operand: second write lane asserted without the first");
+      if (wr_valid_i && wr_ready_o) begin
+        if (32'(wr_step_i) >= 32'(KM))
+          $fatal(1, "sxrv_mx_operand: write to step %0d of a %0d-step panel", wr_step_i, KM);
+        if (wr1_valid_i && (32'(wr1_step_i) != (32'(wr_step_i) + 32'd1)))
+          $fatal(1, "sxrv_mx_operand: second lane step %0d is not adjacent to step %0d",
+                 wr1_step_i, wr_step_i);
+        if (wr1_valid_i && (32'(wr1_step_i) >= 32'(KM)))
+          $fatal(1, "sxrv_mx_operand: second lane write to step %0d of a %0d-step panel",
+                 wr1_step_i, KM);
+      end
       // A commit that does not close the fill is the producer losing track of its own panel: the
       // panel would stay FILL forever and the pass that waits for it would wait forever.
       if (wr_valid_i && wr_ready_o && wr_commit_i && (pstate_q[wr_panel_i] != P_FILL) &&

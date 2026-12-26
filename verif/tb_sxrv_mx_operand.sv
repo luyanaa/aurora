@@ -37,6 +37,7 @@ module tb_sxrv_mx_operand;
   logic                    clk;
   logic                    rst_n;
   logic                    flush;
+  logic                    clear_ready;
   logic                    wr_valid;
   logic                    wr_ready;
   logic                    wr_panel;
@@ -44,6 +45,9 @@ module tb_sxrv_mx_operand;
   logic [N-1:0][31:0]      wr_data;
   logic                    wr_start;
   logic                    wr_commit;
+  logic                    wr1_valid;
+  logic [2:0]              wr1_step;
+  logic [N-1:0][31:0]      wr1_data;
   logic                    rd_panel;
   logic [EPW-1:0]          rd_epoch;
   logic [2:0]              rd_step;
@@ -76,7 +80,7 @@ module tb_sxrv_mx_operand;
       .clk_i       (clk),
       .rst_ni      (rst_n),
       .flush_i     (flush),
-      .clear_ready_i(1'b0),
+      .clear_ready_i(clear_ready),
       .wr_valid_i  (wr_valid),
       .wr_ready_o  (wr_ready),
       .wr_panel_i  (wr_panel),
@@ -84,6 +88,9 @@ module tb_sxrv_mx_operand;
       .wr_data_i   (wr_data),
       .wr_start_i  (wr_start),
       .wr_commit_i (wr_commit),
+      .wr1_valid_i (wr1_valid),
+      .wr1_step_i  (wr1_step),
+      .wr1_data_i  (wr1_data),
       .rd_panel_i  (rd_panel),
       .rd_epoch_i  (rd_epoch),
       .rd_step_i   (rd_step),
@@ -134,7 +141,12 @@ module tb_sxrv_mx_operand;
     wr_step   = s;
     wr_start  = st;
     wr_commit = cm;
-    for (int unsigned i = 0; i < N; i++) wr_data[i] = word_of(p, ep, s, i);
+    wr1_valid = 1'b0;
+    wr1_step  = '0;
+    for (int unsigned i = 0; i < N; i++) begin
+      wr_data[i] = word_of(p, ep, s, i);
+      wr1_data[i] = '0;
+    end
     wr_valid  = 1'b1;
     settle();
     while (!wr_ready) begin
@@ -144,6 +156,34 @@ module tb_sxrv_mx_operand;
     @(posedge clk);                        // the beat lands here
     @(negedge clk);
     wr_valid  = 1'b0;
+    wr_start  = 1'b0;
+    wr_commit = 1'b0;
+  endtask
+
+  // Two adjacent steps on one panel in a single edge: lane 0 at `s`, lane 1 at `s + 1`.
+  task automatic pair_beat(input logic p, input int unsigned s, input logic st,
+                           input logic cm, input int unsigned ep);
+    @(negedge clk);
+    wr_panel   = p;
+    wr_step    = 3'(s);
+    wr1_step   = 3'(s + 1);
+    wr_start   = st;
+    wr_commit  = cm;
+    for (int unsigned i = 0; i < N; i++) begin
+      wr_data[i]  = word_of(p, ep, s, i);
+      wr1_data[i] = word_of(p, ep, s + 1, i);
+    end
+    wr_valid   = 1'b1;
+    wr1_valid  = 1'b1;
+    settle();
+    while (!wr_ready) begin
+      @(negedge clk);
+      settle();
+    end
+    @(posedge clk);
+    @(negedge clk);
+    wr_valid  = 1'b0;
+    wr1_valid = 1'b0;
     wr_start  = 1'b0;
     wr_commit = 1'b0;
   endtask
@@ -205,12 +245,16 @@ module tb_sxrv_mx_operand;
     checks = 0;
     errors = 0;
     flush = 1'b0;
+    clear_ready = 1'b0;
     wr_valid = 1'b0;
     wr_panel = 1'b0;
     wr_step = '0;
     wr_data = '0;
     wr_start = 1'b0;
     wr_commit = 1'b0;
+    wr1_valid = 1'b0;
+    wr1_step = '0;
+    wr1_data = '0;
     rd_panel = 1'b0;
     rd_epoch = '0;
     rd_step = '0;
@@ -369,6 +413,185 @@ module tb_sxrv_mx_operand;
       beat(1'b1, 3'd1, 1'b0, 1'b0, 0);
       check_int("H a fill on the read address counts nothing", longint'(perf_read[1] - pr_before),
                 0);
+    end
+
+    // ---------------------------------------------------------------- I: paired adjacent writes
+    // A pair writes two rows on one edge. Non-final pairs leave len at the highest lane written
+    // and do not publish; an odd final single and a final pair each commit once with one epoch.
+    begin : i_group
+      int unsigned pf0, pf1, ep0, ep1;
+      // Drop H's open fill on panel 1 and release panel 0 for a clean pair fill.
+      @(negedge clk);
+      flush = 1'b1;
+      @(negedge clk);
+      flush = 1'b0;
+      release_panel(1'b0);
+      pf0 = perf_fill[0];
+      ep0 = ep_next[0] + 1;
+      pair_beat(1'b0, 0, 1'b1, 1'b0, ep0);
+      check_bit("I non-final pair leaves the panel filling", ready[0], 1'b0);
+      check_int("I len is max written step + 1", longint'(len[0]), 2);
+      check_int("I non-final pair leaves epoch unchanged", longint'(epoch[0]), ep_next[0]);
+      check_int("I non-final pair counts no commit", longint'(perf_fill[0] - pf0), 0);
+      beat(1'b0, 3'd2, 1'b0, 1'b1, ep0);
+      ep_next[0] = ep0;
+      check_bit("I odd final single commits", ready[0], 1'b1);
+      check_int("I odd panel len is three", longint'(len[0]), 3);
+      check_int("I odd commit advances epoch once", longint'(epoch[0]), ep0);
+      check_int("I odd commit counts perf_fill once", longint'(perf_fill[0] - pf0), 1);
+      check_panel("I odd panel contents", 1'b0, 3);
+
+      pf0 = perf_fill[0];
+      release_panel(1'b0);
+      ep0 = ep_next[0] + 1;
+      pair_beat(1'b0, 0, 1'b1, 1'b0, ep0);
+      pair_beat(1'b0, 2, 1'b0, 1'b1, ep0);
+      ep_next[0] = ep0;
+      check_bit("I paired commit publishes the panel", ready[0], 1'b1);
+      check_int("I paired panel len is four", longint'(len[0]), 4);
+      check_int("I paired commit counts once", longint'(perf_fill[0] - pf0), 1);
+      check_panel("I paired panel contents", 1'b0, 4);
+
+      // Panel 1 is IDLE after the flush above: a pair can start and commit the whole 2-step panel.
+      pf1 = perf_fill[1];
+      ep1 = ep_next[1] + 1;
+      pair_beat(1'b1, 0, 1'b1, 1'b1, ep1);
+      ep_next[1] = ep1;
+      check_bit("I start+commit pair publishes", ready[1], 1'b1);
+      check_int("I start+commit pair len two", longint'(len[1]), 2);
+      check_int("I start+commit pair epoch once", longint'(epoch[1]), ep1);
+      check_int("I start+commit pair perf_fill once", longint'(perf_fill[1] - pf1), 1);
+      check_panel("I start+commit pair contents", 1'b1, 2);
+    end
+
+    // ---------------------------------------------------------------- J: release versus pair
+    // A READY panel is released while a pair write names it; the write is refused and the
+    // release still returns the panel to IDLE, after which the pair can open and commit it.
+    begin : j_group
+      int unsigned ep0;
+      @(negedge clk);
+      rd_panel   = 1'b0;
+      rd_epoch   = EPW'(ep_next[0]);
+      rd_release = 1'b1;
+      wr_panel   = 1'b0;
+      wr_step    = 3'd0;
+      wr1_step   = 3'd1;
+      wr_start   = 1'b1;
+      wr_commit  = 1'b0;
+      wr_valid   = 1'b1;
+      wr1_valid  = 1'b1;
+      for (int unsigned i = 0; i < N; i++) begin
+        wr_data[i]  = word_of(1'b0, ep_next[0] + 1, 0, i);
+        wr1_data[i] = word_of(1'b0, ep_next[0] + 1, 1, i);
+      end
+      settle();
+      check_bit("J READY panel refuses pair on release cycle", wr_ready, 1'b0);
+      @(posedge clk);
+      @(negedge clk);
+      rd_release = 1'b0;
+      wr_valid   = 1'b0;
+      wr1_valid  = 1'b0;
+      wr_start   = 1'b0;
+      wr1_step   = '0;
+      check_bit("J release still frees the READY panel", ready[0], 1'b0);
+      ep0 = ep_next[0] + 1;
+      pair_beat(1'b0, 0, 1'b1, 1'b1, ep0);
+      ep_next[0] = ep0;
+      check_bit("J pair opens after the release", ready[0], 1'b1);
+      check_panel("J post-release pair contents", 1'b0, 2);
+    end
+
+    // ---------------------------------------------------------------- K: flush / clear precedence
+    // The fill-level controls keep the same precedence for paired writes as for single steps:
+    // flush drops a FILL even when its pair carries the commit, and clear_ready drops both READY
+    // and FILL panels, overriding a pair commit on the same edge.
+    begin : k_group
+      int unsigned ep1;
+      release_panel(1'b1);                    // panel 1 READY from I -> IDLE
+      ep1 = ep_next[1] + 1;
+      pair_beat(1'b1, 0, 1'b1, 1'b0, ep1);    // open a pair fill
+      @(negedge clk);
+      wr_panel = 1'b1;
+      wr_step  = 3'd0;
+      wr1_step = '0;
+      wr_start = 1'b1;
+      wr_valid = 1'b0;
+      settle();
+      check_bit("K a paired FILL refuses start", wr_ready, 1'b0);
+      wr_start = 1'b0;
+      @(negedge clk);
+      flush = 1'b1;
+      @(negedge clk);
+      flush = 1'b0;
+      wr_start = 1'b1;
+      settle();
+      check_bit("K flush returns the paired fill to IDLE", wr_ready, 1'b1);
+      wr_start = 1'b0;
+
+      // Flush on the same edge as a pair commit still drops the fill instead of publishing it.
+      pair_beat(1'b1, 0, 1'b1, 1'b0, ep1);
+      @(negedge clk);
+      flush     = 1'b1;
+      wr_panel  = 1'b1;
+      wr_step   = 3'd2;
+      wr1_step  = 3'd3;
+      wr_start  = 1'b0;
+      wr_commit = 1'b1;
+      wr_valid  = 1'b1;
+      wr1_valid = 1'b1;
+      for (int unsigned i = 0; i < N; i++) begin
+        wr_data[i]  = word_of(1'b1, ep1, 2, i);
+        wr1_data[i] = word_of(1'b1, ep1, 3, i);
+      end
+      settle();
+      check_bit("K FILL accepts pair commit beside flush", wr_ready, 1'b1);
+      @(posedge clk);
+      @(negedge clk);
+      flush     = 1'b0;
+      wr_valid  = 1'b0;
+      wr1_valid = 1'b0;
+      wr_commit = 1'b0;
+      wr1_step  = '0;
+      check_bit("K flush overrides the pair commit", ready[1], 1'b0);
+      ep_next[1] = ep1;                      // commit side effects still advanced the epoch
+
+      // A committed pair panel is dropped by clear_ready.
+      ep1 = ep_next[1] + 1;
+      pair_beat(1'b1, 0, 1'b1, 1'b1, ep1);
+      ep_next[1] = ep1;
+      check_bit("K pair panel is READY before clear", ready[1], 1'b1);
+      @(negedge clk);
+      clear_ready = 1'b1;
+      @(negedge clk);
+      clear_ready = 1'b0;
+      check_bit("K clear_ready drops a paired READY panel", ready[1], 1'b0);
+
+      // clear_ready on the same edge as a pair commit overrides the publish as well.
+      ep1 = ep_next[1] + 1;
+      pair_beat(1'b1, 0, 1'b1, 1'b0, ep1);
+      @(negedge clk);
+      clear_ready = 1'b1;
+      wr_panel    = 1'b1;
+      wr_step     = 3'd2;
+      wr1_step    = 3'd3;
+      wr_start    = 1'b0;
+      wr_commit   = 1'b1;
+      wr_valid    = 1'b1;
+      wr1_valid   = 1'b1;
+      for (int unsigned i = 0; i < N; i++) begin
+        wr_data[i]  = word_of(1'b1, ep1, 2, i);
+        wr1_data[i] = word_of(1'b1, ep1, 3, i);
+      end
+      settle();
+      check_bit("K FILL accepts pair commit beside clear", wr_ready, 1'b1);
+      @(posedge clk);
+      @(negedge clk);
+      clear_ready = 1'b0;
+      wr_valid    = 1'b0;
+      wr1_valid   = 1'b0;
+      wr_commit   = 1'b0;
+      wr1_step    = '0;
+      check_bit("K clear_ready overrides the pair commit", ready[1], 1'b0);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

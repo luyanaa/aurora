@@ -44,6 +44,9 @@ module tb_sxrv_int_alu;
   sxrv_int_pkg::alu_func_e fn;
   logic                sgn;
   logic [63:0]         result;
+  // The compare group's result: one bit per element slot. It comes out on its own port
+  // and is checked against a per-element reference of its own.
+  logic [7:0]          mask;
 
   sxrv_int_alu dut (
       .a_i         (a),
@@ -51,7 +54,8 @@ module tb_sxrv_int_alu;
       .elem_bits_i (ew),
       .func_i      (fn),
       .signed_i    (sgn),
-      .result_o    (result)
+      .result_o    (result),
+      .mask_o      (mask)
   );
 
   // Combinational DUT: settle, then sample. Every drive is one vector.
@@ -89,6 +93,18 @@ module tb_sxrv_int_alu;
     endcase
   endfunction
 
+  // The six comparisons, in the order the checks use them.
+  function automatic sxrv_int_pkg::alu_func_e cmp_at(input int unsigned idx);
+    case (idx)
+      0:  cmp_at = sxrv_int_pkg::AF_MSEQ;
+      1:  cmp_at = sxrv_int_pkg::AF_MSNE;
+      2:  cmp_at = sxrv_int_pkg::AF_MSLT;
+      3:  cmp_at = sxrv_int_pkg::AF_MSLTU;
+      4:  cmp_at = sxrv_int_pkg::AF_MSLE;
+      default: cmp_at = sxrv_int_pkg::AF_MSLEU;
+    endcase
+  endfunction
+
   function automatic string func_name(input sxrv_int_pkg::alu_func_e f);
     case (f)
       sxrv_int_pkg::AF_ADD:  func_name = "add";
@@ -104,6 +120,12 @@ module tb_sxrv_int_alu;
       sxrv_int_pkg::AF_MAX:  func_name = "max";
       sxrv_int_pkg::AF_MUL:  func_name = "mul";
       sxrv_int_pkg::AF_MOVE: func_name = "move";
+      sxrv_int_pkg::AF_MSEQ:  func_name = "mseq";
+      sxrv_int_pkg::AF_MSNE:  func_name = "msne";
+      sxrv_int_pkg::AF_MSLT:  func_name = "mslt";
+      sxrv_int_pkg::AF_MSLTU: func_name = "msltu";
+      sxrv_int_pkg::AF_MSLE:  func_name = "msle";
+      sxrv_int_pkg::AF_MSLEU: func_name = "msleu";
       default:           func_name = "other";
     endcase
   endfunction
@@ -157,6 +179,37 @@ module tb_sxrv_int_alu;
         end
       end
       ref_alu = res;
+    end
+  endfunction
+
+  // The predicate reference: one element's comparison, written as a plain comparison of the
+  // two element values. The comparison is vs2 against vs1, so "less" means the *first*
+  // operand is the smaller one - and the two orderings are separate references, because
+  // the signed and the unsigned comparison of the same bit patterns differ.
+  function automatic bit ref_pred(
+      input logic [63:0]         av,
+      input logic [63:0]         bv,
+      input int unsigned         ebits,
+      input sxrv_int_pkg::alu_func_e f);
+    logic [63:0]         emask, ea, eb, ea_ext, eb_ext;
+    logic signed [63:0]  sa, sb;
+    begin
+      emask = (ebits == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << ebits) - 64'd1);
+      ea    = av & emask;
+      eb    = bv & emask;
+      ea_ext = ea[ebits-1] ? (ea | ~emask) : ea;
+      eb_ext = eb[ebits-1] ? (eb | ~emask) : eb;
+      sa = $signed(ea_ext);
+      sb = $signed(eb_ext);
+      case (f)
+        sxrv_int_pkg::AF_MSEQ:  ref_pred = (ea == eb);
+        sxrv_int_pkg::AF_MSNE:  ref_pred = (ea != eb);
+        sxrv_int_pkg::AF_MSLT:  ref_pred = (sa < sb);
+        sxrv_int_pkg::AF_MSLTU: ref_pred = (ea < eb);
+        sxrv_int_pkg::AF_MSLE:  ref_pred = (sa <= sb);
+        sxrv_int_pkg::AF_MSLEU: ref_pred = (ea <= eb);
+        default:                ref_pred = 1'b0;
+      endcase
     end
   endfunction
 
@@ -342,7 +395,66 @@ module tb_sxrv_int_alu;
     chk("unknown elem width: behaves as 64 bits rather than producing X",
         result == 64'h0000_0001_0000_0000);
 
-    // ------------------------------------------------------------- 9. random cross-check
+    // ------------------------------------------------------------- 9. the compare group
+    // The comparison is vs2 against vs1, so the predicate means "vs2 < vs1". A comparison
+    // whose operands are the wrong way round is a silent wrong answer, so it is checked
+    // with a pair that is unequal in both directions.
+    do_alu(64'h0000_0000_0000_0005, 64'h0000_0000_0000_0003, EW8,
+           sxrv_int_pkg::AF_MSLT, 1'b0);
+    chk("compare: mslt is vs2 < vs1, not vs1 < vs2", mask == 8'h00);
+    do_alu(64'h0000_0000_0000_0003, 64'h0000_0000_0000_0005, EW8,
+           sxrv_int_pkg::AF_MSLT, 1'b0);
+    // Only the low element differs; the other seven are equal, and equal is not less.
+    chk("compare: mslt is vs2 < vs1", mask == 8'h01);
+
+    // Signed against unsigned: -1 against 1 on the same bit patterns. The signedness is
+    // the opcode's, not the modifier's, so the signed check is run with the modifier
+    // clear - a decode that read the modifier would get this wrong.
+    do_alu(64'hFFFF_FFFF_FFFF_FFFF, 64'h0101_0101_0101_0101, EW8,
+           sxrv_int_pkg::AF_MSLT, 1'b0);
+    chk("compare: mslt is signed even when the signedness modifier is clear",
+        mask == 8'hFF);
+    do_alu(64'hFFFF_FFFF_FFFF_FFFF, 64'h0101_0101_0101_0101, EW8,
+           sxrv_int_pkg::AF_MSLTU, 1'b0);
+    chk("compare: msltu is unsigned on the same bit patterns", mask == 8'h00);
+
+    // Equal and not equal.
+    do_alu(64'hA5A5_A5A5_A5A5_A5A5, 64'hA5A5_A5A5_A5A5_A5A5, EW8,
+           sxrv_int_pkg::AF_MSEQ, 1'b0);
+    chk("compare: mseq is true when the elements are equal", mask == 8'hFF);
+    do_alu(64'hA5A5_A5A5_A5A5_A5A5, 64'h5A5A_5A5A_5A5A_5A5A, EW8,
+           sxrv_int_pkg::AF_MSNE, 1'b0);
+    chk("compare: msne is true when the elements differ", mask == 8'hFF);
+
+    // "Less than or equal" is the order or the equality, not a third comparison.
+    do_alu(64'h0000_0000_0000_0005, 64'h0000_0000_0000_0005, EW8,
+           sxrv_int_pkg::AF_MSLE, 1'b0);
+    chk("compare: msle is true when the elements are equal", mask == 8'hFF);
+    do_alu(64'h0000_0000_0000_0003, 64'h0000_0000_0000_0005, EW8,
+           sxrv_int_pkg::AF_MSLE, 1'b0);
+    chk("compare: msle is true when the elements are ordered", mask == 8'hFF);
+    do_alu(64'h0000_0000_0000_0005, 64'h0000_0000_0000_0003, EW8,
+           sxrv_int_pkg::AF_MSLE, 1'b0);
+    // The low element is the other way round; the other seven are equal, and equal is
+    // less than or equal.
+    chk("compare: msle is false when the elements are the other way round",
+        mask == 8'hFE);
+
+    // The slots that hold no element. At 64 bits only slot 0 holds one, and the other
+    // seven are not elements: they must not be reported as "not equal" by the comparison
+    // that inverts a flag.
+    do_alu(64'h0000_0000_0000_0001, 64'h0000_0000_0000_0002, EW64,
+           sxrv_int_pkg::AF_MSNE, 1'b0);
+    chk("compare: at 64 bits only the one element is compared", mask == 8'h01);
+    do_alu(64'h0000_0000_0000_0001, 64'h0000_0000_0000_0002, EW64,
+           sxrv_int_pkg::AF_MSEQ, 1'b0);
+    chk("compare: a slot with no element is not equal to anything", mask == 8'h00);
+    do_alu(64'h0000_0000_0000_0001, 64'h0000_0000_0000_0002, EW32,
+           sxrv_int_pkg::AF_MSNE, 1'b0);
+    // The low element differs; the high one is equal, and equal is not "not equal".
+    chk("compare: at 32 bits only the two elements are compared", mask == 8'h01);
+
+    // ------------------------------------------------------------- 10. random cross-check
     // Every operation, at 16 and 32 bits, against the per-element reference. Each element's
     // result is its own check, so a single wrong lane is named and counted separately.
     for (int unsigned wi = 0; wi < 2; wi++) begin
@@ -368,6 +480,36 @@ module tb_sxrv_int_alu;
             chk($sformatf("random %0d-bit %s lane %0d", ebits, func_name(f), l),
                 got_lane == exp_lane);
           end
+        end
+      end
+    end
+
+    // The compare group against its own reference, at every width the datapath carries.
+    // The predicate of each element is a check of its own, so a wrong slot is named.
+    for (int unsigned wi = 0; wi < 4; wi++) begin
+      case (wi)
+        0: begin ebits = 8;  code = EW8;  end
+        1: begin ebits = 16; code = EW16; end
+        2: begin ebits = 32; code = EW32; end
+        default: begin ebits = 64; code = EW64; end
+      endcase
+      n = 64 / ebits;
+      for (opi = 0; opi < 6; opi++) begin
+        f = cmp_at(opi);
+        for (vi = 0; vi < 8; vi++) begin
+          aa = {$urandom, $urandom};
+          bb = {$urandom, $urandom};
+          do_alu(aa, bb, code, f, 1'(vi & 1));
+          for (l = 0; l < n; l++) begin
+            got_lane = mask[l];
+            exp_lane = ref_pred(aa >> (l * ebits), bb >> (l * ebits), ebits, f);
+            chk($sformatf("random compare %0d-bit %s element %0d", ebits, func_name(f), l),
+                got_lane == exp_lane);
+          end
+          // The slots past the width's element count are not elements and must stay clear.
+          for (l = n; l < 8; l++)
+            chk($sformatf("random compare %0d-bit %s slot %0d is not an element",
+                          ebits, func_name(f), l), mask[l] == 1'b0);
         end
       end
     end

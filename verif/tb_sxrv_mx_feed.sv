@@ -13,7 +13,7 @@
 //   A  a four-step A panel assembled from 16 beats commits at epoch 1, len 4, exact data;
 //   B  the same for B and the panel-state READY transitions;
 //   C  claim moves READY -> ACTIVE, an active buffer refuses DMA beats until release, and
-//      release moves ACTIVE -> RELEASE -> FREE;
+//      release moves ACTIVE -> FREE directly;
 //   D  a mid-transfer error aborts the fill without a commit and a clean refill succeeds;
 //   E  ping-pong: panel 1 can be claimed ACTIVE while panel 0 is refilled and committed;
 //   F  a packed INT8 byte stream in the +0x1000 window expands to one live byte per word.
@@ -55,9 +55,15 @@ module tb_sxrv_mx_feed;
   logic        a_en, a_start, a_commit, a_panel, a_ready;
   logic [2:0]  a_step;
   logic [N-1:0][31:0] a_data;
+  logic        a_en1;
+  logic [2:0]  a_step1;
+  logic [N-1:0][31:0] a_data1;
   logic        b_en, b_start, b_commit, b_panel, b_ready;
   logic [2:0]  b_step;
   logic [N-1:0][31:0] b_data;
+  logic        b_en1;
+  logic [2:0]  b_step1;
+  logic [N-1:0][31:0] b_data1;
   logic        claim_valid, claim_panel, release_valid, release_panel;
   logic        cancel_valid, cancel_panel;
   logic        abort;
@@ -93,6 +99,9 @@ module tb_sxrv_mx_feed;
       .a_wr_panel_o         (a_panel),
       .a_wr_step_o          (a_step),
       .a_wr_data_o          (a_data),
+      .a_wr1_en_o           (a_en1),
+      .a_wr1_step_o         (a_step1),
+      .a_wr1_data_o         (a_data1),
       .a_wr_ready_i         (a_ready),
       .b_wr_en_o            (b_en),
       .b_wr_start_o         (b_start),
@@ -100,6 +109,9 @@ module tb_sxrv_mx_feed;
       .b_wr_panel_o         (b_panel),
       .b_wr_step_o          (b_step),
       .b_wr_data_o          (b_data),
+      .b_wr1_en_o           (b_en1),
+      .b_wr1_step_o         (b_step1),
+      .b_wr1_data_o         (b_data1),
       .b_wr_ready_i         (b_ready),
       .panel_claim_valid_i  (claim_valid),
       .panel_claim_panel_i  (claim_panel),
@@ -141,6 +153,9 @@ module tb_sxrv_mx_feed;
       .wr_data_i   (a_data),
       .wr_start_i  (a_start),
       .wr_commit_i (a_commit),
+      .wr1_valid_i (a_en1),
+      .wr1_step_i  (a_step1),
+      .wr1_data_i  (a_data1),
       .rd_panel_i  (rd_panel),
       .rd_epoch_i  (rd_epoch),
       .rd_step_i   (rd_step),
@@ -168,6 +183,9 @@ module tb_sxrv_mx_feed;
       .wr_data_i   (b_data),
       .wr_start_i  (b_start),
       .wr_commit_i (b_commit),
+      .wr1_valid_i (b_en1),
+      .wr1_step_i  (b_step1),
+      .wr1_data_i  (b_data1),
       .rd_panel_i  (rd_panel),
       .rd_epoch_i  (rd_epoch),
       .rd_step_i   (rd_step),
@@ -180,6 +198,21 @@ module tb_sxrv_mx_feed;
       .perf_fill_o (b_fill_c),
       .perf_read_o (b_read_c)
   );
+
+  // ------------------------------------------------------------------ paired-lane observations
+  int unsigned a_pairs = 0;
+  int unsigned b_pairs = 0;
+  int unsigned pair_proto_err = 0;
+  always @(posedge clk) begin
+    if (rst_n) begin
+      if (a_en && a_ready && a_en1) a_pairs = a_pairs + 1;
+      if (b_en && b_ready && b_en1) b_pairs = b_pairs + 1;
+      if (a_en1 && !a_en) pair_proto_err = pair_proto_err + 1;
+      if (b_en1 && !b_en) pair_proto_err = pair_proto_err + 1;
+      if (a_en1 && (int'(a_step1) != (int'(a_step) + 1))) pair_proto_err = pair_proto_err + 1;
+      if (b_en1 && (int'(b_step1) != (int'(b_step) + 1))) pair_proto_err = pair_proto_err + 1;
+    end
+  end
 
   // ------------------------------------------------------------------ helpers
   function automatic logic [31:0] word_of(input logic op, input logic panel,
@@ -388,13 +421,13 @@ module tb_sxrv_mx_feed;
       idle_cycle();
       check("C a replayed claim takes the preserved panel again",
             (panel_state[0] == 3'd3) && (panel_state[2] == 3'd3));
-      // Release the claimed panel: RELEASE for one cycle, then FREE, and the store returns IDLE.
+      // Release the claimed panel: it returns to FREE in one edge, and the store returns IDLE.
       do_release(1'b0, 4'd1);
       #0;
       check("C store released panel 0", !a_rdy[0] || !b_rdy[0]);
       idle_cycle();
-      check("C feed shows RELEASE then FREE",
-            (panel_state[0] == 3'd4) || (panel_state[0] == 3'd0));
+      check("C feed shows FREE after release",
+            (panel_state[0] == 3'd0) && (panel_state[2] == 3'd0));
       idle_cycle();
       check("C panel 0 is FREE after release",
             (panel_state[0] == 3'd0) && (panel_state[2] == 3'd0) &&
@@ -510,6 +543,147 @@ module tb_sxrv_mx_feed;
             (panel_state[1] == 3'd0) && (panel_state[3] == 3'd0) &&
             !a_rdy[1] && !b_rdy[1]);
     end
+
+    // ---------------------------------------------------------------- G: EOL reserve and pairs
+    // A packed row revealed step by step before its EOL: the newest complete step is held in
+    // reserve and no pair may cross it, so after three beats of a four-step row len is two and
+    // no pair has fired. The EOL then releases the reserve and the final pair commits in one edge.
+    begin
+      logic [63:0] d;
+      int unsigned ap0, epA, bad;
+      epA = int'(a_epoch[1]) + 1;
+      ap0 = a_pairs;
+      for (int unsigned st = 0; st < 3; st++) begin
+        d = '0;
+        for (int unsigned w = 0; w < 8; w++)
+          d[w*8 +: 8] = word_of(1'b0, 1'b1, st, w)[7:0];
+        send_beat(PANEL_BASE + 32'h1400 + st*8, d, 1'b0);
+      end
+      repeat (8) @(negedge clk);
+      check("G before EOL: newest complete step is held in reserve",
+            (panel_state[1] == 3'd1) && !a_rdy[1] && (a_len[1] == 4'd2) &&
+            (a_pairs == ap0));
+      d = '0;
+      for (int unsigned w = 0; w < 8; w++)
+        d[w*8 +: 8] = word_of(1'b0, 1'b1, 3, w)[7:0];
+      send_beat(PANEL_BASE + 32'h1400 + 3*8, d, 1'b1);
+      repeat (8) @(negedge clk);
+      check("G EOL pair commits the four-step panel",
+            (panel_state[1] == 3'd2) && a_rdy[1] && (a_len[1] == 4'd4) &&
+            (a_epoch[1] == 4'(epA)) && (a_pairs > ap0));
+      bad = 0;
+      for (int unsigned st = 0; st < 4; st++) begin
+        @(negedge clk);
+        rd_panel = 1'b1;
+        rd_epoch = 4'(epA);
+        rd_step  = 3'(st);
+        #0;
+        for (int unsigned w = 0; w < 8; w++)
+          if (!a_rvalid || (a_rdata[w] !== {24'd0, word_of(1'b0, 1'b1, st, w)[7:0]}))
+            bad++;
+      end
+      check("G EOL-paired panel data exact over four steps", bad == 0);
+    end
+
+    // ---------------------------------------------------------------- H: odd K paired delivery
+    // A three-step packed panel on both operands: the emitter writes the first single step, then
+    // the remaining adjacent pair carries the commit. Both A and B exercise the paired lane.
+    begin
+      logic [63:0] d;
+      int unsigned epA, epB, ap0, bp0, bad;
+      do_claim(1'b0);
+      idle_cycle();
+      do_release(1'b0, 4'd2);
+      idle_cycle();
+      check("H panel 0 is free for odd-K refill",
+            (panel_state[0] == 3'd0) && (panel_state[2] == 3'd0) &&
+            !a_rdy[0] && !b_rdy[0]);
+      epA = int'(a_epoch[0]) + 1;
+      epB = int'(b_epoch[0]) + 1;
+      ap0 = a_pairs;
+      bp0 = b_pairs;
+      for (int unsigned op = 0; op < 2; op++) begin
+        for (int unsigned st = 0; st < 3; st++) begin
+          d = '0;
+          for (int unsigned w = 0; w < 8; w++)
+            d[w*8 +: 8] = word_of(1'(op), 1'b0, st, w)[7:0];
+          send_beat(PANEL_BASE + (op ? 32'h1800 : 32'h1000) + st*8,
+                    d, (st == 2));
+        end
+      end
+      repeat (10) @(negedge clk);
+      check("H odd-K panels commit with length three",
+            (panel_state[0] == 3'd2) && (panel_state[2] == 3'd2) &&
+            a_rdy[0] && b_rdy[0] && (a_len[0] == 4'd3) && (b_len[0] == 4'd3) &&
+            (a_epoch[0] == 4'(epA)) && (b_epoch[0] == 4'(epB)));
+      check("H both operand emitters used a paired write",
+            (a_pairs > ap0) && (b_pairs > bp0));
+      bad = 0;
+      for (int unsigned st = 0; st < 3; st++) begin
+        @(negedge clk);
+        rd_panel = 1'b0;
+        rd_epoch = 4'(epA);
+        rd_step  = 3'(st);
+        #0;
+        for (int unsigned w = 0; w < 8; w++)
+          if (!a_rvalid || (a_rdata[w] !== {24'd0, word_of(1'b0, 1'b0, st, w)[7:0]}))
+            bad++;
+        @(negedge clk);
+        rd_panel = 1'b0;
+        rd_epoch = 4'(epB);
+        rd_step  = 3'(st);
+        #0;
+        for (int unsigned w = 0; w < 8; w++)
+          if (!b_rvalid || (b_rdata[w] !== {24'd0, word_of(1'b1, 1'b0, st, w)[7:0]}))
+            bad++;
+      end
+      check("H odd-K paired data exact on both operands", bad == 0);
+      do_claim(1'b0);
+      idle_cycle();
+      do_release(1'b0, 4'(epA));
+      idle_cycle();
+      idle_cycle();
+      check("H odd-K panel pair released to free",
+            (panel_state[0] == 3'd0) && (panel_state[2] == 3'd0));
+    end
+
+    // ---------------------------------------------------------------- I: error cancels a pair
+    // An error after two packed beats cancels the pending fill and its emitter; no commit is
+    // counted, the panel stays FREE, and a clean packed refill afterwards succeeds.
+    begin
+      logic [63:0] d;
+      int unsigned c0, ab0, epA;
+      c0  = perf_commits;
+      ab0 = perf_aborts;
+      for (int unsigned st = 0; st < 2; st++) begin
+        d = '0;
+        for (int unsigned w = 0; w < 8; w++)
+          d[w*8 +: 8] = word_of(1'b0, 1'b0, st, w)[7:0];
+        send_beat(PANEL_BASE + 32'h1000 + st*8, d, 1'b0);
+      end
+      idle_cycle();
+      check("I packed partial fill is in progress",
+            (panel_state[0] == 3'd1) && !a_rdy[0]);
+      send_beat(PANEL_BASE + 32'h1000 + 2*8, 64'h0, 1'b0, 1'b1, 1'b0);
+      check("I error aborts the packed fill without a commit",
+            (panel_state[0] == 3'd0) && !a_rdy[0] &&
+            (perf_commits == c0) && (perf_aborts > ab0));
+      send_beat(PANEL_BASE + 32'h1000 + 2*8, 64'h0, 1'b1, 1'b0, 1'b0);
+      idle_cycle();
+      epA = int'(a_epoch[0]) + 1;
+      for (int unsigned st = 0; st < 2; st++) begin
+        d = '0;
+        for (int unsigned w = 0; w < 8; w++)
+          d[w*8 +: 8] = word_of(1'b0, 1'b0, st, w)[7:0];
+        send_beat(PANEL_BASE + 32'h1000 + st*8, d, (st == 1));
+      end
+      repeat (8) @(negedge clk);
+      check("I clean packed refill after error commits",
+            (panel_state[0] == 3'd2) && a_rdy[0] && (a_len[0] == 4'd2) &&
+            (a_epoch[0] == 4'(epA)) && (perf_commits == c0 + 1));
+    end
+
+    check("paired lane protocol always respects lane0/adjacency", pair_proto_err == 0);
 
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_mx_feed: %0d errors", errors);

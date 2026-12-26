@@ -151,6 +151,10 @@ module sxrv_mx_tilemap #(
     // A committed version has to go back to its SRAM home before the pass can be allocated. The
     // caller drains it (a pass of the same shape with `store`) and then pulses `evict_ack_i`.
     output logic                        evict_valid_o,
+    // Registered eviction in progress only. Unlike evict_valid_o it does not include the
+    // combinational want_evict term, so the caller's dispatch-ready cannot feed back through
+    // a same-cycle start request.
+    output logic                        evict_busy_o,
     output logic [2:0]                  evict_id_o,
     output logic [$clog2(NSLOT)-1:0]    evict_slot_o,
     input  logic                        evict_ack_i,
@@ -313,6 +317,7 @@ module sxrv_mx_tilemap #(
   assign want_evict = start_valid_i && !pend_q.valid && !evict_q && !alloc_ok && have_victim;
 
   assign evict_valid_o = evict_q | want_evict;
+  assign evict_busy_o  = evict_q;
   assign evict_id_o    = evict_q ? evict_acc_q  : victim_acc;
   assign evict_slot_o  = evict_q ? evict_slot_q : victim_slot;
 
