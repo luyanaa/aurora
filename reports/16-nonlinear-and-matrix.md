@@ -3129,10 +3129,10 @@ milestone (not claimed here).
 | `tb_sxrv_sfu_reduce` (`make sim-sfu`) | ordered vs unordered sum, max/min, NaN/Inf/FTZ flags, 8 integer ops at EW=32 plus EW=64 sum/min | **23 checks, 0 errors** |
 | `tb_sxrv_sfu_fpu` (`make sim-sfu-micro-fpu`) | real cvfpu two-stage multi-cycle, credit/backpressure, flush with outstanding FMA, packed FP32 true-FMA, FP64 OF\|NX, RUP | **18 checks, 0 errors** |
 | `tb_sxrv_core` T33–T45, Path B | new sin/cos/cosh end-to-end, external-descriptor table load/select/faults (T40), SEW16 FP16/BF16 arithmetic with native `vle16`/`vse16` + BF16 overflow fflags (T41), compare/shift/mask group (T42–T44), SEW16/SEW8 memory path, width-fault matrix, masked vma policies (T45), old SFU suite, vl=0, VFU/SFU overlap, kill | **308 checks, 0 errors** |
-| `tb_sxrv_core` T33–T41, Path A behaviour (`sim-sfu-core-micro`) | same suite plus zero VFU/SFU overlap and Path-A table-op faults | **228 checks, 0 errors** |
-| `tb_sxrv_core` Path A real cvfpu (`sim-sfu-core-micro-fpu`) | T4c/T4d fflags/frm + T38 VFU→SFU→VFU handoff under RUP + T33–T41 | **228 checks, 0 errors** (real cvfpu) |
+| `tb_sxrv_core` T33–T45, Path A behaviour (`sim-sfu-core-micro`) | same suite plus zero VFU/SFU overlap and Path-A table-op faults | **302 checks, 0 errors** |
+| `tb_sxrv_core` Path A real cvfpu (`sim-sfu-core-micro-fpu`) | T4c/T4d fflags/frm + T38 VFU→SFU→VFU handoff under RUP + T33–T45 | **302 checks, 0 errors** (real cvfpu) |
 | `tb_sxrv_fp8cvt` (`make sim-fp8cvt`) | exhaustive FP8 widening (256 patterns × 3 formats × 2 variants), narrowing with inv_scale 1.0/0.5 incl. RNE ties/saturation/Inf/NaN/subnormals/flags, cap+SEW+vm+vs1 faults, narrow↔widen dependency chains, byte-layout | **103 checks, 0 errors** (behavioural and real cvfpu builds) |
-| `sim-fpu` (`tb_sxrv_fp_fma` / `tb_sxrv_lane` / `tb_sxrv_core`) | 62 + 148 + 234 checks; real cvfpu Path-B core, L15/L16/L23 odd-vl masking, L24 packed FP16/BF16 lane checks, T40/T41 | **all 0 errors** |
+| `sim-fpu` (`tb_sxrv_fp_fma` / `tb_sxrv_lane` / `tb_sxrv_core`) | 62 + 160 + 308 checks; real cvfpu Path-B core, L15/L16/L23 odd-vl masking, L24 packed FP16/BF16 lane checks, T40/T41/T45 | **all 0 errors** |
 | `make gen-test` / `gen-check` / `make sfu-gen-check` | 16 generator unit tests + header/report drift + deterministic 3 456-entry ROM / 2 536-vector regeneration | **pass** |
 | `make ppa-sfu` | V0–V4 small-point sky130 measurements + conflict model + ROM option extrapolation | **prints comparison tables** |
 
