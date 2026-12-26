@@ -119,6 +119,23 @@ module sxrv_lane #(
     output logic [1:0][3:0]              sfu_coeff_tbl_o,
     output logic [1:0][8:0]              sfu_coeff_seg_o,
     input  logic [1:0][63:0]             sfu_coeff_data_i,
+    // ---------------------------------------------------------------- FP8 conversion engine
+    // The conversion engine (in the VFU) borrows the lane's dedicated SFU read
+    // port and SFU write port when cvt_active_i is high; the lane's own SFU
+    // engine is held idle for the conversion operation.
+    input  logic                         cvt_active_i,
+    input  logic                         cvt_rd_en_i,
+    input  logic [$clog2(REGS)-1:0]      cvt_rd_reg_i,
+    input  logic [$clog2(ELEMS)-1:0]     cvt_rd_elem_i,
+    output logic                         cvt_rd_accept_o,
+    output logic                         cvt_rd_valid_o,
+    output logic [EBITS-1:0]             cvt_rd_data_o,
+    input  logic                         cvt_wr_en_i,
+    input  logic [$clog2(ELEMS)-1:0]     cvt_wr_elem_i,
+    input  logic [EBITS-1:0]             cvt_wr_data_i,
+    input  logic [EBITS/8-1:0]           cvt_wr_be_i,
+    output logic                         cvt_wr_accept_o,
+    input  logic                         cvt_lane_done_i,
     // The requested rounding mode cannot be honoured by the compiled macro-cell. Raised on the
     // start cycle so the VFU turns it into a precise fault instead of a silently rounded result.
     output logic                         fault_o,
@@ -316,6 +333,13 @@ module sxrv_lane #(
   logic [BE_W-1:0]              sfu_wr_be;
   logic                         sfu_done_int, sfu_busy_int;
   logic [4:0]                   sfu_flags_int;
+  // Muxed SFU/conversion port requests and status.
+  logic                         sfu_cvt_op, sfu_done_m;
+  logic                         sfu_rd_en_m, sfu_wr_en_m;
+  logic [$clog2(REGS)-1:0]      sfu_rd_reg_m;
+  logic [EW-1:0]                sfu_rd_elem_m, sfu_wr_elem_m;
+  logic [EBITS-1:0]             sfu_wr_data_m;
+  logic [BE_W-1:0]              sfu_wr_be_m;
   logic                         sfu_src_ready;
   logic [1:0][3:0]              sfu_coeff_tbl;
   logic [1:0][8:0]              sfu_coeff_seg;
@@ -476,6 +500,25 @@ module sxrv_lane #(
   // The query element is req_elem for the three operand ports because that is the granule rd_elem
   // addresses, and the drain's own address for the fourth.
   // -----------------------------------------------------------------------------
+  // ---------------------------------------------------------------- conversion port mux
+  // When the VFU conversion engine owns this lane, its read/write requests are
+  // presented on the same dedicated SFU read port and wr2 write port that the
+  // in-lane SFU engine uses.  The mux sits before the groupscore query so a
+  // conversion read is gated by the same per-granule source-readiness frontier.
+  assign sfu_cvt_op    = sxrv_sfu_pkg::sfu_op_is_cvt(sfu_op_i);
+  assign sfu_rd_en_m   = cvt_active_i ? cvt_rd_en_i   : sfu_rd_en_req;
+  assign sfu_rd_reg_m  = cvt_active_i ? cvt_rd_reg_i  : sfu_rd_reg_req;
+  assign sfu_rd_elem_m = cvt_active_i ? cvt_rd_elem_i : sfu_rd_elem_req;
+  assign sfu_wr_en_m   = cvt_active_i ? cvt_wr_en_i   : sfu_wr_en;
+  assign sfu_wr_elem_m = cvt_active_i ? cvt_wr_elem_i : sfu_wr_elem;
+  assign sfu_wr_data_m = cvt_active_i ? cvt_wr_data_i : sfu_wr_data;
+  assign sfu_wr_be_m   = cvt_active_i ? cvt_wr_be_i   : sfu_wr_be;
+  assign sfu_done_m    = cvt_active_i ? cvt_lane_done_i : sfu_done_int;
+
+  assign cvt_rd_accept_o = rd_gnt[SFU_PORT];
+  assign cvt_rd_valid_o  = rd_valid[SFU_PORT];
+  assign cvt_rd_data_o   = rd_data[SFU_PORT];
+
   logic [5:0]  src_ready;
   logic [5:0][sxrv_pkg::PR_BITS-1:0] gs_q_pr;
   logic [5:0][EW-1:0]                gs_q_elem;
@@ -485,13 +528,13 @@ module sxrv_lane #(
     gs_q_pr[2] = pr_acc_i;
     gs_q_pr[3] = sxrv_pkg::PR_BITS'(drain_reg_i);
     gs_q_pr[4] = sxrv_pkg::PR_BITS'(drain_reg_i);
-    gs_q_pr[5] = sxrv_pkg::PR_BITS'(sfu_rd_reg_req);
+    gs_q_pr[5] = sxrv_pkg::PR_BITS'(sfu_rd_reg_m);
     gs_q_elem[0] = req_elem;
     gs_q_elem[1] = req_elem;
     gs_q_elem[2] = req_elem;
     gs_q_elem[3] = drain_elem_i;
     gs_q_elem[4] = EW'(int'(drain_elem_i) | (FILL_GRANS - 1));
-    gs_q_elem[5] = sfu_rd_elem_req;
+    gs_q_elem[5] = sfu_rd_elem_m;
   end
   assign sfu_src_ready = src_ready[5];
   assign sfu_dst_cur   = sfu_start_i ? sfu_pr_dst_i : sfu_dst_q;
@@ -546,10 +589,10 @@ module sxrv_lane #(
       .start_b_i     (sfu_start_i),
       .writes_vreg_b_i(1'b1),
       .pr_dst_b_i    (sfu_dst_cur),
-      .finish_b_i    (sfu_done_int),
+      .finish_b_i    (sfu_done_m),
       .wr_b_valid_i  (sfu_wr_accept),
       .wr_b_pr_i     (sfu_dst_cur),
-      .wr_b_elem_i   (sfu_wr_elem),
+      .wr_b_elem_i   (sfu_wr_elem_m),
       .wr0_valid_i   (wr0_en),
       .wr0_pr_i      (pr_dst_i),
       .wr0_elem_i    ($clog2(ELEMS)'(wr0_elem)),
@@ -619,9 +662,9 @@ module sxrv_lane #(
     // Dedicated SFU read port: always presented (independent of drain/VFU).  The
     // groupscore query port 5 gates it by source readiness; the bank arbiter gives
     // drain first, then SFU, then the VFU ports, so a conflict simply retries.
-    rd_en[SFU_PORT]   = sfu_rd_en_req && sfu_src_ready && !flush_i;
-    rd_reg[SFU_PORT]  = sfu_rd_reg_req;
-    rd_elem[SFU_PORT] = sfu_rd_elem_req;
+    rd_en[SFU_PORT]   = sfu_rd_en_m && sfu_src_ready && !flush_i;
+    rd_reg[SFU_PORT]  = sfu_rd_reg_m;
+    rd_elem[SFU_PORT] = sfu_rd_elem_m;
   end
 
   sxrv_vrf #(
@@ -648,11 +691,11 @@ module sxrv_lane #(
       .wr0_data_i  (wr0_data),
       .wr0_be_i    (wr0_be),
       .wr0_ready_o (wr0_ready),
-      .wr2_en_i    (sfu_wr_en && !flush_i),
+      .wr2_en_i    (sfu_wr_en_m && !flush_i),
       .wr2_reg_i   (sfu_dst_cur[$clog2(REGS)-1:0]),
-      .wr2_elem_i  (sfu_wr_elem),
-      .wr2_data_i  (sfu_wr_data),
-      .wr2_be_i    (sfu_wr_be),
+      .wr2_elem_i  (sfu_wr_elem_m),
+      .wr2_data_i  (sfu_wr_data_m),
+      .wr2_be_i    (sfu_wr_be_m),
       .wr2_ready_o (sfu_wr_ready),
       .wr1_en_i    (fill_en_i),
       .wr1_reg_i   (fill_reg_i),
@@ -918,7 +961,7 @@ module sxrv_lane #(
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
       .flush_i      (flush_i),
-      .start_i      (sfu_start_i),
+      .start_i      (sfu_start_i && !sfu_cvt_op),
       .op_i         (sfu_op_i),
       .pr_src2_i    (sfu_pr_src2_i),
       .pr_dst_i     (sfu_pr_dst_i),
@@ -954,8 +997,8 @@ module sxrv_lane #(
       .flags_o      (sfu_flags_int)
   );
 
-  assign sfu_busy_o      = sfu_busy_int;
-  assign sfu_done_o      = sfu_done_int;
+  assign sfu_busy_o      = cvt_active_i ? 1'b1 : sfu_busy_int;
+  assign sfu_done_o      = sfu_done_m;
   assign sfu_flags_o     = sfu_flags_int;
   assign sfu_coeff_tbl_o = sfu_coeff_tbl;
   assign sfu_coeff_seg_o = sfu_coeff_seg;
@@ -963,7 +1006,8 @@ module sxrv_lane #(
   assign sfu_rd_accept = rd_gnt[SFU_PORT];
   assign sfu_rd_valid  = rd_valid[SFU_PORT];
   assign sfu_rd_data   = rd_data[SFU_PORT];
-  assign sfu_wr_accept = sfu_wr_ready && sfu_wr_en && !flush_i;
+  assign sfu_wr_accept = sfu_wr_ready && sfu_wr_en_m && !flush_i;
+  assign cvt_wr_accept_o = sfu_wr_accept;
 
   // Rounding mode support. `is_fp_op` reads the registered op and is therefore stale on the
   // start cycle, so this decodes the instruction the lane is being started with instead.

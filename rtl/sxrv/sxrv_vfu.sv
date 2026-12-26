@@ -70,9 +70,13 @@ module sxrv_vfu #(
     input  logic [sxrv_pkg::PR_BITS-1:0] sfu_pr_acc_i,
     input  logic [N_LANES-1:0][$clog2(2*ELEMS+1)-1:0] sfu_elems_i,
     input  logic                         sfu_vta_i,
+    input  logic [63:0]                  sfu_vl_i,
+    input  logic                         sfu_altfmt_i,
+    input  logic [31:0]                  sfu_scalar_i,
     output logic [N_LANES-1:0]           sfu_lane_busy_o,
     output logic [N_LANES-1:0]           sfu_lane_done_o,
     output logic [N_LANES-1:0][4:0]      sfu_lane_flags_o,
+    output logic [4:0]                   cvt_flags_o,
     // ------------------------------------------------------------ loader fill (per lane)
     input  logic [N_LANES-1:0]                        fill_en_i,
     input  logic [N_LANES-1:0][$clog2(REGS)-1:0]      fill_reg_i,
@@ -247,6 +251,94 @@ module sxrv_vfu #(
       .coeff_o(sfu_coeff_data_flat)
   );
 
+  // ---------------------------------------------------------------------------
+  // FP8 conversion engine.  It sits at VFU level (it drives the lanes' SFU
+  // dedicated read/write ports directly) and is started by the SFU controller's
+  // broadcast start when the operation is a conversion.  It carries its own
+  // packed binary32 multiplier cell for the narrowing x*inv_scale step.
+  // ---------------------------------------------------------------------------
+  logic [N_LANES-1:0]                    cvt_rd_en, cvt_rd_accept, cvt_rd_valid;
+  logic [N_LANES-1:0][$clog2(REGS)-1:0]  cvt_rd_reg;
+  logic [N_LANES-1:0][$clog2(ELEMS)-1:0] cvt_rd_elem, cvt_wr_elem;
+  logic [N_LANES-1:0][EBITS-1:0]         cvt_rd_data, cvt_wr_data;
+  logic [N_LANES-1:0]                    cvt_wr_en, cvt_wr_accept;
+  logic [N_LANES-1:0][EBITS/8-1:0]       cvt_wr_be;
+  logic [N_LANES-1:0]                    cvt_lane_done;
+  logic                                  cvt_active;
+  logic                                  sfu_start_cvt;
+  logic                                  cvt_fp_valid, cvt_fp_ready, cvt_fp_valid_i;
+  logic [1:0]                            cvt_fp_op;
+  logic [2:0]                            cvt_fp_fmt;
+  logic [63:0]                           cvt_fp_a, cvt_fp_b, cvt_fp_c;
+  logic [63:0]                           cvt_fp_result;
+  logic [4:0]                            cvt_fp_status;
+
+  assign sfu_start_cvt = sfu_start_i && sxrv_sfu_pkg::sfu_op_is_cvt(sfu_op_i);
+
+  sxrv_cvt #(
+      .N_LANES (N_LANES),
+      .REGS    (REGS),
+      .ELEMS   (ELEMS),
+      .EBITS   (EBITS)
+  ) u_cvt (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .flush_i     (flush_i),
+      .start_i     (sfu_start_cvt),
+      .op_i        (sfu_op_i),
+      .vl_i        (sfu_vl_i),
+      .scalar_i    (sfu_scalar_i),
+      .altfmt_i    (sfu_altfmt_i),
+      .vta_i       (sfu_vta_i),
+      .src_pr_i    (sfu_pr_src2_i),
+      .dst_pr_i    (sfu_pr_dst_i),
+      .acc_pr_i    (sfu_pr_acc_i),
+      .rd_en_o     (cvt_rd_en),
+      .rd_reg_o    (cvt_rd_reg),
+      .rd_elem_o   (cvt_rd_elem),
+      .rd_accept_i (cvt_rd_accept),
+      .rd_valid_i  (cvt_rd_valid),
+      .rd_data_i   (cvt_rd_data),
+      .wr_en_o     (cvt_wr_en),
+      .wr_elem_o   (cvt_wr_elem),
+      .wr_data_o   (cvt_wr_data),
+      .wr_be_o     (cvt_wr_be),
+      .wr_accept_i (cvt_wr_accept),
+      .fp_valid_o  (cvt_fp_valid),
+      .fp_op_o     (cvt_fp_op),
+      .fp_fmt_o    (cvt_fp_fmt),
+      .fp_a_o      (cvt_fp_a),
+      .fp_b_o      (cvt_fp_b),
+      .fp_c_o      (cvt_fp_c),
+      .fp_ready_i  (cvt_fp_ready),
+      .fp_valid_i  (cvt_fp_valid_i),
+      .fp_result_i (cvt_fp_result),
+      .fp_status_i (cvt_fp_status),
+      .busy_o      (cvt_active),
+      .lane_done_o (cvt_lane_done),
+      .flags_o     (cvt_flags_o)
+  );
+
+  sxrv_fp_macro #(
+      .LATENCY (3)
+  ) u_cvt_fp (
+      .clk_i    (clk_i),
+      .rst_ni   (rst_ni),
+      .flush_i  (flush_i),
+      .valid_i  (cvt_fp_valid),
+      .ready_o  (cvt_fp_ready),
+      .op_i     (cvt_fp_op),
+      .fmt_i    (cvt_fp_fmt),
+      .rm_i     (3'b000),   // RNE, as the conversion contract requires
+      .a_i      (cvt_fp_a),
+      .b_i      (cvt_fp_b),
+      .c_i      (cvt_fp_c),
+      .valid_o  (cvt_fp_valid_i),
+      .ready_i  (1'b1),
+      .result_o (cvt_fp_result),
+      .status_o (cvt_fp_status)
+  );
+
   for (genvar l = 0; l < N_LANES; l++) begin : gen_lane
     sxrv_lane #(
         .LANE_ID (l),
@@ -283,6 +375,19 @@ module sxrv_vfu #(
         .sfu_coeff_tbl_o(lane_sfu_coeff_tbl[l]),
         .sfu_coeff_seg_o(lane_sfu_coeff_seg[l]),
         .sfu_coeff_data_i(lane_sfu_coeff_data[l]),
+        .cvt_active_i   (cvt_active),
+        .cvt_rd_en_i    (cvt_rd_en[l]),
+        .cvt_rd_reg_i   (cvt_rd_reg[l]),
+        .cvt_rd_elem_i  (cvt_rd_elem[l]),
+        .cvt_rd_accept_o(cvt_rd_accept[l]),
+        .cvt_rd_valid_o (cvt_rd_valid[l]),
+        .cvt_rd_data_o  (cvt_rd_data[l]),
+        .cvt_wr_en_i    (cvt_wr_en[l]),
+        .cvt_wr_elem_i  (cvt_wr_elem[l]),
+        .cvt_wr_data_i  (cvt_wr_data[l]),
+        .cvt_wr_be_i    (cvt_wr_be[l]),
+        .cvt_wr_accept_o(cvt_wr_accept[l]),
+        .cvt_lane_done_i(cvt_lane_done[l]),
         .fault_o       (lane_fault[l]),
         .flags_o       (lane_flags[l]),
         .busy_o        (lane_busy[l]),

@@ -28,22 +28,33 @@ package sxrv_sfu_pkg;
   // -------------------------------------------------------------------------
   // Sub-operation encoding (custom-0 funct6, matching reports/16 table)
   // -------------------------------------------------------------------------
-  typedef enum logic [3:0] {
-    SFU_EXP      = 4'd0,
-    SFU_EXP2     = 4'd1,
-    SFU_LOG2     = 4'd2,
-    SFU_RCP      = 4'd3,
-    SFU_RSQRT    = 4'd4,
-    SFU_SIN      = 4'd5,
-    SFU_COS      = 4'd6,
-    SFU_TANH     = 4'd7,
-    SFU_COSH     = 4'd8,
-    SFU_SIGMOID  = 4'd9,
-    SFU_SILU     = 4'd10,
-    SFU_GELU     = 4'd11,
-    SFU_TBL_SEL  = 4'd12,
-    SFU_TBL_LOAD = 4'd13,
-    SFU_NONE     = 4'hF
+  // FP8 conversion sub-operations.  These are decoded from OP-V / OPFVV
+  // (funct6 0x30..0x36) in sxrv_pkg and arrive here with op = OP_VSFU like
+  // the custom-0 vsfu sub-operations.  They are mode-independent and are
+  // implemented by the VFU's conversion engine (sxrv_cvt); the SFU controller
+  // validates the encoding and sequences completion.
+  typedef enum logic [4:0] {
+    SFU_EXP       = 5'd0,
+    SFU_EXP2      = 5'd1,
+    SFU_LOG2      = 5'd2,
+    SFU_RCP       = 5'd3,
+    SFU_RSQRT     = 5'd4,
+    SFU_SIN       = 5'd5,
+    SFU_COS       = 5'd6,
+    SFU_TANH      = 5'd7,
+    SFU_COSH      = 5'd8,
+    SFU_SIGMOID   = 5'd9,
+    SFU_SILU      = 5'd10,
+    SFU_GELU      = 5'd11,
+    SFU_TBL_SEL   = 5'd12,
+    SFU_TBL_LOAD  = 5'd13,
+    SFU_CVTW_F16  = 5'd14,
+    SFU_CVTW_BF16 = 5'd15,
+    SFU_CVTW_F32  = 5'd16,
+    SFU_CVTN_F32  = 5'd17,
+    SFU_CVTN_F16  = 5'd18,
+    SFU_CVTN_BF16 = 5'd19,
+    SFU_NONE      = 5'h1F
   } sfu_op_e;
 
   typedef enum logic [3:0] {
@@ -125,6 +136,20 @@ package sxrv_sfu_pkg;
   // Instruction / decoding helpers
   // -------------------------------------------------------------------------
   function automatic sfu_op_e sfu_op_from_instr(input logic [31:0] instr);
+    // The FP8 conversion group is OP-V / OPFVV with funct6 0x30..0x36 and
+    // arrives with op = OP_VSFU.  Only OP-V OPFVV encodings map here; a
+    // custom-0 vsfu word with the same funct6 bits stays NONE (fault).
+    if ((instr[6:0] == 7'h57) && (instr[14:12] == 3'b001)) begin
+      case (instr[31:26])
+        6'h30:   return SFU_CVTW_F16;
+        6'h31:   return SFU_CVTW_BF16;
+        6'h32:   return SFU_CVTW_F32;
+        6'h34:   return SFU_CVTN_F32;
+        6'h35:   return SFU_CVTN_F16;
+        6'h36:   return SFU_CVTN_BF16;
+        default: return SFU_NONE;
+      endcase
+    end
     case (instr[31:26])
       6'd0:  return SFU_EXP;
       6'd1:  return SFU_EXP2;
@@ -144,13 +169,26 @@ package sxrv_sfu_pkg;
     endcase
   endfunction
 
+  // FP8 conversion sub-operation predicates.
+  function automatic logic sfu_op_is_cvt(input sfu_op_e op);
+    return (op == SFU_CVTW_F16) || (op == SFU_CVTW_BF16) ||
+           (op == SFU_CVTW_F32) || (op == SFU_CVTN_F32) ||
+           (op == SFU_CVTN_F16) || (op == SFU_CVTN_BF16);
+  endfunction
+
+  function automatic logic sfu_op_is_widen(input sfu_op_e op);
+    return (op == SFU_CVTW_F16) || (op == SFU_CVTW_BF16) ||
+           (op == SFU_CVTW_F32);
+  endfunction
+
   // Functions implemented by this milestone.  Table management (tbl_sel/tbl_load) is
   // accepted by the controller and executed as a directory operation; see sxrv_sfu.sv.
   function automatic logic sfu_op_supported(input sfu_op_e op);
     return (op == SFU_EXP) || (op == SFU_EXP2) || (op == SFU_LOG2) ||
            (op == SFU_RCP) || (op == SFU_RSQRT) || (op == SFU_SIN) ||
            (op == SFU_COS) || (op == SFU_COSH) || (op == SFU_TANH) ||
-           (op == SFU_SIGMOID) || (op == SFU_SILU) || (op == SFU_GELU);
+           (op == SFU_SIGMOID) || (op == SFU_SILU) || (op == SFU_GELU) ||
+           sfu_op_is_cvt(op);
   endfunction
 
   function automatic logic sfu_op_is_activation(input sfu_op_e op);

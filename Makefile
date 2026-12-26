@@ -78,6 +78,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_adder.sv rtl/sxrv/sxrv_int_alu.sv \
         rtl/sxrv/sxrv_elem_policy.sv \
         rtl/sxrv/sxrv_lane.sv \
+        rtl/sxrv/sxrv_cvt.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
@@ -545,6 +546,14 @@ sim-sfu-core-micro-fpu:
 	  --Mdir $(BUILD)/obj_sfu_core_micro_fpu -o sim_sfu_core_micro_fpu \
 	  $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_core_micro_fpu/sim_sfu_core_micro_fpu
+
+# FP8 conversion instruction group end-to-end (widen/quantize): real core with
+# the conversion engine, SFU validation/completion, and the AXI memory path.
+sim-fp8cvt:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_fp8cvt --Mdir $(BUILD)/obj_fp8cvt \
+	  -o sim_fp8cvt $(CORE) verif/tb_sxrv_fp8cvt.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_fp8cvt/sim_fp8cvt
 
 deps-fpu:
 	git -C deps/cva6 submodule update --init --recursive core/cvfpu

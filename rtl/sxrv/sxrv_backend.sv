@@ -224,8 +224,12 @@ module sxrv_backend #(
   logic [sxrv_pkg::PR_BITS-1:0] sfu_src2, sfu_dst, sfu_acc;
   logic [N_LANES-1:0][SFU_CW-1:0] sfu_elems;
   logic                         sfu_vta;
+  logic [63:0]                  sfu_vl;
+  logic                         sfu_altfmt;
+  logic [31:0]                  sfu_scalar;
   logic [N_LANES-1:0]           sfu_lane_busy, sfu_lane_done;
   logic [N_LANES-1:0][4:0]      sfu_lane_flags;
+  logic [4:0]                   sfu_cvt_flags;
   logic                         sfu_busy;
   logic [31:0]                  sfu_perf_done;
   logic                         sfu_tbl_busy;
@@ -436,9 +440,13 @@ module sxrv_backend #(
       .sfu_pr_acc_i (sfu_acc),
       .sfu_elems_i  (sfu_elems),
       .sfu_vta_i    (sfu_vta),
+      .sfu_vl_i     (sfu_vl),
+      .sfu_altfmt_i (sfu_altfmt),
+      .sfu_scalar_i (sfu_scalar),
       .sfu_lane_busy_o(sfu_lane_busy),
       .sfu_lane_done_o(sfu_lane_done),
       .sfu_lane_flags_o(sfu_lane_flags),
+      .cvt_flags_o  (sfu_cvt_flags),
       .fill_en_i    (lane_fill_en),
       .fill_reg_i   (lane_fill_reg),
       .fill_elem_i  (lane_fill_elem),
@@ -483,9 +491,13 @@ module sxrv_backend #(
       .lane_src_o   (sfu_src2),
       .lane_dst_o   (sfu_dst),
       .lane_acc_o   (sfu_acc),
+      .lane_vl_o    (sfu_vl),
+      .lane_altfmt_o(sfu_altfmt),
+      .lane_scalar_o(sfu_scalar),
       .lane_busy_i  (sfu_lane_busy),
       .lane_done_i  (sfu_lane_done),
       .lane_flags_i (sfu_lane_flags),
+      .cvt_flags_i  (sfu_cvt_flags),
       .perf_done_o  (sfu_perf_done),
       .tbl_busy_o   (sfu_tbl_busy),
       .desc_arvalid_o(sfu_desc_arvalid),

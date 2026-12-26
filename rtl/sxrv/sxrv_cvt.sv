@@ -1,0 +1,519 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// FP8 conversion engine: the flat byte-stream transform shared by the six
+// OP-V/OPFVV conversion instructions (widen FP8 -> f16/bf16/f32, narrow
+// f32/f16/bf16 -> FP8).
+//
+// Geometry.  The whole vector register is a flat byte stream: input element i
+// sits at byte i*W_in and output element i at byte i*W_out, which is exactly
+// what a memory round-trip at the two widths would produce.  Granule g of the
+// register file (8 bytes) lives in lane g/ELEMS at lane-local index g%ELEMS;
+// processing output granule y = 0..ceil(vl*W_out/8)-1 walks the output byte
+// stream in order and pulls input bytes sequentially into a 64-byte ring FIFO.
+// Only input granules below ceil(vl*W_in/8) are ever read.
+//
+// The engine owns no operand collector: it uses each lane's dedicated SFU
+// read port and SFU write port (wr2) through the mux in sxrv_lane, and its
+// read requests carry the same groupscore source-readiness query as the SFU
+// lane engine, so cross-instruction RAW dependencies are preserved.
+//
+// Narrowing fuses the x * inv_scale multiply in binary32 RNE (one packed
+// pair per fp macro operation, using sxrv_fp_macro so both the behavioural and
+// the cvfpu/FPnew builds are supported) and then narrows with the validated
+// sxrv_f32_to_fp8 helper.  Per-element {NV,NX} are ORed into flags_o.
+//
+// Tail policy mirrors sxrv_sfu_lane_pwl's granule implementation: vta=1 writes
+// only the output granules that contain active elements, zero-filling inactive
+// element slots inside the last written granule; vta=0 also merges the old
+// accumulator bytes into inactive slots of the last partial granule and copies
+// every remaining destination granule from pr_acc (full 8-byte granules).  The
+// write port always carries all eight byte enables, matching SFU's granule
+// writes; partial-granule byte-level tail exactness is not attempted beyond
+// the element-slot merge above.
+
+`ifndef SXRV_CVT_SV
+`define SXRV_CVT_SV
+
+module sxrv_cvt #(
+    parameter int unsigned N_LANES = sxrv_pkg::SIM_LANES,
+    parameter int unsigned REGS    = sxrv_pkg::VRF_REGS,
+    parameter int unsigned ELEMS   = sxrv_pkg::ELEMS_PER_LANE,
+    parameter int unsigned EBITS   = sxrv_pkg::ELEN_BITS
+) (
+    input  logic                              clk_i,
+    input  logic                              rst_ni,
+    input  logic                              flush_i,
+    // Start descriptor (one cycle) from the SFU controller sideband.
+    input  logic                              start_i,
+    input  sxrv_sfu_pkg::sfu_op_e             op_i,
+    input  logic [63:0]                       vl_i,
+    input  logic [31:0]                       scalar_i,    // inv_scale binary32
+    input  logic                              altfmt_i,    // 1 = E5M2, 0 = E4M3
+    input  logic                              vta_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0]      src_pr_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0]      dst_pr_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0]      acc_pr_i,
+    // Per-lane VRF read port (SFU dedicated port)
+    output logic [N_LANES-1:0]                              rd_en_o,
+    output logic [N_LANES-1:0][$clog2(REGS)-1:0]            rd_reg_o,
+    output logic [N_LANES-1:0][$clog2(ELEMS)-1:0]           rd_elem_o,
+    input  logic [N_LANES-1:0]                              rd_accept_i,
+    input  logic [N_LANES-1:0]                              rd_valid_i,
+    input  logic [N_LANES-1:0][EBITS-1:0]                   rd_data_i,
+    // Per-lane VRF write port (SFU wr2 port)
+    output logic [N_LANES-1:0]                              wr_en_o,
+    output logic [N_LANES-1:0][$clog2(ELEMS)-1:0]           wr_elem_o,
+    output logic [N_LANES-1:0][EBITS-1:0]                   wr_data_o,
+    output logic [N_LANES-1:0][EBITS/8-1:0]                 wr_be_o,
+    input  logic [N_LANES-1:0]                              wr_accept_i,
+    // Per-lane FP macro for the narrowing multiply
+    output logic                              fp_valid_o,
+    output logic [1:0]                        fp_op_o,
+    output logic [2:0]                        fp_fmt_o,
+    output logic [63:0]                       fp_a_o,
+    output logic [63:0]                       fp_b_o,
+    output logic [63:0]                       fp_c_o,
+    input  logic                              fp_ready_i,
+    input  logic                              fp_valid_i,
+    input  logic [63:0]                       fp_result_i,
+    input  logic [4:0]                        fp_status_i,
+    // Status to controller / lanes
+    output logic                              busy_o,
+    output logic [N_LANES-1:0]                lane_done_o,
+    output logic [4:0]                        flags_o
+);
+
+  import sxrv_sfu_pkg::*;
+
+  localparam int unsigned NG   = N_LANES * ELEMS;
+  localparam int unsigned GW   = $clog2(NG + 1);
+  localparam int unsigned EW   = $clog2(ELEMS);
+  localparam int unsigned RW   = $clog2(REGS);
+  localparam int unsigned LW   = (N_LANES > 1) ? $clog2(N_LANES) : 1;
+  localparam int unsigned BE_W = EBITS / 8;
+
+  typedef enum logic [3:0] {
+    C_IDLE        = 4'd0,
+    C_NEED        = 4'd1,
+    C_FETCH_REQ   = 4'd2,
+    C_FETCH_DATA  = 4'd3,
+    C_PAIR_REQ    = 4'd4,
+    C_PAIR_WAIT   = 4'd5,
+    C_CHECK_ACC   = 4'd6,
+    C_ACC_REQ     = 4'd7,
+    C_ACC_DATA    = 4'd8,
+    C_WRITE       = 4'd9,
+    C_TAIL_REQ    = 4'd10,
+    C_TAIL_DATA   = 4'd11,
+    C_TAIL_WRITE  = 4'd12,
+    C_DONE        = 4'd13
+  } state_e;
+
+  state_e              state_q;
+  sfu_op_e             op_q;
+  logic [63:0]         vl_q;
+  logic [31:0]         inv_scale_q;
+  logic                e5m2_q;
+  logic                vta_q;
+  logic [sxrv_pkg::PR_BITS-1:0] src_pr_q, dst_pr_q, acc_pr_q;
+  logic [4:0]          flags_q;
+  logic [GW-1:0]       y_q;
+  logic [GW-1:0]       fetch_g_q;
+  logic [5:0]          in_head_q;
+  logic [6:0]          in_cnt_q;
+  logic [7:0]          in_buf_q [0:63];
+  logic [63:0]         out_gran_q;
+  logic [63:0]         acc_data_q;
+  logic [2:0]          p_q;
+
+  // ---------------------------------------------------------------------------
+  // Operation geometry from op_q
+  // ---------------------------------------------------------------------------
+  logic [2:0] win_c, wout_c;
+  logic [3:0] epg_c;
+  logic       is_narrow_c, is_widen_c;
+  always_comb begin
+    win_c       = 3'd1;
+    wout_c      = 3'd1;
+    epg_c       = 4'd8;
+    is_narrow_c = 1'b0;
+    is_widen_c  = 1'b0;
+    case (op_q)
+      SFU_CVTW_F16, SFU_CVTW_BF16: begin
+        win_c = 3'd1; wout_c = 3'd2; epg_c = 4'd4; is_widen_c = 1'b1;
+      end
+      SFU_CVTW_F32: begin
+        win_c = 3'd1; wout_c = 3'd4; epg_c = 4'd2; is_widen_c = 1'b1;
+      end
+      SFU_CVTN_F32: begin
+        win_c = 3'd4; wout_c = 3'd1; epg_c = 4'd8; is_narrow_c = 1'b1;
+      end
+      SFU_CVTN_F16, SFU_CVTN_BF16: begin
+        win_c = 3'd2; wout_c = 3'd1; epg_c = 4'd8; is_narrow_c = 1'b1;
+      end
+      default: ;
+    endcase
+  end
+
+  // Granule counts for the whole vector (never more than NG for legal vl).
+  logic [GW-1:0] gin_c, gout_c;
+  always_comb begin
+    logic [63:0] gin64, gout64;
+    gin64  = (vl_q * 64'(win_c) + 64'd7) >> 3;
+    gout64 = (vl_q * 64'(wout_c) + 64'd7) >> 3;
+    gin_c  = GW'(gin64);
+    gout_c = GW'(gout64);
+  end
+
+  // Active output elements in the current output granule y_q.
+  logic [3:0] active_c;
+  logic [5:0] needed_c;
+  always_comb begin
+    logic [63:0] base_e, rem;
+    base_e = 64'(y_q) * 64'(epg_c);
+    rem    = 64'd0;
+    if (vl_q <= base_e) begin
+      active_c = 4'd0;
+    end else begin
+      rem = vl_q - base_e;
+      active_c = (rem > 64'(epg_c)) ? epg_c : 4'(rem);
+    end
+    needed_c = 6'(active_c) * 6'(win_c);
+  end
+
+  // Lane / local granule of the current output granule and of the next fetch.
+  logic [LW-1:0] y_lane_c, fetch_lane_c;
+  logic [EW-1:0] y_elem_c, fetch_elem_c;
+  assign y_lane_c     = LW'(int'(y_q) / ELEMS);
+  assign y_elem_c     = EW'(int'(y_q) % ELEMS);
+  assign fetch_lane_c = LW'(int'(fetch_g_q) / ELEMS);
+  assign fetch_elem_c = EW'(int'(fetch_g_q) % ELEMS);
+
+  // ---------------------------------------------------------------------------
+  // Input byte FIFO: expose the first 32 bytes at the head
+  // ---------------------------------------------------------------------------
+  logic [7:0] head_byte [0:31];
+  always_comb begin
+    for (int unsigned b = 0; b < 32; b++)
+      head_byte[b] = in_buf_q[6'((int'(in_head_q) + int'(b)) & 63)];
+  end
+
+  // ---------------------------------------------------------------------------
+  // Widening combinational granule formation
+  // ---------------------------------------------------------------------------
+  logic [63:0] widen_out_c;
+  always_comb begin
+    widen_out_c = 64'd0;
+    if (is_widen_c) begin
+      for (int unsigned k = 0; k < 8; k++) begin
+        if ((k < int'(epg_c)) && (k < int'(active_c))) begin
+          case (op_q)
+            SFU_CVTW_F16:  widen_out_c[k*16 +: 16] = sxrv_pkg::sxrv_fp8_to_f16(head_byte[k], e5m2_q);
+            SFU_CVTW_BF16: widen_out_c[k*16 +: 16] = sxrv_pkg::sxrv_fp8_to_bf16(head_byte[k], e5m2_q);
+            SFU_CVTW_F32:  widen_out_c[k*32 +: 32] = sxrv_pkg::sxrv_fp8_to_f32(head_byte[k], e5m2_q);
+            default: ;
+          endcase
+        end
+      end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Narrowing: expand two elements to binary32 and multiply by inv_scale
+  // ---------------------------------------------------------------------------
+  function automatic logic [31:0] narrow_elem_f32(input int unsigned k, input logic active);
+    logic [31:0] f;
+    logic [15:0] h;
+    int unsigned base;
+    begin
+      f = 32'd0;
+      if (active) begin
+        base = k * int'(win_c);
+        case (op_q)
+          SFU_CVTN_F32: f = {head_byte[base + 3], head_byte[base + 2],
+                             head_byte[base + 1], head_byte[base]};
+          SFU_CVTN_F16: begin
+            h = {head_byte[base + 1], head_byte[base]};
+            f = sxrv_pkg::sxrv_f16_expand_f32(h);
+          end
+          SFU_CVTN_BF16: begin
+            h = {head_byte[base + 1], head_byte[base]};
+            f = sxrv_pkg::sxrv_bf16_expand_f32(h);
+          end
+          default: f = 32'd0;
+        endcase
+      end
+      return f;
+    end
+  endfunction
+
+  logic        pair_active_c;
+  logic        act0_c, act1_c;
+  logic [31:0] pair_f0_c, pair_f1_c;
+  always_comb begin
+    act0_c = (int'(p_q) * 2) < int'(active_c);
+    act1_c = ((int'(p_q) * 2) + 1) < int'(active_c);
+    pair_active_c = is_narrow_c && act0_c;
+    pair_f0_c = narrow_elem_f32(int'(p_q) * 2, act0_c);
+    pair_f1_c = narrow_elem_f32(int'(p_q) * 2 + 1, act1_c);
+  end
+
+  assign fp_valid_o = (state_q == C_PAIR_REQ) && pair_active_c && !flush_i;
+  assign fp_op_o    = 2'b10;   // MUL
+  assign fp_fmt_o   = 3'd2;    // two packed binary32
+  assign fp_a_o     = {pair_f1_c, pair_f0_c};
+  assign fp_b_o     = {inv_scale_q, inv_scale_q};
+  assign fp_c_o     = 64'd0;
+
+  logic [9:0] fp8_lo_c, fp8_hi_c;
+  assign fp8_lo_c = sxrv_pkg::sxrv_f32_to_fp8(fp_result_i[31:0],  e5m2_q);
+  assign fp8_hi_c = sxrv_pkg::sxrv_f32_to_fp8(fp_result_i[63:32], e5m2_q);
+
+  // ---------------------------------------------------------------------------
+  // Accumulator merge for the inactive element slots of a partial granule
+  // ---------------------------------------------------------------------------
+  logic [63:0] acc_merge_c;
+  always_comb begin
+    acc_merge_c = out_gran_q;
+    for (int unsigned j = 0; j < 8; j++) begin
+      if ((j / int'(wout_c)) >= int'(active_c))
+        acc_merge_c[j*8 +: 8] = rd_data_i[y_lane_c][j*8 +: 8];
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // Per-lane port requests
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    rd_en_o   = '0;
+    rd_reg_o  = '0;
+    rd_elem_o = '0;
+    wr_en_o   = '0;
+    wr_elem_o = '0;
+    wr_data_o = '0;
+    wr_be_o   = '0;
+    if (!flush_i) begin
+      unique case (state_q)
+        C_FETCH_REQ: begin
+          rd_en_o[fetch_lane_c]   = 1'b1;
+          rd_reg_o[fetch_lane_c]  = RW'(src_pr_q);
+          rd_elem_o[fetch_lane_c] = fetch_elem_c;
+        end
+        C_ACC_REQ, C_TAIL_REQ: begin
+          rd_en_o[y_lane_c]   = 1'b1;
+          rd_reg_o[y_lane_c]  = RW'(acc_pr_q);
+          rd_elem_o[y_lane_c] = y_elem_c;
+        end
+        C_WRITE: begin
+          wr_en_o[y_lane_c]   = 1'b1;
+          wr_elem_o[y_lane_c] = y_elem_c;
+          wr_data_o[y_lane_c] = out_gran_q;
+          wr_be_o[y_lane_c]   = {BE_W{1'b1}};
+        end
+        C_TAIL_WRITE: begin
+          wr_en_o[y_lane_c]   = 1'b1;
+          wr_elem_o[y_lane_c] = y_elem_c;
+          wr_data_o[y_lane_c] = acc_data_q;
+          wr_be_o[y_lane_c]   = {BE_W{1'b1}};
+        end
+        default: ;
+      endcase
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // FSM
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      state_q     <= C_IDLE;
+      op_q        <= SFU_NONE;
+      vl_q        <= '0;
+      inv_scale_q <= '0;
+      e5m2_q      <= 1'b0;
+      vta_q       <= 1'b0;
+      src_pr_q    <= '0;
+      dst_pr_q    <= '0;
+      acc_pr_q    <= '0;
+      flags_q     <= '0;
+      y_q         <= '0;
+      fetch_g_q   <= '0;
+      in_head_q   <= '0;
+      in_cnt_q    <= '0;
+      out_gran_q  <= '0;
+      acc_data_q  <= '0;
+      p_q         <= '0;
+      for (int unsigned b = 0; b < 64; b++) in_buf_q[b] <= 8'h00;
+    end else if (flush_i) begin
+      state_q   <= C_IDLE;
+      flags_q   <= '0;
+      in_head_q <= '0;
+      in_cnt_q  <= '0;
+      fetch_g_q <= '0;
+      y_q       <= '0;
+      p_q       <= '0;
+    end else begin
+      unique case (state_q)
+        C_IDLE: begin
+          if (start_i) begin
+            op_q        <= op_i;
+            vl_q        <= vl_i;
+            inv_scale_q <= scalar_i;
+            e5m2_q      <= altfmt_i;
+            vta_q       <= vta_i;
+            src_pr_q    <= src_pr_i;
+            dst_pr_q    <= dst_pr_i;
+            acc_pr_q    <= acc_pr_i;
+            flags_q     <= '0;
+            y_q         <= '0;
+            fetch_g_q   <= '0;
+            in_head_q   <= '0;
+            in_cnt_q    <= '0;
+            out_gran_q  <= '0;
+            acc_data_q  <= '0;
+            p_q         <= '0;
+            if (vl_i == 64'd0)
+              state_q <= C_DONE;
+            else
+              state_q <= C_NEED;
+          end
+        end
+
+        C_NEED: begin
+          if (in_cnt_q >= {1'b0, needed_c}) begin
+            if (is_widen_c) begin
+              out_gran_q <= widen_out_c;
+              state_q    <= C_CHECK_ACC;
+            end else if (is_narrow_c) begin
+              out_gran_q <= 64'd0;
+              p_q        <= '0;
+              state_q    <= C_PAIR_REQ;
+            end else begin
+              state_q <= C_DONE;
+            end
+          end else if (fetch_g_q < gin_c) begin
+            state_q <= C_FETCH_REQ;
+          end else begin
+            // Should be unreachable: gin_c covers every byte the active
+            // elements need.  Do not hang the unit if it ever happens.
+            $error("sxrv_cvt: input byte underrun cnt=%0d need=%0d fetch=%0d gin=%0d vl=%0d",
+                   in_cnt_q, needed_c, fetch_g_q, gin_c, vl_q);
+            state_q <= C_DONE;
+          end
+        end
+
+        C_FETCH_REQ: begin
+          if (rd_accept_i[fetch_lane_c]) state_q <= C_FETCH_DATA;
+        end
+
+        C_FETCH_DATA: begin
+          if (rd_valid_i[fetch_lane_c]) begin
+            for (int unsigned b = 0; b < 8; b++)
+              in_buf_q[6'((int'(in_head_q) + int'(in_cnt_q) + int'(b)) & 63)]
+                <= rd_data_i[fetch_lane_c][b*8 +: 8];
+            in_cnt_q  <= in_cnt_q + 7'd8;
+            fetch_g_q <= fetch_g_q + 1'b1;
+            state_q   <= C_NEED;
+          end
+        end
+
+        C_PAIR_REQ: begin
+          if (!pair_active_c) begin
+            state_q <= C_CHECK_ACC;
+          end else if (fp_ready_i) begin
+            state_q <= C_PAIR_WAIT;
+          end
+        end
+
+        C_PAIR_WAIT: begin
+          if (fp_valid_i) begin
+            if (act0_c) out_gran_q[int'(p_q)*16 +: 8]     <= fp8_lo_c[7:0];
+            if (act1_c) out_gran_q[int'(p_q)*16 + 8 +: 8] <= fp8_hi_c[7:0];
+            flags_q <= flags_q |
+                       (act0_c ? {fp8_lo_c[9], 3'b000, fp8_lo_c[8]} : 5'd0) |
+                       (act1_c ? {fp8_hi_c[9], 3'b000, fp8_hi_c[8]} : 5'd0);
+            p_q <= p_q + 1'b1;
+            state_q <= C_PAIR_REQ;
+          end
+        end
+
+        C_CHECK_ACC: begin
+          if (!vta_q && (active_c < epg_c))
+            state_q <= C_ACC_REQ;
+          else
+            state_q <= C_WRITE;
+        end
+
+        C_ACC_REQ: begin
+          if (rd_accept_i[y_lane_c]) state_q <= C_ACC_DATA;
+        end
+
+        C_ACC_DATA: begin
+          if (rd_valid_i[y_lane_c]) begin
+            out_gran_q <= acc_merge_c;
+            state_q    <= C_WRITE;
+          end
+        end
+
+        C_WRITE: begin
+          if (wr_accept_i[y_lane_c]) begin
+            in_head_q <= 6'((int'(in_head_q) + int'(needed_c)) & 63);
+            in_cnt_q  <= in_cnt_q - {1'b0, needed_c};
+            if ((int'(y_q) + 1) < int'(gout_c)) begin
+              y_q     <= y_q + 1'b1;
+              state_q <= C_NEED;
+            end else if (!vta_q && ((int'(y_q) + 1) < NG)) begin
+              y_q     <= y_q + 1'b1;
+              state_q <= C_TAIL_REQ;
+            end else begin
+              state_q <= C_DONE;
+            end
+          end
+        end
+
+        C_TAIL_REQ: begin
+          if (rd_accept_i[y_lane_c]) state_q <= C_TAIL_DATA;
+        end
+
+        C_TAIL_DATA: begin
+          if (rd_valid_i[y_lane_c]) begin
+            acc_data_q <= rd_data_i[y_lane_c];
+            state_q    <= C_TAIL_WRITE;
+          end
+        end
+
+        C_TAIL_WRITE: begin
+          if (wr_accept_i[y_lane_c]) begin
+            if ((int'(y_q) + 1) < NG) begin
+              y_q     <= y_q + 1'b1;
+              state_q <= C_TAIL_REQ;
+            end else begin
+              state_q <= C_DONE;
+            end
+          end
+        end
+
+        C_DONE: begin
+          state_q <= C_IDLE;
+        end
+
+        default: state_q <= C_IDLE;
+      endcase
+    end
+  end
+
+  // ---------------------------------------------------------------------------
+  // The packed multiply itself is an sxrv_fp_macro instantiated next to this
+  // engine (see sxrv_vfu); the fp_* ports are its two-element interface.
+  // ---------------------------------------------------------------------------
+  assign busy_o      = (state_q != C_IDLE);
+  assign lane_done_o = (state_q == C_DONE) ? {N_LANES{1'b1}} : {N_LANES{1'b0}};
+  assign flags_o     = flags_q;
+
+  logic unused_ok;
+  assign unused_ok = &{1'b0, dst_pr_q};
+
+endmodule
+
+`endif // SXRV_CVT_SV

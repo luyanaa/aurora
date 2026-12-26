@@ -42,9 +42,13 @@ module sxrv_sfu #(
     output logic [sxrv_pkg::PR_BITS-1:0] lane_src_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_dst_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_acc_o,
+    output logic [63:0]                 lane_vl_o,
+    output logic                        lane_altfmt_o,
+    output logic [31:0]                 lane_scalar_o,
     input  logic [N_LANES-1:0]      lane_busy_i,
     input  logic [N_LANES-1:0]      lane_done_i,
     input  logic [N_LANES-1:0][4:0] lane_flags_i,
+    input  logic [4:0]              cvt_flags_i,
     output logic [31:0]             perf_done_o,
     // External table-load descriptor fetch (single AXI read beat; the low 64
     // bits of the 64-byte beat carry the descriptor word).  The backend muxes
@@ -75,6 +79,8 @@ module sxrv_sfu #(
   sfu_op_e          op_q;
   logic [63:0]      vl_q;
   logic             vta_q;
+  logic             altfmt_q;
+  logic [31:0]      scalar_q;
   logic [sxrv_pkg::PR_BITS-1:0] src_q, dst_q, acc_q;
 
   // Resident-table directory (Path B only).  Slots 0..15 hold one of the 12
@@ -99,6 +105,8 @@ module sxrv_sfu #(
   sfu_op_e          op_f;
   logic             legal_f;
   logic             sew_ok, lmul_ok, vm_ok, op_ok, mode_ok, tbl_desc_ok;
+  logic             is_cvt_f, cvt_vs1_ok, cvt_cap_ok;
+  logic [63:0]      cvt_cap;
   logic             is_tbl_admin_f;
   logic [3:0]       desc_slot_f, desc_tbl_f;
   logic             desc_ok_f;
@@ -113,9 +121,39 @@ module sxrv_sfu #(
   assign accept       = disp_valid_i && disp_ready_o;
 
   assign op_f      = sfu_op_from_instr(disp_req_i.instr);
-  assign sew_ok    = (disp_req_i.vtype[5:3] == 3'b010); // SEW=32
+  assign is_cvt_f  = sfu_op_is_cvt(op_f);
+  // SEW legality.  Regular SFU primitives are SEW=32 only.  Conversion
+  // instructions always describe the WIDE side in vtype: widening uses the
+  // output width, narrowing uses the input width (16 for f16/bf16, 32 for f32).
+  // vtype[8] is reinterpreted as the FP8 variant select (E5M2) for conversions.
+  always_comb begin
+    if (!is_cvt_f) begin
+      sew_ok = (disp_req_i.vtype[5:3] == 3'b010); // SEW=32
+    end else begin
+      case (op_f)
+        SFU_CVTW_F16, SFU_CVTW_BF16,
+        SFU_CVTN_F16, SFU_CVTN_BF16:
+          sew_ok = (disp_req_i.vtype[5:3] == 3'b001); // SEW=16
+        default: // CVTW_F32, CVTN_F32
+          sew_ok = (disp_req_i.vtype[5:3] == 3'b010); // SEW=32
+      endcase
+    end
+  end
   assign lmul_ok   = (disp_req_i.vtype[2:0] == 3'b000); // LMUL=1
   assign vm_ok     = disp_req_i.instr[25];              // unmasked only
+  assign cvt_vs1_ok = (disp_req_i.instr[19:15] == 5'd0);
+  // Capacity of the register at the wide side: 2 (32-bit) or 4 (16-bit) wide
+  // elements per 64-bit granule.  Widening is capped by the destination at the
+  // output width; narrowing is capped by the source at the input width (which
+  // the vsetvl VLMAX clamp normally enforces already, checked here as well so
+  // a direct sideband vl cannot walk the engine off the vector).
+  always_comb begin
+    int unsigned cap;
+    cap = N_LANES * ELEMS *
+          ((op_f == SFU_CVTW_F32 || op_f == SFU_CVTN_F32) ? 2 : 4);
+    cvt_cap = 64'(cap);
+    cvt_cap_ok = (disp_req_i.vl <= cvt_cap);
+  end
   assign is_tbl_admin_f = sfu_op_is_tbl_admin(op_f);
   assign op_ok     = sfu_op_supported(op_f) || is_tbl_admin_f;
   assign mode_ok   = !is_tbl_admin_f || (SFU_MODE == SFU_IMPL_PWL);
@@ -137,7 +175,8 @@ module sxrv_sfu #(
                   (desc_tbl_f <= 4'd11);
   end
   assign legal_f   = (disp_req_i.op == sxrv_pkg::OP_VSFU) && sew_ok && lmul_ok &&
-                     vm_ok && op_ok && mode_ok && tbl_desc_ok && !disp_req_i.vtype[63];
+                     vm_ok && op_ok && mode_ok && tbl_desc_ok && !disp_req_i.vtype[63] &&
+                     (!is_cvt_f || (cvt_vs1_ok && cvt_cap_ok));
 
   // Per-lane element counts: lane L owns elements [L*2*ELEMS, (L+1)*2*ELEMS)
   // at SEW 32, clamped by vl.  All lanes start even with zero work so the
@@ -170,6 +209,9 @@ module sxrv_sfu #(
   assign lane_src_o   = accept ? disp_req_i.pr_src2 : src_q;
   assign lane_dst_o   = accept ? disp_req_i.pr_dst : dst_q;
   assign lane_acc_o   = accept ? disp_req_i.pr_acc : acc_q;
+  assign lane_vl_o     = accept ? disp_req_i.vl : vl_q;
+  assign lane_altfmt_o = accept ? disp_req_i.vtype[8] : altfmt_q;
+  assign lane_scalar_o = accept ? disp_req_i.rs1[31:0] : scalar_q;
 
   always_comb begin
     done_now_vec = lane_pending_q & ~lane_done_i;
@@ -177,8 +219,14 @@ module sxrv_sfu #(
     all_done_now = busy_q && !fault_q && (done_now_vec == '0) &&
                    (tbl_state_q == TBL_IDLE);
     flags_all    = '0;
-    for (int unsigned l = 0; l < N_LANES; l++)
-      flags_all = flags_all | lane_flags_i[l];
+    if (sfu_op_is_cvt(op_q)) begin
+      // The conversion engine reports the element flags directly; the lane
+      // SFU engines did not run and still hold the previous operation's word.
+      flags_all = cvt_flags_i;
+    end else begin
+      for (int unsigned l = 0; l < N_LANES; l++)
+        flags_all = flags_all | lane_flags_i[l];
+    end
   end
 
   assign busy_o = busy_q || (|lane_busy_i) || (tbl_state_q != TBL_IDLE);
@@ -205,6 +253,8 @@ module sxrv_sfu #(
       op_q           <= SFU_NONE;
       vl_q           <= '0;
       vta_q          <= 1'b0;
+      altfmt_q       <= 1'b0;
+      scalar_q       <= '0;
       src_q          <= '0;
       dst_q          <= '0;
       acc_q          <= '0;
@@ -257,6 +307,8 @@ module sxrv_sfu #(
           op_q           <= op_f;
           vl_q           <= disp_req_i.vl;
           vta_q          <= disp_req_i.vtype[6];
+          altfmt_q       <= disp_req_i.vtype[8];
+          scalar_q       <= disp_req_i.rs1[31:0];
           src_q          <= disp_req_i.pr_src2;
           dst_q          <= disp_req_i.pr_dst;
           acc_q          <= disp_req_i.pr_acc;
