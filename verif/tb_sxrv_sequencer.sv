@@ -753,6 +753,25 @@ module tb_sxrv_sequencer;
             (sxrv_vset_avl(32'hcd8272d7, 64'h0) == 64'd4));
       // vsetvl t0, a0, a1
       check("TC vsetvl -> OP_VSETVL", sxrv_decode(32'h80b572d7).is_vsetvl);
+      // Reserved vtype bits: vsetvl must pass the whole register to the resolver, and the
+      // resolver must turn reserved bits into vill instead of silently truncating them.
+      check("TC vsetvl carries all rs2 bits to the resolver",
+            sxrv_vset_vtypei(32'h80b572d7, 64'h0000_0000_0000_0218) == 64'h0000_0000_0000_0218);
+      check("TC reserved vtype bit 9 sets vill and clears the reserved bits",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0218) ==
+            (sxrv_pkg::VTYPE_VILL | 64'h0000_0000_0000_0018));
+      check("TC reserved vtype bit 62 sets vill",
+            sxrv_vtype_resolve(64'h4000_0000_0000_0018) ==
+            (sxrv_pkg::VTYPE_VILL | 64'h0000_0000_0000_0018));
+      check("TC writing the vill bit through vtypei also sets vill",
+            sxrv_vtype_resolve(64'h8000_0000_0000_0018) ==
+            (sxrv_pkg::VTYPE_VILL | 64'h0000_0000_0000_0018));
+      check("TC resolver is idempotent on a vill result",
+            sxrv_vtype_resolve(sxrv_vtype_resolve(64'h0000_0000_0000_0218)) ==
+            sxrv_vtype_resolve(64'h0000_0000_0000_0218));
+      check("TC LMUL other than 1 sets vill",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0019) ==
+            (sxrv_pkg::VTYPE_VILL | 64'h0000_0000_0000_0019));
       // vle64.v v1, (a1)
       check("TC vle64.v -> OP_VLD on the HBLSU, vd = v1, rs1 = a1",
             sxrv_decode(32'h0205f087).valid && (sxrv_decode(32'h0205f087).op == OP_VLD) &&
@@ -1391,6 +1410,34 @@ module tb_sxrv_sequencer;
     // instruction (2), not a page fault. Without the cause the SoC would know that something
     // faulted and not what, which is the whole point of section 15.116.
     check("T16 the vill fault reports cause 2 (illegal)", fault_cause_seen == 4'd2);
+
+    // vtype bits [62:9] are reserved. vsetvl takes vtype from a scalar register, so this is
+    // the only configuration form that can carry them at all; the machine must set vill and
+    // force vl = 0 rather than truncate the word to its low nine bits and run at SEW 64.
+    issue_rs(enc_vsetvl(5'd5, 5'd6, 5'd7), 8'd215, 64'd64, 64'h0000_0000_0000_0218);
+    wait_cycles(10);
+    check("T16 vsetvl reserved bit 9 sets vill and forces vl = 0",
+          (dut.i_vcsr.vtype_spec_o == (sxrv_pkg::VTYPE_VILL | 64'h18)) &&
+          (dut.i_vcsr.vtype_spec_o[62:9] == 54'd0) && (dut.i_vcsr.vl_spec_o == 64'd0));
+    saw_fault = 1'b0;
+    issue(INSTR_VALU[1], 8'd216);
+    wait_cycles(40);
+    check("T16 a vector instruction under reserved-bit vill faults", saw_fault);
+    issue_rs(enc_vsetvl(5'd5, 5'd6, 5'd7), 8'd217, 64'd64, 64'h4000_0000_0000_0018);
+    wait_cycles(10);
+    check("T16 vsetvl reserved bit 62 sets vill and forces vl = 0",
+          (dut.i_vcsr.vtype_spec_o == (sxrv_pkg::VTYPE_VILL | 64'h18)) &&
+          (dut.i_vcsr.vl_spec_o == 64'd0));
+    issue_rs(enc_vsetvl(5'd5, 5'd6, 5'd7), 8'd218, 64'd64, 64'h8000_0000_0000_0018);
+    wait_cycles(10);
+    check("T16 vsetvl with the vill bit set still resolves to vill and vl = 0",
+          (dut.i_vcsr.vtype_spec_o == (sxrv_pkg::VTYPE_VILL | 64'h18)) &&
+          (dut.i_vcsr.vl_spec_o == 64'd0));
+    // Restore a legal configuration before the keep-vl test below.
+    issue(enc_vsetvli(5'd5, 5'd0, VTYPEI_E64M1), 8'd219);
+    wait_cycles(10);
+    check("T16 vsetvli clears vill after a reserved-bit configuration",
+          (dut.i_vcsr.vtype_spec_o == 64'h18) && (dut.i_vcsr.vl_spec_o == 64'(VL_ELEMS)));
 
     // vsetvli x0, x0 asks to *keep* vl - the idiom a strip-mining loop uses to change vtype without
     // disturbing the element count it just computed. rs1 = x0 with a real rd is the VLMAX case, so

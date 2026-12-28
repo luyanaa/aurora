@@ -1317,11 +1317,13 @@ package sxrv_pkg;
   // Three rules, and the third is a choice that has to be stated because the ISA leaves it
   // open:
   //   1. vtype carries vill in the top bit of the XLEN-wide register (bit 63 here) and
-  //      nothing above bit 8 otherwise. A vtype this datapath cannot honour - a reserved
-  //      vsew encoding, any LMUL other than 1, altfmt at SEW 64 - sets vill, and vill
-  //      forces vl = 0. All four element widths are implemented: the register file stores
-  //      64-bit granules and a narrower element is a fraction of one, which is why SEW 32,
-  //      16 and 8 cost a granule split rather than a second register file.
+  //      nothing above bit 8 otherwise: bits [62:9] are reserved and a vtype with any of
+  //      them set is unsupported, not silently truncated. A vtype this datapath cannot
+  //      honour - reserved bits [62:9], a reserved vsew encoding, any LMUL other than 1,
+  //      altfmt at SEW 64 - sets vill, and vill forces vl = 0. All four element widths are
+  //      implemented: the register file stores 64-bit granules and a narrower element is a
+  //      fraction of one, which is why SEW 32, 16 and 8 cost a granule split rather than a
+  //      second register file.
   //   2. AVL <= vlmax sets vl = AVL; AVL above 2*vlmax sets vl = vlmax. Both are exact.
   //   3. vlmax < AVL <= 2*vlmax: the ISA permits any value in (AVL/2, vlmax], and this
   //      implementation takes vlmax. That maximises the elements moved per strip-mine
@@ -1356,7 +1358,9 @@ package sxrv_pkg;
       unique case (sxrv_vset_kind(instr))
         VSET_VLI:  return 64'(instr[30:20]);
         VSET_IVLI: return 64'(instr[29:20]);
-        VSET_VL:   return rs2 & VTYPE_MASK;
+        // vsetvl takes the XLEN-wide register value unchanged: its reserved high bits are
+        // not truncated here, they are what tells the resolver to set vill.
+        VSET_VL:   return rs2;
         default:   return 64'h0;
       endcase
     end
@@ -1387,15 +1391,20 @@ package sxrv_pkg;
   function automatic logic [63:0] sxrv_vtype_resolve(input logic [63:0] vtypei);
     logic [63:0] t;
     begin
+      logic high_bits;
       t = vtypei & VTYPE_MASK;
+      // Anything outside bits [8:0] - the reserved [62:9] as well as an attempt to write
+      // vill itself at bit 63 - is unsupported. It sets vill rather than disappearing.
+      high_bits = |(vtypei & ~VTYPE_MASK);
       // Implemented widths and LMUL: SEW 64/32 (FP32/FP64 and integer), SEW 16
       // (FP16 with altfmt=0, BF16 with altfmt=1) and SEW 8 (integer elements and the
       // FP8 conversion bit container).  altfmt is legal at SEW 16 (BF16), SEW 8 and
       // SEW 32 (E5M2 vs E4M3 for the FP8 conversion group, an SX-RV extension -
       // the conversion's wide side is at SEW 16/32, so the variant select cannot
       // live only at SEW 8); it is reserved at SEW 64.  vill forces vl = 0.
-      if ((t[2:0] != VLMUL_1) || (t[5:3] > VSEW_64)) begin
-        // LMUL != 1 or a reserved vsew encoding (100-111) is vill regardless.
+      if (high_bits || (t[2:0] != VLMUL_1) || (t[5:3] > VSEW_64)) begin
+        // Reserved high bits, LMUL != 1 or a reserved vsew encoding (100-111) is vill
+        // regardless.
         t = t | VTYPE_VILL;
       end else if (t[8]) begin
         if (t[5:3] == VSEW_64) t = t | VTYPE_VILL;

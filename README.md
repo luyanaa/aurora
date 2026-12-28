@@ -117,7 +117,7 @@ sweep that retires two correctly rounded binary32 results per lane-cycle, byte-e
 load/store at 4, 28 and
 110 cycles of injected latency - including masked and both tail policies - and eight whole programs
 through the real AXI path on both a 4-lane and an 8-lane core, the mask register's packed layout bit
-by bit at all four element widths, unified masked integer arithmetic at all four widths and all four vma/vta combinations (including masked compares that preserve old destination bits and vd==v0 combine, v0 producer RAW ordering, precise illegal-instruction faulting of masked FP, and vl=0 as a no-op), an address channel held low for two cycles in five with the address
+by bit at all four element widths, unified masked integer arithmetic at all four widths and all four vma/vta combinations (including masked compares that preserve old destination bits and vd==v0 combine, v0 producer RAW ordering, precise illegal-instruction faulting of masked FP, and vl=0 as a no-op), vtype reserved bits forcing vill, an address channel held low for two cycles in five with the address
 payload watched on every transfer, a load killed mid-transfer that must retire without touching a single
 granule, a store whose commit grant is withheld and therefore writes nothing, a masked load under
 mask-undisturbed (vma = 0) whose cleared elements must keep the destination's old value, and a vector
@@ -148,11 +148,12 @@ SoC with Verilator for about five minutes, and runs one program on it. That prog
 CVA6 fetches, decodes and issues standard RVV, the sequencer inside it renames and dispatches, the
 lanes and the HBLSU execute, and the testbench checks the result arrays the vector unit stored.
 
-The integer path's P0 addendum is documented in report 21 §21.12: unified
+The integer path's P0/P1 addendum is documented in report 21 §21.12–§21.13: unified
 masked integer arithmetic (`vm = 0`, v0 mask fetched through lane 0's drain port with
-serialized dispatch and a second old-destination phase for masked compares). The focused
+serialized dispatch and a second old-destination phase for masked compares) and vtype
+reserved-bit legality (`bits [62:9]` set `vill`; only LMUL 1 is implemented). The focused
 integer-contract checks are green: `make sim-int-core` 166 lane / 427 core / 17
-differential checks, `make sim-int-alu` 2 205 ALU / 38 policy checks, sequencer 264
+differential checks, `make sim-int-alu` 2 205 ALU / 38 policy checks, sequencer 275
 checks and `make lint` clean.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is

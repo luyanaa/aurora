@@ -546,3 +546,19 @@ instead of 64 bits per 64-bit word, and the RAW reference compared a different p
 than the producer instruction encoded. After those corrections, `make sim-int-core` is
 lane 166/0, core 427/0, differential 17/0; `make sim-int-alu` is ALU 2 205/0 and policy
 38/0; `make lint` is clean.
+
+## 21.13 Post-milestone P1: vtype reserved bits and LMUL legality
+
+`vtype` bits `[62:9]` are reserved (bit 63 is the read-only `vill` bit). The resolver
+used to mask the input to `[8:0]`, which made a `vsetvl` register input with high bits
+set silently look legal. `sxrv_vset_vtypei` now passes the whole `rs2` register value
+for `VSET_VL`, and `sxrv_vtype_resolve` sets `vill` whenever any bit outside `[8:0]` is
+set, as well as for LMUL other than 1, a reserved SEW encoding, or `altfmt` at SEW 64.
+The resolved vtype drops the reserved bits so `sxrv_vcsr`'s `vtype[62:9] == 0`
+invariant and the resolver's idempotence hold. `vsetvli`/`vsetivli` immediates are
+zero-extended by construction. The sequencer bench adds direct resolver checks and
+checks `vsetvl` with reserved bit 9, bit 62 and the vill bit itself, each forcing
+`vill` and `vl = 0`, plus a trapped vector instruction under the reserved-bit
+configuration; the legal `vsetvli` restores the configuration. Sequencer bench:
+275 checks / 0 errors; `make lint` clean (275 includes the P0 sequencer expectation
+updates and these P1 checks).
