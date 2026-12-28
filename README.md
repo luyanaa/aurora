@@ -154,7 +154,10 @@ serialized dispatch and a second old-destination phase for masked compares) and 
 reserved-bit legality (`bits [62:9]` set `vill`; only LMUL 1 is implemented). The focused
 integer-contract checks are green: `make sim-int-core` 166 lane / 427 core / 17
 differential checks, `make sim-int-alu` 2 205 ALU / 38 policy checks, sequencer 275
-checks and `make lint` clean.
+checks and `make lint` clean. The shifter leaf now uses the shared six-stage barrel
+shifter (S1): the generic leaf falls from 10 920 cells/54 levels to 6 145/66, the fixed
+SEW 64 slice from 3 128/53 to 2 363/46, and the generic ALU A0 from 42 553 to 41 206 cells
+at 76 levels; `tb_sxrv_int_shift` remains 258/0 and the ALU formal proof passes.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

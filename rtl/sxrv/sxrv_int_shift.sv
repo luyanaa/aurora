@@ -1,5 +1,5 @@
 // Copyright 2025 Aurora / SX-RV contributors
-// SPDX-License-Identifier: SHL-2.0
+// Licensed under SHL-2.0 (see LICENSE).
 //
 // Integer shifter for one 64-bit storage granule partitioned into elements.
 //
@@ -13,147 +13,28 @@
 //     just below the result) and sticky = OR of a[s-2:0] (the discarded bits below the
 //     guard). For a left shift the same rule is applied in the bit-reversed domain, which
 //     at fixed width is the closed form guard = a[W-s] and sticky = OR(a[W-1:W-s+1]).
-//     s == 0 leaves the element unchanged with guard = sticky = 0. sticky_o is reported
+//     s = 0 leaves the element unchanged with guard = sticky = 0. sticky_o is reported
 //     as 0 when round_i is 0 (no rounding decision is made); guard_o and retained_lsb_o
 //     are computed from the definition in both modes.
 //
-// Size and depth.  The leaf is built as four fixed-width slices (`sxrv_int_shift_w`,
-// instantiated for W = 8, 16, 32, 64) and the result is muxed by the vsew code.  The
-// element layout is therefore static in every slice: element k is the fixed part-select
-// a[k*W +: W], the mask is the constant W-bit mask, and the element count is the
-// compile-time 64/W.  The earlier generic form did the extraction with `a_i >> (k*w)` for
-// a runtime width w, which made the synthesizer build runtime extraction/repacking around
-// every slot: the fixed slices were 51-53 levels each, while the generic leaf they were
-// composed into was 382 levels and 58 564 cells.  The four slices are dead-code-eliminated
-// by the flattening flow when the vsew input is tied to a constant, which is how the
-// per-width rows of `ppa/flows/int_alu_area.py` stay honest.
+// S1: one shared six-stage barrel shifter.  Each stage shifts the whole granule by a
+// power of two (1, 2, 4, 8, 16, 32) and the per-element boundary masks stop bits crossing
+// an element edge.  The stage select bits are broadcast per element and the boundary
+// masks are generated once from elem_bits_i.  The discarded bits are collected at the
+// element edge during the same stages: the stage's guard candidate is the bit adjacent to
+// the surviving range, and all other discarded bits (plus an earlier stage's guard when a
+// later stage shifts further) accumulate into sticky.
 //
-// `elem_bits_i` is the 3-bit RVV vsew code (000 = 8, 001 = 16, 010 = 32, 011 = 64); any
-// other code selects 64 bits, because a 3-bit port cannot carry the literal widths.
+// `elem_bits_i` is the 3-bit RVV vsew code (0=8, 1=16, 2=32, 3=64); any other code selects
+// 64 bits, because a 3-bit port cannot carry the literal widths.
 //
-// The per-element function returns a packed vector rather than a structure, and that is not
-// a style choice: the formal flow reads this file through the yosys front end, and yosys
-// does not give a struct returned from a function a driver for its fields. The packed form
-// is {guard, sticky, retained_lsb, result[63:0]}, and the caller unpacks it.
+// The per-element helper is written as a combinational pipeline rather than a function
+// returning a structure: the formal flow reads this file through the yosys front end, and
+// yosys does not support structures returned from functions.  The guard/sticky/lsb outputs
+// remain packed bit vectors.
 
 `ifndef SXRV_INT_SHIFT_SV
 `define SXRV_INT_SHIFT_SV
-
-// One fixed-width slice.  All layout decisions are constants of the instantiation:
-// W is 8/16/32/64, EPG = 64/W is the number of elements in the granule, and LOGW =
-// log2(W) is the width of the per-element shift amount.
-module sxrv_int_shift_w #(
-    parameter int unsigned W = 64,
-    parameter int unsigned LOGW = 6
-) (
-    input  logic [63:0] a_i,
-    input  logic [63:0] b_i,
-    input  logic [1:0]  op_i,          // 0 = logical right, 1 = arithmetic right, 2 = left
-    input  logic [2:0]  rmode_i,       // 0=RNE 1=RTZ 2=RDN 3=RUP 4=RMM
-    input  logic        round_i,       // 1 = the result is rounded (the narrowing shift)
-    output logic [63:0] result_o,
-    output logic [7:0]  guard_o,
-    output logic [7:0]  sticky_o,
-    output logic [7:0]  retained_lsb_o
-);
-
-  localparam int unsigned EPG = 64 / W;
-  localparam logic [63:0] MASK = (W == 64) ? 64'hFFFF_FFFF_FFFF_FFFF
-                                           : ((64'd1 << W) - 64'd1);
-  localparam logic [5:0] SH_MASK = (LOGW == 3) ? 6'h07 :
-                                    (LOGW == 4) ? 6'h0F :
-                                    (LOGW == 5) ? 6'h1F : 6'h3F;
-
-  // One element. `sh` is already masked to LOGW bits and lies in [0, W-1].
-  // The result is packed: {guard, sticky, retained_lsb, result[63:0]}.
-  function automatic logic [66:0] shift_elem(input logic [63:0] e,
-                                              input logic [5:0]  sh,
-                                              input logic [1:0]  op,
-                                              input logic [2:0]  rmode,
-                                              input logic        round);
-    logic [63:0] t;
-    logic [63:0] fill;
-    logic        g;
-    logic        st;
-    logic        inc;
-    logic        lsb;
-    integer      sh_u;
-    begin
-      e    = e & MASK;
-      t    = '0;
-      g    = 1'b0;
-      st   = 1'b0;
-      sh_u = {26'd0, sh};
-
-      if (op == 2'd2) begin
-        // Left shift: static-width left shift; the discarded bits are the element's top
-        // bits, with the guard at a[W-s] and the sticky from a[W-1:W-s+1].
-        if (sh != 6'd0) begin
-          t  = (e << sh_u) & MASK;
-          g  = e[W - sh_u];
-          st = |(e >> (W - sh_u + 1));
-        end else begin
-          t = e;
-        end
-      end else begin
-        if (sh != 6'd0) begin
-          if (op == 2'd1) begin
-            // Arithmetic right: fill the top shift bits with the element's sign bit.
-            fill = MASK & ~(MASK >> sh_u);
-            t    = ((e >> sh_u) | (e[W - 1] ? fill : 64'd0)) & MASK;
-          end else begin
-            t    = (e >> sh_u) & MASK;
-          end
-          g  = e[sh_u - 1];
-          st = |(e & ((64'd1 << (sh_u - 1)) - 64'd1));
-        end else begin
-          t = e;
-        end
-      end
-
-      // The retained LSB is the LSB *before* the rounding increment: it is what tells the
-      // rounding rule whether the result sits on a tie.
-      lsb = t[0];
-
-      inc = 1'b0;
-      if (round) begin
-        case (rmode)
-          3'd0:    inc = g && (st || t[0]);          // RNE
-          3'd1:    inc = 1'b0;                       // RTZ
-          3'd2:    inc = (g || st) && t[W - 1];      // RDN on the signed interpretation
-          3'd3:    inc = (g || st) && !t[W - 1];     // RUP on the signed interpretation
-          default: inc = g;                          // RMM (and reserved codes)
-        endcase
-      end
-      if (inc) t = (t + 64'd1) & MASK;
-
-      shift_elem = {g, round ? st : 1'b0, lsb, t};
-    end
-  endfunction
-
-  always_comb begin
-    logic [63:0] e;
-    logic [63:0] be;
-    logic [5:0]  sh;
-    logic [66:0] r;
-
-    result_o       = '0;
-    guard_o        = '0;
-    sticky_o       = '0;
-    retained_lsb_o = '0;
-    for (int k = 0; k < EPG; k++) begin
-      e  = 64'(a_i[k*W +: W]);
-      be = 64'(b_i[k*W +: W]);
-      sh = be[5:0] & SH_MASK;
-      r  = shift_elem(e, sh, op_i, rmode_i, round_i);
-      result_o         = result_o | (r[63:0] << (k*W));
-      guard_o[k]        = r[66];
-      sticky_o[k]       = r[65];
-      retained_lsb_o[k] = r[64];
-    end
-  end
-
-endmodule
 
 module sxrv_int_shift #(
     parameter integer MAX_EPG = 8   // elements per granule at the narrowest width
@@ -170,66 +51,262 @@ module sxrv_int_shift #(
     output logic [MAX_EPG-1:0] retained_lsb_o // the result's LSB *before* rounding
 );
 
-  // Four width-specialized slices.  Each slice is a separate module instance so the
-  // layout inside it is a compile-time constant; the mux below is the only runtime-width
-  // selection in the leaf.
-  logic [63:0] w_result [0:3];
-  logic [7:0]  w_guard  [0:3];
-  logic [7:0]  w_sticky [0:3];
-  logic [7:0]  w_lsb    [0:3];
-
-  sxrv_int_shift_w #(.W(8),  .LOGW(3)) u_w8 (
-      .a_i(a_i), .b_i(b_i), .op_i(op_i), .rmode_i(rmode_i), .round_i(round_i),
-      .result_o(w_result[0]), .guard_o(w_guard[0]), .sticky_o(w_sticky[0]),
-      .retained_lsb_o(w_lsb[0])
-  );
-  sxrv_int_shift_w #(.W(16), .LOGW(4)) u_w16 (
-      .a_i(a_i), .b_i(b_i), .op_i(op_i), .rmode_i(rmode_i), .round_i(round_i),
-      .result_o(w_result[1]), .guard_o(w_guard[1]), .sticky_o(w_sticky[1]),
-      .retained_lsb_o(w_lsb[1])
-  );
-  sxrv_int_shift_w #(.W(32), .LOGW(5)) u_w32 (
-      .a_i(a_i), .b_i(b_i), .op_i(op_i), .rmode_i(rmode_i), .round_i(round_i),
-      .result_o(w_result[2]), .guard_o(w_guard[2]), .sticky_o(w_sticky[2]),
-      .retained_lsb_o(w_lsb[2])
-  );
-  sxrv_int_shift_w #(.W(64), .LOGW(6)) u_w64 (
-      .a_i(a_i), .b_i(b_i), .op_i(op_i), .rmode_i(rmode_i), .round_i(round_i),
-      .result_o(w_result[3]), .guard_o(w_guard[3]), .sticky_o(w_sticky[3]),
-      .retained_lsb_o(w_lsb[3])
-  );
+  // Per-stage element-boundary control, and the per-element control bits.
+  logic [63:0] keep_r [0:5];        // right shift: bit p takes old p+d
+  logic [63:0] keep_l [0:5];        // left  shift: bit p takes old p-d
+  logic [63:0] sel    [0:5];        // this element's shift amount has bit j set
+  logic [63:0] gsrc_r [0:5];        // source position of stage j's right-shift guard
+  logic [63:0] gsrc_l [0:5];        // source position of stage j's left-shift guard
+  logic [63:0] sign_bits;           // the sign bit of each element, broadcast over the element
+  logic [63:0] elem_base_mask;      // one bit at each element's LSB position
+  logic [63:0] elem_top_mask;       // one bit at each element's MSB position
 
   always_comb begin
-    result_o       = '0;
+    sign_bits      = 64'd0;
+    elem_base_mask = 64'd0;
+    elem_top_mask  = 64'd0;
+    for (int j = 0; j < 6; j++) begin
+      keep_r[j] = 64'd0;
+      keep_l[j] = 64'd0;
+      sel[j]    = 64'd0;
+      gsrc_r[j] = 64'd0;
+      gsrc_l[j] = 64'd0;
+    end
+
+    case (elem_bits_i)
+      3'b000: begin // SEW 8: eight elements, 3-stage amounts
+        for (int k = 0; k < 8; k++) begin
+          elem_base_mask[k*8]    = 1'b1;
+          elem_top_mask [k*8+7]  = 1'b1;
+          for (int p = 0; p < 8; p++) begin
+            sign_bits[k*8+p] = a_i[k*8+7];
+            for (int j = 0; j < 6; j++) begin
+              if (j < 3) begin
+                sel[j][k*8+p] = b_i[k*8+j];
+                if (p < 8 - (1 << j)) keep_r[j][k*8+p] = 1'b1;
+                if (p >= (1 << j))    keep_l[j][k*8+p] = 1'b1;
+              end
+            end
+          end
+          for (int j = 0; j < 3; j++) begin
+            gsrc_r[j][k*8 + (1 << j) - 1] = 1'b1;
+            gsrc_l[j][k*8 + 8 - (1 << j)] = 1'b1;
+          end
+        end
+      end
+      3'b001: begin // SEW 16: four elements, 4-stage amounts
+        for (int k = 0; k < 4; k++) begin
+          elem_base_mask[k*16]    = 1'b1;
+          elem_top_mask [k*16+15] = 1'b1;
+          for (int p = 0; p < 16; p++) begin
+            sign_bits[k*16+p] = a_i[k*16+15];
+            for (int j = 0; j < 6; j++) begin
+              if (j < 4) begin
+                sel[j][k*16+p] = b_i[k*16+j];
+                if (p < 16 - (1 << j)) keep_r[j][k*16+p] = 1'b1;
+                if (p >= (1 << j))     keep_l[j][k*16+p] = 1'b1;
+              end
+            end
+          end
+          for (int j = 0; j < 4; j++) begin
+            gsrc_r[j][k*16 + (1 << j) - 1] = 1'b1;
+            gsrc_l[j][k*16 + 16 - (1 << j)] = 1'b1;
+          end
+        end
+      end
+      3'b010: begin // SEW 32: two elements, 5-stage amounts
+        for (int k = 0; k < 2; k++) begin
+          elem_base_mask[k*32]    = 1'b1;
+          elem_top_mask [k*32+31] = 1'b1;
+          for (int p = 0; p < 32; p++) begin
+            sign_bits[k*32+p] = a_i[k*32+31];
+            for (int j = 0; j < 6; j++) begin
+              if (j < 5) begin
+                sel[j][k*32+p] = b_i[k*32+j];
+                if (p < 32 - (1 << j)) keep_r[j][k*32+p] = 1'b1;
+                if (p >= (1 << j))     keep_l[j][k*32+p] = 1'b1;
+              end
+            end
+          end
+          for (int j = 0; j < 5; j++) begin
+            gsrc_r[j][k*32 + (1 << j) - 1] = 1'b1;
+            gsrc_l[j][k*32 + 32 - (1 << j)] = 1'b1;
+          end
+        end
+      end
+      default: begin // SEW 64: one element, 6-stage amount
+        elem_base_mask[0]  = 1'b1;
+        elem_top_mask [63] = 1'b1;
+        for (int j = 0; j < 6; j++) begin
+          sel[j] = {64{b_i[j]}};
+          for (int p = 0; p < 64; p++) begin
+            sign_bits[p] = a_i[63];
+            if (p < 64 - (1 << j)) keep_r[j][p] = 1'b1;
+            if (p >= (1 << j))     keep_l[j][p] = 1'b1;
+          end
+          gsrc_r[j][(1 << j) - 1] = 1'b1;
+          gsrc_l[j][64 - (1 << j)] = 1'b1;
+        end
+      end
+    endcase
+  end
+
+  // The shared six-stage barrel shifter, plus guard/sticky collection from the bits
+  // each stage drops at the element boundary.
+  logic [63:0] raw_result;
+  logic [63:0] guard_r_base;   // right-shift guard, held at each element's base bit
+  logic [63:0] guard_l_top;    // left-shift guard, held at each element's top bit
+  logic [63:0] sticky_bits;    // OR of all discarded bits, held inside their element range
+
+  always_comb begin
+    logic [63:0] cur, old_cur, rsh, lsh, fill, cand, exitb;
+    logic [63:0] pend_r, pend_l, gval;
+    integer      d;
+
+    cur       = a_i;
+    pend_r    = 64'd0;
+    pend_l    = 64'd0;
+    sticky_bits = 64'd0;
+    old_cur   = 64'd0;
+    rsh       = 64'd0;
+    lsh       = 64'd0;
+    fill      = 64'd0;
+    cand      = 64'd0;
+    exitb     = 64'd0;
+    gval      = 64'd0;
+
+    for (int j = 0; j < 6; j++) begin
+      d = 1 << j;
+      old_cur = cur;
+      rsh = old_cur >> d;
+      lsh = old_cur << d;
+      fill = 64'd0;
+
+      if (op_i == 2'd2) begin
+        // Left shift: keep bits that draw from p-d, drop the top d bits.
+        cand = lsh & keep_l[j];
+        exitb = old_cur & ~keep_r[j];
+        // A previous stage's guard becomes sticky when this stage shifts further.
+        sticky_bits = sticky_bits | (pend_l & sel[j])
+                                 | (exitb & ~gsrc_l[j] & sel[j]);
+        gval = (old_cur << (d - 1)) & elem_top_mask;
+        pend_l = (pend_l & ~(sel[j] & elem_top_mask))
+               | (gval & sel[j] & elem_top_mask);
+        cur = (old_cur & ~sel[j]) | (cand & sel[j]);
+      end else begin
+        // Right shift: logical fills with zero, arithmetic with the element sign.
+        fill = (op_i == 2'd1) ? sign_bits : 64'd0;
+        cand = (rsh & keep_r[j]) | (fill & ~keep_r[j]);
+        exitb = old_cur & ~keep_l[j];
+        sticky_bits = sticky_bits | (pend_r & sel[j])
+                                 | (exitb & ~gsrc_r[j] & sel[j]);
+        gval = (old_cur >> (d - 1)) & elem_base_mask;
+        pend_r = (pend_r & ~(sel[j] & elem_base_mask))
+               | (gval & sel[j] & elem_base_mask);
+        cur = (old_cur & ~sel[j]) | (cand & sel[j]);
+      end
+    end
+
+    raw_result   = cur;
+    guard_r_base = pend_r;
+    guard_l_top  = pend_l;
+  end
+
+  // Pack per-element flags and the pre-rounding sign/LSB bits out of the result.
+  logic [7:0] guard_pack, sticky_pack, lsb_pack, sign_pack;
+
+  always_comb begin
+    guard_pack  = 8'd0;
+    sticky_pack = 8'd0;
+    lsb_pack    = 8'd0;
+    sign_pack   = 8'd0;
+    case (elem_bits_i)
+      3'b000: begin
+        for (int k = 0; k < 8; k++) begin
+          guard_pack[k]  = (op_i == 2'd2) ? guard_l_top[k*8+7] : guard_r_base[k*8];
+          sticky_pack[k] = |sticky_bits[k*8 +: 8];
+          lsb_pack[k]    = raw_result[k*8];
+          sign_pack[k]   = raw_result[k*8+7];
+        end
+      end
+      3'b001: begin
+        for (int k = 0; k < 4; k++) begin
+          guard_pack[k]  = (op_i == 2'd2) ? guard_l_top[k*16+15] : guard_r_base[k*16];
+          sticky_pack[k] = |sticky_bits[k*16 +: 16];
+          lsb_pack[k]    = raw_result[k*16];
+          sign_pack[k]   = raw_result[k*16+15];
+        end
+      end
+      3'b010: begin
+        for (int k = 0; k < 2; k++) begin
+          guard_pack[k]  = (op_i == 2'd2) ? guard_l_top[k*32+31] : guard_r_base[k*32];
+          sticky_pack[k] = |sticky_bits[k*32 +: 32];
+          lsb_pack[k]    = raw_result[k*32];
+          sign_pack[k]   = raw_result[k*32+31];
+        end
+      end
+      default: begin
+        guard_pack[0]  = (op_i == 2'd2) ? guard_l_top[63] : guard_r_base[0];
+        sticky_pack[0] = |sticky_bits[63:0];
+        lsb_pack[0]    = raw_result[0];
+        sign_pack[0]   = raw_result[63];
+      end
+    endcase
+  end
+
+  // Rounding increment, computed from the packed flags for all element slots.  Slots
+  // beyond the active width have all-zero flags, so their increment stays zero.
+  logic [7:0] inc;
+  always_comb begin
+    inc = 8'd0;
+    if (round_i) begin
+      for (int k = 0; k < 8; k++) begin
+        case (rmode_i)
+          3'd0:    inc[k] = guard_pack[k] && (sticky_pack[k] || lsb_pack[k]);
+          3'd1:    inc[k] = 1'b0;
+          3'd2:    inc[k] = (guard_pack[k] || sticky_pack[k]) && sign_pack[k];
+          3'd3:    inc[k] = (guard_pack[k] || sticky_pack[k]) && !sign_pack[k];
+          default: inc[k] = guard_pack[k];
+        endcase
+      end
+    end
+  end
+
+  // Add the rounding increment inside each element without letting a wrap carry into
+  // the next element: each slice adds its own one-bit increment at the element's width.
+  logic [63:0] final_result;
+  always_comb begin
+    final_result = 64'd0;
+    case (elem_bits_i)
+      3'b000: begin
+        for (int k = 0; k < 8; k++) begin
+          final_result[k*8 +: 8] = raw_result[k*8 +: 8] + {7'd0, inc[k]};
+        end
+      end
+      3'b001: begin
+        for (int k = 0; k < 4; k++) begin
+          final_result[k*16 +: 16] = raw_result[k*16 +: 16] + {15'd0, inc[k]};
+        end
+      end
+      3'b010: begin
+        for (int k = 0; k < 2; k++) begin
+          final_result[k*32 +: 32] = raw_result[k*32 +: 32] + {31'd0, inc[k]};
+        end
+      end
+      default: begin
+        final_result = raw_result + {63'd0, inc[0]};
+      end
+    endcase
+  end
+
+  always_comb begin
+    result_o       = final_result;
     guard_o        = '0;
     sticky_o       = '0;
     retained_lsb_o = '0;
-    case (elem_bits_i)
-      3'b000: begin
-        result_o       = w_result[0];
-        guard_o        = w_guard[0][MAX_EPG-1:0];
-        sticky_o       = w_sticky[0][MAX_EPG-1:0];
-        retained_lsb_o = w_lsb[0][MAX_EPG-1:0];
-      end
-      3'b001: begin
-        result_o       = w_result[1];
-        guard_o        = w_guard[1][MAX_EPG-1:0];
-        sticky_o       = w_sticky[1][MAX_EPG-1:0];
-        retained_lsb_o = w_lsb[1][MAX_EPG-1:0];
-      end
-      3'b010: begin
-        result_o       = w_result[2];
-        guard_o        = w_guard[2][MAX_EPG-1:0];
-        sticky_o       = w_sticky[2][MAX_EPG-1:0];
-        retained_lsb_o = w_lsb[2][MAX_EPG-1:0];
-      end
-      default: begin
-        result_o       = w_result[3];
-        guard_o        = w_guard[3][MAX_EPG-1:0];
-        sticky_o       = w_sticky[3][MAX_EPG-1:0];
-        retained_lsb_o = w_lsb[3][MAX_EPG-1:0];
-      end
-    endcase
+    guard_o[MAX_EPG-1:0]        = guard_pack[MAX_EPG-1:0];
+    sticky_o[MAX_EPG-1:0]       = round_i ? sticky_pack[MAX_EPG-1:0] : '0;
+    retained_lsb_o[MAX_EPG-1:0] = lsb_pack[MAX_EPG-1:0];
   end
 
 endmodule

@@ -271,9 +271,30 @@ rows keep all four. Measured with the same flow:
 The generic leaf fell from 58 564 cells and 382 levels to **10 920 cells and 54 levels**
 (5.4× fewer cells, 7× shallower). The formal proof `fv_int_alu.sv` still proves the ALU
 equal to the independent per-element reference for every input, all functions and all four
-widths, and `tb_sxrv_int_shift.sv` still passes its 258 checks. A shared 6-stage barrel
-shifter with element-boundary control (S1) is the next area candidate, recorded here but
-not required to remove the runtime-layout bloat.
+widths, and `tb_sxrv_int_shift.sv` still passes its 258 checks.
+
+**S1: the shared six-stage barrel shifter.** The static slices removed the runtime-layout
+bloat but left four width-specific barrel shifters in the width-generic leaf. S1 replaces
+them with one six-stage barrel shifter over the granule whose per-stage control bits are
+broadcast per element and whose boundary masks keep every element inside its own range.
+The same stages collect the discarded bits: the stage adjacent to the surviving range is
+the guard candidate, and every other discarded bit (plus an earlier stage's guard once a
+later stage shifts further) accumulates into sticky. The rounding increment is then added
+inside each element's own width so no carry crosses an edge. Measured with the same flow:
+
+| the shifter leaf after S1 | cells per granule | logic levels |
+| --- | --- | --- |
+| SEW 8 | 1 518 | 28 |
+| SEW 16 | 1 786 | 34 |
+| SEW 32 | 2 068 | 40 |
+| SEW 64 | 2 363 | 46 |
+| the generic leaf | 6 145 | 66 |
+
+Each fixed-width slice is 24-43 % smaller and 7-8 levels shallower than S0's (SEW 64:
+3 128/53 -> 2 363/46), and the generic shrinks from 10 920 cells/54 levels to **6 145 / 66**
+- 44 % fewer cells, at the cost of 12 more levels because the shared stage controls and the
+sticky collection remain dynamic across all four widths. The formal proof and the 258-check
+shifter bench still pass.
 
 ## 21.7 The area
 
@@ -285,16 +306,16 @@ lane has one ALU instance on its 64-bit granule datapath):
 | the adder, A0 per-element | 1163 (18) | 1203 (23) | 1233 (28) | 1253 (34) |
 | the adder, A1 guard72 | 1246 (28) | 1247 (30) | 1250 (32) | 1253 (34) |
 | the adder, A2 wide80 | 1163 (18) | 1203 (23) | 1233 (28) | 1253 (34) |
-| the ALU leaf (composite) | 4930 (37) | 6869 (40) | 10907 (45) | 16735 (53) |
-| the shifter leaf | 2674 (36) | 2810 (41) | 2936 (48) | 3128 (53) |
+| the ALU leaf (composite) | 5052 (37) | 7149 (40) | 10716 (44) | 17045 (52) |
+| the shifter leaf | 1518 (28) | 1786 (34) | 2068 (40) | 2363 (46) |
 
 (parentheses: logic levels)
 
 | the generic leaf | cells per granule | logic levels | cells per lane | cells per 8-lane machine |
 | --- | --- | --- | --- | --- |
-| A0 per-element | 42 553 | 76 | 42 553 | 340 424 |
-| A1 guard72 (the default) | 47 811 | 105 | 47 811 | 382 488 |
-| A2 wide80 | 43 062 | 76 | 43 062 | 344 496 |
+| A0 per-element | 41 206 | 76 | 41 206 | 329 648 |
+| A1 guard72 (the default) | 46 355 | 105 | 46 355 | 370 840 |
+| A2 wide80 | 42 826 | 76 | 42 826 | 342 608 |
 
 **Area-accounting correction.** The earlier per-lane column multiplied the per-granule
 count by 32, as if a lane held 32 ALU instances. `sxrv_lane` has one `u_int_alu`
@@ -316,14 +337,17 @@ Three notes on reading these numbers against report 20:
   therefore not a like-for-like, and report 20's numbers are left as they were (with only
   the per-lane accounting correction applied) rather than rewritten - the flow has changed
   since, and a report that is edited to agree with a later measurement is not a record.
-- **S0 removed most of the dynamic-layout cost.** The generic ALU fell from 87 489 cells /
-  386 levels to 42 553 / 76 for A0 and from 92 638 / 386 to 47 811 / 105 for A1; the
-  shifter's share of the generic leaf is now 10 920 cells.
+- **S0 removed most of the dynamic-layout cost, and S1 shrank the shifter leaf further.**
+  After S0 the generic ALU was 42 553 / 76 for A0 and 47 811 / 105 for A1; S1 brings it to
+  41 206 / 76 for A0, 46 355 / 105 for A1 and 42 826 / 76 for A2, with the generic shifter
+  at 6 145 / 66. The fixed composite barely moves (4930 -> 5052, 6869 -> 7149,
+  10907 -> 10716, 16735 -> 17045) even though the shifter leaf drops 24-43 %, because the
+  adder and multiply dominate the composite and flattening/opt is not additive.
 - **The generic leaf is still dominated by what comes next.** It holds the multiply path
   in four width-specific copies, which I4 moves into `sxrv_int_mul.sv`, and the adder's
   runtime-shift element extraction, which is a known and deferred cost (a constant-layout
   expansion would remove it). At fixed width A2 synthesises to A0 cell for cell; in the
-  runtime-width composite a residual of 509 cells (about 1.2 %, same 76 levels) survives
+  runtime-width composite a residual of 1 620 cells (about 3.9 %, same 76 levels) survives
   from the 80-bit extension under the runtime element width.
 
 ## 21.8 The verification

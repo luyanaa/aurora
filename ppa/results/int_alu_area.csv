@@ -11,15 +11,15 @@ sxrv_int_adder,A2 wide80,2,8,1163,18,1163,9304
 sxrv_int_adder,A2 wide80,2,16,1203,23,1203,9624
 sxrv_int_adder,A2 wide80,2,32,1233,28,1233,9864
 sxrv_int_adder,A2 wide80,2,64,1253,34,1253,10024
-sxrv_int_alu,the ALU leaf,,8,4930,37,4930,39440
-sxrv_int_alu,the ALU leaf,,16,6869,40,6869,54952
-sxrv_int_alu,the ALU leaf,,32,10907,45,10907,87256
-sxrv_int_alu,the ALU leaf,,64,16735,53,16735,133880
-sxrv_int_alu,"the generic leaf, A0 per-element",0,all,42553,76,42553,340424
-sxrv_int_alu,"the generic leaf, A1 guard72",1,all,47811,105,47811,382488
-sxrv_int_alu,"the generic leaf, A2 wide80",2,all,43062,76,43062,344496
-sxrv_int_shift,the shifter leaf,,8,2674,36,2674,21392
-sxrv_int_shift,the shifter leaf,,16,2810,41,2810,22480
-sxrv_int_shift,the shifter leaf,,32,2936,48,2936,23488
-sxrv_int_shift,the shifter leaf,,64,3128,53,3128,25024
-sxrv_int_shift,the generic leaf,,all,10920,54,10920,87360
+sxrv_int_alu,the ALU leaf,,8,5052,37,5052,40416
+sxrv_int_alu,the ALU leaf,,16,7149,40,7149,57192
+sxrv_int_alu,the ALU leaf,,32,10716,44,10716,85728
+sxrv_int_alu,the ALU leaf,,64,17045,52,17045,136360
+sxrv_int_alu,"the generic leaf, A0 per-element",0,all,41206,76,41206,329648
+sxrv_int_alu,"the generic leaf, A1 guard72",1,all,46355,105,46355,370840
+sxrv_int_alu,"the generic leaf, A2 wide80",2,all,42826,76,42826,342608
+sxrv_int_shift,the shifter leaf,,8,1518,28,1518,12144
+sxrv_int_shift,the shifter leaf,,16,1786,34,1786,14288
+sxrv_int_shift,the shifter leaf,,32,2068,40,2068,16544
+sxrv_int_shift,the shifter leaf,,64,2363,46,2363,18904
+sxrv_int_shift,the generic leaf,,all,6145,66,6145,49160
