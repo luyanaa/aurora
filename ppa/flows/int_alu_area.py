@@ -17,11 +17,14 @@ misleading:
     (`ppa/flows/asic_ppa.py`) is the one that answers that, and it needs docker and the
     open PDKs.
 
-  * The count is per *granule*, not per lane. A lane holds ELEMS_PER_LANE granules and
-    there are LANES lanes, so the per-lane number is the per-granule number times
-    ELEMS_PER_LANE. The multiplier is left in the output rather than folded into it,
-    because the number of lanes is a machine parameter and the per-granule number is a
-    property of the leaf.
+  * The count is per *granule*, and the lane instantiates one leaf per granule slot. A lane
+    holds ELEMS_PER_LANE granules of storage, but its datapath is one 64-bit granule wide:
+    `sxrv_lane` contains one `sxrv_int_alu` instance (which contains one adder and one
+    shifter), and that one instance walks the lane's granules one per cycle. The per-lane
+    number is therefore the per-granule number itself, not that number times
+    ELEMS_PER_LANE; the machine-wide number is the per-lane number times LANES. This was
+    corrected in the round that added the static-layout shifter: the earlier flow multiplied
+    by 32 and overstated the ALU by a factor of 32.
 
   * A width-fixed row is measured through a wrapper that ties the element width, and the
     design is *flattened* before the mapping. Without the flattening the constant does not
@@ -47,8 +50,9 @@ BUILD = ROOT / "build" / "ppa"
 RESULTS = ROOT / "ppa" / "results"
 REPORTS = ROOT / "reports" / "generated"
 
-# The lanes of the machine, for the per-lane multiplication. ELEMS_PER_LANE is the number
-# of 64-bit granules a lane holds.
+# The machine's lane count. ELEMS_PER_LANE is the number of 64-bit granules of storage a
+# lane holds; it is NOT a multiplier for the leaf count, because one lane has one ALU
+# instance (one adder, one shifter) that walks those granules one at a time.
 LANES = 8
 ELEMS_PER_LANE = 32
 
@@ -174,22 +178,22 @@ def main(argv: list[str] | None = None) -> int:
                          ["MODE", str(mode), "EW", f"3'b{code:03b}"])
             rows.append({"module": "sxrv_int_adder", "variant": label, "mode": mode,
                          "sew": bits, "cells": st["total"], "depth": st["depth"],
-                         "per_lane": st["total"] * ELEMS_PER_LANE,
+                         "per_lane": st["total"], "machine": st["total"] * LANES,
                          "breakdown": st["cells"]})
             print(f"  sxrv_int_adder {label:<16} SEW {bits:<3}: {st['total']:6d} cells "
                   f"per granule, {st['depth']:3d} levels, "
-                  f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
+                  f"{st['total']:7d} per lane, {st['total'] * LANES:8d} machine", flush=True)
 
     for code, bits in widths:
         st = measure(f"int_alu_w{bits}", "int_alu_fixed", alu_srcs,
                      ["EW", f"3'b{code:03b}"])
         rows.append({"module": "sxrv_int_alu", "variant": "the ALU leaf", "mode": "",
                      "sew": bits, "cells": st["total"], "depth": st["depth"],
-                     "per_lane": st["total"] * ELEMS_PER_LANE,
+                     "per_lane": st["total"], "machine": st["total"] * LANES,
                      "breakdown": st["cells"]})
         print(f"  sxrv_int_alu     {'the ALU leaf':<16} SEW {bits:<3}: {st['total']:6d} cells "
               f"per granule, {st['depth']:3d} levels, "
-              f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
+              f"{st['total']:7d} per lane, {st['total'] * LANES:8d} machine", flush=True)
 
     # The width-generic form, which is what the lane instantiates: all four widths and
     # the selection between them. The ALU composes the adder, so this row is also where
@@ -201,11 +205,11 @@ def main(argv: list[str] | None = None) -> int:
                      ["ADDER_MODE", str(mode)])
         rows.append({"module": "sxrv_int_alu", "variant": f"the generic leaf, {label}",
                      "mode": mode, "sew": "all", "cells": st["total"], "depth": st["depth"],
-                     "per_lane": st["total"] * ELEMS_PER_LANE,
+                     "per_lane": st["total"], "machine": st["total"] * LANES,
                      "breakdown": st["cells"]})
         print(f"  sxrv_int_alu     {('the generic leaf, ' + label):<16} all: "
               f"{st['total']:6d} cells per granule, {st['depth']:3d} levels, "
-              f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
+              f"{st['total']:7d} per lane, {st['total'] * LANES:8d} machine", flush=True)
 
     # The shifter, on its own: the partitioned barrel shifter is a leaf of its own, and
     # the width-generic row is the one that says what it costs at a runtime width.
@@ -214,30 +218,30 @@ def main(argv: list[str] | None = None) -> int:
                      ["EW", f"3'b{code:03b}"])
         rows.append({"module": "sxrv_int_shift", "variant": "the shifter leaf", "mode": "",
                      "sew": bits, "cells": st["total"], "depth": st["depth"],
-                     "per_lane": st["total"] * ELEMS_PER_LANE,
+                     "per_lane": st["total"], "machine": st["total"] * LANES,
                      "breakdown": st["cells"]})
         print(f"  sxrv_int_shift   {'the shifter leaf':<16} SEW {bits:<3}: {st['total']:6d} "
               f"cells per granule, {st['depth']:3d} levels, "
-              f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
+              f"{st['total']:7d} per lane, {st['total'] * LANES:8d} machine", flush=True)
 
     st = measure("int_shift_generic", "sxrv_int_shift", shift_srcs)
     rows.append({"module": "sxrv_int_shift", "variant": "the generic leaf", "mode": "",
                  "sew": "all", "cells": st["total"], "depth": st["depth"],
-                 "per_lane": st["total"] * ELEMS_PER_LANE,
+                 "per_lane": st["total"], "machine": st["total"] * LANES,
                  "breakdown": st["cells"]})
     print(f"  sxrv_int_shift   {'the generic leaf':<16} all: {st['total']:6d} cells "
           f"per granule, {st['depth']:3d} levels, "
-          f"{st['total'] * ELEMS_PER_LANE:7d} per lane", flush=True)
+          f"{st['total']:7d} per lane, {st['total'] * LANES:8d} machine", flush=True)
 
     RESULTS.mkdir(parents=True, exist_ok=True)
     csv_path = RESULTS / "int_alu_area.csv"
     with csv_path.open("w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["module", "variant", "mode", "sew", "cells_per_granule",
-                    "logic_levels", "cells_per_lane"])
+                    "logic_levels", "cells_per_lane", "cells_machine"])
         for r in rows:
             w.writerow([r["module"], r["variant"], r["mode"], r["sew"], r["cells"],
-                        r["depth"], r["per_lane"]])
+                        r["depth"], r["per_lane"], r["machine"]])
     print(f"wrote {csv_path.relative_to(ROOT)}")
 
     REPORTS.mkdir(parents=True, exist_ok=True)
@@ -247,21 +251,23 @@ def main(argv: list[str] | None = None) -> int:
         "",
         "Generated by `ppa/flows/int_alu_area.py` (host yosys, technology-independent mapping).",
         "",
-        "| module | variant | SEW | cells per granule | logic levels | cells per lane |",
-        "|---|---|---|---|---|---|",
+        "| module | variant | SEW | cells per granule | logic levels | cells per lane | cells per machine |",
+        "|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         lines.append(f"| {r['module']} | {r['variant']} | {r['sew']} | {r['cells']} | "
-                     f"{r['depth']} | {r['per_lane']} |")
+                     f"{r['depth']} | {r['per_lane']} | {r['machine']} |")
     lines += [
         "",
-        f"A lane holds {ELEMS_PER_LANE} granules and the machine has {LANES} lanes, so the",
-        "per-lane column is the per-granule count times the number of granules in a lane, and",
-        "the machine-wide count is that times the number of lanes.",
+        f"A lane has one leaf instance (one ALU, which holds one adder and one shifter) on a",
+        f"64-bit granule datapath; it walks its {ELEMS_PER_LANE} granules of storage one per cycle.",
+        "The per-lane column is therefore the per-granule count itself, not a multiple of it,",
+        f"and the machine-wide column is that times the {LANES} lanes.",
         "",
         "The rows with one SEW are measured through a wrapper that ties the width, so the",
-        "synthesis keeps one width's arithmetic. The last ALU row is the width-generic form",
-        "the lane actually instantiates: all four widths and the selection between them.",
+        "synthesis keeps one width's arithmetic. The three rows labelled 'the generic leaf'",
+        "(the last three ALU rows) are the width-generic form the lane actually instantiates:",
+        "all four widths and the selection between them.",
         "",
         "The logic level is the length of the longest topological path: with generic gates",
         "there is no timing model, but the number of levels a signal crosses is what the",
@@ -278,7 +284,8 @@ def main(argv: list[str] | None = None) -> int:
     (REPORTS / "int_alu_area.json").write_text(json.dumps(
         [{"module": r["module"], "variant": r["variant"], "mode": r["mode"], "sew": r["sew"],
           "cells_per_granule": r["cells"], "logic_levels": r["depth"],
-          "cells_per_lane": r["per_lane"], "breakdown": r["breakdown"]} for r in rows],
+          "cells_per_lane": r["per_lane"], "cells_machine": r["machine"],
+          "breakdown": r["breakdown"]} for r in rows],
         indent=2) + "\n")
     return 0
 

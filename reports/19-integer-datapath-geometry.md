@@ -236,8 +236,10 @@ by generic-gate count and by the length of the longest topological path:
 | A1 guard72 | 1246 / 28 | 1247 / 30 | 1250 / 32 | 1253 / 34 |
 | A2 wide80 | 1163 / 18 | 1203 / 23 | 1233 / 28 | 1253 / 34 |
 
-(cells per granule / logic levels. The machine-wide figure is the per-granule number
-times 32 granules per lane and 8 lanes.)
+(cells per granule / logic levels. A lane has one ALU instance (which contains one adder)
+on its 64-bit granule datapath, so per lane is the per-granule number and the machine-wide
+figure is that times 8 lanes. An earlier note multiplied by 32 granules of storage per
+lane, which counted storage rather than logic; report 21 §21.7 records the correction.)
 
 Three things come out of that table.
 

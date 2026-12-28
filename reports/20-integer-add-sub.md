@@ -123,7 +123,7 @@ than a port that the machine has to tie off.
 ## 20.7 The area
 
 Measured by `ppa/flows/int_alu_area.py` (yosys, generic gates, one 64-bit granule; the
-lane holds 32 granules):
+lane has one ALU instance on its 64-bit granule datapath):
 
 | leaf | SEW 8 | SEW 16 | SEW 32 | SEW 64 |
 | --- | --- | --- | --- | --- |
@@ -137,11 +137,16 @@ lane holds 32 granules):
 The generic leaf, which is the one the lane instantiates - all four widths and the
 selection between them:
 
-| the generic ALU leaf | cells per granule | logic levels | cells per lane |
-| --- | --- | --- | --- |
-| A0 per-element | 41 109 | 75 | 1 315 488 |
-| A1 guard72 (the default) | 46 363 | 104 | 1 483 616 |
-| A2 wide80 | 41 109 | 75 | 1 315 488 |
+| the generic ALU leaf | cells per granule | logic levels | cells per lane | cells per 8-lane machine |
+| --- | --- | --- | --- | --- |
+| A0 per-element | 41 109 | 75 | 41 109 | 328 872 |
+| A1 guard72 (the default) | 46 363 | 104 | 46 363 | 370 904 |
+| A2 wide80 | 41 109 | 75 | 41 109 | 328 872 |
+
+The per-lane column is the per-granule count itself: the lane instantiates one
+`sxrv_int_alu` on a 64-bit granule datapath and walks its granules one per cycle, not 32
+ALU instances. The earlier table multiplied by 32 and is corrected in report 21 §21.7;
+these numbers are the pre-I2 measurement, kept as the record of this milestone.
 
 Three things follow from these numbers, and none of them is a decision:
 
