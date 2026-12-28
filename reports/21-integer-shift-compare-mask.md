@@ -183,10 +183,10 @@ the lanes. Option C needs none of them: the register file is unchanged, the back
 unchanged, and the fill protocol is unchanged.
 
 The write itself is a granule at a time. The mask is `VLMAX` bits, so it is four granules
-of lane 0's slice at SEW 64 and eight at SEW 32, and a granule is written when all eight
-of its bytes are in the buffer. A granule whose bytes are not all there is not written at
-all: a partial granule would leave the mask with holes, and a hole is a bit of the mask
-that says nothing about any element.
+of lane 0's slice at SEW 64, eight at SEW 32, sixteen at SEW 16 and thirty-two at SEW 8,
+and a granule is written when all eight of its bytes are in the buffer. A granule whose
+bytes are not all there is not written at all: a partial granule would leave the mask
+with holes, and a hole is a bit of the mask that says nothing about any element.
 
 Two details of the handshake are worth recording, because both were defects first:
 
@@ -204,10 +204,15 @@ machine therefore *computes* the tail rather than merging it, and `sxrv_reads_vd
 false for a mask destination - reading it would be a false dependency on a producer whose
 value the instruction cannot use.
 
-**The narrow widths are refused.** The VFU's mask buffer is sized for the narrowest width
-the mask path accepts, SEW 32, where a lane holds eight mask bytes, and a narrower width
-would need a wider buffer. The VFU's `op_supported` gate says so, and a would-be overflow
-becomes a precise fault rather than a corrupted mask.
+**The narrow widths are open (P0).** At I2 the mask buffer held eight bytes per lane,
+enough for SEW 64 and SEW 32, and `op_supported` refused SEW 16 and SEW 8 with a precise
+illegal-instruction fault. The P0 rework sizes the buffer to `ELEMS` bytes per lane - the
+SEW-8 count, thirty-two bytes - and widens the granule counter to `N_LANES*ELEMS/8`
+granules, and removes the gate. All four widths reach the mask path: the lane's byte
+assembler already handled `epg` 1, 2, 4 and 8 and the lane's write address already fit
+`ELEMS` granules. `tb_sxrv_core` T46 checks the full packed mask at SEW 16 (64 bytes,
+eight granules) and SEW 8 (128 bytes, sixteen granules) for all six comparisons against
+the bench's own predicates, in addition to T42's SEW-64 check.
 
 ## 21.6 The shifter's depth, and the sticky bit
 
@@ -333,6 +338,7 @@ Three notes on reading these numbers against report 20:
 | `verif/tb_sxrv_core.sv` (T42) | the six comparisons, end to end: the packed mask's sixteen bytes against the predicates the bench computed |
 | `verif/tb_sxrv_core.sv` (T43) | the shift group end to end, in all three forms, 128 elements against the reference |
 | `verif/tb_sxrv_core.sv` (T44) | the compare group's `.vx` and `.vi` forms, all six members against a scalar and the four that have an immediate against two immediates |
+| `verif/tb_sxrv_core.sv` (T46) | the mask destination at SEW 16 and SEW 8: all six comparisons, the packed mask's 64 and 128 bytes against the bench's predicates |
 | `verif/tb_sxrv_sequencer.sv` | the decode table, whose encodings come from the assembler: 43 words now, 8 of them the compare group's new forms |
 | `scripts/check_toolchain_encodings.sh` | every word clang emits for `verif/toolchain/rvv_encodings.S` appears in the decode table |
 
@@ -398,8 +404,10 @@ is what makes "not implemented" an illegal instruction rather than a page fault.
   refusal is precise - the instruction is illegal, not wrong. And the memory units still
   decode 32- and 64-bit transfers, so a load issued at SEW 16 has no 16-bit transfer to
   name. **Post-merge (FP8 conversion pass):** SEW 8 is now legal too and the HBLSU/mask
-  unit serve all four widths (exact width agreement, T45 in `tb_sxrv_core`); the mask
-  destination stays refused below SEW 32.
+  unit serve all four widths (exact width agreement, T45 in `tb_sxrv_core`). **P0:** the
+  mask destination's buffer is widened to `ELEMS` bytes per lane and the `epg_shift <= 1`
+  gate is removed, so the mask destination serves SEW 16 and SEW 8 as well; T46 checks
+  both widths end to end.
 - **The mask operand is still not wired into the policy.** `mask_en_i` is tied to zero and
   the mask input to all ones, so the masked forms (`vm = 0`) are rejected by the decode
   rather than executed. A masked comparison would need the mask's granularity to agree
@@ -419,9 +427,10 @@ is what makes "not implemented" an illegal instruction rather than a page fault.
   it means the mask path is a second writer to the lane's write port that the policy does
   not describe. It is the same kind of difference as the floating-point path's own strobe.
 - **The mask's write is serialised through lane 0.** Four granules at SEW 64, eight at
-  SEW 32, one per cycle. It is not a bottleneck today - the mask is 128 bits - but it is
-  the shape of the thing, and a design with more lanes would want the mask's write to be
-  wider than one granule per cycle.
+  SEW 32, sixteen at SEW 16, thirty-two at SEW 8, one per cycle. It is not a bottleneck
+  today - the mask is at most 128 bytes at SEW 8 in the four-lane simulation machine - but
+  it is the shape of the thing, and a design with more lanes would want the mask's write
+  to be wider than one granule per cycle.
 - **The indexed unit's fault still carries a cause of zero** (`sxrv_holsu.sv`), with the
   same page-fault reading that the VFU had. The VFU's half of that defect is fixed here;
   the HOLSU's is not, because that file belongs to the memory work.
@@ -477,8 +486,8 @@ the milestone's:
   bits. The three reports were corrected rather than left to be wrong.
   A later pass on top of this merge (the FP8 conversion group) legalises SEW 8 and
   generalises the HBLSU and the mask unit to 8/16/32/64-bit transfers, so the SEW-8
-  `vill` and memory-width statements above are superseded; the mask destination is still
-  refused below SEW 32.
+  `vill` and memory-width statements above are superseded. The P0 mask-buffer widening
+  then removes the SEW 16/8 refusal and T46 checks the mask destination at those widths.
 
 The gate was re-run on the merged tree rather than on the milestone's own tree, because
 the merge touched three files the milestone's benches drive.

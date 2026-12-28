@@ -767,6 +767,77 @@ module tb_sxrv_core #(
   endfunction
 
   // ---------------------------------------------------------------------------------
+  // The reference for the mask destination at SEW 16 and SEW 8 (T46)
+  //
+  // The compare group's mask layout is width-independent: element i is bit i of the
+  // register. The operands are still width-specific: each element is the low 16 or 8 bits
+  // of the storage slot, and the signed members interpret that width's sign bit. The
+  // element values are A[i] and B[i] with the same equal / above / below pattern as T42,
+  // and one element sits in the sign bit so the signed and unsigned answers differ.
+  // ---------------------------------------------------------------------------------
+  function automatic logic [15:0] t46_a16(input int unsigned idx);
+    return (idx == 100) ? 16'h8000 : 16'(idx);
+  endfunction
+
+  function automatic logic [15:0] t46_b16(input int unsigned idx);
+    if (idx == 100) return 16'h0000;
+    case (idx % 3)
+      0:       return t46_a16(idx);
+      1:       return t46_a16(idx) + 16'd1;
+      default: return t46_a16(idx) - 16'd1;
+    endcase
+  endfunction
+
+  function automatic bit t46_lt_s16(input logic [15:0] x, input logic [15:0] y);
+    t46_lt_s16 = (x[15] != y[15]) ? x[15] : (x < y);
+  endfunction
+
+  function automatic bit t46_pred16(input int unsigned kind, input int unsigned idx);
+    logic [15:0] x, y;
+    x = t46_b16(idx);   // vs2
+    y = t46_a16(idx);   // vs1
+    case (kind)
+      0:    t46_pred16 = (x == y);
+      1:    t46_pred16 = (x != y);
+      2:    t46_pred16 = t46_lt_s16(x, y);
+      3:    t46_pred16 = (x < y);
+      4:    t46_pred16 = t46_lt_s16(x, y) || (x == y);
+      default: t46_pred16 = (x < y) || (x == y);
+    endcase
+  endfunction
+
+  function automatic logic [7:0] t46_a8(input int unsigned idx);
+    return (idx == 100) ? 8'h80 : 8'(idx);
+  endfunction
+
+  function automatic logic [7:0] t46_b8(input int unsigned idx);
+    if (idx == 100) return 8'h00;
+    case (idx % 3)
+      0:       return t46_a8(idx);
+      1:       return t46_a8(idx) + 8'd1;
+      default: return t46_a8(idx) - 8'd1;
+    endcase
+  endfunction
+
+  function automatic bit t46_lt_s8(input logic [7:0] x, input logic [7:0] y);
+    t46_lt_s8 = (x[7] != y[7]) ? x[7] : (x < y);
+  endfunction
+
+  function automatic bit t46_pred8(input int unsigned kind, input int unsigned idx);
+    logic [7:0] x, y;
+    x = t46_b8(idx);   // vs2
+    y = t46_a8(idx);   // vs1
+    case (kind)
+      0:    t46_pred8 = (x == y);
+      1:    t46_pred8 = (x != y);
+      2:    t46_pred8 = t46_lt_s8(x, y);
+      3:    t46_pred8 = (x < y);
+      4:    t46_pred8 = t46_lt_s8(x, y) || (x == y);
+      default: t46_pred8 = (x < y) || (x == y);
+    endcase
+  endfunction
+
+  // ---------------------------------------------------------------------------------
   // The reference for the shift group
   //
   // The shift group is the one group where the *order* of the two operands is easy to get
@@ -4689,6 +4760,135 @@ module tb_sxrv_core #(
       peek64(32'h1E400 + 1024, got64);
       check("T45 full-capacity SEW8 store does not write past vl",
             got64 === 64'h7E7E_7E7E_7E7E_7E7E);
+    end
+
+    // ---------------- T46 mask destination at SEW16 and SEW8
+    //
+    // T42 proves the packed mask's layout at SEW64 only. The mask destination now serves
+    // all four widths: at SEW16 the full 4-lane register has 512 elements (64 mask bytes,
+    // eight 64-bit granules) and at SEW8 it has 1024 (128 bytes, sixteen granules). The
+    // buffer and the cross-lane write are the same mechanism; only the byte count changes.
+    // Each comparison is stored out of lane 0 as ordinary SEW16/SEW8 elements and checked
+    // bit by bit against the bench's own predicates.
+    begin
+      localparam logic [63:0] VT8  = 64'h0000_0000_0000_0000; // SEW8 m1
+      localparam logic [63:0] VT16 = 64'h0000_0000_0000_0008; // SEW16 m1
+      localparam int unsigned N16  = 512;                     // 4 lanes * 128
+      localparam int unsigned N8   = 1024;                    // 4 lanes * 256
+      localparam int unsigned MB16 = N16 / 8;                 // 64 mask bytes
+      localparam int unsigned MB8  = N8 / 8;                  // 128 mask bytes
+      localparam logic [5:0] CMP_F6 [6] = '{6'h18,   // vmseq
+                                           6'h19,   // vmsne
+                                           6'h1B,   // vmslt
+                                           6'h1A,   // vmsltu
+                                           6'h1D,   // vmsle
+                                           6'h1C};  // vmsleu
+      logic [7:0]  exp_byte [128];
+      logic [63:0] w64;
+      bit          ok;
+      int unsigned base, fc0, bad, shown;
+      logic [63:0] got64;
+
+      // SEW16 inputs: 512 elements = 1024 bytes, four halfwords per 64-bit word.
+      for (int unsigned w = 0; w < N16/4; w++)
+        poke64(32'h30000 + w*8,
+               {t46_a16(4*w+3), t46_a16(4*w+2), t46_a16(4*w+1), t46_a16(4*w)});
+      for (int unsigned w = 0; w < N16/4; w++)
+        poke64(32'h32000 + w*8,
+               {t46_b16(4*w+3), t46_b16(4*w+2), t46_b16(4*w+1), t46_b16(4*w)});
+      // Output regions carry a sentinel so a failed store cannot pass as zero.
+      for (int unsigned w = 0; w < (6*32); w++)
+        poke64(32'h34000 + w*8, 64'hA5A5_A5A5_A5A5_A5A5);
+
+      fc0 = fault_cnt;
+      issue(enc_vld16(5'd1, 5'd0), 8'd40, 64'h30000, 64'(N16), VT16);
+      issue(enc_vld16(5'd2, 5'd0), 8'd41, 64'h32000, 64'(N16), VT16);
+      wait_idle(20000);
+      check("T46 SEW16 operand loads raised no fault", fault_cnt == fc0);
+
+      for (int unsigned k = 0; k < 6; k++) begin
+        base = 32'h34000 + k * 32'h100;
+        fc0  = fault_cnt;
+        issue(enc_vcmp(CMP_F6[k], 5'd0, 5'd1, 5'd2), 8'(42 + k), 64'd0, 64'(N16), VT16);
+        wait_idle(20000);
+        check($sformatf("T46 SEW16 comparison %0d does not fault", k), fault_cnt == fc0);
+        // Store the mask's 64 bytes: lane 0 elements 0..31 (SEW16, four per granule).
+        issue(enc_vst16(5'd0, 5'd0), 8'(52 + k), 64'(base), 64'd32, VT16);
+        wait_idle(20000);
+        check($sformatf("T46 SEW16 mask store %0d does not fault", k), fault_cnt == fc0);
+        for (int unsigned jb = 0; jb < MB16; jb++) begin
+          exp_byte[jb] = '0;
+          for (int unsigned ib = 0; ib < 8; ib++)
+            if (t46_pred16(k, 8*jb + ib)) exp_byte[jb] = exp_byte[jb] | (8'h01 << ib);
+        end
+        ok = 1'b1; bad = 0; shown = 0;
+        for (int unsigned jb = 0; jb < MB16; jb += 8) begin
+          peek64(base + jb, w64);
+          for (int unsigned ib = 0; ib < 8; ib++) begin
+            if (w64[8*ib +: 8] !== exp_byte[jb + ib]) begin
+              bad++;
+              ok = 1'b0;
+              if (shown < 4) begin
+                $display("  T46 SEW16 cmp %0d byte %0d: got %h expected %h", k, jb + ib,
+                         w64[8*ib +: 8], exp_byte[jb + ib]);
+                shown++;
+              end
+            end
+          end
+        end
+        check($sformatf("T46 SEW16 comparison %0d wrote the packed mask", k), ok);
+      end
+
+      // SEW8 inputs: 1024 elements = 1024 bytes, eight bytes per 64-bit word.
+      for (int unsigned w = 0; w < N8/8; w++)
+        poke64(32'h36000 + w*8,
+               {t46_a8(8*w+7), t46_a8(8*w+6), t46_a8(8*w+5), t46_a8(8*w+4),
+                t46_a8(8*w+3), t46_a8(8*w+2), t46_a8(8*w+1), t46_a8(8*w)});
+      for (int unsigned w = 0; w < N8/8; w++)
+        poke64(32'h38000 + w*8,
+               {t46_b8(8*w+7), t46_b8(8*w+6), t46_b8(8*w+5), t46_b8(8*w+4),
+                t46_b8(8*w+3), t46_b8(8*w+2), t46_b8(8*w+1), t46_b8(8*w)});
+      for (int unsigned w = 0; w < (6*16); w++)
+        poke64(32'h3A000 + w*8, 64'h5A5A_5A5A_5A5A_5A5A);
+
+      fc0 = fault_cnt;
+      issue(enc_vld8(5'd1, 5'd0), 8'd60, 64'h36000, 64'(N8), VT8);
+      issue(enc_vld8(5'd2, 5'd0), 8'd61, 64'h38000, 64'(N8), VT8);
+      wait_idle(20000);
+      check("T46 SEW8 operand loads raised no fault", fault_cnt == fc0);
+
+      for (int unsigned k = 0; k < 6; k++) begin
+        base = 32'h3A000 + k * 32'h100;
+        fc0  = fault_cnt;
+        issue(enc_vcmp(CMP_F6[k], 5'd0, 5'd1, 5'd2), 8'(62 + k), 64'd0, 64'(N8), VT8);
+        wait_idle(20000);
+        check($sformatf("T46 SEW8 comparison %0d does not fault", k), fault_cnt == fc0);
+        // Store the mask's 128 bytes: lane 0 elements 0..127 (SEW8, eight per granule).
+        issue(enc_vst8(5'd0, 5'd0), 8'(72 + k), 64'(base), 64'd128, VT8);
+        wait_idle(20000);
+        check($sformatf("T46 SEW8 mask store %0d does not fault", k), fault_cnt == fc0);
+        for (int unsigned jb = 0; jb < MB8; jb++) begin
+          exp_byte[jb] = '0;
+          for (int unsigned ib = 0; ib < 8; ib++)
+            if (t46_pred8(k, 8*jb + ib)) exp_byte[jb] = exp_byte[jb] | (8'h01 << ib);
+        end
+        ok = 1'b1; bad = 0; shown = 0;
+        for (int unsigned jb = 0; jb < MB8; jb += 8) begin
+          peek64(base + jb, w64);
+          for (int unsigned ib = 0; ib < 8; ib++) begin
+            if (w64[8*ib +: 8] !== exp_byte[jb + ib]) begin
+              bad++;
+              ok = 1'b0;
+              if (shown < 4) begin
+                $display("  T46 SEW8 cmp %0d byte %0d: got %h expected %h", k, jb + ib,
+                         w64[8*ib +: 8], exp_byte[jb + ib]);
+                shown++;
+              end
+            end
+          end
+        end
+        check($sformatf("T46 SEW8 comparison %0d wrote the packed mask", k), ok);
+      end
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

@@ -426,8 +426,10 @@ previous owner left there.
   width. Enabling SEW 8 is still a change in the resolver plus those three.
   **Post-merge (FP8 conversion pass):** the resolver now accepts SEW 8 as well, and the
   HBLSU and the mask unit are generalised to 8/16/32/64-bit transfers with exact width
-  agreement; the mask-destination group is still refused below SEW 32. The SEW-8 `vill`
-  and LSU-decode statements above are therefore historical, not current.
+  agreement. **P0:** the VFU mask buffer is widened to 32 bytes per lane and the SEW 16/8
+  refusal is removed, so the mask-destination group serves all four widths (T46 in
+  `tb_sxrv_core`). The SEW-8 `vill` and LSU-decode statements above are therefore
+  historical, not current.
 - **The adder and the shifter are not in the lane.** The lane still computes its integer
   results with `sxrv_int_alu`. The adder arrives with the compare and carry group
   (vadc/vsbc and the mask forms), because those are the operations that need its flags;

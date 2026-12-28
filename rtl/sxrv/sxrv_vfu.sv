@@ -128,12 +128,14 @@ module sxrv_vfu #(
   // granule of the mask holds the last four elements of one lane and the first four of
   // the next - which is why the assembly is a placement and not a copy.
   // ---------------------------------------------------------------------------
-  // The bytes a lane holds: its element count over eight. The narrowest width that
-  // reaches the mask path is SEW 32, where a lane holds 64 elements and therefore eight
-  // bytes; at SEW 64 a lane holds 32 elements and four bytes, which fits as well. The
-  // narrower widths are not accepted for a mask destination, and the check on the
-  // support below says so rather than letting the buffer run past its end.
-  localparam int unsigned MBPL_MAX = 8;
+  // The bytes a lane holds: its element count over eight. At SEW 64 a lane holds ELEMS
+  // elements and four bytes; at SEW 32 eight, at SEW 16 sixteen, and at SEW 8 thirty-two.
+  // MBPL_MAX is therefore the narrowest width's byte count, ELEMS, so the buffer holds
+  // the widest mask the machine can produce. The mask is written into lane 0 one 64-bit
+  // granule (eight bytes) at a time, and the granule counter must address every granule
+  // of the mask: MGRANS is N_LANES*ELEMS/8, while the lane-side byte index still fits
+  // ELEMS (MGELEM_W, the lane's write-granule address width).
+  localparam int unsigned MBPL_MAX = ELEMS;
   localparam int unsigned MNBYTES   = N_LANES * MBPL_MAX;
   localparam int unsigned MGRANS    = MNBYTES / 8;
   localparam int unsigned MGRAN_W   = (MGRANS > 1) ? $clog2(MGRANS) : 1;
@@ -172,7 +174,7 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   logic [MNBYTES*8-1:0] mbuf_q;         // the mask's bytes, by their place in the mask
   logic [MNBYTES-1:0]   mbuf_vld_q;     // which of them have arrived
-  logic [MGELEM_W-1:0]  mgran_q;        // the granule being written
+  logic [MGRAN_W-1:0]   mgran_q;        // the granule being written
   logic                 mask_op_q;      // the operation in flight is a mask destination
   logic                 mask_done_q;    // the last granule has been written
   logic [1:0]           epg_shift_q;    // the width of the operation in flight
@@ -184,7 +186,7 @@ module sxrv_vfu #(
   logic                 mask_wr_en;
   logic                 mask_wr_fire;
   logic [N_LANES-1:0]   mask_wr_done;   // the lanes' "I took it" pulses
-  logic [MGELEM_W-1:0]  mask_last_gran;
+  logic [MGRAN_W-1:0]   mask_last_gran;
   logic [63:0]          mgran_data;
   logic                 mask_gran_ready;
   logic                 mask_op_now;
@@ -245,7 +247,7 @@ module sxrv_vfu #(
 
   // The last granule of the mask: the mask is VLMAX bits, and at SEW 64 that is four
   // granules of lane 0's slice, at SEW 32 eight.
-  assign mask_last_gran = MGELEM_W'(int'(mbytes_per_lane) * N_LANES / 8 - 1);
+  assign mask_last_gran = MGRAN_W'(int'(mbytes_per_lane) * N_LANES / 8 - 1);
   assign mask_wr_en    = mask_op_q && mask_gran_ready && !mask_done_q;
   assign mask_wr_fire  = mask_wr_en && mask_wr_done[0];
 
@@ -273,7 +275,7 @@ module sxrv_vfu #(
     for (int unsigned l = 0; l < N_LANES; l++) begin
       mask_wr_en_l[l]   = (l == 0) && mask_wr_en;
       mask_wr_data_l[l] = (l == 0) ? mgran_data : 64'd0;
-      mask_wr_elem_l[l] = (l == 0) ? mgran_q : MGELEM_W'(0);
+      mask_wr_elem_l[l] = (l == 0) ? MGELEM_W'(mgran_q) : MGELEM_W'(0);
       mask_wr_last_l[l] = (l == 0) && (mgran_q == mask_last_gran);
       mask_target_l[l]  = (l == 0);
     end
@@ -292,15 +294,13 @@ module sxrv_vfu #(
   assign disp_ready_o = !busy_q;
   assign busy_o       = busy_q;
 
-  // Phase 1 lanes implement OP_VALU only; everything else on this port faults.
+  // Phase 1 lanes implement OP_VALU only; everything else on this port faults. The mask
+  // destination buffer holds ELEMS bytes per lane (SEW 8's 32 bytes a lane) and commits
+  // the mask to lane 0 a 64-bit granule at a time, so all four element widths reach the
+  // mask path; the destination is no longer refused below SEW 32.
   logic op_supported;
   assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
-                        sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr) &&
-                        // A mask destination is written through a buffer that holds the
-                        // bytes of the narrowest width the mask path accepts, SEW 32. A
-                        // narrower width would need a wider buffer, and saying so here
-                        // turns a would-be overflow into a precise fault.
-                        (!sxrv_pkg::sxrv_is_mask_dest(disp_req_i.instr) || (epg_shift <= 2'd1));
+                        sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr);
   // A rounding mode the macro-cell does not model is a property of the operation, not of the
   // datapath, so it is sampled once on the start cycle and reported as a precise fault.
   assign rm_fault = |lane_fault;
