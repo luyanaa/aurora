@@ -3,8 +3,10 @@
 //
 // Bench for sxrv_elem_policy: the per-element decision for a 64-bit storage granule. Each check
 // names the property it pins - the element index is the granule index shifted plus the slot, a
-// masked-off element is preserved, and a tail element under vta = 1 is neither preserved nor
-// written - plus the byte-enable map and a random cross-check over all geometries.
+// masked-off active element is preserved under vma = 0 or written with ones under vma = 1, a
+// masked-off tail element is governed by vta alone, and a tail element under vta = 1 is neither
+// preserved nor written - plus the byte-enable maps and a random cross-check over all
+// geometries.
 //
 // The module is combinational, so the bench drives its inputs and samples one time unit later;
 // there is no clock to synchronise to.
@@ -21,11 +23,13 @@ module tb_sxrv_elem_policy;
   logic [GRAN_W-1:0]   gran;
   logic [COUNT_W-1:0]  compute;
   logic                vta;
+  logic                vma;
   logic                mask_en;
   logic [MAX_EPG-1:0]  mask;
-  logic [MAX_EPG-1:0]  active, tail, masked, computed, preserve, write;
+  logic [MAX_EPG-1:0]  active, tail, masked, computed, preserve, agnostic, write;
   logic [7:0]          byte_en;
   logic [7:0]          computed_byte_en;
+  logic [7:0]          agnostic_byte_en;
 
   int checks = 0;
   int errors = 0;
@@ -47,6 +51,7 @@ module tb_sxrv_elem_policy;
       .gran_i     (gran),
       .compute_i  (compute),
       .vta_i      (vta),
+      .vma_i      (vma),
       .mask_en_i  (mask_en),
       .mask_i     (mask),
       .active_o   (active),
@@ -54,9 +59,11 @@ module tb_sxrv_elem_policy;
       .masked_o   (masked),
       .computed_o (computed),
       .preserve_o (preserve),
+      .agnostic_o (agnostic),
       .write_o    (write),
       .byte_en_o  (byte_en),
-      .computed_byte_en_o(computed_byte_en)
+      .computed_byte_en_o(computed_byte_en),
+      .agnostic_byte_en_o(agnostic_byte_en)
   );
 
   // The inputs change together; one time unit lets the combinational outputs settle.
@@ -65,12 +72,14 @@ module tb_sxrv_elem_policy;
       input logic [GRAN_W-1:0]  g,
       input logic [COUNT_W-1:0] c,
       input logic               vt,
+      input logic               vm,
       input logic               me,
       input logic [MAX_EPG-1:0] m);
     epg_shift = s;
     gran      = g;
     compute   = c;
     vta       = vt;
+    vma       = vm;
     mask_en   = me;
     mask      = m;
     #1;
@@ -81,25 +90,26 @@ module tb_sxrv_elem_policy;
     gran      = '0;
     compute   = '0;
     vta       = 1'b0;
+    vma       = 1'b0;
     mask_en   = 1'b0;
     mask      = '0;
     #1;
 
     // ------------------------------------------------------------- SEW 64, compute = 5
-    drive(2'd0, 5'd0, 9'd5, 1'b0, 1'b0, 8'h00);
+    drive(2'd0, 5'd0, 9'd5, 1'b0, 1'b0, 1'b0, 8'h00);
     chk("SEW64: slot 0 of granule 0 is active and computed",
         active[0] && computed[0] && !tail[0]);
-    drive(2'd0, 5'd1, 9'd5, 1'b0, 1'b0, 8'h00);
+    drive(2'd0, 5'd1, 9'd5, 1'b0, 1'b0, 1'b0, 8'h00);
     chk("SEW64: granule 1 slot 0 (element 1) is still active under compute=5",
         active[0] && computed[0] && !tail[0]);
-    drive(2'd0, 5'd5, 9'd5, 1'b0, 1'b0, 8'h00);
+    drive(2'd0, 5'd5, 9'd5, 1'b0, 1'b0, 1'b0, 8'h00);
     chk("SEW64: slot 0 of the first granule past vl (granule 5) is not active",
         !active[0] && !computed[0]);
     chk("SEW64: the past-vl granule's slot is tail", tail[0] && write[0]);
 
     // ------------------------------------------------------------- SEW 32, compute = 5
     // Granule 2 holds elements 4 and 5: the computed/tail boundary falls inside the granule.
-    drive(2'd1, 5'd2, 9'd5, 1'b0, 1'b0, 8'h00);
+    drive(2'd1, 5'd2, 9'd5, 1'b0, 1'b0, 1'b0, 8'h00);
     chk("SEW32: granule 2 slot 0 (element 4) is active and computed",
         active[0] && computed[0] && !tail[0]);
     chk("SEW32: granule 2 slot 1 (element 5) is tail",
@@ -110,20 +120,20 @@ module tb_sxrv_elem_policy;
 
     // ------------------------------------------------------------- SEW 8, compute = 9
     // Granule 1 holds elements 8..15: slot 0 is below vl and slots 1..7 are tail.
-    drive(2'd3, 5'd1, 9'd9, 1'b0, 1'b0, 8'h00);
+    drive(2'd3, 5'd1, 9'd9, 1'b0, 1'b0, 1'b0, 8'h00);
     chk("SEW8: granule 1 slot 0 (element 8) is active and computed",
         active[0] && computed[0] && !tail[0]);
     chk("SEW8: granule 1 slots 1..7 are tail",
         (active[7:1] == '0) && (tail[7:1] == 7'h7F) && (computed[7:1] == '0));
 
     // ------------------------------------------------------------- vta = 0
-    drive(2'd3, 5'd0, 9'd1, 1'b0, 1'b0, 8'h00);
+    drive(2'd3, 5'd0, 9'd1, 1'b0, 1'b0, 1'b0, 8'h00);
     chk("vta=0: a tail element is preserved", preserve[1]);
     chk("vta=0: a preserved tail element is written", write[1]);
     chk("vta=0: a written tail element's byte is enabled", byte_en[1]);
 
     // ------------------------------------------------------------- vta = 1
-    drive(2'd3, 5'd0, 9'd1, 1'b1, 1'b0, 8'h00);
+    drive(2'd3, 5'd0, 9'd1, 1'b1, 1'b0, 1'b0, 8'h00);
     chk("vta=1: a tail element is not preserved", !preserve[1]);
     chk("vta=1: a tail element is not written", !write[1]);
     chk("vta=1: a tail element's byte is disabled", !byte_en[1]);
@@ -132,26 +142,50 @@ module tb_sxrv_elem_policy;
 
     // ------------------------------------------------------------- the mask
     // Slot 1 is masked off, slot 0 is not; both are below vl.
-    drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b1, 8'b1111_1101);
+    drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b0, 1'b1, 8'b1111_1101);
     chk("mask: a masked-off element is masked and not computed",
         active[1] && masked[1] && !computed[1]);
-    chk("mask: a masked-off element is preserved and written",
-        preserve[1] && write[1]);
+    chk("mask: a masked-off element is preserved and written under vma=0",
+        preserve[1] && write[1] && !agnostic[1]);
+    chk("mask: the preserved element's byte is not agnostic",
+        byte_en[1] && !agnostic_byte_en[1]);
     chk("mask: an unmasked active element is computed, not preserved",
         active[0] && !masked[0] && computed[0] && !preserve[0] && write[0]);
 
+    // ------------------------------------------------------------- vma = 1
+    // A masked-off active element is written with ones (agnostic), not preserved.
+    drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b1, 1'b1, 8'b1111_1101);
+    chk("vma=1: a masked-off active element is agnostic, not preserved",
+        masked[1] && agnostic[1] && !preserve[1] && !computed[1] && write[1]);
+    chk("vma=1: its byte is written and agnostic, not computed",
+        byte_en[1] && agnostic_byte_en[1] && !computed_byte_en[1]);
+    chk("vma=1: an unmasked active element is still computed and not agnostic",
+        computed[0] && !agnostic[0] && byte_en[0] && computed_byte_en[0] &&
+        !agnostic_byte_en[0]);
+
+    // ------------------------------------------------------------- mask past vl
+    // Masking applies only below vl: a tail element under vta = 0 is preserved whatever v0
+    // says, and under vta = 1 it is neither preserved nor written even when vma = 1.
+    drive(2'd3, 5'd0, 9'd1, 1'b0, 1'b0, 1'b1, 8'h00);
+    chk("mask past vl: a tail element under vta=0 is preserved, not masked",
+        tail[1] && !masked[1] && !agnostic[1] && preserve[1] && write[1]);
+    drive(2'd3, 5'd0, 9'd1, 1'b1, 1'b1, 1'b1, 8'h00);
+    chk("mask past vl: a tail element under vta=1 and vma=1 is neither masked nor written",
+        tail[1] && !masked[1] && !agnostic[1] && !preserve[1] && !write[1]);
+
     // ------------------------------------------------------------- mask_en = 0
-    drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b0, 8'h00);
-    chk("mask_en=0: no element is masked even with mask_i all zeroes", masked == '0);
+    drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b0, 1'b0, 8'h00);
+    chk("mask_en=0: no element is masked even with mask_i all zeroes",
+        masked == '0 && agnostic == '0);
     chk("mask_en=0: every active element is computed",
         (active == 8'hFF) && (computed == 8'hFF) && (write == 8'hFF));
 
     // ------------------------------------------------------------- byte enable
-    drive(2'd3, 5'd0, 9'd1, 1'b1, 1'b0, 8'h00);
+    drive(2'd3, 5'd0, 9'd1, 1'b1, 1'b0, 1'b0, 8'h00);
     chk("byte enable: SEW8 compute=1 enables exactly byte 0", byte_en == 8'b0000_0001);
     // Granule 1 holds elements 2 and 3: element 2 is computed, element 3 is tail under vta=1,
     // so only the low four bytes (element 2, which is four bytes wide) are enabled.
-    drive(2'd1, 5'd1, 9'd3, 1'b1, 1'b0, 8'h00);
+    drive(2'd1, 5'd1, 9'd3, 1'b1, 1'b0, 1'b0, 8'h00);
     chk("byte enable: SEW32 compute=3 enables exactly bytes 0..3",
         byte_en == 8'b0000_1111);
 
@@ -159,18 +193,22 @@ module tb_sxrv_elem_policy;
     // The computed map is narrower than the write map wherever an element is written without
     // being computed: a preserved tail element under vta = 0 is written, but its bytes come
     // from the old destination rather than from the datapath.
-    drive(2'd1, 5'd1, 9'd3, 1'b0, 1'b0, 8'h00);
+    drive(2'd1, 5'd1, 9'd3, 1'b0, 1'b0, 1'b0, 8'h00);
     chk("computed bytes: SEW32 compute=3 computes exactly bytes 0..3",
         computed_byte_en == 8'b0000_1111);
     chk("computed bytes: the write map is wider than the computed map under vta=0",
         byte_en == 8'b1111_1111 && computed_byte_en != byte_en);
-    drive(2'd1, 5'd1, 9'd3, 1'b1, 1'b0, 8'h00);
+    drive(2'd1, 5'd1, 9'd3, 1'b1, 1'b0, 1'b0, 8'h00);
     chk("computed bytes: under vta=1 the two maps agree",
         computed_byte_en == byte_en && computed_byte_en == 8'b0000_1111);
     // A masked-off element is written but not computed: the bytes come from the old destination.
-    drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b1, 8'b1111_1101);
+    drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b0, 1'b1, 8'b1111_1101);
     chk("computed bytes: a masked-off element's byte is written but not computed",
-        byte_en[1] && !computed_byte_en[1]);
+        byte_en[1] && !computed_byte_en[1] && !agnostic_byte_en[1]);
+    // Under vma = 1 the same byte is written with all ones rather than copied.
+    drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b1, 1'b1, 8'b1111_1101);
+    chk("computed bytes: a masked-off agnostic element's byte is written and agnostic",
+        byte_en[1] && agnostic_byte_en[1] && !computed_byte_en[1]);
     chk("computed bytes: an unmasked element's byte is written and computed",
         byte_en[0] && computed_byte_en[0]);
 
@@ -201,7 +239,7 @@ module tb_sxrv_elem_policy;
         exp_active  = (int'(rc) < total_elems) ? int'(rc) : total_elems;
 
         for (int unsigned g = 0; g < 32; g++) begin
-          drive(rsh, GRAN_W'(g), rc, rvta, rme, rm);
+          drive(rsh, GRAN_W'(g), rc, rvta, 1'b0, rme, rm);
           for (int unsigned s = 0; s < MAX_EPG; s++) begin
             if (active[s] || tail[s]) union_bits++;
             if (active[s]) active_bits++;

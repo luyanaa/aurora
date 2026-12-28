@@ -59,7 +59,9 @@ module tb_sxrv_lane;
   logic [2:0]   frm = 3'b000;   // rounding mode, as the scalar frm CSR would supply it
   logic         lane_fault;     // the macro cannot honour frm
   logic         vta = 1'b0;
+  logic         vma = 1'b0;      // vtype[7]: 1 = masked-off elements agnostic (ones)
   logic         altfmt = 1'b0;   // vtype[8]: SEW16 BF16 select
+  logic [sxrv_pkg::MAX_EPG*sxrv_pkg::ELEMS_PER_LANE-1:0] mask = '0;
   // SFU sideband: this bench exercises the ordinary vector datapath only.
   logic         sfu_busy_dbg, sfu_done_dbg;
   logic [4:0]   sfu_flags_dbg;
@@ -128,7 +130,9 @@ module tb_sxrv_lane;
       .drain_data_o (drain_data),
       .drain_win_ready_o(drain_win_ready),
       .vta_i         (vta),
+      .vma_i         (vma),
       .altfmt_i      (altfmt),
+      .mask_i        (mask),
       .sfu_start_i   (1'b0),
       .sfu_op_i      (sxrv_sfu_pkg::SFU_NONE),
       .sfu_pr_src2_i ('0),
@@ -226,6 +230,13 @@ module tb_sxrv_lane;
                                       input int unsigned vs2);
     // OP-V layout: funct6, vm=1 (unmasked), vs2, vs1, funct3, vd, opcode 0x57.
     enc = {f6, 1'b1, vs2[4:0], vs1[4:0], f3, vd[4:0], 7'(sxrv_pkg::OPC_OP_V)};
+  endfunction
+
+  // The same encoding with vm = 0: the operation is predicated by v0.
+  function automatic logic [31:0] encm(input logic [5:0] f6, input logic [2:0] f3,
+                                       input int unsigned vd, input int unsigned vs1,
+                                       input int unsigned vs2);
+    encm = {f6, 1'b0, vs2[4:0], vs1[4:0], f3, vd[4:0], 7'(sxrv_pkg::OPC_OP_V)};
   endfunction
 
   task automatic run(input logic [31:0] ins, input int unsigned s1, input int unsigned s2,
@@ -565,6 +576,162 @@ module tb_sxrv_lane;
       check("L12 vta=1 is shorter than vta=0", last_cycles <= 12);
       drain_read(R_C, 4, got);
       check("L12 vta=1 still computes the head", got === (pat(4) + 64'(4) + 64'd10));
+    end
+
+    // ------------------------------------------------ L25 unified masked arithmetic
+    //
+    // vm = 0 predicates each active element by this lane's slice of v0, and vma/vta choose what
+    // a masked-off active element and a tail element hold: mask-undisturbed keeps the old
+    // destination, mask-agnostic writes all ones, and tail-agnostic writes nothing. These
+    // checks drive every field of that policy directly, across all four element widths.
+    begin
+      logic [63:0] g, oldv;
+      int unsigned bad, reads;
+      // ---- full length, vma = 0, vta = 0: active mask=1 computes, mask=0 preserves vd ----
+      epg_shift = 2'd0;
+      vta = 1'b0;
+      vma = 1'b0;
+      mask = '0;
+      for (int unsigned i = 0; i < ELEMS; i++) begin
+        fill(R_A, i, pat(i));
+        fill(R_B, i, 64'(i) + 64'd10);
+        fill(R_C, i, 64'hAAAA_0000_0000_0000 + 64'(i));
+        if ((i % 3) != 1) mask[i] = 1'b1;
+      end
+      acc_reads = 0;
+      watch_acc = 1'b1;
+      run(encm(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+      watch_acc = 1'b0;
+      reads = acc_reads;
+      check("L25 masked vadd under vma=0 reads the accumulator", reads > 0);
+      bad = 0;
+      for (int unsigned i = 0; i < ELEMS; i++) begin
+        drain_read(R_C, i, g);
+        oldv = 64'hAAAA_0000_0000_0000 + 64'(i);
+        if (g !== (mask[i] ? (pat(i) + 64'(i) + 64'd10) : oldv)) begin
+          bad++;
+          if (bad < 4)
+            $display("  L25 vma=0 elem %0d: got %h expected %h", i, g,
+                     mask[i] ? (pat(i) + 64'(i) + 64'd10) : oldv);
+        end
+      end
+      check("L25 masked vadd under vma=0 preserves masked-off and computes active elements",
+            bad == 0);
+
+      // ---- full length, vma = 1, vta = 1: masked-off active becomes all ones ----
+      epg_shift = 2'd0;
+      vta = 1'b1;
+      vma = 1'b1;
+      mask = '0;
+      for (int unsigned i = 0; i < ELEMS; i++) begin
+        fill(R_A, i, pat(i));
+        fill(R_B, i, 64'(i) + 64'd10);
+        fill(R_C, i, 64'hDEAD_BEEF_DEAD_BEEF);
+        if ((i % 3) != 1) mask[i] = 1'b1;
+      end
+      acc_reads = 0;
+      watch_acc = 1'b1;
+      run(encm(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, ELEMS);
+      watch_acc = 1'b0;
+      reads = acc_reads;
+      check("L25 masked vadd under vma=1/vta=1 never reads the accumulator", reads == 0);
+      bad = 0;
+      for (int unsigned i = 0; i < ELEMS; i++) begin
+        drain_read(R_C, i, g);
+        if (g !== (mask[i] ? (pat(i) + 64'(i) + 64'd10) : 64'hFFFF_FFFF_FFFF_FFFF)) bad++;
+      end
+      check("L25 masked vadd under vma=1 writes ones for masked-off active elements", bad == 0);
+
+      // ---- short vl, vta = 0, vma = 1: tail merges old vd; tail ignores v0 ----
+      epg_shift = 2'd0;
+      vta = 1'b0;
+      vma = 1'b1;
+      mask = '0;
+      for (int unsigned i = 0; i < ELEMS; i++) begin
+        fill(R_A, i, pat(i));
+        fill(R_B, i, 64'(i) + 64'd10);
+        fill(R_C, i, 64'h1111_0000_0000_0000 + 64'(i));
+        // v0 is set on some tail elements too: the mask must not touch the tail.
+        if ((i < 5) ? ((i % 2) == 0) : ((i % 2) == 1)) mask[i] = 1'b1;
+      end
+      run(encm(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, 5);
+      bad = 0;
+      for (int unsigned i = 0; i < ELEMS; i++) begin
+        drain_read(R_C, i, g);
+        oldv = 64'h1111_0000_0000_0000 + 64'(i);
+        if (i < 5) begin
+          if (g !== (mask[i] ? (pat(i) + 64'(i) + 64'd10) : 64'hFFFF_FFFF_FFFF_FFFF)) begin
+            bad++;
+            if (bad < 4) $display("  L25 tailtest elem %0d mask=%0b got %h want %h", i, mask[i], g,
+                                  mask[i] ? (pat(i) + 64'(i) + 64'd10) : 64'hFFFF_FFFF_FFFF_FFFF);
+          end
+        end else if (g !== oldv) begin
+          bad++;
+          if (bad < 4) $display("  L25 tailtest tail elem %0d got %h want %h", i, g, oldv);
+        end
+      end
+      check("L25 vta=0/vma=1 tail merges and masking applies only to active elements",
+            bad == 0);
+
+      // ---- all four SEWs: granular mask predicates, preserve old per element ----
+      for (int unsigned sh = 0; sh < 4; sh++) begin
+        int unsigned W, E, n;
+        logic [63:0] wmask, ga, gb, gc, gexp;
+        W = 64 >> sh;
+        E = 1 << sh;
+        n = ELEMS * E;
+        wmask = 64'hFFFF_FFFF_FFFF_FFFF >> (64 - W);
+        epg_shift = sh[1:0];
+        vta = 1'b0;
+        vma = 1'b0;
+        mask = '0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          ga = '0; gb = '0; gc = '0;
+          for (int unsigned k = 0; k < E; k++) begin
+            logic [63:0] a, b, olde;
+            int unsigned idx;
+            idx = e * E + k;
+            a = (64'(k) + 64'd1) & wmask;
+            b = (64'(k) + 64'h80) & wmask;
+            olde = (64'h5A5A_0000_0000_0000 + 64'(idx)) & wmask;
+            if ((idx % 5) != 2) mask[idx] = 1'b1;
+            ga = ga | (a    << (k * W));
+            gb = gb | (b    << (k * W));
+            gc = gc | (olde << (k * W));
+          end
+          fill(R_A, e, ga);
+          fill(R_B, e, gb);
+          fill(R_C, e, gc);
+          // save the expected granule in a local per-width array below? Recompute on check.
+        end
+        run(encm(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_C, R_A, R_B), R_A, R_B, R_C, n);
+        bad = 0;
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          gexp = '0;
+          for (int unsigned k = 0; k < E; k++) begin
+            logic [63:0] a, b, olde, expv;
+            int unsigned idx;
+            idx = e * E + k;
+            a = (64'(k) + 64'd1) & wmask;
+            b = (64'(k) + 64'h80) & wmask;
+            olde = (64'h5A5A_0000_0000_0000 + 64'(idx)) & wmask;
+            expv = mask[idx] ? ((a + b) & wmask) : olde;
+            gexp = gexp | (expv << (k * W));
+          end
+          drain_read(R_C, e, g);
+          if (g !== gexp) begin
+            bad++;
+            if (bad < 4)
+              $display("  L25 SEW %0d granule %0d: got %h expected %h", W, e, g, gexp);
+          end
+        end
+        check($sformatf("L25 SEW %0d masked vadd preserves or computes each element slot", W),
+              bad == 0);
+        epg_shift = 2'd0;
+      end
+      mask = '0;
+      vma = 1'b0;
+      vta = 1'b0;
     end
 
     // ------------------------------------------------------- L14 FP64 issue rate (II = 1)

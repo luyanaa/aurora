@@ -95,6 +95,17 @@ module sxrv_vfu #(
     // the register file did not serve.
     output logic [N_LANES-1:0]                        drain_ready_o,
     output logic [N_LANES-1:0]                        drain_win_ready_o,
+    // ------------------------------------------------------------ mask prefetch drain
+    // A masked operation reads v0's packed bits out of lane 0 before starting the lanes.  The
+    // request is presented to the backend, which grants the shared drain port with
+    // mk_drain_gnt_i; the capture is one cycle after a granted request, like the store drain.
+    input  logic                                      mk_drain_gnt_i,
+    output logic [N_LANES-1:0]                        mk_drain_en_o,
+    output logic [N_LANES-1:0][$clog2(REGS)-1:0]      mk_drain_reg_o,
+    output logic [N_LANES-1:0][$clog2(ELEMS)-1:0]     mk_drain_elem_o,
+    // High while the mask fetch owns (or is waiting for) the drain port.  The backend blocks
+    // memory-unit dispatches while this is high so the single drain port cannot have two owners.
+    output logic                                      mk_busy_o,
     // ------------------------------------------------------------ status
     output logic                    busy_o,
     output logic [31:0]             perf_done_o,    // operations completed
@@ -107,6 +118,13 @@ module sxrv_vfu #(
   // it has granules, and at SEW 8 eight times as many, so this counter is sized from the widest
   // geometry rather than from the width the machine accepts today.
   localparam int unsigned CW = sxrv_pkg::ELEM_COUNT_W;
+  localparam int unsigned MAX_EPG_V   = sxrv_pkg::MAX_EPG;
+  localparam int unsigned MASK_BITS   = N_LANES * MAX_EPG_V * ELEMS;
+  localparam int unsigned MASK_WORDS  = (MASK_BITS + 63) / 64;
+  localparam int unsigned MK_W        = $clog2(MASK_WORDS + 1);
+  localparam int unsigned MK_EPB      = sxrv_pkg::VRF_FILL_GRANS;   // packed words per drain window
+  localparam int unsigned REG_W_L     = $clog2(REGS);
+  localparam int unsigned ELEM_W_L    = $clog2(ELEMS);
 
   // ---------------------------------------------------------------------------
   // The mask destination: the compare group's result crosses the lanes
@@ -165,9 +183,31 @@ module sxrv_vfu #(
   logic [N_LANES-1:0][31:0]     lane_elems;
   logic [N_LANES-1:0][31:0]     lane_comp;
   logic [N_LANES-1:0][31:0]     lane_stall;
-  logic                         vta;
+  logic                         vta, vma, altfmt_lane;
   logic                         writes_vreg_q;   // the operation produces a register
   logic [N_LANES-1:0][CW-1:0]   walk;
+  // Configuration captured at dispatch, so a delayed start (after the mask fetch) sees the
+  // same request the dispatch carried.
+  logic [63:0]                  vl_q;
+  logic [63:0]                  vtype_q;
+  logic                         vta_q, vma_q, altfmt_q;
+  logic [1:0]                   epg_shift_op;
+  // Mask prefetch state.  packed_q is in the architectural, positional layout: bit i is the
+  // predicate of element i; sxrv_mask_unit re-slices it per lane for the lanes' mask ports.
+  logic                         mask_fetch_q;
+  logic [REG_W_L-1:0]           mask_reg_q;
+  logic [MK_W-1:0]              mk_cnt_q, mk_word_q, mk_words;
+  logic                         mk_cap_q;
+  logic [MASK_BITS-1:0]         packed_q;
+  logic                         need_old_mask_q;
+  logic                         old_fetch_q;
+  logic [MASK_BITS-1:0]         old_packed_q;
+  logic                         v0_done, old_done;
+  logic                         mk_done;
+  logic [N_LANES-1:0][MAX_EPG_V*ELEMS-1:0] vfu_mask_el;
+  logic [N_LANES-1:0][2*ELEMS-1:0]          vfu_mask_el_legacy;
+  logic [N_LANES-1:0][ELEMS-1:0]            vfu_mask_gr;
+  logic                         start_now;
 
   // ---------------------------------------------------------------------------
   // The mask destination's state
@@ -201,22 +241,29 @@ module sxrv_vfu #(
   // would leave half the register uncomputed at SEW 32.
   logic [1:0] epg_shift;
   logic [31:0] cap_elems;
+  logic [63:0] op_vl;
 
   assign epg_shift = sxrv_pkg::sxrv_vtype_epg_shift(disp_req_i.vtype);
-  assign cap_elems = 32'(ELEMS) << epg_shift;
+  assign start_now = disp_valid_i && disp_ready_o;
+  // On the dispatch cycle the lanes (when started immediately) see the request; on a delayed
+  // start they see the copies captured on the dispatch edge.
+  assign op_vl        = start_now ? disp_req_i.vl     : vl_q;
+  assign epg_shift_op = start_now ? epg_shift         : epg_shift_q;
+  assign cap_elems    = 32'(ELEMS) << epg_shift_op;
+  assign vta          = start_now ? disp_req_i.vtype[6] : vta_q;
+  assign vma          = start_now ? disp_req_i.vtype[7] : vma_q;
+  assign altfmt_lane  = start_now ? disp_req_i.vtype[8] : altfmt_q;
 
   always_comb begin
     for (int unsigned l = 0; l < N_LANES; l++) begin
       automatic int unsigned base = l * int'(cap_elems);
-      automatic int unsigned left = (disp_req_i.vl > 64'(base)) ? int'(disp_req_i.vl) - base : 0;
+      automatic int unsigned left = (op_vl > 64'(base)) ? int'(op_vl) - base : 0;
       elems[l] = (left > int'(cap_elems)) ? CW'(cap_elems) : CW'(left);
       // vta (vtype bit 6) is 1 for tail-agnostic operations: the tail need not be merged and
       // a lane with no computed elements is not started at all.
-      walk[l]  = disp_req_i.vtype[6] ? elems[l] : CW'(cap_elems);
+      walk[l]  = vta ? elems[l] : CW'(cap_elems);
     end
   end
-
-  assign vta = disp_req_i.vtype[6];
 
   // ---------------------------------------------------------------------------
   // The mask destination's combinational half
@@ -253,6 +300,50 @@ module sxrv_vfu #(
 
   // The operation being dispatched is a mask destination.
   assign mask_op_now = sxrv_pkg::sxrv_is_mask_dest(disp_req_i.instr);
+
+  // The mask prefetch: how many packed words the operation's width needs, the drain request
+  // (lane 0 only), and the phase's end once the last window has arrived.
+  //
+  // A masked comparison whose inactive destination bits are mask-undisturbed (vma = 0) also
+  // has to read the old destination mask, because the packed bit vector of the inactive
+  // elements keeps the value it already held.  That is a second window phase on the same
+  // drain port after v0 has arrived; the destination is the old mapping (acc_q).  Under
+  // vma = 1 the inactive bits are overwritten with ones, so the old destination is not a
+  // source and no second phase runs.
+  assign mk_words = MK_W'((int'(N_LANES) * int'(ELEMS) * (1 << int'(epg_shift_q)) + 63) / 64);
+  always_comb begin
+    mk_drain_en_o   = '0;
+    mk_drain_reg_o  = {N_LANES{REG_W_L'(0)}};
+    mk_drain_elem_o = '0;
+    mk_drain_en_o[0]   = mask_fetch_q && (mk_cnt_q < mk_words) && drain_win_ready_o[0];
+    mk_drain_reg_o[0]  = old_fetch_q ? REG_W_L'(acc_q) : mask_reg_q;
+    mk_drain_elem_o[0] = ELEM_W_L'(mk_cnt_q);
+  end
+  assign mk_busy_o = mask_fetch_q;
+  assign v0_done   = mask_fetch_q && !old_fetch_q && (mk_cnt_q >= mk_words) && !mk_cap_q;
+  assign old_done  = mask_fetch_q &&  old_fetch_q && (mk_cnt_q >= mk_words) && !mk_cap_q;
+  assign mk_done   = v0_done ? !need_old_mask_q : old_done;
+
+  // Re-slice the packed mask for the lanes (the same layout sxrv_mask_unit gives HBLSU/HOLSU).
+  sxrv_mask_unit #(
+      .LANES    (N_LANES),
+      .ELEMS    (ELEMS),
+      .ELEM_BITS(EBITS),
+      .MAX_EPG  (MAX_EPG_V)
+  ) i_mask (
+      .packed_i    (packed_q),
+      .epg_shift_i (epg_shift_q),
+      .sew32_i     (1'b0),
+      .elem_o      (vfu_mask_el_legacy),
+      .elem_all_o  (vfu_mask_el),
+      .gran_o      (vfu_mask_gr)
+  );
+  // The legacy view and the per-granule OR are not used by the arithmetic path; fold them into
+  // an unused sink so an open port is not mistaken for a bug.
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic unused_vfu_mask;
+  assign unused_vfu_mask = ^{vfu_mask_el_legacy, vfu_mask_gr};
+  /* verilator lint_on UNUSEDSIGNAL */
 
   // ---------------------------------------------------------------------------
   // The per-lane copies of the mask's write
@@ -299,11 +390,22 @@ module sxrv_vfu #(
   // the mask to lane 0 a 64-bit granule at a time, so all four element widths reach the
   // mask path; the destination is no longer refused below SEW 32.
   logic op_supported;
+  logic op_is_fp_now;
+  logic need_fetch_now;
+  logic need_old_mask_now;
+  assign op_is_fp_now = sxrv_int_pkg::sxrv_lane_is_fp(
+                          sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr));
+  // Masked integer arithmetic and masked comparisons execute; masked floating-point is legal RVV
+  // but has no masked datapath yet, so it faults precisely rather than running unmasked.
   assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
-                        sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr);
+                        sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr) &&
+                        !(disp_req_i.uses_mask && op_is_fp_now);
   // A rounding mode the macro-cell does not model is a property of the operation, not of the
   // datapath, so it is sampled once on the start cycle and reported as a precise fault.
   assign rm_fault = |lane_fault;
+  assign need_fetch_now = disp_req_i.uses_mask && op_supported && !rm_fault &&
+                          disp_req_i.writes_vreg;
+  assign need_old_mask_now = need_fetch_now && mask_op_now && !disp_req_i.vtype[7];
 
   always_comb begin
     start = '0;
@@ -311,10 +413,15 @@ module sxrv_vfu #(
     // would make them write results for an instruction that is about to fault.  A legal
     // zero-length no-op arrives with writes_vreg = 0: it completes without starting a lane,
     // so no fresh physical register is written and no readiness lifetime is opened.
+    //
+    // An unmasked operation starts on the dispatch cycle.  A masked one waits for its mask
+    // fetch; once mk_done is high the stored request starts every lane together.
     if (disp_valid_i && disp_ready_o && op_supported && !rm_fault &&
-        disp_req_i.writes_vreg) begin
+        disp_req_i.writes_vreg && !disp_req_i.uses_mask) begin
       // Every lane participates even with a zero walk: the start/done pair is what restarts and
       // then completes the readiness-table lifetime of the destination in that lane.
+      start = {N_LANES{1'b1}};
+    end else if (mask_fetch_q && mk_done && op_supported_q && !rm_fault_q && writes_vreg_q) begin
       start = {N_LANES{1'b1}};
     end
   end
@@ -327,12 +434,10 @@ module sxrv_vfu #(
   // directly while it is on the port, and the registers are used from the next cycle on
   // (for the completion path and for the fault's tval).
   // ---------------------------------------------------------------------------
-  logic                    start_now;
   logic [31:0]             instr_lane;
   logic [63:0]             scalar_lane;
   logic [sxrv_pkg::PR_BITS-1:0] src1_lane, src2_lane, dst_lane, acc_lane;
 
-  assign start_now  = disp_valid_i && disp_ready_o;
   assign instr_lane = start_now ? disp_req_i.instr : instr_q;
   // The scalar operand of a .vx instruction: the value of x[rs1], captured by the scalar core
   // at issue and carried through the queue unchanged. The lane has no scalar register file,
@@ -479,10 +584,12 @@ module sxrv_vfu #(
         .pr_dst_i      (dst_lane),
         .pr_acc_i      (acc_lane),
         .elems_i       (elems[l]),
-        .epg_shift_i   (epg_shift),
-      .frm_i         (frm_i),
+        .epg_shift_i   (epg_shift_op),
+        .frm_i         (frm_i),
         .vta_i         (vta),
-        .altfmt_i      (disp_req_i.vtype[8]),
+        .vma_i         (vma),
+        .altfmt_i      (altfmt_lane),
+        .mask_i        (vfu_mask_el[l]),
         .sfu_start_i   (sfu_start_i),
         .sfu_op_i      (sfu_op_i),
         .sfu_pr_src2_i (sfu_pr_src2_i),
@@ -565,6 +672,67 @@ module sxrv_vfu #(
       if (lane_active_q[l]) flags_all = flags_all | lane_flags[l];
   end
 
+  // Mask prefetch: one packed word window at a time out of lane 0's slice.  A request is
+  // granted by the backend (mk_drain_gnt_i); the window arrives in the following cycle and is
+  // placed at the granule index the request addressed.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      mask_fetch_q    <= 1'b0;
+      old_fetch_q     <= 1'b0;
+      need_old_mask_q <= 1'b0;
+      mk_cap_q        <= 1'b0;
+      mk_cnt_q        <= '0;
+      mk_word_q       <= '0;
+      packed_q        <= '0;
+      old_packed_q    <= '0;
+    end else if (flush_i) begin
+      mask_fetch_q    <= 1'b0;
+      old_fetch_q     <= 1'b0;
+      need_old_mask_q <= 1'b0;
+      mk_cap_q        <= 1'b0;
+      mk_cnt_q        <= '0;
+      mk_word_q       <= '0;
+      packed_q        <= '0;
+      old_packed_q    <= '0;
+    end else if (disp_valid_i && disp_ready_o) begin
+      mask_fetch_q    <= need_fetch_now;
+      old_fetch_q     <= 1'b0;
+      need_old_mask_q <= need_old_mask_now;
+      mk_cap_q        <= 1'b0;
+      mk_cnt_q        <= '0;
+      mk_word_q       <= '0;
+      packed_q        <= '0;
+      old_packed_q    <= '0;
+    end else if (mask_fetch_q) begin
+      if (mk_cap_q && drain_valid_o[0])
+        for (int unsigned w = 0; w < MK_EPB; w++)
+          if ((int'(mk_word_q) + w) < int'(mk_words)) begin
+            if (old_fetch_q)
+              old_packed_q[(int'(mk_word_q) + w) * 64 +: 64] <= drain_data_o[0][w*64 +: 64];
+            else
+              packed_q[(int'(mk_word_q) + w) * 64 +: 64] <= drain_data_o[0][w*64 +: 64];
+          end
+      if (mk_drain_en_o[0] && mk_drain_gnt_i) begin
+        mk_cnt_q  <= (int'(mk_cnt_q) + MK_EPB >= int'(mk_words)) ? mk_words
+                                                                : MK_W'(int'(mk_cnt_q) + MK_EPB);
+        mk_word_q <= mk_cnt_q;
+      end
+      mk_cap_q <= mk_drain_en_o[0] && mk_drain_gnt_i;
+      if (v0_done) begin
+        if (need_old_mask_q) begin
+          old_fetch_q <= 1'b1;
+          mk_cnt_q    <= '0;
+          mk_word_q   <= '0;
+          mk_cap_q    <= 1'b0;
+        end else begin
+          mask_fetch_q <= 1'b0;
+        end
+      end else if (old_done) begin
+        mask_fetch_q <= 1'b0;
+      end
+    end
+  end
+
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       busy_q         <= 1'b0;
@@ -588,6 +756,12 @@ module sxrv_vfu #(
       mask_op_q      <= 1'b0;
       mask_done_q    <= 1'b0;
       epg_shift_q    <= 2'd0;
+      vl_q           <= '0;
+      vtype_q        <= '0;
+      vta_q          <= 1'b0;
+      vma_q          <= 1'b0;
+      altfmt_q       <= 1'b0;
+      mask_reg_q     <= '0;
     end else begin
       done_valid_o <= 1'b0;
       done_o       <= '0;
@@ -617,6 +791,12 @@ module sxrv_vfu #(
           mask_op_q      <= mask_op_now;
           mask_done_q    <= 1'b0;
           epg_shift_q    <= epg_shift;
+          vl_q           <= disp_req_i.vl;
+          vtype_q        <= disp_req_i.vtype;
+          vta_q          <= disp_req_i.vtype[6];
+          vma_q          <= disp_req_i.vtype[7];
+          altfmt_q       <= disp_req_i.vtype[8];
+          mask_reg_q     <= REG_W_L'(disp_req_i.pr_mask);
           for (int unsigned l = 0; l < N_LANES; l++)
             lane_active_q[l] <= op_supported && !rm_fault && disp_req_i.writes_vreg;
         end else begin
@@ -631,7 +811,16 @@ module sxrv_vfu #(
           for (int unsigned l = 0; l < N_LANES; l++) begin
             if (mask_blk_valid[l]) begin
               automatic int unsigned addr = int'(mbytes_per_lane) * l + int'(mask_blk_idx[l]);
-              mbuf_q[addr*8 +: 8] <= mask_blk_data[l];
+              automatic logic [7:0] pbits = packed_q[int'(addr)*8 +: 8];
+              automatic logic [7:0] obits = old_packed_q[int'(addr)*8 +: 8];
+              automatic logic [7:0] merged;
+              // Active elements (v0 bit 1) carry the comparison result from the lane.  Inactive
+              // elements of a masked comparison follow vma: mask-undisturbed keeps the old
+              // destination mask bit, mask-agnostic writes a 1 (a legal agnostic value).
+              if (instr_q[25]) merged = mask_blk_data[l];
+              else             merged = (mask_blk_data[l] & pbits) |
+                                        ((vma_q ? 8'hFF : obits) & ~pbits);
+              mbuf_q[addr*8 +: 8] <= merged;
               mbuf_vld_q[addr]    <= 1'b1;
             end
           end

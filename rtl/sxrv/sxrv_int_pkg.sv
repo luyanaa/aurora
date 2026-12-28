@@ -107,6 +107,7 @@ package sxrv_int_pkg;
     logic      saturating;    // the result saturates instead of wrapping
     logic      rounding;      // the result rounds (the fixed-point group)
     logic      mask_dest;     // the result is a mask, not a vector of elements
+    logic      masked;        // vm = 0: the operation is predicated by v0
   } lane_ctrl_t;
 
   // The compare group, as a decode step.
@@ -143,9 +144,10 @@ package sxrv_int_pkg;
   // .vi form, vrsub has no .vv form - is left undecoded, which is the correct answer: the
   // encoding is not RVV, and the instruction is illegal rather than unimplemented.
   //
-  // The masked forms (vm = 0) are not decoded either: a masked operation needs the mask
-  // register, and executing the unmasked form of a masked instruction is a wrong answer
-  // rather than a missing feature.
+  // The masked forms (vm = 0) are a real operation now: the lane's element policy takes the
+  // per-granule predicates from v0 and applies the mask-undisturbed/agnostic policy together
+  // with the tail policy.  `masked` tells the lane (and the VFU's mask prefetch) that the
+  // instruction carries a mask; the predicate bits themselves arrive on the lane's mask port.
   function automatic lane_ctrl_t sxrv_lane_ctrl(input logic [31:0] instr);
     lane_ctrl_t c;
     logic [2:0] f3;
@@ -157,7 +159,8 @@ package sxrv_int_pkg;
       c.src_mode   = SM_VV;
       f3           = instr[14:12];
       f6           = instr[31:26];
-      if ((instr[6:0] != OPC_OP_V) || (instr[25] != 1'b1)) return c;
+      if (instr[6:0] != OPC_OP_V) return c;
+      c.masked     = !instr[25];
       case (f3)
         // -------------------------------------------------- integer, vector-vector
         F3_OPIVV: begin
@@ -265,8 +268,16 @@ package sxrv_int_pkg;
   endfunction
 
   // Does the datapath implement this instruction?
+  //
+  // Masked integer arithmetic and masked comparisons execute; masked floating-point is legal RVV
+  // but has no masked datapath yet, so it is not supported and the VFU faults it precisely rather
+  // than running it unmasked.
   function automatic logic sxrv_lane_supported(input logic [31:0] instr);
-    return (sxrv_lane_ctrl(instr).op_class != OC_NONE);
+    automatic lane_ctrl_t c;
+    c = sxrv_lane_ctrl(instr);
+    if (c.op_class == OC_NONE) return 1'b0;
+    if (c.masked && (c.op_class == OC_FP)) return 1'b0;
+    return 1'b1;
   endfunction
 
   function automatic logic sxrv_lane_is_fp(input lane_ctrl_t c);

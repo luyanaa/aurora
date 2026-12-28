@@ -104,7 +104,11 @@ module sxrv_lane #(
     input  logic [1:0]                   epg_shift_i,  // log2(elements per granule): 0 = SEW 64 ... 3 = SEW 8
     input  logic [2:0]                   frm_i,        // RISC-V rounding mode for FP operations
     input  logic                         vta_i,        // vtype[6]: 1 = tail agnostic
+    input  logic                         vma_i,        // vtype[7]: 1 = mask agnostic
     input  logic                         altfmt_i,     // vtype[8]: SEW16 uses BF16 when set
+    // This lane's slice of v0's packed predicates, one bit per element of this lane (the
+    // element layout of the lane, not the packed architectural bit positions of the register).
+    input  logic [sxrv_pkg::MAX_EPG*ELEMS-1:0] mask_i,
     // ---------------------------------------------------------------- SFU lane sideband
     input  logic                         sfu_start_i,
     input  sxrv_sfu_pkg::sfu_op_e        sfu_op_i,
@@ -263,6 +267,10 @@ module sxrv_lane #(
   // The operation in flight is a mask destination.
   logic mask_op;
   assign mask_op = ctrl_q.mask_dest;
+  // The operation in flight is predicated by v0 (vm = 0).  The predicate bits are the lane's
+  // slice of v0, reselected per granule below.
+  logic mask_en;
+  assign mask_en = ctrl_q.masked;
   // The scalar operand of a .vx operation and the immediate of a .vi operation, both
   // captured on the start cycle and then held for the whole walk: they are one value for
   // every element, so nothing reads them again.
@@ -473,6 +481,24 @@ module sxrv_lane #(
   // the cycle its request goes out and the cycle its data lands.
   // A function rather than an expression, because it is evaluated for two different elements in the
   // same cycle and the two must agree on the rule.
+  // True when this granule holds an *active* element the predicate clears and vma = 0 asks
+  // for it to survive from the old destination.  The mask bit of element e is this lane's
+  // per-element predicate, indexed by the same element number the policy uses: granule << shift
+  // plus slot.
+  function automatic logic mask_kept(input logic [CW-1:0] gran);
+    automatic int unsigned base;
+    automatic logic any;
+    any = 1'b0;
+    if (!mask_en || vma_i) return 1'b0;
+    base = int'(gran) * int'(epg_q);
+    for (int unsigned s = 0; s < sxrv_pkg::MAX_EPG; s++) begin
+      if ((s < int'(epg_q)) && ((base + s) < (sxrv_pkg::MAX_EPG * ELEMS)) &&
+          (CW'(base + s) < compute_q) && !mask_i[base + s])
+        any = 1'b1;
+    end
+    return any;
+  endfunction
+
   function automatic logic acc_needed(input logic [CW-1:0] gran);
     logic [CW-1:0] gap;
     gap = CW'(gran) << epg_shift_q;
@@ -490,6 +516,9 @@ module sxrv_lane #(
     // register's tail meaningful, and it is the same rule the tail-undisturbed case uses. The
     // accumulator costs a bank access, so it is asked for only when a granule really has an
     // element the cell did not compute - which, at `vl == VLMAX`, is never.
+    //
+    // The third reason is the mask: under vma = 0 a masked-off active element keeps the old
+    // destination even when the tail policy is agnostic.
     // A mask destination does not read the accumulator at all. Its result is the mask, and
     // the old destination contributes nothing to it - not even in the tail, because the
     // mask's tail is computed rather than merged (the specification makes the mask's tail
@@ -499,6 +528,7 @@ module sxrv_lane #(
     // wait for a producer whose result it cannot use.
     return !mask_op &&
            ((ctrl_q.func == sxrv_int_pkg::AF_FFMA) ||
+            (!is_fp_op && mask_kept(gran)) ||
             (((gap + CW'(epg_q) - 1'b1) >= compute_q) && (!vta_i || is_fp_op)));
   endfunction
 
@@ -1100,6 +1130,10 @@ module sxrv_lane #(
   // layout puts every mask bit in one lane's slice, while the elements are spread over
   // all of them), and until that is answered the bits have no home.
   logic [sxrv_pkg::MAX_EPG-1:0] alu_mask;
+  // The compare result gated by the element policy: a masked-off element's mask bit is zero,
+  // and an unmasked comparison computes every slot.  The policy is declared below; this signal
+  // is assigned after it.
+  logic [sxrv_pkg::MAX_EPG-1:0] cmp_mask;
 
   sxrv_int_alu u_int_alu (
       .a_i       (op_vs2),
@@ -1143,10 +1177,10 @@ module sxrv_lane #(
   always_comb begin
     mk_byte_app = mk_byte_q;
     case (epg_q)
-      4'd1: mk_byte_app[mk_bit_q]      = alu_mask[0];
-      4'd2: mk_byte_app[mk_bit_q +: 2] = alu_mask[1:0];
-      4'd4: mk_byte_app[mk_bit_q +: 4] = alu_mask[3:0];
-      4'd8: mk_byte_app                 = alu_mask[7:0];
+      4'd1: mk_byte_app[mk_bit_q]      = cmp_mask[0];
+      4'd2: mk_byte_app[mk_bit_q +: 2] = cmp_mask[1:0];
+      4'd4: mk_byte_app[mk_bit_q +: 4] = cmp_mask[3:0];
+      4'd8: mk_byte_app                 = cmp_mask[7:0];
       default: ;
     endcase
   end
@@ -1201,13 +1235,23 @@ module sxrv_lane #(
   // element is preserved rather than computed, and a tail element under `vta = 1` is neither
   // preserved nor written).
   //
-  // The mask is not wired yet: this machine executes unmasked vector arithmetic only, so the
-  // policy is told there is no mask and every active element is computed. The masked path is
-  // already inside the policy, and it is where the mask operand will arrive.
+  // The mask predicates for this granule come from the lane's slice of v0, indexed in the
+  // lane's own element order (granule << shift plus slot).  The policy applies vma to masked-off
+  // active elements and vta to the tail, and never lets the mask touch a tail element.
   // -----------------------------------------------------------------------------
+  logic [sxrv_pkg::MAX_EPG-1:0] mask_gran;
+  always_comb begin
+    mask_gran = '0;
+    for (int unsigned s = 0; s < sxrv_pkg::MAX_EPG; s++) begin
+      if ((s < int'(epg_q)) &&
+          ((int'(elem_q) * int'(epg_q) + s) < (sxrv_pkg::MAX_EPG * ELEMS)))
+        mask_gran[s] = mask_i[int'(elem_q) * int'(epg_q) + s];
+    end
+  end
+
   logic [sxrv_pkg::MAX_EPG-1:0] pol_active, pol_tail, pol_masked;
-  logic [sxrv_pkg::MAX_EPG-1:0] pol_computed, pol_preserve, pol_write;
-  logic [7:0]                   pol_byte_en, pol_comp_bytes;
+  logic [sxrv_pkg::MAX_EPG-1:0] pol_computed, pol_preserve, pol_agnostic, pol_write;
+  logic [7:0]                   pol_byte_en, pol_comp_bytes, pol_agn_bytes;
 
   sxrv_elem_policy #(
       .MAX_EPG (sxrv_pkg::MAX_EPG),
@@ -1218,19 +1262,23 @@ module sxrv_lane #(
       .gran_i            (elem_q),
       .compute_i         (compute_q),
       .vta_i             (vta_i),
-      .mask_en_i         (1'b0),
-      .mask_i            ({sxrv_pkg::MAX_EPG{1'b1}}),
+      .vma_i             (vma_i),
+      .mask_en_i         (mask_en),
+      .mask_i            (mask_gran),
       .active_o          (pol_active),
       .tail_o            (pol_tail),
       .masked_o          (pol_masked),
       .computed_o        (pol_computed),
       .preserve_o        (pol_preserve),
+      .agnostic_o        (pol_agnostic),
       .write_o           (pol_write),
       .byte_en_o         (pol_byte_en),
-      .computed_byte_en_o(pol_comp_bytes)
+      .computed_byte_en_o(pol_comp_bytes),
+      .agnostic_byte_en_o(pol_agn_bytes)
   );
 
   assign slot_done = pol_computed;
+  assign cmp_mask  = alu_mask & pol_computed;
 
   // How many elements the queued FP granule completed. It is the population count of the
   // slots the cell computed: the element width does not matter for the count, only the
@@ -1256,11 +1304,14 @@ module sxrv_lane #(
   // so it has to be expanded to the eight bits of that byte before it can select a data bit.
   // A 64-bit word carries eight bytes, and the expansion is the difference between a mask that
   // selects the low byte and one that selects the whole granule.
-  logic [63:0] comp_bits;
+  logic [63:0] comp_bits, ones_bits;
   always_comb begin
     comp_bits = '0;
-    for (int j = 0; j < 8; j++)
+    ones_bits = '0;
+    for (int j = 0; j < 8; j++) begin
       comp_bits[j*8 +: 8] = {8{pol_comp_bytes[j]}};
+      ones_bits[j*8 +: 8] = {8{pol_agn_bytes[j]}};
+    end
   end
 
   // An element below vl is computed; an element at or past vl keeps the accumulator, which is the
@@ -1273,7 +1324,10 @@ module sxrv_lane #(
   // a value into a byte that belongs to nobody, and the byte is part of a *renamed* register,
   // so what is there is whatever the register's previous owner left behind.
   always_comb begin
-    el_val = (alu_result & comp_bits) | (op_acc & ~comp_bits);
+    // Computed bytes come from the ALU, masked-off agnostic bytes are all ones, and preserved
+    // bytes (tail undisturbed or mask undisturbed) come from the old destination.
+    el_val = (alu_result & comp_bits) | ones_bits |
+             (op_acc & ~(comp_bits | ones_bits));
     el_be  = pol_byte_en;
   end
 

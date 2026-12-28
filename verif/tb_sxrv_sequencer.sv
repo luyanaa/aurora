@@ -575,8 +575,12 @@ module tb_sxrv_sequencer;
             sxrv_decode(w).valid && (sxrv_decode(w).op == OP_VALU) &&
             !sxrv_lane_supported(w));
       w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 1'b0, 5'd1, 5'd2, 5'd3);
-      check("T0 masked vadd decodes as legal and has no datapath",
-            sxrv_decode(w).valid && !sxrv_lane_supported(w));
+      check("T0 masked vadd decodes as legal and is implemented in the masked datapath",
+            sxrv_decode(w).valid && sxrv_decode(w).uses_mask &&
+            sxrv_lane_supported(w) && sxrv_lane_ctrl(w).masked);
+      w = enc_vfull(sxrv_pkg::F3_OPFVV, sxrv_pkg::F6_VFADD, 1'b0, 5'd1, 5'd2, 5'd3);
+      check("T0 masked vfadd decodes as legal and has no masked datapath",
+            sxrv_decode(w).valid && sxrv_decode(w).uses_mask && !sxrv_lane_supported(w));
       // The three formats of the integer group are one operation in three modes: the same
       // funct6, a different funct3, and a different source.
       w = enc_vfull(sxrv_pkg::F3_OPIVX, sxrv_pkg::F6_VADD, 1'b1, 5'd1, 5'd2, 5'd3);
@@ -639,11 +643,20 @@ module tb_sxrv_sequencer;
                                          5'd1, 5'd2, 5'd3)));
       check("T0 the vs1 field of a .vv instruction is a vector register",
             sxrv_src1_is_vreg(enc_opv(sxrv_pkg::F6_VADD, 5'd1, 5'd2, 5'd3)));
-      // A masked .vx is legal RVV that the datapath does not implement: executing the unmasked
-      // form of a masked instruction is a wrong answer, not a missing feature.
+      // A masked .vx is legal RVV and reaches the same masked integer datapath as .vv.
       w = enc_vfull(sxrv_pkg::F3_OPIVX, sxrv_pkg::F6_VADD, 1'b0, 5'd1, 5'd2, 5'd3);
-      check("T0 masked vadd.vx decodes as legal and has no datapath",
-            sxrv_decode(w).valid && !sxrv_lane_supported(w));
+      check("T0 masked vadd.vx decodes as legal and is implemented",
+            sxrv_decode(w).valid && sxrv_decode(w).uses_mask &&
+            sxrv_lane_supported(w) && sxrv_lane_ctrl(w).masked);
+      // Masked arithmetic merges unselected active elements from the old destination under
+      // vma = 0, and merges the tail from it under vta = 0; only vta = 1 with vma = 1 has no
+      // merge source at all.
+      check("T0 a masked vadd with vta=1 and vma=1 does not read vd",
+            !sxrv_reads_vd(w, 1'b1, '0, 1'b1));
+      check("T0 a masked vadd under vma = 0 reads vd",
+            sxrv_reads_vd(w, 1'b1, '0, 1'b0));
+      check("T0 a masked vadd with vta=0 and vma=1 reads vd for the tail",
+            sxrv_reads_vd(w, 1'b0, '0, 1'b1));
 
       // ------------------------------------------------------------ configuration
       // vsetvli x1, x2, e64, m1, tu, mu  = 0x018170d7 (assembler-verified)

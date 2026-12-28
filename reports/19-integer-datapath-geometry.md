@@ -270,7 +270,7 @@ microns is `ppa/flows/asic_ppa.py`, which needs docker and the open PDKs.
 
 | bench | checks | what it covers |
 | --- | --- | --- |
-| `tb_sxrv_elem_policy` | 31 | the five per-element decisions, the byte map, the tail under `vta = 0` and `vta = 1`, the masked case |
+| `tb_sxrv_elem_policy` | 38 | the five per-element decisions, the byte map, the tail under `vta = 0` and `vta = 1`, the masked case and the `vma` agnostic/preserve split |
 | `tb_sxrv_int_alu` | 657 (65 771 vectors) | the width-generic ALU at 8, 16, 32 and 64 bits, including the exhaustive 8-bit add |
 | `tb_sxrv_int_adder` | 52 (132 375 pairs) | an exhaustive 8-bit add and an exhaustive 8-bit subtract, and the agreement of the three structures |
 | `tb_sxrv_int_shift` | 258 | the four shift forms at four widths, the rounding modes, the guard/sticky/retained-LSB outputs |
@@ -435,10 +435,12 @@ previous owner left there.
   (vadc/vsbc and the mask forms), because those are the operations that need its flags;
   the shifter arrives with the fixed-point group, because that is what needs its guard and
   sticky outputs.
-- **The mask operand is not wired into the policy.** `mask_en_i` is tied to zero and the
-  mask input to all ones, so the policy's masked path is present and unexercised by the
-  machine. Masked arithmetic is a separate piece of work, and it will arrive with the
-  mask unit rather than with the geometry.
+- **The mask operand is wired into the policy (P0).** The VFU prefetches v0 through
+  lane 0's drain port, the mask unit re-slices the packed bits per lane and granule, and
+  `sxrv_elem_policy` now applies `vma` to active masked-off elements and `vta` to the
+  tail. Integer arithmetic and comparisons execute masked; masked floating-point is
+  refused precisely as an illegal instruction. The policy bench grew from 31 to 38
+  checks with the `vma = 0`/`vma = 1` split (report 21 §21.12).
 - **The floating-point path still keeps its own strobe.** The FP result queue does not use
   the policy's byte map, because the macro-cell returns two packed binary32 results and the
   queue holds them in their own format. What it *does* do now is the right thing per slot:

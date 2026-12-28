@@ -339,6 +339,8 @@ Three notes on reading these numbers against report 20:
 | `verif/tb_sxrv_core.sv` (T43) | the shift group end to end, in all three forms, 128 elements against the reference |
 | `verif/tb_sxrv_core.sv` (T44) | the compare group's `.vx` and `.vi` forms, all six members against a scalar and the four that have an immediate against two immediates |
 | `verif/tb_sxrv_core.sv` (T46) | the mask destination at SEW 16 and SEW 8: all six comparisons, the packed mask's 64 and 128 bytes against the bench's predicates |
+| `verif/tb_sxrv_core.sv` (T47) | unified masked arithmetic: all four widths and all four `vma`/`vta` combinations, masked `.vx`, masked compare with old-destination preservation and `vma = 1` ones including `vd == v0`, v0 producer RAW/prefetch burst, precise masked-FP fault, and `vl = 0` no allocation |
+| `verif/tb_sxrv_elem_policy.sv` | 38 checks: the policy's five decisions, byte maps, tails and the `vma` per-element split |
 | `verif/tb_sxrv_sequencer.sv` | the decode table, whose encodings come from the assembler: 43 words now, 8 of them the compare group's new forms |
 | `scripts/check_toolchain_encodings.sh` | every word clang emits for `verif/toolchain/rvv_encodings.S` appears in the decode table |
 
@@ -408,10 +410,10 @@ is what makes "not implemented" an illegal instruction rather than a page fault.
   mask destination's buffer is widened to `ELEMS` bytes per lane and the `epg_shift <= 1`
   gate is removed, so the mask destination serves SEW 16 and SEW 8 as well; T46 checks
   both widths end to end.
-- **The mask operand is still not wired into the policy.** `mask_en_i` is tied to zero and
-  the mask input to all ones, so the masked forms (`vm = 0`) are rejected by the decode
-  rather than executed. A masked comparison would need the mask's granularity to agree
-  with the element's, which is the policy's question and not this milestone's.
+- **The mask operand is wired into the policy (P0).** `vm = 0` integer arithmetic and
+  comparisons now execute with the packed v0 mask fetched through lane 0's drain port,
+  with `vma`/`vta` applied by the element policy; masked floating-point is refused
+  precisely as an illegal instruction (report 21 §21.12).
 - **The shift group's flags have no consumer.** The guard, the sticky and the retained LSB
   are computed and folded into the ALU's sink; the fixed-point group (I3) is what picks
   them up, along with `vxrm` and `vxsat`.
@@ -491,3 +493,56 @@ the milestone's:
 
 The gate was re-run on the merged tree rather than on the milestone's own tree, because
 the merge touched three files the milestone's benches drive.
+
+## 21.12 Post-milestone P0: unified masked arithmetic
+
+This pass turns the masked integer path that had been present in the policy into the
+machine's normal path. The mask is **v0**; clearing `vm` in the OP-V word sets
+`uses_mask` in the decode, and the VFU moves the mask register's packed bits into the
+lanes before the operation walks its elements.
+
+**How the mask reaches the lanes.** The VFU prefetches v0 through **lane 0's drain port**,
+because the packed mask lives in lane 0's register bytes at every SEW. It captures
+`MK_EPB = VRF_FILL_GRANS = 8` 64-bit words per window across at most
+`ceil(N_LANES * ELEMS * epg / 64)` words, then re-slices the packed bits in
+`sxrv_mask_unit` into per-lane `elem_all`/`gran` mask inputs. The backend serialises the
+mask fetch against memory/bridge activity: the mask fetch owns the lane drain port,
+memory/bridge dispatch is gated on `vfu_mask_busy`/masked-VFU offer, and `sel_vfu_drain`
+selects the drain mux owner with `mk_drain_gnt_i`. A v0 producer therefore orders its
+consumer through the VIQ's `uses_mask`/`pr_mask` RAW dependency, including the
+multi-window SEW 8 mask and the immediate v0 producer-to-consumer burst.
+
+**What `vma` and `vta` now mean per element.** For an integer arithmetic destination the
+lane computes active masked-on elements, preserves active masked-off elements under
+`vma = 0` (reading the old destination), writes ones under `vma = 1`, merges the tail
+from the old destination under `vta = 0` and leaves tail-agnostic elements unwritten
+under `vta = 1`. The mask never touches the tail: tail classification comes from `vl`
+alone. The rename reads the old destination only when the policy needs it (masked
+`vma = 0`, merging tail or fused multiply-add), so `reads_vd` follows the same rules.
+
+**Masked comparisons.** A masked compare uses `vma` for the destination mask register's
+masked-off bits: `vma = 0` preserves old destination bits and needs a **second drain
+phase** to fetch the old mask (`need_old_mask_q`/`old_fetch_q`), including the combine
+case `vd == v0` where the old destination is the mask that masked the operation;
+`vma = 1` writes ones. The compare walks the full lane so the packed mask result has the
+full VLMAX width; a mask destination's tail is tail-agnostic, which makes the full walk
+the architecture-legal choice.
+
+**Faults and zero length.** Masked floating-point is not implemented. The VFU's
+`op_supported` and `sxrv_lane_supported` reject it and the VFU completes with cause 2
+(illegal instruction) and the instruction word in `tval`. A masked operation at `vl = 0`
+is a no-op: it allocates nothing, commits nothing, and leaves the architectural map
+where it was.
+
+**Verification.** T47 in `tb_sxrv_core` covers SEW 64/32/16/8, all four `vma`/`vta`
+combinations, partial and full `vl`, the masked `.vx` form, masked compare with
+`vma = 0` old preservation and `vma = 1` ones (including `vd == v0`), a v0 producer RAW
+burst that would see stale v0 if ordering failed, precise masked-FP faulting, and `vl = 0`
+no allocation/allocation-preservation. The lane bench's L25 adds the same masked policy
+cases at all four widths; `tb_sxrv_elem_policy` grew from 31 to 38 checks; the sequencer
+bench's masked `reads_vd` expectations are updated. Two bench defects were found and
+fixed in T47, both in the reference: the packed mask bytes were filled one byte per word
+instead of 64 bits per 64-bit word, and the RAW reference compared a different predicate
+than the producer instruction encoded. After those corrections, `make sim-int-core` is
+lane 166/0, core 427/0, differential 17/0; `make sim-int-alu` is ALU 2 205/0 and policy
+38/0; `make lint` is clean.

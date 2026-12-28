@@ -8,7 +8,10 @@
 // Three things are easy to get wrong here and are pinned by the bench:
 //   - a slot's global element index is `(gran << epg_shift) + slot`, not the granule index;
 //     the boundary between computed and tail can therefore fall inside a granule;
-//   - a masked-off element is *preserved* (the merge source keeps it), not computed;
+//   - a masked-off element is not computed; under `vma = 0` (mask undisturbed) it is
+//     *preserved* from the merge source, under `vma = 1` (mask agnostic) it is written with all
+//     ones.  Masking applies only to active elements (below vl): an element at or past vl is
+//     governed by `vta` alone;
 //   - a tail element under `vta = 1` is architecturally undefined: it is neither preserved nor
 //     written, unlike a tail element under `vta = 0`.
 
@@ -24,20 +27,24 @@ module sxrv_elem_policy #(
     input  logic [GRAN_W-1:0]  gran_i,        // the granule's index inside the lane
     input  logic [COUNT_W-1:0] compute_i,     // how many elements of the lane are below vl
     input  logic                vta_i,         // tail agnostic
+    input  logic                vma_i,         // mask agnostic (vtype[7])
     input  logic                mask_en_i,     // the operation carries a mask
     input  logic [MAX_EPG-1:0] mask_i,        // this granule's mask predicates, one bit per element
     output logic [MAX_EPG-1:0] active_o,      // the element is below vl
     output logic [MAX_EPG-1:0] tail_o,        // the element is at or past vl
-    output logic [MAX_EPG-1:0] masked_o,      // the element is masked off
+    output logic [MAX_EPG-1:0] masked_o,      // the active element is masked off
     output logic [MAX_EPG-1:0] computed_o,    // the datapath computes the element
     output logic [MAX_EPG-1:0] preserve_o,    // the element keeps the old destination
+    output logic [MAX_EPG-1:0] agnostic_o,    // the masked-off element is written with ones
     output logic [MAX_EPG-1:0] write_o,       // the element is written
     output logic [7:0]         byte_en_o,     // the bytes of the granule that are written
     // The same map for the *computed* elements alone. A consumer that assembles a result
     // granule from a datapath result and a merge source needs to know which bytes come from
     // the datapath and which from the old destination, and that is a different question from
     // which bytes are written: a preserved tail element is written but not computed.
-    output logic [7:0]         computed_byte_en_o
+    output logic [7:0]         computed_byte_en_o,
+    // The same map for the masked-off agnostic elements, whose value is all ones.
+    output logic [7:0]         agnostic_byte_en_o
 );
 
   // The element index must not overflow in the shift, and the compare must not truncate the
@@ -73,11 +80,13 @@ module sxrv_elem_policy #(
 
       assign active_o[SLOT]   = slot_in && (gidx < XW'(compute_i));
       assign tail_o[SLOT]     = slot_in && !active_o[SLOT];
-      assign masked_o[SLOT]   = slot_in && mask_en_i && !mask_i[SLOT];
+      // Masking applies to active elements only.  Past vl the element is tail and the tail
+      // policy decides it, whatever v0 says.
+      assign masked_o[SLOT]   = active_o[SLOT] && mask_en_i && !mask_i[SLOT];
       assign computed_o[SLOT] = active_o[SLOT] && !masked_o[SLOT];
-      // Masked-off elements keep the old destination even when they are also past vl.
-      assign preserve_o[SLOT] = masked_o[SLOT] || (tail_o[SLOT] && !vta_i);
-      assign write_o[SLOT]    = computed_o[SLOT] || preserve_o[SLOT];
+      assign agnostic_o[SLOT] = masked_o[SLOT] && vma_i;
+      assign preserve_o[SLOT] = (masked_o[SLOT] && !vma_i) || (tail_o[SLOT] && !vta_i);
+      assign write_o[SLOT]    = computed_o[SLOT] || preserve_o[SLOT] || agnostic_o[SLOT];
     end
   endgenerate
 
@@ -89,6 +98,7 @@ module sxrv_elem_policy #(
     for (int j = 0; j < 8; j++) begin
       byte_en_o[j]          = write_o[j >> byte_shift];
       computed_byte_en_o[j] = computed_o[j >> byte_shift];
+      agnostic_byte_en_o[j] = agnostic_o[j >> byte_shift];
     end
   end
 

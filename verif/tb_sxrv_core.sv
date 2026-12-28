@@ -714,6 +714,34 @@ module tb_sxrv_core #(
     return {f6, 1'b1, vs2, vs1, sxrv_pkg::F3_OPFVV, vd, sxrv_pkg::OPC_OP_V};
   endfunction
 
+  // Masked (vm = 0) forms for the P0 unified masked arithmetic work. The mask is always v0;
+  // bit 25 is the vm field and clearing it selects the masked path.
+  function automatic logic [31:0] enc_opv_m(input logic [5:0] f6, input logic [2:0] f3,
+                                            input logic [4:0] vd, input logic [4:0] vs1,
+                                            input logic [4:0] vs2);
+    logic [2:0] fmt;
+    case (f6)
+      sxrv_pkg::F6_VMUL: fmt = sxrv_pkg::F3_OPMVV;
+      default:           fmt = sxrv_pkg::F3_OPIVV;
+    endcase
+    return {f6, 1'b0, vs2, vs1, fmt, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vx_m(input logic [5:0] f6, input logic [4:0] vd,
+                                           input logic [4:0] vs2, input logic [4:0] rs1);
+    return {f6, 1'b0, vs2, rs1, sxrv_pkg::F3_OPIVX, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vcmp_m(input logic [5:0] f6, input logic [4:0] vd,
+                                             input logic [4:0] vs1, input logic [4:0] vs2);
+    return {f6, 1'b0, vs2, vs1, sxrv_pkg::F3_OPIVV, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_opv_fp_m(input logic [5:0] f6, input logic [4:0] vd,
+                                               input logic [4:0] vs1, input logic [4:0] vs2);
+    return {f6, 1'b0, vs2, vs1, sxrv_pkg::F3_OPFVV, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
   // ---------------------------------------------------------------------------------
   // The reference for the compare group
   //
@@ -835,6 +863,87 @@ module tb_sxrv_core #(
       4:    t46_pred8 = t46_lt_s8(x, y) || (x == y);
       default: t46_pred8 = (x < y) || (x == y);
     endcase
+  endfunction
+
+  // ---------------------------------------------------------------------------------
+  // The reference for the unified masked arithmetic and masked compare work (T47)
+  //
+  // The arithmetic operands are deterministic functions of the element index and width, chosen
+  // so that the results wrap inside the element width.  The old destination is a different
+  // pattern so preserved slots, agnostic slots and computed slots are all distinguishable.
+  // The compare reference uses the same equal / above / below construction as T42 at each width,
+  // and reads the predicate as an unsigned-agnostic signed compare.  The mask and old-destination
+  // bit patterns are simple periodic functions with both zeroes and ones so every policy edge is
+  // exercised in every width.
+  // ---------------------------------------------------------------------------------
+  function automatic logic [63:0] t47_wmask(input int unsigned sew);
+    case (sew)
+      64:      t47_wmask = 64'hFFFF_FFFF_FFFF_FFFF;
+      32:      t47_wmask = 64'h0000_0000_FFFF_FFFF;
+      16:      t47_wmask = 64'h0000_0000_0000_FFFF;
+      default: t47_wmask = 64'h0000_0000_0000_00FF;
+    endcase
+  endfunction
+
+  function automatic logic [63:0] t47_a(input int unsigned sew, input int unsigned i);
+    t47_a = (64'(i) * 64'h9E37_79B9_7F4A_7C15 + 64'h1234_5678_9ABC_DEF0) & t47_wmask(sew);
+  endfunction
+
+  function automatic logic [63:0] t47_b(input int unsigned sew, input int unsigned i);
+    t47_b = (64'(i) * 64'hD1B5_4A32_D192_ED03 + 64'h0FED_CBA9_8765_4321) & t47_wmask(sew);
+  endfunction
+
+  function automatic logic [63:0] t47_old(input int unsigned sew, input int unsigned i);
+    t47_old = (t47_a(sew, i) ^ (64'(i) * 64'h0123_4567_89AB_CDEF) ^
+               64'hA5A5_A5A5_A5A5_A5A5) & t47_wmask(sew);
+  endfunction
+
+  function automatic logic [63:0] t47_cmp_a(input int unsigned sew, input int unsigned i);
+    logic [63:0] v;
+    if (i == 100) begin
+      case (sew)
+        64:      v = 64'h8000_0000_0000_0000;
+        32:      v = 64'h0000_0000_8000_0000;
+        16:      v = 64'h0000_0000_0000_8000;
+        default: v = 64'h80;
+      endcase
+    end else begin
+      v = 64'(i);
+    end
+    t47_cmp_a = v & t47_wmask(sew);
+  endfunction
+
+  function automatic logic [63:0] t47_cmp_b(input int unsigned sew, input int unsigned i);
+    logic [63:0] wm, a;
+    wm = t47_wmask(sew);
+    a  = t47_cmp_a(sew, i);
+    case (i % 3)
+      0:       t47_cmp_b = a;
+      1:       t47_cmp_b = (a + 64'd1) & wm;
+      default: t47_cmp_b = (a + wm) & wm;
+    endcase
+  endfunction
+
+  function automatic bit t47_lt_s(input int unsigned sew, input logic [63:0] x,
+                                  input logic [63:0] y);
+    case (sew)
+      64:      t47_lt_s = (x[63] != y[63]) ? x[63] : (x < y);
+      32:      t47_lt_s = (x[31] != y[31]) ? x[31] : (x[31:0] < y[31:0]);
+      16:      t47_lt_s = (x[15] != y[15]) ? x[15] : (x[15:0] < y[15:0]);
+      default: t47_lt_s = (x[7] != y[7]) ? x[7] : (x[7:0] < y[7:0]);
+    endcase
+  endfunction
+
+  function automatic bit t47_pred(input int unsigned sew, input int unsigned i);
+    t47_pred = t47_lt_s(sew, t47_cmp_b(sew, i), t47_cmp_a(sew, i));
+  endfunction
+
+  function automatic bit t47_mask_bit(input int unsigned i);
+    t47_mask_bit = ((i % 3) != 1);
+  endfunction
+
+  function automatic bit t47_oldmask_bit(input int unsigned i);
+    t47_oldmask_bit = ((i % 4) == 0) || ((i % 4) == 3);
   endfunction
 
   // ---------------------------------------------------------------------------------
@@ -4888,6 +4997,395 @@ module tb_sxrv_core #(
           end
         end
         check($sformatf("T46 SEW8 comparison %0d wrote the packed mask", k), ok);
+      end
+    end
+
+
+    // ------------------- T47 unified masked integer arithmetic (P0)
+    //
+    // The mask is v0, packed bit-per-element; vm = 0 must apply vma to active masked-off
+    // elements and vta to the tail, and must never let the mask touch a tail element.  The
+    // arithmetic is tested at all four widths, with all four vma/vta combinations, over a
+    // partial last lane (so the tail spans part of one lane and the whole rest of it) and over
+    // the full mask, including the multi-window SEW8 mask fetch.  The old destination contents
+    // are unique per element, so preserved, agnostic and computed slots are distinguishable.
+    begin
+      localparam int unsigned T47_A    = 32'h20000;
+      localparam int unsigned T47_B    = 32'h20400;
+      localparam int unsigned T47_OLD  = 32'h20800;
+      localparam int unsigned T47_OUT  = 32'h20C00;
+      localparam int unsigned T47_MASK = 32'h21000;
+      localparam int unsigned T47_OLDM = 32'h21400;
+      localparam int unsigned T47_OUTM = 32'h21800;
+      localparam logic [63:0] VT8_CONST = 64'h0000_0000_0000_0000;
+      logic [63:0] outw [128];
+      logic [63:0] moutw [16];
+      logic [63:0] w64, wm, got64, want64, vt, vtbase;
+      logic [31:0] vld1, vld2, vld3, vst3, opword;
+      int unsigned sew, bpe, epw, vlmax, vla, mbytes, fc0, bad, shown;
+      int unsigned i, w, e, ew, ww, sh, ti;
+      int unsigned free_base;
+      bit vma_sel, vta_sel;
+
+      // ---- arithmetic at all widths and all four vma/vta policies
+      for (int unsigned si = 0; si < 4; si++) begin
+        case (si)
+          0: begin sew = 64; vtbase = 64'h0000_0000_0000_0018; end
+          1: begin sew = 32; vtbase = 64'h0000_0000_0000_0010; end
+          2: begin sew = 16; vtbase = 64'h0000_0000_0000_0008; end
+          default: begin sew = 8; vtbase = 64'h0000_0000_0000_0000; end
+        endcase
+        bpe   = sew / 8;
+        epw   = 8 / bpe;
+        vlmax = 128 * epw;
+        vla   = vlmax - (vlmax / 8);
+        mbytes = vlmax / 8;
+        wm = t47_wmask(sew);
+        case (si)
+          0: begin
+            vld1 = enc_vld(5'd1, 5'd0);  vld2 = enc_vld(5'd2, 5'd0);
+            vld3 = enc_vld(5'd3, 5'd0);  vst3 = enc_vst(5'd3, 5'd0);
+          end
+          1: begin
+            vld1 = enc_vld32(5'd1, 5'd0); vld2 = enc_vld32(5'd2, 5'd0);
+            vld3 = enc_vld32(5'd3, 5'd0); vst3 = enc_vst32(5'd3, 5'd0);
+          end
+          2: begin
+            vld1 = enc_vld16(5'd1, 5'd0); vld2 = enc_vld16(5'd2, 5'd0);
+            vld3 = enc_vld16(5'd3, 5'd0); vst3 = enc_vst16(5'd3, 5'd0);
+          end
+          default: begin
+            vld1 = enc_vld8(5'd1, 5'd0);  vld2 = enc_vld8(5'd2, 5'd0);
+            vld3 = enc_vld8(5'd3, 5'd0);  vst3 = enc_vst8(5'd3, 5'd0);
+          end
+        endcase
+
+        // Pack the A, B and old-destination values into the 1024-byte operand buffers.
+        for (w = 0; w < 128; w++) begin
+          w64 = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | (t47_a(sew, i) << (e * bpe * 8));
+          end
+          poke64(T47_A + w*8, w64);
+          w64 = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | (t47_b(sew, i) << (e * bpe * 8));
+          end
+          poke64(T47_B + w*8, w64);
+          w64 = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | (t47_old(sew, i) << (e * bpe * 8));
+          end
+          poke64(T47_OLD + w*8, w64);
+        end
+        // Packed mask bytes: bit i is byte i/8, bit i%8.  The rest of the load window is zero.
+        for (w = 0; w < 128; w++) begin
+          w64 = 64'd0;
+          if (w < (mbytes / 8)) begin
+            for (e = 0; e < 64; e++)
+              if (t47_mask_bit(64*w + e)) w64[e] = 1'b1;
+          end
+          poke64(T47_MASK + w*8, w64);
+        end
+
+        fc0 = fault_cnt;
+        issue(enc_vld8(5'd0, 5'd0), 8'd110, 64'(T47_MASK), 64'd1024, VT8_CONST);
+        issue(vld1, 8'd111, 64'(T47_A), 64'(vlmax), vtbase);
+        issue(vld2, 8'd112, 64'(T47_B), 64'(vlmax), vtbase);
+        wait_idle(40000);
+        check($sformatf("T47 SEW%0d operands and mask load cleanly", sew), fault_cnt == fc0);
+
+        for (int unsigned pm = 0; pm < 4; pm++) begin
+          vma_sel = (pm >= 2);
+          vta_sel = ((pm % 2) != 0);
+          vt = vtbase | (vta_sel ? 64'h40 : 64'h0) | (vma_sel ? 64'h80 : 64'h0);
+          fc0 = fault_cnt;
+          issue(vld3, 8'(120 + pm), 64'(T47_OLD), 64'(vlmax), vtbase);
+          wait_idle(40000);
+          issue(enc_opv_m(sxrv_pkg::F6_VADD, 3'b000, 5'd3, 5'd2, 5'd1),
+                8'(130 + pm), 64'd0, 64'(vla), vt);
+          wait_idle(40000);
+          check($sformatf("T47 SEW%0d vma=%0d vta=%0d masked vadd does not fault",
+                          sew, vma_sel, vta_sel), fault_cnt == fc0);
+          issue(vst3, 8'(140 + pm), 64'(T47_OUT), 64'(vlmax), vtbase);
+          wait_idle(40000);
+          for (w = 0; w < 128; w++) peek64(T47_OUT + w*8, outw[w]);
+          bad = 0; shown = 0;
+          for (i = 0; i < vlmax; i++) begin
+            ew = i % epw;
+            ww = i / epw;
+            sh = ew * bpe * 8;
+            got64 = (outw[ww] >> sh) & wm;
+            if (!((i >= vla) && vta_sel)) begin
+              if (i >= vla) begin
+                want64 = t47_old(sew, i);
+              end else if (t47_mask_bit(i)) begin
+                want64 = (t47_a(sew, i) + t47_b(sew, i)) & wm;
+              end else begin
+                want64 = vma_sel ? wm : t47_old(sew, i);
+              end
+              if (got64 !== want64) begin
+                bad++;
+                if (shown < 4) begin
+                  $display("  T47 SEW%0d vma=%0d vta=%0d elem %0d: got %h want %h",
+                           sew, vma_sel, vta_sel, i, got64, want64);
+                  shown++;
+                end
+              end
+            end
+          end
+          check($sformatf("T47 SEW%0d vma=%0d vta=%0d masked vadd matches policy",
+                          sew, vma_sel, vta_sel), bad == 0);
+        end
+
+        // The scalar form on SEW32 exercises the .vx masked decode/uses_mask path too.
+        if (si == 1) begin
+          fc0 = fault_cnt;
+          issue(vld3, 8'd150, 64'(T47_OLD), 64'(vlmax), vtbase);
+          wait_idle(40000);
+          issue(enc_vx_m(sxrv_pkg::F6_VADD, 5'd3, 5'd1, 5'd10),
+                8'd151, 64'd7, 64'(vla), vtbase);
+          wait_idle(40000);
+          check("T47 SEW32 masked vadd.vx does not fault", fault_cnt == fc0);
+          issue(vst3, 8'd152, 64'(T47_OUT), 64'(vlmax), vtbase);
+          wait_idle(40000);
+          for (w = 0; w < 128; w++) peek64(T47_OUT + w*8, outw[w]);
+          bad = 0; shown = 0;
+          for (i = 0; i < vlmax; i++) begin
+            ew = i % epw;
+            ww = i / epw;
+            sh = ew * bpe * 8;
+            got64 = (outw[ww] >> sh) & wm;
+            if (i >= vla) want64 = t47_old(sew, i);
+            else if (t47_mask_bit(i)) want64 = (t47_a(sew, i) + 64'd7) & wm;
+            else want64 = t47_old(sew, i);
+            if (got64 !== want64) begin
+              bad++;
+              if (shown < 4) begin
+                $display("  T47 SEW32 masked vx elem %0d: got %h want %h",
+                         i, got64, want64);
+                shown++;
+              end
+            end
+          end
+          check("T47 SEW32 masked vadd.vx matches policy", bad == 0);
+        end
+      end
+
+      // ---- masked compare with vma = 0 preserving old destination bits and vma = 1 writing ones
+      for (int unsigned si = 0; si < 4; si++) begin
+        case (si)
+          0: begin sew = 64; vtbase = 64'h0000_0000_0000_0018; end
+          1: begin sew = 32; vtbase = 64'h0000_0000_0000_0010; end
+          2: begin sew = 16; vtbase = 64'h0000_0000_0000_0008; end
+          default: begin sew = 8; vtbase = 64'h0000_0000_0000_0000; end
+        endcase
+        bpe = sew / 8; epw = 8 / bpe; vlmax = 128 * epw; mbytes = vlmax / 8;
+        case (si)
+          0: begin vld1 = enc_vld(5'd1, 5'd0); vld2 = enc_vld(5'd2, 5'd0); end
+          1: begin vld1 = enc_vld32(5'd1, 5'd0); vld2 = enc_vld32(5'd2, 5'd0); end
+          2: begin vld1 = enc_vld16(5'd1, 5'd0); vld2 = enc_vld16(5'd2, 5'd0); end
+          default: begin vld1 = enc_vld8(5'd1, 5'd0); vld2 = enc_vld8(5'd2, 5'd0); end
+        endcase
+        // Operand buffers for the compare reference at this width.
+        for (w = 0; w < 128; w++) begin
+          w64 = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | (t47_cmp_a(sew, i) << (e * bpe * 8));
+          end
+          poke64(T47_A + w*8, w64);
+          w64 = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | (t47_cmp_b(sew, i) << (e * bpe * 8));
+          end
+          poke64(T47_B + w*8, w64);
+        end
+        // Mask and old-destination mask bytes, in the first mbytes of the 1024-byte buffers.
+        for (w = 0; w < 128; w++) begin
+          w64 = 64'd0;
+          if (w < (mbytes / 8)) begin
+            for (e = 0; e < 64; e++)
+              if (t47_mask_bit(64*w + e)) w64[e] = 1'b1;
+          end
+          poke64(T47_MASK + w*8, w64);
+          w64 = 64'd0;
+          if (w < (mbytes / 8)) begin
+            for (e = 0; e < 64; e++)
+              if (t47_oldmask_bit(64*w + e)) w64[e] = 1'b1;
+          end
+          poke64(T47_OLDM + w*8, w64);
+        end
+
+        fc0 = fault_cnt;
+        issue(vld1, 8'd160, 64'(T47_A), 64'(vlmax), vtbase);
+        issue(vld2, 8'd161, 64'(T47_B), 64'(vlmax), vtbase);
+        issue(enc_vld8(5'd0, 5'd0), 8'd162, 64'(T47_MASK), 64'd1024, VT8_CONST);
+        wait_idle(40000);
+        check($sformatf("T47 SEW%0d compare operands and mask load cleanly", sew),
+              fault_cnt == fc0);
+
+        for (int unsigned vm_i = 0; vm_i < 2; vm_i++) begin
+          vma_sel = (vm_i == 1);
+          vt = vtbase | (vma_sel ? 64'h80 : 64'h0);
+          fc0 = fault_cnt;
+          issue(enc_vld8(5'd3, 5'd0), 8'(170 + vm_i), 64'(T47_OLDM), 64'd1024, VT8_CONST);
+          wait_idle(40000);
+          issue(enc_vcmp_m(sxrv_pkg::F6_VMSLT, 5'd3, 5'd1, 5'd2),
+                8'(172 + vm_i), 64'd0, 64'(vlmax), vt);
+          wait_idle(40000);
+          check($sformatf("T47 SEW%0d masked compare vma=%0d does not fault", sew, vma_sel),
+                fault_cnt == fc0);
+          issue(enc_vst8(5'd3, 5'd0), 8'(174 + vm_i), 64'(T47_OUTM), 64'(mbytes),
+                VT8_CONST);
+          wait_idle(40000);
+          for (w = 0; w < (mbytes / 8); w++) peek64(T47_OUTM + w*8, moutw[w]);
+          bad = 0; shown = 0;
+          for (i = 0; i < vlmax; i++) begin
+            ww = i / 64;
+            got64 = (moutw[ww] >> (i % 64)) & 64'd1;
+            if (t47_mask_bit(i)) want64 = t47_pred(sew, i) ? 64'd1 : 64'd0;
+            else want64 = vma_sel ? 64'd1 : (t47_oldmask_bit(i) ? 64'd1 : 64'd0);
+            if (got64 !== want64) begin
+              bad++;
+              if (shown < 4) begin
+                $display("  T47 SEW%0d masked cmp vma=%0d bit %0d: got %0d want %0d",
+                         sew, vma_sel, i, got64[0], want64[0]);
+                shown++;
+              end
+            end
+          end
+          check($sformatf("T47 SEW%0d masked compare vma=%0d policy matches", sew, vma_sel),
+                bad == 0);
+        end
+
+        // vd == v0: old destination is the mask register itself.  Under vma=0 the inactive bits
+        // keep old v0 (which is 0 where the mask bit is 0); under vma=1 they become ones.
+        for (int unsigned vm_i = 0; vm_i < 2; vm_i++) begin
+          vma_sel = (vm_i == 1);
+          vt = vtbase | (vma_sel ? 64'h80 : 64'h0);
+          fc0 = fault_cnt;
+          issue(enc_vld8(5'd0, 5'd0), 8'(180 + vm_i), 64'(T47_MASK), 64'd1024, VT8_CONST);
+          wait_idle(40000);
+          issue(enc_vcmp_m(sxrv_pkg::F6_VMSLT, 5'd0, 5'd1, 5'd2),
+                8'(182 + vm_i), 64'd0, 64'(vlmax), vt);
+          wait_idle(40000);
+          check($sformatf("T47 SEW%0d masked compare vd=v0 vma=%0d does not fault",
+                          sew, vma_sel), fault_cnt == fc0);
+          issue(enc_vst8(5'd0, 5'd0), 8'(184 + vm_i), 64'(T47_OUTM), 64'(mbytes),
+                VT8_CONST);
+          wait_idle(40000);
+          for (w = 0; w < (mbytes / 8); w++) peek64(T47_OUTM + w*8, moutw[w]);
+          bad = 0; shown = 0;
+          for (i = 0; i < vlmax; i++) begin
+            ww = i / 64;
+            got64 = (moutw[ww] >> (i % 64)) & 64'd1;
+            if (t47_mask_bit(i)) want64 = t47_pred(sew, i) ? 64'd1 : 64'd0;
+            else want64 = vma_sel ? 64'd1 : 64'd0;
+            if (got64 !== want64) begin
+              bad++;
+              if (shown < 4) begin
+                $display("  T47 SEW%0d combine vd=v0 vma=%0d bit %0d: got %0d want %0d",
+                         sew, vma_sel, i, got64[0], want64[0]);
+                shown++;
+              end
+            end
+          end
+          check($sformatf("T47 SEW%0d combine vd=v0 vma=%0d policy matches", sew, vma_sel),
+                bad == 0);
+        end
+      end
+
+      // ---- v0 producer RAW ordering and mask prefetch completion:
+      // a comparison writes v0, a masked add immediately consumes it, and a store reads the
+      // result in one back-to-back burst.  The stale v0 (all ones) would give a different
+      // result if the consumer did not wait for the producer and its mask prefetch.
+      begin
+        for (w = 0; w < 128; w++) begin
+          poke64(T47_A + w*8, t47_a(64, w));
+          poke64(T47_B + w*8, t47_b(64, w));
+          poke64(T47_OLD + w*8, t47_old(64, w));
+          poke64(T47_MASK + w*8, 64'hFFFF_FFFF_FFFF_FFFF);
+        end
+        issue(enc_vld8(5'd0, 5'd0), 8'd200, 64'(T47_MASK), 64'd1024, VT8_CONST);
+        issue(enc_vld(5'd1, 5'd0), 8'd201, 64'(T47_A), 64'd128, 64'h18);
+        issue(enc_vld(5'd2, 5'd0), 8'd202, 64'(T47_B), 64'd128, 64'h18);
+        issue(enc_vld(5'd3, 5'd0), 8'd203, 64'(T47_OLD), 64'd128, 64'h18);
+        wait_idle(40000);
+        fc0 = fault_cnt;
+        // Producer: vmslt.vv v0, v1, v2 at SEW64, vl=112.  Consumer: masked vadd v3=v2+v1
+        // with vma=0/vta=0 at the same vl.  Store: vst v3 at vl=128.
+        push(enc_vcmp(sxrv_pkg::F6_VMSLT, 5'd0, 5'd1, 5'd2),
+             8'd210, 64'd0, 64'd112, 64'h18);
+        push(enc_opv_m(sxrv_pkg::F6_VADD, 3'b000, 5'd3, 5'd2, 5'd1),
+             8'd211, 64'd0, 64'd112, 64'h18);
+        push(enc_vst(5'd3, 5'd0), 8'd212, 64'(T47_OUT), 64'd128, 64'h18);
+        push_end();
+        wait_idle(40000);
+        check("T47 v0 producer RAW burst does not fault", fault_cnt == fc0);
+        for (w = 0; w < 128; w++) peek64(T47_OUT + w*8, outw[w]);
+        bad = 0; shown = 0;
+        for (i = 0; i < 128; i++) begin
+          got64 = outw[i];
+          if (i >= 112) want64 = t47_old(64, i);
+          else if (t47_lt_s(64, t47_b(64, i), t47_a(64, i)))
+            want64 = (t47_a(64, i) + t47_b(64, i)) & 64'hFFFF_FFFF_FFFF_FFFF;
+          else want64 = t47_old(64, i);
+          if (got64 !== want64) begin
+            bad++;
+            if (shown < 4) begin
+              $display("  T47 RAW elem %0d: got %h want %h", i, got64, want64);
+              shown++;
+            end
+          end
+        end
+        check("T47 masked add observes the freshly produced v0 across the RAW burst", bad == 0);
+      end
+
+      // ---- masked floating-point faults precisely instead of executing unmasked
+      begin
+        fc0 = fault_cnt;
+        opword = enc_opv_fp_m(sxrv_pkg::F6_VFADD, 5'd4, 5'd1, 5'd2);
+        issue(opword, 8'd250, 64'd0, 64'd4, 64'h18);
+        wait_idle(4000);
+        repeat (4) @(negedge clk);
+        check("T47 masked FP faults precisely at execution",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === opword) && (last_fault_id == 8'd250));
+      end
+
+      // ---- vl = 0 masked operation is a no-op and allocates no physical register
+      begin
+        for (w = 0; w < 128; w++) begin
+          poke64(T47_OLD + w*8, t47_old(64, w));
+          poke64(T47_MASK + w*8, 64'hFFFF_FFFF_FFFF_FFFF);
+        end
+        issue(enc_vld8(5'd0, 5'd0), 8'd260, 64'(T47_MASK), 64'd1024, VT8_CONST);
+        issue(enc_vld(5'd3, 5'd0), 8'd261, 64'(T47_OLD), 64'd128, 64'h18);
+        wait_idle(40000);
+        fc0 = fault_cnt;
+        free_base = free_pr;
+        free_min_seen = free_pr;
+        free_watch_en = 1'b1;
+        push(enc_opv_m(sxrv_pkg::F6_VADD, 3'b000, 5'd3, 5'd2, 5'd1),
+             8'd262, 64'd0, 64'd0, 64'h18);
+        push(enc_vst(5'd3, 5'd0), 8'd263, 64'(T47_OUT), 64'd128, 64'h18);
+        push_end();
+        wait_idle(40000);
+        repeat (4) @(negedge clk);
+        free_watch_en = 1'b0;
+        check("T47 masked vl=0 takes no physical register", free_min_seen == free_base);
+        check("T47 masked vl=0 returns the free list", free_pr == free_base);
+        check("T47 masked vl=0 does not fault", fault_cnt == fc0);
+        for (w = 0; w < 128; w++) peek64(T47_OUT + w*8, outw[w]);
+        bad = 0;
+        for (i = 0; i < 128; i++)
+          if (outw[i] !== t47_old(64, i)) bad++;
+        check("T47 masked vl=0 preserves all destination elements", bad == 0);
       end
     end
 

@@ -975,6 +975,9 @@ package sxrv_pkg;
             d.op          = OP_VALU;
             d.fu          = FU_VFU;
             d.writes_vreg = 1'b1;
+            // vm = 0 selects v0 as the per-element predicate.  The VFU prefetches v0 before
+            // starting the lanes, so the queue has to order v0 as a real source.
+            d.uses_mask   = !instr[25];
             // The vs1 field of the .vx and .vi formats does not name a vector register: it is
             // a scalar register number or a 5-bit immediate. Zeroing it says so here, so that
             // the renamer looks up a defined register instead of whatever vector register the
@@ -1302,10 +1305,9 @@ package sxrv_pkg;
   // dispatch while the load that owns the tail of its destination is still in flight and
   // merge a register that has not been written yet.
   //
-  // vma (vtype bit 7, mask undisturbed) has the same effect for masked operations, but
-  // no masked form is implemented (sxrv_int_pkg::sxrv_lane_ctrl rejects vm = 0, so the unit faults
-  // before any merge), which is why it is not an input here. It becomes one when the
-  // masked forms land.
+  // vma (vtype bit 7, mask undisturbed) has the same effect for masked operations: an active
+  // element the mask clears keeps the old destination under vma = 0, so the old mapping is a
+  // source.  That is why vma is the fourth argument.
   //
   // The third argument lets a caller that has already decoded the instruction hand the
   // result in; it is optional so that sxrv_reads_vd(instr, vta) also works standalone.
@@ -1538,10 +1540,13 @@ package sxrv_pkg;
       if (!d.valid) d = sxrv_decode(instr);
       // 0. a mask destination: the compare group's result is one bit per element, and the
       // specification makes the mask's tail tail-agnostic whatever `vta` says - so the tail
-      // is *computed* rather than merged, and nothing of the old destination survives in the
-      // result. Reading it would be a false dependency: it would wait for a producer whose
-      // value the instruction cannot use.
-      if (sxrv_is_mask_dest(instr)) return 1'b0;
+      // is *computed* rather than merged.  A masked comparison still has inactive body
+      // elements, and under vma = 0 (mask undisturbed) their destination bits keep the old
+      // mask value, so the old destination is a source in exactly that case.  Under vma = 1
+      // the inactive bits are agnostic and this machine writes ones, so no dependency on the
+      // old destination is needed.
+      if (sxrv_is_mask_dest(instr))
+        return (instr[25] == 1'b0) && !vma;
       // 1. read-modify-write: vfmacc, identified by its (funct3, funct6) pair so that
       // the answer does not depend on the mask or on whether the datapath exists.
       if ((instr[6:0] == OPC_OP_V) &&
@@ -1562,6 +1567,10 @@ package sxrv_pkg;
       // the old destination, so it reads vd for the same reason a tail merge does. It is the same
       // register lifetime and the same dependency; only which bit of vtype asks for it differs.
       if ((d.op == OP_VLD) && d.uses_mask && !vma) return 1'b1;
+      // 2a'. the same rule for masked vector arithmetic: under vma = 0 an active element the
+      // mask clears keeps the old destination, so the old mapping is a real source.  The
+      // compare group has already returned above: its destination is the mask itself.
+      if ((d.op == OP_VALU) && d.uses_mask && !vma) return 1'b1;
       // 2b. tail merge into the renamed destination: vta = 0 is tail-undisturbed.
       return (d.writes_vreg && !vta);
     end

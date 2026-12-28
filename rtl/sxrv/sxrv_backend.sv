@@ -260,6 +260,17 @@ module sxrv_backend #(
   logic [ELEM_W-1:0]                 mxu_br_drain_elem;
   logic                              sel_holsu_fill, sel_hblsu_fill, sel_bridge_fill;
   logic                              sel_holsu_drain, sel_hblsu_drain, sel_bridge_drain;
+  // VFU mask prefetch: a masked vector operation reads v0's packed bits out of lane 0 through
+  // the same lane drain port the memory units and the bridge use.  `vfu_mk_busy` is the phase
+  // that owns the port; `vfu_mask_offer` is a masked VFU operation being offered this cycle so
+  // the memory units do not start in the same cycle and grab the port first.
+  logic                              vfu_mk_busy;
+  logic [N_LANES-1:0]                vfu_mk_drain_en;
+  logic [N_LANES-1:0][REG_W-1:0]     vfu_mk_drain_reg;
+  logic [N_LANES-1:0][ELEM_W-1:0]    vfu_mk_drain_elem;
+  logic                              sel_vfu_drain;
+  logic                              vfu_mask_offer;
+  logic                              vfu_mk_drain_gnt;
 
   // ---------------------------------------------------------------------------
   // Port router: the two dispatch ports are not bound to units
@@ -291,6 +302,15 @@ module sxrv_backend #(
   always_comb begin
     vfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU)) ||
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_VFU)));
+    // A masked VFU operation needs the lane drain port before it can start.  Gate the memory
+    // units and the bridge for the cycle such an operation is offered, so the two owners cannot
+    // start together and then contend for the port (the VFU's own gate holds it out while a
+    // memory unit is busy).
+    vfu_mask_offer = 1'b0;
+    for (int unsigned p = 0; p < DISP_PORTS; p++)
+      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
+          disp_req_i[p].uses_mask)
+        vfu_mask_offer = 1'b1;
     sfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU)) ||
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_SFU)));
     sfu_tbl_offer = 1'b0;
@@ -314,25 +334,34 @@ module sxrv_backend #(
       // displaced mid-transfer.
       if (f == int'(sxrv_pkg::FU_HBLSU))
         unit_gate[f] = holsu_ready && !mxu_bridge_busy &&
-                       !sfu_tbl_busy && !sfu_tbl_offer;
+                       !sfu_tbl_busy && !sfu_tbl_offer &&
+                       !vfu_mk_busy && !vfu_mask_offer;
       else if (f == int'(sxrv_pkg::FU_HOLSU))
         unit_gate[f] = hblsu_ready && !mxu_bridge_busy &&
-                       !sfu_tbl_busy && !sfu_tbl_offer;
+                       !sfu_tbl_busy && !sfu_tbl_offer &&
+                       !vfu_mk_busy && !vfu_mask_offer;
       else if (f == int'(sxrv_pkg::FU_MXU))
         unit_gate[f] = !(sxrv_pkg::sxrv_is_bridge(unit_req[f].op) &&
-                         (hblsu_busy || holsu_busy));
+                         (hblsu_busy || holsu_busy || vfu_mk_busy || vfu_mask_offer));
       else if ((f == int'(sxrv_pkg::FU_SFU)) &&
                (unit_req[f].op == sxrv_pkg::OP_VSFU) &&
                (unit_req[f].instr[31:26] == 6'd13))
         // External table descriptor fetch owns the shared AXI read master while
         // it is in flight and must not overlap a memory-unit transfer.
         unit_gate[f] = !hblsu_busy && !holsu_busy && !mxu_bridge_busy;
-      else if ((SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO) &&
-               (f == int'(sxrv_pkg::FU_VFU)))
+      else if (f == int'(sxrv_pkg::FU_VFU)) begin
         // Path A shares the lane FP macro: one of VFU/SFU at a time.  If
-        // both are offered while idle, the older port-0 entry wins.
-        unit_gate[f] = !sfu_busy &&
-                       !(sfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU));
+        // both are offered while idle, the older port-0 entry wins.  A
+        // masked VFU operation also needs the lane drain port for its v0
+        // prefetch, so it waits for the memory units and the bridge.
+        unit_gate[f] = 1'b1;
+        if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
+          unit_gate[f] = !sfu_busy &&
+                         !(sfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU));
+        if (unit_req[f].uses_mask)
+          unit_gate[f] = unit_gate[f] && !hblsu_busy && !holsu_busy &&
+                         !mxu_bridge_busy && !vfu_mk_busy;
+      end
       else if ((SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO) &&
                (f == int'(sxrv_pkg::FU_SFU)))
         unit_gate[f] = !vfu_busy &&
@@ -460,6 +489,11 @@ module sxrv_backend #(
       .drain_data_o (lane_drain_data),
       .drain_ready_o(lane_drain_ready_vfu),
       .drain_win_ready_o(lane_drain_win_ready),
+      .mk_drain_gnt_i(vfu_mk_drain_gnt),
+      .mk_drain_en_o (vfu_mk_drain_en),
+      .mk_drain_reg_o(vfu_mk_drain_reg),
+      .mk_drain_elem_o(vfu_mk_drain_elem),
+      .mk_busy_o     (vfu_mk_busy),
       .busy_o       (vfu_busy),
       .perf_done_o  (vfu_done),
       .perf_elems_o (vfu_elems),
@@ -605,6 +639,12 @@ module sxrv_backend #(
   assign sel_holsu_drain  = holsu_busy;
   assign sel_hblsu_drain  = !holsu_busy && hblsu_busy;
   assign sel_bridge_drain = !holsu_busy && !hblsu_busy && mxu_bridge_busy;
+  assign sel_vfu_drain    = !holsu_busy && !hblsu_busy && !mxu_bridge_busy && vfu_mk_busy;
+  // The VFU prefetch advances only on a request the lane actually accepted.  The lane accepts
+  // when its window is ready, which is the same condition the VFU gated its request with;
+  // `sel_vfu_drain` says no memory owner has the port and the kill closes it like every other
+  // drain request.
+  assign vfu_mk_drain_gnt = sel_vfu_drain && lane_drain_win_ready[0] && !kill;
   // The fill port is shared by the loader, gather, and the VMRB bridge. The bridge's fill windows
   // are already 512-bit per lane; the gather's single granule goes at its window offset.
   always_comb begin
@@ -641,7 +681,11 @@ module sxrv_backend #(
       lane_drain_en[l]   = 1'b0;
       lane_drain_reg[l]  = hb_drain_reg[l];
       lane_drain_elem[l] = hb_drain_elem[l];
-      if (sel_holsu_drain) begin
+      if (sel_vfu_drain) begin
+        lane_drain_en[l]   = vfu_mk_drain_en[l];
+        lane_drain_reg[l]  = vfu_mk_drain_reg[l];
+        lane_drain_elem[l] = vfu_mk_drain_elem[l];
+      end else if (sel_holsu_drain) begin
         lane_drain_en[l]   = ho_drain_en[l];
         lane_drain_reg[l]  = ho_drain_reg[l];
         lane_drain_elem[l] = ho_drain_elem[l];

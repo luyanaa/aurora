@@ -217,8 +217,10 @@ dependent rather than always zero.
   decodes only 32- and 64-bit transfers. **Post-merge (FP8 conversion pass):** SEW 8 is now
   legal too, and the HBLSU and the mask unit are generalised to 8/16/32/64-bit transfers;
   the LSU-width boundary above is historical, not current.
-- **The mask operand is still not wired into the policy.** `mask_en_i` is tied to zero
-  and the mask input to all ones. The masked path is present and unexercised.
+- **The mask operand is wired into the policy (P0).** `vm = 0` integer arithmetic now
+  takes the packed v0 mask through the VFU and policy, applying `vma` to active masked-off
+  elements and `vta` to the tail; masked floating-point is refused precisely. See report
+  21 §21.12.
 - **The compare-to-mask and carry groups are not implemented.** The adder's flags are
   ready for them - `equal` for `vmseq`/`vmne`, the signedness flags for `vmslt`, and the
   carry and borrow for `vadc`/`vsbc` - but the mask destination and the carry operand
