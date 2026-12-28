@@ -5358,6 +5358,73 @@ module tb_sxrv_core #(
               (last_fault_tval[31:0] === opword) && (last_fault_id == 8'd250));
       end
 
+      // ---- masked non-mask-destination vd == v0 is reserved; compares writing v0 are legal
+      begin
+        logic [63:0] mv0, mv1, mv2, mout;
+        fc0 = fault_cnt;
+        for (w = 0; w < 4; w++) begin
+          poke64(T47_A + w*8, 64'd10 + w);
+          poke64(T47_B + w*8, 64'd20 + w);
+          poke64(T47_MASK + w*8, 64'hFFFF_FFFF_FFFF_FFFF);
+        end
+        issue(enc_vld8(5'd0, 5'd0), 8'd300, 64'(T47_MASK), 64'd1024, VT8_CONST);
+        issue(enc_vld(5'd1, 5'd0), 8'd301, 64'(T47_A), 64'd4, 64'h18);
+        issue(enc_vld(5'd2, 5'd0), 8'd302, 64'(T47_B), 64'd4, 64'h18);
+        wait_idle(40000);
+        check("T47 vd=v0 setup loads cleanly", fault_cnt == fc0);
+
+        // vadd.vv v0,v1,v2,v0.t must be rejected as an illegal instruction.
+        fc0 = fault_cnt;
+        opword = enc_opv_m(sxrv_pkg::F6_VADD, 3'b000, 5'd0, 5'd1, 5'd2);
+        issue(opword, 8'd303, 64'd0, 64'd4, 64'h18);
+        wait_idle(40000);
+        repeat (4) @(negedge clk);
+        check("T47 masked vadd.vv with vd=v0 faults as illegal",
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === opword) && (last_fault_id == 8'd303));
+
+        // vmseq.vv v0,v1,v2,v0.t is a mask destination and stays legal; 10+w != 20+w for
+        // all four active elements so the resulting low mask bits are zero.
+        fc0 = fault_cnt;
+        issue(enc_vld8(5'd0, 5'd0), 8'd304, 64'(T47_MASK), 64'd1024, VT8_CONST);
+        issue(enc_vld(5'd1, 5'd0), 8'd305, 64'(T47_A), 64'd4, 64'h18);
+        issue(enc_vld(5'd2, 5'd0), 8'd306, 64'(T47_B), 64'd4, 64'h18);
+        wait_idle(40000);
+        fc0 = fault_cnt;
+        issue(enc_vcmp_m(sxrv_pkg::F6_VMSEQ, 5'd0, 5'd1, 5'd2),
+              8'd310, 64'd0, 64'd4, 64'h18);
+        wait_idle(40000);
+        check("T47 masked vmseq.vv with vd=v0 is legal",
+              fault_cnt == fc0);
+        issue(enc_vst8(5'd0, 5'd0), 8'd311, 64'(T47_OUTM), 64'd4, VT8_CONST);
+        wait_idle(40000);
+        peek64(T47_OUTM, mout);
+        check("T47 masked vmseq.vv vd=v0 writes the comparison mask",
+              (mout[3:0] == 4'b0000));
+
+        // Reload the all-ones mask (the compare just wrote zeros into v0's low bits) and the
+        // source operands before the legal masked adds.
+        issue(enc_vld8(5'd0, 5'd0), 8'd312, 64'(T47_MASK), 64'd1024, VT8_CONST);
+        issue(enc_vld(5'd1, 5'd0), 8'd313, 64'(T47_A), 64'd4, 64'h18);
+        issue(enc_vld(5'd2, 5'd0), 8'd314, 64'(T47_B), 64'd4, 64'h18);
+        wait_idle(40000);
+        fc0 = fault_cnt;
+        issue(enc_opv_m(sxrv_pkg::F6_VADD, 3'b000, 5'd1, 5'd1, 5'd2),
+              8'd320, 64'd0, 64'd4, 64'h18);
+        wait_idle(40000);
+        check("T47 masked vadd.vv with vd=v1 is legal", fault_cnt == fc0);
+        issue(enc_vst(5'd1, 5'd0), 8'd321, 64'(T47_OUT), 64'd4, 64'h18);
+        wait_idle(40000);
+        peek64(T47_OUT, mv1);
+        check("T47 masked vadd.vv vd=v1 computes the sum", (mv1 == 64'd30));
+        issue(enc_opv_m(sxrv_pkg::F6_VADD, 3'b000, 5'd1, 5'd0, 5'd2),
+              8'd322, 64'd0, 64'd4, 64'h18);
+        wait_idle(40000);
+        check("T47 masked vadd.vv with vs1=v0 is legal", fault_cnt == fc0);
+        // Keep the declared temporaries used so the bench stays warning-free.
+        mv0 = 64'd0; mv2 = 64'd0;
+      end
+
       // ---- vl = 0 masked operation is a no-op and allocates no physical register
       begin
         for (w = 0; w < 128; w++) begin

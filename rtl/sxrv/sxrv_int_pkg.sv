@@ -277,6 +277,10 @@ package sxrv_int_pkg;
     c = sxrv_lane_ctrl(instr);
     if (c.op_class == OC_NONE) return 1'b0;
     if (c.masked && (c.op_class == OC_FP)) return 1'b0;
+    // RVV reserves a masked non-mask-destination instruction whose destination is
+    // v0: v0 carries the mask being read, so writing it would corrupt the predicate
+    // mid-operation.  Mask-destination compares writing v0 remain legal.
+    if (c.masked && !c.mask_dest && (instr[11:7] == 5'd0)) return 1'b0;
     return 1'b1;
   endfunction
 

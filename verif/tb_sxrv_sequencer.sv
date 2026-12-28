@@ -648,6 +648,20 @@ module tb_sxrv_sequencer;
       check("T0 masked vadd.vx decodes as legal and is implemented",
             sxrv_decode(w).valid && sxrv_decode(w).uses_mask &&
             sxrv_lane_supported(w) && sxrv_lane_ctrl(w).masked);
+      // Masked non-mask-destination instructions may not write v0 (the mask source).
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 1'b0, 5'd0, 5'd1, 5'd2);
+      check("T0 masked vadd.vv with vd=v0 is rejected",
+            sxrv_decode(w).valid && sxrv_decode(w).uses_mask && !sxrv_lane_supported(w));
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VMSEQ, 1'b0, 5'd0, 5'd1, 5'd2);
+      check("T0 masked vmseq.vv with vd=v0 is legal",
+            sxrv_decode(w).valid && sxrv_decode(w).uses_mask &&
+            sxrv_lane_supported(w) && sxrv_lane_ctrl(w).mask_dest);
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 1'b0, 5'd1, 5'd1, 5'd2);
+      check("T0 masked vadd.vv with vd=v1 is legal",
+            sxrv_decode(w).valid && sxrv_lane_supported(w));
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 1'b0, 5'd1, 5'd0, 5'd2);
+      check("T0 masked vadd.vv reading vs1=v0 is legal",
+            sxrv_decode(w).valid && sxrv_lane_supported(w));
       // Masked arithmetic merges unselected active elements from the old destination under
       // vma = 0, and merges the tail from it under vta = 0; only vta = 1 with vma = 1 has no
       // merge source at all.
@@ -757,21 +771,24 @@ module tb_sxrv_sequencer;
       // resolver must turn reserved bits into vill instead of silently truncating them.
       check("TC vsetvl carries all rs2 bits to the resolver",
             sxrv_vset_vtypei(32'h80b572d7, 64'h0000_0000_0000_0218) == 64'h0000_0000_0000_0218);
-      check("TC reserved vtype bit 9 sets vill and clears the reserved bits",
-            sxrv_vtype_resolve(64'h0000_0000_0000_0218) ==
-            (sxrv_pkg::VTYPE_VILL | 64'h0000_0000_0000_0018));
-      check("TC reserved vtype bit 62 sets vill",
-            sxrv_vtype_resolve(64'h4000_0000_0000_0018) ==
-            (sxrv_pkg::VTYPE_VILL | 64'h0000_0000_0000_0018));
-      check("TC writing the vill bit through vtypei also sets vill",
-            sxrv_vtype_resolve(64'h8000_0000_0000_0018) ==
-            (sxrv_pkg::VTYPE_VILL | 64'h0000_0000_0000_0018));
+      check("TC reserved vtype bit 9 sets vill and clears every other bit",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0218) == sxrv_pkg::VTYPE_VILL);
+      check("TC reserved vtype bit 62 sets vill and clears every other bit",
+            sxrv_vtype_resolve(64'h4000_0000_0000_0018) == sxrv_pkg::VTYPE_VILL);
+      check("TC writing the vill bit through vtypei also produces vill alone",
+            sxrv_vtype_resolve(64'h8000_0000_0000_0018) == sxrv_pkg::VTYPE_VILL);
+      // The specification requires all XLEN-1 low bits of vtype to be zero when vill is set.
+      check("TC illegal vsew encoding produces vill alone (0x001)",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0001) == sxrv_pkg::VTYPE_VILL);
+      check("TC LMUL != 1 produces vill alone (0x210)",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0210) == sxrv_pkg::VTYPE_VILL);
+      check("TC altfmt at SEW 64 produces vill alone (0x118)",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0118) == sxrv_pkg::VTYPE_VILL);
       check("TC resolver is idempotent on a vill result",
             sxrv_vtype_resolve(sxrv_vtype_resolve(64'h0000_0000_0000_0218)) ==
             sxrv_vtype_resolve(64'h0000_0000_0000_0218));
-      check("TC LMUL other than 1 sets vill",
-            sxrv_vtype_resolve(64'h0000_0000_0000_0019) ==
-            (sxrv_pkg::VTYPE_VILL | 64'h0000_0000_0000_0019));
+      check("TC LMUL other than 1 sets vill alone",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0019) == sxrv_pkg::VTYPE_VILL);
       // vle64.v v1, (a1)
       check("TC vle64.v -> OP_VLD on the HBLSU, vd = v1, rs1 = a1",
             sxrv_decode(32'h0205f087).valid && (sxrv_decode(32'h0205f087).op == OP_VLD) &&
@@ -1416,8 +1433,8 @@ module tb_sxrv_sequencer;
     // force vl = 0 rather than truncate the word to its low nine bits and run at SEW 64.
     issue_rs(enc_vsetvl(5'd5, 5'd6, 5'd7), 8'd215, 64'd64, 64'h0000_0000_0000_0218);
     wait_cycles(10);
-    check("T16 vsetvl reserved bit 9 sets vill and forces vl = 0",
-          (dut.i_vcsr.vtype_spec_o == (sxrv_pkg::VTYPE_VILL | 64'h18)) &&
+    check("T16 vsetvl reserved bit 9 sets vill with zero low bits and vl = 0",
+          (dut.i_vcsr.vtype_spec_o == sxrv_pkg::VTYPE_VILL) &&
           (dut.i_vcsr.vtype_spec_o[62:9] == 54'd0) && (dut.i_vcsr.vl_spec_o == 64'd0));
     saw_fault = 1'b0;
     issue(INSTR_VALU[1], 8'd216);
@@ -1425,13 +1442,13 @@ module tb_sxrv_sequencer;
     check("T16 a vector instruction under reserved-bit vill faults", saw_fault);
     issue_rs(enc_vsetvl(5'd5, 5'd6, 5'd7), 8'd217, 64'd64, 64'h4000_0000_0000_0018);
     wait_cycles(10);
-    check("T16 vsetvl reserved bit 62 sets vill and forces vl = 0",
-          (dut.i_vcsr.vtype_spec_o == (sxrv_pkg::VTYPE_VILL | 64'h18)) &&
+    check("T16 vsetvl reserved bit 62 sets vill alone and forces vl = 0",
+          (dut.i_vcsr.vtype_spec_o == sxrv_pkg::VTYPE_VILL) &&
           (dut.i_vcsr.vl_spec_o == 64'd0));
     issue_rs(enc_vsetvl(5'd5, 5'd6, 5'd7), 8'd218, 64'd64, 64'h8000_0000_0000_0018);
     wait_cycles(10);
-    check("T16 vsetvl with the vill bit set still resolves to vill and vl = 0",
-          (dut.i_vcsr.vtype_spec_o == (sxrv_pkg::VTYPE_VILL | 64'h18)) &&
+    check("T16 vsetvl with the vill bit set still resolves to vill alone and vl = 0",
+          (dut.i_vcsr.vtype_spec_o == sxrv_pkg::VTYPE_VILL) &&
           (dut.i_vcsr.vl_spec_o == 64'd0));
     // Restore a legal configuration before the keep-vl test below.
     issue(enc_vsetvli(5'd5, 5'd0, VTYPEI_E64M1), 8'd219);

@@ -1401,14 +1401,13 @@ package sxrv_pkg;
       // FP8 conversion bit container).  altfmt is legal at SEW 16 (BF16), SEW 8 and
       // SEW 32 (E5M2 vs E4M3 for the FP8 conversion group, an SX-RV extension -
       // the conversion's wide side is at SEW 16/32, so the variant select cannot
-      // live only at SEW 8); it is reserved at SEW 64.  vill forces vl = 0.
-      if (high_bits || (t[2:0] != VLMUL_1) || (t[5:3] > VSEW_64)) begin
-        // Reserved high bits, LMUL != 1 or a reserved vsew encoding (100-111) is vill
-        // regardless.
-        t = t | VTYPE_VILL;
-      end else if (t[8]) begin
-        if (t[5:3] == VSEW_64) t = t | VTYPE_VILL;
-      end
+      // live only at SEW 8); it is reserved at SEW 64.  When vill is set, the
+      // specification requires the remaining XLEN-1 bits to be zero (not just the
+      // reserved input bits cleared), and the resolver therefore returns VTYPE_VILL
+      // alone rather than ORing it onto the truncated fields.
+      if (high_bits || (t[2:0] != VLMUL_1) || (t[5:3] > VSEW_64) ||
+          (t[8] && (t[5:3] == VSEW_64)))
+        return VTYPE_VILL;
       return t;
     end
   endfunction

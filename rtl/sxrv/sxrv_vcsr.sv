@@ -131,8 +131,11 @@ module sxrv_vcsr #(
       // spec instead of the entry" refactor would break.
       assert (vtype_spec[62:9] == 54'd0)
         else $error("sxrv_vcsr: vtype above bit 8 is not zero (%h)", vtype_spec);
-      assert (!sxrv_pkg::sxrv_vtype_vill(vtype_spec) || (vl_spec == '0))
-        else $error("sxrv_vcsr: vill with a non-zero vl (%0d)", vl_spec);
+      // RVV: when vill is set the remaining XLEN-1 bits of vtype are zero, and vl is zero.
+      assert (!vtype_spec[63] ||
+              ((vtype_spec[62:0] == 63'd0) && (vl_spec == 64'd0)))
+        else $error("sxrv_vcsr: vill with non-zero vtype low bits (%h) or vl (%0d)",
+                    vtype_spec, vl_spec);
       assert (vl_spec <= vlmax_spec)
         else $error("sxrv_vcsr: vl %0d above vlmax %0d", vl_spec, vlmax_spec);
       if (commit_valid_i)
