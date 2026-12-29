@@ -109,6 +109,7 @@ module sxrv_hblsu #(
     parameter int unsigned G_BE       = ELEM_BITS / 8,             // bytes in a granule
     parameter int unsigned BEATS      = ELEMS / EPB,               // beats per lane burst
     parameter int unsigned LANE_BYTES = ELEMS * (ELEM_BITS / 8),   // lane window
+    parameter int unsigned REG_BYTES  = LANES * LANE_BYTES,        // one architectural register
     // Granule strobes. The full mask is every byte; the low mask is the lower element of a granule
     // and is what an operation with an odd element count writes in its last granule.
     parameter logic [ELEM_BITS/8-1:0] BE_FULL = '1,
@@ -360,6 +361,14 @@ module sxrv_hblsu #(
   logic [sxrv_pkg::XID_W-1:0] xid_q;
   logic [63:0]      base_q;
   logic [REG_W-1:0] reg_q;
+  // Multi-pass register-group state: the original request base and total vl, the
+  // captured destination/source group mappings, and the current/group pass index.
+  logic [63:0]      base_orig_q;
+  logic [63:0]      vl_total_q;
+  logic [3:0]       lmul_regs_q;
+  logic [2:0]       pass_q, last_pass_q;
+  sxrv_pkg::pr_group_t dst_g_q, old_g_q;
+  logic             op_mem_q;
   logic             accept;
 
   assign req_ready_o = !busy_q;
@@ -381,18 +390,47 @@ module sxrv_hblsu #(
     endcase
     req_shift = sxrv_pkg::sxrv_vtype_epg_shift(req_i.vtype);
   end
-  // The unit is one architectural register wide.  Fractional LMUL fits inside that one
-  // register with a smaller VLMAX and is served; LMUL>1 spans multiple destination/source
-  // registers and is refused precisely at accept until the group datapaths land.
+  // LMUL=1 and fractional LMUL use one architectural register; LMUL=2/4/8 execute as
+  // one internal pass per architectural register.  Masked multi-register operations are
+  // still refused at accept because the mask path has single-register storage.
   logic lmul_ok;
   logic [6:0] lmul8;
-  assign lmul8   = sxrv_pkg::sxrv_vtype_lmul8(req_i.vtype);
-  assign lmul_ok = (lmul8 != 7'd0) && (lmul8 <= 7'd8);
-  assign width_ok = (req_i.instr[14:12] == width_f3) && lmul_ok;
+  logic [3:0] lmul_regs_f;
+  assign lmul8       = sxrv_pkg::sxrv_vtype_lmul8(req_i.vtype);
+  assign lmul_regs_f = sxrv_pkg::sxrv_vtype_lmul_regs(req_i.vtype);
+  assign lmul_ok     = (lmul8 != 7'd0) && (lmul_regs_f >= 4'd1) && (lmul_regs_f <= 4'd8);
+  assign width_ok    = (req_i.instr[14:12] == width_f3) && lmul_ok &&
+                       !(req_i.uses_mask && (lmul_regs_f > 4'd1));
   // vstart >= vl means the instruction updates nothing; treat it as zero length so
   // no burst, translation or fill is issued for the operation.
   logic [63:0] eff_vl;
   assign eff_vl = (64'(req_i.vstart) >= req_i.vl) ? 64'd0 : req_i.vl;
+
+  // One architectural register holds VLEN/SEW elements at the current SEW.  Each pass
+  // addresses the next REG_BYTES chunk of memory and is clamped by the pass-local vl.
+  function automatic logic [63:0] pass_vl_of(input logic [63:0] total,
+                                             input logic [2:0] p,
+                                             input logic [63:0] epr);
+    logic [63:0] base, rem;
+    begin
+      base = 64'(p) * epr;
+      rem  = (total > base) ? (total - base) : 64'd0;
+      return (rem > epr) ? epr : rem;
+    end
+  endfunction
+
+  logic [1:0]  epg_shift_cur_c;
+  logic [63:0] elem_per_reg_c;
+  logic [63:0] pass0_vl_c, next_pass_vl_c, next_pass_base_c;
+  logic [2:0]  pass_next_c;
+  logic        pass_restart_c;
+  logic        pass_xl_go_c, pass_xl_start;
+  assign epg_shift_cur_c = accept ? req_shift : epg_shift_q;
+  assign elem_per_reg_c  = 64'(LANES) * (64'(ELEMS) << int'(epg_shift_cur_c));
+  assign pass0_vl_c      = (eff_vl > elem_per_reg_c) ? elem_per_reg_c : eff_vl;
+  assign pass_next_c     = pass_q + 3'd1;
+  assign next_pass_base_c = base_orig_q + 64'(pass_next_c) * 64'(REG_BYTES);
+  assign next_pass_vl_c  = pass_vl_of(vl_total_q, pass_next_c, elem_per_reg_c);
 
   // A masked load under vma = 0 leaves the masked-off elements holding their previous architectural
   // value. The completion engine already copies granules out of the old mapping for an undisturbed
@@ -477,7 +515,8 @@ module sxrv_hblsu #(
   // perform - moves nothing, so it has nothing to translate and must not fault on a page it will
   // never touch.
   logic xlat_go;
-  assign xlat_go = xlat_en_i && (op_is_ld || op_is_st) && (eff_vl != 64'd0);
+  assign xlat_go = xlat_en_i && width_ok && (op_is_ld || op_is_st) && (eff_vl != 64'd0);
+  assign pass_xl_go_c = xlat_en_i && op_mem_q && (next_pass_vl_c != 64'd0);
 
   // The mapping is not in yet. The two datapaths are gated on this being low, and the mask phase
   // hands over to them only once it is.
@@ -495,7 +534,7 @@ module sxrv_hblsu #(
   assign xl_fail_now = busy_q && xl_done && !xl_mapped;
 
   logic xl_start;
-  assign xl_start = accept && xlat_go;
+  assign xl_start = (accept && xlat_go) || pass_xl_start;
 
   // ---------------------------------------------------------------------------
   // AXI handshakes, used by both datapaths and by the simulation checks
@@ -910,7 +949,7 @@ module sxrv_hblsu #(
   // and a completion engine that keyed off the written bitmap alone would happily write 32 granules
   // of ones into a register the operation does not have.
   logic                              ld_touch;
-  assign ld_touch = (|op_n_q) != '0;
+  assign ld_touch = (vl_total_q != 64'd0);
 
   logic [LANES-1:0]                  cp_vld;        // a granule is still missing on this lane
   logic [LANES-1:0][ELEM_W-1:0]      cp_g;          // ... and this is the lowest one
@@ -1303,8 +1342,6 @@ module sxrv_hblsu #(
   logic [LANES-1:0] st_lane_done;
   logic        ld_finish, st_finish, op_finish, cp_finish;
 
-  assign ld_clr = (accept && op_is_ld) || ld_kill_done;
-  assign st_clr = accept && op_is_st;
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
@@ -1329,6 +1366,10 @@ module sxrv_hblsu #(
   assign ld_finish = ld_active_q && (&ld_lane_done) && cp_finish;
   assign st_finish = st_active_q && (&st_lane_done);
   assign op_finish = ld_finish || st_finish;
+  assign pass_restart_c = op_finish && (pass_q < last_pass_q) && !flush_i && !kill_q;
+  assign pass_xl_start  = pass_restart_c && pass_xl_go_c;
+  assign ld_clr = (accept && op_is_ld) || (pass_restart_c && op_ld_q) || ld_kill_done;
+  assign st_clr = (accept && op_is_st) || (pass_restart_c && !op_ld_q);
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -1339,6 +1380,14 @@ module sxrv_hblsu #(
       xid_q        <= '0;
       base_q       <= '0;
       reg_q        <= '0;
+      base_orig_q  <= '0;
+      vl_total_q   <= '0;
+      lmul_regs_q  <= 4'd1;
+      pass_q       <= 3'd0;
+      last_pass_q  <= 3'd0;
+      dst_g_q      <= '0;
+      old_g_q      <= '0;
+      op_mem_q     <= 1'b0;
       epg_shift_q  <= 2'd0;
       op_n_q       <= '0;
       op_slots     <= '0;
@@ -1406,6 +1455,15 @@ module sxrv_hblsu #(
         idx_q       <= req_i.idx;
         xid_q       <= req_i.xid;
         base_q      <= req_i.rs1;
+        base_orig_q <= req_i.rs1;
+        vl_total_q  <= eff_vl;
+        lmul_regs_q <= lmul_regs_f;
+        pass_q      <= 3'd0;
+        last_pass_q <= ((eff_vl != 64'd0) && (op_is_ld || op_is_st) &&
+                        (lmul_regs_f > 4'd1)) ? 3'(lmul_regs_f - 4'd1) : 3'd0;
+        dst_g_q     <= req_i.pr_dst_g;
+        old_g_q     <= req_i.pr_old_g;
+        op_mem_q    <= op_is_ld || op_is_st;
         // Register numbers are narrowed to the implemented VRF width. A load writes its
         // destination (vd, pr_dst). A store reads its data register from vs3, which in an
         // RVV store word is the *destination* field [11:7] - the vs2 field holds the store
@@ -1439,8 +1497,8 @@ module sxrv_hblsu #(
           automatic int unsigned   cap;
           shift = req_shift;
           cap   = ELEMS << int'(shift);
-          op_n_q[l]   <= lane_granules(eff_vl, 64'(l) * 64'(cap), shift);
-          op_slots[l] <= lane_slots(eff_vl, 64'(l) * 64'(cap), shift);
+          op_n_q[l]   <= lane_granules(pass0_vl_c, 64'(l) * 64'(cap), shift);
+          op_slots[l] <= lane_slots(pass0_vl_c, 64'(l) * 64'(cap), shift);
         end
         // A masked operation reads v0 first, and only then starts its transfer: the mask phase
         // owns the drain port for as long as it runs.
@@ -1567,6 +1625,34 @@ module sxrv_hblsu #(
         done_valid_o <= 1'b1;
         done_o.idx   <= idx_q;
         done_o.xid   <= xid_q;
+      end else if (pass_restart_c) begin
+        // Advance to the next architectural register member.  The datapath state was
+        // cleared by ld_clr/st_clr on this same edge; re-latch the per-pass base, register,
+        // old destination and pass-local element geometry.  Translation restarts for the new
+        // pass range when enabled and non-empty.
+        pass_q      <= pass_next_c;
+        base_q      <= next_pass_base_c;
+        reg_q       <= REG_W'(op_ld_q ? dst_g_q.r[pass_next_c] : old_g_q.r[pass_next_c]);
+        acc_q       <= REG_W'(old_g_q.r[pass_next_c]);
+        for (int unsigned l = 0; l < LANES; l++) begin
+          automatic logic [1:0]    shift;
+          automatic int unsigned   cap;
+          shift = epg_shift_q;
+          cap   = ELEMS << int'(shift);
+          op_n_q[l]   <= lane_granules(next_pass_vl_c, 64'(l) * 64'(cap), shift);
+          op_slots[l] <= lane_slots(next_pass_vl_c, 64'(l) * 64'(cap), shift);
+        end
+        if (pass_xl_go_c) begin
+          xlat_needed_q <= 1'b1;
+          xl_map_q      <= 1'b0;
+          ld_active_q   <= 1'b0;
+          st_active_q   <= 1'b0;
+        end else begin
+          xlat_needed_q <= 1'b0;
+          xl_map_q      <= 1'b0;
+          ld_active_q   <= op_ld_q;
+          st_active_q   <= !op_ld_q;
+        end
       end else if (op_finish) begin
         busy_q       <= 1'b0;
         ld_active_q  <= 1'b0;
@@ -1642,7 +1728,7 @@ module sxrv_hblsu #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       cp_phase_q <= '0;
-    end else if (accept) begin
+    end else if (accept || (pass_restart_c && op_ld_q)) begin
       cp_phase_q <= '0;
     end else if (ld_active_q) begin
       for (int unsigned l = 0; l < LANES; l++) begin
@@ -1740,7 +1826,7 @@ module sxrv_hblsu #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       wr_half <= '0;
-    end else if (accept && op_is_ld) begin
+    end else if ((accept && op_is_ld) || (pass_restart_c && op_ld_q)) begin
       wr_half <= '0;
     end else begin
       // The byte's own position decides the slot: byte b of the window belongs to granule b/G_BE,
@@ -1885,15 +1971,23 @@ module sxrv_hblsu #(
   // the first page must not fault on the second. `has_access_i` carries `vl != 0` separately
   // because a zero-length operation translates nothing at all.
   // ---------------------------------------------------------------------------
-  logic [63:0] xl_last;
+  logic [63:0] xl_base_c, xl_last_c;
+  logic        xl_is_store_c, xl_has_access_c;
   always_comb begin
-    automatic int unsigned shift = int'(req_shift);
+    automatic int unsigned shift = accept ? int'(req_shift) : int'(epg_shift_q);
     automatic int unsigned bpe   = G_BE >> shift;
-    // `vl` elements of G_BE/epg bytes each, less the last byte. Cast to 64 bits first: the product
-    // is wider than 32 bits at the largest geometry, and a 32-bit product would wrap a long
-    // vector's range onto its own base.
-    xl_last = req_i.rs1 + (eff_vl * 64'(bpe)) - 64'(1);
-    if (eff_vl == 64'd0) xl_last = req_i.rs1;
+    automatic logic [63:0] b_v, vl_v;
+    if (pass_xl_start) begin
+      b_v  = next_pass_base_c;
+      vl_v = next_pass_vl_c;
+    end else begin
+      b_v  = req_i.rs1;
+      vl_v = pass0_vl_c;
+    end
+    xl_base_c       = b_v;
+    xl_last_c       = (vl_v != 64'd0) ? (b_v + vl_v * 64'(bpe) - 64'd1) : b_v;
+    xl_is_store_c   = accept ? op_is_st : !op_ld_q;
+    xl_has_access_c = accept ? (pass0_vl_c != 64'd0) : (next_pass_vl_c != 64'd0);
   end
 
   sxrv_xlate #(
@@ -1905,10 +1999,10 @@ module sxrv_hblsu #(
       .rst_ni          (rst_ni),
       .flush_i         (flush_i),
       .start_i         (xl_start),
-      .base_i          (req_i.rs1),
-      .last_i          (xl_last),
-      .has_access_i    (eff_vl != 64'd0),
-      .is_store_i      (op_is_st),
+      .base_i          (xl_base_c),
+      .last_i          (xl_last_c),
+      .has_access_i    (xl_has_access_c),
+      .is_store_i      (xl_is_store_c),
       .asid_i          (xlat_asid_i),
       .busy_o          (xl_busy),
       .done_o          (xl_done),
@@ -1939,13 +2033,10 @@ module sxrv_hblsu #(
   // the register geometry: a short operation is allowed to sit where a full-width one would
   // run off the top of the address space, and it owes no fills past vl.
   function automatic logic [63:0] op_bytes(input logic [63:0] vl, input logic [1:0] shift);
-    // The lane window is a number of bytes and it does not change with the width: 32 granules of
-    // 8 bytes are 256 bytes per lane at every SEW, and an element is G_BE/elements-per-granule
-    // bytes. The shift comes from the request's vtype, not from the previous operation's state.
+    // A multi-register group touches vl contiguous elements across the whole register group, not
+    // only one LANES*LANE_BYTES register window.  The shift comes from the request's vtype.
     automatic int unsigned epl = 1 << int'(shift);
-    automatic int unsigned cap = ELEMS << int'(shift);
-    return (vl > 64'(LANES * cap)) ? 64'(LANES * LANE_BYTES) :
-                                     (vl * 64'(G_BE / epl));
+    return vl * 64'(G_BE / epl);
   endfunction
 
   // The lane arbiter builds a one-hot grant by shifting a single bit, and the beat
@@ -1999,6 +2090,8 @@ module sxrv_hblsu #(
       if (accept) begin
         fill_seen     <= '0;
         fills_this_op <= 0;
+      end else if (pass_restart_c) begin
+        fill_seen     <= '0;
       end
       // A completion and the accept of the next request may land in the same cycle: the
       // unit is idle for that whole cycle, so it is a legal hand-off and not a

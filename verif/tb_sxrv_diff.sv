@@ -1665,6 +1665,105 @@ module tb_sxrv_diff;
           check("targeted: fractional LMUL1/2 vsfu.rcp matches exact reference", bad == 0);
         end
 
+        // ---- multi-pass unit-stride memory: LMUL=2/4/8 loads and stores ----
+        begin : mem_group_pass
+          localparam logic [31:0] DSA  = 32'h8000_4000;
+          localparam logic [31:0] DSO  = 32'h8000_6000;
+          localparam logic [31:0] DOLD = 32'h8000_8000;
+          localparam logic [31:0] DOUT = 32'h8000_A000;
+          logic [31:0] dv, dold, expv;
+          int unsigned dk;
+
+          // (a) LMUL=2 load + store roundtrip, VL=600 (512 + 88 elements).
+          for (dk = 0; dk < 1100; dk++) begin
+            dv = 32'h1300_0000 + 32'(dk * 13) ^ 32'(dk << 8);
+            wr32(DSA + 4*dk, dv);
+            wr32(DSO + 4*dk, 32'hDEAD_0000 + 32'(dk));
+          end
+          vset_config(64'd600, 8'hD1);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(DSA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(DSO), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (dk = 0; dk < 1100; dk++) begin
+            rd32(DSO + 4*dk, got32);
+            expv = (dk < 600) ? (32'h1300_0000 + 32'(dk * 13) ^ 32'(dk << 8))
+                              : (32'hDEAD_0000 + 32'(dk));
+            if (got32 !== expv) bad++;
+          end
+          check("targeted: LMUL2 vle32/vse32 roundtrip and guard match", bad == 0);
+
+          // (b) LMUL=4 roundtrip, VL=1100 (three active passes plus a zero-active fourth).
+          for (dk = 0; dk < 1120; dk++) begin
+            dv = 32'h2400_0000 + 32'(dk * 17) ^ 32'(dk << 5);
+            wr32(DSA + 4*dk, dv);
+            wr32(DSO + 4*dk, 32'hBEEF_0000 + 32'(dk));
+          end
+          vset_config(64'd1100, 8'hD2);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(DSA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(DSO), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (dk = 0; dk < 1120; dk++) begin
+            rd32(DSO + 4*dk, got32);
+            expv = (dk < 1100) ? (32'h2400_0000 + 32'(dk * 17) ^ 32'(dk << 5))
+                               : (32'hBEEF_0000 + 32'(dk));
+            if (got32 !== expv) bad++;
+          end
+          check("targeted: LMUL4 vle32/vse32 four-pass roundtrip and guard match", bad == 0);
+
+          // (c) LMUL=8 load + store with VL=300: seven zero-active passes complete the
+          // destination under ta/ma and the store spends no memory traffic in those passes.
+          for (dk = 0; dk < 312; dk++) begin
+            dv = 32'h3500_0000 + 32'(dk * 19);
+            wr32(DSA + 4*dk, dv);
+            wr32(DSO + 4*dk, 32'hCAFE_0000 + 32'(dk));
+          end
+          vset_config(64'd300, 8'hD3);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(DSA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(DSO), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (dk = 0; dk < 312; dk++) begin
+            rd32(DSO + 4*dk, got32);
+            expv = (dk < 300) ? (32'h3500_0000 + 32'(dk * 19))
+                              : (32'hCAFE_0000 + 32'(dk));
+            if (got32 !== expv) bad++;
+          end
+          check("targeted: LMUL8 vle32/vse32 eight-pass roundtrip and guard match", bad == 0);
+
+          // (d) LMUL=2 load with vta=0: second pass computes 88 elements and preserves the
+          // old destination values for elements 600..1023.
+          for (dk = 0; dk < 1024; dk++) begin
+            wr32(DSA + 4*dk, 32'h4500_0000 + 32'(dk * 23));
+            wr32(DOLD + 4*dk, 32'h6600_0000 + 32'(dk));
+          end
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(DOLD), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(DOLD + 2048), 64'd0,
+                     unused64, lok);
+          vset_config(64'd600, 8'h11); // SEW32, LMUL2, vta=0, vma=0
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(DSA), 64'd0,
+                     unused64, lok);
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(DOUT), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(DOUT + 2048), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (dk = 0; dk < 1024; dk++) begin
+            rd32(DOUT + 4*dk, got32);
+            expv = (dk < 600) ? (32'h4500_0000 + 32'(dk * 23))
+                              : (32'h6600_0000 + 32'(dk));
+            if (got32 !== expv) bad++;
+          end
+          check("targeted: LMUL2 vle32 vta=0 preserves tail across passes", bad == 0);
+        end
+
         // Reserved group alignment at LMUL=2 must fault precisely before touching the
         // destination mapping, and the free list must be unchanged afterwards.
         vset_config(64'd64, 8'hD9);

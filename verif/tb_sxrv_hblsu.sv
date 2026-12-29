@@ -995,7 +995,9 @@ module tb_hblsu_env #(
                            input int unsigned vl = VL_ELEMS,
                            input bit vta = 1'b1, input int unsigned acc_reg = 0,
                            input bit sew32 = 1'b0, input bit masked = 1'b0,
-                           input int unsigned mask_reg = 0, input bit vma = 1'b1);
+                           input int unsigned mask_reg = 0, input bit vma = 1'b1,
+                           input int unsigned lmul = 1, input int unsigned vreg_hi = 0,
+                           input int unsigned acc_hi = 0);
     req       = '0;
     req.op    = is_store ? sxrv_pkg::OP_VST : sxrv_pkg::OP_VLD;
     req.fu    = sxrv_pkg::FU_HBLSU;
@@ -1012,7 +1014,9 @@ module tb_hblsu_env #(
     // vsew = 010 is SEW 32 and vsew = 011 is SEW 64 (bits [5:3]); vta is bit 6.
     req.vtype = (vta ? 64'h0000_0000_0000_0040 : 64'h0000_0000_0000_0000) |
                 (vma ? 64'h0000_0000_0000_0080 : 64'h0000_0000_0000_0000) |
-                (sew32 ? 64'h0000_0000_0000_0010 : 64'h0000_0000_0000_0018);
+                (sew32 ? 64'h0000_0000_0000_0010 : 64'h0000_0000_0000_0018) |
+                ((lmul == 2) ? 64'd1 : (lmul == 4) ? 64'd2 :
+                 (lmul == 8) ? 64'd3 : 64'd0);
     // The unit checks that the width named by the instruction agrees with the SEW in vtype, so a
     // request has to carry a well-formed instruction word rather than zero: funct3 = 111 is the
     // 64-bit form, and rs1/reg carry no meaning to the check but keep the word realistic.
@@ -1027,13 +1031,19 @@ module tb_hblsu_env #(
       // bits [24:20] carry the store sub-opcode (sumop) rather than a register. The renamed
       // mapping of vs3 therefore arrives on pr_acc, which is what the unit reads.
       req.pr_old_g.r[0]  = 8'(vreg);
+      req.pr_old_g.r[1]  = 8'(vreg_hi);
+      req.pr_old_g.n     = 4'(lmul);
       req.pr_src1 = 8'(VREG_DECOY);
       req.pr_src2_g.r[0] = 8'(VREG_DECOY);
     end else begin
       req.pr_dst_g.r[0]  = 8'(vreg);             // vld writes vd
+      req.pr_dst_g.r[1]  = 8'(vreg_hi);
+      req.pr_dst_g.n     = 4'(lmul);
       // The old mapping of vd: what a tail-undisturbed load copies its tail from. The sequencer
       // only keeps it alive when vta = 0, which is why the unit reads it only then.
       req.pr_old_g.r[0]  = 8'(acc_reg);
+      req.pr_old_g.r[1]  = 8'(acc_hi);
+      req.pr_old_g.n     = 4'(lmul);
     end
     req_is_store = is_store;
     req_valid    = 1'b1;
@@ -1160,7 +1170,8 @@ module tb_hblsu_env #(
                           input int unsigned idx, input bit exp_fault, output bit ok,
                           input int unsigned vl = VL_ELEMS,
                           input bit masked = 1'b0, input int unsigned mask_reg = 0,
-                          input bit vma = 1'b1);
+                          input bit vma = 1'b1, input int unsigned lmul = 1,
+                          input int unsigned vreg_hi = 0, input int unsigned acc_hi = 0);
     bit acc, quiet;
     int unsigned c0, rb0, wb0, ra0, wa0, ba0;
     ok  = 1'b0;
@@ -1171,7 +1182,8 @@ module tb_hblsu_env #(
     wa0 = axi_aw_bursts;
     ba0 = axi_b_resps;
     @(negedge clk_i);
-    drive_req(is_store, base, vreg, idx, vl, 1'b1, 0, 1'b0, masked, mask_reg, vma);
+    drive_req(is_store, base, vreg, idx, vl, 1'b1, 0, 1'b0, masked, mask_reg, vma,
+              lmul, vreg_hi, acc_hi);
     wait_accept(acc);
     for (int unsigned n = 0; n < DONE_BUDGET; n++) begin
       if (done_valid) begin
@@ -1965,6 +1977,56 @@ module tb_hblsu_env #(
     check("a kill during the translation drops the operation and completes it", ok);
     check("and the dropped operation moved no byte", (meas_rbursts == 0) && (meas_rbeats == 0));
     check("the unit is ready again after a kill it survived", req_ready == 1'b1);
+
+    // ---- LMUL=2 through a mapping: each pass translates its own 2 KiB range and the
+    // group store/load round-trips 300 elements across the two architectural registers.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_C000, 44'h0000_0000_000E, 2'b00, 4'd0);
+    poison(64'h0000_0000_0000_E000, 200 * 8, 8'hEE);
+    poison(64'h0000_0000_0000_C000, 200 * 8, 8'hEE);
+    fill_vreg(VREG_A, 64'h0000_0000_0000_1100, 64'd3);
+    fill_vreg(VREG_B, 64'h0000_0000_0000_2000, 64'd5);
+    run_op_x(1'b1, 64'h0000_0000_0000_C000, VREG_A, 21, 1'b0, ok, 200,
+             1'b0, 0, 1'b1, 2, VREG_B, 0);
+    check("LMUL2 translated store completes without a fault", ok);
+    check("LMUL2 translated store asks once for each register pass", xlk_n == 2);
+    nbad = 0;
+    for (int unsigned i = 0; i < 200 * 8; i++) begin
+      automatic logic [7:0] b;
+      automatic int unsigned e = i / 8;
+      automatic logic [63:0] w = (e < VL_ELEMS)
+                               ? (64'h1100 + 64'(e) * 64'd3)
+                               : (64'h2000 + 64'(e - VL_ELEMS) * 64'd5);
+      mem_peek_port(64'h0000_0000_0000_E000 + 64'(i), b);
+      if (b !== w[(i % 8) * 8 +: 8]) nbad++;
+    end
+    check("LMUL2 translated store lands the full two-register payload physically", nbad == 0);
+    nbad = 0;
+    for (int unsigned i = 0; i < 200 * 8; i++) begin
+      automatic logic [7:0] b;
+      mem_peek_port(64'h0000_0000_0000_C000 + 64'(i), b);
+      if (b !== 8'hEE) nbad++;
+    end
+    check("LMUL2 translated store leaves the virtual page untouched", nbad == 0);
+
+    run_op_x(1'b0, 64'h0000_0000_0000_C000, VREG_C, 22, 1'b0, ok, 200,
+             1'b0, 0, 1'b1, 2, VREG_D, 0);
+    check("LMUL2 translated load completes without a fault", ok);
+    check("LMUL2 translated load asks once for each register pass", xlk_n == 2);
+    nbad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        automatic int unsigned g = l * ELEMS + e;
+        automatic logic [63:0] gotc = vrf_mem[l][VREG_C][e];
+        automatic logic [63:0] gotd = vrf_mem[l][VREG_D][e];
+        if (gotc !== (64'h1100 + 64'(g) * 64'd3)) nbad++;
+        if (g < (200 - VL_ELEMS)) begin
+          if (gotd !== (64'h2000 + 64'(g) * 64'd5)) nbad++;
+        end else if (gotd !== 64'hFFFF_FFFF_FFFF_FFFF) begin
+          nbad++;
+        end
+      end
+    check("LMUL2 translated load fills both registers and the ta tail", nbad == 0);
 
     // Leave the unit as every earlier test found it.
     xlat_en   = 1'b0;

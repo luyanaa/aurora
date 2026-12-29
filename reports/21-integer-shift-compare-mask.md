@@ -1564,3 +1564,73 @@ differential 103/0; `sim-lmul` 76/0; `sim-fp8cvt` 103/0; `sim-core32` 152/0;
 23/10/3/17; `sim-shim` 83/0; formal ALU 41/41; `make lint` clean; `make
 drivers` 64 modules; `make tc-encodings` 103/103; `make gen-check` and `make
 soc-elab` pass.
+
+## 21.26 Multi-pass LMUL>1 unit-stride memory in HBLSU
+
+### 21.26.1 Pass geometry and datapath lifecycle
+
+HBLSU previously accepted only LMUL=1 and fractional configurations (`lmul8 <= 8`),
+refusing multi-register groups precisely.  It now accepts all legal LMUL=1/2/4/8
+groups for unmasked unit-stride loads and stores and executes one internal pass
+per architectural register member:
+
+* **Address and group mapping**: the original request base and total `eff_vl`
+  are captured at accept alongside `pr_dst_g` (load destination) and `pr_old_g`
+  (load old destination / store source).  Pass `p` uses base
+  `orig_base + p * REG_BYTES`, where `REG_BYTES = LANES * LANE_BYTES = VLEN/8`,
+  destination/source register `group.r[p]`, and for loads the old destination
+  member `pr_old_g.r[p]`.
+* **Per-pass length**: one architectural register holds `EPR = LANES *
+  (ELEMS << epg_shift) = VLEN/SEW` elements.  Pass `p` gets
+  `pass_vl = clamp(eff_vl - p*EPR, 0, EPR)`, which is folded into the same
+  per-lane `op_n_q/op_slots` geometry used by LMUL=1.  The last pass is
+  `lmul_regs - 1` when the global operation is non-empty; a zero-length
+  operation stays a single no-op pass.
+* **Tail and zero-active passes**: load completion uses the global non-empty
+  flag (`ld_touch = vl_total != 0`) rather than `|op_n_q`, so a pass whose
+  local `vl` is zero still fills the whole destination member under the tail
+  policy: `vta=1` writes agnostic ones, `vta=0` copies the old destination
+  member.  Stores with a zero-active pass have zero beats and issue no AXI
+  traffic.  The per-pass `wr_half`, completion phase, `ld`/`st` datapaths and
+  filled-slot detector are cleared on each pass advance; the store commit
+  latch `st_go_q` is deliberately retained across passes because one commit
+  covers the whole instruction.
+* **Per-pass translation**: the translator's range is the pass-local register
+  window (`base_p`, `pass_vl` elements), not the whole LMUL group.  Each pass
+  starts a fresh translation on `xl_start`; pass-local physical-address
+  substitution and page-fault detection therefore remain two-page bounded.
+  The differential and HBLSU unit tests verify LMUL=2 translation across two
+  passes.
+* **Precise boundary**: masked loads/stores with LMUL>1 remain refused at accept
+  with illegal-instruction cause 2 (tval = instruction word), because mask
+  storage is still single-register.
+
+### 21.26.2 Verification
+
+* `verif/tb_sxrv_hblsu.sv` grows from 368 to **389 checks** at each of the
+  three memory latencies (7 new checks per environment), and the same 389/0
+  passes at `ST_FIFO` depths 2 and 8: LMUL=2 translated
+  store completes and performs one lookup per register pass, lands the full
+  two-register payload at the physical page, leaves the virtual page untouched;
+  the reverse LMUL=2 translated load completes, performs one lookup per pass,
+  and fills both registers and the `vta=1` tail.  The bench's existing 368
+  LMUL=1/masked/tail/kill/commit checks remain green.
+* `verif/tb_sxrv_diff.sv` grows from 103 to **107 checks** with four
+  end-to-end HBLSU paths through the core:
+  - LMUL=2 `vle32.v`/`vse32.v` roundtrip at VL=600 with memory guard words;
+  - LMUL=4 four-pass roundtrip at VL=1100 (three active passes plus a
+    zero-active fourth and guard words);
+  - LMUL=8 eight-pass roundtrip at VL=300 (seven zero-active passes and
+    guard words);
+  - LMUL=2 `vle32.v` with `vta=0` over VL=600, checking that the second pass
+    preserves old destination elements 600..1023.
+* Focused regression at this point: `make sim-int-core` lane 166/0, core 918/0,
+  differential 107/0; `sim-lmul` 76/0; `sim-fp8cvt` 103/0; `sim-core32` 152/0;
+  `sim-perm` 30/0; `sim-mask-cache` 21/0; `sim-sfu` reduce/lane/math/micro
+  23/10/3/17; `sim-shim` 83/0; formal ALU 41/41; `make lint` clean; `make
+  drivers` 64 modules; `make tc-encodings` 103/103; `make gen-check` and
+  `make soc-elab` pass.
+
+Remaining memory boundary: masked LMUL>1 load/store (shared mask storage), and
+indexed gather/scatter LMUL>1 in HOLSU (which has per-element vTLB/queues and
+has not been converted to group passes yet).
