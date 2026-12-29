@@ -113,7 +113,12 @@ package sxrv_int_pkg;
     AF_NSRL   = 6'd42, // vnsrl: (2*SEW unsigned) >> uimm
     AF_NSRA   = 6'd43, // vnsra: (2*SEW signed) >>> uimm
     AF_NCLIPU = 6'd44, // vnclipu: roundoff_unsigned + unsigned clip
-    AF_NCLIP  = 6'd45  // vnclip: roundoff_signed + signed clip
+    AF_NCLIP  = 6'd45, // vnclip: roundoff_signed + signed clip
+    // Integer divide/remainder group (I5b).
+    AF_VDIVU  = 6'd46, // vdivu: unsigned quotient
+    AF_VDIV   = 6'd47, // vdiv: signed quotient, truncates toward zero
+    AF_VREMU  = 6'd48, // vremu: unsigned remainder
+    AF_VREM   = 6'd49  // vrem: signed remainder, dividend sign
   } alu_func_e;
 
   typedef enum logic [1:0] {
@@ -335,6 +340,10 @@ package sxrv_int_pkg;
             F6_VAADD:  begin c.func = AF_AADD; c.signed_op = 1'b1; end
             F6_VASUBU: c.func = AF_ASUBU;
             F6_VASUB:  begin c.func = AF_ASUB; c.signed_op = 1'b1; end
+            F6_VDIVU:  c.func = AF_VDIVU;
+            F6_VDIV:   begin c.func = AF_VDIV;  c.signed_op = 1'b1; end
+            F6_VREMU:  c.func = AF_VREMU;
+            F6_VREM:   begin c.func = AF_VREM;  c.signed_op = 1'b1; end
             default: ;
           endcase
         end
@@ -354,6 +363,10 @@ package sxrv_int_pkg;
             F6_VAADD:  begin c.func = AF_AADD; c.signed_op = 1'b1; end
             F6_VASUBU: c.func = AF_ASUBU;
             F6_VASUB:  begin c.func = AF_ASUB; c.signed_op = 1'b1; end
+            F6_VDIVU:  c.func = AF_VDIVU;
+            F6_VDIV:   begin c.func = AF_VDIV;  c.signed_op = 1'b1; end
+            F6_VREMU:  c.func = AF_VREMU;
+            F6_VREM:   begin c.func = AF_VREM;  c.signed_op = 1'b1; end
             default: ;
           endcase
         end

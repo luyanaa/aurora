@@ -618,6 +618,10 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VAADD     = 6'h09;        // OPMVV/OPMVX: signed averaging add
   localparam logic [5:0] F6_VASUBU    = 6'h0A;        // OPMVV/OPMVX: unsigned averaging sub
   localparam logic [5:0] F6_VASUB     = 6'h0B;        // OPMVV/OPMVX: signed averaging sub
+  localparam logic [5:0] F6_VDIVU     = 6'h20;        // OPMVV/OPMVX: unsigned divide
+  localparam logic [5:0] F6_VDIV      = 6'h21;        // OPMVV/OPMVX: signed divide
+  localparam logic [5:0] F6_VREMU     = 6'h22;        // OPMVV/OPMVX: unsigned remainder
+  localparam logic [5:0] F6_VREM      = 6'h23;        // OPMVV/OPMVX: signed remainder
   localparam logic [5:0] F6_VMULHU    = 6'h24;        // OPMVV/OPMVX: unsigned multiply high
   localparam logic [5:0] F6_VMULHSU   = 6'h26;        // OPMVV/OPMVX: signed vs2 * unsigned vs1 high
   localparam logic [5:0] F6_VMULH     = 6'h27;        // OPMVV/OPMVX: signed multiply high

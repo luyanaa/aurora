@@ -230,9 +230,16 @@ def main(argv: list[str] | None = None) -> int:
         ("sxrv_int_fixed", "the fixed-point leaf", ["rtl/sxrv/sxrv_int_fixed.sv"], None),
         ("sxrv_int_narrow", "the narrowing leaf", ["rtl/sxrv/sxrv_int_narrow.sv"], None),
         ("sxrv_int_widen", "the widening leaf", ["rtl/sxrv/sxrv_int_widen.sv"], None),
+        ("sxrv_int_div", "the iterative divider leaf", ["rtl/sxrv/sxrv_int_div.sv"], None),
         ("int_mul_mac_wrap", "MUL + MAC path",
          ["rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_adder.sv",
           "verif/formal/int_mul_mac_wrap.sv"], None),
+        ("int_mul_csa_leaf_wrap", "shared-CSA MUL candidate",
+         ["rtl/sxrv/sxrv_int_mul_csa.sv",
+          "verif/formal/int_mul_csa_leaf_wrap.sv"], None),
+        ("int_mac_csa_wrap", "shared-CSA MUL+MAC candidate",
+         ["rtl/sxrv/sxrv_int_mul_csa.sv",
+          "verif/formal/int_mac_csa_wrap.sv"], None),
     ]
     for top, variant, srcs, params in leaf_specs:
         st = measure(f"leaf_{top}", top, [str((ROOT / s).relative_to(ROOT)) for s in srcs], params)
@@ -268,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     RESULTS.mkdir(parents=True, exist_ok=True)
     csv_path = RESULTS / "int_alu_area.csv"
     with csv_path.open("w", newline="") as fh:
-        w = csv.writer(fh)
+        w = csv.writer(fh, lineterminator="\n")
         w.writerow(["module", "variant", "mode", "sew", "cells_per_granule",
                     "logic_levels", "cells_per_lane", "cells_machine"])
         for r in rows:

@@ -311,6 +311,29 @@ module tb_sxrv_diff;
     end
   endfunction
 
+  // Reference for the integer divide/remainder group at SEW=32.  Division by zero gives
+  // all ones for the quotient and the dividend for the remainder; signed min / -1 gives the
+  // min for the quotient and zero for the remainder; signed division truncates toward zero.
+  function automatic logic [31:0] ref_vdiv32(input logic [31:0] a, input logic [31:0] b,
+                                             input logic sgn, input logic rem);
+    logic signed [63:0] sa, sb, sq, sr;
+    begin
+      if (b == 32'd0) begin
+        ref_vdiv32 = rem ? a : 32'hffff_ffff;
+      end else if (!sgn) begin
+        ref_vdiv32 = rem ? (a % b) : (a / b);
+      end else if ((a == 32'h8000_0000) && (b == 32'hffff_ffff)) begin
+        ref_vdiv32 = rem ? 32'd0 : 32'h8000_0000;
+      end else begin
+        sa = $signed({{32{a[31]}}, a});
+        sb = $signed({{32{b[31]}}, b});
+        sq = sa / sb;
+        sr = sa % sb;
+        ref_vdiv32 = rem ? sr[31:0] : sq[31:0];
+      end
+    end
+  endfunction
+
   function automatic logic [63:0] dbl(input real value);
     return $realtobits(value);
   endfunction
@@ -1017,6 +1040,138 @@ module tb_sxrv_diff;
         if (got32 !== e32v) bad++;
       end
       check("targeted: vxrm=rnu rounding shift differs and matches reference", bad == 0);
+
+      // ---- integer divide / remainder group (I5b): vv/vx, corners and chained use ----
+      check("targeted: vdiv/vrem decode to the integer divide functions",
+            (sxrv_lane_ctrl(enc_vop(sxrv_pkg::F6_VDIVU, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3)).func == AF_VDIVU) &&
+            (sxrv_lane_ctrl(enc_vop(sxrv_pkg::F6_VDIV,  sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3)).func == AF_VDIV) &&
+            (sxrv_lane_ctrl(enc_vop(sxrv_pkg::F6_VREMU, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3)).func == AF_VREMU) &&
+            (sxrv_lane_ctrl(enc_vop(sxrv_pkg::F6_VREM,  sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3)).func == AF_VREM) &&
+            (sxrv_lane_ctrl(enc_vop(sxrv_pkg::F6_VDIV,  sxrv_pkg::F3_OPMVX, 5'd4, 5'd2, 5'd10)).func == AF_VDIV) &&
+            sxrv_lane_ctrl(enc_vop(sxrv_pkg::F6_VREM, sxrv_pkg::F3_OPMVX, 5'd4, 5'd2, 5'd10)).signed_op);
+
+      vset_config(64'd32, 8'hD0);
+      for (i = 0; i < 32; i++) begin
+        case (i)
+          0: begin a32[i] = 32'd100;         b32[i] = 32'd7;         end
+          1: begin a32[i] = 32'h8000_0000;  b32[i] = 32'hffff_ffff; end  // signed overflow
+          2: begin a32[i] = 32'hffff_ffff;  b32[i] = 32'd0;         end  // divide by zero
+          3: begin a32[i] = 32'h8000_0000;  b32[i] = 32'd0;         end
+          4: begin a32[i] = 32'hffff_ff9c;  b32[i] = 32'd7;         end  // -100 / 7
+          5: begin a32[i] = 32'd100;        b32[i] = 32'hffff_fff9; end  // 100 / -7
+          6: begin a32[i] = 32'hffff_ff9c;  b32[i] = 32'hffff_fff9; end  // -100 / -7
+          7: begin a32[i] = 32'h0000_0000;  b32[i] = 32'hffff_ffff; end
+          default: begin
+            a32[i] = 32'h0001_0000 + 32'(i * 7919);
+            b32[i] = (i[0] ? 32'hffff_ff00 : 32'h0000_0011) + 32'(i * 13);
+            if (b32[i] == 32'd0) b32[i] = 32'd3;
+          end
+        endcase
+        wr32(TA + 4*i, a32[i]);
+        wr32(TB + 4*i, b32[i]);
+      end
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(TA), 64'd0, unused64, ok);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0, unused64, ok);
+
+      // vdivu.vv
+      issue_word(enc_vop(sxrv_pkg::F6_VDIVU, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== ref_vdiv32(a32[i], b32[i], 1'b0, 1'b0)) bad++;
+      end
+      check("targeted: vdivu.vv matches unsigned quotient reference (including /0)", bad == 0);
+
+      // vdiv.vv
+      issue_word(enc_vop(sxrv_pkg::F6_VDIV, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== ref_vdiv32(a32[i], b32[i], 1'b1, 1'b0)) bad++;
+      end
+      check("targeted: vdiv.vv matches signed quotient reference (overflow / truncation)", bad == 0);
+
+      // vremu.vv
+      issue_word(enc_vop(sxrv_pkg::F6_VREMU, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== ref_vdiv32(a32[i], b32[i], 1'b0, 1'b1)) bad++;
+      end
+      check("targeted: vremu.vv matches unsigned remainder reference (/0 -> dividend)", bad == 0);
+
+      // vrem.vv
+      issue_word(enc_vop(sxrv_pkg::F6_VREM, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== ref_vdiv32(a32[i], b32[i], 1'b1, 1'b1)) bad++;
+      end
+      check("targeted: vrem.vv matches signed remainder reference (dividend sign)", bad == 0);
+
+      // .vx forms: scalar divisor is truncated to SEW bits.
+      issue_word(enc_vop(sxrv_pkg::F6_VDIV, sxrv_pkg::F3_OPMVX, 5'd4, 5'd2, 5'd10),
+                 64'd7, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== ref_vdiv32(a32[i], 32'd7, 1'b1, 1'b0)) bad++;
+      end
+      check("targeted: vdiv.vx scalar divisor matches signed quotient reference", bad == 0);
+
+      issue_word(enc_vop(sxrv_pkg::F6_VREM, sxrv_pkg::F3_OPMVX, 5'd4, 5'd2, 5'd10),
+                 64'hffff_ffff_ffff_fffd, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== ref_vdiv32(a32[i], 32'hffff_fffd, 1'b1, 1'b1)) bad++;
+      end
+      check("targeted: vrem.vx scalar -3 matches signed remainder reference", bad == 0);
+
+      issue_word(enc_vop(sxrv_pkg::F6_VDIVU, sxrv_pkg::F3_OPMVX, 5'd4, 5'd2, 5'd10),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== ref_vdiv32(a32[i], 32'd0, 1'b0, 1'b0)) bad++;
+      end
+      check("targeted: vdivu.vx scalar zero matches divide-by-zero reference", bad == 0);
+
+      // Chained use: the multi-cycle divider result feeds a following vector add without
+      // an intervening drain.
+      for (i = 0; i < 32; i++) begin
+        a32[i] = 32'd1000 + 32'(i * 37);
+        b32[i] = 32'd3 + 32'(i % 5);
+        wr32(TA + 4*i, a32[i]);
+        wr32(TB + 4*i, b32[i]);
+      end
+      fc0 = fault_count;
+      issue_async(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(TA), 64'd0);
+      issue_async(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0);
+      issue_async(enc_vop(sxrv_pkg::F6_VDIVU, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3),
+                  64'd0, 64'd0);
+      issue_async(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd5, 5'd4, 5'd3),
+                  64'd0, 64'd0);
+      issue_async(enc_vstw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(TOUT), 64'd0);
+      drain_async("targeted divide/remainder chain", fc0, ok);
+      check("targeted: divide result chains into a following vector add without fault", ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== ((a32[i] / b32[i]) + b32[i])) bad++;
+      end
+      check("targeted: chained vdivu -> vadd result matches reference", bad == 0);
     end
 
     $display("---------------------------------------------");

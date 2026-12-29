@@ -1064,6 +1064,31 @@ module tb_sxrv_sequencer;
             (sxrv_lane_ctrl(32'h9e156157).func == AF_MULH) &&
             (sxrv_lane_ctrl(32'h9e156157).src_mode == SM_VX));
       check("TC vmulhsu.vv -> AF_MULHSU", sxrv_lane_ctrl(32'h9a11a157).func == AF_MULHSU);
+      check("TC vdivu.vv -> AF_VDIVU with vector source",
+            sxrv_lane_supported(32'h8211a157) &&
+            (sxrv_lane_ctrl(32'h8211a157).func == AF_VDIVU) &&
+            (sxrv_lane_ctrl(32'h8211a157).src_mode == SM_VV) &&
+            !sxrv_lane_ctrl(32'h8211a157).signed_op);
+      check("TC vdivu.vx -> AF_VDIVU with scalar source",
+            sxrv_lane_ctrl(32'h82156157).func == AF_VDIVU &&
+            (sxrv_lane_ctrl(32'h82156157).src_mode == SM_VX) &&
+            !sxrv_src1_is_vreg(32'h82156157));
+      check("TC vdiv.vv/vx -> AF_VDIV signed",
+            (sxrv_lane_ctrl(32'h8611a157).func == AF_VDIV) &&
+            sxrv_lane_ctrl(32'h8611a157).signed_op &&
+            (sxrv_lane_ctrl(32'h86156157).func == AF_VDIV) &&
+            (sxrv_lane_ctrl(32'h86156157).src_mode == SM_VX));
+      check("TC vremu.vv/vx -> AF_VREMU unsigned",
+            (sxrv_lane_supported(32'h8a11a157)) &&
+            (sxrv_lane_ctrl(32'h8a11a157).func == AF_VREMU) &&
+            (sxrv_lane_ctrl(32'h8a156157).func == AF_VREMU) &&
+            (sxrv_lane_ctrl(32'h8a156157).src_mode == SM_VX) &&
+            !sxrv_lane_ctrl(32'h8a11a157).signed_op);
+      check("TC vrem.vv/vx -> AF_VREM signed",
+            (sxrv_lane_ctrl(32'h8e11a157).func == AF_VREM) &&
+            sxrv_lane_ctrl(32'h8e11a157).signed_op &&
+            (sxrv_lane_ctrl(32'h8e156157).func == AF_VREM) &&
+            (sxrv_lane_ctrl(32'h8e156157).src_mode == SM_VX));
       check("TC vmacc.vx -> AF_MACC, scalar source, reads old vd",
             (sxrv_lane_ctrl(32'hb6156157).func == AF_MACC) &&
             (sxrv_lane_ctrl(32'hb6156157).src_mode == SM_VX) &&

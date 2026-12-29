@@ -1158,7 +1158,7 @@ module sxrv_lane #(
   // by a small fall-through result FIFO so the collector can launch one element per
   // cycle while a blocked write queues behind it.
   logic                         int_in_valid, int_in_ready, int_in_fire;
-  logic                         int_out_valid, int_out_accept, int_out_fire;
+  logic                         int_out_valid, int_out_accept, int_out_fire, int_busy;
   logic [EBITS-1:0]             int_result;
   logic [sxrv_pkg::MAX_EPG-1:0] int_mask, int_sat;
   logic [sxrv_pkg::MAX_EPG-1:0] cmp_mask;
@@ -1383,6 +1383,7 @@ module sxrv_lane #(
       .slot_en_i  (pol_computed),
       .ready_o    (int_in_ready),
       .valid_o    (int_out_valid),
+      .busy_o     (int_busy),
       .accept_i   (int_out_accept),
       .result_o   (int_result),
       .sat_o      (int_sat),
@@ -1806,7 +1807,7 @@ module sxrv_lane #(
     // destination *is* the mask. The other lanes' slices are past the end of the mask, so
     // they have nothing to wait for and finish with their walk.
     if (!start_i && !collect_d && (fp_q_cnt_d == '0) && (iq_cnt_d == '0) &&
-        !int_out_valid && !hold_valid_d)
+        !int_out_valid && !int_busy && !hold_valid_d)
       done_d = busy_o && (!mask_op || !mask_target_i || mask_landed_d);
     if (done_d) busy_d = 1'b0;
   end

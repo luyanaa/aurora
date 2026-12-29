@@ -18,13 +18,23 @@
 //
 // `slot_en_i` is the element policy's computed-slot mask, pipelined with the operands so
 // `sat_o` and `mask_o` are already qualified to the elements the lane computed.
+//
+// `MUL_IMPL` selects the multiplier structure: 0 keeps the segmented `sxrv_int_mul` and
+// the stage-2 MAC adder, while 1 uses the shared-CSA `sxrv_int_mul_csa` candidate and
+// fuses MAC into stage 1 (freeing the stage-2 adder and dropping the `p1_acc_q` register).
+// Integer divide/remainder is multi-cycle and handled by `sxrv_int_div`: the pipe holds
+// `div_busy_q` (and exposes `busy_o`) while that leaf runs, then presents the result
+// through `p1_div_result_q` and the same stage-2 metadata path.
 
 `ifndef SXRV_INT_PIPE_SV
 `define SXRV_INT_PIPE_SV
 
 module sxrv_int_pipe #(
     parameter int unsigned MAX_EPG    = 8,
-    parameter int unsigned ADDER_MODE = 1
+    parameter int unsigned ADDER_MODE = 1,
+    // 0 = segmented multiplier leaf plus stage-2 MAC adder; 1 = shared-CSA leaf
+    // that folds the accumulator into the partial-product tree in stage 1.
+    parameter int unsigned MUL_IMPL   = 0
 ) (
     input  logic                                 clk_i,
     input  logic                                 rst_ni,
@@ -40,6 +50,7 @@ module sxrv_int_pipe #(
     input  logic [MAX_EPG-1:0]                   slot_en_i,
     output logic                                 ready_o,
     output logic                                 valid_o,
+    output logic                                 busy_o,
     input  logic                                 accept_i,
     output logic [63:0]                          result_o,
     output logic [MAX_EPG-1:0]                   sat_o,
@@ -47,6 +58,9 @@ module sxrv_int_pipe #(
 );
 
   logic                         p1_valid_q;
+  logic                         div_busy_q;
+  logic                         in_ready_c, in_fire_c, is_divop_c;
+  logic                         p1_valid_d, div_busy_d;
   logic [63:0]                  p1_a_q, p1_b_q, p1_acc_q;
   logic [2:0]                   p1_elem_bits_q;
   sxrv_int_pkg::alu_func_e      p1_func_q;
@@ -59,6 +73,7 @@ module sxrv_int_pipe #(
   logic [MAX_EPG-1:0]           p1_add_less_s_q, p1_add_less_u_q;
   logic [63:0]                  p1_mul_low_q, p1_mul_high_q;
   logic [63:0]                  p1_shift_result_q;
+  logic [63:0]                  p1_div_result_q;
 
   function automatic logic is_mulacc(input sxrv_int_pkg::alu_func_e f);
     case (f)
@@ -84,19 +99,65 @@ module sxrv_int_pipe #(
     endcase
   endfunction
 
+  function automatic logic is_div_op(input sxrv_int_pkg::alu_func_e f);
+    case (f)
+      sxrv_int_pkg::AF_VDIVU, sxrv_int_pkg::AF_VDIV,
+      sxrv_int_pkg::AF_VREMU, sxrv_int_pkg::AF_VREM: is_div_op = 1'b1;
+      default: is_div_op = 1'b0;
+    endcase
+  endfunction
+
+  // The handshake is declared before the divider instance so its start pulse is local.
+  // Division is multi-cycle: while `div_busy_q` is set the pipe refuses new inputs and
+  // the lane's completion logic waits for `busy_o` to fall.
+  assign in_ready_c = !div_busy_q && (!p1_valid_q || accept_i);
+  assign in_fire_c  = in_ready_c && valid_i;
+  assign is_divop_c = is_div_op(func_i);
+  assign ready_o    = in_ready_c;
+  assign valid_o    = p1_valid_q;
+  assign busy_o     = div_busy_q || p1_valid_q;
+
+  logic        div_done, div_ready_w, div_busy_w;
+  logic [63:0] div_result;
+  sxrv_int_div u_div (
+      .clk_i     (clk_i),
+      .rst_ni    (rst_ni),
+      .flush_i   (flush_i),
+      .start_i   (in_fire_c && is_divop_c),
+      .dividend_i(a_i),
+      .divisor_i (b_i),
+      .elem_bits_i(elem_bits_i),
+      .signed_i  ((func_i == sxrv_int_pkg::AF_VDIV) ||
+                  (func_i == sxrv_int_pkg::AF_VREM)),
+      .rem_i     ((func_i == sxrv_int_pkg::AF_VREMU) ||
+                  (func_i == sxrv_int_pkg::AF_VREM)),
+      .ready_o   (div_ready_w),
+      .busy_o    (div_busy_w),
+      .done_o    (div_done),
+      .result_o  (div_result)
+  );
+
   // ---------------------------------------------------------------------------
   // Stage 1: multiplier, shifter and the shared adder for non-MAC operations
   // ---------------------------------------------------------------------------
-  logic [63:0] mul_a, mul_b;
+  logic [63:0] mul_a, mul_b, mul_acc;
   logic        mul_signed_a, mul_signed_b;
   logic [63:0] mul_low, mul_high;
+  logic        mul_is_mac, mul_is_sub;
+
+  assign mul_is_mac = is_mulacc(func_i);
+  assign mul_is_sub = is_mulsub(func_i);
 
   always_comb begin
+    // MAC operand order follows the reference ALU: MACC/NMSAC multiply vs2*vs1 and add
+    // the old vd; MADD/NMSUB multiply vs1*vd and add vs2 (the accumulator slot).
     mul_a = a_i;
     mul_b = b_i;
+    mul_acc = acc_i;
     if ((func_i == sxrv_int_pkg::AF_MADD) || (func_i == sxrv_int_pkg::AF_NMSUB)) begin
-      mul_a = b_i;
-      mul_b = acc_i;
+      mul_a   = b_i;
+      mul_b   = acc_i;
+      mul_acc = a_i;
     end
     mul_signed_a = 1'b0;
     mul_signed_b = 1'b0;
@@ -114,17 +175,37 @@ module sxrv_int_pipe #(
     endcase
   end
 
-  sxrv_int_mul #(
-      .MAX_EPG (MAX_EPG)
-  ) u_mul (
-      .a_i        (mul_a),
-      .b_i        (mul_b),
-      .elem_bits_i(elem_bits_i),
-      .signed_a_i (mul_signed_a),
-      .signed_b_i (mul_signed_b),
-      .low_o      (mul_low),
-      .high_o     (mul_high)
-  );
+  generate
+    if (MUL_IMPL == 1) begin : g_mul_csa
+      logic [63:0] csa_high;
+      sxrv_int_mul_csa u_mul_csa (
+          .a_i        (mul_a),
+          .b_i        (mul_b),
+          .acc_i      (mul_acc),
+          .elem_bits_i(elem_bits_i),
+          .signed_a_i (mul_signed_a),
+          .signed_b_i (mul_signed_b),
+          .is_mac_i   (mul_is_mac),
+          .is_sub_i   (mul_is_sub),
+          .low_o      (mul_low),
+          .high_o     (csa_high)
+      );
+      // MAC consumes only the fused low result; product-only operations need both halves.
+      assign mul_high = mul_is_mac ? 64'd0 : csa_high;
+    end else begin : g_mul_seg
+      sxrv_int_mul #(
+          .MAX_EPG (MAX_EPG)
+      ) u_mul (
+          .a_i        (mul_a),
+          .b_i        (mul_b),
+          .elem_bits_i(elem_bits_i),
+          .signed_a_i (mul_signed_a),
+          .signed_b_i (mul_signed_b),
+          .low_o      (mul_low),
+          .high_o     (mul_high)
+      );
+    end
+  endgenerate
 
   logic [1:0] shift_op;
   logic [2:0] shift_rmode;
@@ -174,7 +255,7 @@ module sxrv_int_pipe #(
   logic [MAX_EPG-1:0] add_carry, add_borrow, add_overflow, add_equal;
   logic [MAX_EPG-1:0] add_less_s, add_less_u;
 
-  assign adder_stage2 = p1_valid_q && is_mulacc(p1_func_q);
+  assign adder_stage2 = (MUL_IMPL == 0) && p1_valid_q && is_mulacc(p1_func_q);
 
   always_comb begin
     if ((p1_func_q == sxrv_int_pkg::AF_MACC) || (p1_func_q == sxrv_int_pkg::AF_NMSAC))
@@ -275,11 +356,14 @@ module sxrv_int_pipe #(
     endcase
   end
 
-  logic [63:0] mulh_result;
+  logic [63:0] mulh_result, mac_result;
   assign mulh_result = ((p1_func_q == sxrv_int_pkg::AF_MULH) ||
                         (p1_func_q == sxrv_int_pkg::AF_MULHU) ||
                         (p1_func_q == sxrv_int_pkg::AF_MULHSU))
                      ? p1_mul_high_q : p1_mul_low_q;
+  // With the fused shared-CSA candidate the MAC result is already in the stage-1
+  // product register; with the segmented leaf the shared adder forms it in stage 2.
+  assign mac_result = (MUL_IMPL == 1) ? p1_mul_low_q : add_result;
 
   always_comb begin
     case (p1_func_q)
@@ -304,7 +388,7 @@ module sxrv_int_pipe #(
       sxrv_int_pkg::AF_MACC,
       sxrv_int_pkg::AF_NMSAC,
       sxrv_int_pkg::AF_MADD,
-      sxrv_int_pkg::AF_NMSUB: result_o = add_result;
+      sxrv_int_pkg::AF_NMSUB: result_o = mac_result;
       sxrv_int_pkg::AF_VSADDU,
       sxrv_int_pkg::AF_VSADD,
       sxrv_int_pkg::AF_VSSUBU,
@@ -314,6 +398,10 @@ module sxrv_int_pipe #(
       sxrv_int_pkg::AF_ASUBU,
       sxrv_int_pkg::AF_ASUB:  result_o = avg_result;
       sxrv_int_pkg::AF_SMUL:  result_o = smul_result;
+      sxrv_int_pkg::AF_VDIVU,
+      sxrv_int_pkg::AF_VDIV,
+      sxrv_int_pkg::AF_VREMU,
+      sxrv_int_pkg::AF_VREM:  result_o = p1_div_result_q;
       default:                result_o = '0;
     endcase
   end
@@ -339,25 +427,52 @@ module sxrv_int_pipe #(
   assign sat_o = p1_slot_en_q & fixed_sat_flags[MAX_EPG-1:0];
 
   // ---------------------------------------------------------------------------
-  // Handshake
+  // Handshake: division holds the pipe in a multi-cycle state between input accept
+  // and the stage-2 result register becoming valid.
   // ---------------------------------------------------------------------------
-  logic in_ready_c;
-  assign in_ready_c = !p1_valid_q || accept_i;
-  assign ready_o    = in_ready_c;
-  assign valid_o    = p1_valid_q;
+  always_comb begin
+    p1_valid_d = p1_valid_q;
+    div_busy_d = div_busy_q;
+    if (in_fire_c) begin
+      if (is_divop_c) begin
+        p1_valid_d = 1'b0;
+        div_busy_d = 1'b1;
+      end else begin
+        p1_valid_d = 1'b1;
+      end
+    end else if (div_busy_q && div_done) begin
+      p1_valid_d = 1'b1;
+      div_busy_d = 1'b0;
+    end else if (p1_valid_q && accept_i) begin
+      p1_valid_d = 1'b0;
+    end
+  end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       p1_valid_q <= 1'b0;
+      div_busy_q <= 1'b0;
     end else if (flush_i) begin
       p1_valid_q <= 1'b0;
-    end else if (in_ready_c) begin
-      p1_valid_q <= valid_i;
+      div_busy_q <= 1'b0;
+    end else begin
+      p1_valid_q <= p1_valid_d;
+      div_busy_q <= div_busy_d;
+    end
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      p1_div_result_q <= '0;
+    end else if (flush_i) begin
+      p1_div_result_q <= '0;
+    end else if (div_busy_q && div_done) begin
+      p1_div_result_q <= div_result;
     end
   end
 
   always_ff @(posedge clk_i) begin
-    if (in_ready_c && valid_i) begin
+    if (in_fire_c) begin
       p1_a_q             <= a_i;
       p1_b_q             <= b_i;
       p1_acc_q           <= acc_i;
@@ -366,22 +481,25 @@ module sxrv_int_pipe #(
       p1_signed_q        <= signed_i;
       p1_vxrm_q          <= vxrm_i;
       p1_slot_en_q       <= slot_en_i;
-      p1_add_result_q    <= add_result;
-      p1_add_carry_q     <= add_carry;
-      p1_add_borrow_q    <= add_borrow;
-      p1_add_overflow_q  <= add_overflow;
-      p1_add_equal_q     <= add_equal;
-      p1_add_less_s_q    <= add_less_s;
-      p1_add_less_u_q    <= add_less_u;
-      p1_mul_low_q       <= mul_low;
-      p1_mul_high_q      <= mul_high;
-      p1_shift_result_q  <= shift_result;
+      if (!is_divop_c) begin
+        p1_add_result_q    <= add_result;
+        p1_add_carry_q     <= add_carry;
+        p1_add_borrow_q    <= add_borrow;
+        p1_add_overflow_q  <= add_overflow;
+        p1_add_equal_q     <= add_equal;
+        p1_add_less_s_q    <= add_less_s;
+        p1_add_less_u_q    <= add_less_u;
+        p1_mul_low_q       <= mul_low;
+        p1_mul_high_q      <= mul_high;
+        p1_shift_result_q  <= shift_result;
+      end
     end
   end
 
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_ok;
-  assign unused_ok = &{1'b0, shift_guard, shift_sticky, shift_lsb};
+  assign unused_ok = &{1'b0, shift_guard, shift_sticky, shift_lsb,
+                        div_ready_w, div_busy_w};
   /* verilator lint_on UNUSEDSIGNAL */
 
 endmodule

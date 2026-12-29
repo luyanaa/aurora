@@ -292,16 +292,16 @@
     "variant": "the generic leaf, A0 per-element",
     "mode": 0,
     "sew": "all",
-    "cells_per_granule": 78835,
+    "cells_per_granule": 79314,
     "logic_levels": 140,
-    "cells_per_lane": 78835,
-    "cells_machine": 630680,
+    "cells_per_lane": 79314,
+    "cells_machine": 634512,
     "breakdown": {
-      "$_AND_": 33743,
+      "$_AND_": 33942,
       "$_MUX_": 10589,
       "$_NOT_": 1123,
-      "$_OR_": 14333,
-      "$_XOR_": 19035,
+      "$_OR_": 14415,
+      "$_XOR_": 19233,
       "$scopeinfo": 12
     }
   },
@@ -310,16 +310,16 @@
     "variant": "the generic leaf, A1 guard72",
     "mode": 1,
     "sew": "all",
-    "cells_per_granule": 85402,
+    "cells_per_granule": 84381,
     "logic_levels": 166,
-    "cells_per_lane": 85402,
-    "cells_machine": 683216,
+    "cells_per_lane": 84381,
+    "cells_machine": 675048,
     "breakdown": {
-      "$_AND_": 32012,
+      "$_AND_": 31587,
       "$_MUX_": 19006,
       "$_NOT_": 1123,
-      "$_OR_": 14838,
-      "$_XOR_": 18411,
+      "$_OR_": 14660,
+      "$_XOR_": 17993,
       "$scopeinfo": 12
     }
   },
@@ -328,16 +328,16 @@
     "variant": "the generic leaf, A2 wide80",
     "mode": 2,
     "sew": "all",
-    "cells_per_granule": 78835,
+    "cells_per_granule": 78802,
     "logic_levels": 140,
-    "cells_per_lane": 78835,
-    "cells_machine": 630680,
+    "cells_per_lane": 78802,
+    "cells_machine": 630416,
     "breakdown": {
-      "$_AND_": 33743,
+      "$_AND_": 33726,
       "$_MUX_": 10589,
       "$_NOT_": 1123,
-      "$_OR_": 14333,
-      "$_XOR_": 19035,
+      "$_OR_": 14331,
+      "$_XOR_": 19021,
       "$scopeinfo": 12
     }
   },
@@ -346,16 +346,16 @@
     "variant": "ALU excluding MUL, A0 per-element",
     "mode": 0,
     "sew": "all",
-    "cells_per_granule": 31631,
+    "cells_per_granule": 31598,
     "logic_levels": 100,
-    "cells_per_lane": 31631,
-    "cells_machine": 253048,
+    "cells_per_lane": 31598,
+    "cells_machine": 252784,
     "breakdown": {
-      "$_AND_": 11975,
+      "$_AND_": 11958,
       "$_MUX_": 9624,
       "$_NOT_": 805,
-      "$_OR_": 5744,
-      "$_XOR_": 3476,
+      "$_OR_": 5742,
+      "$_XOR_": 3462,
       "$scopeinfo": 7
     }
   },
@@ -382,16 +382,16 @@
     "variant": "ALU excluding MUL, A2 wide80",
     "mode": 2,
     "sew": "all",
-    "cells_per_granule": 31598,
-    "logic_levels": 100,
-    "cells_per_lane": 31598,
-    "cells_machine": 252784,
+    "cells_per_granule": 31619,
+    "logic_levels": 99,
+    "cells_per_lane": 31619,
+    "cells_machine": 252952,
     "breakdown": {
-      "$_AND_": 11958,
+      "$_AND_": 11969,
       "$_MUX_": 9624,
       "$_NOT_": 805,
-      "$_OR_": 5742,
-      "$_XOR_": 3462,
+      "$_OR_": 5744,
+      "$_XOR_": 3470,
       "$scopeinfo": 7
     }
   },
@@ -468,6 +468,25 @@
     }
   },
   {
+    "module": "sxrv_int_div",
+    "variant": "the iterative divider leaf",
+    "mode": "",
+    "sew": "all",
+    "cells_per_granule": 5937,
+    "logic_levels": 1123,
+    "cells_per_lane": 5937,
+    "cells_machine": 47496,
+    "breakdown": {
+      "$_AND_": 1375,
+      "$_DFFE_PN0P_": 469,
+      "$_DFF_PN0_": 2,
+      "$_MUX_": 3070,
+      "$_NOT_": 339,
+      "$_OR_": 279,
+      "$_XOR_": 403
+    }
+  },
+  {
     "module": "int_mul_mac_wrap",
     "variant": "MUL + MAC path",
     "mode": "",
@@ -483,6 +502,42 @@
       "$_OR_": 4466,
       "$_XOR_": 6230,
       "$scopeinfo": 6
+    }
+  },
+  {
+    "module": "int_mul_csa_leaf_wrap",
+    "variant": "shared-CSA MUL candidate",
+    "mode": "",
+    "sew": "all",
+    "cells_per_granule": 57232,
+    "logic_levels": 55,
+    "cells_per_lane": 57232,
+    "cells_machine": 457856,
+    "breakdown": {
+      "$_AND_": 22383,
+      "$_MUX_": 4656,
+      "$_NOT_": 69,
+      "$_OR_": 14859,
+      "$_XOR_": 15249,
+      "$scopeinfo": 16
+    }
+  },
+  {
+    "module": "int_mac_csa_wrap",
+    "variant": "shared-CSA MUL+MAC candidate",
+    "mode": "",
+    "sew": "all",
+    "cells_per_granule": 25124,
+    "logic_levels": 59,
+    "cells_per_lane": 25124,
+    "cells_machine": 200992,
+    "breakdown": {
+      "$_AND_": 9384,
+      "$_MUX_": 3304,
+      "$_NOT_": 69,
+      "$_OR_": 5734,
+      "$_XOR_": 6617,
+      "$scopeinfo": 16
     }
   },
   {

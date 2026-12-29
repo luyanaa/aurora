@@ -113,16 +113,25 @@ BLOCKS = {
                       "rtl/sxrv/sxrv_int_alu.sv"], [],
                      "composed integer ALU leaf; use --param ADDER_MODE=0/1/2 and INCLUDE_MUL=0/1"),
     "sxrv_int_pipe": (["rtl/sxrv/sxrv_int_adder.sv", "rtl/sxrv/sxrv_int_shift.sv",
-                       "rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_fixed.sv",
+                       "rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_mul_csa.sv",
+                       "rtl/sxrv/sxrv_int_fixed.sv", "rtl/sxrv/sxrv_int_div.sv",
                        "rtl/sxrv/sxrv_int_pipe.sv"], [],
-                      "two-stage pipelined integer ALU used by the lane (stage-1/2 registers)"),
+                      "two-stage pipelined integer ALU used by the lane (stage-1/2 registers; "
+                      "MUL_IMPL=0 segmented, 1 shared-CSA)"),
     "sxrv_int_mul": (["rtl/sxrv/sxrv_int_mul.sv"], [], "multiplier leaf only"),
     "sxrv_int_fixed": (["rtl/sxrv/sxrv_int_fixed.sv"], [], "fixed-point leaf only"),
     "sxrv_int_narrow": (["rtl/sxrv/sxrv_int_narrow.sv"], [], "narrowing arithmetic leaf only"),
     "sxrv_int_widen": (["rtl/sxrv/sxrv_int_widen.sv"], [], "widening arithmetic leaf only"),
+    "sxrv_int_div": (["rtl/sxrv/sxrv_int_div.sv"], [], "iterative divide/remainder leaf only"),
     "int_mul_mac_wrap": (["rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_adder.sv",
                           "verif/formal/int_mul_mac_wrap.sv"], [],
                          "MUL + MAC composition: multiplier, adder and 2-way select"),
+    "int_mul_csa_leaf_wrap": (["rtl/sxrv/sxrv_int_mul_csa.sv",
+                               "verif/formal/int_mul_csa_leaf_wrap.sv"], [],
+                              "shared-CSA multiplier candidate (full product)"),
+    "int_mac_csa_wrap": (["rtl/sxrv/sxrv_int_mul_csa.sv",
+                          "verif/formal/int_mac_csa_wrap.sv"], [],
+                         "shared-CSA multiply-add candidate (fused tree, low result)"),
 }
 
 STAT_AREA = re.compile(r"Chip area for module '\\?(\w+)':\s+([0-9.]+)")

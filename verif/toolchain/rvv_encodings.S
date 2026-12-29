@@ -90,3 +90,11 @@ vnsrl.wx   v4, v2, a0
 vnsra.wv   v4, v2, v5
 vnsra.wx   v4, v2, a0
 vnclip.wi  v4, v3, 1
+vdivu.vv   v2, v1, v3
+vdivu.vx   v2, v1, a0
+vdiv.vv    v2, v1, v3
+vdiv.vx    v2, v1, a0
+vremu.vv   v2, v1, v3
+vremu.vx   v2, v1, a0
+vrem.vv    v2, v1, v3
+vrem.vx    v2, v1, a0
