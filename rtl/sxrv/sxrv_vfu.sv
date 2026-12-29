@@ -343,6 +343,20 @@ module sxrv_vfu #(
     end
   end
 
+  // The cross-lane narrow/widen engines work one architectural register pass at a
+  // time, with element indices local to that pass.  Clamp vl/vstart into the current
+  // pass [pass*reg_elems, (pass+1)*reg_elems].
+  logic [2:0]  eng_pass;
+  logic [63:0] eng_base, eng_left_vl, eng_left_vs, eng_vl, eng_vstart;
+  always_comb begin
+    eng_pass    = start_now ? 3'd0 : pass_q;
+    eng_base    = 64'(eng_pass) * 64'(reg_elems);
+    eng_left_vl = (op_vl > eng_base) ? (op_vl - eng_base) : 64'd0;
+    eng_left_vs = (op_vstart > eng_base) ? (op_vstart - eng_base) : 64'd0;
+    eng_vl      = (eng_left_vl > 64'(reg_elems)) ? 64'(reg_elems) : eng_left_vl;
+    eng_vstart  = (eng_left_vs > 64'(reg_elems)) ? 64'(reg_elems) : eng_left_vs;
+  end
+
   // ---------------------------------------------------------------------------
   // The mask destination's combinational half
   // ---------------------------------------------------------------------------
@@ -562,9 +576,15 @@ module sxrv_vfu #(
                         !(disp_req_i.uses_mask && op_is_fp_now) &&
                         !(narrow_now && (disp_req_i.vtype[5:3] > 3'b010)) &&
                         !(widen_now && (disp_req_i.vtype[5:3] > 3'b010)) &&
-                        // The cross-lane narrowing/widening engines are still LMUL=1
-                        // engines; other LMULs fault precisely here.
-                        !((narrow_now || widen_now) && (lmul8_now != 7'd8)) &&
+                        // The cross-lane narrowing/widening engines run one base-LMUL
+                        // pass at a time.  LMUL=1 uses one pass (and supports masks);
+                        // unmasked LMUL=2/4 run multiple passes.  Fractional LMUL has an
+                        // EMUL below one register and LMUL=8 would need EMUL=16, so both
+                        // remain precise faults.
+                        !((narrow_now || widen_now) &&
+                          !((lmul8_now == 7'd8) ||
+                            (!disp_req_i.uses_mask && (lmul_regs_now > 4'd1) &&
+                             (lmul_regs_now <= 4'd4)))) &&
                         // Masked operations and mask destinations use the single-register
                         // mask path.  Fractional LMUL fits; LMUL>1 needs the wider mask
                         // storage and is refused precisely until that lands.
@@ -599,6 +619,8 @@ module sxrv_vfu #(
                         !narrow_op_q && !widen_op_q && !perm_op_q && writes_vreg_q &&
                         (pass_q < last_pass_q) && all_lanes_done_now;
   assign perm_start_next = perm_op_q && perm_restart_q && !perm_eng_busy;
+  assign narrow_start_next = narrow_op_q && narrow_restart_q && !narrow_eng_busy;
+  assign widen_start_next  = widen_op_q && widen_restart_q && !widen_eng_busy;
   assign lane_pass = start_now ? 3'd0 :
                      (pass_restart ? pass_next : pass_q);
 
@@ -634,6 +656,10 @@ module sxrv_vfu #(
       else                 start = {N_LANES{1'b1}};
     end else if (perm_start_next) begin
       start_perm = 1'b1;
+    end else if (narrow_start_next) begin
+      start_narrow = 1'b1;
+    end else if (widen_start_next) begin
+      start_widen = 1'b1;
     end else if (pass_restart) begin
       start = {N_LANES{1'b1}};
     end
@@ -653,6 +679,9 @@ module sxrv_vfu #(
   logic [63:0] op_vtype;
   logic narrow_now, narrow_op_q, start_narrow;
   logic narrow_done, narrow_vxsat, narrow_eng_busy;
+  logic narrow_restart_q, widen_restart_q;
+  logic narrow_start_next, widen_start_next;
+  logic [4:0] eng_vxsat_q;
 
   assign instr_lane = start_now ? disp_req_i.instr : instr_q;
   // The scalar operand of a .vx instruction: the value of x[rs1], captured by the scalar core
@@ -690,7 +719,13 @@ module sxrv_vfu #(
   assign perm_active_lane = perm_op_q;
   // The lane pointers follow the current group member: dispatch starts member 0; a multi-pass
   // operation advances to the next captured member after every lane has completed the
-  // previous one. The narrow/widen engines still consume the low/high pair on pass 0.
+  // previous one.  Narrowing and widening consume the source-pair / destination-pair indexed
+  // by the pass number: for LMUL L, narrow pass p reads source pair 2p/2p+1 and writes dest p;
+  // widen pass p reads narrow source p (or wide source pair 2p/2p+1) and writes dest pair
+  // 2p/2p+1 with old pair 2p/2p+1 for tail merge or widening MAC.
+  logic [3:0] wp_c, np_c;
+  assign wp_c = 4'(pass_q);
+  assign np_c = 4'(pass_q);
   always_comb begin
     if (start_now) begin
       src1_lane   = disp_req_i.pr_src1_g.r[0];
@@ -700,6 +735,27 @@ module sxrv_vfu #(
       acc_lane    = disp_req_i.pr_old_g.r[0];
       dst_hi_lane = disp_req_i.pr_dst_g.r[1];
       acc_hi_lane = disp_req_i.pr_old_g.r[1];
+    end else if (widen_op_q) begin
+      src1_lane   = grp_src1_q.r[wp_c];
+      if (sxrv_pkg::sxrv_widening_wide_vs2(instr_q)) begin
+        src2_lane    = grp_src2_q.r[4'(2*wp_c)];
+        src2_hi_lane = grp_src2_q.r[4'(2*wp_c + 4'd1)];
+      end else begin
+        src2_lane    = grp_src2_q.r[wp_c];
+        src2_hi_lane = grp_src2_q.r[wp_c];
+      end
+      dst_lane    = grp_dst_q.r[4'(2*wp_c)];
+      dst_hi_lane = grp_dst_q.r[4'(2*wp_c + 4'd1)];
+      acc_lane    = grp_old_q.r[4'(2*wp_c)];
+      acc_hi_lane = grp_old_q.r[4'(2*wp_c + 4'd1)];
+    end else if (narrow_op_q) begin
+      src1_lane    = grp_src1_q.r[np_c];
+      src2_lane    = grp_src2_q.r[4'(2*np_c)];
+      src2_hi_lane = grp_src2_q.r[4'(2*np_c + 4'd1)];
+      dst_lane     = grp_dst_q.r[np_c];
+      acc_lane     = grp_old_q.r[np_c];
+      dst_hi_lane  = grp_dst_q.r[np_c];
+      acc_hi_lane  = grp_old_q.r[np_c];
     end else begin
       src1_lane   = grp_src1_q.r[lane_pass];
       src2_lane   = grp_src2_q.r[lane_pass];
@@ -853,8 +909,8 @@ module sxrv_vfu #(
       .flush_i     (flush_i),
       .start_i     (start_narrow),
       .instr_i     (instr_lane),
-      .vl_i        (op_vl),
-      .vstart_i    (op_vstart[15:0]),
+      .vl_i        (eng_vl),
+      .vstart_i    (eng_vstart[15:0]),
       .vtype_i     (op_vtype),
       .vxrm_i      (vxrm_lane),
       .scalar_i    (scalar_lane),
@@ -891,8 +947,8 @@ module sxrv_vfu #(
       .flush_i     (flush_i),
       .start_i     (start_widen),
       .instr_i     (instr_lane),
-      .vl_i        (op_vl),
-      .vstart_i    (op_vstart[15:0]),
+      .vl_i        (eng_vl),
+      .vstart_i    (eng_vstart[15:0]),
       .vtype_i     (op_vtype),
       .scalar_i    (scalar_lane),
       .src1_i      (src1_lane[$clog2(REGS)-1:0]),
@@ -1133,8 +1189,8 @@ module sxrv_vfu #(
                           (perm_op_q ? (writes_vreg_q
                                         ? (perm_done && (pass_q == last_pass_q))
                                         : 1'b1)
-                           : (widen_op_q ? widen_done :
-                              narrow_op_q ? narrow_done
+                           : (widen_op_q ? (widen_done && (pass_q == last_pass_q)) :
+                              narrow_op_q ? (narrow_done && (pass_q == last_pass_q))
                                           : (all_lanes_done_now &&
                                              (pass_q == last_pass_q)))));
   end
@@ -1246,6 +1302,9 @@ module sxrv_vfu #(
       acc_vxsat_q    <= 1'b0;
       narrow_op_q    <= 1'b0;
       widen_op_q     <= 1'b0;
+      narrow_restart_q <= 1'b0;
+      widen_restart_q  <= 1'b0;
+      eng_vxsat_q    <= '0;
       perm_op_q      <= 1'b0;
       perm_restart_q <= 1'b0;
       writes_vreg_q  <= 1'b0;
@@ -1282,6 +1341,9 @@ module sxrv_vfu #(
         lane_done_q   <= '0;
         narrow_op_q   <= 1'b0;
         widen_op_q    <= 1'b0;
+        narrow_restart_q <= 1'b0;
+        widen_restart_q <= 1'b0;
+        eng_vxsat_q   <= '0;
         perm_op_q     <= 1'b0;
         perm_restart_q <= 1'b0;
       end else begin
@@ -1299,15 +1361,20 @@ module sxrv_vfu #(
           grp_dst_q      <= disp_req_i.pr_dst_g;
           grp_old_q      <= disp_req_i.pr_old_g;
           pass_q         <= 3'd0;
-          last_pass_q    <= (disp_req_i.writes_vreg && !narrow_now && !widen_now &&
-                             (disp_req_i.pr_dst_g.n > 4'd1))
-                            ? 3'(disp_req_i.pr_dst_g.n - 4'd1) : 3'd0;
+          last_pass_q    <= !disp_req_i.writes_vreg ? 3'd0 :
+                            (narrow_now || widen_now)
+                            ? ((lmul_regs_now > 4'd1) ? 3'(lmul_regs_now - 4'd1) : 3'd0)
+                            : ((disp_req_i.pr_dst_g.n > 4'd1)
+                               ? 3'(disp_req_i.pr_dst_g.n - 4'd1) : 3'd0);
           acc_flags_q    <= '0;
           acc_vxsat_q    <= 1'b0;
+          eng_vxsat_q    <= '0;
           narrow_op_q    <= narrow_now && op_supported && !rm_fault &&
                             disp_req_i.writes_vreg;
           widen_op_q     <= widen_now && op_supported && !rm_fault &&
                             disp_req_i.writes_vreg;
+          narrow_restart_q <= 1'b0;
+          widen_restart_q  <= 1'b0;
           perm_op_q      <= (cross_now != sxrv_pkg::XOP_NONE) &&
                             op_supported && !rm_fault;
           perm_restart_q <= 1'b0;
@@ -1350,6 +1417,19 @@ module sxrv_vfu #(
           if (perm_op_q && perm_done && (pass_q < last_pass_q)) begin
             pass_q         <= pass_next;
             perm_restart_q <= 1'b1;
+          end
+          if (narrow_start_next) narrow_restart_q <= 1'b0;
+          if (narrow_op_q && narrow_done) begin
+            eng_vxsat_q <= eng_vxsat_q | {4'd0, narrow_vxsat};
+            if (pass_q < last_pass_q) begin
+              pass_q            <= pass_next;
+              narrow_restart_q  <= 1'b1;
+            end
+          end
+          if (widen_start_next) widen_restart_q <= 1'b0;
+          if (widen_op_q && widen_done && (pass_q < last_pass_q)) begin
+            pass_q           <= pass_next;
+            widen_restart_q  <= 1'b1;
           end
         end
 
@@ -1397,7 +1477,8 @@ module sxrv_vfu #(
                                       : (acc_flags_q | flags_all));
           done_o.vxsat  <= fault_now ? 1'b0 :
                            (perm_op_q ? 1'b0 :
-                            (narrow_op_q ? narrow_vxsat : (acc_vxsat_q | vxsat_all)));
+                            (narrow_op_q ? (|eng_vxsat_q || narrow_vxsat)
+                                         : (acc_vxsat_q | vxsat_all)));
           done_o.fault   <= fault_now;
           // 2 = illegal instruction. The VFU's fault is always "this encoding is not an
           // operation the datapath can execute", and a unit that reports a fault without a
@@ -1411,6 +1492,8 @@ module sxrv_vfu #(
           lane_done_q   <= '0;
           narrow_op_q   <= 1'b0;
           widen_op_q    <= 1'b0;
+          narrow_restart_q <= 1'b0;
+          widen_restart_q <= 1'b0;
           perm_op_q     <= 1'b0;
           perm_restart_q <= 1'b0;
           perf_q        <= perf_q + 32'd1;

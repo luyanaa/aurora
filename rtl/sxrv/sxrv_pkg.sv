@@ -1958,7 +1958,7 @@ package sxrv_pkg;
       f3  = instr[14:12];
       n_lmul = sxrv_vtype_lmul_regs(vtype);
       n_src2 = sxrv_vtype_emul_regs(vtype, 2 * sxrv_vtype_sew_impl(vtype));
-      if ((n_lmul == 0) || (n_src2 == 0)) return 1'b0;
+      if ((n_lmul == 0) || (n_src2 == 0) || (n_src2 > 4'd8)) return 1'b0;
       if (!sxrv_reg_group_ok(vd, int'(n_lmul))) return 1'b0;
       if (!sxrv_reg_group_ok(vs2, int'(n_src2))) return 1'b0;
       if (sxrv_group_overlap(vd, int'(n_lmul), vs2, int'(n_src2)) && (vd != vs2)) return 1'b0;

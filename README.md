@@ -218,9 +218,16 @@ narrowing/SFU and all-engine/SFU conflicts) and T58 real-kernel statistics:
 eight-strip masked memory kernel 933 vs 875 cycles (+58, 6.6%), 32 masked adds
 1251 vs 1219 (+32, 2.6%), 40 masked ops with 39 hits (97.5%) and one prefetch
 window; narrow/SFU and engine/SFU contention each 3844 cycles, drain conflict 0.
-Current counts: lane 166 / core 918 / differential 90; `sim-int-narrow` 7 936/0;
+§21.24 adds multi-pass LMUL2/4 widening and narrowing through the existing
+cross-lane narrow/widen engines: per-pass destination/source-pair selection
+from `pr_group_t`, pass-local `vl/vstart` clamping, engine restart on each
+non-final pass, sticky `vxsat` accumulation, and EMUL>8 narrowing legality
+rejection.  Tests cover LMUL2/4 narrowing, `vnclip` saturation, widening add/mac
+and wide-vs2 `.wv`; masked LMUL>1, fractional widen/narrow, LMUL>1 memory/
+mask-dest/SFU, and widening reductions remain precise boundaries. Current
+counts: lane 166 / core 918 / differential 98; `sim-int-narrow` 7 936/0;
 `sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0; `sim-int-pipe`
-8 003/0; `sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0; `sim-lmul` 75/0;
+8 003/0; `sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0; `sim-lmul` 76/0;
 `sim-perm` 30/0; `sim-mask-cache` 21/0; sequencer 337/0; `tc-encodings`
 103/103; `drivers` 64 modules; `sim-fp8cvt` 103/0; `sim-core32` 152/0;
 `sim-shim` 83/0; formal ALU 41/41; `soc-elab` clean.

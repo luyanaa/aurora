@@ -1422,3 +1422,86 @@ differential 90/0; `make sim-perm` 30/0, `sim-lmul` 75/0, `sim-mask-cache`
 21/0, `sim-fp8cvt` 103/0, `sim-core32` 152/0, `sim-shim` 83/0, `make lint`
 clean, `make drivers` 64 modules, `make tc-encodings` 103/103, and `make
 soc-elab` clean.
+
+## 21.24 Multi-pass LMUL>1 widening and narrowing
+
+### 21.24.1 Group legality and pass schedule
+
+The cross-lane integer narrow/widen engines previously ran only at LMUL=1; VFU
+forced `last_pass_q = 0` for those forms.  They now execute LMUL=2 and LMUL=4
+as multi-pass loops over the destination/source groups.  `sxrv_narrow_group_ok`
+also rejects an EMUL>8 source group now (the widening check already did), which
+makes SEW-any LMUL=8 narrowing with its EMUL=16 source register reserved rather
+than truncating the 8-member `pr_group_t`.
+
+For LMUL=L, pass p = 0..L-1 uses one base-LMUL slice:
+
+* **Narrowing** (`vnsrl/vnsra/vnclipu/vnclip`): destination member `p`; the
+  EMUL=2L source pair members `2p` and `2p+1`; old destination member `p` for
+  tail/prestart preservation; and for `.vv` shift amounts vs1 member `p`.
+  Within a pass the existing engine still consumes source granules `2k,2k+1`
+  for destination granule `k` of its two-register source pair.
+* **Widening** (add/sub/mul/macc): destination pair `2p,2p+1`; old accumulator
+  pair `2p,2p+1` for `vwmacc*` or tail preservation; narrow operands at member
+  `p`; and for `.wv/.wx` wide-vs2 forms the EMUL=2L wide source pair
+  `2p,2p+1`.
+
+The VFU clamps `vl` and `vstart` into the current pass window
+`[p * reg_elems, (p+1) * reg_elems)` (with `reg_elems = N_LANES * ELEMS <<
+epg_shift = VLEN/SEW`) before presenting them to the engine.  Every pass still
+runs, including a pass whose local `vl` is zero, because its destination
+members must complete their readiness lifetime and receive the architectural
+tail policy (`vta=0` preserve from the old destination member, `vta=1` agnostic
+ones).  The engine starts only at dispatch/mask-complete or after a
+`narrow/widen_restart_q` pulse following the previous pass's `done`; the VFU
+sets `last_pass_q = LMUL-1`, advances `pass_q` on each non-final engine done,
+and reports overall completion only when the engine done pulse coincides with
+`pass_q == last_pass_q`.  Sticky `vxsat` from `vnclip*` passes is accumulated in
+`eng_vxsat_q` and returned at completion, so saturation in pass 0 survives a
+pass 1 that does not saturate.
+
+### 21.24.2 Implementation points
+
+`rtl/sxrv/sxrv_vfu.sv` now selects engine register pointers per pass from the
+captured `pr_group_t` descriptors rather than always taking members 0/1, and
+adds the narrow/widen restart handshake.  No change was needed in
+`sxrv_narrow.sv` or `sxrv_widen.sv` beyond their existing per-pass policy:
+each pass is the same one-register-pair operation that LMUL=1 already used.
+The tested forms are unmasked LMUL=2/4 widening/narrowing, including
+`vnsrl.wi`, `vnclip.wi` (with sticky `vxsat`), `vwaddu.vv`, `vwmaccu.vv` and
+`vwaddu.wv`; LMUL=1 masked behavior is unchanged.
+
+### 21.24.3 Boundaries and verification
+
+The following remain precise illegal-instruction refusals rather than silent
+truncation: masked widening/narrowing at LMUL>1 (the mask path still has
+single-register storage), fractional-LMUL widening/narrowing (EMUL below one
+register is not passed through the cross-lane pair engines), LMUL=8
+widening/narrowing (EMUL=16 reserved); LMUL>1 memory, mask-destination and SFU
+operations; and widening reductions.  These are the next distinct subsystems
+rather than consequences of the pass loop.
+
+Verification:
+* `make sim-lmul` grows from 75 to **76 checks** with the LMUL=8 narrowing
+  EMUL=16 reserved-group rejection.
+* `make sim-diff` grows from 90 to **98 checks** in the targeted differential
+  block.  The eight new LMUL checks are:
+  - LMUL=2 `vnsrl.wi` over VL=600 (two destination passes, 4-register source)
+  - LMUL=2 `vnclip.wi` over VL=600 against `ref_vnclip_s32_shift1`
+  - LMUL=2 multi-pass `vnclip.wi` sticky `vxsat` read back through the CSR path
+  - LMUL=2 `vwaddu.vv` over VL=600 (4-register destination)
+  - LMUL=2 `vwmaccu.vv` over VL=600 (old accumulator pair on each pass)
+  - LMUL=2 `vwaddu.wv` over VL=600 (wide-vs2 pair on each pass)
+  - LMUL=4 `vnsrl.wi` over VL=1100 (three active passes plus a zero-walk fourth)
+  - LMUL=4 `vwaddu.vv` over VL=1100 (four-pass destination/source group)
+  All sources/destinations are loaded and stored one register at a time with
+  LMUL=1 memory operations because LMUL>1 memory is still a separate boundary.
+* Focused regression at this point: `make sim-int-core` lane 166/0, core 918/0,
+  differential 98/0; `sim-lmul` 76/0; `sim-fp8cvt` 103/0; `sim-core32` 152/0;
+  `sim-perm` 30/0; `sim-mask-cache` 21/0; `sim-sfu` reduce/lane/math/micro
+  23/10/3/17; `sim-int-alu` 6 765/0 + policy 43/0; `sim-int-narrow` 7 936/0;
+  `sim-int-widen` 6 912/0; `sim-int-pipe` 8 003/0; `sim-int-mul` 784/0;
+  `sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0; `sim-int-shift` 258/0;
+  `sim-int-adder` 52/0; `sim-shim` 83/0; formal ALU 41/41; `make lint` clean;
+  `make drivers` 64 modules; `make tc-encodings` 103/103; `make gen-check` and
+  `make soc-elab` pass.

@@ -1328,6 +1328,231 @@ module tb_sxrv_diff;
         end
         check("targeted: LMUL8 vadd group matches reference", bad == 0);
 
+        // ---- LMUL=2 multi-pass narrowing and widening (unmasked) ----
+        begin : multi_pass_cross
+          localparam logic [31:0] WMA = 32'h8000_4000;
+          localparam logic [31:0] WMB = 32'h8000_6000;
+          localparam logic [31:0] WMC = 32'h8000_8000;
+          localparam logic [31:0] WMO = 32'h8000_A000;
+          logic [63:0] sv, wref;
+          logic [31:0] av, bv, exp32;
+          int unsigned k;
+
+          // (a) Narrowing: 4-register EMUL=4 SEW64 source group -> 2-register LMUL=2
+          // SEW32 destination.  VL=600 crosses the first destination register (512
+          // elements), so both destination passes and all source pairs are exercised.
+          for (k = 0; k < 1024; k++) begin
+            sv = 64'hA5A5_0000_0000_0000 ^ (64'(k) * 64'h0000_0001_0000_0003) ^
+                 {32'(k), 32'(~k)};
+            wr64(WMA + 8*k, sv);
+          end
+          vset_config(64'd256, 8'hD8);
+          for (k = 0; k < 4; k++)
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(4 + k), 5'd10),
+                       64'(WMA + 2048*k), 64'd0, unused64, lok);
+          vset_config(64'd600, 8'hD1);
+          issue_word(enc_vop(sxrv_pkg::F6_VNSRL, sxrv_pkg::F3_OPIVI, 5'd8, 5'd4, 5'd5),
+                     64'd0, 64'd0, unused64, lok);
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(WMO), 64'd0,
+                     unused64, lok);
+          vset_config(64'd88, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd9, 5'd10), 64'(WMO + 2048), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (k = 0; k < 600; k++) begin
+            sv = 64'hA5A5_0000_0000_0000 ^ (64'(k) * 64'h0000_0001_0000_0003) ^
+                 {32'(k), 32'(~k)};
+            exp32 = 32'(sv >> 5);
+            rd32(WMO + 4*k, got32);
+            if (got32 !== exp32) bad++;
+          end
+          check("targeted: LMUL2 vnsrl.wi multi-pass matches reference", bad == 0);
+
+          // vnclip.wi across the same two passes also checks sticky vxsat aggregation.
+          csr_write(sxrv_pkg::CSR_VCSR, 64'd0);
+          vset_config(64'd600, 8'hD1);
+          issue_word(enc_vnclip_wi(5'd10, 5'd4, 5'd1), 64'd0, 64'd0, unused64, lok);
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd10, 5'd10), 64'(WMO), 64'd0,
+                     unused64, lok);
+          vset_config(64'd88, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd11, 5'd10), 64'(WMO + 2048), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (k = 0; k < 600; k++) begin
+            sv = 64'hA5A5_0000_0000_0000 ^ (64'(k) * 64'h0000_0001_0000_0003) ^
+                 {32'(k), 32'(~k)};
+            exp32 = ref_vnclip_s32_shift1(sv);
+            rd32(WMO + 4*k, got32);
+            if (got32 !== exp32) bad++;
+          end
+          csr_read(sxrv_pkg::CSR_VXSAT, csr_val);
+          check("targeted: LMUL2 vnclip.wi multi-pass matches reference", bad == 0);
+          check("targeted: LMUL2 multi-pass vnclip preserves sticky vxsat", csr_val[0]);
+          csr_write(sxrv_pkg::CSR_VCSR, 64'd0);
+
+          // (b) Widening: 2-register LMUL=2 SEW32 sources -> 4-register EMUL=4 SEW64
+          // destination; VL=600 crosses the first destination register pair (512).
+          for (k = 0; k < 600; k++) begin
+            av = 32'h1000_0000 + 32'(k * 7);
+            bv = 32'h0001_0000 + 32'(k * 3);
+            wr32(WMA + 4*k, av);
+            wr32(WMB + 4*k, bv);
+            wr64(WMC + 8*k, 64'h0000_0000_00C0_0000 + 64'(k) * 64'd11);
+          end
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(WMA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(WMA + 2048), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd6, 5'd10), 64'(WMB), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd7, 5'd10), 64'(WMB + 2048), 64'd0,
+                     unused64, lok);
+          vset_config(64'd600, 8'hD1);
+          issue_word(enc_vop(sxrv_pkg::F6_VWADDU, sxrv_pkg::F3_OPMVV, 5'd12, 5'd4, 5'd6),
+                     64'd0, 64'd0, unused64, lok);
+          vset_config(64'd256, 8'hD8);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd12, 5'd10), 64'(WMO), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd13, 5'd10), 64'(WMO + 2048), 64'd0,
+                     unused64, lok);
+          vset_config(64'd88, 8'hD8);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd14, 5'd10), 64'(WMO + 4096), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (k = 0; k < 600; k++) begin
+            av = 32'h1000_0000 + 32'(k * 7);
+            bv = 32'h0001_0000 + 32'(k * 3);
+            wref = 64'(av) + 64'(bv);
+            rd64(WMO + 8*k, g64);
+            if (g64 !== wref) bad++;
+          end
+          check("targeted: LMUL2 vwaddu.vv multi-pass matches reference", bad == 0);
+
+          // (c) Widening MAC consumes the EMUL=4 old destination group pass by pass.
+          vset_config(64'd256, 8'hD8);
+          for (k = 0; k < 4; k++)
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(12 + k), 5'd10),
+                       64'(WMC + 2048*k), 64'd0, unused64, lok);
+          vset_config(64'd600, 8'hD1);
+          issue_word(enc_vop(sxrv_pkg::F6_VWMACCU, sxrv_pkg::F3_OPMVV, 5'd12, 5'd4, 5'd6),
+                     64'd0, 64'd0, unused64, lok);
+          vset_config(64'd256, 8'hD8);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd12, 5'd10), 64'(WMO), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd13, 5'd10), 64'(WMO + 2048), 64'd0,
+                     unused64, lok);
+          vset_config(64'd88, 8'hD8);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd14, 5'd10), 64'(WMO + 4096), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (k = 0; k < 600; k++) begin
+            av = 32'h1000_0000 + 32'(k * 7);
+            bv = 32'h0001_0000 + 32'(k * 3);
+            wref = 64'h0000_0000_00C0_0000 + 64'(k) * 64'd11 +
+                   64'(av) * 64'(bv);
+            rd64(WMO + 8*k, g64);
+            if (g64 !== wref) bad++;
+          end
+          check("targeted: LMUL2 vwmaccu.vv multi-pass matches reference", bad == 0);
+
+          // (d) Widening .wv reads a 4-register EMUL=4 wide source across passes.
+          vset_config(64'd256, 8'hD8);
+          for (k = 0; k < 4; k++)
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(16 + k), 5'd10),
+                       64'(WMC + 2048*k), 64'd0, unused64, lok);
+          vset_config(64'd600, 8'hD1);
+          issue_word(enc_vop(sxrv_pkg::F6_VWADDU_W, sxrv_pkg::F3_OPMVV,
+                             5'd20, 5'd16, 5'd4),
+                     64'd0, 64'd0, unused64, lok);
+          vset_config(64'd256, 8'hD8);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd20, 5'd10), 64'(WMO), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd21, 5'd10), 64'(WMO + 2048), 64'd0,
+                     unused64, lok);
+          vset_config(64'd88, 8'hD8);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd22, 5'd10), 64'(WMO + 4096), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (k = 0; k < 600; k++) begin
+            av = 32'h1000_0000 + 32'(k * 7);
+            wref = 64'h0000_0000_00C0_0000 + 64'(k) * 64'd11 + 64'(av);
+            rd64(WMO + 8*k, g64);
+            if (g64 !== wref) bad++;
+          end
+          check("targeted: LMUL2 vwaddu.wv multi-pass matches reference", bad == 0);
+
+          // (e) LMUL=4 narrowing: 8-register EMUL=8 source -> 4-register destination.
+          // VL=1100 crosses two full destination registers and part of a third, and the
+          // fourth pass has zero active elements (tail-agnostic policy).
+          for (k = 0; k < 1280; k++) begin
+            sv = 64'h5A5A_0000_0000_0000 ^ (64'(k) * 64'h0000_0003_0000_0001) ^
+                 {32'(~k), 32'(k)};
+            wr64(WMA + 8*k, sv);
+          end
+          vset_config(64'd256, 8'hD8);
+          for (k = 0; k < 5; k++)
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(8 + k), 5'd10),
+                       64'(WMA + 2048*k), 64'd0, unused64, lok);
+          vset_config(64'd1100, 8'hD2);
+          issue_word(enc_vop(sxrv_pkg::F6_VNSRL, sxrv_pkg::F3_OPIVI, 5'd16, 5'd8, 5'd7),
+                     64'd0, 64'd0, unused64, lok);
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd16, 5'd10), 64'(WMO), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd17, 5'd10), 64'(WMO + 2048), 64'd0,
+                     unused64, lok);
+          vset_config(64'd76, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd18, 5'd10), 64'(WMO + 4096), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (k = 0; k < 1100; k++) begin
+            sv = 64'h5A5A_0000_0000_0000 ^ (64'(k) * 64'h0000_0003_0000_0001) ^
+                 {32'(~k), 32'(k)};
+            exp32 = 32'(sv >> 7);
+            rd32(WMO + 4*k, got32);
+            if (got32 !== exp32) bad++;
+          end
+          check("targeted: LMUL4 vnsrl.wi four-pass matches reference", bad == 0);
+
+          // (f) LMUL=4 widening: 4-register LMUL sources -> 8-register EMUL=8 destination.
+          // VL=1100 spans three source passes plus a zero-active fourth pass.
+          for (k = 0; k < 1536; k++) begin
+            av = 32'h0100_0000 + 32'(k * 11);
+            bv = 32'h0000_1000 + 32'(k * 5);
+            wr32(WMA + 4*k, av);
+            wr32(WMB + 4*k, bv);
+          end
+          vset_config(64'd512, 8'hD0);
+          for (k = 0; k < 3; k++) begin
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'(16 + k), 5'd10),
+                       64'(WMA + 2048*k), 64'd0, unused64, lok);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'(20 + k), 5'd10),
+                       64'(WMB + 2048*k), 64'd0, unused64, lok);
+          end
+          vset_config(64'd1100, 8'hD2);
+          issue_word(enc_vop(sxrv_pkg::F6_VWADDU, sxrv_pkg::F3_OPMVV, 5'd8, 5'd16, 5'd20),
+                     64'd0, 64'd0, unused64, lok);
+          vset_config(64'd256, 8'hD8);
+          for (k = 0; k < 4; k++)
+            issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'(8 + k), 5'd10),
+                       64'(WMO + 2048*k), 64'd0, unused64, lok);
+          vset_config(64'd76, 8'hD8);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd12, 5'd10), 64'(WMO + 8192), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (k = 0; k < 1100; k++) begin
+            av = 32'h0100_0000 + 32'(k * 11);
+            bv = 32'h0000_1000 + 32'(k * 5);
+            wref = 64'(av) + 64'(bv);
+            rd64(WMO + 8*k, g64);
+            if (g64 !== wref) bad++;
+          end
+          check("targeted: LMUL4 vwaddu.vv four-pass matches reference", bad == 0);
+        end
+
         // Reserved group alignment at LMUL=2 must fault precisely before touching the
         // destination mapping, and the free list must be unchanged afterwards.
         vset_config(64'd64, 8'hD9);

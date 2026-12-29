@@ -218,6 +218,13 @@ module tb_sxrv_lmul;
             (sxrv_instr_groups(op, v2).src2_n == 4'd4));
     end
 
+    // LMUL=8 narrowing would need EMUL=16 registers, which is reserved.
+    begin
+      logic [63:0] v8 = vt(3'b010, 3'b011);   // SEW32 LMUL8
+      check("LMUL8 narrowing EMUL=16 source group is reserved",
+            !sxrv_instr_group_ok(enc_vnclip_wi(5'd8, 5'd16, 5'd1), v8));
+    end
+
     // Fractional LMUL=1/2 at SEW32 has one-register groups for both same-width and
     // widening/narrowing operands (EMUL 1/2, 1 and 1 respectively).
     begin
