@@ -32,7 +32,8 @@ PRE = [
 ]
 
 # Implemented function codes in sxrv_int_pkg::alu_func_e.  14..17 are floating-point
-# placeholders in the enumeration that the integer ALU treats as unimplemented.
+# placeholders in the enumeration that the integer ALU treats as unimplemented; 42..45
+# are the narrowing functions executed by the cross-lane sxrv_narrow engine instead.
 IMPLEMENTED = list(range(0, 14)) + list(range(18, 42))
 
 

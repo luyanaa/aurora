@@ -65,6 +65,9 @@ module sxrv_vfu #(
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_alloc_id_i,
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
+    // A narrowing operation is active in the cross-lane engine (shared SFU port);
+    // the backend uses this to serialise it with FU_SFU operations.
+    output logic                    narrow_busy_o,
     // ------------------------------------------------------------ SFU lane sideband
     // The SFU controller drives one distributed operation across the same lanes;
     // its state is separate from the VFU operation slot so the two can overlap in
@@ -177,7 +180,7 @@ module sxrv_vfu #(
   logic [sxrv_pkg::XID_W-1:0]   xid_q;
   logic [31:0]                  instr_q;
   logic [63:0]                  rs1_q;
-  logic [sxrv_pkg::PR_BITS-1:0] src1_q, src2_q, dst_q, acc_q;
+  logic [sxrv_pkg::PR_BITS-1:0] src1_q, src2_q, src2_hi_q, dst_q, acc_q;
   logic                         op_supported_q;
   logic [N_LANES-1:0]           lane_active_q;   // lanes that must complete this operation
   logic [N_LANES-1:0]           lane_done_q;     // sticky per-operation lane completions
@@ -451,6 +454,7 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   assign disp_ready_o = !busy_q;
   assign busy_o       = busy_q;
+  assign narrow_busy_o = narrow_op_q;
 
   // Phase 1 lanes implement OP_VALU only; everything else on this port faults. The mask
   // destination buffer holds ELEMS bytes per lane (SEW 8's 32 bytes a lane) and commits
@@ -460,11 +464,15 @@ module sxrv_vfu #(
   logic op_is_fp_now;
   assign op_is_fp_now = sxrv_int_pkg::sxrv_lane_is_fp(
                           sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr));
+  assign narrow_now = sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr).narrowing;
   // Masked integer arithmetic and masked comparisons execute; masked floating-point is legal RVV
   // but has no masked datapath yet, so it faults precisely rather than running unmasked.
+  // Narrowing consumes a 2*SEW source element; that must not exceed ELEN=64, so SEW 64 is
+  // refused precisely here (the lane decoder does not see vtype).
   assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
                         sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr) &&
-                        !(disp_req_i.uses_mask && op_is_fp_now);
+                        !(disp_req_i.uses_mask && op_is_fp_now) &&
+                        !(narrow_now && (disp_req_i.vtype[5:3] > 3'b010));
   // A rounding mode the macro-cell does not model is a property of the operation, not of the
   // datapath, so it is sampled once on the start cycle and reported as a precise fault.
   assign rm_fault = |lane_fault;
@@ -481,20 +489,24 @@ module sxrv_vfu #(
 
   always_comb begin
     start = '0;
+    start_narrow = 1'b0;
     // A rounding mode the macro cannot honour stops the operation here: starting the lanes
     // would make them write results for an instruction that is about to fault.  A legal
     // zero-length no-op arrives with writes_vreg = 0: it completes without starting a lane,
     // so no fresh physical register is written and no readiness lifetime is opened.
     //
     // An unmasked operation starts on the dispatch cycle.  A masked one waits for its mask
-    // fetch; once mk_done is high the stored request starts every lane together.
+    // fetch; once mk_done is high the stored request starts every lane together.  Narrowing
+    // operations use the cross-lane engine instead of the per-lane walk.
     if (disp_valid_i && disp_ready_o && op_supported && !rm_fault &&
         disp_req_i.writes_vreg && !disp_req_i.uses_mask && !need_mask_start_now) begin
       // Every lane participates even with a zero walk: the start/done pair is what restarts and
       // then completes the readiness-table lifetime of the destination in that lane.
-      start = {N_LANES{1'b1}};
+      if (narrow_now) start_narrow = 1'b1;
+      else            start = {N_LANES{1'b1}};
     end else if (mask_fetch_q && mk_done && op_supported_q && !rm_fault_q && writes_vreg_q) begin
-      start = {N_LANES{1'b1}};
+      if (narrow_op_q) start_narrow = 1'b1;
+      else             start = {N_LANES{1'b1}};
     end
   end
 
@@ -508,7 +520,10 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   logic [31:0]             instr_lane;
   logic [63:0]             scalar_lane;
-  logic [sxrv_pkg::PR_BITS-1:0] src1_lane, src2_lane, dst_lane, acc_lane;
+  logic [sxrv_pkg::PR_BITS-1:0] src1_lane, src2_lane, src2_hi_lane, dst_lane, acc_lane;
+  logic [63:0] op_vtype;
+  logic narrow_now, narrow_op_q, start_narrow;
+  logic narrow_done, narrow_vxsat, narrow_eng_busy;
 
   assign instr_lane = start_now ? disp_req_i.instr : instr_q;
   // The scalar operand of a .vx instruction: the value of x[rs1], captured by the scalar core
@@ -517,8 +532,10 @@ module sxrv_vfu #(
   assign scalar_lane = start_now ? disp_req_i.rs1 : rs1_q;
   assign src1_lane  = start_now ? disp_req_i.pr_src1 : src1_q;
   assign src2_lane  = start_now ? disp_req_i.pr_src2 : src2_q;
+  assign src2_hi_lane = start_now ? disp_req_i.pr_src2_hi : src2_hi_q;
   assign dst_lane   = start_now ? disp_req_i.pr_dst : dst_q;
   assign acc_lane   = start_now ? disp_req_i.pr_acc : acc_q;
+  assign op_vtype   = start_now ? disp_req_i.vtype : vtype_q;
 
   // ---------------------------------------------------------------------------
   // Shared SFU coefficient ROM and lanes
@@ -637,6 +654,85 @@ module sxrv_vfu #(
       .status_o (cvt_fp_status)
   );
 
+  logic [N_LANES-1:0]                    eng_rd_en, eng_rd_accept, eng_rd_valid;
+  logic [N_LANES-1:0][$clog2(REGS)-1:0]  eng_rd_reg;
+  logic [N_LANES-1:0][$clog2(ELEMS)-1:0] eng_rd_elem, eng_wr_elem;
+  logic [N_LANES-1:0][EBITS-1:0]         eng_rd_data, eng_wr_data;
+  logic [N_LANES-1:0]                    eng_wr_en, eng_wr_accept;
+  logic [N_LANES-1:0][EBITS/8-1:0]       eng_wr_be;
+  logic [N_LANES-1:0]                    narrow_rd_en, narrow_rd_accept, narrow_rd_valid;
+  logic [N_LANES-1:0][$clog2(REGS)-1:0]  narrow_rd_reg;
+  logic [N_LANES-1:0][$clog2(ELEMS)-1:0] narrow_rd_elem, narrow_wr_elem;
+  logic [N_LANES-1:0][EBITS-1:0]         narrow_rd_data, narrow_wr_data;
+  logic [N_LANES-1:0]                    narrow_wr_en, narrow_wr_accept;
+  logic [N_LANES-1:0][EBITS/8-1:0]       narrow_wr_be;
+
+  sxrv_narrow #(
+      .N_LANES (N_LANES),
+      .REGS    (REGS),
+      .ELEMS   (ELEMS),
+      .EBITS   (EBITS),
+      .MAX_EPG (MAX_EPG_V)
+  ) u_narrow (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .flush_i     (flush_i),
+      .start_i     (start_narrow),
+      .instr_i     (instr_lane),
+      .vl_i        (op_vl),
+      .vstart_i    (op_vstart[15:0]),
+      .vtype_i     (op_vtype),
+      .vxrm_i      (vxrm_lane),
+      .scalar_i    (scalar_lane),
+      .src1_i      (src1_lane[$clog2(REGS)-1:0]),
+      .src2_i      (src2_lane[$clog2(REGS)-1:0]),
+      .src2_hi_i   (src2_hi_lane[$clog2(REGS)-1:0]),
+      .acc_i       (acc_lane[$clog2(REGS)-1:0]),
+      .mask_el_i   (vfu_mask_el),
+      .rd_en_o     (narrow_rd_en),
+      .rd_reg_o    (narrow_rd_reg),
+      .rd_elem_o   (narrow_rd_elem),
+      .rd_accept_i (narrow_rd_accept),
+      .rd_valid_i  (narrow_rd_valid),
+      .rd_data_i   (narrow_rd_data),
+      .wr_en_o     (narrow_wr_en),
+      .wr_elem_o   (narrow_wr_elem),
+      .wr_data_o   (narrow_wr_data),
+      .wr_be_o     (narrow_wr_be),
+      .wr_accept_i (narrow_wr_accept),
+      .busy_o      (narrow_eng_busy),
+      .done_o      (narrow_done),
+      .vxsat_o     (narrow_vxsat)
+  );
+
+  always_comb begin
+    if (narrow_op_q) begin
+      eng_rd_en   = narrow_rd_en;
+      eng_rd_reg  = narrow_rd_reg;
+      eng_rd_elem = narrow_rd_elem;
+      eng_wr_en   = narrow_wr_en;
+      eng_wr_elem = narrow_wr_elem;
+      eng_wr_data = narrow_wr_data;
+      eng_wr_be   = narrow_wr_be;
+      narrow_rd_accept = cvt_rd_accept;
+      narrow_rd_valid  = cvt_rd_valid;
+      narrow_rd_data   = cvt_rd_data;
+      narrow_wr_accept = cvt_wr_accept;
+    end else begin
+      eng_rd_en   = cvt_rd_en;
+      eng_rd_reg  = cvt_rd_reg;
+      eng_rd_elem = cvt_rd_elem;
+      eng_wr_en   = cvt_wr_en;
+      eng_wr_elem = cvt_wr_elem;
+      eng_wr_data = cvt_wr_data;
+      eng_wr_be   = cvt_wr_be;
+      narrow_rd_accept = '0;
+      narrow_rd_valid  = '0;
+      narrow_rd_data   = '0;
+      narrow_wr_accept = '0;
+    end
+  end
+
   for (genvar l = 0; l < N_LANES; l++) begin : gen_lane
     sxrv_lane #(
         .LANE_ID (l),
@@ -678,18 +774,22 @@ module sxrv_vfu #(
         .sfu_coeff_seg_o(lane_sfu_coeff_seg[l]),
         .sfu_coeff_data_i(lane_sfu_coeff_data[l]),
         .cvt_active_i   (cvt_active),
-        .cvt_rd_en_i    (cvt_rd_en[l]),
-        .cvt_rd_reg_i   (cvt_rd_reg[l]),
-        .cvt_rd_elem_i  (cvt_rd_elem[l]),
+        .cvt_rd_en_i    (eng_rd_en[l]),
+        .cvt_rd_reg_i   (eng_rd_reg[l]),
+        .cvt_rd_elem_i  (eng_rd_elem[l]),
         .cvt_rd_accept_o(cvt_rd_accept[l]),
         .cvt_rd_valid_o (cvt_rd_valid[l]),
         .cvt_rd_data_o  (cvt_rd_data[l]),
-        .cvt_wr_en_i    (cvt_wr_en[l]),
-        .cvt_wr_elem_i  (cvt_wr_elem[l]),
-        .cvt_wr_data_i  (cvt_wr_data[l]),
-        .cvt_wr_be_i    (cvt_wr_be[l]),
+        .cvt_wr_en_i    (eng_wr_en[l]),
+        .cvt_wr_elem_i  (eng_wr_elem[l]),
+        .cvt_wr_data_i  (eng_wr_data[l]),
+        .cvt_wr_be_i    (eng_wr_be[l]),
         .cvt_wr_accept_o(cvt_wr_accept[l]),
-        .cvt_lane_done_i(cvt_lane_done[l]),
+        .cvt_lane_done_i(narrow_op_q ? narrow_done : cvt_lane_done[l]),
+        .narrow_start_i (start_narrow),
+        .narrow_active_i(narrow_op_q),
+        .narrow_pr_dst_i(dst_lane),
+        .narrow_done_i  (narrow_done),
         .fault_o       (lane_fault[l]),
         .flags_o       (lane_flags[l]),
         .vxsat_o       (lane_vxsat[l]),
@@ -735,7 +835,9 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   always_comb begin
     fault_now = busy_q && (!op_supported_q || rm_fault_q);
-    done_now  = busy_q && (fault_now || (&(lane_done_q | ~lane_active_q)));
+    done_now  = busy_q && (fault_now ||
+                          (narrow_op_q ? narrow_done
+                                       : (&(lane_done_q | ~lane_active_q))));
   end
 
   // The flags of the operation are the OR over the lanes that ran it. A lane that was not
@@ -834,6 +936,8 @@ module sxrv_vfu #(
       rs1_q          <= '0;
       src1_q         <= '0;
       src2_q         <= '0;
+      src2_hi_q      <= '0;
+      narrow_op_q    <= 1'b0;
       writes_vreg_q  <= 1'b0;
       dst_q          <= '0;
       op_supported_q <= 1'b0;
@@ -864,6 +968,7 @@ module sxrv_vfu #(
         busy_q        <= 1'b0;
         lane_active_q <= '0;
         lane_done_q   <= '0;
+        narrow_op_q   <= 1'b0;
       end else begin
         if (disp_valid_i && disp_ready_o) begin
           busy_q         <= 1'b1;
@@ -873,6 +978,9 @@ module sxrv_vfu #(
           rs1_q          <= disp_req_i.rs1;
           src1_q         <= disp_req_i.pr_src1;
           src2_q         <= disp_req_i.pr_src2;
+          src2_hi_q      <= disp_req_i.pr_src2_hi;
+          narrow_op_q    <= narrow_now && op_supported && !rm_fault &&
+                            disp_req_i.writes_vreg;
           dst_q          <= disp_req_i.pr_dst;
           acc_q          <= disp_req_i.pr_acc;
           writes_vreg_q  <= disp_req_i.writes_vreg;
@@ -894,7 +1002,8 @@ module sxrv_vfu #(
           vxrm_q         <= vxrm_i;
           mask_reg_q     <= REG_W_L'(disp_req_i.pr_mask);
           for (int unsigned l = 0; l < N_LANES; l++)
-            lane_active_q[l] <= op_supported && !rm_fault && disp_req_i.writes_vreg;
+            lane_active_q[l] <= op_supported && !rm_fault && disp_req_i.writes_vreg &&
+                                !narrow_now;
         end else begin
           for (int unsigned l = 0; l < N_LANES; l++)
             if (lane_done[l]) lane_done_q[l] <= 1'b1;
@@ -940,7 +1049,8 @@ module sxrv_vfu #(
           // sticky OR of every lane that ran: a faulted operation reports none, it did not
           // complete an arithmetic result.
           done_o.flags  <= fault_now ? 5'd0 : flags_all;
-          done_o.vxsat  <= fault_now ? 1'b0 : vxsat_all;
+          done_o.vxsat  <= fault_now ? 1'b0 :
+                           (narrow_op_q ? narrow_vxsat : vxsat_all);
           done_o.fault   <= fault_now;
           // 2 = illegal instruction. The VFU's fault is always "this encoding is not an
           // operation the datapath can execute", and a unit that reports a fault without a
@@ -952,6 +1062,7 @@ module sxrv_vfu #(
           busy_q        <= 1'b0;
           lane_active_q <= '0;
           lane_done_q   <= '0;
+          narrow_op_q   <= 1'b0;
           perf_q        <= perf_q + 32'd1;
         end
       end

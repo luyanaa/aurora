@@ -282,6 +282,10 @@ module sxrv_backend #(
   logic                              sel_vfu_drain;
   logic                              vfu_mask_offer;
   logic                              vfu_mk_drain_gnt;
+  logic                              vfu_narrow_busy;
+  logic                              vfu_narrow_offer;
+  logic                              sfu_blocks_narrow, narrow_blocks_sfu;
+  logic                              p0_sfu_offer, p0_vfu_narrow_offer;
 
   // ---------------------------------------------------------------------------
   // Port router: the two dispatch ports are not bound to units
@@ -318,10 +322,16 @@ module sxrv_backend #(
     // start together and then contend for the port (the VFU's own gate holds it out while a
     // memory unit is busy).
     vfu_mask_offer = 1'b0;
-    for (int unsigned p = 0; p < DISP_PORTS; p++)
+    vfu_narrow_offer = 1'b0;
+    for (int unsigned p = 0; p < DISP_PORTS; p++) begin
       if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
           disp_req_i[p].uses_mask)
         vfu_mask_offer = 1'b1;
+      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
+          (disp_req_i[p].op == sxrv_pkg::OP_VALU) &&
+          sxrv_pkg::sxrv_is_narrowing(disp_req_i[p].instr))
+        vfu_narrow_offer = 1'b1;
+    end
     sfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU)) ||
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_SFU)));
     sfu_tbl_offer = 1'b0;
@@ -331,6 +341,13 @@ module sxrv_backend #(
           (disp_req_i[p].instr[31:26] == 6'd13))
         sfu_tbl_offer = 1'b1;
   end
+
+  assign p0_sfu_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU);
+  assign p0_vfu_narrow_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU) &&
+                               (disp_req_i[0].op == sxrv_pkg::OP_VALU) &&
+                               sxrv_pkg::sxrv_is_narrowing(disp_req_i[0].instr);
+  assign sfu_blocks_narrow = sfu_offer && !p0_vfu_narrow_offer;
+  assign narrow_blocks_sfu = vfu_narrow_offer && !p0_sfu_offer;
 
   always_comb begin
     for (int unsigned f = 0; f < NUM_FU; f++) begin
@@ -358,8 +375,10 @@ module sxrv_backend #(
                (unit_req[f].op == sxrv_pkg::OP_VSFU) &&
                (unit_req[f].instr[31:26] == 6'd13))
         // External table descriptor fetch owns the shared AXI read master while
-        // it is in flight and must not overlap a memory-unit transfer.
-        unit_gate[f] = !hblsu_busy && !holsu_busy && !mxu_bridge_busy;
+        // it is in flight and must not overlap a memory-unit transfer.  It also
+        // uses the SFU lane port, so a narrowing VFU engine excludes it.
+        unit_gate[f] = !hblsu_busy && !holsu_busy && !mxu_bridge_busy &&
+                       !vfu_narrow_busy && !narrow_blocks_sfu;
       else if (f == int'(sxrv_pkg::FU_VFU)) begin
         // Path A shares the lane FP macro: one of VFU/SFU at a time.  If
         // both are offered while idle, the older port-0 entry wins.  A
@@ -372,11 +391,16 @@ module sxrv_backend #(
         if (unit_req[f].uses_mask)
           unit_gate[f] = unit_gate[f] && !hblsu_busy && !holsu_busy &&
                          !mxu_bridge_busy && !vfu_mk_busy;
+        if ((unit_req[f].op == sxrv_pkg::OP_VALU) &&
+            sxrv_pkg::sxrv_is_narrowing(unit_req[f].instr))
+          unit_gate[f] = unit_gate[f] && !sfu_busy && !sfu_blocks_narrow;
       end
-      else if ((SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO) &&
-               (f == int'(sxrv_pkg::FU_SFU)))
-        unit_gate[f] = !vfu_busy &&
-                       !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
+      else if (f == int'(sxrv_pkg::FU_SFU)) begin
+        unit_gate[f] = !vfu_narrow_busy && !narrow_blocks_sfu;
+        if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
+          unit_gate[f] = unit_gate[f] && !vfu_busy &&
+                         !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
+      end
       else
         unit_gate[f] = 1'b1;
       unit_valid[f] = ((disp_valid_i[0] && from_p0) || (disp_valid_i[1] && from_p1)) &&
@@ -511,6 +535,7 @@ module sxrv_backend #(
       .mk_drain_elem_o(vfu_mk_drain_elem),
       .mk_busy_o     (vfu_mk_busy),
       .busy_o       (vfu_busy),
+      .narrow_busy_o(vfu_narrow_busy),
       .perf_done_o  (vfu_done),
       .perf_elems_o (vfu_elems),
       .perf_compute_o(vfu_compute),

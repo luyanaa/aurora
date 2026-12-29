@@ -108,7 +108,12 @@ package sxrv_int_pkg;
     AF_MACC   = 6'd38, // +vs1*vs2 + vd
     AF_NMSAC  = 6'd39, // -vs1*vs2 + vd
     AF_MADD   = 6'd40, // +vs1*vd + vs2
-    AF_NMSUB  = 6'd41  // -vs1*vd + vs2
+    AF_NMSUB  = 6'd41, // -vs1*vd + vs2
+    // Narrowing groups (executed by the cross-lane narrow engine).
+    AF_NSRL   = 6'd42, // vnsrl: (2*SEW unsigned) >> uimm
+    AF_NSRA   = 6'd43, // vnsra: (2*SEW signed) >>> uimm
+    AF_NCLIPU = 6'd44, // vnclipu: roundoff_unsigned + unsigned clip
+    AF_NCLIP  = 6'd45  // vnclip: roundoff_signed + signed clip
   } alu_func_e;
 
   typedef enum logic [1:0] {
@@ -168,6 +173,29 @@ package sxrv_int_pkg;
   // per-granule predicates from v0 and applies the mask-undisturbed/agnostic policy together
   // with the tail policy.  `masked` tells the lane (and the VFU's mask prefetch) that the
   // instruction carries a mask; the predicate bits themselves arrive on the lane's mask port.
+  // The narrowing group's funct6 mapping, shared by the three source forms.
+  function automatic lane_ctrl_t sxrv_narrow_ctrl(input logic [5:0] f6,
+                                                  input logic [31:0] instr,
+                                                  input src_mode_e src_mode);
+    lane_ctrl_t c;
+    begin
+      c = '0;
+      c.op_class = OC_INT;
+      c.src_mode = src_mode;
+      c.narrowing = 1'b1;
+      case (f6)
+        F6_VNSRL:   c.func = AF_NSRL;
+        F6_VNSRA:   begin c.func = AF_NSRA; c.signed_op = 1'b1; end
+        F6_VNCLIPU: begin c.func = AF_NCLIPU; c.rounding = 1'b1; c.saturating = 1'b1; end
+        F6_VNCLIP:  begin c.func = AF_NCLIP; c.rounding = 1'b1; c.saturating = 1'b1;
+                          c.signed_op = 1'b1; end
+        default: begin c.op_class = OC_NONE; c.func = AF_NONE; c.narrowing = 1'b0; end
+      endcase
+      c.masked = !instr[25];
+      sxrv_narrow_ctrl = c;
+    end
+  endfunction
+
   function automatic lane_ctrl_t sxrv_lane_ctrl(input logic [31:0] instr);
     lane_ctrl_t c;
     logic [2:0] f3;
@@ -206,6 +234,8 @@ package sxrv_int_pkg;
             F6_VSSRA:  begin c.func = AF_SSRA; c.rounding = 1'b1; c.signed_op = 1'b1; end
             F6_VSMUL:  begin c.func = AF_SMUL; c.signed_op = 1'b1;
                              c.rounding = 1'b1; c.saturating = 1'b1; end
+            F6_VNSRL, F6_VNSRA, F6_VNCLIPU, F6_VNCLIP:
+                       c = sxrv_narrow_ctrl(f6, instr, SM_VV);
             // The compare group. The destination is a mask, not a vector of elements, and
             // the datapath has to be told so: the mask's layout is the packed one, and the
             // result leaves the ALU on the mask port rather than the result port.
@@ -238,6 +268,8 @@ package sxrv_int_pkg;
             F6_VSSRA:  begin c.func = AF_SSRA; c.rounding = 1'b1; c.signed_op = 1'b1; end
             F6_VSMUL:  begin c.func = AF_SMUL; c.signed_op = 1'b1;
                              c.rounding = 1'b1; c.saturating = 1'b1; end
+            F6_VNSRL, F6_VNSRA, F6_VNCLIPU, F6_VNCLIP:
+                       c = sxrv_narrow_ctrl(f6, instr, SM_VX);
             // The compare group has a .vx form for every one of its six members: the
             // comparison is against the low SEW bits of x[rs1], which the lane broadcasts
             // into every element. The destination is still a mask.
@@ -265,6 +297,8 @@ package sxrv_int_pkg;
             F6_VSADD:  begin c.func = AF_VSADD;  c.signed_op = 1'b1; c.saturating = 1'b1; end
             F6_VSSRL:  begin c.func = AF_SSRL; c.rounding = 1'b1; end
             F6_VSSRA:  begin c.func = AF_SSRA; c.rounding = 1'b1; c.signed_op = 1'b1; end
+            F6_VNSRL, F6_VNSRA, F6_VNCLIPU, F6_VNCLIP:
+                       c = sxrv_narrow_ctrl(f6, instr, SM_VI);
             // The compare group has a .vi form for four of its six members: vmseq, vmsne,
             // vmsleu and vmsle. The immediate is the signed five-bit one the specification
             // gives every vector immediate, and vmsleu.vi reads it as an unsigned value -
@@ -351,6 +385,7 @@ package sxrv_int_pkg;
     // v0: v0 carries the mask being read, so writing it would corrupt the predicate
     // mid-operation.  Mask-destination compares writing v0 remain legal.
     if (c.masked && !c.mask_dest && (instr[11:7] == 5'd0)) return 1'b0;
+    if (c.narrowing && (instr[24:20] == 5'd31)) return 1'b0;
     return 1'b1;
   endfunction
 

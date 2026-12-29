@@ -1080,15 +1080,35 @@ module tb_sxrv_sequencer;
             !sxrv_reads_vd(32'h9e156157, 1'b1, '0, 1'b1) &&
             !sxrv_reads_vd(32'h9211a157, 1'b1, '0, 1'b1));
 
-      // Widening/narrowing forms (vnsrl/vnsra/vnclipu/vnclip) need an EMUL=2 source
-      // register group; they decode as legal OP_VALU instructions but the lane unit
-      // rejects them precisely - the I5/EMUL=2 boundary is explicit, not a silent truncation.
-      check("TC vnclip.wi decodes as legal RVV and is refused by the lane",
+      // Narrowing forms (vnsrl/vnsra/vnclipu/vnclip) decode to the narrowing ALU funcs
+      // and execute through the cross-lane engine.  The source group has two registers;
+      // vs2=31 would wrap past v31 and is refused.
+      check("TC vnclip.wi doubles as legal OP_VALU with narrowing/signed/round/sat flags",
             sxrv_decode(32'hbe12b157).valid && sxrv_decode(32'hbe12b157).op == OP_VALU &&
-            !sxrv_lane_supported(32'hbe12b157));
-      check("TC vnclipu.wi/vnsrl.wi/vnsra.wi are refused by the lane",
-            !sxrv_lane_supported(32'hba12b157) && !sxrv_lane_supported(32'hb212b157) &&
-            !sxrv_lane_supported(32'hb612b157));
+            sxrv_is_narrowing(32'hbe12b157) && sxrv_lane_supported(32'hbe12b157) &&
+            (sxrv_lane_ctrl(32'hbe12b157).func == AF_NCLIP) &&
+            sxrv_lane_ctrl(32'hbe12b157).narrowing &&
+            sxrv_lane_ctrl(32'hbe12b157).signed_op &&
+            sxrv_lane_ctrl(32'hbe12b157).rounding &&
+            sxrv_lane_ctrl(32'hbe12b157).saturating &&
+            (sxrv_lane_ctrl(32'hbe12b157).src_mode == SM_VI));
+      check("TC vnclipu/vnsrl/vnsra decode to their narrowing functions",
+            (sxrv_lane_ctrl(32'hba12b157).func == AF_NCLIPU) &&
+            (sxrv_lane_ctrl(32'hb212b157).func == AF_NSRL) &&
+            (sxrv_lane_ctrl(32'hb612b157).func == AF_NSRA) &&
+            (!sxrv_lane_ctrl(32'hb212b157).signed_op) &&
+            sxrv_lane_ctrl(32'hb612b157).signed_op);
+      check("TC narrowing .wv/.wx forms decode with the right source mode",
+            (sxrv_lane_ctrl(32'hbe118157).src_mode == SM_VV) &&
+            (sxrv_lane_ctrl(32'hbe154157).src_mode == SM_VX) &&
+            (sxrv_lane_ctrl(32'hb2118157).func == AF_NSRL) &&
+            (sxrv_lane_ctrl(32'hba118157).func == AF_NCLIPU) &&
+            (sxrv_lane_ctrl(32'hb2154157).func == AF_NSRL) &&
+            (sxrv_lane_ctrl(32'hb6118157).func == AF_NSRA) &&
+            (sxrv_lane_ctrl(32'hb6154157).func == AF_NSRA) &&
+            sxrv_src1_is_vreg(32'hbe118157) && !sxrv_src1_is_vreg(32'hbe154157));
+      check("TC a narrowing group starting at v31 is refused",
+            !sxrv_lane_supported(32'hbff2b257));
 
       // vstart nonzero makes the old destination a merge source (prestart preservation),
       // including for a mask destination and for unmasked operations under vta=1/vma=1.

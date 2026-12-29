@@ -164,8 +164,8 @@ module sxrv_sequencer #(
   logic [sxrv_pkg::IDX_W-1:0] commit_idx;
   logic [sxrv_pkg::XID_W-1:0] commit_xid;
 
-  logic [sxrv_pkg::AR_BITS-1:0] lookup_arch [4];
-  logic [sxrv_pkg::PR_BITS-1:0] lookup_pr   [4];
+  logic [sxrv_pkg::AR_BITS-1:0] lookup_arch [5];
+  logic [sxrv_pkg::PR_BITS-1:0] lookup_pr   [5];
   logic [sxrv_pkg::PR_BITS-1:0] alloc_pr;
   logic                         alloc_ok;
   logic                         alloc_req;
@@ -335,6 +335,10 @@ module sxrv_sequencer #(
   // v0, the mask. Architectural index zero is a constant, so this port costs one map read and
   // no extra decode; it is looked up for every instruction and used only where uses_mask is set.
   assign lookup_arch[3] = '0;
+  // The high half of an EMUL=2 source group for narrowing instructions; every other
+  // operation maps this port to vs2 itself so the queue sees no new dependency.
+  assign lookup_arch[4] = sxrv_pkg::sxrv_is_narrowing(issue_instr_i)
+                          ? sxrv_pkg::AR_BITS'(dec.vs2 + 5'd1) : dec.vs2;
   // A physical register is consumed only when the instruction is *enqueued*. Gating this
   // with issue_valid alone leaks one register per cycle whenever the VIQ is full and the
   // upstream keeps issue_valid high - the leak is invisible until the free list empties and
@@ -457,6 +461,7 @@ module sxrv_sequencer #(
     entry_in.pr_old       = lookup_pr[2];
     entry_in.pr_src1      = lookup_pr[0];
     entry_in.pr_src2      = lookup_pr[1];
+    entry_in.pr_src2_hi   = lookup_pr[4];
     // The mask is always v0, so its architectural index is a constant and only the physical
     // mapping has to be looked up.
     entry_in.pr_mask      = lookup_pr[3];

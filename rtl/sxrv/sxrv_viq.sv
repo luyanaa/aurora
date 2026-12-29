@@ -374,6 +374,7 @@ module sxrv_viq #(
           if (ent[j].writes_vreg && !chainable[j] &&
               sxrv_pkg::sxrv_uses_vrf_sources(ent[i].op) &&
               ((ent[j].pr_dst == ent[i].pr_src2) ||
+               (ent[j].pr_dst == ent[i].pr_src2_hi) ||
                (sxrv_int_pkg::sxrv_src1_is_vreg(ent[i].instr) &&
                 (ent[j].pr_dst == ent[i].pr_src1))))
             cand[i] = 1'b0;
@@ -471,6 +472,7 @@ module sxrv_viq #(
       disp_req_o[p].pr_dst        = ent[sel_idx[p]].pr_dst;
       disp_req_o[p].pr_src1       = ent[sel_idx[p]].pr_src1;
       disp_req_o[p].pr_src2       = ent[sel_idx[p]].pr_src2;
+      disp_req_o[p].pr_src2_hi    = ent[sel_idx[p]].pr_src2_hi;
       disp_req_o[p].pr_mask       = ent[sel_idx[p]].pr_mask;
       disp_req_o[p].uses_mask     = ent[sel_idx[p]].uses_mask;
       disp_req_o[p].rs1           = ent[sel_idx[p]].rs1;

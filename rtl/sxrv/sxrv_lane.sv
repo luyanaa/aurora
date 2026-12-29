@@ -142,6 +142,12 @@ module sxrv_lane #(
     input  logic [EBITS/8-1:0]           cvt_wr_be_i,
     output logic                         cvt_wr_accept_o,
     input  logic                         cvt_lane_done_i,
+    // Narrowing engine sideband (VFU): uses the same shared SFU read port and wr2 write
+    // port as the conversion/SFU engine, and owns its own destination lifetime.
+    input  logic                         narrow_start_i,
+    input  logic                         narrow_active_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] narrow_pr_dst_i,
+    input  logic                         narrow_done_i,
     // The requested rounding mode cannot be honoured by the compiled macro-cell. Raised on the
     // start cycle so the VFU turns it into a precise fault instead of a silently rounded result.
     output logic                         fault_o,
@@ -608,14 +614,17 @@ module sxrv_lane #(
   // in-lane SFU engine uses.  The mux sits before the groupscore query so a
   // conversion read is gated by the same per-granule source-readiness frontier.
   assign sfu_cvt_op    = sxrv_sfu_pkg::sfu_op_is_cvt(sfu_op_i);
-  assign sfu_rd_en_m   = cvt_active_i ? cvt_rd_en_i   : sfu_rd_en_req;
-  assign sfu_rd_reg_m  = cvt_active_i ? cvt_rd_reg_i  : sfu_rd_reg_req;
-  assign sfu_rd_elem_m = cvt_active_i ? cvt_rd_elem_i : sfu_rd_elem_req;
-  assign sfu_wr_en_m   = cvt_active_i ? cvt_wr_en_i   : sfu_wr_en;
-  assign sfu_wr_elem_m = cvt_active_i ? cvt_wr_elem_i : sfu_wr_elem;
-  assign sfu_wr_data_m = cvt_active_i ? cvt_wr_data_i : sfu_wr_data;
-  assign sfu_wr_be_m   = cvt_active_i ? cvt_wr_be_i   : sfu_wr_be;
-  assign sfu_done_m    = cvt_active_i ? cvt_lane_done_i : sfu_done_int;
+  logic eng_active;
+  assign eng_active    = cvt_active_i || narrow_active_i;
+  assign sfu_rd_en_m   = eng_active ? cvt_rd_en_i   : sfu_rd_en_req;
+  assign sfu_rd_reg_m  = eng_active ? cvt_rd_reg_i  : sfu_rd_reg_req;
+  assign sfu_rd_elem_m = eng_active ? cvt_rd_elem_i : sfu_rd_elem_req;
+  assign sfu_wr_en_m   = eng_active ? cvt_wr_en_i   : sfu_wr_en;
+  assign sfu_wr_elem_m = eng_active ? cvt_wr_elem_i : sfu_wr_elem;
+  assign sfu_wr_data_m = eng_active ? cvt_wr_data_i : sfu_wr_data;
+  assign sfu_wr_be_m   = eng_active ? cvt_wr_be_i   : sfu_wr_be;
+  assign sfu_done_m    = narrow_active_i ? narrow_done_i :
+                         (cvt_active_i ? cvt_lane_done_i : sfu_done_int);
 
   assign cvt_rd_accept_o = rd_gnt[SFU_PORT];
   assign cvt_rd_valid_o  = rd_valid[SFU_PORT];
@@ -640,6 +649,8 @@ module sxrv_lane #(
   end
   assign sfu_src_ready = src_ready[5];
   assign sfu_dst_cur   = sfu_start_i ? sfu_pr_dst_i : sfu_dst_q;
+  logic [sxrv_pkg::PR_BITS-1:0] eng_dst_b;
+  assign eng_dst_b     = (narrow_start_i || narrow_active_i) ? narrow_pr_dst_i : sfu_dst_cur;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)          sfu_dst_q <= '0;
@@ -688,12 +699,12 @@ module sxrv_lane #(
       .finish_i      (done_o),
       .writes_vreg_i (writes_vreg_i),
       .pr_dst_i      (pr_dst_i),
-      .start_b_i     (sfu_start_i),
+      .start_b_i     (sfu_start_i || narrow_start_i),
       .writes_vreg_b_i(1'b1),
-      .pr_dst_b_i    (sfu_dst_cur),
+      .pr_dst_b_i    (eng_dst_b),
       .finish_b_i    (sfu_done_m),
       .wr_b_valid_i  (sfu_wr_accept),
-      .wr_b_pr_i     (sfu_dst_cur),
+      .wr_b_pr_i     (eng_dst_b),
       .wr_b_elem_i   (sfu_wr_elem_m),
       .wr0_valid_i   (wr0_en),
       .wr0_pr_i      (pr_dst_i),
@@ -794,7 +805,7 @@ module sxrv_lane #(
       .wr0_be_i    (wr0_be),
       .wr0_ready_o (wr0_ready),
       .wr2_en_i    (sfu_wr_en_m && !flush_i),
-      .wr2_reg_i   (sfu_dst_cur[$clog2(REGS)-1:0]),
+      .wr2_reg_i   (eng_dst_b[$clog2(REGS)-1:0]),
       .wr2_elem_i  (sfu_wr_elem_m),
       .wr2_data_i  (sfu_wr_data_m),
       .wr2_be_i    (sfu_wr_be_m),
@@ -1101,7 +1112,7 @@ module sxrv_lane #(
       .flags_o      (sfu_flags_int)
   );
 
-  assign sfu_busy_o      = cvt_active_i ? 1'b1 : sfu_busy_int;
+  assign sfu_busy_o      = eng_active ? 1'b1 : sfu_busy_int;
   assign sfu_done_o      = sfu_done_m;
   assign sfu_flags_o     = sfu_flags_int;
   assign sfu_coeff_tbl_o = sfu_coeff_tbl;

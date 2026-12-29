@@ -550,6 +550,10 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VSMUL     = 6'h27;        // OPIVV/OPIVX: fractional signed multiply
   localparam logic [5:0] F6_VSSRL     = 6'h2A;        // OPIVV/OPIVX/OPIVI: scaling rounding shift right logical
   localparam logic [5:0] F6_VSSRA     = 6'h2B;        // OPIVV/OPIVX/OPIVI: scaling rounding shift right arithmetic
+  localparam logic [5:0] F6_VNSRL     = 6'h2C;        // narrowing right shift logical
+  localparam logic [5:0] F6_VNSRA     = 6'h2D;        // narrowing right shift arithmetic
+  localparam logic [5:0] F6_VNCLIPU   = 6'h2E;        // narrowing unsigned fixed-point clip
+  localparam logic [5:0] F6_VNCLIP    = 6'h2F;        // narrowing signed fixed-point clip
   localparam logic [5:0] F6_VAADDU    = 6'h08;        // OPMVV/OPMVX: unsigned averaging add
   localparam logic [5:0] F6_VAADD     = 6'h09;        // OPMVV/OPMVX: signed averaging add
   localparam logic [5:0] F6_VASUBU    = 6'h0A;        // OPMVV/OPMVX: unsigned averaging sub
@@ -690,6 +694,10 @@ package sxrv_pkg;
     logic [PR_BITS-1:0] pr_old;
     logic [PR_BITS-1:0] pr_src1;
     logic [PR_BITS-1:0] pr_src2;
+    // Second physical register of the EMUL=2 source group for a narrowing operation;
+    // equals pr_src2 when the operation is not narrowing, so the extra RAW comparator
+    // is a harmless duplicate in that case.
+    logic [PR_BITS-1:0] pr_src2_hi;
     logic        has_pr_dst;
     logic        wb;
     logic [4:0]  rd;
@@ -746,6 +754,7 @@ package sxrv_pkg;
     logic [PR_BITS-1:0] pr_dst;
     logic [PR_BITS-1:0] pr_src1;
     logic [PR_BITS-1:0] pr_src2;
+    logic [PR_BITS-1:0] pr_src2_hi;  // high register of an EMUL=2 source group
     logic [63:0] rs1;
     logic [63:0] rs2;
     logic [63:0] vl;
@@ -1559,6 +1568,24 @@ package sxrv_pkg;
       f6 = instr[31:26];
       case (f6)
         F6_VMSEQ, F6_VMSNE, F6_VMSLT, F6_VMSLTU, F6_VMSLE, F6_VMSLEU: return 1'b1;
+        default: return 1'b0;
+      endcase
+    end
+  endfunction
+
+  // Is this a narrowing vector arithmetic instruction (vnsrl/vnsra/vnclipu/vnclip)?
+  // Its vs2 operand is an EMUL=2 register group: the low register is the vs2 field and
+  // the high register is the next architectural register.
+  function automatic logic sxrv_is_narrowing(input logic [31:0] instr);
+    logic [2:0] f3;
+    logic [5:0] f6;
+    begin
+      if (instr[6:0] != OPC_OP_V) return 1'b0;
+      f3 = instr[14:12];
+      if ((f3 != F3_OPIVV) && (f3 != F3_OPIVX) && (f3 != F3_OPIVI)) return 1'b0;
+      f6 = instr[31:26];
+      case (f6)
+        F6_VNSRL, F6_VNSRA, F6_VNCLIPU, F6_VNCLIP: return 1'b1;
         default: return 1'b0;
       endcase
     end

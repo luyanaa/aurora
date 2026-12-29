@@ -82,3 +82,10 @@ vnclip.wi  v2, v1, 5
 vnclipu.wi v2, v1, 5
 vnsrl.wi   v2, v1, 5
 vnsra.wi   v2, v1, 5
+vnclip.wv  v2, v1, v3
+vnclip.wx  v2, v1, a0
+vnclipu.wv v2, v1, v3
+vnsrl.wv   v2, v1, v3
+vnsrl.wx   v2, v1, a0
+vnsra.wv   v2, v1, v3
+vnsra.wx   v2, v1, a0

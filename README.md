@@ -167,15 +167,23 @@ multiply-add group (`vmul`/`vmulh`/`vmulhu`/`vmulhsu`, `vmacc`/`vnmsac`/`vmadd`/
 / 43 policy checks, `make sim-int-mul` 784, `make sim-int-core` 166 lane / 692 core / 17
 differential, sequencer 307, HBLSU 368, HOLSU 77, `make tc-encodings` 71, `make
 sim-mask-cache` 21, `make lint` clean and `make formal-int-alu` 41/41 per-function proofs
-SUCCESS (final core count 703). The follow-up in report 21 §21.15 adds a 256-byte
+SUCCESS. The follow-up in report 21 §21.15 adds a 256-byte
 one-entry mask prefetch cache keyed by physical register ID, SEW shift and an 8-bit
 version, invalidated on physical-register release, reuse/allocation and flush/exception
 recovery, with five mask performance counters; T52 verifies cache reuse, zero extra drain
 windows on a hit, invalidation on v0 replacement and after a redirect or fault recovery.
 The physical-register lifecycle, sequencer kill and committed-map image also cross the
-CV-X-IF/SoC boundary so the integrated backend uses the same invalidation and recovery path. Widening multiply
-and narrowing clip remain I5 under EMUL=2; narrowing encodings fault precisely with
-illegal-instruction cause 2 (T53). Only LMUL=1 is implemented.
+CV-X-IF/SoC boundary so the integrated backend uses the same invalidation and recovery path.
+The follow-up in report 21 §21.16 adds the EMUL=2 source register group (`pr_src2_hi` in
+the RAT, VIQ/dispatch and RAW dependency) and the narrowing group `vnsrl/vnsra/vnclipu/vnclip`
+at SEW 32/16/8 through `sxrv_int_narrow.sv` and the cross-lane `sxrv_narrow.sv` engine
+(shared SFU read port + wr2, element policy for mask/prestart/tail/vma/vta, vxrm rounding,
+vxsat and chaining). T54 covers 82 end-to-end cases and `tb_sxrv_int_narrow` 7 936 vectors;
+SEW 64 remains an ELEN violation (T53); widening multiply and divide remain I5. Only LMUL=1
+is implemented. Final counts after §21.16: lane 166 / core 786 / differential 17;
+`sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0;
+sequencer 309/0; `tc-encodings` 78/78; `drivers` 58 modules; `sim-fp8cvt` 103/0;
+`sim-core32` 152/0; `sim-shim` 64/0; formal ALU 41/41; `soc-elab` clean.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

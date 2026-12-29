@@ -447,7 +447,8 @@ is what makes "not implemented" an illegal instruction rather than a page fault.
   constant-layout expansion, deferred to the milestone that re-measures the ALU's cost
   balance anyway.
 - **The multiplier moved into `sxrv_int_mul.sv` in I4**, with a width-partitioned fixed-point
-  leaf in `sxrv_int_fixed.sv`. Widening multiply, narrowing clip and division remain I5.
+  leaf in `sxrv_int_fixed.sv`. Widening multiply (`vwmul/vwmacc*`), divide and LMUL/EMUL beyond
+  the LMUL=1 narrowing group remain I5; narrowing clip and narrowing shifts landed in §21.16.
 - **The mask destination does not go through the policy's byte map.** The policy's write map
   is element-granular, because a vector's elements are what it maps; a mask's granule is
   eight *bytes* of a bit vector, and the mask's write takes all the byte enables of the
@@ -472,7 +473,7 @@ is what makes "not implemented" an illegal instruction rather than a page fault.
 | I2 | the shift, the compare-to-mask group, the mask destination | **done** |
 | I3 | the fixed-point group: `vxrm`, `vxsat`, the rounding modes and the saturating forms | **done** |
 | I4 | the partitioned multiply and the multiply-accumulate forms | **done** (single-width) |
-| I5 | the divide, and the widening and narrowing forms with `LMUL`/`EMUL` | next |
+| I5 | the divide, the widening forms with `LMUL`/`EMUL`, and the narrowing group | **narrowing done** (§21.16); widening multiply and divide next |
 
 The compare group's `.vx` and `.vi` forms came out of I2's scope as the architecture
 defines them, and they cost a decode: the datapath already broadcast a scalar or an
@@ -625,8 +626,9 @@ multiply-add forms `vmacc/vnmsac/vmadd/vnmsub` (the latter reusing the adder wit
 appropriate product and addend), including `.vx` and the old-destination read in
 `reads_vd`. T50 checks all 11 forms at all four widths against the reference, and
 `tb_sxrv_int_mul` checks the leaf at all widths (784 checks). Widening multiply
-(`vwmul/vwmacc*`) and narrowing clip (`vnclip*`) require EMUL=2 register groups and remain
-in I5; only LMUL=1 is implemented.
+(`vwmul/vwmacc*`) and divide remain in I5; narrowing clip (`vnclip/vnclipu`) and narrowing
+shifts (`vnsrl/vnsra`) landed in §21.16 with an EMUL=2 source group at LMUL=1. Only LMUL=1
+is implemented.
 
 **Verification after these passes.** `make sim-int-core`: lane 166/0, core 692/0,
 differential 17/0; `make sim-int-alu`: ALU 6 765/0 over 66 583 vectors, policy 43/0;
@@ -669,15 +671,81 @@ adds 21 unit checks covering tag match/mismatch, unrelated free, cached-PR free,
 reuse/alloc, same-cycle hit suppression, same-cycle fill rejection, flush only when valid,
 and post-flush refill.
 
-The narrowing fixed-point encodings (`vnclipu/vnclip` and `vnsrl/vnsra`, funct6
-`0x2C-0x2F` in the vector-immediate/vector formats) require an `EMUL=2` source register
-group and remain I5/`LMUL > 1` work under the current single-register datapath. They are
-legal RVV instructions decoded as `OP_VALU` and explicitly refused by the lane unit with
-illegal-instruction cause 2 and the instruction word in `tval`; T53 checks this for
-`vnclip.wi` and `vnsrl.wi`, and the toolchain-encoding table includes all four narrow
-samples so the boundary is asserted rather than silently mis-executed.
+At the time of §21.15 the narrowing fixed-point encodings (`vnclipu/vnclip` and
+`vnsrl/vnsra`, funct6 `0x2C-0x2F`) were only refused as I5/EMUL=2 work.  §21.16 now
+implements them for SEW 32/16/8 through the cross-lane EMUL=2 engine; SEW 64 remains an
+ELEN violation (source EEW 128 > ELEN 64) and is still refused precisely with
+illegal-instruction cause 2 and the instruction word in `tval` (T53).  The toolchain
+encoding table now carries the `.wi`, `.wv` and `.wx` forms.
 
 Updated focused evidence: `make sim-int-core` lane 166/0, core 703/0, differential 17/0;
 `make sim-mask-cache` 21/0; sequencer 307/0; `make tc-encodings` 71/71; `make lint`
 clean; `make sim-int-alu` 6 765/0 + policy 43/0; `make sim-int-mul` 784/0; `make sim-shim`
 64/0; `make soc-elab` elaborates with the patched CVA6.
+
+
+## 21.16 EMUL=2 source group and the narrowing group
+
+The narrowing group is implemented for `vnsrl`, `vnsra`, `vnclipu` and `vnclip` at SEW
+32, 16 and 8. SEW 64 is rejected as an illegal instruction: narrowing consumes EEW =
+2*SEW = 128 bits, which exceeds this machine's ELEN=64. T53 keeps the precise SEW64
+fault, while the new T54 exercises the legal widths end to end.
+
+**Source register group.** At LMUL=1, narrowing reads an EMUL=2 group: architectural
+`vs2` and `vs2+1`, mapped independently by the RAT. The rename file gained a fifth
+lookup port; `viq_entry_t` and `disp_req_t` carry `pr_src2_hi`, and the VIQ RAW scan
+compares both low and high physical registers (the field equals `pr_src2` for every
+non-narrowing operation so no new dependency appears elsewhere). A group starting at
+`v31` cannot hold two ascending registers and is refused in `sxrv_lane_supported`.
+The normal VFU liveness rules still hold because the group registers are ordinary
+physically renamed registers.
+
+**Flat stream to lane-local pairs.** The source group is the concatenation of the low
+and high register bitstreams. Destination granule `k` (64 bits) always converts a
+128-bit block, namely source flat granules `2k` and `2k+1`. Because `ELEMS` is even,
+those two consecutive 64-bit granules always lie in one source lane (`sl`), at local
+granule pair `sg0/sg1`, so one lane-local read pair feeds one destination granule at
+every supported width. The low source physical register supplies `k < GRANS/2`; the
+high source physical register supplies the rest. No extra VRF read port is added:
+`sxrv_narrow` reuses the dedicated SFU read port and the wr2 write port that the FP8
+conversion engine already uses in each lane.
+
+**Execution.** `sxrv_int_narrow.sv` is the combinational leaf: a 128-bit source block
+and a 64-bit slot-shift vector narrow to a 64-bit destination granule through width-
+partitioned W=8/16/32 slices. `vnsrl`/`vnsra` use logical/arithmetic shifting by the
+low lg2(2*SEW) bits of the SEW-wide shift slot; `vnclipu`/`vnclip` add the `vxrm`
+rounding increment (rnu/rne/rdn/rod) before unsigned/signed saturation to SEW and
+produce a per-slot saturation event. The sop is routed to `vxsat` only for computed
+slots. `sxrv_narrow.sv` walks destination granules in lane order: for each granule it
+evaluates `sxrv_elem_policy` with the current mask/prestart/tail/vma/vta state, reads
+the two source granules (and the vs1 shift granule for `.wv`, and the old destination
+granule only when a slot is preserved), writes the assembled granule via wr2 with the
+policy byte enables, and accumulates `vxsat`. All reads pass through the lane
+groupscore query, so a narrowing operation chains against HBLSU producers; the engine
+raises groupscore's `start_b`/`wr_b`/finish events for the destination frontend and
+the backend serialises narrowing VFU dispatches against FU_SFU (the shared SFU port
+owner) while preserving existing VFU/SFU concurrency for all other operations.
+
+**Verification.** `tb_sxrv_int_narrow` checks the leaf over 7 936 directed and random
+vectors covering all three widths, all four operations, all four vxrm modes, all shift
+amounts and wrap/saturation boundaries. T54 in `tb_sxrv_core` runs 82 end-to-end cases
+(83 checks): SEW 32/16/8 × four operations, `.wi` with all four vxrm modes, `.wx` with a
+scalar shift masking bits above SEW, `.wv` with per-element shifts, masked vma=0/mask-
+undisturbed and vma=1 mask-agnostic bodies, partial tail vta=0/vta=1, nonzero vstart
+(preserved prestart elements and vxsat suppression), vstart>=vl no-op, and same-vl
+back-to-back source-load/operation/store dependencies including `pr_src2_hi`. Every
+written byte is compared against an independent flat-stream reference and vxsat is
+checked per case; the test asserts both saturating and non-saturating clip cases ran.
+`tb_sxrv_sequencer` grows to 309 checks (decode of all narrowing forms, source-group
+dependency, v31 refusal); the toolchain encoding table grows to 78 words including
+`.wv` and `.wx`. Final focused evidence: `make sim-int-core` lane 166/0, core 786/0,
+differential 17/0; `make sim-int-narrow` 7 936/0; `make sim-int-alu` 6 765/0 +
+policy 43/0; `make sim-int-mul` 784/0; `make sim-fp8cvt` 103/0; `make sim-core32`
+152/0; `make sim-shim` 64/0; sequencer 309/0; `make tc-encodings` 78/78;
+`make drivers` 58 modules; `make lint` clean; `make formal-int-adder` and
+`make formal-int-alu` 41/41 SUCCESS; `make area`, `make gen-check`, `make anchors`,
+`make overlay` and `make soc-elab` pass.
+
+Remaining I5 scope: widening integer multiply (`vwmul/vwmacc*`) and divide, plus
+LMUL>1/fractional LMUL groups. Narrowing operates at LMUL=1 only, as the rest of the
+machine does.
