@@ -98,3 +98,21 @@ vremu.vv   v2, v1, v3
 vremu.vx   v2, v1, a0
 vrem.vv    v2, v1, v3
 vrem.vx    v2, v1, a0
+
+# cross-lane reductions and permutations (I5c)
+vredand.vs v6, v1, v0
+vredmax.vs v6, v1, v0
+vfredosum.vs v6, v1, v0
+vrgather.vv v2, v1, v3
+vrgather.vx v2, v1, a0
+vrgather.vi v2, v1, 5
+vrgatherei16.vv v2, v1, v3
+vslideup.vx v2, v1, a0
+vslideup.vi v2, v1, 5
+vslidedown.vx v2, v1, a0
+vslidedown.vi v2, v1, 5
+vslide1up.vx v2, v1, a0
+vslide1down.vx v2, v1, a0
+vcompress.vm v2, v1, v0
+viota.m v2, v1
+vid.v v2

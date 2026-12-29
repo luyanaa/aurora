@@ -936,6 +936,91 @@ package sxrv_pkg;
 
 
   // ---------------------------------------------------------------------------
+  // Cross-lane operations: vector reductions and permutations
+  // ---------------------------------------------------------------------------
+  // These instructions live in the standard OP-V space but do not execute as a per-element
+  // lane operation: a reduction folds an LMUL-group of elements into element 0 of a single
+  // register, and a permutation reads indices/masks across the register group.  The engine
+  // in sxrv_perm executes them over the lane VRF ports.  The classifier is kept in the
+  // package so the sequencer (group legality), the backend (serialisation with the SFU) and
+  // the VFU all agree on which encodings belong to this group.
+  typedef enum logic [3:0] {
+    XOP_NONE          = 4'd0,
+    XOP_RED_INT       = 4'd1,
+    XOP_RED_FP        = 4'd2,
+    XOP_VRGATHER_VV   = 4'd3,
+    XOP_VRGATHER_SCAL = 4'd4,
+    XOP_VRGATHEREI16  = 4'd5,
+    XOP_VSLIDEUP      = 4'd6,
+    XOP_VSLIDEDOWN    = 4'd7,
+    XOP_VSLIDE1UP     = 4'd8,
+    XOP_VSLIDE1DOWN   = 4'd9,
+    XOP_VCOMPRESS     = 4'd10,
+    XOP_VIOTA         = 4'd11,
+    XOP_VID           = 4'd12
+  } cross_op_e;
+
+  function automatic cross_op_e sxrv_cross_op(input logic [31:0] instr);
+    logic [2:0] f3;
+    logic [5:0] f6;
+    logic [4:0] sub;
+    begin
+      sxrv_cross_op = XOP_NONE;
+      if (instr[6:0] != OPC_OP_V) return XOP_NONE;
+      f3  = instr[14:12];
+      f6  = instr[31:26];
+      sub = instr[19:15];
+      // Single-width integer reductions: OPMVV, funct6 0..7.  Widening integer reductions
+      // live in OPIVV (funct6 0x30/0x31) and are not part of this first implementation.
+      if ((f3 == F3_OPMVV) && (f6 <= 6'h07)) return XOP_RED_INT;
+      // Single-width floating-point reductions: OPFVV with ordered/unordered/max/min.
+      if ((f3 == F3_OPFVV) && ((f6 == 6'h01) || (f6 == 6'h03) ||
+                               (f6 == 6'h05) || (f6 == 6'h07)))
+        return XOP_RED_FP;
+      if ((f3 == F3_OPIVV) && (f6 == 6'h0c)) return XOP_VRGATHER_VV;
+      if (((f3 == F3_OPIVX) || (f3 == F3_OPIVI)) && (f6 == 6'h0c))
+        return XOP_VRGATHER_SCAL;
+      if ((f3 == F3_OPIVV) && (f6 == 6'h0e)) return XOP_VRGATHEREI16;
+      if (((f3 == F3_OPIVX) || (f3 == F3_OPIVI)) && (f6 == 6'h0e))
+        return XOP_VSLIDEUP;
+      if ((f3 == F3_OPMVX) && (f6 == 6'h0e)) return XOP_VSLIDE1UP;
+      if (((f3 == F3_OPIVX) || (f3 == F3_OPIVI)) && (f6 == 6'h0f))
+        return XOP_VSLIDEDOWN;
+      if ((f3 == F3_OPMVX) && (f6 == 6'h0f)) return XOP_VSLIDE1DOWN;
+      if ((f3 == F3_OPMVV) && (f6 == 6'h17)) return XOP_VCOMPRESS;
+      if ((f3 == F3_OPMVV) && (f6 == 6'h14)) begin
+        if (sub == 5'd16) return XOP_VIOTA;
+        if (sub == 5'd17) return XOP_VID;
+      end
+      return XOP_NONE;
+    end
+  endfunction
+
+  function automatic logic sxrv_is_reduction(input logic [31:0] instr);
+    cross_op_e c;
+    begin
+      c = sxrv_cross_op(instr);
+      return (c == XOP_RED_INT) || (c == XOP_RED_FP);
+    end
+  endfunction
+
+  function automatic logic sxrv_is_permute(input logic [31:0] instr);
+    cross_op_e c;
+    begin
+      c = sxrv_cross_op(instr);
+      return (c != XOP_NONE) && (c != XOP_RED_INT) && (c != XOP_RED_FP);
+    end
+  endfunction
+
+  function automatic logic sxrv_is_slideup(input logic [31:0] instr);
+    cross_op_e c;
+    begin
+      c = sxrv_cross_op(instr);
+      return (c == XOP_VSLIDEUP) || (c == XOP_VSLIDE1UP);
+    end
+  endfunction
+
+  // ---------------------------------------------------------------------------
   // Decode
   // ---------------------------------------------------------------------------
   // Classifies an instruction into (op, unit, side effects). Whether the *datapath*
@@ -1103,6 +1188,16 @@ package sxrv_pkg;
             // does not treat it as a source (see sxrv_int_pkg::sxrv_src1_is_vreg).
             if ((f3 == F3_OPIVX) || (f3 == F3_OPIVI) || (f3 == F3_OPMVX))
               d.vs1 = 5'd0;
+            // iota/vid use bits [19:15] as a fixed sub-opcode (16/17), not a vector
+            // source; vid additionally requires the vs2 field to be zero.  Clearing
+            // them keeps the renamer from inventing a dependency on architectural v16
+            // or v17 and lets the group descriptor name the real mask source.
+            if (sxrv_cross_op(instr) == XOP_VIOTA) begin
+              d.vs1 = 5'd0;
+            end else if (sxrv_cross_op(instr) == XOP_VID) begin
+              d.vs1 = 5'd0;
+              d.vs2 = 5'd0;
+            end
           end
         end
         // ---------------------------------------------------------------- custom-0
@@ -1932,8 +2027,60 @@ package sxrv_pkg;
       g.dst_n  = n_lmul;
       g.src1_n = 4'd0;
       g.src2_n = 4'd0;
+      src1_vreg = !((f3 == F3_OPIVX) || (f3 == F3_OPIVI) ||
+                    (f3 == F3_OPMVX) || (f3 == F3_OPFVF));
       if (!d.valid) begin
         g.dst_n = 4'd1; g.src1_n = 4'd1; g.src2_n = 4'd1;
+      end else if (sxrv_cross_op(instr) != XOP_NONE) begin
+        case (sxrv_cross_op(instr))
+          XOP_RED_INT, XOP_RED_FP: begin
+            // A reduction folds an LMUL-group of vs2 into element 0 of the single vd
+            // register, using element 0 of the single vs1 register as the seed.
+            g.dst_n  = 4'd1;
+            g.src2_n = n_lmul;
+            g.src1_n = 4'd1;
+          end
+          XOP_VRGATHER_VV: begin
+            g.dst_n  = n_lmul;
+            g.src2_n = n_lmul;
+            g.src1_n = n_lmul;
+          end
+          XOP_VRGATHER_SCAL: begin
+            g.dst_n  = n_lmul;
+            g.src2_n = n_lmul;
+            g.src1_n = 4'd0;
+          end
+          XOP_VRGATHEREI16: begin
+            g.dst_n  = n_lmul;
+            g.src2_n = n_lmul;
+            g.src1_n = sxrv_vtype_emul_regs(vtype, 16);
+          end
+          XOP_VSLIDEUP, XOP_VSLIDEDOWN, XOP_VSLIDE1UP, XOP_VSLIDE1DOWN: begin
+            g.dst_n  = n_lmul;
+            g.src2_n = n_lmul;
+            g.src1_n = 4'd0;
+          end
+          XOP_VCOMPRESS: begin
+            g.dst_n  = n_lmul;
+            g.src2_n = n_lmul;
+            g.src1_n = 4'd1;       // mask source register, single register
+          end
+          XOP_VIOTA: begin
+            g.dst_n  = n_lmul;
+            g.src2_n = 4'd1;       // source mask register
+            g.src1_n = 4'd0;
+          end
+          XOP_VID: begin
+            g.dst_n  = n_lmul;
+            g.src2_n = 4'd0;
+            g.src1_n = 4'd0;
+          end
+          default: begin
+            g.dst_n  = n_lmul;
+            g.src2_n = n_lmul;
+            g.src1_n = src1_vreg ? n_lmul : 4'd0;
+          end
+        endcase
       end else if (sxrv_is_widening(instr)) begin
         g.dst_n  = n_emul2;
         g.src2_n = sxrv_widening_wide_vs2(instr) ? n_emul2 : n_lmul;
@@ -1943,8 +2090,6 @@ package sxrv_pkg;
         g.src2_n = n_emul2;
         g.src1_n = (f3 == F3_OPIVV) ? n_lmul : 4'd0;
       end else begin
-        src1_vreg = !((f3 == F3_OPIVX) || (f3 == F3_OPIVI) ||
-                      (f3 == F3_OPMVX) || (f3 == F3_OPFVF));
         case (d.op)
           OP_VLD: begin
             g.dst_n = n_lmul; g.src1_n = 4'd0; g.src2_n = 4'd0;
@@ -1996,6 +2141,54 @@ package sxrv_pkg;
       n_lmul = sxrv_vtype_lmul_regs(vtype);
       if (sxrv_is_widening(instr)) return sxrv_widening_group_ok(instr, vtype);
       if (sxrv_is_narrowing(instr)) return sxrv_narrow_group_ok(instr, vtype);
+      if (sxrv_cross_op(instr) != XOP_NONE) begin
+        cross_op_e c;
+        int unsigned dst_n, s1_n, s2_n;
+        c = sxrv_cross_op(instr);
+        g = sxrv_instr_groups(instr, vtype);
+        dst_n = int'(g.dst_n);
+        s1_n  = int'(g.src1_n);
+        s2_n  = int'(g.src2_n);
+        if ((dst_n == 0) || (dst_n > 8)) return 1'b0;
+        if ((c == XOP_VRGATHEREI16) && (s1_n == 0)) return 1'b0;
+        if ((s1_n > 8) || (s2_n > 8)) return 1'b0;
+        if (!sxrv_reg_group_ok(vd, dst_n)) return 1'b0;
+        if ((s2_n != 0) && !sxrv_reg_group_ok(vs2, s2_n)) return 1'b0;
+        if ((s1_n != 0) && !sxrv_reg_group_ok(vs1, s1_n)) return 1'b0;
+        // Masked vector instructions cannot have their destination group overlap v0,
+        // because the mask register is read while the destination is written.  Reductions
+        // are explicitly allowed to overlap the mask register (their destination is a
+        // single scalar operand), and mask-destination instructions are not in this set.
+        if ((instr[25] == 1'b0) && (c != XOP_RED_INT) && (c != XOP_RED_FP) &&
+            sxrv_group_overlap(vd, dst_n, 5'd0, 1))
+          return 1'b0;
+        case (c)
+          XOP_RED_INT, XOP_RED_FP: begin
+            // Single register destination and seed; group/range already checked above.
+          end
+          XOP_VRGATHER_VV, XOP_VRGATHER_SCAL, XOP_VRGATHEREI16: begin
+            if (sxrv_group_overlap(vd, dst_n, vs2, s2_n != 0 ? s2_n : 1)) return 1'b0;
+            if ((s1_n != 0) && sxrv_group_overlap(vd, dst_n, vs1, s1_n)) return 1'b0;
+          end
+          XOP_VSLIDEUP, XOP_VSLIDE1UP: begin
+            if (sxrv_group_overlap(vd, dst_n, vs2, s2_n != 0 ? s2_n : 1)) return 1'b0;
+          end
+          XOP_VSLIDEDOWN, XOP_VSLIDE1DOWN: ;
+          XOP_VCOMPRESS: begin
+            if (instr[25] != 1'b1) return 1'b0;          // vm=0 reserved
+            if (sxrv_group_overlap(vd, dst_n, vs2, s2_n)) return 1'b0;
+            if (sxrv_group_overlap(vd, dst_n, vs1, 1)) return 1'b0;
+          end
+          XOP_VIOTA: begin
+            if (sxrv_group_overlap(vd, dst_n, vs2, 1)) return 1'b0;
+          end
+          XOP_VID: begin
+            if (vs2 != 5'd0) return 1'b0;                // vs2 must encode v0/zero field
+          end
+          default: ;
+        endcase
+        return 1'b1;
+      end
       g = sxrv_instr_groups(instr, vtype);
       case (d.op)
         OP_VLD, OP_VST: begin
@@ -2043,6 +2236,10 @@ package sxrv_pkg;
       // 1a. widening multiply-add writes the EMUL=2 destination group and consumes the old
       // vd group as its accumulator, so it always reads the old destination mapping.
       if (sxrv_widening_macc(instr)) return 1'b1;
+      // vslideup/vslide1up preserve the destination elements below the slide offset
+      // (and below vstart) from the old destination even under vta=1, so the old
+      // mapping is always a source for these forms.
+      if (sxrv_is_slideup(instr)) return 1'b1;
       // 1. read-modify-write: vfmacc, identified by its (funct3, funct6) pair so that
       // the answer does not depend on the mask or on whether the datapath exists.
       if ((instr[6:0] == OPC_OP_V) &&

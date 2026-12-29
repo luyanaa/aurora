@@ -1002,9 +1002,45 @@ module tb_sxrv_sequencer;
       check("TC vfmacc.vv -> OP_VALU and a fused multiply-add",
             sxrv_decode(32'hb2309157).op == OP_VALU &&
             (sxrv_lane_ctrl(32'hb2309157).func == AF_FFMA));
-      // vredsum.vs v6, v1, v0  - legal RVV, no reduction datapath: faults at the unit
-      check("TC vredsum.vs decodes as legal and has no datapath",
-            sxrv_decode(32'h02102357).valid && !sxrv_lane_supported(32'h02102357));
+      // vredsum.vs v6, v1, v0 - legal RVV, executed by sxrv_perm rather than the lanes.
+      check("TC vredsum.vs decodes to the reduction engine, not the lane ALU",
+            sxrv_decode(32'h02102357).valid && (sxrv_decode(32'h02102357).op == OP_VALU) &&
+            (sxrv_cross_op(32'h02102357) == XOP_RED_INT) &&
+            !sxrv_lane_supported(32'h02102357) &&
+            (sxrv_instr_groups(32'h02102357, 64'h18).dst_n == 4'd1) &&
+            (sxrv_instr_groups(32'h02102357, 64'h18).src2_n == 4'd1) &&
+            (sxrv_instr_groups(32'h02102357, 64'h18).src1_n == 4'd1));
+      check("TC vredand.vs -> integer reduction",
+            (sxrv_cross_op(32'h06102357) == XOP_RED_INT));
+      check("TC vredmax.vs -> integer reduction",
+            (sxrv_cross_op(32'h1e102357) == XOP_RED_INT));
+      check("TC vfredosum.vs -> FP reduction",
+            (sxrv_cross_op(32'h0e101357) == XOP_RED_FP) &&
+            (sxrv_instr_groups(32'h0e101357, 64'h18).dst_n == 4'd1));
+      check("TC vrgather.vv/vx/vi -> gather permutation",
+            (sxrv_cross_op(32'h32118157) == XOP_VRGATHER_VV) &&
+            (sxrv_cross_op(32'h32154157) == XOP_VRGATHER_SCAL) &&
+            (sxrv_cross_op(32'h3212b157) == XOP_VRGATHER_SCAL));
+      check("TC vrgatherei16.vv -> 16-bit-index gather",
+            (sxrv_cross_op(32'h3a118157) == XOP_VRGATHEREI16) &&
+            (sxrv_instr_groups(32'h3a118157, 64'h18).src1_n == 4'd1));
+      check("TC vslideup.vx/vi -> slideup",
+            (sxrv_cross_op(32'h3a154157) == XOP_VSLIDEUP) &&
+            (sxrv_cross_op(32'h3a12b157) == XOP_VSLIDEUP));
+      check("TC vslidedown.vx/vi -> slidedown",
+            (sxrv_cross_op(32'h3e154157) == XOP_VSLIDEDOWN) &&
+            (sxrv_cross_op(32'h3e12b157) == XOP_VSLIDEDOWN));
+      check("TC vslide1up/down.vx -> slide1",
+            (sxrv_cross_op(32'h3a156157) == XOP_VSLIDE1UP) &&
+            (sxrv_cross_op(32'h3e156157) == XOP_VSLIDE1DOWN));
+      check("TC vcompress.vm -> compress permutation",
+            (sxrv_cross_op(32'h5e102157) == XOP_VCOMPRESS) &&
+            (sxrv_instr_groups(32'h5e102157, 64'h18).src1_n == 4'd1));
+      check("TC viota.m/vid.v -> mask permutation",
+            (sxrv_cross_op(32'h52182157) == XOP_VIOTA) &&
+            (sxrv_cross_op(32'h5208a157) == XOP_VID));
+      check("TC vid.v decode clears its reserved vs2 field",
+            (sxrv_decode(32'h5208a157).vs2 == 5'd0));
       // vse64.v v2, (a2)
       check("TC vse64.v -> OP_VST with the data register in vs3 and no destination",
             (sxrv_decode(32'h02067127).op == OP_VST) && !sxrv_decode(32'h02067127).writes_vreg);

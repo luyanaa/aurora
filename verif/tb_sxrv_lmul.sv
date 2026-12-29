@@ -263,6 +263,64 @@ module tb_sxrv_lmul;
       check("mask destination remains a single register group at LMUL2",
             (sxrv_instr_groups(op, v2).dst_n == 4'd1) &&
             sxrv_instr_group_ok(op, v2));
+
+      // I5c reduction/permutation group sizing, legality and overlap.
+      check("LMUL2 vredsum groups are dst1/src2=2/src1=1",
+            (sxrv_instr_groups(enc_vop(6'h00, F3_OPMVV, 5'd5, 5'd2, 5'd3), v2).dst_n == 4'd1) &&
+            (sxrv_instr_groups(enc_vop(6'h00, F3_OPMVV, 5'd5, 5'd2, 5'd3), v2).src2_n == 4'd2) &&
+            (sxrv_instr_groups(enc_vop(6'h00, F3_OPMVV, 5'd5, 5'd2, 5'd3), v2).src1_n == 4'd1));
+      check("vredsum destination can be any register and overlap sources",
+            sxrv_instr_group_ok(enc_vop(6'h00, F3_OPMVV, 5'd5, 5'd2, 5'd3), v2) &&
+            sxrv_instr_group_ok(enc_vop(6'h00, F3_OPMVV, 5'd2, 5'd2, 5'd3), v2));
+      check("vredsum LMUL2 misaligned source group rejected",
+            !sxrv_instr_group_ok(enc_vop(6'h00, F3_OPMVV, 5'd5, 5'd3, 5'd4), v2));
+      check("vrgather.vv LMUL2 groups are all 2 and disjoint forms legal",
+            (sxrv_instr_groups(enc_vop(6'h0c, F3_OPIVV, 5'd4, 5'd0, 5'd2), v2).dst_n == 4'd2) &&
+            (sxrv_instr_groups(enc_vop(6'h0c, F3_OPIVV, 5'd4, 5'd0, 5'd2), v2).src2_n == 4'd2) &&
+            (sxrv_instr_groups(enc_vop(6'h0c, F3_OPIVV, 5'd4, 5'd0, 5'd2), v2).src1_n == 4'd2) &&
+            sxrv_instr_group_ok(enc_vop(6'h0c, F3_OPIVV, 5'd4, 5'd0, 5'd2), v2));
+      check("vrgather dest overlapping data or index source rejected",
+            !sxrv_instr_group_ok(enc_vop(6'h0c, F3_OPIVV, 5'd4, 5'd4, 5'd8), v2) &&
+            !sxrv_instr_group_ok(enc_vop(6'h0c, F3_OPIVV, 5'd4, 5'd8, 5'd4), v2) &&
+            sxrv_instr_group_ok(enc_vop(6'h0c, F3_OPIVV, 5'd4, 5'd2, 5'd8), v2));
+      check("vrgatherei16 LMUL2 index group is EMUL=1 at SEW64",
+            sxrv_instr_groups(enc_vop(6'h0e, F3_OPIVV, 5'd4, 5'd0, 5'd3), v2).src1_n == 4'd1);
+      check("vrgatherei16 LMUL2 SEW16 index group is EMUL=2",
+            sxrv_instr_groups(enc_vop(6'h0e, F3_OPIVV, 5'd4, 5'd0, 5'd2),
+                              vt(3'b001, 3'b001)).src1_n == 4'd2);
+      check("vrgather.vx/vi have no vector src1 group",
+            (sxrv_instr_groups(enc_vop(6'h0c, F3_OPIVX, 5'd4, 5'd0, 5'd10), v2).src1_n == 4'd0) &&
+            (sxrv_instr_groups(enc_vop(6'h0c, F3_OPIVI, 5'd4, 5'd0, 5'd5), v2).src1_n == 4'd0));
+      check("vslideup/vslide1up overlap rejected; slidedown overlap legal",
+            !sxrv_instr_group_ok(enc_vop(6'h0e, F3_OPIVX, 5'd4, 5'd4, 5'd10), v2) &&
+            !sxrv_instr_group_ok(enc_vop(6'h0e, F3_OPMVX, 5'd4, 5'd4, 5'd10), v2) &&
+            sxrv_instr_group_ok(enc_vop(6'h0e, F3_OPIVX, 5'd4, 5'd2, 5'd10), v2) &&
+            sxrv_instr_group_ok(enc_vop(6'h0f, F3_OPIVX, 5'd4, 5'd2, 5'd10), v2) &&
+            sxrv_instr_group_ok(enc_vop(6'h0f, F3_OPIVX, 5'd4, 5'd4, 5'd10), v2) &&
+            sxrv_instr_group_ok(enc_vop(6'h0f, F3_OPMVX, 5'd4, 5'd4, 5'd10), v2));
+      check("vslideup reads old destination even with vta=1",
+            sxrv_reads_vd(enc_vop(6'h0e, F3_OPIVX, 5'd4, 5'd2, 5'd10), 1'b1) &&
+            sxrv_reads_vd(enc_vop(6'h0e, F3_OPMVX, 5'd4, 5'd2, 5'd10), 1'b1));
+      check("vcompress mask source is one register and dest overlap rejected",
+            (sxrv_instr_groups(enc_vop(6'h17, F3_OPMVV, 5'd4, 5'd0, 5'd2), v2).src1_n == 4'd1) &&
+            sxrv_instr_group_ok(enc_vop(6'h17, F3_OPMVV, 5'd4, 5'd0, 5'd2), v2) &&
+            !sxrv_instr_group_ok(enc_vop(6'h17, F3_OPMVV, 5'd0, 5'd0, 5'd2), v2) &&
+            !sxrv_instr_group_ok(enc_vop(6'h17, F3_OPMVV, 5'd4, 5'd4, 5'd2), v2));
+      check("vcompress vm=0 reserved",
+            !sxrv_instr_group_ok({6'h17, 1'b0, 5'd0, 5'd2, 3'b010, 5'd4, OPC_OP_V}, v2));
+      check("viota source mask is one register and dest overlap rejected",
+            (sxrv_instr_groups(enc_vop(6'h14, F3_OPMVV, 5'd4, 5'd2, 5'd16), v2).src2_n == 4'd1) &&
+            sxrv_instr_group_ok(enc_vop(6'h14, F3_OPMVV, 5'd4, 5'd2, 5'd16), v2) &&
+            !sxrv_instr_group_ok(enc_vop(6'h14, F3_OPMVV, 5'd2, 5'd2, 5'd16), v2));
+      check("masked vrgather/viota dest overlap v0 rejected",
+            !sxrv_instr_group_ok({6'h0c, 1'b0, 5'd2, 5'd4, 3'b000, 5'd0, OPC_OP_V}, v2) &&
+            sxrv_instr_group_ok({6'h0c, 1'b1, 5'd2, 5'd4, 3'b000, 5'd0, OPC_OP_V}, v2) &&
+            !sxrv_instr_group_ok({6'h14, 1'b0, 5'd2, 5'd16, 3'b010, 5'd0, OPC_OP_V}, v2) &&
+            sxrv_instr_group_ok({6'h14, 1'b1, 5'd2, 5'd16, 3'b010, 5'd0, OPC_OP_V}, v2));
+      check("vid.v requires vs2 field zero and has no source group",
+            sxrv_instr_group_ok(enc_vop(6'h14, F3_OPMVV, 5'd4, 5'd0, 5'd17), v2) &&
+            !sxrv_instr_group_ok(enc_vop(6'h14, F3_OPMVV, 5'd4, 5'd1, 5'd17), v2) &&
+            (sxrv_instr_groups(enc_vop(6'h14, F3_OPMVV, 5'd4, 5'd0, 5'd17), v2).src2_n == 4'd0));
     end
 
     // ---- RAT group allocation / remap / commit / free / rollback ----

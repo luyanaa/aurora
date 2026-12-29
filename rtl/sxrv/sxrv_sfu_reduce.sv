@@ -428,8 +428,12 @@ module sxrv_sfu_reduce #(
               lane_seen_q[lidx] <= 1'b1;
               flags_q           <= flags_q | lane_new_fl;
             end
-            if (elem_last_i) state_q <= R_FINISH;
           end
+          // A stream with no active elements (all masked off) still has to
+          // terminate: the caller asserts elem_last_i without elem_valid_i and
+          // the seed accumulator becomes the result, matching the ISA rule
+          // that an all-inactive reduction copies the scalar operand.
+          if (elem_last_i) state_q <= R_FINISH;
         end
         R_FINISH: begin
           state_q <= R_IDLE;

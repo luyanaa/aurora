@@ -193,7 +193,13 @@ module sxrv_backend #(
     output logic [31:0]                 perf_mask_hits_o,
     output logic [31:0]                 perf_mask_windows_o,
     output logic [31:0]                 perf_mask_busy_o,
-    output logic [31:0]                 perf_mask_inval_o
+    output logic [31:0]                 perf_mask_inval_o,
+    // Masked-kernel contention counters (real-kernel statistics, section 21.23).
+    output logic [31:0]                 perf_mask_drain_conflict_o,
+    output logic [31:0]                 perf_mask_drain_mem_conflict_o,
+    output logic [31:0]                 perf_mask_dispatch_stall_o,
+    output logic [31:0]                 perf_engine_sfu_conflict_o,
+    output logic [31:0]                 perf_narrow_sfu_conflict_o
 );
 
   // Every fill and drain path in this file carries elements, and the lanes, both load/store
@@ -286,6 +292,14 @@ module sxrv_backend #(
   logic                              vfu_narrow_offer;
   logic                              vfu_widen_busy;
   logic                              vfu_widen_offer;
+  logic                              vfu_perm_busy;
+  logic                              vfu_perm_offer;
+  logic [31:0]                       mask_drain_conflict_q, mask_drain_mem_conflict_q;
+  logic [31:0]                       mask_dispatch_stall_q;
+  logic [31:0]                       engine_sfu_conflict_q, narrow_sfu_conflict_q;
+  logic                              mask_drain_conflict_c, mask_drain_mem_conflict_c;
+  logic                              mask_dispatch_stall_c;
+  logic                              engine_sfu_conflict_c, narrow_sfu_conflict_c;
   logic                              sfu_blocks_engine, engine_blocks_sfu;
   logic                              p0_sfu_offer, p0_vfu_engine_offer;
 
@@ -326,6 +340,7 @@ module sxrv_backend #(
     vfu_mask_offer = 1'b0;
     vfu_narrow_offer = 1'b0;
     vfu_widen_offer = 1'b0;
+    vfu_perm_offer = 1'b0;
     for (int unsigned p = 0; p < DISP_PORTS; p++) begin
       if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
           disp_req_i[p].uses_mask)
@@ -338,6 +353,10 @@ module sxrv_backend #(
           (disp_req_i[p].op == sxrv_pkg::OP_VALU) &&
           sxrv_pkg::sxrv_is_widening(disp_req_i[p].instr))
         vfu_widen_offer = 1'b1;
+      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
+          (disp_req_i[p].op == sxrv_pkg::OP_VALU) &&
+          (sxrv_pkg::sxrv_cross_op(disp_req_i[p].instr) != sxrv_pkg::XOP_NONE))
+        vfu_perm_offer = 1'b1;
     end
     sfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU)) ||
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_SFU)));
@@ -353,9 +372,10 @@ module sxrv_backend #(
   assign p0_vfu_engine_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU) &&
                                (disp_req_i[0].op == sxrv_pkg::OP_VALU) &&
                                (sxrv_pkg::sxrv_is_narrowing(disp_req_i[0].instr) ||
-                                sxrv_pkg::sxrv_is_widening(disp_req_i[0].instr));
+                                sxrv_pkg::sxrv_is_widening(disp_req_i[0].instr) ||
+                                (sxrv_pkg::sxrv_cross_op(disp_req_i[0].instr) != sxrv_pkg::XOP_NONE));
   assign sfu_blocks_engine = sfu_offer && !p0_vfu_engine_offer;
-  assign engine_blocks_sfu = (vfu_narrow_offer || vfu_widen_offer) && !p0_sfu_offer;
+  assign engine_blocks_sfu = (vfu_narrow_offer || vfu_widen_offer || vfu_perm_offer) && !p0_sfu_offer;
 
   always_comb begin
     for (int unsigned f = 0; f < NUM_FU; f++) begin
@@ -386,7 +406,8 @@ module sxrv_backend #(
         // it is in flight and must not overlap a memory-unit transfer.  It also
         // uses the SFU lane port, so a narrowing VFU engine excludes it.
         unit_gate[f] = !hblsu_busy && !holsu_busy && !mxu_bridge_busy &&
-                       !vfu_narrow_busy && !vfu_widen_busy && !engine_blocks_sfu;
+                       !vfu_narrow_busy && !vfu_widen_busy && !vfu_perm_busy &&
+                       !engine_blocks_sfu;
       else if (f == int'(sxrv_pkg::FU_VFU)) begin
         // Path A shares the lane FP macro: one of VFU/SFU at a time.  If
         // both are offered while idle, the older port-0 entry wins.  A
@@ -401,11 +422,13 @@ module sxrv_backend #(
                          !mxu_bridge_busy && !vfu_mk_busy;
         if ((unit_req[f].op == sxrv_pkg::OP_VALU) &&
             (sxrv_pkg::sxrv_is_narrowing(unit_req[f].instr) ||
-             sxrv_pkg::sxrv_is_widening(unit_req[f].instr)))
+             sxrv_pkg::sxrv_is_widening(unit_req[f].instr) ||
+             (sxrv_pkg::sxrv_cross_op(unit_req[f].instr) != sxrv_pkg::XOP_NONE)))
           unit_gate[f] = unit_gate[f] && !sfu_busy && !sfu_blocks_engine;
       end
       else if (f == int'(sxrv_pkg::FU_SFU)) begin
-        unit_gate[f] = !vfu_narrow_busy && !vfu_widen_busy && !engine_blocks_sfu;
+        unit_gate[f] = !vfu_narrow_busy && !vfu_widen_busy && !vfu_perm_busy &&
+                       !engine_blocks_sfu;
         if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
           unit_gate[f] = unit_gate[f] && !vfu_busy &&
                          !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
@@ -546,6 +569,7 @@ module sxrv_backend #(
       .busy_o       (vfu_busy),
       .narrow_busy_o(vfu_narrow_busy),
       .widen_busy_o (vfu_widen_busy),
+      .perm_busy_o  (vfu_perm_busy),
       .perf_done_o  (vfu_done),
       .perf_elems_o (vfu_elems),
       .perf_compute_o(vfu_compute),
@@ -1542,6 +1566,57 @@ module sxrv_backend #(
       .panel_state_i         (mx_feed_panel_state),
       .busy_o                (mx_stream_busy_sink)
   );
+
+  // ---------------------------------------------------------------------------
+  // Real-kernel mask / engine contention statistics
+  // ---------------------------------------------------------------------------
+  // These counters are cumulative from reset (like the mask prefetch counters) and
+  // answer the five questions a masked kernel can ask: was a v0 prefetch window
+  // denied the drain port, was it denied because a memory/bridge owner held it, was
+  // a masked VALU offer held by the dispatch gate, did a narrowing/widening/perm
+  // engine contend with the SFU for the shared SFU lane port, and did a narrowing
+  // op specifically contend with the SFU.
+  always_comb begin
+    // Count only masked VALU offers held by a resource/port gate while the VFU itself is
+    // idle: a plain VFU-busy wait is operation serialisation, not a collision with
+    // memory/drain or the shared SFU/engine path.
+    mask_dispatch_stall_c = 1'b0;
+    for (int unsigned p = 0; p < DISP_PORTS; p++)
+      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
+          disp_req_i[p].uses_mask && unit_ready[int'(sxrv_pkg::FU_VFU)] &&
+          !unit_gate[int'(sxrv_pkg::FU_VFU)])
+        mask_dispatch_stall_c = 1'b1;
+    mask_drain_conflict_c = vfu_mk_drain_en[0] && !vfu_mk_drain_gnt;
+    mask_drain_mem_conflict_c = mask_drain_conflict_c &&
+                                (hblsu_busy || holsu_busy || mxu_bridge_busy);
+    narrow_sfu_conflict_c = ((vfu_narrow_offer || vfu_narrow_busy) &&
+                             (sfu_offer || sfu_busy));
+    engine_sfu_conflict_c = (((vfu_narrow_offer || vfu_widen_offer || vfu_perm_offer) ||
+                              (vfu_narrow_busy || vfu_widen_busy || vfu_perm_busy)) &&
+                             (sfu_offer || sfu_busy));
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      mask_drain_conflict_q     <= '0;
+      mask_drain_mem_conflict_q <= '0;
+      mask_dispatch_stall_q     <= '0;
+      engine_sfu_conflict_q     <= '0;
+      narrow_sfu_conflict_q     <= '0;
+    end else begin
+      if (mask_drain_conflict_c)     mask_drain_conflict_q <= mask_drain_conflict_q + 32'd1;
+      if (mask_drain_mem_conflict_c) mask_drain_mem_conflict_q <= mask_drain_mem_conflict_q + 32'd1;
+      if (mask_dispatch_stall_c)     mask_dispatch_stall_q <= mask_dispatch_stall_q + 32'd1;
+      if (engine_sfu_conflict_c)     engine_sfu_conflict_q <= engine_sfu_conflict_q + 32'd1;
+      if (narrow_sfu_conflict_c)     narrow_sfu_conflict_q <= narrow_sfu_conflict_q + 32'd1;
+    end
+  end
+
+  assign perf_mask_drain_conflict_o     = mask_drain_conflict_q;
+  assign perf_mask_drain_mem_conflict_o = mask_drain_mem_conflict_q;
+  assign perf_mask_dispatch_stall_o     = mask_dispatch_stall_q;
+  assign perf_engine_sfu_conflict_o     = engine_sfu_conflict_q;
+  assign perf_narrow_sfu_conflict_o     = narrow_sfu_conflict_q;
 
   assign perf_elem_o    = vfu_elems;
   assign perf_compute_o = vfu_compute;

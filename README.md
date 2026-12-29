@@ -202,15 +202,28 @@ acceptance of LMUL 1..8 and fractional 1/2..1/8 with `LMUL >= SEW/ELEN`, VLMAX
 scaling, an 8-member `pr_group_t`, atomic RAT group allocate/remap/commit/free/
 rollback, generalized alignment/overlap legality, VIQ group dependencies, and
 multi-pass VFU execution for unmasked ordinary vector ALU/FP/MAC at LMUL 2/4/8.
-Fractional LMUL uses the existing single-register paths; LMUL>1 memory, widening/
-narrowing, masked/mask-destination and SFU operations fault precisely until the
-wider datapaths/mask storage land. Reduction/permutation and real-kernel mask-cache
-statistics remain. Current counts: lane 166 / core 914 / differential 56;
-`sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul`
-784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0;
-`sim-lmul` 60/0; sequencer 326/0; `tc-encodings` 87/87; `drivers` 63 modules;
-`sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
-`soc-elab` clean.
+§21.22 adds the reduction and permutation group through a shared sequential
+cross-lane engine (`sxrv_perm.sv`) over the lane SFU read/`wr2` ports: integer
+and FP32/FP64 single-width reductions (`vredsum/and/or/xor/min/minu/max/maxu`,
+`vfredosum/usum/max/min`), gathers (`vrgather.vv/vx/vi`, `vrgatherei16.vv`),
+slides (`vslideup/vslidedown/vslide1up/vslide1down`), `vcompress.vm`, `viota.m`
+and `vid.v`, with vstart/tail/mask policy, LMUL-group multi-pass execution,
+group legality/overlap rules, and precise refusal of widening reductions,
+masked LMUL>1 permutations and reserved encodings; fractional LMUL uses the
+single-register paths, while LMUL>1 memory, widening/narrowing, masked/
+mask-destination and SFU operations fault precisely until the wider datapaths/
+mask storage land. §21.23 adds five cumulative backend contention counters
+(drain conflict, drain-memory conflict, masked VALU resource-gate stall,
+narrowing/SFU and all-engine/SFU conflicts) and T58 real-kernel statistics:
+eight-strip masked memory kernel 933 vs 875 cycles (+58, 6.6%), 32 masked adds
+1251 vs 1219 (+32, 2.6%), 40 masked ops with 39 hits (97.5%) and one prefetch
+window; narrow/SFU and engine/SFU contention each 3844 cycles, drain conflict 0.
+Current counts: lane 166 / core 918 / differential 90; `sim-int-narrow` 7 936/0;
+`sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0; `sim-int-pipe`
+8 003/0; `sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0; `sim-lmul` 75/0;
+`sim-perm` 30/0; `sim-mask-cache` 21/0; sequencer 337/0; `tc-encodings`
+103/103; `drivers` 64 modules; `sim-fp8cvt` 103/0; `sim-core32` 152/0;
+`sim-shim` 83/0; formal ALU 41/41; `soc-elab` clean.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

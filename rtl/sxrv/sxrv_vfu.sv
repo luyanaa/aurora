@@ -70,6 +70,8 @@ module sxrv_vfu #(
     output logic                    narrow_busy_o,
     // A widening operation is active in the cross-lane widening engine (same shared ports).
     output logic                    widen_busy_o,
+    // A reduction/permutation operation is active in the cross-lane perm engine.
+    output logic                    perm_busy_o,
     // ------------------------------------------------------------ SFU lane sideband
     // The SFU controller drives one distributed operation across the same lanes;
     // its state is separate from the VFU operation slot so the two can overlap in
@@ -251,6 +253,23 @@ module sxrv_vfu #(
   logic [N_LANES-1:0]                    widen_wr_en, widen_wr_accept;
   logic [N_LANES-1:0][EBITS/8-1:0]       widen_wr_be;
   logic                                  widen_wr_hi;
+  logic                                  perm_op_q, perm_restart_q;
+  logic                                  perm_done, perm_eng_busy;
+  logic [4:0]                            perm_flags;
+  logic                                  start_perm, perm_start_disp, perm_start_next;
+  logic                                  perm_active_lane;
+  logic [sxrv_pkg::PR_BITS-1:0]          perm_dst_pass;
+  logic [31:0]                           perm_instr;
+  logic [63:0]                           perm_vtype, perm_vl, perm_scalar;
+  logic [15:0]                           perm_vstart;
+  logic [2:0]                            perm_pass;
+  sxrv_pkg::pr_group_t                   perm_src1_g, perm_src2_g, perm_dst_g, perm_old_g;
+  logic [N_LANES-1:0]                    perm_rd_en, perm_rd_accept, perm_rd_valid;
+  logic [N_LANES-1:0][$clog2(REGS)-1:0]  perm_rd_reg;
+  logic [N_LANES-1:0][$clog2(ELEMS)-1:0] perm_rd_elem, perm_wr_elem;
+  logic [N_LANES-1:0][EBITS-1:0]         perm_rd_data, perm_wr_data;
+  logic [N_LANES-1:0]                    perm_wr_en, perm_wr_accept;
+  logic [N_LANES-1:0][EBITS/8-1:0]       perm_wr_be;
 
   // ---------------------------------------------------------------------------
   // The mask destination's state
@@ -484,6 +503,7 @@ module sxrv_vfu #(
   assign busy_o       = busy_q;
   assign narrow_busy_o = narrow_op_q;
   assign widen_busy_o  = widen_op_q || widen_eng_busy;
+  assign perm_busy_o   = perm_op_q || perm_eng_busy;
 
   // Phase 1 lanes implement OP_VALU only; everything else on this port faults. The mask
   // destination buffer holds ELEMS bytes per lane (SEW 8's 32 bytes a lane) and commits
@@ -491,16 +511,52 @@ module sxrv_vfu #(
   // mask path; the destination is no longer refused below SEW 32.
   logic op_supported;
   logic op_is_fp_now;
+  logic cross_supported;
+  sxrv_pkg::cross_op_e cross_now;
+  logic [63:0] vlmax_now_c;
+  assign cross_now = sxrv_pkg::sxrv_cross_op(disp_req_i.instr);
+  assign vlmax_now_c = sxrv_pkg::sxrv_vtype_vlmax(disp_req_i.vtype,
+                                                  N_LANES * ELEMS * EBITS);
   assign op_is_fp_now = sxrv_int_pkg::sxrv_lane_is_fp(
                           sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr));
   assign narrow_now = sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr).narrowing;
   assign widen_now  = sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr).widening;
+  always_comb begin
+    cross_supported = 1'b0;
+    if ((disp_req_i.op == sxrv_pkg::OP_VALU) && (cross_now != sxrv_pkg::XOP_NONE)) begin
+      case (cross_now)
+        sxrv_pkg::XOP_RED_INT:
+          cross_supported = (disp_req_i.vstart == 16'd0);
+        sxrv_pkg::XOP_RED_FP:
+          cross_supported = (disp_req_i.vstart == 16'd0) &&
+                            ((disp_req_i.vtype[5:3] == 3'b010) ||
+                             (disp_req_i.vtype[5:3] == 3'b011)) &&
+                            (frm_i == 3'b000);
+        sxrv_pkg::XOP_VCOMPRESS:
+          cross_supported = (disp_req_i.instr[25] == 1'b1) &&
+                            (disp_req_i.vstart == 16'd0) &&
+                            (vlmax_now_c <= 64'(ELEMS * EBITS));
+        sxrv_pkg::XOP_VIOTA:
+          cross_supported = (disp_req_i.vstart == 16'd0) &&
+                            (vlmax_now_c <= 64'(ELEMS * EBITS));
+        sxrv_pkg::XOP_VID:
+          cross_supported = (disp_req_i.instr[24:20] == 5'd0);
+        sxrv_pkg::XOP_VRGATHER_VV, sxrv_pkg::XOP_VRGATHER_SCAL,
+        sxrv_pkg::XOP_VRGATHEREI16,
+        sxrv_pkg::XOP_VSLIDEUP, sxrv_pkg::XOP_VSLIDEDOWN,
+        sxrv_pkg::XOP_VSLIDE1UP, sxrv_pkg::XOP_VSLIDE1DOWN:
+          cross_supported = 1'b1;
+        default: cross_supported = 1'b0;
+      endcase
+    end
+  end
   // Masked integer arithmetic and masked comparisons execute; masked floating-point is legal RVV
   // but has no masked datapath yet, so it faults precisely rather than running unmasked.
   // Narrowing consumes a 2*SEW source element and widening produces a 2*SEW result; either
   // must not exceed ELEN=64, so SEW 64 is refused precisely here (the lane decoder does not
   // see vtype).
-  assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
+  logic lane_op_supported;
+  assign lane_op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
                         sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr) &&
                         (lmul8_now != 7'd0) &&
                         !(disp_req_i.uses_mask && op_is_fp_now) &&
@@ -514,6 +570,11 @@ module sxrv_vfu #(
                         // storage and is refused precisely until that lands.
                         !((lmul_regs_now > 4'd1) &&
                           (disp_req_i.uses_mask || mask_op_now));
+  assign op_supported = (cross_now != sxrv_pkg::XOP_NONE) ?
+                        (cross_supported && (lmul8_now != 7'd0) &&
+                         !((lmul_regs_now > 4'd1) &&
+                           (disp_req_i.uses_mask || mask_op_now)))
+                        : lane_op_supported;
   // A rounding mode the macro-cell does not model is a property of the operation, not of the
   // datapath, so it is sampled once on the start cycle and reported as a precise fault.
   assign rm_fault = |lane_fault;
@@ -535,15 +596,20 @@ module sxrv_vfu #(
   logic all_lanes_done_now;
   assign all_lanes_done_now = &(lane_done_q | ~lane_active_q);
   assign pass_restart = busy_q && !fault_now && !start_now && !mask_fetch_q &&
-                        !narrow_op_q && !widen_op_q && writes_vreg_q &&
+                        !narrow_op_q && !widen_op_q && !perm_op_q && writes_vreg_q &&
                         (pass_q < last_pass_q) && all_lanes_done_now;
+  assign perm_start_next = perm_op_q && perm_restart_q && !perm_eng_busy;
   assign lane_pass = start_now ? 3'd0 :
                      (pass_restart ? pass_next : pass_q);
 
+  assign perm_start_disp = disp_valid_i && disp_ready_o && op_supported && !rm_fault &&
+                           disp_req_i.writes_vreg && !disp_req_i.uses_mask &&
+                           !need_mask_start_now && (cross_now != sxrv_pkg::XOP_NONE);
   always_comb begin
     start = '0;
     start_narrow = 1'b0;
     start_widen = 1'b0;
+    start_perm = 1'b0;
     // A rounding mode the macro cannot honour stops the operation here: starting the lanes
     // would make them write results for an instruction that is about to fault.  A legal
     // zero-length no-op arrives with writes_vreg = 0: it completes without starting a lane,
@@ -551,18 +617,23 @@ module sxrv_vfu #(
     //
     // An unmasked operation starts on the dispatch cycle.  A masked one waits for its mask
     // fetch; once mk_done is high the stored request starts every lane together.  Narrowing
-    // operations use the cross-lane engine instead of the per-lane walk.
+    // operations use the cross-lane engine instead of the per-lane walk, and reductions /
+    // permutations use sxrv_perm.
     if (disp_valid_i && disp_ready_o && op_supported && !rm_fault &&
         disp_req_i.writes_vreg && !disp_req_i.uses_mask && !need_mask_start_now) begin
       // Every lane participates even with a zero walk: the start/done pair is what restarts and
       // then completes the readiness-table lifetime of the destination in that lane.
-      if (narrow_now)      start_narrow = 1'b1;
+      if (cross_now != sxrv_pkg::XOP_NONE) start_perm = 1'b1;
+      else if (narrow_now)      start_narrow = 1'b1;
       else if (widen_now)  start_widen  = 1'b1;
       else                 start = {N_LANES{1'b1}};
     end else if (mask_fetch_q && mk_done && op_supported_q && !rm_fault_q && writes_vreg_q) begin
-      if (narrow_op_q)     start_narrow = 1'b1;
+      if (perm_op_q)       start_perm = 1'b1;
+      else if (narrow_op_q)     start_narrow = 1'b1;
       else if (widen_op_q) start_widen  = 1'b1;
       else                 start = {N_LANES{1'b1}};
+    end else if (perm_start_next) begin
+      start_perm = 1'b1;
     end else if (pass_restart) begin
       start = {N_LANES{1'b1}};
     end
@@ -589,6 +660,34 @@ module sxrv_vfu #(
   // so this has to arrive as a value - the register number alone would not be enough.
   assign scalar_lane = start_now ? disp_req_i.rs1 : rs1_q;
   assign op_vtype   = start_now ? disp_req_i.vtype : vtype_q;
+  always_comb begin
+    if (perm_start_disp) begin
+      perm_instr  = disp_req_i.instr;
+      perm_vtype  = disp_req_i.vtype;
+      perm_vl     = disp_req_i.vl;
+      perm_vstart = disp_req_i.vstart;
+      perm_scalar = disp_req_i.rs1;
+      perm_pass   = 3'd0;
+      perm_src1_g = disp_req_i.pr_src1_g;
+      perm_src2_g = disp_req_i.pr_src2_g;
+      perm_dst_g  = disp_req_i.pr_dst_g;
+      perm_old_g  = disp_req_i.pr_old_g;
+      perm_dst_pass = disp_req_i.pr_dst_g.r[0];
+    end else begin
+      perm_instr  = instr_q;
+      perm_vtype  = vtype_q;
+      perm_vl     = vl_q;
+      perm_vstart = vstart_q;
+      perm_scalar = rs1_q;
+      perm_pass   = pass_q;
+      perm_src1_g = grp_src1_q;
+      perm_src2_g = grp_src2_q;
+      perm_dst_g  = grp_dst_q;
+      perm_old_g  = grp_old_q;
+      perm_dst_pass = grp_dst_q.r[pass_q];
+    end
+  end
+  assign perm_active_lane = perm_op_q;
   // The lane pointers follow the current group member: dispatch starts member 0; a multi-pass
   // operation advances to the next captured member after every lane has completed the
   // previous one. The narrow/widen engines still consume the low/high pair on pass 0.
@@ -820,16 +919,71 @@ module sxrv_vfu #(
       .done_o      (widen_done)
   );
 
+  sxrv_perm #(
+      .N_LANES (N_LANES),
+      .REGS    (REGS),
+      .ELEMS   (ELEMS),
+      .EBITS   (EBITS),
+      .MAX_EPG (MAX_EPG_V)
+  ) u_perm (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .flush_i     (flush_i),
+      .start_i     (start_perm),
+      .instr_i     (perm_instr),
+      .vtype_i     (perm_vtype),
+      .vl_i        (perm_vl),
+      .vstart_i    (perm_vstart),
+      .scalar_i    (perm_scalar),
+      .frm_i       (frm_i),
+      .pass_i      (perm_pass),
+      .src1_g_i    (perm_src1_g),
+      .src2_g_i    (perm_src2_g),
+      .dst_g_i     (perm_dst_g),
+      .old_g_i     (perm_old_g),
+      .mask_el_i   (vfu_mask_el),
+      .rd_en_o     (perm_rd_en),
+      .rd_reg_o    (perm_rd_reg),
+      .rd_elem_o   (perm_rd_elem),
+      .rd_accept_i (perm_rd_accept),
+      .rd_valid_i  (perm_rd_valid),
+      .rd_data_i   (perm_rd_data),
+      .wr_en_o     (perm_wr_en),
+      .wr_elem_o   (perm_wr_elem),
+      .wr_data_o   (perm_wr_data),
+      .wr_be_o     (perm_wr_be),
+      .wr_accept_i (perm_wr_accept),
+      .busy_o      (perm_eng_busy),
+      .done_o      (perm_done),
+      .flags_o     (perm_flags)
+  );
+
   always_comb begin
     widen_rd_accept = '0;
     widen_rd_valid  = '0;
     widen_rd_data   = '0;
     widen_wr_accept = '0;
-    if (narrow_op_q) begin
-      widen_rd_accept = '0;
-      widen_rd_valid  = '0;
-      widen_rd_data   = '0;
-      widen_wr_accept = '0;
+    narrow_rd_accept = '0;
+    narrow_rd_valid  = '0;
+    narrow_rd_data   = '0;
+    narrow_wr_accept = '0;
+    perm_rd_accept   = '0;
+    perm_rd_valid    = '0;
+    perm_rd_data     = '0;
+    perm_wr_accept   = '0;
+    if (perm_op_q) begin
+      eng_rd_en   = perm_rd_en;
+      eng_rd_reg  = perm_rd_reg;
+      eng_rd_elem = perm_rd_elem;
+      eng_wr_en   = perm_wr_en;
+      eng_wr_elem = perm_wr_elem;
+      eng_wr_data = perm_wr_data;
+      eng_wr_be   = perm_wr_be;
+      perm_rd_accept = cvt_rd_accept;
+      perm_rd_valid  = cvt_rd_valid;
+      perm_rd_data   = cvt_rd_data;
+      perm_wr_accept = cvt_wr_accept;
+    end else if (narrow_op_q) begin
       eng_rd_en   = narrow_rd_en;
       eng_rd_reg  = narrow_rd_reg;
       eng_rd_elem = narrow_rd_elem;
@@ -853,10 +1007,6 @@ module sxrv_vfu #(
       widen_rd_valid  = cvt_rd_valid;
       widen_rd_data   = cvt_rd_data;
       widen_wr_accept = cvt_wr_accept;
-      narrow_rd_accept = '0;
-      narrow_rd_valid  = '0;
-      narrow_rd_data   = '0;
-      narrow_wr_accept = '0;
     end else begin
       eng_rd_en   = cvt_rd_en;
       eng_rd_reg  = cvt_rd_reg;
@@ -865,10 +1015,6 @@ module sxrv_vfu #(
       eng_wr_elem = cvt_wr_elem;
       eng_wr_data = cvt_wr_data;
       eng_wr_be   = cvt_wr_be;
-      narrow_rd_accept = '0;
-      narrow_rd_valid  = '0;
-      narrow_rd_data   = '0;
-      narrow_wr_accept = '0;
     end
   end
 
@@ -934,6 +1080,10 @@ module sxrv_vfu #(
         .widen_pr_dst_hi_i(dst_hi_lane),
         .widen_wr_hi_i  (widen_wr_hi),
         .widen_done_i   (widen_done),
+        .perm_start_i   (start_perm),
+        .perm_active_i  (perm_active_lane),
+        .perm_pr_dst_i  (perm_dst_pass),
+        .perm_done_i    (perm_done),
         .fault_o       (lane_fault[l]),
         .flags_o       (lane_flags[l]),
         .vxsat_o       (lane_vxsat[l]),
@@ -980,10 +1130,13 @@ module sxrv_vfu #(
   always_comb begin
     fault_now = busy_q && (!op_supported_q || rm_fault_q);
     done_now  = busy_q && (fault_now ||
-                          (widen_op_q ? widen_done :
-                           narrow_op_q ? narrow_done
-                                       : (all_lanes_done_now &&
-                                          (pass_q == last_pass_q))));
+                          (perm_op_q ? (writes_vreg_q
+                                        ? (perm_done && (pass_q == last_pass_q))
+                                        : 1'b1)
+                           : (widen_op_q ? widen_done :
+                              narrow_op_q ? narrow_done
+                                          : (all_lanes_done_now &&
+                                             (pass_q == last_pass_q)))));
   end
 
   // The flags of the operation are the OR over the lanes that ran it. A lane that was not
@@ -1093,6 +1246,8 @@ module sxrv_vfu #(
       acc_vxsat_q    <= 1'b0;
       narrow_op_q    <= 1'b0;
       widen_op_q     <= 1'b0;
+      perm_op_q      <= 1'b0;
+      perm_restart_q <= 1'b0;
       writes_vreg_q  <= 1'b0;
       dst_q          <= '0;
       dst_hi_q       <= '0;
@@ -1127,6 +1282,8 @@ module sxrv_vfu #(
         lane_done_q   <= '0;
         narrow_op_q   <= 1'b0;
         widen_op_q    <= 1'b0;
+        perm_op_q     <= 1'b0;
+        perm_restart_q <= 1'b0;
       end else begin
         if (disp_valid_i && disp_ready_o) begin
           busy_q         <= 1'b1;
@@ -1151,6 +1308,9 @@ module sxrv_vfu #(
                             disp_req_i.writes_vreg;
           widen_op_q     <= widen_now && op_supported && !rm_fault &&
                             disp_req_i.writes_vreg;
+          perm_op_q      <= (cross_now != sxrv_pkg::XOP_NONE) &&
+                            op_supported && !rm_fault;
+          perm_restart_q <= 1'b0;
           dst_q          <= disp_req_i.pr_dst_g.r[0];
           dst_hi_q       <= disp_req_i.pr_dst_g.r[1];
           acc_q          <= disp_req_i.pr_old_g.r[0];
@@ -1175,7 +1335,8 @@ module sxrv_vfu #(
           mask_reg_q     <= REG_W_L'(disp_req_i.pr_mask);
           for (int unsigned l = 0; l < N_LANES; l++)
             lane_active_q[l] <= op_supported && !rm_fault && disp_req_i.writes_vreg &&
-                                !narrow_now && !widen_now;
+                                !narrow_now && !widen_now &&
+                                (cross_now == sxrv_pkg::XOP_NONE);
         end else begin
           for (int unsigned l = 0; l < N_LANES; l++)
             if (lane_done[l]) lane_done_q[l] <= 1'b1;
@@ -1184,6 +1345,11 @@ module sxrv_vfu #(
             lane_done_q <= '0;
             acc_flags_q <= acc_flags_q | flags_all;
             acc_vxsat_q <= acc_vxsat_q | vxsat_all;
+          end
+          if (perm_start_next) perm_restart_q <= 1'b0;
+          if (perm_op_q && perm_done && (pass_q < last_pass_q)) begin
+            pass_q         <= pass_next;
+            perm_restart_q <= 1'b1;
           end
         end
 
@@ -1226,9 +1392,12 @@ module sxrv_vfu #(
           // The lanes are started together and finish at different times, so the flags are the
           // sticky OR of every lane that ran: a faulted operation reports none, it did not
           // complete an arithmetic result.
-          done_o.flags  <= fault_now ? 5'd0 : (acc_flags_q | flags_all);
+          done_o.flags  <= fault_now ? 5'd0 :
+                           (perm_op_q ? (writes_vreg_q ? perm_flags : 5'd0)
+                                      : (acc_flags_q | flags_all));
           done_o.vxsat  <= fault_now ? 1'b0 :
-                           (narrow_op_q ? narrow_vxsat : (acc_vxsat_q | vxsat_all));
+                           (perm_op_q ? 1'b0 :
+                            (narrow_op_q ? narrow_vxsat : (acc_vxsat_q | vxsat_all)));
           done_o.fault   <= fault_now;
           // 2 = illegal instruction. The VFU's fault is always "this encoding is not an
           // operation the datapath can execute", and a unit that reports a fault without a
@@ -1242,6 +1411,8 @@ module sxrv_vfu #(
           lane_done_q   <= '0;
           narrow_op_q   <= 1'b0;
           widen_op_q    <= 1'b0;
+          perm_op_q     <= 1'b0;
+          perm_restart_q <= 1'b0;
           perf_q        <= perf_q + 32'd1;
         end
       end

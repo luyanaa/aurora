@@ -1216,3 +1216,209 @@ Remaining scope: reduction/permutation (and real-kernel mask-cache/prefetch/drai
 masked-VALU collision statistics), plus extending LMUL>1 through memory, masked VFU,
 widening/narrowing and SFU datapaths.  The register-group infrastructure and
 fractional/LMUL2-8 ordinary VFU path are in place for those next changes.
+
+## 21.22 Vector reductions and permutation instructions (I5c)
+
+### 21.22.1 Scope, decode and register-group legality
+
+The `OP-V` reduction and permutation encodings are now routed to a dedicated
+cross-lane engine instead of faulting in the per-lane ALU.  `sxrv_pkg::sxrv_cross_op`
+classifies the instruction once, and the sequencer, backend and VFU all use that
+classifier:
+
+| group | instructions | encoding |
+| --- | --- | --- |
+| integer single-width reductions | `vredsum/and/or/xor/minu/min/maxu/max.vs` | `OPMVV`, funct6 `0x00..0x07` |
+| FP32/FP64 single-width reductions | `vfredosum/usum/max/min.vs` | `OPFVV`, funct6 `0x01/0x03/0x05/0x07` |
+| register gather | `vrgather.vv/vx/vi`, `vrgatherei16.vv` | funct6 `0x0C` / `0x0E` |
+| slides | `vslideup.vx/vi`, `vslidedown.vx/vi`, `vslide1up.vx`, `vslide1down.vx` | funct6 `0x0E` / `0x0F` |
+| compress and mask generation | `vcompress.vm`, `viota.m`, `vid.v` | `OPMVV` funct6 `0x14/0x17` with sub-op fields |
+
+`sxrv_instr_groups` now computes the architectural group shapes for these
+instructions: a reduction reads an LMUL-register `vs2` group and a single-register
+`vs1` seed but writes element 0 of a **single** `vd` register; `vrgather` and the
+slides use LMUL groups; `vrgatherei16.vv` sizes its index group by the EEW=16
+EMUL; `vcompress` and `viota` read their mask source as a single register; and
+`vid.v` has no vector source at all (its `vs2` field must be zero, otherwise the
+encoding is reserved).  Decode clears the sub-op bit fields of `viota/vid` so the
+queued dependency graph never invents a source on architectural `v16/v17`.
+
+`sxrv_instr_group_ok` applies the architectural reserved-encoding rules before
+renaming: alignment and range for every LMUL/EMUL group; no destination overlap
+for `vrgather` with its data or index sources, for `vslideup/vslide1up` with
+their source, or for `vcompress` with either its source or mask register; no
+destination overlap with `v0` for masked vector permutations (reductions are
+explicitly allowed to overlap sources, including the mask); `vcompress` requires
+`vm=1`; and `vid.v` requires `vs2=0`.  `sxrv_reads_vd` treats
+`vslideup/vslide1up` as always reading the old destination because elements below
+the slide offset are unchanged even under tail-agnostic policy.
+
+### 21.22.2 Execution: `sxrv_perm` and VFU multi-pass integration
+
+`rtl/sxrv/sxrv_perm.sv` is a new sequential cross-lane engine that uses the
+lanes' shared SFU read port and `wr2` write port.  It reads/writes one 64-bit
+granule at a time through the existing lane/SFU path, preserving the readiness
+frontier, bank arbitration, prestart/tail/mask policy, and VRF byte strobes.
+The VFU invokes it **once per destination register member** of an LMUL group:
+
+* the VFU's group loop already owns the destination group's readiness lifetime;
+  each engine pass writes one member and pulses the lane B-producer finish, so
+  the lane 0 mask write / register group lifetime bookkeeping is unchanged;
+* `sxrv_vfu` serialises the engine against the SFU (backend `perm_offer` /
+  `vfu_perm_busy` gates mirror the narrowing/widening engine), and uses the
+  existing masked-operation v0 prefetch path for masked reductions and masked
+  LMUL1/fractional permutations;
+* old-destination granules are read only when at least one destination element
+  needs preserving (`vta=0`, `vma=0`, nonzero `vstart`, or slideup lower
+  elements); tail-agnostic and mask-agnostic elements are written as ones and
+  fully computed registers are never read from the old mapping.  This keeps the
+  sequencer's `reads_vd` dependency contract exact.
+
+Element ordering is the architectural register-group order: register members
+are concatenated in increasing physical group order, each register is block-
+interleaved across the lanes by the same `(lane, granule, slot)` geometry as
+the lane datapath, and `vrgatherei16` maps its 16-bit index group through the
+EEW=16 geometry separately.  Reductions use a 64-bit integer reduction instance
+(SEW sign/zero extension followed by low-SEW masking, so all four SEW widths
+share one accumulator), the existing FP32 `sxrv_sfu_reduce` helper at SEW32,
+or a shared `sxrv_fp_macro` binary64 serial accumulator at SEW64 (max/min on
+binary64 use ordered bit comparisons with canonical qNaN propagation); the
+scalar seed is always included and an all-masked-off reduction returns the seed
+with zero flags.  `sxrv_sfu_reduce` was extended to accept an empty `elem_last`
+termination (valid low, last high) for that all-inactive case.
+
+`vcompress.vm`, `viota.m` and source mask reads preload the packed mask bits from
+lane 0's slice of the source register, bounded by the 2048-bit lane-slice
+capacity (`ELEMS*64` bits at baseline), and reject wider mask configurations at
+the VFU.  `vcompress` scans source mask bits once per destination pass and
+carries ranks across the register-group passes; `viota` carries its prefix count
+across passes with an initial prefix scan.  For `viota`, only mask-enabled source
+bits contribute and the masked-off destination elements follow the normal
+`vma` policy.
+
+### 21.22.3 Precise boundaries
+
+* FP reductions are implemented for SEW32 (shared FP32 reduction leaf) and
+  SEW64 (serial `sxrv_fp_macro` binary64 add for sums, ordered max/min compare);
+  both require the RNE `frm` sideband.  Widening reductions
+  (`vwredsum/vwredsumu`, `vfwredosum/vfwredusum`) remain unsupported and fault
+  with illegal-instruction cause 2 and tval.
+* Masked reductions/permutations above LMUL=1 remain refused by the existing
+  single-register mask-storage boundary; LMUL>1 unmasked reductions,
+  permutations and `vcompress`/`viota` (within the 2048-bit mask-source limit)
+  use the multi-member group path.
+* Nonzero `vstart` is refused precisely for reductions, `vcompress` and
+  `viota` (architecturally illegal for those forms); the slides and gathers
+  support nonzero `vstart` through the normal prestart-preserve policy.
+* Mask-to-mask prefix instructions (`vmsbf/vmsif/vmsof`), mask scalar reductions
+  (`vcpop/vfirst`) and scalar moves (`vmv.x.s/vmv.s.x/vfmv.*`) remain on their
+  existing precise-fault path; they are separate from the vector reduction and
+  permutation group implemented here.
+
+### 21.22.4 Verification
+
+* New `verif/tb_sxrv_perm.sv` (`make sim-perm`) checks **30 cases**: all eight
+  integer reductions, signed/unsigned min/max, masked and all-inactive
+  reductions, LMUL2 reduction, FP32 unordered/max and FP64 sum/max reductions,
+  `vid.v` masked and tail policy, `viota.m`, `vcompress.vm`,
+  `vrgather.vv/vx/vi/vrgatherei16.vv`, all slide forms with vstart/tail/mask
+  policy, SEW8 byte-element paths, SEW8 compress, fractional LMUL=1/2 gather
+  VLMAX/range behavior, and LMUL2 multi-pass gather/compress/iota.
+* `verif/tb_sxrv_lmul.sv` grows from 60 to **75 checks**: cross-lane group
+  sizes (reduction dst1/src2=LMUL/src1=1, EMUL=16 gather index groups, single
+  mask source for compress/iota, zero sources for vid) and overlap/alignment
+  legality for every new instruction, including masked `v0` overlap.
+* `verif/tb_sxrv_diff.sv` grows from 56 to **90 checks**.  New end-to-end cases
+  drive all eight integer reductions against a seed that separates signed from
+  unsigned min/max, all four FP32 reductions, an FP64 `vfredosum`, masked
+  reduction through a produced `v0` mask, `vrgather.vv/vx/vi`, masked
+  `vrgather`, all slides, `viota` from a produced mask, `vid.v`, `vcompress.vm`,
+  LMUL2 SEW64 `vrgather` over 300 elements (two destination passes and two-register
+  source/index groups), LMUL2 SEW64 `vredsum` over a 300-element group, and
+  precise fault checks for source overlap, misaligned LMUL2 groups, reserved
+  `vid.v` fields, and nonzero `vstart` on reductions/compression.
+* `tb_sxrv_sequencer` grows from 326 to **337 checks** after adding the
+  toolchain-assembled reduction/permutation words and classifier checks;
+  `verif/toolchain/rvv_encodings.S` grows to **103** instructions matched by
+  `make tc-encodings`.  `make lint` is clean, `make drivers` reports 64
+  modules, and `make sim-lmul` reports 75/0.
+
+## 21.23 Real-kernel mask cache, drain and shared-port statistics
+
+### 21.23.1 Backend counters and exposure
+
+Five 32-bit cumulative-from-reset counters are implemented in `sxrv_backend` and
+exported through `sxrv_core` to every core/SoC bench (the testbench connections
+are either captured or explicitly tied empty):
+
+| counter | condition counted |
+| --- | --- |
+| `perf_mask_drain_conflict_o` | cycles a v0 mask prefetch requests lane 0's drain port (`vfu_mk_drain_en[0]`) and is refused (`!vfu_mk_drain_gnt`) |
+| `perf_mask_drain_mem_conflict_o` | subset of the above where a memory/bridge owner is also busy (`hblsu_busy`, `holsu_busy` or `mxu_bridge_busy`) |
+| `perf_mask_dispatch_stall_o` | cycles a masked VALU offer is held by its VFU resource/port gate while the VFU itself is idle (a memory/bridge/mask-bank/SFU-engine collision, excluding ordinary VFU-busy serialisation) |
+| `perf_engine_sfu_conflict_o` | cycles any narrowing/widening/permutation engine is offered or active while the SFU is offered or active |
+| `perf_narrow_sfu_conflict_o` | the same restriction to the narrowing engine |
+
+These are observability outputs; none feeds control. They complement the five
+mask counters of §21.15 and let a real kernel answer the five questions that
+motivated the cache: hit rate, prefetch windows/busy cycles, lane-0 drain
+conflicts, masked-versus-unmasked VALU cost, and narrowing/SFU port contention.
+
+### 21.23.2 T58 real-kernel measurements
+
+`T58` in `verif/tb_sxrv_core.sv` loads a packed mask through the SEW8 load path
+(128 valid elements), then runs three kernel-shaped instruction streams at
+SEW64, LMUL=1, VL=128:
+
+1. **Memory kernel**: eight strips, each `vle64` A, `vle64` B, `vadd` C,
+   `vse64` C, over `0x2A000/0x2A800/0x2B000/0x2B800`; the unmasked and masked
+   twins use the same instruction stream except for the `v0.t` bit.
+2. **Compute-only kernel**: 32 back-to-back vector adds `v4 = v1 + v2`,
+   unmasked and masked.
+3. **Mixed narrow/SFU kernel**: eight pairs of `vnsrl.wi` and an SFU `vexp`
+   instruction to exercise the shared SFU lane port.
+
+The measured deltas (current RTL) are:
+
+| measurement | value |
+| --- | --- |
+| memory kernel cycles, unmasked / masked / delta | 875 / 933 / +58 (6.6%) |
+| compute-only 32 adds, unmasked / masked / delta | 1219 / 1251 / +32 (2.6%) |
+| memory kernel masked ops / hits / windows / busy | 8 / 7 / 1 / 10 |
+| all masked ops / hits / windows / busy cycles / invalidations | 40 / 39 / 1 / 42 / 0 |
+| drain conflict / drain-memory conflict | 0 / 0 |
+| masked VALU resource-gate stalls | 0 |
+| narrowing/SFU conflict / all-engine/SFU conflict | 3844 / 3844 |
+
+The single miss is the cold first masked add; the remaining 39 masked
+operations hit the one-entry cache, so the 40-operation workload sees a 97.5%
+hit rate with one prefetch window and no invalidation. The memory kernel's
+masked cost is 58 cycles over eight strips (about 7.25 cycles per masked add),
+while the compute-only loop pays 32 cycles for 32 adds (about 1.0 cycle per
+operation; 2.6% on top of the 1219-cycle unmasked stream). This is the
+expected shape of a one-entry cache: the cold prefetch is paid once, and
+each masked operation then pays only the mask read path/control overhead. The
+zero drain and drain-memory conflict counts confirm the existing dispatch gate
+keeps memory/bridge work from starting while the v0 prefetch owns the drain
+port; the counters are still exercised by the same path and would count a real
+overlap if one occurred. Masked VALU resource-gate stalls are also zero: offers
+are either accepted while the VFU is idle or wait behind the VFU's own busy
+serialisation, which the cycle deltas above measure directly. In the mixed
+kernel every narrowing op contends with
+the SFU (3844 cycles each for the narrowing-specific and all-engine counters,
+with the permutation engine idle), quantifying the shared-port serialisation
+boundary recorded in §21.16/§21.22.
+
+T58 adds four checks: both kernels retire without faults and produce the right
+result, the masked runs reuse the cached v0 (at least 40 ops, hits bounded by
+ops and at least `ops - 1`), the masked runs issued prefetch drain windows and
+busy cycles, and the mixed narrow/SFU kernel recorded shared-port contention.
+The counters are core-level observability; the CVA6 overlay still has no
+architectural performance-CSR exposure for them. The one-entry cache capacity
+is therefore unchanged: these numbers justify keeping the single entry and the
+existing drain path rather than adding a second entry or a dedicated VRF read
+port. At this point `make sim-int-core` reports lane 166/0, core 918/0 and
+differential 90/0; `make sim-perm` 30/0, `sim-lmul` 75/0, `sim-mask-cache`
+21/0, `sim-fp8cvt` 103/0, `sim-core32` 152/0, `sim-shim` 83/0, `make lint`
+clean, `make drivers` 64 modules, `make tc-encodings` 103/103, and `make
+soc-elab` clean.

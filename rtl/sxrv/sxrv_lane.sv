@@ -155,6 +155,12 @@ module sxrv_lane #(
     input  logic [sxrv_pkg::PR_BITS-1:0] widen_pr_dst_hi_i,
     input  logic                         widen_wr_hi_i,
     input  logic                         widen_done_i,
+    // Reduction/permutation engine sideband (VFU): shares the SFU read/wr2 write
+    // port and selects one destination group member per engine pass.
+    input  logic                         perm_start_i,
+    input  logic                         perm_active_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] perm_pr_dst_i,
+    input  logic                         perm_done_i,
     // The requested rounding mode cannot be honoured by the compiled macro-cell. Raised on the
     // start cycle so the VFU turns it into a precise fault instead of a silently rounded result.
     output logic                         fault_o,
@@ -622,7 +628,7 @@ module sxrv_lane #(
   // conversion read is gated by the same per-granule source-readiness frontier.
   assign sfu_cvt_op    = sxrv_sfu_pkg::sfu_op_is_cvt(sfu_op_i);
   logic eng_active;
-  assign eng_active    = cvt_active_i || narrow_active_i || widen_active_i;
+  assign eng_active    = cvt_active_i || narrow_active_i || widen_active_i || perm_active_i;
   assign sfu_rd_en_m   = eng_active ? cvt_rd_en_i   : sfu_rd_en_req;
   assign sfu_rd_reg_m  = eng_active ? cvt_rd_reg_i  : sfu_rd_reg_req;
   assign sfu_rd_elem_m = eng_active ? cvt_rd_elem_i : sfu_rd_elem_req;
@@ -630,7 +636,8 @@ module sxrv_lane #(
   assign sfu_wr_elem_m = eng_active ? cvt_wr_elem_i : sfu_wr_elem;
   assign sfu_wr_data_m = eng_active ? cvt_wr_data_i : sfu_wr_data;
   assign sfu_wr_be_m   = eng_active ? cvt_wr_be_i   : sfu_wr_be;
-  assign sfu_done_m    = widen_active_i ? widen_done_i :
+  assign sfu_done_m    = perm_active_i ? perm_done_i :
+                         widen_active_i ? widen_done_i :
                          narrow_active_i ? narrow_done_i :
                          (cvt_active_i ? cvt_lane_done_i : sfu_done_int);
 
@@ -659,9 +666,11 @@ module sxrv_lane #(
   assign sfu_dst_cur   = sfu_start_i ? sfu_pr_dst_i : sfu_dst_q;
   logic [sxrv_pkg::PR_BITS-1:0] eng_dst_b;
   logic [sxrv_pkg::PR_BITS-1:0] eng_start_b_dst;
-  assign eng_dst_b     = widen_active_i ? (widen_wr_hi_i ? widen_pr_dst_hi_i : pr_dst_i) :
-                         ((narrow_start_i || narrow_active_i) ? narrow_pr_dst_i : sfu_dst_cur);
-  assign eng_start_b_dst = (widen_start_i || widen_done_i) ? widen_pr_dst_hi_i : eng_dst_b;
+  assign eng_dst_b     = (perm_active_i || perm_start_i) ? perm_pr_dst_i :
+                         (widen_active_i ? (widen_wr_hi_i ? widen_pr_dst_hi_i : pr_dst_i) :
+                          ((narrow_start_i || narrow_active_i) ? narrow_pr_dst_i : sfu_dst_cur));
+  assign eng_start_b_dst = perm_start_i ? perm_pr_dst_i :
+                           ((widen_start_i || widen_done_i) ? widen_pr_dst_hi_i : eng_dst_b);
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)          sfu_dst_q <= '0;
@@ -710,7 +719,7 @@ module sxrv_lane #(
       .finish_i      (done_o || widen_done_i),
       .writes_vreg_i (writes_vreg_i),
       .pr_dst_i      (pr_dst_i),
-      .start_b_i     (sfu_start_i || narrow_start_i || widen_start_i),
+      .start_b_i     (sfu_start_i || narrow_start_i || widen_start_i || perm_start_i),
       .writes_vreg_b_i(1'b1),
       .pr_dst_b_i    (eng_start_b_dst),
       .finish_b_i    (sfu_done_m),

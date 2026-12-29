@@ -216,7 +216,17 @@ module tb_sxrv_diff;
       .perf_dual_o       (perf_dual),
       .perf_elem_o       (),
       .perf_compute_o    (),
-      .perf_stall_o      ()
+      .perf_stall_o      (),
+      .perf_mask_ops_o           (),
+      .perf_mask_hits_o          (),
+      .perf_mask_windows_o       (),
+      .perf_mask_busy_o          (),
+      .perf_mask_inval_o         (),
+      .perf_mask_drain_conflict_o     (),
+      .perf_mask_drain_mem_conflict_o (),
+      .perf_mask_dispatch_stall_o     (),
+      .perf_engine_sfu_conflict_o     (),
+      .perf_narrow_sfu_conflict_o     ()
   );
 
   logic ram_tb_we;
@@ -1330,6 +1340,390 @@ module tb_sxrv_diff;
         check("targeted: general/fractional LMUL leaves the free list balanced",
               free_pr == free_before);
       end
+
+
+      // ---- vector reductions and permutations (I5c) ----
+      begin : red_perm_tests
+        localparam logic [31:0] RA   = 32'h8003_9000;
+        localparam logic [31:0] RB   = 32'h8003_9400;
+        localparam logic [31:0] ROLD = 32'h8003_9800;
+        localparam logic [31:0] RO   = 32'h8003_9C00;
+        localparam logic [31:0] RA2  = 32'h8003_B000;
+        localparam logic [31:0] RB2  = 32'h8003_C000;
+        localparam logic [31:0] RO2  = 32'h8003_D000;
+        logic [31:0] rv [0:31];
+        logic [63:0] rdv [0:511];
+        logic [63:0] rid [0:511];
+        logic [31:0] gotv, ref32, seedv;
+        logic [63:0] got64, unused2, csr_val2;
+        logic [63:0] g64, w64, ref64;
+        int unsigned j, k, bad2, fc2;
+        bit lok2;
+
+        fc2 = fault_count;
+        vset_config(64'd32, 8'hD0); // e32, m1, ta, ma
+        seedv = 32'h8000_0000;
+        for (i = 0; i < 32; i++) begin
+          rv[i] = 32'(i + 1);
+          wr32(RA + 4*i, rv[i]);
+          wr32(RB + 4*i, (i == 0) ? seedv : 32'd0);
+          wr32(ROLD + 4*i, 32'h7000_0000 + 32'(i));
+        end
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd1, 5'd10), 64'(RA), 64'd0, unused2, lok2);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(RB), 64'd0, unused2, lok2);
+
+        // All eight integer single-width reductions over 32 elements, with a seed
+        // that distinguishes signed from unsigned min/max.  Destination tail is
+        // tail-agnostic (all ones) under ta/ma.
+        for (int unsigned opi = 0; opi < 8; opi++) begin
+          ref32 = seedv;
+          for (j = 0; j < 32; j++) begin
+            case (opi)
+              0: ref32 = ref32 + rv[j];
+              1: ref32 = ref32 & rv[j];
+              2: ref32 = ref32 | rv[j];
+              3: ref32 = ref32 ^ rv[j];
+              4: if (rv[j] < ref32) ref32 = rv[j];
+              5: if ($signed(rv[j]) < $signed(ref32)) ref32 = rv[j];
+              6: if (rv[j] > ref32) ref32 = rv[j];
+              default: if ($signed(rv[j]) > $signed(ref32)) ref32 = rv[j];
+            endcase
+          end
+          issue_word(enc_vop(6'(opi), sxrv_pkg::F3_OPMVV, 5'd2, 5'd1, 5'd4),
+                     64'd0, 64'd0, unused2, lok2);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(RO), 64'd0, unused2, lok2);
+          bad2 = 0;
+          rd32(RO, gotv);
+          if (gotv !== ref32) bad2++;
+          for (i = 1; i < 32; i++) begin
+            rd32(RO + 4*i, gotv);
+            if (gotv !== 32'hFFFF_FFFF) bad2++;
+          end
+          check($sformatf("targeted: integer reduction op %0d result and ta tail", opi), bad2 == 0);
+        end
+
+        // Masked reduction: v0 = (v1 != 0), source has nonzero only at odd indices.
+        for (i = 0; i < 32; i++) begin
+          rv[i] = i[0] ? 32'(i + 1) : 32'd0;
+          wr32(RA + 4*i, rv[i]);
+        end
+        for (i = 0; i < 32; i++) wr32(RB + 4*i, (i == 0) ? 32'd100 : 32'd0);
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd1, 5'd10), 64'(RA), 64'd0, unused2, lok2);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(RB), 64'd0, unused2, lok2);
+        issue_word(enc_vop(6'h19, sxrv_pkg::F3_OPIVI, 5'd0, 5'd1, 5'd0),
+                   64'd0, 64'd0, unused2, lok2); // vmsne.vi v0,v1,0
+        issue_word({6'h00, 1'b0, 5'd1, 5'd4, 3'b010, 5'd2, OPC_OP_V},
+                   64'd0, 64'd0, unused2, lok2); // masked vredsum
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(RO), 64'd0, unused2, lok2);
+        rd32(RO, gotv);
+        // 100 + (2+4+...+32) = 100 + 272 = 372
+        check("targeted: masked vredsum.vs uses produced v0 mask", gotv == 32'd372);
+
+        // FP32 reductions: ordered/unordered sum, max, min (all exactly representable).
+        for (i = 0; i < 32; i++)
+          wr32(RA + 4*i, sxrv_pkg::sxrv_real_to_f32(real'(i + 1)));
+        wr32(RB, sxrv_pkg::sxrv_real_to_f32(0.5));
+        for (i = 1; i < 32; i++) wr32(RB + 4*i, 32'd0);
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd1, 5'd10), 64'(RA), 64'd0, unused2, lok2);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(RB), 64'd0, unused2, lok2);
+        for (int unsigned fpi = 0; fpi < 4; fpi++) begin
+          logic [5:0] f6v;
+          logic [31:0] expf;
+          f6v = (fpi == 0) ? 6'h01 : (fpi == 1) ? 6'h03 : (fpi == 2) ? 6'h07 : 6'h05;
+          expf = (fpi == 0 || fpi == 1) ? sxrv_pkg::sxrv_real_to_f32(528.5)
+               : (fpi == 2) ? sxrv_pkg::sxrv_real_to_f32(32.0)
+               : sxrv_pkg::sxrv_real_to_f32(0.5);
+          issue_word(enc_vop(f6v, sxrv_pkg::F3_OPFVV, 5'd2, 5'd1, 5'd4),
+                     64'd0, 64'd0, unused2, lok2);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(RO), 64'd0, unused2, lok2);
+          rd32(RO, gotv);
+          check($sformatf("targeted: FP32 reduction f6=%0h result", f6v), gotv == expf);
+        end
+
+        // FP64 reduction: 0.5 + 1.0 + 2.0 + 3.0 + 4.0 = 10.5.
+        begin
+          logic [63:0] fvals [0:4];
+          fvals[0] = 64'h3FE0_0000_0000_0000; // 0.5 seed
+          fvals[1] = 64'h3FF0_0000_0000_0000; // 1.0
+          fvals[2] = 64'h4000_0000_0000_0000; // 2.0
+          fvals[3] = 64'h4008_0000_0000_0000; // 3.0
+          fvals[4] = 64'h4010_0000_0000_0000; // 4.0
+          for (i = 0; i < 4; i++) wr64(RA + 8*i, fvals[i + 1]);
+          wr64(RB, fvals[0]);
+          wr64(RO, 64'd0);
+          vset_config(64'd4, 8'hD8); // e64 m1 ta,ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd1, 5'd10), 64'(RA), 64'd0, unused2, lok2);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(RB), 64'd0, unused2, lok2);
+          issue_word(enc_vop(6'h03, sxrv_pkg::F3_OPFVV, 5'd2, 5'd1, 5'd4),
+                     64'd0, 64'd0, unused2, lok2);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(RO), 64'd0, unused2, lok2);
+          rd64(RO, got64);
+          check("targeted: FP64 vfredosum.vs matches binary64 reference",
+                got64 == 64'h4025_0000_0000_0000);
+        end
+
+        // Permutations at SEW32 LMUL1.
+        for (i = 0; i < 32; i++) begin
+          rv[i] = 32'h1000_0000 + 32'(i);
+          wr32(RA + 4*i, rv[i]);
+          wr32(ROLD + 4*i, 32'h2000_0000 + 32'(i));
+        end
+        begin
+          int unsigned idxs [0:31];
+          for (i = 0; i < 32; i++) begin
+            idxs[i] = (i * 7 + 3) % 32;
+            if (i == 31) idxs[i] = 512; // out of architectural range
+            wr32(RB + 4*i, 32'(idxs[i]));
+          end
+          vset_config(64'd32, 8'hD0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd1, 5'd10), 64'(RA), 64'd0, unused2, lok2);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(RB), 64'd0, unused2, lok2);
+          issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVV, 5'd2, 5'd1, 5'd3),
+                     64'd0, 64'd0, unused2, lok2);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(RO), 64'd0, unused2, lok2);
+          bad2 = 0;
+          for (i = 0; i < 32; i++) begin
+            rd32(RO + 4*i, gotv);
+            ref32 = (idxs[i] < 32) ? (32'h1000_0000 + idxs[i]) : 32'd0;
+            if (gotv !== ref32) bad2++;
+          end
+          check("targeted: vrgather.vv matches index reference (out-of-range zero)", bad2 == 0);
+        end
+
+        issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX, 5'd2, 5'd1, 5'd10),
+                   64'd7, 64'd0, unused2, lok2);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 32; i++) begin
+          rd32(RO + 4*i, gotv);
+          if (gotv !== (32'h1000_0000 + 7)) bad2++;
+        end
+        check("targeted: vrgather.vx broadcasts scalar index", bad2 == 0);
+
+        issue_word({6'h0c, 1'b1, 5'd1, 5'd5, 3'b011, 5'd2, OPC_OP_V},
+                   64'd0, 64'd0, unused2, lok2);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 32; i++) begin
+          rd32(RO + 4*i, gotv);
+          if (gotv !== (32'h1000_0000 + 5)) bad2++;
+        end
+        check("targeted: vrgather.vi broadcasts immediate index", bad2 == 0);
+
+        // Slides with nonzero vstart/tail/mask paths.
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(ROLD), 64'd0, unused2, lok2);
+        vset_config(64'd24, 8'h10); // e32, m1, tu, mu
+        issue_word(enc_vop(6'h0e, sxrv_pkg::F3_OPIVX, 5'd2, 5'd1, 5'd10),
+                   64'd5, 64'd0, unused2, lok2); // vslideup.vx offset 5
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 32; i++) begin
+          rd32(RO + 4*i, gotv);
+          ref32 = (i < 5) ? (32'h2000_0000 + i) :
+                  (i < 24) ? (32'h1000_0000 + (i - 5)) : (32'h2000_0000 + i);
+          if (gotv !== ref32) bad2++;
+        end
+        check("targeted: vslideup.vx unchanged below offset, computes body, preserves tail", bad2 == 0);
+
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(ROLD), 64'd0, unused2, lok2);
+        vset_config(64'd24, 8'h10);
+        issue_word(enc_vop(6'h0f, sxrv_pkg::F3_OPIVI, 5'd2, 5'd1, 5'd7),
+                   64'd0, 64'd0, unused2, lok2); // vslidedown.vi 7
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 32; i++) begin
+          rd32(RO + 4*i, gotv);
+          ref32 = (i < 24) ? (32'h1000_0000 + (i + 7)) : (32'h2000_0000 + i);
+          if (gotv !== ref32) bad2++;
+        end
+        check("targeted: vslidedown.vi shifts body and preserves tail", bad2 == 0);
+
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(ROLD), 64'd0, unused2, lok2);
+        vset_config(64'd24, 8'h10);
+        issue_word(enc_vop(6'h0e, sxrv_pkg::F3_OPMVX, 5'd2, 5'd1, 5'd10),
+                   64'hDEAD_BEEF, 64'd0, unused2, lok2); // vslide1up.vx
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 32; i++) begin
+          rd32(RO + 4*i, gotv);
+          ref32 = (i == 0) ? 32'hDEAD_BEEF :
+                  (i < 24) ? (32'h1000_0000 + (i - 1)) : (32'h2000_0000 + i);
+          if (gotv !== ref32) bad2++;
+        end
+        check("targeted: vslide1up.vx inserts scalar and preserves tail", bad2 == 0);
+
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(ROLD), 64'd0, unused2, lok2);
+        vset_config(64'd24, 8'h10);
+        issue_word(enc_vop(6'h0f, sxrv_pkg::F3_OPMVX, 5'd2, 5'd1, 5'd10),
+                   64'hCAFE_BABE, 64'd0, unused2, lok2); // vslide1down.vx
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 32; i++) begin
+          rd32(RO + 4*i, gotv);
+          ref32 = (i < 23) ? (32'h1000_0000 + (i + 1)) :
+                  (i == 23) ? 32'hCAFE_BABE : (32'h2000_0000 + i);
+          if (gotv !== ref32) bad2++;
+        end
+        check("targeted: vslide1down.vx inserts scalar at vl-1 and preserves tail", bad2 == 0);
+
+        // viota.m from a produced mask.
+        for (i = 0; i < 32; i++) wr32(RB + 4*i, (i[0] == 1'b0) ? 32'd5 : 32'd0);
+        vset_config(64'd24, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(RB), 64'd0, unused2, lok2);
+        issue_word(enc_vop(6'h19, sxrv_pkg::F3_OPIVI, 5'd0, 5'd4, 5'd0),
+                   64'd0, 64'd0, unused2, lok2);
+        issue_word(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, 5'd2, 5'd0, 5'd16),
+                   64'd0, 64'd0, unused2, lok2);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 24; i++) begin
+          rd32(RO + 4*i, gotv);
+          if (gotv !== 32'((i + 1) / 2)) bad2++;
+        end
+        check("targeted: viota.m prefix sum from compare mask", bad2 == 0);
+
+        // vid.v
+        vset_config(64'd24, 8'hD0);
+        issue_word(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, 5'd2, 5'd0, 5'd17),
+                   64'd0, 64'd0, unused2, lok2);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 24; i++) begin
+          rd32(RO + 4*i, gotv);
+          if (gotv !== 32'(i)) bad2++;
+        end
+        check("targeted: vid.v writes element indices", bad2 == 0);
+
+        // vcompress.vm from the compare mask (even indices active), tail preserved.
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(ROLD), 64'd0, unused2, lok2);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(RB), 64'd0, unused2, lok2);
+        issue_word(enc_vop(6'h19, sxrv_pkg::F3_OPIVI, 5'd0, 5'd4, 5'd0),
+                   64'd0, 64'd0, unused2, lok2);
+        vset_config(64'd24, 8'h10); // tu, mu for tail preserve
+        issue_word(enc_vop(6'h17, sxrv_pkg::F3_OPMVV, 5'd2, 5'd1, 5'd0),
+                   64'd0, 64'd0, unused2, lok2);
+        vset_config(64'd24, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 24; i++) begin
+          rd32(RO + 4*i, gotv);
+          if (i < 12) ref32 = 32'h1000_0000 + 32'(2*i);
+          else        ref32 = 32'h2000_0000 + 32'(i);
+          if (gotv !== ref32) bad2++;
+        end
+        check("targeted: vcompress.vm packs selected elements and preserves tail", bad2 == 0);
+
+        // Masked vrgather integration path (v0 prefetch + vma=0 preserve).
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(RB), 64'd0, unused2, lok2);
+        issue_word(enc_vop(6'h19, sxrv_pkg::F3_OPIVI, 5'd0, 5'd4, 5'd0),
+                   64'd0, 64'd0, unused2, lok2); // v0 = even
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(ROLD), 64'd0, unused2, lok2);
+        vset_config(64'd16, 8'h10); // within the first 16 elements, masked gather preserve
+        issue_word({6'h0c, 1'b0, 5'd1, 5'd3, 3'b000, 5'd2, OPC_OP_V},
+                   64'd0, 64'd0, unused2, lok2);
+        vset_config(64'd32, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd5), 64'(RO), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 32; i++) begin
+          rd32(RO + 4*i, gotv);
+          if (i < 16) begin
+            if (i[0] == 1'b0) ref32 = 32'h1000_0000 + ((i * 7 + 3) % 32);
+            else              ref32 = 32'h2000_0000 + 32'(i);
+          end else ref32 = 32'h2000_0000 + 32'(i);
+          if (gotv !== ref32) bad2++;
+        end
+        check("targeted: masked vrgather.vv honors mask and preserves inactive/tail", bad2 == 0);
+
+        // LMUL2 SEW64 vrgather across 300 elements: exercises RAT group
+        // descriptors, the two destination-member engine passes, and two-register
+        // source/index groups.
+        for (i = 0; i < 512; i++) begin
+          rdv[i] = 64'h1111_0000_0000_0000 + 64'(i);
+          rid[i] = (((i < 300) ? i : 0) * 11 + 5) % 300;
+        end
+        for (i = 0; i < 300; i++) begin
+          wr64(RA2 + 8*i, rdv[i]);
+          wr64(RB2 + 8*i, rid[i]);
+        end
+        vset_config(64'd256, 8'hD8); // SEW64 LM1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(RA2), 64'd0, unused2, lok2);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(RB2), 64'd0, unused2, lok2);
+        vset_config(64'd44, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd3, 5'd10), 64'(RA2 + 2048), 64'd0, unused2, lok2);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd5, 5'd10), 64'(RB2 + 2048), 64'd0, unused2, lok2);
+        vset_config(64'd300, 8'hD9); // SEW64 LM2 ta,ma
+        issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVV, 5'd6, 5'd2, 5'd4),
+                   64'd0, 64'd0, unused2, lok2);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(RO2), 64'd0, unused2, lok2);
+        vset_config(64'd44, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(RO2 + 2048), 64'd0, unused2, lok2);
+        bad2 = 0;
+        for (i = 0; i < 300; i++) begin
+          rd64(RO2 + 8*i, got64);
+          ref64 = rdv[rid[i]];
+          if (got64 !== ref64) bad2++;
+        end
+        check("targeted: LMUL2 SEW64 vrgather group multi-pass matches reference", bad2 == 0);
+
+        // LMUL2 SEW64 reduction over a two-register source group.
+        for (i = 0; i < 300; i++) wr64(RA2 + 8*i, 64'h0000_0000_0000_0000 + 64'(i + 1));
+        wr64(RB2, 64'd7);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(RA2), 64'd0, unused2, lok2);
+        vset_config(64'd44, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd3, 5'd10), 64'(RA2 + 2048), 64'd0, unused2, lok2);
+        vset_config(64'd1, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(RB2), 64'd0, unused2, lok2);
+        vset_config(64'd300, 8'hD9);
+        // vredsum.vs v5, v2, v4 (vs2 group v2/v3, scalar seed v4)
+        issue_word(enc_vop(6'h00, sxrv_pkg::F3_OPMVV, 5'd5, 5'd2, 5'd4),
+                   64'd0, 64'd0, unused2, lok2);
+        vset_config(64'd1, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd5, 5'd10), 64'(RO2), 64'd0, unused2, lok2);
+        rd64(RO2, got64);
+        // 7 + sum(1..300) = 7 + 45150 = 45157
+        check("targeted: LMUL2 SEW64 vredsum reads full source group", got64 == 64'd45157);
+
+        // Precise illegal encodings / legality boundaries.
+        vset_config(64'd32, 8'hD0);
+        issue_expect_fault(enc_vop(6'h0c, sxrv_pkg::F3_OPIVV, 5'd1, 5'd1, 5'd3),
+                           "vrgather dest overlaps data source");
+        issue_expect_fault(enc_vop(6'h0e, sxrv_pkg::F3_OPIVX, 5'd1, 5'd1, 5'd10),
+                           "vslideup dest overlaps source");
+        issue_expect_fault({6'h14, 1'b1, 5'd1, 5'd17, 3'b010, 5'd2, OPC_OP_V},
+                           "vid.v with nonzero vs2 field");
+        vset_config(64'd64, 8'hD9);
+        issue_expect_fault(enc_vop(6'h0c, sxrv_pkg::F3_OPIVV, 5'd5, 5'd4, 5'd6),
+                           "LMUL2 vrgather misaligned destination");
+        // vred with nonzero vstart is architecturally illegal.
+        vset_config(64'd32, 8'hD0);
+        csr_write(sxrv_pkg::CSR_VSTART, 64'd1);
+        issue_expect_fault(enc_vop(6'h00, sxrv_pkg::F3_OPMVV, 5'd2, 5'd1, 5'd4),
+                           "vredsum with nonzero vstart");
+        csr_write(sxrv_pkg::CSR_VSTART, 64'd0);
+        vset_config(64'd32, 8'hD0);
+        csr_write(sxrv_pkg::CSR_VSTART, 64'd1);
+        issue_expect_fault(enc_vop(6'h17, sxrv_pkg::F3_OPMVV, 5'd2, 5'd1, 5'd0),
+                           "vcompress with nonzero vstart");
+        csr_write(sxrv_pkg::CSR_VSTART, 64'd0);
+        vset_config(64'd32, 8'hD0);
+        check("targeted: reduction/permutation free list balanced",
+              (free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS)));
+      end
+
     end
 
     $display("---------------------------------------------");

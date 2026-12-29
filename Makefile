@@ -85,6 +85,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mask_cache.sv \
         rtl/sxrv/sxrv_cvt.sv rtl/sxrv/sxrv_narrow.sv rtl/sxrv/sxrv_widen.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
+        rtl/sxrv/sxrv_perm.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
         rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_pe.sv rtl/sxrv/sxrv_mx_acc.sv \
         rtl/sxrv/sxrv_mx_acc_pool.sv rtl/sxrv/sxrv_mx_operand.sv \
@@ -121,7 +122,7 @@ SOC_DEFS   ?=
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
-        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
+        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -158,6 +159,9 @@ lint:
 	  $(PKG) rtl/sxrv/sxrv_elem_policy.sv rtl/sxrv/sxrv_int_narrow.sv rtl/sxrv/sxrv_narrow.sv || exit 1
 	@echo "lint sxrv_widen"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_widen \
 	  $(PKG) rtl/sxrv/sxrv_elem_policy.sv rtl/sxrv/sxrv_int_widen.sv rtl/sxrv/sxrv_widen.sv || exit 1
+	@echo "lint sxrv_perm"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_perm \
+	  $(PKG) rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_reduce.sv \
+	  rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_perm.sv || exit 1
 	@echo "lint sxrv_core"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_core $(CORE) || exit 1
 	@for top in sxrv_mx_pe sxrv_mx_acc; do \
 	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top $(MX) || exit 1; \
@@ -294,6 +298,13 @@ sim-lmul:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_lmul --Mdir $(BUILD)/obj_lmul \
 	  -o sim_lmul $(PKG) rtl/sxrv/sxrv_rat.sv verif/tb_sxrv_lmul.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_lmul/sim_lmul
+
+sim-perm:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_perm --Mdir $(BUILD)/obj_perm \
+	  -o sim_perm $(PKG) rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_reduce.sv \
+	  rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_perm.sv verif/tb_sxrv_perm.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_perm/sim_perm
 
 sim-int-div:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -708,7 +719,7 @@ regress-cva6-prepare:
 # only checks that look at the adder's three structures or at the ALU per width. The
 # end-to-end integer run (sim-int-core) is not, because `sim` and `sim-diff` already cover it.
 check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sim-fp8cvt sfu-gen-check area anchors overlay gen-check tc-encodings \
-      sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-mul-csa sim-int-narrow sim-int-widen sim-int-pipe sim-int-div sim-lmul sim-mask-cache formal-int-adder formal-int-alu
+      sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-mul-csa sim-int-narrow sim-int-widen sim-int-pipe sim-int-div sim-lmul sim-perm sim-mask-cache formal-int-adder formal-int-alu
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

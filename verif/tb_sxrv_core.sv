@@ -135,6 +135,9 @@ module tb_sxrv_core #(
   logic              tb_flush;        // the redirect CVA6 would drive: a kill with no fault behind it
   logic [31:0]       perf_mask_ops, perf_mask_hits, perf_mask_windows;
   logic [31:0]       perf_mask_busy, perf_mask_inval;
+  logic [31:0]       perf_mask_drain_conflict, perf_mask_drain_mem_conflict;
+  logic [31:0]       perf_mask_dispatch_stall, perf_engine_sfu_conflict;
+  logic [31:0]       perf_narrow_sfu_conflict;
 
   sxrv_core #(
       .N_LANES    (L4),
@@ -255,7 +258,12 @@ module tb_sxrv_core #(
       .perf_mask_hits_o (perf_mask_hits),
       .perf_mask_windows_o(perf_mask_windows),
       .perf_mask_busy_o (perf_mask_busy),
-      .perf_mask_inval_o(perf_mask_inval)
+      .perf_mask_inval_o(perf_mask_inval),
+      .perf_mask_drain_conflict_o(perf_mask_drain_conflict),
+      .perf_mask_drain_mem_conflict_o(perf_mask_drain_mem_conflict),
+      .perf_mask_dispatch_stall_o(perf_mask_dispatch_stall),
+      .perf_engine_sfu_conflict_o(perf_engine_sfu_conflict),
+      .perf_narrow_sfu_conflict_o(perf_narrow_sfu_conflict)
   );
 
   // Optional random AXI backpressure for T28: both ports pass through channel enables that are
@@ -562,7 +570,12 @@ module tb_sxrv_core #(
       .perf_mask_hits_o          (),
       .perf_mask_windows_o       (),
       .perf_mask_busy_o          (),
-      .perf_mask_inval_o         ()
+      .perf_mask_inval_o         (),
+      .perf_mask_drain_conflict_o      (),
+      .perf_mask_drain_mem_conflict_o  (),
+      .perf_mask_dispatch_stall_o      (),
+      .perf_engine_sfu_conflict_o      (),
+      .perf_narrow_sfu_conflict_o      ()
   );
 
   sxrv_axi_ram #(
@@ -7156,6 +7169,198 @@ module tb_sxrv_core #(
         end
       end
       check("T57 free list whole after widening legality checks", free_pr == 8'd32);
+    end
+
+    // ------------------- T58 real-kernel mask-cache / drain / port-collision statistics
+    // A strip-mined masked vs unmasked VALU kernel, a compute-only VALU kernel and a
+    // mixed narrowing/SFU sequence.  The counters answer the five questions the mask
+    // cache review asked for before investing in cache capacity or a dedicated VRF read
+    // port: hit rate, prefetch busy cycles, lane-0 drain conflicts, masked-VALU dispatch
+    // stalls relative to the unmasked twin, and narrowing/SFU shared-port contention.
+    begin : t58_mask_stats
+      localparam int unsigned KS_A    = 32'h2A000;
+      localparam int unsigned KS_B    = 32'h2A800;
+      localparam int unsigned KS_C    = 32'h2B000;
+      localparam int unsigned KS_MASK = 32'h2B800;
+      localparam int unsigned KS_VL   = 128;
+      localparam int unsigned KS_NSTRIP = 8;
+      localparam logic [63:0] VT_64   = 64'h0000_0000_0000_00D8; // e64 m1 ta,ma
+      localparam logic [63:0] VT_32   = 64'h0000_0000_0000_00D0; // e32 m1 ta,ma
+      logic [63:0] gotv;
+      logic [31:0] idn;
+      int unsigned um_cyc, m_cyc, um_cyc2, m_cyc2;
+      int unsigned ops0, hits0, win0, busy0, inv0, dc0, dmc0, ds0, nsc0, esc0;
+      int unsigned ops1, hits1, win1, busy1, inv1, dc1, dmc1, ds1;
+      int unsigned ops2, hits2, win2, busy2, inv2, dc2, dmc2, ds2;
+      int unsigned nsc1, esc1;
+      int unsigned fc0, bad;
+      bit ok;
+
+      // A=1, B=2 -> C=3; mask bytes all ones for the first 128 bits.
+      for (int unsigned i = 0; i < KS_VL; i++) begin
+        poke64(KS_A + 8*i, 64'd1);
+        poke64(KS_B + 8*i, 64'd2);
+        poke64(KS_C + 8*i, 64'd0);
+      end
+      for (int unsigned i = 0; i < 8; i++)
+        poke64(KS_MASK + 8*i, (i < 2) ? 64'hFFFF_FFFF_FFFF_FFFF : 64'd0);
+
+      // Load v0 as packed mask bytes at SEW8 (the load path writes the architectural
+      // packed-bit layout into lane 0's slice), then return to e64/m1.
+      issue(enc_vld8(5'd0, 5'd0), 8'd0, 64'(KS_MASK), 64'd64, 64'h0000_0000_0000_0000);
+      wait_idle(40000);
+      // Seed v1/v2 for the compute-only kernel and make sure v0's cached mask is warm
+      // only after the first masked operation (we do the memory kernel first).
+      issue(enc_vld(5'd1, 5'd0), 8'd1, 64'(KS_A), 64'(KS_VL), VT_64);
+      issue(enc_vld(5'd2, 5'd0), 8'd2, 64'(KS_B), 64'(KS_VL), VT_64);
+      wait_idle(40000);
+
+      fc0 = fault_cnt;
+      idn = 32'd10;
+
+      // ---- unmasked memory kernel, 8 strips of load/load/add/store ----
+      um_cyc = 0;
+      begin
+        int unsigned c0;
+        c0 = cyc;
+        for (int unsigned s = 0; s < KS_NSTRIP; s++) begin
+          push(enc_vld(5'd1, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_64);
+          push(enc_vld(5'd2, 5'd0), 8'(idn++), 64'(KS_B), 64'(KS_VL), VT_64);
+          push(enc_vvv(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2),
+               8'(idn++), 64'd0, 64'(KS_VL), VT_64);
+          push(enc_vst(5'd3, 5'd0), 8'(idn++), 64'(KS_C), 64'(KS_VL), VT_64);
+        end
+        i_valid = 1'b0;
+        i_vtype = 64'h0;
+        i_vstart = 16'd0;
+        @(negedge clk);
+        wait_idle(400000);
+        um_cyc = cyc - c0;
+      end
+      peek64(KS_C, gotv);
+      ok = (gotv == 64'd3);
+
+      // Snapshot the counters before the masked twin.
+      @(negedge clk);
+      ops0 = perf_mask_ops; hits0 = perf_mask_hits; win0 = perf_mask_windows;
+      busy0 = perf_mask_busy; inv0 = perf_mask_inval;
+      dc0 = perf_mask_drain_conflict; dmc0 = perf_mask_drain_mem_conflict;
+      ds0 = perf_mask_dispatch_stall; nsc0 = perf_narrow_sfu_conflict;
+      esc0 = perf_engine_sfu_conflict;
+
+      // ---- masked memory kernel: same instruction stream, vadd uses v0.t ----
+      begin
+        int unsigned c0;
+        c0 = cyc;
+        for (int unsigned s = 0; s < KS_NSTRIP; s++) begin
+          push(enc_vld(5'd1, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_64);
+          push(enc_vld(5'd2, 5'd0), 8'(idn++), 64'(KS_B), 64'(KS_VL), VT_64);
+          push(enc_vvv_m(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2),
+               8'(idn++), 64'd0, 64'(KS_VL), VT_64);
+          push(enc_vst(5'd3, 5'd0), 8'(idn++), 64'(KS_C), 64'(KS_VL), VT_64);
+        end
+        i_valid = 1'b0;
+        i_vtype = 64'h0;
+        i_vstart = 16'd0;
+        @(negedge clk);
+        wait_idle(400000);
+        m_cyc = cyc - c0;
+      end
+      peek64(KS_C, gotv);
+      if (gotv != 64'd3) ok = 1'b0;
+      @(negedge clk);
+      ops1 = perf_mask_ops; hits1 = perf_mask_hits; win1 = perf_mask_windows;
+      busy1 = perf_mask_busy; inv1 = perf_mask_inval;
+      dc1 = perf_mask_drain_conflict; dmc1 = perf_mask_drain_mem_conflict;
+      ds1 = perf_mask_dispatch_stall;
+
+      // ---- compute-only VALU kernel: 32 back-to-back adds, unmasked vs masked ----
+      begin
+        int unsigned c0;
+        c0 = cyc;
+        for (int unsigned k = 0; k < 32; k++)
+          push(enc_vvv(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd4, 5'd1, 5'd2),
+               8'(idn++), 64'd0, 64'(KS_VL), VT_64);
+        i_valid = 1'b0;
+        i_vtype = 64'h0;
+        i_vstart = 16'd0;
+        @(negedge clk);
+        wait_idle(400000);
+        um_cyc2 = cyc - c0;
+      end
+      begin
+        int unsigned c0;
+        c0 = cyc;
+        for (int unsigned k = 0; k < 32; k++)
+          push(enc_vvv_m(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd4, 5'd1, 5'd2),
+               8'(idn++), 64'd0, 64'(KS_VL), VT_64);
+        i_valid = 1'b0;
+        i_vtype = 64'h0;
+        i_vstart = 16'd0;
+        @(negedge clk);
+        wait_idle(400000);
+        m_cyc2 = cyc - c0;
+      end
+      @(negedge clk);
+      ops2 = perf_mask_ops; hits2 = perf_mask_hits; win2 = perf_mask_windows;
+      busy2 = perf_mask_busy; inv2 = perf_mask_inval;
+      dc2 = perf_mask_drain_conflict; dmc2 = perf_mask_drain_mem_conflict;
+      ds2 = perf_mask_dispatch_stall;
+
+      // ---- mixed narrowing + SFU kernel for shared-port contention ----
+      issue(enc_vld32(5'd1, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_32);
+      issue(enc_vld32(5'd2, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_32);
+      issue(enc_vld32(5'd3, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_32);
+      wait_idle(40000);
+      @(negedge clk);
+      nsc0 = perf_narrow_sfu_conflict;
+      esc0 = perf_engine_sfu_conflict;
+      begin
+        logic [31:0] nw;
+        nw = {sxrv_pkg::F6_VNSRL, 1'b1, 5'd2, 5'd1, sxrv_pkg::F3_OPIVI, 5'd4,
+              sxrv_pkg::OPC_OP_V}; // vnsrl.wi v4, v2, 1 (EMUL2 source v2/v3)
+        for (int unsigned k = 0; k < 8; k++) begin
+          push(nw, 8'(idn++), 64'd0, 64'(KS_VL), VT_32);
+          push(enc_vsfu(6'd0, 1'b1, 5'd5, 5'd1), 8'(idn++), 64'd0, 64'(KS_VL), VT_32);
+        end
+        i_valid = 1'b0;
+        i_vtype = 64'h0;
+        i_vstart = 16'd0;
+        @(negedge clk);
+        wait_idle(400000);
+      end
+      @(negedge clk);
+      nsc1 = perf_narrow_sfu_conflict;
+      esc1 = perf_engine_sfu_conflict;
+
+      bad = 0;
+      if (fault_cnt != fc0) bad++;
+      check("T58 masked/unmasked real-kernel runs complete correctly without faults",
+            ok && (bad == 0));
+      check("T58 masked kernels reused the cached v0 mask after the first miss",
+            (ops2 - ops0 >= 40) && ((hits2 - hits0) > 0) &&
+            ((hits2 - hits0) <= (ops2 - ops0)) &&
+            ((hits2 - hits0) >= (ops2 - ops0 - 1)));
+      check("T58 masked kernels issued mask prefetch drain windows and busy cycles",
+            (win2 > win0) && (busy2 > busy0));
+      check("T58 mixed narrow/SFU kernel recorded shared-port contention",
+            (nsc1 > nsc0) && (esc1 >= nsc1 - nsc0));
+
+      $display("");
+      $display("mask-stats: memory kernel cycles unmasked=%0d masked=%0d delta=%0d",
+               um_cyc, m_cyc, int'(m_cyc) - int'(um_cyc));
+      $display("mask-stats: compute-only 32 adds unmasked=%0d masked=%0d delta=%0d (%0d.%0d%%)",
+               um_cyc2, m_cyc2, int'(m_cyc2) - int'(um_cyc2),
+               (um_cyc2 != 0) ? ((int'(m_cyc2) - int'(um_cyc2)) * 100 / int'(um_cyc2)) : 0,
+               (um_cyc2 != 0) ? (((int'(m_cyc2) - int'(um_cyc2)) * 1000 / int'(um_cyc2)) % 10) : 0);
+      $display("mask-stats: memory kernel masked_ops=%0d hits=%0d windows=%0d busy=%0d",
+               ops1 - ops0, hits1 - hits0, win1 - win0, busy1 - busy0);
+      $display("mask-stats: total masked ops=%0d hits=%0d windows=%0d busy_cycles=%0d invalidations=%0d",
+               ops2 - ops0, hits2 - hits0, win2 - win0, busy2 - busy0, inv2 - inv0);
+      $display("mask-stats: drain_conflict=%0d drain_mem_conflict=%0d masked_valu_stall=%0d",
+               dc2 - dc0, dmc2 - dmc0, ds2 - ds0);
+      $display("mask-stats: narrow_sfu_conflict=%0d engine_sfu_conflict=%0d",
+               nsc1 - nsc0, esc1 - esc0);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

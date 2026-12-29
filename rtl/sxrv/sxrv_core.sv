@@ -198,7 +198,12 @@ module sxrv_core #(
     output logic [31:0]                 perf_mask_hits_o,
     output logic [31:0]                 perf_mask_windows_o,
     output logic [31:0]                 perf_mask_busy_o,
-    output logic [31:0]                 perf_mask_inval_o
+    output logic [31:0]                 perf_mask_inval_o,
+    output logic [31:0]                 perf_mask_drain_conflict_o,
+    output logic [31:0]                 perf_mask_drain_mem_conflict_o,
+    output logic [31:0]                 perf_mask_dispatch_stall_o,
+    output logic [31:0]                 perf_engine_sfu_conflict_o,
+    output logic [31:0]                 perf_narrow_sfu_conflict_o
 );
 
   logic        viq_full;
@@ -462,7 +467,12 @@ module sxrv_core #(
       .perf_mask_hits_o  (perf_mask_hits_o),
       .perf_mask_windows_o(perf_mask_windows_o),
       .perf_mask_busy_o  (perf_mask_busy_o),
-      .perf_mask_inval_o (perf_mask_inval_o)
+      .perf_mask_inval_o (perf_mask_inval_o),
+      .perf_mask_drain_conflict_o(perf_mask_drain_conflict_o),
+      .perf_mask_drain_mem_conflict_o(perf_mask_drain_mem_conflict_o),
+      .perf_mask_dispatch_stall_o(perf_mask_dispatch_stall_o),
+      .perf_engine_sfu_conflict_o(perf_engine_sfu_conflict_o),
+      .perf_narrow_sfu_conflict_o(perf_narrow_sfu_conflict_o)
   );
 
   assign viq_full_o         = viq_full;
