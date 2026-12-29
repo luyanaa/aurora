@@ -4525,14 +4525,16 @@ module tb_sxrv_core #(
       check("T33b SEW=64 vsfu faults precisely",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad_instr));
-      // LMUL = 2 (vtype has vlmul=001: 0x11 at SEW32).  The resolver accepts the legal
-      // group now; the SFU's own LMUL=1 gate still refuses it precisely.
-      bad_instr = enc_vsfu(6'd1, 1'b1, 5'd2, 5'd1);
+      // LMUL = 2 conversion (OP-V/OPFVV funct6 0x32).  Non-conversion SFU
+      // primitives now run multi-pass groups, but the conversion engine still
+      // accepts only LMUL=1, so this encoding faults precisely.
+      bad_instr = {sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd2, 5'd0,
+                   sxrv_pkg::F3_OPFVV, 5'd4, sxrv_pkg::OPC_OP_V};
       fc0 = fault_cnt;
       issue(bad_instr, 8'd213, 64'd0, 64'd256, 64'h11);
       wait_idle(4000);
       repeat (4) @(negedge clk);
-      check("T33b LMUL!=1 vsfu faults precisely",
+      check("T33b LMUL!=1 conversion vsfu faults precisely",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad_instr));
       // A legal vl=0 operation retires without writing and without fault.

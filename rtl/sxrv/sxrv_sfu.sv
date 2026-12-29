@@ -6,15 +6,17 @@
 // Path-B resident-table directory and its external descriptor fetch.
 //
 // One operation is in flight at a time.  Arithmetic and tbl_sel accept only
-// OP_VSFU under SEW=32/LMUL=1 with vm=1 and a supported sub-operation; all other
-// encodings complete with a precise illegal-instruction fault (cause 2, tval =
-// instruction word) without touching the lanes.  The Path-B tbl_load operation
-// fetches one 64-bit descriptor word from memory over the backend's shared AXI
-// master (a single 64-byte beat at a 64-byte-aligned rs1 address), validates it
-// and binds a resident slot; descriptor/bus errors complete precisely (cause 2
-// for a malformed descriptor, cause 5 for a read error).  A kill drops the
-// in-flight operation and waits for the lanes to clear (the backend-wide flush
-// also clears each lane's state).
+// OP_VSFU under SEW=32 with vm=1 and a supported sub-operation; non-conversion
+// primitives run one architectural-register pass at a time, so LMUL=2/4/8 and
+// fractional LMUL execute as multi-pass groups over the renamed register group.
+// FP8 conversions remain LMUL=1.  All other encodings complete with a precise
+// illegal-instruction fault (cause 2, tval = instruction word) without touching
+// the lanes.  The Path-B tbl_load operation fetches one 64-bit descriptor word
+// from memory over the backend's shared AXI master (a single 64-byte beat at a
+// 64-byte-aligned rs1 address), validates it and binds a resident slot;
+// descriptor/bus errors complete precisely (cause 2 for a malformed descriptor,
+// cause 5 for a read error).  A kill drops the in-flight operation and waits for
+// the lanes to clear (the backend-wide flush also clears each lane's state).
 
 `ifndef SXRV_SFU_SV
 `define SXRV_SFU_SV
@@ -82,6 +84,13 @@ module sxrv_sfu #(
   logic             altfmt_q;
   logic [31:0]      scalar_q;
   logic [sxrv_pkg::PR_BITS-1:0] src_q, dst_q, acc_q;
+  logic [2:0] pass_q, last_pass_q;
+  logic       restart_q;
+  sxrv_pkg::pr_group_t grp_src_q, grp_dst_q, grp_old_q;
+  logic [4:0] acc_flags_q;
+  logic       lmul_valid_f;
+  logic [3:0] lmul_regs_f;
+  logic       sfu_start_next;
 
   // Resident-table directory (Path B only).  Slots 0..15 hold one of the 12
   // built-in coefficient tables.  tbl_load fetches an external descriptor word
@@ -139,7 +148,11 @@ module sxrv_sfu #(
       endcase
     end
   end
-  assign lmul_ok   = (disp_req_i.vtype[2:0] == 3'b000); // LMUL=1
+  assign lmul_valid_f = (sxrv_pkg::sxrv_vtype_lmul8(disp_req_i.vtype) != 7'd0);
+  assign lmul_regs_f  = sxrv_pkg::sxrv_vtype_lmul_regs(disp_req_i.vtype);
+  // Non-conversion primitives support the full legal LMUL range (one pass per
+  // architectural register); FP8 conversions still use the single-register engine.
+  assign lmul_ok   = is_cvt_f ? (disp_req_i.vtype[2:0] == 3'b000) : lmul_valid_f;
   assign vm_ok     = disp_req_i.instr[25];              // unmasked only
   assign cvt_vs1_ok = (disp_req_i.instr[19:15] == 5'd0);
   // Capacity of the register at the wide side: 2 (32-bit) or 4 (16-bit) wide
@@ -179,17 +192,22 @@ module sxrv_sfu #(
                      (!is_cvt_f || (cvt_vs1_ok && cvt_cap_ok));
 
   // Per-lane element counts: lane L owns elements [L*2*ELEMS, (L+1)*2*ELEMS)
-  // at SEW 32, clamped by vl.  All lanes start even with zero work so the
-  // destination's readiness lifetime begins and ends uniformly.
+  // at SEW 32 within the current architectural-register pass, clamped by vl.
+  // All lanes start even with zero work so the destination's readiness lifetime
+  // begins and ends uniformly.
+  logic [3:0] pass_sel_c;
   always_comb begin
     int unsigned cap;
+    int unsigned pass_base;
     int unsigned base;
     int unsigned left;
     logic [63:0] vl_cur;
     cap = 2 * ELEMS;
+    pass_sel_c = accept ? 4'd0 : 4'(pass_q);
     vl_cur = accept ? disp_req_i.vl : vl_q;
+    pass_base = int'(pass_sel_c) * N_LANES * cap;
     for (int unsigned l = 0; l < N_LANES; l++) begin
-      base = l * cap;
+      base = pass_base + l * cap;
       if (vl_cur > 64'(base)) begin
         left = int'(vl_cur[31:0]) - base;
       end else begin
@@ -203,12 +221,14 @@ module sxrv_sfu #(
   // copy for the rest of the operation.  The lanes themselves latch these on
   // start, so this is mostly a matter of keeping the wires well-defined while
   // the backend offers the next operation on the dispatch port.
-  assign lane_start_o = accept && legal_f && disp_req_i.writes_vreg;
+  assign sfu_start_next = busy_q && !fault_q && restart_q && !(|lane_busy_i) &&
+                          (tbl_state_q == TBL_IDLE) && !flush_i;
+  assign lane_start_o = (accept && legal_f && disp_req_i.writes_vreg) || sfu_start_next;
   assign lane_op_o    = accept ? op_f : op_q;
   assign lane_vta_o   = accept ? disp_req_i.vtype[6] : vta_q;
-  assign lane_src_o   = accept ? disp_req_i.pr_src2_g.r[0] : src_q;
-  assign lane_dst_o   = accept ? disp_req_i.pr_dst_g.r[0] : dst_q;
-  assign lane_acc_o   = accept ? disp_req_i.pr_old_g.r[0] : acc_q;
+  assign lane_src_o   = accept ? disp_req_i.pr_src2_g.r[0] : grp_src_q.r[pass_sel_c];
+  assign lane_dst_o   = accept ? disp_req_i.pr_dst_g.r[0] : grp_dst_q.r[pass_sel_c];
+  assign lane_acc_o   = accept ? disp_req_i.pr_old_g.r[0] : grp_old_q.r[pass_sel_c];
   assign lane_vl_o     = accept ? disp_req_i.vl : vl_q;
   assign lane_altfmt_o = accept ? disp_req_i.vtype[8] : altfmt_q;
   assign lane_scalar_o = accept ? disp_req_i.rs1[31:0] : scalar_q;
@@ -216,7 +236,7 @@ module sxrv_sfu #(
   always_comb begin
     done_now_vec = lane_pending_q & ~lane_done_i;
     fault_now    = busy_q && fault_q;
-    all_done_now = busy_q && !fault_q && (done_now_vec == '0) &&
+    all_done_now = busy_q && !fault_q && !restart_q && (done_now_vec == '0) &&
                    (tbl_state_q == TBL_IDLE);
     flags_all    = '0;
     if (sfu_op_is_cvt(op_q)) begin
@@ -258,6 +278,13 @@ module sxrv_sfu #(
       src_q          <= '0;
       dst_q          <= '0;
       acc_q          <= '0;
+      pass_q         <= 3'd0;
+      last_pass_q    <= 3'd0;
+      restart_q      <= 1'b0;
+      grp_src_q      <= '0;
+      grp_dst_q      <= '0;
+      grp_old_q      <= '0;
+      acc_flags_q    <= '0;
       tbl_slot_q     <= '0;
       tbl_loaded_q   <= '0;
       tbl_sel_q      <= '0;
@@ -273,6 +300,9 @@ module sxrv_sfu #(
         noop_q         <= 1'b0;
         fault_q        <= 1'b0;
         lane_pending_q <= '0;
+        restart_q      <= 1'b0;
+        pass_q         <= 3'd0;
+        acc_flags_q    <= '0;
         tbl_state_q    <= TBL_IDLE;
       end else begin
         // Descriptor read handshake runs independently of the completion FSM;
@@ -312,6 +342,15 @@ module sxrv_sfu #(
           src_q          <= disp_req_i.pr_src2_g.r[0];
           dst_q          <= disp_req_i.pr_dst_g.r[0];
           acc_q          <= disp_req_i.pr_old_g.r[0];
+          pass_q         <= 3'd0;
+          last_pass_q    <= (legal_f && disp_req_i.writes_vreg && !is_cvt_f &&
+                             (lmul_regs_f > 4'd1))
+                            ? 3'(lmul_regs_f - 4'd1) : 3'd0;
+          restart_q      <= 1'b0;
+          acc_flags_q    <= '0;
+          grp_src_q      <= disp_req_i.pr_src2_g;
+          grp_dst_q      <= disp_req_i.pr_dst_g;
+          grp_old_q      <= disp_req_i.pr_old_g;
           if (legal_f && (op_f == SFU_TBL_LOAD)) begin
             desc_addr_q <= disp_req_i.rs1[31:0];
             tbl_state_q <= TBL_AR;
@@ -331,18 +370,33 @@ module sxrv_sfu #(
             done_o.tval  <= {32'h0, instr_q};
             done_o.flags <= 5'd0;
             perf_q       <= perf_q + 32'd1;
+            restart_q    <= 1'b0;
+            pass_q       <= 3'd0;
+            acc_flags_q  <= '0;
+          end else if (sfu_start_next) begin
+            lane_pending_q <= {N_LANES{1'b1}};
+            restart_q      <= 1'b0;
           end else if (all_done_now) begin
-            busy_q       <= 1'b0;
-            noop_q       <= 1'b0;
-            done_valid_o <= 1'b1;
-            done_o.idx   <= idx_q;
-            done_o.xid   <= xid_q;
-            done_o.data  <= '0;
-            done_o.fault <= 1'b0;
-            done_o.cause <= 4'd0;
-            done_o.tval  <= '0;
-            done_o.flags <= noop_q ? 5'd0 : flags_all;
-            perf_q       <= perf_q + 32'd1;
+            if (pass_q < last_pass_q) begin
+              pass_q         <= pass_q + 3'd1;
+              restart_q      <= 1'b1;
+              acc_flags_q    <= acc_flags_q | flags_all;
+              lane_pending_q <= '0;
+            end else begin
+              busy_q       <= 1'b0;
+              noop_q       <= 1'b0;
+              done_valid_o <= 1'b1;
+              done_o.idx   <= idx_q;
+              done_o.xid   <= xid_q;
+              done_o.data  <= '0;
+              done_o.fault <= 1'b0;
+              done_o.cause <= 4'd0;
+              done_o.tval  <= '0;
+              done_o.flags <= noop_q ? 5'd0 : (acc_flags_q | flags_all);
+              perf_q       <= perf_q + 32'd1;
+              restart_q    <= 1'b0;
+              pass_q       <= 3'd0;
+            end
           end else begin
             lane_pending_q <= done_now_vec;
           end

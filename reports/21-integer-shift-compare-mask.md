@@ -1505,3 +1505,62 @@ Verification:
   `sim-int-adder` 52/0; `sim-shim` 83/0; formal ALU 41/41; `make lint` clean;
   `make drivers` 64 modules; `make tc-encodings` 103/103; `make gen-check` and
   `make soc-elab` pass.
+
+## 21.25 Multi-pass SFU execution over LMUL groups
+
+### 21.25.1 Controller and pass semantics
+
+The SFU controller previously accepted only LMUL=1 (`vtype[2:0] == 3'b000`).
+For non-conversion SFU primitives (`vexp`, `vexp2`, `vlog2`, `vrcp`,
+`vrsqrt`, `vsin`, `vcos`, `vtanh`, `vcosh`, `vsigmoid`, `vsilu`, `vgelu`) it
+now runs one architectural-register pass per member of the renamed destination/source
+group.  The existing `pr_group_t` descriptors arriving in `disp_req_t`
+(`pr_src2_g`, `pr_dst_g`, `pr_old_g`) are captured at accept; pass `p` drives
+`lane_src_o = pr_src2_g.r[p]`, `lane_dst_o = pr_dst_g.r[p]` and
+`lane_acc_o = pr_old_g.r[p]` to the distributed lane SFU engines.  All legal
+LMUL values (fractional 1/2..1/8, 1, 2, 4, 8) are accepted for these
+primitives; FP8 conversions retain the LMUL=1 gate because their source and
+destination element widths differ and their group mapping is not a simple
+same-width register loop.
+
+The controller computes per-lane element counts relative to the current pass:
+lane L owns `[p*N_LANES*2*ELEMS + L*2*ELEMS, +2*ELEMS)` elements at SEW=32,
+clamped by `vl`.  A pass whose local `vl` is zero still starts all lanes so
+that each destination member completes its readiness lifetime: under `vta=1`
+the lane engine immediately finishes with no writes, while under `vta=0` it
+copies the entire old destination register for that member.  On a non-final
+pass completion, the controller latches the OR of all lane flags into
+`acc_flags_q`, advances `pass_q`, sets `restart_q`, and waits for all lane
+engines to return idle before pulsing `lane_start_o` for the next pass.  Only
+the final pass asserts `done_valid_o`; `done_o.flags` is the accumulation over
+all passes.  Fault, kill, and table-directory paths clear the new pass state.
+
+### 21.25.2 Verification and boundaries
+
+The differential bench grows from 98 to **103 checks** with five SFU LMUL
+checks:
+* LMUL=2 `vsfu.rcp` over VL=600 against exact powers-of-two reciprocals
+  (two passes, 512 + 88 elements; source and destination groups loaded/stored
+  one register at a time at LMUL=1 because LMUL>1 memory is still a separate
+  boundary).
+* LMUL=2 `vsfu.rcp` with `vta=0`: the second pass preserves the old destination
+  elements 600..1023 (tail after the pass-local 88 elements).
+* LMUL=4 `vsfu.rcp` over VL=600 across four passes, with passes 2 and 3 having
+  zero active elements and preserving their old destination registers.
+* Fractional LMUL=1/2 `vsfu.rcp` over VL=100, verifying the lane-count and
+  VLMAX-clamped path with the multi-pass controller.
+* The existing T33b LMUL conversion fault test now uses an LMUL=2 OPFVV
+  conversion word, so the remaining conversion LMUL=1 boundary is still
+  checked as a precise cause-2/tval fault.
+
+Remaining boundaries are: LMUL>1 FP8 conversion (needs separate EEW group
+sizing for source vs destination), masked SFU (`vm=0` remains refused), masked
+LMUL>1 widening/narrowing and memory, LMUL>1 mask-destination storage, and
+widening reductions.
+
+Focused regression at this point: `make sim-int-core` lane 166/0, core 918/0,
+differential 103/0; `sim-lmul` 76/0; `sim-fp8cvt` 103/0; `sim-core32` 152/0;
+`sim-perm` 30/0; `sim-mask-cache` 21/0; `sim-sfu` reduce/lane/math/micro
+23/10/3/17; `sim-shim` 83/0; formal ALU 41/41; `make lint` clean; `make
+drivers` 64 modules; `make tc-encodings` 103/103; `make gen-check` and `make
+soc-elab` pass.

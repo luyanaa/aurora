@@ -411,6 +411,13 @@ module tb_sxrv_diff;
             sxrv_pkg::OPC_OP_V};
   endfunction
 
+  function automatic logic [31:0] enc_vsfu(input logic [5:0] subop,
+                                           input logic [4:0] vd,
+                                           input logic [4:0] vs2);
+    return {subop, 1'b1, vs2, 5'b0, sxrv_pkg::C0_VSFU, vd,
+            sxrv_pkg::OPC_CUSTOM0};
+  endfunction
+
   function automatic logic [31:0] enc_vldw(input logic [2:0] width,
                                            input logic [4:0] vd,
                                            input logic [4:0] rs1);
@@ -1551,6 +1558,111 @@ module tb_sxrv_diff;
             if (g64 !== wref) bad++;
           end
           check("targeted: LMUL4 vwaddu.vv four-pass matches reference", bad == 0);
+        end
+
+        // ---- LMUL=2 multi-pass SFU RCP with vta=0 tail preservation ----
+        begin : sfu_multi_pass
+          localparam logic [31:0] SMA  = 32'h8000_4000;
+          localparam logic [31:0] SOLD = 32'h8000_6000;
+          localparam logic [31:0] SOUT = 32'h8000_8000;
+          logic [31:0] srcv, oldv, expv;
+          int unsigned sk, bad_tail;
+
+          for (sk = 0; sk < 1536; sk++) begin
+            oldv = 32'hD000_0000 + 32'(sk);
+            wr32(SOLD + 4*sk, oldv);
+            if (sk < 1024) begin
+              srcv = {1'b0, 8'(120 + (sk % 15)), 23'h0};
+              wr32(SMA + 4*sk, srcv);
+            end
+          end
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(SMA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd9, 5'd10), 64'(SMA + 2048), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOLD), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(SOLD + 2048), 64'd0,
+                     unused64, lok);
+          vset_config(64'd600, 8'h11); // SEW32, LMUL2, vta=0, vma=0
+          issue_word(enc_vsfu(6'd3, 5'd4, 5'd8), 64'd0, 64'd0, unused64, lok);
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOUT), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(SOUT + 2048), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          bad_tail = 0;
+          for (sk = 0; sk < 1024; sk++) begin
+            expv = (sk < 600)
+                 ? {1'b0, 8'(254 - (120 + (sk % 15))), 23'h0}
+                 : (32'hD000_0000 + 32'(sk));
+            rd32(SOUT + 4*sk, got32);
+            if (sk < 600) begin
+              if (got32 !== expv) bad++;
+            end else if (sk >= 512) begin
+              if (got32 !== expv) bad_tail++;
+            end
+          end
+          check("targeted: LMUL2 vsfu.rcp multi-pass matches exact powers-of-two reference",
+                bad == 0);
+          check("targeted: LMUL2 vsfu.rcp vta=0 preserves second-pass tail",
+                bad_tail == 0);
+
+          // LMUL=4: pass 0 and 1 compute (88 elements in pass 1), passes 2 and 3
+          // have zero active elements and must copy the old destination under vta=0.
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(SMA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd9, 5'd10), 64'(SMA + 2048), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOLD), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(SOLD + 2048), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd6, 5'd10), 64'(SOLD + 4096), 64'd0,
+                     unused64, lok);
+          vset_config(64'd600, 8'h12); // SEW32, LMUL4, vta=0, vma=0
+          issue_word(enc_vsfu(6'd3, 5'd4, 5'd8), 64'd0, 64'd0, unused64, lok);
+          vset_config(64'd512, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOUT), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(SOUT + 2048), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd6, 5'd10), 64'(SOUT + 4096), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          bad_tail = 0;
+          for (sk = 0; sk < 1536; sk++) begin
+            expv = (sk < 600)
+                 ? {1'b0, 8'(254 - (120 + (sk % 15))), 23'h0}
+                 : (32'hD000_0000 + 32'(sk));
+            rd32(SOUT + 4*sk, got32);
+            if (sk < 600) begin
+              if (got32 !== expv) bad++;
+            end else if (got32 !== expv) begin
+              bad_tail++;
+            end
+          end
+          check("targeted: LMUL4 vsfu.rcp four-pass matches exact reference", bad == 0);
+          check("targeted: LMUL4 vsfu.rcp zero-active passes preserve old destination",
+                bad_tail == 0);
+
+          // Fractional LMUL=1/2 at SEW32 uses the same per-lane SFU path with VLMAX=256.
+          vset_config(64'd100, 8'hD7);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(SMA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vsfu(6'd3, 5'd4, 5'd8), 64'd0, 64'd0, unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOUT), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (sk = 0; sk < 100; sk++) begin
+            expv = {1'b0, 8'(254 - (120 + (sk % 15))), 23'h0};
+            rd32(SOUT + 4*sk, got32);
+            if (got32 !== expv) bad++;
+          end
+          check("targeted: fractional LMUL1/2 vsfu.rcp matches exact reference", bad == 0);
         end
 
         // Reserved group alignment at LMUL=2 must fault precisely before touching the
