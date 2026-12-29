@@ -505,9 +505,8 @@ module tb_sxrv_sequencer;
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_STRIDED,
                              1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
       check("T0 vsse64.v (mop = 10) is not decoded", !d.valid);
-      // A masked unit-stride *load* is implemented now: the unit skips the elements v0 clears.
-      // The masked *indexed* form below is not, and must stay undecoded - the HOLSU has no mask
-      // port, so decoding it would execute it unmasked.
+      // Masked unit-stride and indexed forms both decode now: the HBLSU and HOLSU fetch
+      // the packed mask from v0 before their element streams.
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_UNIT,
                              1'b0, sxrv_pkg::LUMOP_NORMAL, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
       check("T0 masked vle64.v (vm = 0) decodes as a masked load",
@@ -523,11 +522,19 @@ module tb_sxrv_sequencer;
       check("T0 unmasked vse64.v (vm = 1) decodes with no mask", d.valid && !d.uses_mask);
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_INDEXED,
                              1'b0, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
-      check("T0 masked vluxei64.v (vm = 0) is not decoded", !d.valid);
+      check("T0 masked vluxei64.v (vm = 0) decodes as a masked gather",
+            d.valid && (d.op == OP_VGATHER) && (d.fu == sxrv_pkg::FU_HOLSU) &&
+            d.uses_mask && d.writes_vreg && (d.vs2 == 5'd3));
+      d = sxrv_decode(enc_ls(sxrv_pkg::OPC_STORE_FP, 3'b000, 1'b0, sxrv_pkg::MOP_INDEXED,
+                             1'b0, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd4));
+      check("T0 masked vsuxei64.v (vm = 0) decodes as a masked scatter",
+            d.valid && (d.op == OP_VSCATTER) && (d.fu == sxrv_pkg::FU_HOLSU) &&
+            d.uses_mask && !d.writes_vreg);
       d = sxrv_decode(enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'b000, 1'b0, sxrv_pkg::MOP_INDEXED,
                              1'b1, 5'd3, 5'd2, sxrv_pkg::WIDTH_64, 5'd1));
       check("T0 vluxei64.v -> OP_VGATHER on the HOLSU",
-            d.valid && (d.op == OP_VGATHER) && (d.fu == FU_HOLSU) && (d.vs2 == 5'd3));
+            d.valid && (d.op == OP_VGATHER) && (d.fu == sxrv_pkg::FU_HOLSU) &&
+            !d.uses_mask && (d.vs2 == 5'd3));
       d = sxrv_decode(enc_store(5'd4, 5'd2));
       check("T0 vse64.v -> OP_VST on the HBLSU with the data register in vs3",
             d.valid && (d.op == OP_VST) && (d.fu == FU_HBLSU) && (d.vd == 5'd4) &&
@@ -744,6 +751,11 @@ module tb_sxrv_sequencer;
                  sxrv_pkg::WIDTH_64, 5'd1);
       check("T0 a masked load under vma = 0 reads vd", sxrv_reads_vd(w, 1'b1, '0, 1'b0));
       check("T0 a masked load under vma = 1 does not read vd", !sxrv_reads_vd(w, 1'b1, '0, 1'b1));
+      w = enc_ls(sxrv_pkg::OPC_LOAD_FP, 3'd0, 1'b0, sxrv_pkg::MOP_INDEXED, 1'b0, 5'd3, 5'd2,
+                 sxrv_pkg::WIDTH_64, 5'd1);
+      check("T0 a masked gather under vma = 0 reads vd", sxrv_reads_vd(w, 1'b1, '0, 1'b0));
+      check("T0 a masked gather under vma = 1 does not read vd",
+            !sxrv_reads_vd(w, 1'b1, '0, 1'b1));
     end
   endtask
 

@@ -1732,3 +1732,84 @@ Remaining mask/memory boundaries: masked LMUL>1 permutation/reduction cross oper
 (still refused), HOLSU indexed gather/scatter at LMUL>1, conversion LMUL>1, masked SFU,
 masked LMUL>1 widening/narrowing, fractional-LMUL widening/narrowing, LMUL=8
 widening/narrowing (EMUL=16 reserved), and widening reductions.
+
+## 21.28 HOLSU multi-pass LMUL indexed gather/scatter and masking
+
+### 21.28.1 Group passes and register roles
+
+HOLSU previously accepted only one architectural register (LMUL=1 or fractional) and
+unmasked indexed forms.  It now executes integer LMUL=2/4/8 indexed-unordered
+gather/scatter as one internal pass per architectural register member.  At dispatch it
+captures the full renamed groups (`pr_src2_g` offsets, `pr_dst_g` gather destination,
+`pr_old_g` gather old destination / scatter vs3 data), the base, global `vl`/`vstart`,
+mask/agnostic policies and the raw vtype.  Pass `p` selects:
+* offsets from `pr_src2_g.r[p]`,
+* gather destination from `pr_dst_g.r[p]` and old destination from `pr_old_g.r[p]`,
+* scatter data from `pr_old_g.r[p]`,
+with the base constant across passes because an indexed address is base plus the
+member's offset vector.  `pass_vl = clamp(vl - p*OP_ELEMS, 0, OP_ELEMS)` replaces the
+single-register length for that pass; after all selected transactions, queued writes,
+responses and beat buffers close, the next pass clears the per-pass lane/queue state and
+starts the next member.  The commit latch (`st_go_q`) and the captured group descriptors
+persist across passes, and a fault aborts every remaining member.
+
+### 21.28.2 Masks, skipped elements and gather completion
+
+Masked indexed load/store (`vm=0`) now decode as `OP_VGATHER` / `OP_VSCATTER` with
+`uses_mask` set; `sxrv_reads_vd` marks a masked gather under `vma=0` as reading the old
+destination mapping just like a masked load.  Before the element stream HOLSU prefetches
+the packed mask for the whole group from v0 through the lane drain port.  At SEW=64 an
+LMUL=8 mask is at most 2048 bits and fits one physical lane slice, so the prefetch reads
+lane 0's granules into `mask_q` (up to 32 64-bit words) and tests the global element bit
+`p*OP_ELEMS + lane*ELEMS + elem`.
+
+Unselected elements never issue an index read, translation, memory transaction, fill or
+scatter write:
+* prestart (`g < vstart`), tail (`g >= vl`) or masked-off (`uses_mask && !mask_bit`)
+  elements are skipped by the active stream; their indices therefore cannot fault and a
+  masked-off scatter cannot touch memory;
+* for a gather, the renamed destination must still be completed.  A completion pass
+  walks each pass's destination elements after the selected stream quiesces, filling
+  prestart/masked-undisturbed (`vma=0`)/tail-undisturbed (`vta=0`) elements from the old
+  destination member and agnostic elements (`vma=1`/`vta=1`) with ones.  When the old and
+  new mappings are the same register (the direct unit bench) preserved copies are skipped.
+  Every element of every destination member is therefore accounted for exactly once,
+  keeping the VRF readiness frontier complete for group consumers.
+* Beats carry the actual issued element index through a per-lane `rl_elem` FIFO, so mask
+  or vstart holes cannot shift a returning beat onto the wrong destination element.
+
+`vstart >= vl` (`writes_vreg=0`) remains a no-op: no transactions, no completion fills and
+no replacement of the destination.  Each pass performs its own translation range, while
+the vTLB and merged walker state persist across passes; a translation or protection fault
+reports the denied element's virtual address and aborts the whole instruction.
+
+### 21.28.3 Verification and remaining boundaries
+
+The HOLSU bench grows from **77 to 89 checks**:
+* bypass LMUL4 unmasked gather VL=300 (full/full/partial/zero-active passes), checking
+  all 512 destination elements, old destination preservation, agnostic tail ones and
+  exactly 300 AR transactions;
+* bypass LMUL2 masked gather with `vma=0`/`vta=1`, checking cross-pass mask prefetch,
+  preserved old elements on masked-off holes, ones on the tail and 133 selected ARs;
+* bypass LMUL2 masked scatter, checking group data, selected 133 writes and untouched
+  holes/tail;
+* translated LMUL2 gather across two pages (pass 0 page 0, pass 1 page 1) after a TLB
+  flush: exactly two walks naming both pages, all returned data from the translated
+  pages, followed by a 200-write LMUL2 scatter over the warm TLB whose second member is
+  partially active and whose tail stays untouched.
+
+`verif/tb_sxrv_diff.sv` grows from 112 to **116 checks** through the core with register
+renaming: LMUL4 gather with `vta=0` tail copy, LMUL2 masked gather with `vma=0`/`vta=0`
+old-destination preservation, LMUL4 unmasked scatter over four members with tail guard,
+and LMUL2 masked scatter with masked-off guard.  `tb_sxrv_sequencer` grows from 337 to
+**340 checks** for masked indexed decode and masked-gather `reads_vd` dependency rules.
+
+Focused verification after this step: HOLSU bench 89/0; differential 116/0; core 918/0;
+sequencer 340/0; `sim-shim` 83/0; `make lint` clean; `make drivers` 64 modules; `make
+tc-encodings` 103/103; `make gen-check` clean.
+
+Remaining boundaries after closing indexed LMUL>1: HOLSU indexed element widths below
+SEW=64, masked LMUL>1 permutations/reductions, conversion LMUL>1, masked SFU, masked and
+fractional LMUL widening/narrowing, LMUL=8 widening/narrowing (EMUL=16 reserved), widening
+reductions, and the wider register-group legality/CSR integration items tracked in the
+roadmap.

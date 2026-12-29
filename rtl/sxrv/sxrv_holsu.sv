@@ -83,13 +83,12 @@
 //
 // Encodings. The operation lives in funct6 and the direction in the major opcode, which is
 // how sxrv_pkg already encodes F6_VLD/F6_VST: funct3 = 111 with funct6 = F6_VGATHER is a
-// gather at OPC_LOAD_FP (0x07) or at OPC_OP_V (0x57, the form sxrv_decode turns into
-// OP_VGATHER today), and a scatter at OPC_STORE_FP (0x27). sxrv_pkg has no OP_VSCATTER and
-// its op_e has no free encoding, so the direction is read from the instruction word and
-// disp_req_i.op is only cross-checked against sxrv_decode. Register roles follow RVV:
-// standard RVV roles: a gather reads its offsets from the vs2 field (pr_src2) and writes vd
-// (pr_dst); a scatter reads its offsets from the same field and its data from vs3, which is
-// the word's [11:7] field and reaches the unit on pr_acc, allocating no destination at all.
+// gather at OPC_LOAD_FP (0x07) or at OPC_OP_V (0x57), and a scatter at OPC_STORE_FP (0x27).
+// vm=0 is decoded as a masked gather/scatter and fetches v0's packed mask before the
+// element stream. disp_req_i.op is still cross-checked against sxrv_decode. Register roles
+// follow RVV: a gather reads offsets from vs2 (pr_src2) and writes vd (pr_dst group); a
+// scatter reads offsets from vs2 and data from vs3, which is the word's [11:7] field and
+// reaches the unit as the pr_old_g group, allocating no destination at all.
 //
 // VRF ports. The fill port is a write port of the file (request plus per-lane grant); the
 // drain port is a synchronous read port with one cycle of latency, and drain_valid_o is that
@@ -106,11 +105,15 @@
 // addresses, which is right only for a zero base register; that is now a bug fix and not
 // a Phase 2 feature.
 //
-// vl is obeyed. Block interleaving gives lane l the element window [l*ELEMS, (l+1)*ELEMS),
-// and vl cuts each window somewhere: lane l issues exactly clamp(vl - l*ELEMS, 0, ELEMS)
-// transactions, so a short operation is a short transaction stream, an element above vl is
-// never fetched and never filled, and vl = 0 issues nothing at all. What is still missing is
-// the mask - vm = 0 does not decode - so an element is either inside vl or not present.
+// vl, LMUL and masks are obeyed. Block interleaving gives lane l the element window
+// [l*ELEMS, (l+1)*ELEMS) inside an architectural-register pass; LMUL=2/4/8 execute one pass
+// per register-group member, with base constant and offsets/data/destination coming from
+// the matching descriptor member. The pass-local vl cuts each window, and an unmasked
+// element is fetched only when it is >= vstart, < vl and (for vm=0) selected by the packed
+// mask prefetched from lane 0. A gather's destination is a renamed register, so a
+// completion pass fills unselected elements: old-destination values for prestart, masked
+// undisturbed (vma=0) and tail-undisturbed (vta=0), or agnostic ones for masked/tail
+// agnostic cases. That keeps the readiness frontier complete across every group member.
 
 `ifndef SXRV_HOLSU_SV
 `define SXRV_HOLSU_SV
@@ -223,6 +226,12 @@ module sxrv_holsu #(
   localparam int unsigned NARROW_W   = BUS_IDX_W - SIZE_LOG;      // element lanes in the bus
   localparam int unsigned WAS_W      = AXI_DATA_W / 8;            // WSTRB width
   localparam int unsigned OP_ELEMS   = LANES * ELEMS;
+  // Packed mask storage for an LMUL=8 SEW=64 operation: mask bit i is the predicate of
+  // vector element i, so the whole group mask is 8*OP_ELEMS bits (<= one lane slice at
+  // the baseline geometries).  Mask prefetch reads the packed granules from lane 0.
+  localparam int unsigned MASK_MAX_BITS = 8 * OP_ELEMS;
+  localparam int unsigned MASK_MAX_WORDS = (MASK_MAX_BITS + 63) / 64;
+  localparam int unsigned MK_W = $clog2(MASK_MAX_WORDS + 1);
   localparam logic [2:0]  PERM_R     = 3'b001;
   localparam logic [2:0]  PERM_W     = 3'b010;
 
@@ -295,8 +304,18 @@ module sxrv_holsu #(
   // The commit latch. Set when the grant names the operation this unit holds; cleared by an accept and
   // by the kill, like every other piece of per-operation state here.
   logic             st_go_q;
-  logic [REG_W-1:0] areg_q;        // register that holds the element addresses
-  logic [REG_W-1:0] dreg_q;        // gather destination
+  // Renamed register groups.  An LMUL group owns one architectural register per member:
+  // pass p reads offsets from src2_g[p], a gather writes dst_g[p] and preserves its old
+  // mapping old_g[p], while a scatter reads its data from old_g[p] (vs3 arrives there).
+  sxrv_pkg::pr_group_t areg_g_q, dreg_g_q, old_g_q;
+  logic [3:0]      lmul_regs_q;
+  logic [2:0]      pass_q, last_pass_q;
+  logic [63:0]     vl_total_q;     // global operation vl
+  logic [63:0]     vl_q;           // current pass's local vl (clamped to OP_ELEMS)
+  logic [15:0]     vstart_q;
+  logic            vta_q, vma_q, uses_mask_q, writes_vreg_q;
+  logic [REG_W-1:0] mask_reg_q;    // physical register that holds v0's packed mask
+  logic [MASK_MAX_BITS-1:0] mask_q;
   // Base and length, latched at dispatch. An indexed access is X[rs1] + index, not the
   // index alone: the register the offsets live in is a *vector*, and RVV defines the
   // element address as the scalar base plus the offset element. Reading the offsets as
@@ -304,7 +323,6 @@ module sxrv_holsu #(
   // when rs1 happens to be zero, and a compiler that leaves a live pointer in the base
   // register gets a silent wild access instead of a gather.
   logic [63:0]      base_q;
-  logic [63:0]      vl_q;          // elements the operation may touch
   logic             accept;
 
   assign disp_ready_o = !busy_q;
@@ -332,14 +350,18 @@ module sxrv_holsu #(
   // and an unset vtype field reads as zero - which is SEW 8 architecturally and 64 by the
   // machine's own set of widths.
   logic       sew_ok;
-  // vstart >= vl makes the operation update nothing; treat it as zero length.
-  logic [63:0] eff_vl;
-  assign eff_vl = (64'(disp_req_i.vstart) >= disp_req_i.vl) ? 64'd0 : disp_req_i.vl;
   assign sew_ok        = (sxrv_pkg::sxrv_vtype_sew_impl(disp_req_i.vtype) == sxrv_pkg::ELEN_MAX);
   logic lmul_ok;
   logic [6:0] lmul8;
-  assign lmul8   = sxrv_pkg::sxrv_vtype_lmul8(disp_req_i.vtype);
-  assign lmul_ok = (lmul8 != 7'd0) && (lmul8 <= 7'd8);
+  logic [3:0] lmul_regs_now;
+  logic [2:0] last_pass_now;
+  assign lmul8         = sxrv_pkg::sxrv_vtype_lmul8(disp_req_i.vtype);
+  assign lmul_regs_now = sxrv_pkg::sxrv_vtype_lmul_regs(disp_req_i.vtype);
+  assign last_pass_now = (lmul_regs_now > 4'd1) ? 3'(lmul_regs_now - 4'd1) : 3'd0;
+  // Fractional LMUL uses the single-register path; integer LMUL 2/4/8 run one pass
+  // per architectural register member.  The sequencer already enforces the SEW/LMUL
+  // legality rules and the register-group range/alignment checks.
+  assign lmul_ok = (lmul8 != 7'd0);
   assign disp_ok       = instr_indexed && sew_ok && lmul_ok &&
                          ((instr_opc == sxrv_pkg::OPC_LOAD_FP) ||
                           (instr_opc == sxrv_pkg::OPC_STORE_FP) ||
@@ -369,13 +391,13 @@ module sxrv_holsu #(
   logic [LANES-1:0][31:0]    paddr_q;       // its physical address, once translated
   logic [LANES-1:0][ECNT_W-1:0] elem_q;     // the element this lane is on
 
-  // Gather bookkeeping, per lane: transactions issued and not yet closed, the element the
-  // next returning beat belongs to, and the one-element beat buffer.
+  // Gather bookkeeping, per lane: transactions issued and not yet closed, the actual
+  // element index of every outstanding transaction, and the one-element beat buffer.
   logic [LANES-1:0][CNT_W-1:0]  ld_out;
-  logic [LANES-1:0][ECNT_W-1:0] g_elem;
   logic [LANES-1:0]             g_buf_vld;
-  logic [LANES-1:0][ECNT_W-1:0] g_buf_elem;
+  logic [LANES-1:0][ELEM_W-1:0] g_buf_elem;
   logic [LANES-1:0][63:0]       g_buf_data;
+  logic [LANES-1:0][OUTSTANDING-1:0][ELEM_W-1:0] rl_elem;
 
   // Scatter bookkeeping, per lane: a queue of {physical address, data} waiting to be
   // issued, a count of it, and the responses still owed by the slave.
@@ -385,7 +407,124 @@ module sxrv_holsu #(
   logic [31:0]                  wq_addr [LANES][OUTSTANDING];
   logic [63:0]                  wq_data [LANES][OUTSTANDING];
 
-  assign lane_run = {LANES{busy_q && !abort_q}};
+  // Current pass's register members.  All eight members travel in the renamed group
+  // descriptors; the active pass selects one offset member, one destination/data member
+  // and (for a gather) the old destination member that supplies preserved elements.
+  logic [REG_W-1:0] areg_cur, dreg_cur, olddst_cur;
+  assign areg_cur   = REG_W'(areg_g_q.r[pass_q]);
+  assign dreg_cur   = op_store_q ? REG_W'(old_g_q.r[pass_q]) : REG_W'(dreg_g_q.r[pass_q]);
+  assign olddst_cur = REG_W'(old_g_q.r[pass_q]);
+
+  // Packed-mask prefetch and tail/mask completion state.
+  typedef enum logic [1:0] {MK_IDLE, MK_REQ, MK_CAP} mk_state_e;
+  mk_state_e        mk_state_q;
+  logic [MK_W-1:0]  mk_cnt_q, mk_words_c;
+  logic             mk_busy, mk_finish;
+
+  typedef enum logic [1:0] {CF_IDLE, CF_WALK, CF_CAPTURE, CF_FILL} cf_state_e;
+  cf_state_e        cf_state_q;
+  logic [ELEM_W-1:0] cf_elem_q;
+  logic [LANES-1:0] cf_pend_q;
+  logic [LANES-1:0][63:0] cf_data_q;
+  logic             cf_done_q;
+  logic             cf_active, cf_needed_cur, cf_launch;
+  logic [LANES-1:0] sel_cur, elem_skip;
+  logic [LANES-1:0] cf_sel_c, cf_pres_c, cf_copy_c, cf_ones_c, cf_action_c;
+
+  assign mk_words_c = MK_W'((int'(lmul_regs_q) * int'(OP_ELEMS) + 63) / 64);
+  assign mk_busy    = (mk_state_q != MK_IDLE);
+  assign mk_finish  = (mk_state_q == MK_CAP) && drain_valid_o[0] &&
+                      ((int'(mk_cnt_q) + 1) >= int'(mk_words_c));
+  assign cf_active  = (cf_state_q != CF_IDLE);
+
+  function automatic logic [63:0] pass_vl_of(input logic [63:0] total,
+                                             input logic [2:0] p);
+    logic [63:0] base;
+    base = 64'(p) * 64'(OP_ELEMS);
+    if (total <= base) return 64'd0;
+    if ((total - base) > 64'(OP_ELEMS)) return 64'(OP_ELEMS);
+    return total - base;
+  endfunction
+
+  function automatic logic [ECNT_W-1:0] lane_ecnt_for(input logic [63:0] total,
+                                                      input int unsigned l);
+    logic [63:0] lo, hi;
+    begin
+      lo = 64'(l) * 64'(ELEMS);
+      hi = lo + 64'(ELEMS);
+      if (total >= hi)      return ECNT_W'(ELEMS);
+      else if (total <= lo) return '0;
+      else                  return ECNT_W'(total - lo);
+    end
+  endfunction
+
+  // Packed mask layout: bit i is the predicate of vector element i.  At SEW=64 an
+  // LMUL=8 group has at most 2048 mask bits (<= one physical lane slice), so the
+  // prefetch reads packed granules from lane 0 into mask_q.
+  function automatic logic elem_selected(input int unsigned g);
+    logic mb;
+    mb = uses_mask_q ? ((g < MASK_MAX_BITS) ? mask_q[g] : 1'b0) : 1'b1;
+    return (64'(g) >= 64'(vstart_q)) && (64'(g) < vl_total_q) && mb;
+  endfunction
+
+  function automatic logic elem_preserve(input int unsigned g);
+    logic mb;
+    mb = (g < MASK_MAX_BITS) ? mask_q[g] : 1'b0;
+    if (64'(vstart_q) >= vl_total_q) return 1'b1;  // whole operation is a no-op
+    if (64'(g) < 64'(vstart_q))     return 1'b1;   // prestart is undisturbed
+    if (64'(g) >= vl_total_q)   return !vta_q;     // tail undisturbed
+    return uses_mask_q && !mb && !vma_q;           // masked-off active element
+  endfunction
+
+  assign lane_run = {LANES{busy_q && !abort_q && !mk_busy && !cf_active}};
+
+  // Current element selection for each lane's active element stream.  Elements outside vl,
+  // before vstart, or cleared by a masked operation are skipped by the stream; a gather's
+  // skipped elements are filled by the completion pass below (old destination or ones).
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      automatic int unsigned g = int'(pass_q) * OP_ELEMS + l * ELEMS + int'(elem_q[l]);
+      sel_cur[l] = elem_selected(g);
+    end
+  end
+
+  // Completion pass actions for the current element: gather elements not fetched by the
+  // stream are either copied from the old destination (prestart/masked-unit/tail) or filled
+  // with agnostic ones.  The destination register is renamed, so even a preserved element
+  // must be written unless the old and new mappings are the same register.
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      automatic int unsigned g = int'(pass_q) * OP_ELEMS + l * ELEMS + int'(cf_elem_q);
+      cf_sel_c[l]   = elem_selected(g);
+      cf_pres_c[l]  = elem_preserve(g);
+      cf_copy_c[l]  = !op_store_q && writes_vreg_q && !cf_sel_c[l] && cf_pres_c[l] &&
+                      (olddst_cur != dreg_cur);
+      cf_ones_c[l]  = !op_store_q && writes_vreg_q && !cf_sel_c[l] && !cf_pres_c[l];
+      cf_action_c[l]= cf_copy_c[l] || cf_ones_c[l];
+    end
+  end
+
+  always_comb begin
+    automatic logic [63:0] pb, pe;
+    automatic logic active_possible, preserve_possible, agnostic_possible, noop;
+    pb = 64'(pass_q) * 64'(OP_ELEMS);
+    pe = pb + 64'(OP_ELEMS);
+    noop = (64'(vstart_q) >= vl_total_q);
+    active_possible = (vl_total_q > pb) && (64'(vstart_q) < vl_total_q) &&
+                      (64'(vstart_q) < pe);
+    if (noop) begin
+      preserve_possible = 1'b1;
+      agnostic_possible = 1'b0;
+    end else begin
+      preserve_possible = (64'(vstart_q) > pb) ||
+                          ((vl_total_q < pe) && !vta_q) ||
+                          (uses_mask_q && !vma_q && active_possible);
+      agnostic_possible = ((vl_total_q < pe) && vta_q) ||
+                          (uses_mask_q && vma_q && active_possible);
+    end
+    cf_needed_cur = !op_store_q && writes_vreg_q &&
+                    (((olddst_cur != dreg_cur) && preserve_possible) || agnostic_possible);
+  end
 
   // ---------------------------------------------------------------------------
   // Address presented to the translation stage
@@ -534,8 +673,8 @@ module sxrv_holsu #(
 
   // ---------------------------------------------------------------------------
   // R channel: the RID names the lane, and one transaction per element means the beat is
-  // the element. Responses on one ID stay ordered, so a lane's beats arrive in element
-  // order and g_elem is the only index the unit needs.
+  // the element. Responses on one ID stay ordered, so a lane's beats arrive in the same
+  // order as its ARs; the issued element index travels in rl_elem with each credit.
   //
   // The lane a beat's payload arrives on is a function of the AR address, which is gone
   // from the bus by then, and a lane may have OUTSTANDING transactions in flight, so the
@@ -575,7 +714,9 @@ module sxrv_holsu #(
   // the number to hold against it. A two-entry buffer is what it takes to match, and that
   // belongs with the operand collector rather than here.
   // ---------------------------------------------------------------------------
-  logic [LANES-1:0] fill_take;
+  logic [LANES-1:0] g_buf_take;
+  logic             cf_fill_phase;
+  assign cf_fill_phase = (cf_state_q == CF_FILL);
 
   always_comb begin
     fill_en_o   = '0;
@@ -584,11 +725,19 @@ module sxrv_holsu #(
     fill_data_o = '0;
     fill_be_o   = '1;
     for (int unsigned l = 0; l < LANES; l++) begin
-      fill_en_o[l]   = g_buf_vld[l];
-      fill_reg_o[l]  = dreg_q;
-      fill_elem_o[l] = ELEM_W'(g_buf_elem[l]);
-      fill_data_o[l] = g_buf_data[l];
-      fill_take[l]   = g_buf_vld[l] && fill_ready_i[l];
+      if (cf_fill_phase) begin
+        fill_en_o[l]   = cf_pend_q[l];
+        fill_reg_o[l]  = dreg_cur;
+        fill_elem_o[l] = cf_elem_q;
+        fill_data_o[l] = cf_data_q[l];
+        g_buf_take[l]  = 1'b0;
+      end else begin
+        fill_en_o[l]   = g_buf_vld[l];
+        fill_reg_o[l]  = dreg_cur;
+        fill_elem_o[l] = g_buf_elem[l];
+        fill_data_o[l] = g_buf_data[l];
+        g_buf_take[l]  = g_buf_vld[l] && fill_ready_i[l];
+      end
     end
   end
 
@@ -604,9 +753,27 @@ module sxrv_holsu #(
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      drain_en_o[l]   = lane_run[l] && ((lstate[l] == L_A) || (lstate[l] == L_D));
-      drain_reg_o[l]  = (lstate[l] == L_D) ? dreg_q : areg_q;
-      drain_elem_o[l] = ELEM_W'(elem_q[l]);
+      drain_en_o[l]   = 1'b0;
+      drain_reg_o[l]  = '0;
+      drain_elem_o[l] = '0;
+    end
+    if (mk_state_q == MK_REQ) begin
+      drain_en_o[0]   = 1'b1;
+      drain_reg_o[0]  = mask_reg_q;
+      drain_elem_o[0] = ELEM_W'(mk_cnt_q);
+    end else if (cf_state_q == CF_WALK) begin
+      for (int unsigned l = 0; l < LANES; l++) begin
+        drain_en_o[l]   = cf_copy_c[l];
+        drain_reg_o[l]  = olddst_cur;
+        drain_elem_o[l] = ELEM_W'(cf_elem_q);
+      end
+    end else begin
+      for (int unsigned l = 0; l < LANES; l++) begin
+        drain_en_o[l]   = lane_run[l] &&
+                          (((lstate[l] == L_A) && sel_cur[l]) || (lstate[l] == L_D));
+        drain_reg_o[l]  = (lstate[l] == L_D) ? dreg_cur : areg_cur;
+        drain_elem_o[l] = ELEM_W'(elem_q[l]);
+      end
     end
   end
 
@@ -691,15 +858,7 @@ module sxrv_holsu #(
   // so an empty operation issues no transaction, fills no element and (with a renamed
   // destination) writes nothing the architectural state could observe.
   function automatic logic [ECNT_W-1:0] lane_ecnt(input int unsigned l);
-    logic [63:0] lo;
-    logic [63:0] hi;
-    begin
-      lo = 64'(l) * 64'(ELEMS);
-      hi = lo + 64'(ELEMS);
-      if (vl_q >= hi)       return ECNT_W'(ELEMS);
-      else if (vl_q <= lo)  return '0;
-      else                  return ECNT_W'(vl_q - lo);
-    end
+    return lane_ecnt_for(vl_q, l);
   endfunction
 
   function automatic bit last_elem(input int unsigned l);
@@ -709,12 +868,23 @@ module sxrv_holsu #(
   always_comb begin
     lstate_n   = lstate;
     wq_push    = '0;
+    elem_skip  = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
       if (!lane_run[l] || (lane_ecnt(l) == '0)) begin
         lstate_n[l] = L_N;        // abort, idle, or nothing of this lane is inside vl
       end else begin
         unique case (lstate[l])
-          L_A: lstate_n[l] = L_T;
+          L_A: begin
+            if (sel_cur[l]) begin
+              lstate_n[l] = L_T;
+            end else begin
+              // Masked-off / prestart / tail element: no transaction or offset read.
+              // A gather's skipped element is completed from the old destination (or ones)
+              // in the completion pass once the selected stream quiesces.
+              elem_skip[l] = 1'b1;
+              lstate_n[l]  = last_elem(l) ? L_N : L_A;
+            end
+          end
           L_T, L_W: begin
             if (op_store_q) begin
               // The address is translated: read the data element next. Space in the queue
@@ -744,6 +914,7 @@ module sxrv_holsu #(
   // ---------------------------------------------------------------------------
   logic [LANES-1:0] lane_n, ld_quiet, st_quiet;
   logic             op_finish, abort_done;
+  logic             pass_ready, post_pass_ready, pass_advance;
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
@@ -753,8 +924,18 @@ module sxrv_holsu #(
     end
   end
 
-  assign op_finish  = busy_q && !abort_q && (&lane_n) && (&ld_quiet) && (&st_quiet);
-  assign abort_done = abort_q && (&lane_n) && (&ld_quiet) && (&st_quiet);
+  // A pass is ready for its next step when its selected element stream has finished and
+  // every AXI transaction, queued write and beat buffer has closed.  A gather may still
+  // need its completion pass to fill unselected (prestart/masked/tail) elements; only
+  // once that has run is the pass itself finished and the next pass (or completion) due.
+  assign pass_ready      = busy_q && !abort_q && !flush_i && !mk_busy && !cf_active &&
+                           !abort_req && (&lane_n) && (&ld_quiet) && (&st_quiet);
+  assign cf_launch       = pass_ready && cf_needed_cur && !cf_done_q;
+  assign post_pass_ready = pass_ready && !cf_launch;
+  assign pass_advance    = post_pass_ready && (pass_q < last_pass_q);
+  assign op_finish       = post_pass_ready && (pass_q == last_pass_q);
+  assign abort_done      = abort_q && !mk_busy && !cf_active &&
+                           (&lane_n) && (&ld_quiet) && (&st_quiet);
 
   // ---------------------------------------------------------------------------
   // Dispatch, completion and abort
@@ -778,8 +959,6 @@ module sxrv_holsu #(
       xid_q        <= '0;
       tval_q       <= '0;
       op_store_q   <= 1'b0;
-      areg_q       <= '0;
-      dreg_q       <= '0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
     end else begin
@@ -801,13 +980,6 @@ module sxrv_holsu #(
         idx_q      <= disp_req_i.idx;
         xid_q      <= disp_req_i.xid;
         op_store_q <= instr_store;
-        // Standard RVV roles, identical for gather and scatter: the offsets are the vs2
-        // field (pr_src2) and a store's data register is vs3, which is the *destination*
-        // field [11:7] of the word and therefore arrives on pr_acc, not on a source port.
-        // A store allocates no destination, so pr_dst means nothing to a scatter and
-        // reading it here would drain whatever the allocator last handed out.
-        areg_q     <= REG_W'(disp_req_i.pr_src2_g.r[0]);
-        dreg_q     <= REG_W'(instr_store ? disp_req_i.pr_old_g.r[0] : disp_req_i.pr_dst_g.r[0]);
         if (!disp_ok) begin
           // Not an indexed access this unit can classify: complete at once with the
           // instruction word, like sxrv_vfu, rather than hold the queue behind it.
@@ -844,6 +1016,132 @@ module sxrv_holsu #(
   end
 
   // ---------------------------------------------------------------------------
+  // Operation-level state: group descriptors, pass sequencing, mask prefetch and the
+  // gather completion (tail / masked-element) pass
+  // ---------------------------------------------------------------------------
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      pass_q         <= '0;
+      last_pass_q    <= '0;
+      lmul_regs_q    <= 4'd1;
+      vl_total_q     <= '0;
+      vstart_q       <= '0;
+      vta_q          <= 1'b0;
+      vma_q          <= 1'b0;
+      uses_mask_q    <= 1'b0;
+      writes_vreg_q  <= 1'b0;
+      mask_reg_q     <= '0;
+      areg_g_q       <= '0;
+      dreg_g_q       <= '0;
+      old_g_q        <= '0;
+      mask_q         <= 0;
+      mk_state_q     <= MK_IDLE;
+      mk_cnt_q       <= '0;
+      cf_state_q     <= CF_IDLE;
+      cf_elem_q      <= '0;
+      cf_pend_q      <= '0;
+      cf_data_q      <= '0;
+      cf_done_q      <= 1'b0;
+    end else if (flush_i) begin
+      mk_state_q <= MK_IDLE;
+      cf_state_q <= CF_IDLE;
+      cf_pend_q  <= '0;
+    end else if (accept) begin
+      pass_q        <= 3'd0;
+      last_pass_q   <= last_pass_now;
+      lmul_regs_q   <= lmul_regs_now;
+      vl_total_q    <= disp_req_i.vl;
+      vstart_q      <= disp_req_i.vstart;
+      vta_q         <= disp_req_i.vtype[6];
+      vma_q         <= disp_req_i.vtype[7];
+      uses_mask_q   <= disp_req_i.uses_mask;
+      writes_vreg_q <= disp_req_i.writes_vreg;
+      mask_reg_q    <= REG_W'(disp_req_i.pr_mask);
+      areg_g_q      <= disp_req_i.pr_src2_g;
+      dreg_g_q      <= disp_req_i.pr_dst_g;
+      old_g_q       <= disp_req_i.pr_old_g;
+      mask_q        <= 0;
+      mk_state_q    <= (disp_ok && disp_req_i.uses_mask) ? MK_REQ : MK_IDLE;
+      mk_cnt_q      <= '0;
+      cf_state_q    <= CF_IDLE;
+      cf_elem_q     <= '0;
+      cf_pend_q     <= '0;
+      cf_done_q     <= 1'b0;
+    end else begin
+      // Packed mask prefetch from lane 0: one 64-bit mask granule per two cycles.  The
+      // mask register is kept in lane 0's slice for every SEW=64 LMUL up to 8.
+      unique case (mk_state_q)
+        MK_REQ: begin
+          if (drain_ready_i[0]) mk_state_q <= MK_CAP;
+        end
+        MK_CAP: begin
+          if (drain_valid_o[0]) begin
+            mask_q[int'(mk_cnt_q) * 64 +: 64] <= drain_data_i[0];
+            if ((int'(mk_cnt_q) + 1) >= int'(mk_words_c)) begin
+              mk_state_q <= MK_IDLE;
+              mk_cnt_q   <= '0;
+            end else begin
+              mk_cnt_q   <= MK_W'(int'(mk_cnt_q) + 1);
+              mk_state_q <= MK_REQ;
+            end
+          end else begin
+            mk_state_q <= MK_REQ;
+          end
+        end
+        default: ;
+      endcase
+
+      if (pass_advance) begin
+        pass_q     <= pass_q + 3'd1;
+        cf_state_q <= CF_IDLE;
+        cf_elem_q  <= '0;
+        cf_pend_q  <= '0;
+        cf_done_q  <= 1'b0;
+      end else if (cf_launch) begin
+        cf_state_q <= CF_WALK;
+        cf_elem_q  <= '0;
+        cf_pend_q  <= '0;
+        cf_done_q  <= 1'b0;
+      end else begin
+        unique case (cf_state_q)
+          CF_WALK: begin
+            if (|cf_action_c) begin
+              cf_state_q <= CF_CAPTURE;
+            end else if (int'(cf_elem_q) == (ELEMS - 1)) begin
+              cf_state_q <= CF_IDLE;
+              cf_done_q  <= 1'b1;
+            end else begin
+              cf_elem_q <= cf_elem_q + 1'b1;
+            end
+          end
+          CF_CAPTURE: begin
+            for (int unsigned l = 0; l < LANES; l++) begin
+              cf_data_q[l] <= cf_copy_c[l] ? drain_data_i[l] : 64'hFFFF_FFFF_FFFF_FFFF;
+              cf_pend_q[l] <= cf_action_c[l];
+            end
+            cf_state_q <= CF_FILL;
+          end
+          CF_FILL: begin
+            if (&(~cf_pend_q | fill_ready_i)) begin
+              cf_pend_q <= '0;
+              if (int'(cf_elem_q) == (ELEMS - 1)) begin
+                cf_state_q <= CF_IDLE;
+                cf_done_q  <= 1'b1;
+              end else begin
+                cf_elem_q  <= cf_elem_q + 1'b1;
+                cf_state_q <= CF_WALK;
+              end
+            end else begin
+              cf_pend_q <= cf_pend_q & ~fill_ready_i;
+            end
+          end
+          default: ;
+        endcase
+      end
+    end
+  end
+
+  // ---------------------------------------------------------------------------
   // Per-lane datapath state
   // ---------------------------------------------------------------------------
   function automatic logic [PTR_W-1:0] ptr_inc(input logic [PTR_W-1:0] p);
@@ -858,10 +1156,10 @@ module sxrv_holsu #(
       vl_q       <= '0;
       elem_q     <= '0;
       ld_out     <= '0;
-      g_elem     <= '0;
       g_buf_vld  <= '0;
       g_buf_elem <= '0;
       g_buf_data <= '0;
+      rl_elem    <= '0;
       wq_cnt     <= '0;
       st_b_out   <= '0;
       wq_wr      <= '0;
@@ -878,9 +1176,9 @@ module sxrv_holsu #(
       paddr_q    <= '0;
       elem_q     <= '0;
       ld_out     <= '0;
-      g_elem     <= '0;
       g_buf_vld  <= '0;
       g_buf_elem <= '0;
+      rl_elem    <= '0;
       wq_cnt     <= '0;
       st_b_out   <= '0;
       wq_wr      <= '0;
@@ -888,9 +1186,35 @@ module sxrv_holsu #(
       rl_wr      <= '0;
       rl_rd      <= '0;
       base_q     <= disp_req_i.rs1;
-      vl_q       <= eff_vl;
+      vl_q       <= pass_vl_of(disp_req_i.vl, 3'd0);
       for (int unsigned l = 0; l < LANES; l++)
-        lstate[l] <= (disp_ok && (eff_vl > (64'(l) * 64'(ELEMS)))) ? L_A : L_N;
+        lstate[l] <= (disp_ok && !disp_req_i.uses_mask &&
+                      (pass_vl_of(disp_req_i.vl, 3'd0) > (64'(l) * 64'(ELEMS)))) ? L_A : L_N;
+    end else if (!flush_i && pass_advance) begin
+      // Next architectural register member of the group: clear per-pass transaction state
+      // and start the new member's element stream.  The invariant (base, vl total, group
+      // descriptors and prefetched mask) stays live across passes.
+      va_q       <= '0;
+      paddr_q    <= '0;
+      elem_q     <= '0;
+      ld_out     <= '0;
+      g_buf_vld  <= '0;
+      g_buf_elem <= '0;
+      rl_elem    <= '0;
+      wq_cnt     <= '0;
+      st_b_out   <= '0;
+      wq_wr      <= '0;
+      wq_rd      <= '0;
+      rl_wr      <= '0;
+      rl_rd      <= '0;
+      vl_q       <= pass_vl_of(vl_total_q, pass_q + 3'd1);
+      for (int unsigned l = 0; l < LANES; l++)
+        lstate[l] <= (pass_vl_of(vl_total_q, pass_q + 3'd1) >
+                      (64'(l) * 64'(ELEMS))) ? L_A : L_N;
+    end else if (!flush_i && mk_finish) begin
+      // The packed mask prefetch completed; now the pass-0 element stream can start.
+      for (int unsigned l = 0; l < LANES; l++)
+        lstate[l] <= (vl_q > (64'(l) * 64'(ELEMS))) ? L_A : L_N;
     end else begin
       for (int unsigned l = 0; l < LANES; l++) begin
         // A flush stops the element stream and nothing else: the counters, the beat
@@ -906,21 +1230,20 @@ module sxrv_holsu #(
             paddr_q[l] <= paddr_sel[l];
         end
 
-        // Element index: one per completed issue or queue push.
-        if (ar_take[l] || wq_push[l])
+        // Element index: one per completed issue, queue push, or skipped (masked/tail)
+        // element.  Skipped elements never touch the bus.
+        if (elem_skip[l] || ar_take[l] || wq_push[l])
           elem_q[l] <= elem_q[l] + ECNT_W'(1);
 
         // Gather: one credit per element, returned by the beat, and the beat's element
-        // index is the one the stream handed out. The lane offset travels with the credit:
-        // the AR handshake pushes the offset of the address it announced, and the beat
-        // pops the oldest one, which is its own because a lane's beats stay in order.
+        // index is queued with its bus lane so a masked stream's holes cannot shift it.
         ld_out[l] <= ld_out[l] + CNT_W'(ar_take[l]) - CNT_W'(r_take[l]);
         if (ar_take[l]) begin
           rl_off[l][rl_wr[l]] <= elem_lane_bit(ar_addr);
+          rl_elem[l][rl_wr[l]] <= ELEM_W'(elem_q[l]);
           rl_wr[l]            <= ptr_inc(rl_wr[l]);
         end
         if (r_take[l]) rl_rd[l] <= ptr_inc(rl_rd[l]);
-        if (r_take[l]) g_elem[l] <= g_elem[l] + ECNT_W'(1);
 
         // The beat buffer refills on the beat and empties on the grant in the same edge.
         // An aborted operation still accepts its beats (discarding them) so that the
@@ -928,9 +1251,9 @@ module sxrv_holsu #(
         // address selected, not from lane 0: the other lanes belong to other addresses.
         if (r_take[l] && !abort_q) begin
           g_buf_vld[l]  <= 1'b1;
-          g_buf_elem[l] <= g_elem[l];
+          g_buf_elem[l] <= rl_elem[l][rl_rd[l]];
           g_buf_data[l] <= elem_rdata(axi_rdata_i, rx_off);
-        end else if (fill_take[l]) begin
+        end else if (g_buf_take[l]) begin
           g_buf_vld[l] <= 1'b0;
         end
 
@@ -965,7 +1288,7 @@ module sxrv_holsu #(
       ar_id_q   <= '0;
       ar_lane_q <= '0;
       ar_rr     <= '0;
-    end else if (flush_i || accept) begin
+    end else if (flush_i || accept || pass_advance) begin
       ar_pend_q <= 1'b0;
       ar_rr     <= '0;
     end else begin
@@ -987,11 +1310,12 @@ module sxrv_holsu #(
       wq_state <= WQ_IDLE;
       w_lane   <= '0;
       wq_rr    <= '0;
-    end else if (accept) begin
-      // A new operation cannot start with the write path busy (its completion requires an
-      // empty queue), so this only restores the reset state; a flush, in contrast, must
-      // *not* drop an AW whose W beat is still owed - a slave waiting for that beat would
-      // never see it and the next operation would never get its turn.
+    end else if (accept || pass_advance) begin
+      // A new operation (or the next register-group pass) cannot start with the write path
+      // busy (completion requires an empty queue), so this only restores the reset state;
+      // a flush, in contrast, must *not* drop an AW whose W beat is still owed - a slave
+      // waiting for that beat would never see it and the next operation would never get its
+      // turn.
       wq_state <= WQ_IDLE;
       w_lane   <= '0;
       wq_rr    <= '0;
@@ -1179,30 +1503,19 @@ module sxrv_holsu #(
     if (!BYPASS && (TLB_ENTRIES < 8)) $fatal(1, "sxrv_holsu: the vTLB needs at least 8 entries");
   end
 
-  logic [LANES-1:0][ELEMS-1:0] fill_seen;      // duplicate-fill detector
-  logic [LANES-1:0][ECNT_W-1:0] fill_count;     // fills per lane, must follow element order
+  logic [LANES-1:0][ELEMS-1:0] fill_seen;      // per-pass duplicate-fill detector
+  logic [LANES-1:0]            fill_any;
   logic                         req_owed;       // accepted, not yet completed
-  int unsigned                  fills_this_op;
-  int unsigned                  fills_now;
-  // The operation now fills as many elements as vl allows, not the whole register, so the
-  // expected count is a property of the dispatch and not a constant. FW is the width of the
-  // *operation's* element count; ECNT_W is the width of a lane's, and one bit more than
-  // ECNT_W is still too narrow - 128 needs eight bits, and the first attempt at this
-  // register held LANES*ELEMS modulo 128, which is zero.
-  localparam int unsigned FW = $clog2(OP_ELEMS + 1);
-  logic [FW-1:0]                exp_fills_q;
 
   always_comb begin
-    fills_now = 0;
-    for (int unsigned l = 0; l < LANES; l++) if (fill_take[l]) fills_now = fills_now + 1;
+    for (int unsigned l = 0; l < LANES; l++)
+      fill_any[l] = fill_en_o[l] && fill_ready_i[l];
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
-      fill_seen     <= '0;
-      fill_count    <= '0;
-      req_owed      <= 1'b0;
-      fills_this_op <= 0;
+      fill_seen <= '0;
+      req_owed  <= 1'b0;
     end else if (accept) begin
       // A completion and the accept of the next request may land in the same cycle: the
       // unit is idle for that whole cycle, so it is a legal hand-off. A fill presented in
@@ -1211,37 +1524,44 @@ module sxrv_holsu #(
       // a fill of its own in its first cycle.
       if (req_owed && !done_valid_o)
         $fatal(1, "sxrv_holsu: accepted a request before the previous one completed");
-      fill_seen     <= '0;
-      fill_count    <= '0;
-      fills_this_op <= 0;
-      exp_fills_q   <= (eff_vl >= 64'(OP_ELEMS)) ? FW'(OP_ELEMS)
-                                                       : FW'(eff_vl);
-      req_owed      <= 1'b1;
+      fill_seen <= '0;
+      req_owed  <= 1'b1;
     end else begin
       if (done_valid_o) begin
         if (!req_owed) $fatal(1, "sxrv_holsu: completion without an accepted request");
         req_owed <= 1'b0;
-        if ((fills_this_op != 0) && (fills_this_op != int'(exp_fills_q)))
-          $fatal(1, "sxrv_holsu: gather completed with %0d of %0d fills", fills_this_op,
-                 int'(exp_fills_q));
-        fills_this_op <= 0;
       end
       // A flush withdraws the operation without completing it, so nothing is owed.
       if (flush_i) req_owed <= 1'b0;
-      if (fills_now != 0) fills_this_op <= fills_this_op + fills_now;
+
       for (int unsigned l = 0; l < LANES; l++) begin
-        if (fill_take[l]) begin
+        if (fill_any[l]) begin
           if (fill_seen[l][fill_elem_o[l]])
             $fatal(1, "sxrv_holsu: fill of lane %0d element %0d repeated", l,
                    fill_elem_o[l]);
-          // The beats of one lane close in element order, so the n-th fill of a lane must
-          // be element n; a shifted element index shows up here and nowhere else.
-          if (fill_elem_o[l] != ELEM_W'(fill_count[l]))
-            $fatal(1, "sxrv_holsu: lane %0d filled element %0d out of order, expected %0d",
-                   l, fill_elem_o[l], fill_count[l]);
           fill_seen[l][fill_elem_o[l]] <= 1'b1;
-          fill_count[l] <= fill_count[l] + ECNT_W'(1);
         end
+      end
+
+      // At each pass boundary every destination element the policy requires must have been
+      // written exactly once: selected active elements by the beat path, prestart/masked/
+      // tail elements by the completion pass (ones for agnostic, old value for undisturbed).
+      // A scatter writes no destination, so no fill is expected.
+      if (pass_advance || op_finish) begin
+        for (int unsigned l = 0; l < LANES; l++) begin
+          for (int unsigned e = 0; e < ELEMS; e++) begin
+            automatic int unsigned g = int'(pass_q) * OP_ELEMS + l * ELEMS + e;
+            automatic logic sel, pres, exp_fill;
+            sel = elem_selected(g);
+            pres = elem_preserve(g);
+            exp_fill = !op_store_q && writes_vreg_q &&
+                       (sel || !pres || (olddst_cur != dreg_cur));
+            if (fill_seen[l][e] !== exp_fill)
+              $fatal(1, "sxrv_holsu: pass %0d lane %0d element %0d fill=%0b expected=%0b",
+                     pass_q, l, e, fill_seen[l][e], exp_fill);
+          end
+        end
+        if (pass_advance) fill_seen <= '0;
       end
     end
   end
@@ -1315,7 +1635,9 @@ module sxrv_holsu #(
         $fatal(1, "sxrv_holsu: lane %0d pushed past the write queue depth", l);
     // The capture side of the drain port must line up with the address side it belongs to.
     for (int unsigned l = 0; l < LANES; l++)
-      if (drain_valid_o[l] && !(lstate[l] == L_T || lstate[l] == L_P))
+      if (drain_valid_o[l] &&
+          !(lstate[l] == L_T || lstate[l] == L_P || mk_busy ||
+            (cf_state_q == CF_CAPTURE)))
         $fatal(1, "sxrv_holsu: drain data returned for lane %0d outside a capture cycle", l);
   end
 
@@ -1325,11 +1647,11 @@ module sxrv_holsu #(
         $fatal(1, "sxrv_holsu: dispatch op %0d does not match the instruction word's %0d",
                disp_req_i.op, sxrv_pkg::sxrv_decode(disp_req_i.instr).op);
       // vl is obeyed, so a shorter operation is a shorter transaction stream rather than
-      // a note in the log. What is still missing is the mask: vm = 0 does not decode, so
-      // an element is either inside vl or not present at all.
-      if (disp_ok && (eff_vl > 64'(OP_ELEMS)))
-        $fatal(1, "sxrv_holsu: vl=%0d is longer than the %0d elements of a register",
-               eff_vl, OP_ELEMS);
+      // a note in the log.  The architectural limit is LMUL*VLEN/SEW = LMUL group members
+      // times OP_ELEMS elements (fractional LMUL is < OP_ELEMS, enforced by the guard).
+      if (disp_ok && (disp_req_i.vl > (64'(lmul_regs_now) * 64'(OP_ELEMS))))
+        $fatal(1, "sxrv_holsu: vl=%0d is longer than the %0d elements of the LMUL group",
+               disp_req_i.vl, 64'(lmul_regs_now) * 64'(OP_ELEMS));
     end
     if (accept && !disp_ok)
       $display("sxrv_holsu: faulting dispatch that is not an indexed access (instr=%h)",

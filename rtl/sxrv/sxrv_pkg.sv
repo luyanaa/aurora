@@ -1073,16 +1073,14 @@ package sxrv_pkg;
                   d.uses_mask   = !instr[25];
                 end
               end
-              // An indexed form still requires vm = 1: the HOLSU has no mask port, so decoding a
-              // masked gather here would execute it unmasked - a wrong answer, not a missing
-              // feature. Same for the scatter below.
+              // Indexed-unordered load: base in rs1, offsets in vs2, vm=0 masks elements
+              // with v0 (HOLSU now fetches the packed mask before the element stream).
               MOP_INDEXED: begin
-                if (instr[25] == 1'b1) begin
-                  d.valid       = 1'b1;
-                  d.op          = OP_VGATHER; // indexed-unordered: base in rs1, offsets in vs2
-                  d.fu          = FU_HOLSU;
-                  d.writes_vreg = 1'b1;
-                end
+                d.valid       = 1'b1;
+                d.op          = OP_VGATHER;
+                d.fu          = FU_HOLSU;
+                d.writes_vreg = 1'b1;
+                d.uses_mask   = !instr[25];
               end
               // MOP_STRIDED (mop = 10) is *not* decoded until the HBLSU consumes rs2:
               // it used to map onto OP_VLD and read a unit-stride vector instead. See
@@ -1114,11 +1112,10 @@ package sxrv_pkg;
                 end
               end
               MOP_INDEXED: begin
-                if (instr[25] == 1'b1) begin
-                  d.valid = 1'b1;
-                  d.op    = OP_VSCATTER;      // indexed-unordered: base in rs1, offsets in vs2
-                  d.fu    = FU_HOLSU;
-                end
+                d.valid      = 1'b1;
+                d.op         = OP_VSCATTER; // indexed-unordered: base in rs1, offsets in vs2
+                d.fu         = FU_HOLSU;
+                d.uses_mask  = !instr[25];
               end
               default: ;                      // MOP_STRIDED and MOP_ORDERED: not decoded
             endcase
@@ -2266,7 +2263,7 @@ package sxrv_pkg;
       // 2a. mask-undisturbed: a masked load under vma = 0 copies the elements the mask clears out of
       // the old destination, so it reads vd for the same reason a tail merge does. It is the same
       // register lifetime and the same dependency; only which bit of vtype asks for it differs.
-      if ((d.op == OP_VLD) && d.uses_mask && !vma) return 1'b1;
+      if (((d.op == OP_VLD) || (d.op == OP_VGATHER)) && d.uses_mask && !vma) return 1'b1;
       // 2a'. the same rule for masked vector arithmetic: under vma = 0 an active element the
       // mask clears keeps the old destination, so the old mapping is a real source.  The
       // compare group has already returned above: its destination is the mask itself.

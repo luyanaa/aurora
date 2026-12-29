@@ -432,6 +432,22 @@ module tb_sxrv_diff;
             width, vs3, sxrv_pkg::OPC_STORE_FP};
   endfunction
 
+  function automatic logic [31:0] enc_vgather_e64(input logic [4:0] vd,
+                                                  input logic [4:0] vs2,
+                                                  input logic [4:0] rs1,
+                                                  input logic vm);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, vm, vs2, rs1,
+            sxrv_pkg::WIDTH_64, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vscatter_e64(input logic [4:0] vs3,
+                                                   input logic [4:0] vs2,
+                                                   input logic [4:0] rs1,
+                                                   input logic vm);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, vm, vs2, rs1,
+            sxrv_pkg::WIDTH_64, vs3, sxrv_pkg::OPC_STORE_FP};
+  endfunction
+
   function automatic logic [31:0] enc_csr(input logic [11:0] csr,
                                           input logic [2:0] f3,
                                           input logic [4:0] rd,
@@ -1925,6 +1941,138 @@ module tb_sxrv_diff;
             if (gotb !== wantb) bad++;
           end
           check("targeted: LMUL4 masked vmsne builds mask with cross-lane fetch and old mask",
+                bad == 0);
+        end
+
+        // ---- HOLSU multi-pass indexed gather/scatter, masks and per-pass tail policy ----
+        begin : indexed_lmul_test
+          localparam logic [31:0] G_MEM   = 32'h8000_0000;   // 1024 x 64-bit gather data
+          localparam logic [31:0] S_MEM   = 32'h8000_2000;   // 1024 x 64-bit scatter target
+          localparam logic [31:0] OFF_MEM = 32'h8000_4000;   // 1024 offsets
+          localparam logic [31:0] OLD_MEM = 32'h8000_6000;   // old-destination patterns
+          localparam logic [31:0] OUT_MEM = 32'h8000_8000;   // LMUL4 gather output
+          localparam logic [31:0] OUT2_MEM= 32'h8000_A000;   // LMUL2 masked gather output
+          localparam logic [31:0] MASK_MEM= 32'h8000_C000;   // 64 bytes = 512 mask bits
+          localparam logic [31:0] SDATA_MEM=32'h8000_E000;   // 512 x 64-bit scatter data
+          localparam logic [63:0] GVAL_BASE = 64'h1111_0000_0000_0000;
+          localparam logic [63:0] OVAL_BASE = 64'hA5A5_0000_0000_0000;
+          localparam logic [63:0] SVAL_BASE = 64'h5555_0000_0000_0000;
+          localparam logic [63:0] SENT     = 64'hC1C1_C1C1_C1C1_C1C1;
+          logic [31:0] mword;
+          logic [63:0] want64, got64;
+          int unsigned g, k, bad;
+          bit mbit;
+
+          // Prepare data, offsets, old destination and scatter source patterns.
+          for (g = 0; g < 1024; g++) begin
+            wr64(G_MEM + 8*g, GVAL_BASE + 64'(g));
+            wr64(OFF_MEM + 8*g, 64'(8*g));
+            wr64(OLD_MEM + 8*g, OVAL_BASE + 64'(g));
+            wr64(S_MEM + 8*g, SENT);
+          end
+          for (g = 0; g < 512; g++)
+            wr64(SDATA_MEM + 8*g, SVAL_BASE + 64'(g));
+
+          // Mask bits: only active elements below VL=300 with g%3 != 0 are selected.
+          for (k = 0; k < 16; k++) begin
+            mword = 32'd0;
+            for (int unsigned b = 0; b < 32; b++) begin
+              automatic int unsigned gg = k * 32 + b;
+              if ((gg < 300) && ((gg % 3) != 0)) mword[b] = 1'b1;
+            end
+            wr32(MASK_MEM + 4*k, mword);
+          end
+
+          // Load offset groups: LMUL4 (v4..v7) and LMUL2 (v16..v17).
+          vset_config(64'd1024, 8'hDA); // SEW64 LMUL4 ta/ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(OFF_MEM), 64'd0,
+                     unused64, lok);
+          vset_config(64'd512, 8'hD9);  // SEW64 LMUL2 ta/ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd16, 5'd10), 64'(OFF_MEM), 64'd0,
+                     unused64, lok);
+          // Seed the architectural destination groups (v8..v11 for the LMUL4 gather,
+          // v18..v19 for the LMUL2 masked gather) with the old-destination pattern:
+          // vd is the old destination the tail/masked policy preserves.
+          vset_config(64'd1024, 8'hDA);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd8, 5'd10), 64'(OLD_MEM), 64'd0,
+                     unused64, lok);
+          vset_config(64'd512, 8'hD9);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd18, 5'd10), 64'(OLD_MEM), 64'd0,
+                     unused64, lok);
+          // Pack the mask into v0 via a LMUL1 SEW8 load (64 bytes = 512 mask bits).
+          vset_config(64'd64, 8'hC0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(MASK_MEM), 64'd0,
+                     unused64, lok);
+
+          // 1) LMUL4 unmasked gather, VL=600, vta=0: passes 0/1 full, pass2 88, pass3 0;
+          //    tail elements are copied from the old destination across every member.
+          vset_config(64'd600, 8'h1A); // SEW64 LMUL4 vta=0 vma=0
+          issue_word(enc_vgather_e64(5'd8, 5'd4, 5'd10, 1'b1), 64'(G_MEM), 64'd0,
+                     unused64, lok);
+          vset_config(64'd1024, 8'hDA);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd8, 5'd10), 64'(OUT_MEM), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (g = 0; g < 1024; g++) begin
+            rd64(OUT_MEM + 8*g, got64);
+            want64 = (g < 600) ? (GVAL_BASE + 64'(g)) : (OVAL_BASE + 64'(g));
+            if (got64 !== want64) bad++;
+          end
+          check("targeted: LMUL4 indexed gather multi-pass with vta=0 tail copy",
+                bad == 0);
+
+          // 2) LMUL2 masked gather, VL=300, vma=0 vta=0: selected elements load from
+          //    memory, masked-off active and tail elements preserve the old destination.
+          vset_config(64'd300, 8'h19); // SEW64 LMUL2 vta=0 vma=0
+          issue_word(enc_vgather_e64(5'd18, 5'd16, 5'd10, 1'b0), 64'(G_MEM), 64'd0,
+                     unused64, lok);
+          vset_config(64'd512, 8'hD9);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd18, 5'd10), 64'(OUT2_MEM), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (g = 0; g < 512; g++) begin
+            rd64(OUT2_MEM + 8*g, got64);
+            mbit = ((g < 300) && ((g % 3) != 0));
+            want64 = mbit ? (GVAL_BASE + 64'(g)) : (OVAL_BASE + 64'(g));
+            if (got64 !== want64) bad++;
+          end
+          check("targeted: LMUL2 masked indexed gather vma=0/vta=0 preserves old elements",
+                bad == 0);
+
+          // 3) LMUL4 unmasked scatter, VL=700: data group v24..v27 loaded from G_MEM,
+          //    offsets group v4..v7 point into S_MEM; tail keeps its sentinel.
+          vset_config(64'd1024, 8'hDA);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd24, 5'd10), 64'(G_MEM), 64'd0,
+                     unused64, lok);
+          vset_config(64'd700, 8'h1A);
+          issue_word(enc_vscatter_e64(5'd24, 5'd4, 5'd10, 1'b1), 64'(S_MEM), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (g = 0; g < 1024; g++) begin
+            rd64(S_MEM + 8*g, got64);
+            want64 = (g < 700) ? (GVAL_BASE + 64'(g)) : SENT;
+            if (got64 !== want64) bad++;
+          end
+          check("targeted: LMUL4 indexed scatter multi-pass covers four members and tail",
+                bad == 0);
+
+          // 4) LMUL2 masked scatter, VL=300: selected elements write SVAL, holes and tail
+          //    leave S_MEM's sentinel intact.
+          for (g = 0; g < 512; g++) wr64(S_MEM + 8*g, SENT);
+          vset_config(64'd512, 8'hD9);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd22, 5'd10), 64'(SDATA_MEM), 64'd0,
+                     unused64, lok);
+          vset_config(64'd300, 8'h19); // vma/vta do not affect a scatter
+          issue_word(enc_vscatter_e64(5'd22, 5'd16, 5'd10, 1'b0), 64'(S_MEM), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (g = 0; g < 512; g++) begin
+            rd64(S_MEM + 8*g, got64);
+            mbit = ((g < 300) && ((g % 3) != 0));
+            want64 = mbit ? (SVAL_BASE + 64'(g)) : SENT;
+            if (got64 !== want64) bad++;
+          end
+          check("targeted: LMUL2 masked indexed scatter writes selected elements only",
                 bad == 0);
         end
 

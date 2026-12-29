@@ -763,6 +763,12 @@ module tb_holsu_env #(
     return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, 1'b1, vs2, vs1, sxrv_pkg::WIDTH_64, vd, op};
   endfunction
 
+  function automatic logic [31:0] enc_indexed_vm(input logic [6:0] opc, input logic [4:0] vd,
+                                                 input logic [4:0] vs1, input logic [4:0] vs2,
+                                                 input logic vm);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, vm, vs2, vs1, sxrv_pkg::WIDTH_64, vd, opc};
+  endfunction
+
   // Base and length are test knobs rather than arguments on every drive_* task: the two
   // standard fields they stand for (X[rs1] and vl) are zero and "whole register" in most
   // of this file, and a knob keeps the call sites readable while making the two cases that
@@ -791,6 +797,8 @@ module tb_holsu_env #(
     disp_req.pr_src1 = 8'(DECOY);         // a gather must not read vs1
     disp_req.pr_src2_g.r[0] = 8'(areg);
     disp_req.pr_dst_g.r[0]  = 8'(dst);
+    disp_req.pr_old_g.r[0]  = 8'(dst);     // local VRF has no rename: old dest is the same slot
+    disp_req.writes_vreg    = 1'b1;
     disp_req.idx     = idx;
     disp_req.xid     = sxrv_pkg::XID_W'(req_xid);
     disp_valid       = 1'b1;
@@ -832,10 +840,12 @@ module tb_holsu_env #(
       disp_req.pr_src2_g.r[0] = 8'(pr1);
       disp_req.pr_old_g.r[0]  = 8'(pr2);
       disp_req.pr_dst_g.r[0]  = 8'(prd);
+      disp_req.writes_vreg    = 1'b0;
     end else begin
       disp_req.pr_src2_g.r[0] = 8'(pr2);
-      disp_req.pr_old_g.r[0]  = 8'(DECOY);
+      disp_req.pr_old_g.r[0]  = 8'(prd);
       disp_req.pr_dst_g.r[0]  = 8'(prd);
+      disp_req.writes_vreg    = 1'b1;
     end
     disp_req.idx     = idx;
     disp_req.xid     = sxrv_pkg::XID_W'(req_xid);
@@ -890,6 +900,20 @@ module tb_holsu_env #(
     bit acc, quiet;
     @(negedge clk_i);
     drive_raw(instr, pr1, pr2, prd, idx);
+    wait_accept(acc);
+    wait_done(idx, ok);
+    ok = ok && acc;
+    expect_quiet(3, quiet);
+    ok = ok && quiet;
+    if (is_store) n_scatters = n_scatters + 1;
+    else          n_gathers  = n_gathers + 1;
+    req_xid = req_xid + 1;
+  endtask
+
+  // Complete an operation whose disp_req fields were built by the caller.
+  task automatic run_prepared(input logic [sxrv_pkg::IDX_W-1:0] idx, input bit is_store,
+                              output bit ok);
+    bit acc, quiet;
     wait_accept(acc);
     wait_done(idx, ok);
     ok = ok && acc;
@@ -1048,6 +1072,202 @@ module tb_holsu_env #(
     pt_vpn[8]   = VPN_FAULT;
     pt_ppn[8]   = '0;
     pt_fault[8] = 1'b1;
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Multi-pass LMUL indexed gather/scatter and masked policy (bypass environment)
+  // ---------------------------------------------------------------------------
+  localparam int unsigned MP_MASK = 16;
+  localparam int unsigned MP_A0   = 20;   // offsets group (4 members)
+  localparam int unsigned MP_D0   = 24;   // gather destination group (4 members)
+  localparam int unsigned MP_O0   = 28;   // old destination group (4 members)
+  localparam int unsigned MP_A2   = 44;   // LMUL2 offsets group
+  localparam int unsigned MP_D2   = 40;   // LMUL2 destination group
+  localparam int unsigned MP_O2   = 42;   // LMUL2 old destination group
+  localparam int unsigned MP_S2   = 46;   // LMUL2 scatter data group
+  localparam logic [31:0] MP_G_BASE = 32'h0000_2000;
+  localparam logic [31:0] MP_M_BASE = 32'h0000_4000;
+  localparam logic [31:0] MP_S_BASE = 32'h0000_3000;
+  localparam logic [63:0] OLD_PAT_SHIFT = 64'hA5A5_0000_0000_0000;
+  localparam logic [63:0] SCAT_PAT_SHIFT = 64'h5A5A_0000_0000_0000;
+
+  function automatic logic mp_mask_bit(input int unsigned g);
+    return (g < 200) && ((g % 3) != 0);
+  endfunction
+
+  task automatic run_multipass_bypass();
+    bit ok;
+    int unsigned bad, checked, ar0, aw0;
+    logic [63:0] got, exp;
+
+    // ---- LMUL4 unmasked gather, VL=300 (passes 0,1 full; pass2 partial; pass3 empty) ----
+    for (int unsigned g = 0; g < 512; g++) tb_wr64(MP_G_BASE + 32'(8 * g), pat(g));
+    for (int unsigned p = 0; p < 4; p++)
+      for (int unsigned l = 0; l < LANES; l++)
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          automatic int unsigned g = p * VL_ELEMS + l * ELEMS + e;
+          vrf_mem[l][MP_A0 + p][e] = 64'(8 * g);
+          vrf_mem[l][MP_O0 + p][e] = 64'h0D0D_0000_0000_0000 + 64'(g);
+          vrf_mem[l][MP_D0 + p][e] = UNTOUCHED;
+        end
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr         = enc_indexed(sxrv_pkg::OPC_LOAD_FP, 5'(MP_D0), 5'd0, 5'(MP_A0));
+    disp_req.op            = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu            = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype         = 64'h0000_0000_0000_00DA; // SEW64 LMUL4 vta=1 vma=1
+    disp_req.vl            = 64'd300;
+    disp_req.rs1           = 64'(MP_G_BASE);
+    disp_req.writes_vreg   = 1'b1;
+    disp_req.uses_mask     = 1'b0;
+    disp_req.idx           = 4'd1;
+    disp_req.xid           = sxrv_pkg::XID_W'(req_xid);
+    for (int unsigned p = 0; p < 4; p++) begin
+      disp_req.pr_src2_g.r[p] = 8'(MP_A0 + p);
+      disp_req.pr_dst_g.r[p]  = 8'(MP_D0 + p);
+      disp_req.pr_old_g.r[p]  = 8'(MP_O0 + p);
+    end
+    disp_req.pr_src2_g.n = 4'd4;
+    disp_req.pr_dst_g.n  = 4'd4;
+    disp_req.pr_old_g.n  = 4'd4;
+    disp_valid = 1'b1;
+    ar0 = mon_ar_cnt;
+    run_prepared(4'd1, 1'b0, ok);
+    bad = 0; checked = 0;
+    for (int unsigned p = 0; p < 4; p++)
+      for (int unsigned l = 0; l < LANES; l++)
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          automatic int unsigned g = p * VL_ELEMS + l * ELEMS + e;
+          exp = (g < 300) ? pat(g) : 64'hFFFF_FFFF_FFFF_FFFF;
+          checked++;
+          if (vrf_mem[l][MP_D0 + p][e] !== exp) begin
+            bad++;
+            if (bad < 4)
+              $display("FAIL [env%0d] LMUL4 gather pass%0d lane%0d elem%0d got %h want %h",
+                       ENV_ID, p, l, e, vrf_mem[l][MP_D0 + p][e], exp);
+          end
+          if (vrf_mem[l][MP_O0 + p][e] !== (64'h0D0D_0000_0000_0000 + 64'(g))) bad++;
+        end
+    check("LMUL4 gather multi-pass: all 512 destination elements match (300 data + 212 ones)",
+          ok && !done_snap.fault && (bad == 0));
+    check("LMUL4 gather issues exactly VL=300 transactions across four passes",
+          (mon_ar_cnt - ar0) == 300);
+
+    // ---- LMUL2 masked gather (vma=0 preserve, vta=1 ones), VL=200 ----
+    for (int unsigned g = 0; g < 256; g++) tb_wr64(MP_M_BASE + 32'(8 * g), pat(g));
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        vrf_mem[l][MP_MASK][e] = 64'd0;
+      end
+    begin : seed_mask
+      logic [63:0] mw [0:3];
+      for (int unsigned w = 0; w < 4; w++) begin
+        mw[w] = 64'd0;
+        for (int unsigned b = 0; b < 64; b++)
+          if (mp_mask_bit(w * 64 + b)) mw[w][b] = 1'b1;
+      end
+      for (int unsigned w = 0; w < 4; w++) vrf_mem[0][MP_MASK][w] = mw[w];
+    end
+    for (int unsigned p = 0; p < 2; p++)
+      for (int unsigned l = 0; l < LANES; l++)
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          automatic int unsigned g = p * VL_ELEMS + l * ELEMS + e;
+          vrf_mem[l][MP_A2 + p][e] = 64'(8 * g);
+          vrf_mem[l][MP_D2 + p][e] = UNTOUCHED;
+          vrf_mem[l][MP_O2 + p][e] = OLD_PAT_SHIFT + 64'(g);
+        end
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr         = enc_indexed_vm(sxrv_pkg::OPC_LOAD_FP, 5'(MP_D2), 5'd0,
+                                            5'(MP_A2), 1'b0);
+    disp_req.op            = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu            = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype         = 64'h0000_0000_0000_0059; // SEW64 LMUL2 vta=1 vma=0
+    disp_req.vl            = 64'd200;
+    disp_req.vstart        = 16'd0;
+    disp_req.rs1           = 64'(MP_M_BASE);
+    disp_req.writes_vreg   = 1'b1;
+    disp_req.uses_mask     = 1'b1;
+    disp_req.pr_mask       = 8'(MP_MASK);
+    disp_req.idx           = 4'd2;
+    disp_req.xid           = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'(MP_A2);     disp_req.pr_src2_g.r[1] = 8'(MP_A2 + 1);
+    disp_req.pr_dst_g.r[0]  = 8'(MP_D2);     disp_req.pr_dst_g.r[1]  = 8'(MP_D2 + 1);
+    disp_req.pr_old_g.r[0]  = 8'(MP_O2);     disp_req.pr_old_g.r[1]  = 8'(MP_O2 + 1);
+    disp_req.pr_src2_g.n = 4'd2; disp_req.pr_dst_g.n = 4'd2; disp_req.pr_old_g.n = 4'd2;
+    disp_valid = 1'b1;
+    ar0 = mon_ar_cnt;
+    run_prepared(4'd2, 1'b0, ok);
+    bad = 0; checked = 0;
+    for (int unsigned p = 0; p < 2; p++)
+      for (int unsigned l = 0; l < LANES; l++)
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          automatic int unsigned g = p * VL_ELEMS + l * ELEMS + e;
+          if (g < 200)
+            exp = mp_mask_bit(g) ? pat(g) : (OLD_PAT_SHIFT + 64'(g));
+          else
+            exp = 64'hFFFF_FFFF_FFFF_FFFF;
+          checked++;
+          if (vrf_mem[l][MP_D2 + p][e] !== exp) begin
+            bad++;
+            if (bad < 4)
+              $display("FAIL [env%0d] masked LMUL2 gather pass%0d lane%0d elem%0d got %h want %h",
+                       ENV_ID, p, l, e, vrf_mem[l][MP_D2 + p][e], exp);
+          end
+        end
+    check("masked LMUL2 gather: cross-pass mask fetch, vma=0 preserve, vta=1 ones",
+          ok && !done_snap.fault && (bad == 0) && (checked == 2 * VL_ELEMS));
+    check("masked LMUL2 gather issues only active selected transactions",
+          (mon_ar_cnt - ar0) == 133);
+
+    // ---- LMUL2 masked scatter (same mask and offsets, data from a group) ----
+    for (int unsigned g = 0; g < 256; g++) tb_wr64(MP_S_BASE + 32'(8 * g),
+                                                    64'hC1C1_C1C1_C1C1_C1C1);
+    for (int unsigned p = 0; p < 2; p++)
+      for (int unsigned l = 0; l < LANES; l++)
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          automatic int unsigned g = p * VL_ELEMS + l * ELEMS + e;
+          vrf_mem[l][MP_S2 + p][e] = SCAT_PAT_SHIFT + 64'(g);
+        end
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr         = enc_indexed_vm(sxrv_pkg::OPC_STORE_FP, 5'(MP_S2), 5'd0,
+                                            5'(MP_A2), 1'b0);
+    disp_req.op            = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu            = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype         = 64'h0000_0000_0000_0059;
+    disp_req.vl            = 64'd200;
+    disp_req.rs1           = 64'(MP_S_BASE);
+    disp_req.writes_vreg   = 1'b0;
+    disp_req.uses_mask     = 1'b1;
+    disp_req.pr_mask       = 8'(MP_MASK);
+    disp_req.idx           = 4'd3;
+    disp_req.xid           = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'(MP_A2);     disp_req.pr_src2_g.r[1] = 8'(MP_A2 + 1);
+    disp_req.pr_old_g.r[0]  = 8'(MP_S2);     disp_req.pr_old_g.r[1]  = 8'(MP_S2 + 1);
+    disp_req.pr_src2_g.n = 4'd2; disp_req.pr_old_g.n = 4'd2;
+    disp_valid = 1'b1;
+    aw0 = mon_aw_cnt;
+    run_prepared(4'd3, 1'b1, ok);
+    bad = 0; checked = 0;
+    for (int unsigned g = 0; g < 256; g++) begin
+      tb_rd64(MP_S_BASE + 32'(8 * g), got);
+      if (g < 200)
+        exp = mp_mask_bit(g) ? (SCAT_PAT_SHIFT + 64'(g)) : 64'hC1C1_C1C1_C1C1_C1C1;
+      else
+        exp = 64'hC1C1_C1C1_C1C1_C1C1;
+      checked++;
+      if (got !== exp) begin
+        bad++;
+        if (bad < 4)
+          $display("FAIL [env%0d] masked LMUL2 scatter g=%0d got %h want %h", ENV_ID, g,
+                   got, exp);
+      end
+    end
+    check("masked LMUL2 scatter: active bytes from group data, holes/prefix untouched",
+          ok && !done_snap.fault && (bad == 0) && (checked == 256));
+    check("masked LMUL2 scatter issues exactly the selected writes",
+          (mon_aw_cnt - aw0) == 133);
   endtask
 
   // ---------------------------------------------------------------------------
@@ -1464,6 +1684,114 @@ module tb_holsu_env #(
           (dups == 0) && (total == VL_ELEMS));
     check($sformatf("the read channel really was stalled (%0d cycles of withheld beat)",
                     r_stall_cnt - stall_before), (r_stall_cnt - stall_before) > 0);
+    run_multipass_bypass();
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Multi-pass translated gather/scatter: pass 0 addresses page 0, pass 1 page 1
+  // ---------------------------------------------------------------------------
+  task automatic run_multipass_tlb();
+    bit ok;
+    int unsigned bad, n0, aw0;
+    logic [63:0] got, exp;
+    logic [51:0] logs [0:1];
+    int unsigned logn [0:1];
+
+    // Rebuild both translated pages (physical PH and PH+0x1000) with distinct patterns.
+    for (int unsigned k = 0; k < VL_ELEMS; k++) begin
+      tb_wr64(PH + 32'(8 * k), pat(k));
+      tb_wr64(PH + 32'h1000 + 32'(8 * k), pat(VL_ELEMS + k));
+    end
+
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        automatic int unsigned loc0 = l * ELEMS + e;
+        automatic int unsigned loc1 = VL_ELEMS + loc0;
+        vrf_mem[l][MP_A2][e]     = 64'(8 * loc0);
+        vrf_mem[l][MP_A2 + 1][e] = 64'h1000 + 64'(8 * loc0);
+        vrf_mem[l][MP_D2][e]     = UNTOUCHED;
+        vrf_mem[l][MP_D2 + 1][e] = UNTOUCHED;
+        vrf_mem[l][MP_O2][e]     = OLD_PAT_SHIFT + 64'(loc0);
+        vrf_mem[l][MP_O2 + 1][e] = OLD_PAT_SHIFT + 64'(loc1);
+        vrf_mem[l][MP_S2][e]     = SCAT_PAT_SHIFT + 64'(loc0);
+        vrf_mem[l][MP_S2 + 1][e] = SCAT_PAT_SHIFT + 64'(loc1);
+      end
+
+    @(negedge clk_i);
+    flush = 1'b1;
+    @(negedge clk_i);
+    flush = 1'b0;
+
+    // LMUL2 gather, VL=200: pass 0 translates page 0, pass 1 translates page 1.
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr         = enc_indexed(sxrv_pkg::OPC_LOAD_FP, 5'(MP_D2), 5'd0, 5'(MP_A2));
+    disp_req.op            = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu            = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype         = 64'h0000_0000_0000_00D9; // SEW64 LMUL2 vta=1 vma=1
+    disp_req.vl            = 64'd200;
+    disp_req.rs1           = 64'(VA_BASE);
+    disp_req.writes_vreg   = 1'b1;
+    disp_req.idx           = 4'd6;
+    disp_req.xid           = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'(MP_A2);     disp_req.pr_src2_g.r[1] = 8'(MP_A2 + 1);
+    disp_req.pr_dst_g.r[0]  = 8'(MP_D2);     disp_req.pr_dst_g.r[1]  = 8'(MP_D2 + 1);
+    disp_req.pr_old_g.r[0]  = 8'(MP_O2);     disp_req.pr_old_g.r[1]  = 8'(MP_O2 + 1);
+    disp_req.pr_src2_g.n = 4'd2; disp_req.pr_dst_g.n = 4'd2; disp_req.pr_old_g.n = 4'd2;
+    disp_valid = 1'b1;
+    n0 = ptw_requests;
+    run_prepared(4'd6, 1'b0, ok);
+    logs[0] = VPN_BASE; logs[1] = VPN_BASE + 52'd1;
+    logn[0] = 0; logn[1] = 0;
+    for (int unsigned i = n0; i < ptw_requests; i++)
+      for (int unsigned k = 0; k < 2; k++)
+        if (ptw_log[i] == logs[k]) logn[k]++;
+    check("translated LMUL2 gather completes once without fault", ok && !done_snap.fault);
+    check("translated LMUL2 gather walks page 0 in pass 0 and page 1 in pass 1",
+          ((ptw_requests - n0) == 2) && (logn[0] == 1) && (logn[1] == 1));
+    bad = 0;
+    for (int unsigned p = 0; p < 2; p++)
+      for (int unsigned l = 0; l < LANES; l++)
+        for (int unsigned e = 0; e < ELEMS; e++) begin
+          automatic int unsigned g = p * VL_ELEMS + l * ELEMS + e;
+          exp = (g < 200) ? pat(g) : 64'hFFFF_FFFF_FFFF_FFFF;
+          if (vrf_mem[l][MP_D2 + p][e] !== exp) bad++;
+        end
+    check("translated LMUL2 gather returns both passes' translated data", bad == 0);
+
+    // LMUL2 scatter over the warm vTLB: writes pass 0/1 translated pages, tail untouched.
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr         = enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(MP_S2), 5'd0, 5'(MP_A2));
+    disp_req.op            = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu            = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype         = 64'h0000_0000_0000_0059; // SEW64 LMUL2
+    disp_req.vl            = 64'd200;
+    disp_req.rs1           = 64'(VA_BASE);
+    disp_req.writes_vreg   = 1'b0;
+    disp_req.idx           = 4'd7;
+    disp_req.xid           = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'(MP_A2);     disp_req.pr_src2_g.r[1] = 8'(MP_A2 + 1);
+    disp_req.pr_old_g.r[0]  = 8'(MP_S2);     disp_req.pr_old_g.r[1]  = 8'(MP_S2 + 1);
+    disp_req.pr_src2_g.n = 4'd2; disp_req.pr_old_g.n = 4'd2;
+    disp_valid = 1'b1;
+    n0 = ptw_requests;
+    aw0 = mon_aw_cnt;
+    run_prepared(4'd7, 1'b1, ok);
+    check("translated LMUL2 scatter completes once and reuses warm translations",
+          ok && !done_snap.fault && (ptw_requests == n0));
+    check("translated LMUL2 scatter issues exactly VL=200 writes", (mon_aw_cnt - aw0) == 200);
+    bad = 0;
+    for (int unsigned k = 0; k < VL_ELEMS; k++) begin
+      tb_rd64(PH + 32'(8 * k), got);
+      exp = SCAT_PAT_SHIFT + 64'(k);
+      if (got !== exp) bad++;
+      tb_rd64(PH + 32'h1000 + 32'(8 * k), got);
+      exp = (k < 72) ? (SCAT_PAT_SHIFT + 64'(128 + k)) : pat(128 + k);
+      if (got !== exp) bad++;
+    end
+    check("translated LMUL2 scatter writes every translated element and preserves tail",
+          bad == 0);
   endtask
 
   // ---------------------------------------------------------------------------
@@ -1607,6 +1935,7 @@ module tb_holsu_env #(
           ok && !done_snap.fault && (bad == 0) && (checked == VL_ELEMS));
     check("never more than one page walk is outstanding", ptw_multi == 0);
     check("every page-table request was answered", ptw_requests == ptw_responses);
+    run_multipass_tlb();
   endtask
 
   // Dispatch + wait, split out because the stall test forks around it.

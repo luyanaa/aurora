@@ -245,15 +245,22 @@ operations, and the per-instance element-count width is derived from `ELEMS`
 so the 4-lane simulation geometry's 512-element SEW8 slices do not truncate.
 Differential tests grow to 112 checks with LMUL4 SEW8 mask destination, masked
 add, masked store, masked `vma=0` load and masked `vma=0` compare across the
-lane boundary.  HOLSU indexed LMUL>1, masked LMUL>1 permutation/reduction,
-conversion LMUL>1, masked SFU, masked/fractional LMUL widen/narrow and widening
-reductions remain precise boundaries. Current counts: lane 166 / core 918 /
-differential 112; `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy
-43/0; `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
-`sim-int-div` 1 428/0; `sim-lmul` 76/0; `sim-perm` 30/0; `sim-mask-cache`
-21/0; sequencer 337/0; `tc-encodings` 103/103; `drivers` 64 modules;
-`sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
-`soc-elab` clean.
+lane boundary.  §21.28 adds HOLSU multi-pass LMUL2/4/8 indexed gather/scatter:
+group descriptor member selection, per-pass `vl`/translation/state clearing,
+packed v0 mask prefetch and masked indexed decode, selected-only transactions
+and a gather completion pass filling prestart/masked-undisturbed/tail elements
+from the old destination (or agnostic ones) for a complete readiness frontier.
+The HOLSU bench grows to 89 checks (multi-pass bypass, masked gather/scatter,
+two-page translated gather and warm scatter), differential to 116 and the
+sequencer to 340.  Masked LMUL>1 permutation/reduction, conversion LMUL>1,
+masked SFU, masked/fractional LMUL widen/narrow, LMUL=8 widen/narrow,
+widening reductions and HOLSU widths below SEW64 remain boundaries. Current
+counts: lane 166 / core 918 / differential 116; `sim-int-narrow` 7 936/0;
+`sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0; `sim-int-pipe`
+8 003/0; `sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0; `sim-lmul` 76/0;
+`sim-perm` 30/0; `sim-mask-cache` 21/0; sequencer 340/0; `tc-encodings`
+103/103; `drivers` 64 modules; `sim-fp8cvt` 103/0; `sim-core32` 152/0;
+`sim-shim` 83/0; formal ALU 41/41; `soc-elab` clean.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay
