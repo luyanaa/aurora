@@ -67,7 +67,11 @@ module sxrv_lane #(
     // measured at 1.59 cycles per element, eight at 1.12, for exactly this reason.
     parameter int unsigned FPQ_DEPTH  = 8,
     // SFU implementation option selected at elaboration/core level.
-    parameter sxrv_sfu_pkg::sfu_impl_e SFU_MODE = sxrv_sfu_pkg::SFU_IMPL_PWL
+    parameter sxrv_sfu_pkg::sfu_impl_e SFU_MODE = sxrv_sfu_pkg::SFU_IMPL_PWL,
+    // Width of an element count. Derived from the instance's own slice: a simulation lane
+    // with 64 granules at ELEN=64 holds 512 SEW-8 elements, which does not fit the package's
+    // design-point width (sized for 32 granules per lane).
+    parameter int unsigned CW = $clog2(sxrv_pkg::MAX_EPG * ELEMS + 1)
 ) (
     input  logic                         clk_i,
     input  logic                         rst_ni,
@@ -100,8 +104,8 @@ module sxrv_lane #(
     // How many elements of the lane this operation computes. The count is in *elements*, not
     // granules, so it is sized from the widest geometry: at SEW 8 a lane holds 256 elements in
     // the 32 granules it owns.
-    input  logic [sxrv_pkg::ELEM_COUNT_W-1:0] elems_i,      // elements this lane computes
-    input  logic [sxrv_pkg::ELEM_COUNT_W-1:0] vstart_i,     // prestart boundary, lane-local
+    input  logic [CW-1:0] elems_i,      // elements this lane computes
+    input  logic [CW-1:0] vstart_i,     // prestart boundary, lane-local
     input  logic [1:0]                   epg_shift_i,  // log2(elements per granule): 0 = SEW 64 ... 3 = SEW 8
     input  logic [2:0]                   frm_i,        // RISC-V rounding mode for FP operations
     input  logic [1:0]                   vxrm_i,       // fixed-point rounding mode
@@ -217,8 +221,8 @@ module sxrv_lane #(
     output logic [$clog2(ELEMS)-1:0]     mask_blk_idx_o,
     // The mask's write into this lane's register file: one granule at a time, through the
     // lane's ordinary write port, so the readiness table sees the write exactly as it sees
-    // any other write of the destination. Only lane 0 is written - the mask's bits are all
-    // in lane 0's slice, and the other lanes' slices are past the end of the mask.
+    // any other write of the destination.  The VFU selects the physical lane that owns
+    // each granule; an LMUL>1 mask register spans more than one lane's slice.
     input  logic                         mask_wr_en_i,
     input  logic [63:0]                  mask_wr_data_i,
     input  logic [$clog2(ELEMS)-1:0]     mask_wr_elem_i,
@@ -230,9 +234,11 @@ module sxrv_lane #(
     // granule in the cycle after this one - the write itself happens at the clock edge
     // this pulse is high in.
     output logic                         mask_wr_done_o,
-    // This lane is the one the mask is written into. Only that lane holds the operation
-    // open until the mask has landed: the other lanes' slices are past the end of the mask,
-    // so they have nothing to wait for.
+    // Global mask completion: all mask granules of a multi-register destination have
+    // landed.
+    input  logic                         mask_done_i,
+    // Asserted on the final pass of a mask destination, so every lane holds its operation
+    // open until the assembled mask has landed in all owning physical lanes.
     input  logic                         mask_target_i,
     // ---------------------------------------------------------------- status
     output logic [4:0]                   flags_o,       // flags of the last finished operation
@@ -249,7 +255,6 @@ module sxrv_lane #(
   // the widest geometry rather than from the width the machine accepts today. Keeping the
   // element count and the granule index apart is what stops an element count from being used as
   // a granule address.
-  localparam int unsigned CW = sxrv_pkg::ELEM_COUNT_W;
   localparam int unsigned BE_W = EBITS / 8;
   localparam int unsigned NP = sxrv_pkg::VRF_RD_PORTS;
   localparam int unsigned NRD = NP + 1;             // dedicated SFU read port
@@ -1710,8 +1715,8 @@ module sxrv_lane #(
   logic [EW-1:0]      hold_elem_d;
   logic [31:0]        perf_d, comp_d, stall_d;
   logic               busy_d, done_d;
-  // The mask has landed in this lane's register file: the last granule of the mask was
-  // taken. Only the lane that holds the mask waits for it.
+  // The last granule of the mask was taken through this lane's write port.  The global
+  // mask_done_i covers the other physical lanes a multi-register destination spans.
   logic               mask_landed_q, mask_landed_d;
 
   always_comb begin
@@ -1817,7 +1822,7 @@ module sxrv_lane #(
     // they have nothing to wait for and finish with their walk.
     if (!start_i && !collect_d && (fp_q_cnt_d == '0) && (iq_cnt_d == '0) &&
         !int_out_valid && !int_busy && !hold_valid_d)
-      done_d = busy_o && (!mask_op || !mask_target_i || mask_landed_d);
+      done_d = busy_o && (!mask_op || !mask_target_i || mask_landed_d || mask_done_i);
     if (done_d) busy_d = 1'b0;
   end
 

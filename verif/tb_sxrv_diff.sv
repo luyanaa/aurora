@@ -1764,6 +1764,170 @@ module tb_sxrv_diff;
           check("targeted: LMUL2 vle32 vta=0 preserves tail across passes", bad == 0);
         end
 
+        // ---- multi-register mask storage: LMUL=4 SEW8 mask bits span two physical lanes ----
+        begin : mask_storage_test
+          localparam logic [31:0] MKA = 32'h8000_4000;
+          localparam logic [31:0] MKB = 32'h8000_6000;
+          localparam logic [31:0] MKO = 32'h8000_8000;
+          localparam logic [31:0] MKS = 32'h8000_A000;
+          localparam logic [31:0] MKM = 32'h8000_C000;
+          localparam logic [31:0] MKL = 32'h8000_E000;
+          localparam logic [31:0] MOD = 32'h8000_2000;
+          localparam int unsigned MVL = 5000;
+          logic [31:0] mw;
+          logic [7:0]  wantb, gotb;
+          int unsigned mk, mb;
+          bit exp_m;
+
+          // A and B byte patterns; equal for k%7==0, unequal otherwise.  VL=5000 makes the
+          // mask bits 4096..4999 land in physical lane 1 of the mask register.
+          for (mb = 0; mb < (MVL + 64 + 3) / 4; mb++) begin
+            logic [31:0] wa, wb, wl, wd;
+            wa = '0; wb = '0; wl = '0; wd = '0;
+            for (int unsigned j = 0; j < 4; j++) begin
+              automatic int unsigned kk = mb * 4 + j;
+              if (kk <= MVL + 63) begin
+                automatic logic [7:0] av = 8'((kk * 3) + 1);
+                automatic logic [7:0] bv = ((kk % 7) == 0) ? av : 8'((kk * 5) + 2);
+                wa[j*8 +: 8] = av;
+                wb[j*8 +: 8] = bv;
+                wl[j*8 +: 8] = 8'((kk * 11) + 7);
+                wd[j*8 +: 8] = 8'((kk * 17) + 9);
+              end
+            end
+            wr32(MKA + 4*mb, wa);
+            wr32(MKB + 4*mb, wb);
+            wr32(MKL + 4*mb, wl);
+            wr32(MOD + 4*mb, wd);
+            wr32(MKO + 4*mb, 32'h0);
+            wr32(MKS + 4*mb, 32'hAAAA_AAAA);
+          end
+
+          vset_config(64'(MVL), 8'hC2); // SEW8, LMUL4, ta, ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd8, 5'd10), 64'(MKA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd12, 5'd10), 64'(MKB), 64'd0,
+                     unused64, lok);
+          // Mask destination across the LMUL4 source groups: v0 = (v8 == v12).
+          issue_word(enc_vop(sxrv_pkg::F6_VMSEQ, sxrv_pkg::F3_OPIVV, 5'd0, 5'd8, 5'd12),
+                     64'd0, 64'd0, unused64, lok);
+          // Dump the full mask register bytes with an LMUL1 SEW8 store (VL=2048 bytes).
+          vset_config(64'd2048, 8'hC0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(MKM), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (mb = 0; mb < 625; mb++) begin
+            rd32(MKM + 4*(mb/4), mw);
+            gotb = mw[8*(mb%4) +: 8];
+            wantb = '0;
+            for (int unsigned j = 0; j < 8; j++) begin
+              automatic int unsigned kk = mb * 8 + j;
+              if (kk < MVL) begin
+                automatic logic [7:0] av = 8'((kk * 3) + 1);
+                automatic logic [7:0] bv = ((kk % 7) == 0) ? av : 8'((kk * 5) + 2);
+                wantb[j] = (av === bv);
+              end
+            end
+            if (gotb !== wantb) bad++;
+          end
+          check("targeted: LMUL4 mask-destination writes packed bits across lane slices", bad == 0);
+
+          // Masked VFU add using the just-written v0 (mask fetch spans lane 0 and lane 1).
+          vset_config(64'(MVL), 8'hC2);
+          issue_word({sxrv_pkg::F6_VADD, 1'b0, 5'd8, 5'd12, sxrv_pkg::F3_OPIVV, 5'd16,
+                      sxrv_pkg::OPC_OP_V}, 64'd0, 64'd0, unused64, lok);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_8, 5'd16, 5'd10), 64'(MKO), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (mk = 0; mk < MVL; mk++) begin
+            automatic logic [7:0] av = 8'((mk * 3) + 1);
+            automatic logic [7:0] bv = ((mk % 7) == 0) ? av : 8'((mk * 5) + 2);
+            exp_m = (av === bv);
+            rd32(MKO + 4*(mk/4), mw);
+            gotb = mw[8*(mk%4) +: 8];
+            wantb = exp_m ? 8'(av + bv) : 8'hFF;
+            if (gotb !== wantb) bad++;
+          end
+          check("targeted: LMUL4 masked vadd fetches masks from both lanes per pass", bad == 0);
+
+          // Masked HBLSU store: selected bytes copy v8, cleared bytes leave 0xAA untouched.
+          vset_config(64'(MVL), 8'hC2);
+          issue_word({3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b0, sxrv_pkg::LUMOP_NORMAL,
+                      5'd10, sxrv_pkg::WIDTH_8, 5'd8, sxrv_pkg::OPC_STORE_FP},
+                     64'(MKS), 64'd0, unused64, lok);
+          bad = 0;
+          for (mk = 0; mk < MVL + 32; mk++) begin
+            automatic logic [7:0] av = 8'((mk * 3) + 1);
+            automatic logic [7:0] bv = ((mk % 7) == 0) ? av : 8'((mk * 5) + 2);
+            exp_m = (av === bv);
+            rd32(MKS + 4*(mk/4), mw);
+            gotb = mw[8*(mk%4) +: 8];
+            wantb = (mk < MVL && exp_m) ? av : 8'hAA;
+            if (gotb !== wantb) bad++;
+          end
+          check("targeted: LMUL4 masked vse8 store uses cross-lane mask bits and preserves gaps",
+                bad == 0);
+          // Masked HBLSU load under vma=0: selected bytes come from MKL, cleared bytes keep
+          // the old destination, and the mask fetch again crosses the physical lane boundary
+          // at bit 4096.  Seed the destination group first so an agnostic fill cannot pass.
+          vset_config(64'(MVL), 8'hC2);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd16, 5'd10), 64'(MOD), 64'd0,
+                     unused64, lok);
+          vset_config(64'(MVL), 8'h42); // SEW8, LMUL4, vta=1, vma=0
+          issue_word({3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b0, sxrv_pkg::LUMOP_NORMAL,
+                      5'd10, sxrv_pkg::WIDTH_8, 5'd16, sxrv_pkg::OPC_LOAD_FP},
+                     64'(MKL), 64'd0, unused64, lok);
+          vset_config(64'(MVL), 8'hC2);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_8, 5'd16, 5'd10), 64'(MKO), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (mk = 0; mk < MVL; mk++) begin
+            automatic logic [7:0] av = 8'((mk * 3) + 1);
+            automatic logic [7:0] bv = ((mk % 7) == 0) ? av : 8'((mk * 5) + 2);
+            exp_m = (av === bv);
+            rd32(MKO + 4*(mk/4), mw);
+            gotb = mw[8*(mk%4) +: 8];
+            wantb = exp_m ? 8'((mk * 11) + 7) : 8'((mk * 17) + 9);
+            if (gotb !== wantb) bad++;
+          end
+          check("targeted: LMUL4 masked vle8 load uses cross-lane mask bits and vma=0",
+                bad == 0);
+          // Masked comparison with LMUL4 and vma=0: its destination is a mask register v1
+          // that spans the same two physical lanes, its v0 predicate comes from the mask
+          // destination just written, and the old destination mask (v1) is fetched as the
+          // second mask phase for the inactive bits.
+          for (mb = 0; mb < 256; mb++) begin
+            logic [31:0] wo;
+            wo = '0;
+            for (int unsigned j = 0; j < 4; j++)
+              wo[j*8 +: 8] = 8'((((mb * 4) + j) * 13) + 5);
+            wr32(MKO + 4*mb, wo);
+          end
+          vset_config(64'd1024, 8'hC0); // LMUL1 SEW8, ta/ma: fill v1's first 8K mask bits
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd1, 5'd10), 64'(MKO), 64'd0,
+                     unused64, lok);
+          vset_config(64'(MVL), 8'h42); // LMUL4 SEW8, vta=1, vma=0
+          issue_word({sxrv_pkg::F6_VMSNE, 1'b0, 5'd8, 5'd12, sxrv_pkg::F3_OPIVV,
+                      5'd1, sxrv_pkg::OPC_OP_V}, 64'd0, 64'd0, unused64, lok);
+          vset_config(64'd1024, 8'hC0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_8, 5'd1, 5'd10), 64'(MKM), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (mb = 0; mb < 625; mb++) begin
+            automatic logic [7:0] oldb = 8'((mb * 13) + 5);
+            rd32(MKM + 4*(mb/4), mw);
+            gotb = mw[8*(mb%4) +: 8];
+            wantb = '0;
+            for (int unsigned j = 0; j < 8; j++) begin
+              automatic int unsigned kk = mb * 8 + j;
+              wantb[j] = ((kk % 7) == 0) ? 1'b0 : oldb[j];
+            end
+            if (gotb !== wantb) bad++;
+          end
+          check("targeted: LMUL4 masked vmsne builds mask with cross-lane fetch and old mask",
+                bad == 0);
+        end
+
         // Reserved group alignment at LMUL=2 must fault precisely before touching the
         // destination mapping, and the free list must be unchanged afterwards.
         vset_config(64'd64, 8'hD9);

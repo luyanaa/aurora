@@ -137,22 +137,24 @@ module sxrv_vfu #(
   // Element counts are elements, not granules: at SEW 32 a lane holds twice as many elements as
   // it has granules, and at SEW 8 eight times as many, so this counter is sized from the widest
   // geometry rather than from the width the machine accepts today.
-  localparam int unsigned CW = sxrv_pkg::ELEM_COUNT_W;
-  localparam int unsigned MAX_EPG_V   = sxrv_pkg::MAX_EPG;
-  localparam int unsigned MASK_BITS   = N_LANES * MAX_EPG_V * ELEMS;
-  localparam int unsigned MASK_WORDS  = (MASK_BITS + 63) / 64;
-  localparam int unsigned MK_W        = $clog2(MASK_WORDS + 1);
-  localparam int unsigned MK_EPB      = sxrv_pkg::VRF_FILL_GRANS;   // packed words per drain window
-  localparam int unsigned REG_W_L     = $clog2(REGS);
-  localparam int unsigned ELEM_W_L    = $clog2(ELEMS);
+  localparam int unsigned MAX_EPG_V      = sxrv_pkg::MAX_EPG;
+  localparam int unsigned CW = $clog2(MAX_EPG_V * ELEMS + 1);
+  localparam int unsigned PASS_MASK_BITS = N_LANES * MAX_EPG_V * ELEMS;
+  localparam int unsigned MASK_REG_BITS  = N_LANES * 64 * ELEMS; // full mask register (VLEN bits)
+  localparam int unsigned MASK_REG_WORDS = MASK_REG_BITS / 64;
+  localparam int unsigned MK_W           = $clog2(MASK_REG_WORDS + 1);
+  localparam int unsigned MK_EPB         = sxrv_pkg::VRF_FILL_GRANS;   // packed words per drain window
+  localparam int unsigned REG_W_L        = $clog2(REGS);
+  localparam int unsigned ELEM_W_L       = $clog2(ELEMS);
+  localparam int unsigned LANE_W_L       = (N_LANES > 1) ? $clog2(N_LANES) : 1;
 
   // ---------------------------------------------------------------------------
   // The mask destination: the compare group's result crosses the lanes
   //
-  // A mask's bit for element i is bit i of the destination register, and every bit of the
-  // mask lives in lane 0's slice - the mask is a few hundred bits and one lane's slice is
-  // two thousand. So the predicates are computed in eight lanes and written in one, and
-  // this module is where that crossing happens.
+  // A mask's bit for element i is bit i of the destination register. For LMUL=1 the
+  // whole mask fits lane 0's slice; for LMUL>1 it grows across the physical lane slices
+  // (word w lives in lane w/ELEMS, element w%ELEMS), so the predicates are computed in
+  // the lanes and assembled into whichever physical lane owns each destination granule.
   //
   // The unit of the crossing is a byte. The mask is a bit vector, so eight predicates are
   // one byte of it, and a byte is the smallest piece of the mask that a write can move.
@@ -160,24 +162,24 @@ module sxrv_vfu #(
   // byte of lane L with index j is the mask's byte (bytes per lane)*L + j, which is the
   // mask's layout and nothing else.
   //
-  // The bytes land in a buffer and the buffer is written into lane 0 a granule at a time,
-  // through the lane's ordinary write port, so the readiness table sees the mask's write
-  // exactly as it sees an element's write. A granule is eight bytes, and at SEW 64 a
-  // granule of the mask holds the last four elements of one lane and the first four of
-  // the next - which is why the assembly is a placement and not a copy.
+  // The bytes land in a buffer and the buffer is written out a granule at a time into
+  // the physical lane that owns the granule, through the lane's ordinary write port, so
+  // the readiness table sees the mask's write exactly as it sees an element's write. A
+  // granule is eight bytes, and at SEW 64 a granule of the mask can span the boundary
+  // between two element lanes - which is why the assembly is a placement and not a copy.
   // ---------------------------------------------------------------------------
-  // The bytes a lane holds: its element count over eight. At SEW 64 a lane holds ELEMS
-  // elements and four bytes; at SEW 32 eight, at SEW 16 sixteen, and at SEW 8 thirty-two.
-  // MBPL_MAX is therefore the narrowest width's byte count, ELEMS, so the buffer holds
-  // the widest mask the machine can produce. The mask is written into lane 0 one 64-bit
-  // granule (eight bytes) at a time, and the granule counter must address every granule
-  // of the mask: MGRANS is N_LANES*ELEMS/8, while the lane-side byte index still fits
-  // ELEMS (MGELEM_W, the lane's write-granule address width).
-  localparam int unsigned MBPL_MAX = ELEMS;
-  localparam int unsigned MNBYTES   = N_LANES * MBPL_MAX;
-  localparam int unsigned MGRANS    = MNBYTES / 8;
-  localparam int unsigned MGRAN_W   = (MGRANS > 1) ? $clog2(MGRANS) : 1;
-  localparam int unsigned MGELEM_W  = (ELEMS > 1) ? $clog2(ELEMS) : 1;
+  // The bytes a lane holds per pass: its element count over eight. At SEW 64 a lane
+  // holds ELEMS elements and ELEMS/8 bytes; at SEW 8, eight times as many. MBPL_MAX is
+  // therefore the narrowest width's byte count, ELEMS, so the buffer holds the widest
+  // LMUL=8 mask register (8*MNBYTES bytes). The mask is written one 64-bit granule
+  // (eight bytes) at a time; MGRANS is the full register's granule count and the
+  // granule counter walks every pass of an LMUL group.
+  localparam int unsigned MBPL_MAX    = ELEMS;
+  localparam int unsigned MNBYTES     = N_LANES * MBPL_MAX; // bytes in one LMUL=1 maximal mask
+  localparam int unsigned MAX_MBUF_BYTES = 8 * MNBYTES;     // LMUL=8 mask register bytes
+  localparam int unsigned MGRANS      = MAX_MBUF_BYTES / 8; // 64-bit granules in a full mask register
+  localparam int unsigned MGRAN_W     = (MGRANS > 1) ? $clog2(MGRANS) : 1;
+  localparam int unsigned MGELEM_W    = (ELEMS > 1) ? $clog2(ELEMS) : 1;
 
   logic                         busy_q;
   logic [sxrv_pkg::IDX_W-1:0]   idx_q;
@@ -189,6 +191,7 @@ module sxrv_vfu #(
   sxrv_pkg::pr_group_t          grp_src1_q, grp_src2_q, grp_dst_q, grp_old_q;
   logic [2:0]                   pass_q, last_pass_q;
   logic [2:0]                   pass_next;
+  logic [3:0]                   lmul_regs_q;
   logic                         pass_restart;
   logic [4:0]                   acc_flags_q;
   logic                         acc_vxsat_q;
@@ -233,10 +236,14 @@ module sxrv_vfu #(
   logic                         mask_from_cache_q;
   logic [MK_W-1:0]              mk_cnt_q, mk_word_q, mk_words, mk_words_disp;
   logic                         mk_cap_q;
-  logic [MASK_BITS-1:0]         packed_q;
+  logic [LANE_W_L-1:0]          mk_cap_lane_q;
+  logic [MASK_REG_BITS-1:0]     packed_q;
+  logic [PASS_MASK_BITS-1:0]    pass_packed_c;
   logic                         need_old_mask_q;
   logic                         old_fetch_q;
-  logic [MASK_BITS-1:0]         old_packed_q;
+  logic [MASK_REG_BITS-1:0]     old_packed_q;
+  logic [31:0]                  pass_mask_bits_c;
+  logic [31:0]                  pass_mask_shift_c;
   logic                         v0_done, old_done;
   logic                         mk_done;
   logic [N_LANES-1:0][MAX_EPG_V*ELEMS-1:0] vfu_mask_el;
@@ -274,8 +281,8 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   // The mask destination's state
   // ---------------------------------------------------------------------------
-  logic [MNBYTES*8-1:0] mbuf_q;         // the mask's bytes, by their place in the mask
-  logic [MNBYTES-1:0]   mbuf_vld_q;     // which of them have arrived
+  logic [MAX_MBUF_BYTES*8-1:0] mbuf_q;  // the full mask's bytes, by their place in the mask
+  logic [MAX_MBUF_BYTES-1:0]   mbuf_vld_q; // which of them have arrived
   logic [MGRAN_W-1:0]   mgran_q;        // the granule being written
   logic                 mask_op_q;      // the operation in flight is a mask destination
   logic                 mask_done_q;    // the last granule has been written
@@ -363,8 +370,18 @@ module sxrv_vfu #(
   // The bytes a lane holds at this width: the lane's element count over eight. The lane
   // holds ELEMS granules of 2^epg elements, so the count is ELEMS*epg and the bytes are
   // ELEMS*epg/8.
-  logic [5:0] mbytes_per_lane;
-  assign mbytes_per_lane = 6'(ELEMS/8) << epg_shift_q;
+  logic [7:0] mbytes_per_lane;
+  assign mbytes_per_lane = 8'(ELEMS/8) << epg_shift_q;
+
+  // Current pass slice of the full mask register: pass p starts at p*LANES*ECUR bits.
+  always_comb begin
+    pass_mask_bits_c  = 32'(N_LANES) * (32'(ELEMS) << int'(epg_shift_q));
+    pass_mask_shift_c = 32'(pass_q) * pass_mask_bits_c;
+    pass_packed_c     = '0;
+    for (int unsigned b = 0; b < PASS_MASK_BITS; b++)
+      if ((int'(pass_mask_shift_c) + int'(b)) < MASK_REG_BITS)
+        pass_packed_c[b] = packed_q[int'(pass_mask_shift_c) + int'(b)];
+  end
 
   // The mask's granule: eight bytes of the buffer. The mask is a bit vector, so byte 0 of
   // the granule holds the predicates of the granule's first eight elements and its bit 0
@@ -384,11 +401,16 @@ module sxrv_vfu #(
       if (!mbuf_vld_q[mgran_q*8 + g]) mask_gran_ready = 1'b0;
   end
 
-  // The last granule of the mask: the mask is VLMAX bits, and at SEW 64 that is four
-  // granules of lane 0's slice, at SEW 32 eight.
-  assign mask_last_gran = MGRAN_W'(int'(mbytes_per_lane) * N_LANES / 8 - 1);
+  // The last granule of the full LMUL-group mask register.  Mask granules map onto
+  // physical lane slices in ascending word order: lane = word / ELEMS, elem = word % ELEMS.
+  logic [LANE_W_L-1:0] mask_wr_lane_c;
+  logic [MGELEM_W-1:0] mask_wr_elem_c;
+  assign mask_wr_lane_c = LANE_W_L'(int'(mgran_q) / ELEMS);
+  assign mask_wr_elem_c = MGELEM_W'(int'(mgran_q) % ELEMS);
+  assign mask_last_gran = MGRAN_W'(int'(lmul_regs_q) * int'(mbytes_per_lane) *
+                                   N_LANES / 8 - 1);
   assign mask_wr_en    = mask_op_q && mask_gran_ready && !mask_done_q;
-  assign mask_wr_fire  = mask_wr_en && mask_wr_done[0];
+  assign mask_wr_fire  = mask_wr_en && (|(mask_wr_done & mask_wr_en_l));
 
   // The operation being dispatched is a mask destination.
   assign mask_op_now = sxrv_pkg::sxrv_is_mask_dest(disp_req_i.instr);
@@ -402,9 +424,11 @@ module sxrv_vfu #(
   // drain port after v0 has arrived; the destination is the old mapping (acc_q).  Under
   // vma = 1 the inactive bits are overwritten with ones, so the old destination is not a
   // source and no second phase runs.
-  assign mk_words = MK_W'((int'(N_LANES) * int'(ELEMS) * (1 << int'(epg_shift_q)) + 63) / 64);
-  assign mk_words_disp = MK_W'((int'(N_LANES) * int'(ELEMS) * (1 << int'(epg_shift)) + 63) / 64);
-  localparam int unsigned MK_CACHE_BITS = 2048;   // 256 B data capacity
+  assign mk_words = MK_W'((int'(lmul_regs_q) * int'(N_LANES) * int'(ELEMS) *
+                           (1 << int'(epg_shift_q)) + 63) / 64);
+  assign mk_words_disp = MK_W'((int'(lmul_regs_now) * int'(N_LANES) * int'(ELEMS) *
+                                (1 << int'(epg_shift)) + 63) / 64);
+  localparam int unsigned MK_CACHE_BITS = PASS_MASK_BITS;
   logic [MK_CACHE_BITS-1:0] cache_data_o, cache_fill_data;
   logic                     cache_hit_raw, cache_hit_now, cache_inval, cache_fill_valid;
   logic                     need_fetch_now, need_mask_start_now, need_old_mask_now;
@@ -413,10 +437,11 @@ module sxrv_vfu #(
 
   always_comb begin
     cache_fill_data = '0;
-    cache_fill_data[MASK_BITS-1:0] = packed_q;
+    cache_fill_data[MK_CACHE_BITS-1:0] = packed_q[MK_CACHE_BITS-1:0];
   end
-  assign cache_fill_valid = v0_done && !mask_from_cache_q && !flush_i;
-  assign cache_hit_now    = need_fetch_now && cache_hit_raw;
+  assign cache_fill_valid = v0_done && !mask_from_cache_q && !flush_i &&
+                            (lmul_regs_q == 4'd1);
+  assign cache_hit_now    = need_fetch_now && cache_hit_raw && (lmul_regs_now == 4'd1);
 
   sxrv_mask_cache #(
       .DATA_BITS (MK_CACHE_BITS),
@@ -442,13 +467,20 @@ module sxrv_vfu #(
       .inval_o     (cache_inval)
   );
 
+  logic [LANE_W_L-1:0] mk_req_lane_c;
+  logic [ELEM_W_L-1:0] mk_req_elem_c;
   always_comb begin
+    mk_req_lane_c = LANE_W_L'(int'(mk_cnt_q) / ELEMS);
+    mk_req_elem_c = ELEM_W_L'(int'(mk_cnt_q) % ELEMS);
     mk_drain_en_o   = '0;
     mk_drain_reg_o  = {N_LANES{REG_W_L'(0)}};
     mk_drain_elem_o = '0;
-    mk_drain_en_o[0]   = mask_fetch_q && (mk_cnt_q < mk_words) && drain_win_ready_o[0];
-    mk_drain_reg_o[0]  = old_fetch_q ? REG_W_L'(acc_q) : mask_reg_q;
-    mk_drain_elem_o[0] = ELEM_W_L'(mk_cnt_q);
+    if (mask_fetch_q && (mk_cnt_q < mk_words) &&
+        (int'(mk_req_lane_c) < N_LANES)) begin
+      mk_drain_en_o[mk_req_lane_c]   = 1'b1;
+      mk_drain_reg_o[mk_req_lane_c]  = old_fetch_q ? REG_W_L'(acc_q) : mask_reg_q;
+      mk_drain_elem_o[mk_req_lane_c] = mk_req_elem_c;
+    end
   end
   assign mk_busy_o = mask_fetch_q;
   assign v0_done   = mask_fetch_q && !old_fetch_q && (mk_cnt_q >= mk_words) && !mk_cap_q;
@@ -462,7 +494,7 @@ module sxrv_vfu #(
       .ELEM_BITS(EBITS),
       .MAX_EPG  (MAX_EPG_V)
   ) i_mask (
-      .packed_i    (packed_q),
+      .packed_i    (pass_packed_c),
       .epg_shift_i (epg_shift_q),
       .sew32_i     (1'b0),
       .elem_o      (vfu_mask_el_legacy),
@@ -479,13 +511,13 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   // The per-lane copies of the mask's write
   //
-  // Only lane 0 holds the mask, so the write is offered to lane 0 and to nobody else.
-  // The copies are made here, outside the lane instantiation, and not in the
-  // instantiation's own connections: a connection that mentions the generate variable
-  // inside a written expression cannot be unrolled by the elaborator, and the
-  // elaborator gives up on the whole lane loop when it sees one. The same reason puts
-  // the "I took it" pulse on the lane's output as an indexed read rather than as an
-  // expression the loop variable takes part in.
+  // Each granule is offered to the physical lane that owns it: lane = granule/ELEMS,
+  // element = granule%ELEMS. The copies are made here, outside the lane instantiation,
+  // and not in the instantiation's own connections: a connection that mentions the
+  // generate variable inside a written expression cannot be unrolled by the elaborator,
+  // and the elaborator gives up on the whole lane loop when it sees one. The same reason
+  // puts the "I took it" pulse on the lane's output as an indexed read rather than as
+  // an expression the loop variable takes part in.
   // ---------------------------------------------------------------------------
   logic [N_LANES-1:0]                mask_wr_en_l;
   logic [N_LANES-1:0][63:0]           mask_wr_data_l;
@@ -495,11 +527,13 @@ module sxrv_vfu #(
 
   always_comb begin
     for (int unsigned l = 0; l < N_LANES; l++) begin
-      mask_wr_en_l[l]   = (l == 0) && mask_wr_en;
-      mask_wr_data_l[l] = (l == 0) ? mgran_data : 64'd0;
-      mask_wr_elem_l[l] = (l == 0) ? MGELEM_W'(mgran_q) : MGELEM_W'(0);
-      mask_wr_last_l[l] = (l == 0) && (mgran_q == mask_last_gran);
-      mask_target_l[l]  = (l == 0);
+      mask_wr_en_l[l]   = mask_wr_en && (int'(mask_wr_lane_c) == l);
+      mask_wr_data_l[l] = (int'(mask_wr_lane_c) == l) ? mgran_data : 64'd0;
+      mask_wr_elem_l[l] = (int'(mask_wr_lane_c) == l) ? mask_wr_elem_c : MGELEM_W'(0);
+      mask_wr_last_l[l] = (int'(mask_wr_lane_c) == l) && (mgran_q == mask_last_gran);
+      // All lanes wait on the global mask completion during the final pass; intermediate
+      // passes of a multi-pass mask destination finish normally.
+      mask_target_l[l]  = mask_op_q && (pass_q == last_pass_q);
     end
   end
 
@@ -584,12 +618,7 @@ module sxrv_vfu #(
                         !((narrow_now || widen_now) &&
                           !((lmul8_now == 7'd8) ||
                             (!disp_req_i.uses_mask && (lmul_regs_now > 4'd1) &&
-                             (lmul_regs_now <= 4'd4)))) &&
-                        // Masked operations and mask destinations use the single-register
-                        // mask path.  Fractional LMUL fits; LMUL>1 needs the wider mask
-                        // storage and is refused precisely until that lands.
-                        !((lmul_regs_now > 4'd1) &&
-                          (disp_req_i.uses_mask || mask_op_now));
+                             (lmul_regs_now <= 4'd4))));
   assign op_supported = (cross_now != sxrv_pkg::XOP_NONE) ?
                         (cross_supported && (lmul8_now != 7'd0) &&
                          !((lmul_regs_now > 4'd1) &&
@@ -756,6 +785,16 @@ module sxrv_vfu #(
       acc_lane     = grp_old_q.r[np_c];
       dst_hi_lane  = grp_dst_q.r[np_c];
       acc_hi_lane  = grp_old_q.r[np_c];
+    end else if (mask_op_q) begin
+      // A mask destination is one architectural register (v0) while its compare sources
+      // advance through the source group; every pass writes the same destination mapping.
+      src1_lane    = grp_src1_q.r[lane_pass];
+      src2_lane    = grp_src2_q.r[lane_pass];
+      src2_hi_lane = grp_src2_q.r[lane_pass];
+      dst_lane     = grp_dst_q.r[0];
+      acc_lane     = grp_old_q.r[0];
+      dst_hi_lane  = grp_dst_q.r[0];
+      acc_hi_lane  = grp_old_q.r[0];
     end else begin
       src1_lane   = grp_src1_q.r[lane_pass];
       src2_lane   = grp_src2_q.r[lane_pass];
@@ -1079,7 +1118,8 @@ module sxrv_vfu #(
         .LANE_ID (l),
         .REGS    (REGS),
         .ELEMS   (ELEMS),
-        .SFU_MODE(SFU_MODE)
+        .SFU_MODE(SFU_MODE),
+        .CW      (CW)
     ) i_lane (
         .clk_i         (clk_i),
         .rst_ni        (rst_ni),
@@ -1155,6 +1195,7 @@ module sxrv_vfu #(
         .mask_wr_elem_i  (mask_wr_elem_l[l]),
         .mask_wr_last_i  (mask_wr_last_l[l]),
         .mask_wr_done_o  (mask_wr_done[l]),
+        .mask_done_i     (mask_done_q),
         .mask_target_i   (mask_target_l[l]),
         .fill_en_i     (fill_en_i[l]),
         .fill_reg_i    (fill_reg_i[l]),
@@ -1192,7 +1233,9 @@ module sxrv_vfu #(
                            : (widen_op_q ? (widen_done && (pass_q == last_pass_q)) :
                               narrow_op_q ? (narrow_done && (pass_q == last_pass_q))
                                           : (all_lanes_done_now &&
-                                             (pass_q == last_pass_q)))));
+                                             (pass_q == last_pass_q) &&
+                                             (!mask_op_q || !writes_vreg_q ||
+                                              mask_done_q)))));
   end
 
   // The flags of the operation are the OR over the lanes that ran it. A lane that was not
@@ -1218,10 +1261,11 @@ module sxrv_vfu #(
       old_fetch_q     <= 1'b0;
       need_old_mask_q <= 1'b0;
       mk_cap_q        <= 1'b0;
+      mk_cap_lane_q   <= '0;
       mk_cnt_q        <= '0;
       mk_word_q       <= '0;
-      packed_q        <= '0;
-      old_packed_q    <= '0;
+      packed_q        <= 0;
+      old_packed_q    <= 0;
       mask_from_cache_q <= 1'b0;
       mask_pr_full_q  <= '0;
     end else if (flush_i) begin
@@ -1229,10 +1273,11 @@ module sxrv_vfu #(
       old_fetch_q     <= 1'b0;
       need_old_mask_q <= 1'b0;
       mk_cap_q        <= 1'b0;
+      mk_cap_lane_q   <= '0;
       mk_cnt_q        <= '0;
       mk_word_q       <= '0;
-      packed_q        <= '0;
-      old_packed_q    <= '0;
+      packed_q        <= 0;
+      old_packed_q    <= 0;
       mask_from_cache_q <= 1'b0;
       mask_pr_full_q  <= '0;
     end else if (disp_valid_i && disp_ready_o) begin
@@ -1241,31 +1286,34 @@ module sxrv_vfu #(
       need_old_mask_q <= need_old_mask_now;
       mk_cap_q        <= 1'b0;
       mk_word_q       <= '0;
-      old_packed_q    <= '0;
+      old_packed_q    <= 0;
       mask_from_cache_q <= cache_hit_now;
       mask_pr_full_q  <= disp_req_i.pr_mask;
       if (cache_hit_now) begin
-        packed_q <= cache_data_o[MASK_BITS-1:0];
+        packed_q <= MASK_REG_BITS'(cache_data_o);
         mk_cnt_q <= mk_words_disp;
       end else begin
-        packed_q <= '0;
+        packed_q <= 0;
         mk_cnt_q <= '0;
       end
     end else if (mask_fetch_q) begin
-      if (mk_cap_q && drain_valid_o[0])
+      if (mk_cap_q && drain_valid_o[mk_cap_lane_q])
         for (int unsigned w = 0; w < MK_EPB; w++)
           if ((int'(mk_word_q) + w) < int'(mk_words)) begin
             if (old_fetch_q)
-              old_packed_q[(int'(mk_word_q) + w) * 64 +: 64] <= drain_data_o[0][w*64 +: 64];
+              old_packed_q[(int'(mk_word_q) + w) * 64 +: 64] <=
+                  drain_data_o[mk_cap_lane_q][w*64 +: 64];
             else
-              packed_q[(int'(mk_word_q) + w) * 64 +: 64] <= drain_data_o[0][w*64 +: 64];
+              packed_q[(int'(mk_word_q) + w) * 64 +: 64] <=
+                  drain_data_o[mk_cap_lane_q][w*64 +: 64];
           end
-      if (mk_drain_en_o[0] && mk_drain_gnt_i) begin
+      if ((|mk_drain_en_o) && mk_drain_gnt_i) begin
         mk_cnt_q  <= (int'(mk_cnt_q) + MK_EPB >= int'(mk_words)) ? mk_words
                                                                 : MK_W'(int'(mk_cnt_q) + MK_EPB);
         mk_word_q <= mk_cnt_q;
+        mk_cap_lane_q <= mk_req_lane_c;
       end
-      mk_cap_q <= mk_drain_en_o[0] && mk_drain_gnt_i;
+      mk_cap_q <= (|mk_drain_en_o) && mk_drain_gnt_i;
       if (v0_done) begin
         mask_from_cache_q <= 1'b0;
         if (need_old_mask_q) begin
@@ -1296,6 +1344,7 @@ module sxrv_vfu #(
       grp_src2_q     <= '0;
       grp_dst_q      <= '0;
       grp_old_q      <= '0;
+      lmul_regs_q    <= 4'd1;
       pass_q         <= '0;
       last_pass_q    <= '0;
       acc_flags_q    <= '0;
@@ -1317,7 +1366,7 @@ module sxrv_vfu #(
       done_valid_o   <= 1'b0;
       done_o         <= '0;
       perf_q         <= '0;
-      mbuf_q         <= '0;
+      mbuf_q         <= 0;
       mbuf_vld_q     <= '0;
       mgran_q        <= '0;
       mask_op_q      <= 1'b0;
@@ -1360,12 +1409,15 @@ module sxrv_vfu #(
           grp_src2_q     <= disp_req_i.pr_src2_g;
           grp_dst_q      <= disp_req_i.pr_dst_g;
           grp_old_q      <= disp_req_i.pr_old_g;
+          lmul_regs_q    <= lmul_regs_now;
           pass_q         <= 3'd0;
           last_pass_q    <= !disp_req_i.writes_vreg ? 3'd0 :
                             (narrow_now || widen_now)
                             ? ((lmul_regs_now > 4'd1) ? 3'(lmul_regs_now - 4'd1) : 3'd0)
-                            : ((disp_req_i.pr_dst_g.n > 4'd1)
-                               ? 3'(disp_req_i.pr_dst_g.n - 4'd1) : 3'd0);
+                            : (mask_op_now
+                               ? ((lmul_regs_now > 4'd1) ? 3'(lmul_regs_now - 4'd1) : 3'd0)
+                               : ((disp_req_i.pr_dst_g.n > 4'd1)
+                                  ? 3'(disp_req_i.pr_dst_g.n - 4'd1) : 3'd0));
           acc_flags_q    <= '0;
           acc_vxsat_q    <= 1'b0;
           eng_vxsat_q    <= '0;
@@ -1439,7 +1491,8 @@ module sxrv_vfu #(
         if (!(disp_valid_i && disp_ready_o)) begin
           for (int unsigned l = 0; l < N_LANES; l++) begin
             if (mask_blk_valid[l]) begin
-              automatic int unsigned addr = int'(mbytes_per_lane) * l + int'(mask_blk_idx[l]);
+              automatic int unsigned addr = int'(pass_q) * int'(mbytes_per_lane) * N_LANES +
+                                            int'(mbytes_per_lane) * l + int'(mask_blk_idx[l]);
               automatic logic [7:0] pbits = packed_q[int'(addr)*8 +: 8];
               automatic logic [7:0] obits = old_packed_q[int'(addr)*8 +: 8];
               automatic logic [7:0] prebits;
@@ -1522,7 +1575,7 @@ module sxrv_vfu #(
         perf_mask_ops_q <= perf_mask_ops_q + 32'd1;
         if (cache_hit_now) perf_mask_hits_q <= perf_mask_hits_q + 32'd1;
       end
-      if (mk_drain_en_o[0] && mk_drain_gnt_i)
+      if ((|mk_drain_en_o) && mk_drain_gnt_i)
         perf_mask_windows_q <= perf_mask_windows_q + 32'd1;
       if (mask_fetch_q)
         perf_mask_busy_q <= perf_mask_busy_q + 32'd1;

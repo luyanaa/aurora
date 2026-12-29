@@ -1634,3 +1634,101 @@ per architectural register member:
 Remaining memory boundary: masked LMUL>1 load/store (shared mask storage), and
 indexed gather/scatter LMUL>1 in HOLSU (which has per-element vTLB/queues and
 has not been converted to group passes yet).
+
+## 21.27 Multi-register mask storage and LMUL>1 masked operations
+
+### 21.27.1 Mask layout across physical lanes
+
+The mask register is a packed bit vector whose layout is independent of the physical
+lane split: bit `i` belongs to physical lane `i / (64*ELEMS)` at bit offset
+`i % (64*ELEMS)`, and a 64-bit mask granule `w` lives in physical lane `w / ELEMS` at
+granule `w % ELEMS`.  At LMUL=1 the whole mask fits lane 0; at LMUL>1 (for example
+SEW 8, LMUL=4 on the four-lane simulation geometry, 8192 mask bits) it spans two or
+more physical lane slices, so the previous assumption that only lane 0 held the mask
+was no longer sufficient.
+
+VFU mask prefetch now captures the full register (`MASK_REG_BITS = N_LANES*64*ELEMS`
+bits, matching VLEN) rather than one `MASK_BITS` pass slice.  `mk_words` scales by
+`lmul_regs_q`, the drain request selects the physical lane and element for each packed
+word (`mk_cnt_q / ELEMS`, `mk_cnt_q % ELEMS`), and the response captures the selected
+lane's window.  The backend grant now accepts any lane's `drain_win_ready` that the
+request targets.  Before each destination pass the VFU slices the stored mask at
+`pass_q * N_LANES * (ELEMS << epg_shift)` and feeds that slice to `sxrv_mask_unit`, so
+each lane sees the predicates for its own slice of the current register pass.  Both
+the v0 fetch and the old-destination (vma=0 / nonzero-vstart) phase use the same
+full-width storage.
+
+The one-entry mask cache remains LMUL=1-only: fills and hits are gated by
+`lmul_regs_q == 1` / `lmul_regs_now == 1`.  An LMUL>1 mask can exceed the 2048-bit
+cache payload, so bypassing keeps the cache semantics exact instead of silently
+truncating the upper member masks.
+
+### 21.27.2 Mask destination and multi-pass completion
+
+The mask-destination byte buffer is expanded to eight architectural registers'
+worth of mask bytes (`8 * N_LANES * ELEMS`), and each byte is placed at the global
+byte address `pass_q * mbytes_per_lane * N_LANES + lane * mbytes_per_lane + idx`.
+The assembled granule is written through the ordinary write port of the physical
+lane that owns it (`mgran_q / ELEMS`, element `mgran_q % ELEMS`), with a one-hot
+`mask_wr_en_l` offer and a matching completion pulse.  The granule counter continues
+across source-group passes and stops at
+`lmul_regs_q * mbytes_per_lane * N_LANES / 8 - 1`.
+
+Mask-destination dispatch now loops over `lmul_regs_now` passes while keeping the
+destination and old-destination register mappings fixed at group index 0 and advancing
+the compare source groups with `lane_pass`.  `mask_target_i` is asserted for all lanes
+during the final pass and the lanes wait on the shared `mask_done_i` pulse (passed
+through `sxrv_lane`); intermediate passes finish normally.  The VFU's completion
+condition requires `mask_done_q` only for operations that actually write a register
+(`writes_vreg_q`); this preserves the architectural no-op when `vstart >= vl` makes
+the sequencer set `writes_vreg = 0` without starting lanes or a mask write.
+
+Masked LMUL>1 operations in the VFU and HBLSU reuse the same storage: the refusal of
+`lmul_regs_now > 1 && uses_mask` was removed from `sxrv_vfu::lane_op_supported` and
+`sxrv_hblsu::width_ok`.  HBLSU fetches the full group mask once before pass 0 and
+reslices it per pass with the same `pass_q` offset, while each pass keeps its existing
+unmasked/masked tail and per-pass translation behavior.  Cross-lane permutation and
+reduction instructions still refuse masked LMUL>1 in the VFU cross-op branch.
+
+### 21.27.3 Geometry and verification fixes
+
+Two defects surfaced while bringing up the new tests and were fixed in the same pass:
+
+* **Per-instance element-count width**: the package's `ELEM_COUNT_W` was sized for the
+  design-point 32-granule lane.  The four-lane simulation geometry has 64 granules per
+  lane, so at SEW 8 a full pass has 512 elements and an 8-bit/9-bit package-width count
+  truncated 512 to zero (making the mask destination skip its walk and hang on the
+  final granule).  `sxrv_lane` now takes a `CW` parameter and the VFU computes
+  `CW = $clog2(MAX_EPG * ELEMS + 1)` from the instance's own `ELEMS`; the design-point
+  default resolves to the same width.
+* **No-op mask destination completion**: requiring `mask_done_q` unconditionally for
+  `mask_op_q` deadlocked `vstart >= vl` compares because the sequencer correctly sets
+  `writes_vreg = 0` and starts no lanes.  The completion guard now includes
+  `!writes_vreg_q`.
+
+### 21.27.4 Verification
+
+`verif/tb_sxrv_diff.sv` grows from 107 to **112 checks** with a five-check targeted
+block that deliberately uses SEW 8, LMUL=4, VL=5000 so mask bits 4096..4999 cross into
+physical lane 1:
+* LMUL=4 mask destination (`vmseq.vv v0,v8,v12`) dumps packed bits through the normal
+  register file and checks every mask byte across the lane boundary;
+* masked LMUL=4 `vadd.vv` consumes cross-lane mask bits on each source-group pass;
+* masked LMUL=4 `vse8.v` preserves guard bytes while selecting across-lane mask bits;
+* masked LMUL=4 `vle8.v` under `vma=0` preserves a pre-seeded old destination on
+  cleared elements (a distinct pattern, not agnostic ones) while loading selected bytes;
+* masked LMUL=4 `vmsne.vv` with `vma=0` combines a cross-lane v0 predicate fetch, a
+  second full-width old-destination mask fetch, and cross-lane destination mask writes.
+
+Focused regression after the change: `make sim-int-core` lane 166/0, core 918/0,
+differential 112/0; `make sim-lmul` 76/0; `make sim-perm` 30/0; `make sim-mask-cache`
+21/0; the HBLSU bench 389/0 at latencies 4/28/110 and at `ST_FIFO=2` and `8`;
+`make sim-fp8cvt` 103/0; `make sim-sfu` reduce/lane/math/micro 23/10/3/17; `make
+sim-shim` 83/0; `make formal-int-alu` 41/41; `make lint` clean; `make drivers` 64
+modules; `make tc-encodings` 103/103; `make gen-check` clean.  The existing LMUL1
+mask-cache and masked-operation paths in `tb_sxrv_core` remain green.
+
+Remaining mask/memory boundaries: masked LMUL>1 permutation/reduction cross operations
+(still refused), HOLSU indexed gather/scatter at LMUL>1, conversion LMUL>1, masked SFU,
+masked LMUL>1 widening/narrowing, fractional-LMUL widening/narrowing, LMUL=8
+widening/narrowing (EMUL=16 reserved), and widening reductions.

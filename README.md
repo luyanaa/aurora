@@ -234,15 +234,26 @@ tail completion including zero-active passes, per-pass datapath clearing, and
 retained store commit across passes.  Differential checks cover LMUL2/4/8
 load-store roundtrips and LMUL2 `vta=0` tail preservation; the HBLSU bench now
 runs 389 checks at each of three latencies with translated LMUL2 store/load
-across two passes.  Masked LMUL>1 memory, HOLSU indexed LMUL>1, conversion
-LMUL>1, masked SFU, masked LMUL>1 widen/narrow, fractional widen/narrow and
-widening reductions remain precise boundaries. Current counts: lane 166 / core
-918 / differential 107; `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 +
-policy 43/0; `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa`
-8 768/0; `sim-int-div` 1 428/0; `sim-lmul` 76/0; `sim-perm` 30/0;
-`sim-mask-cache` 21/0; sequencer 337/0; `tc-encodings` 103/103; `drivers` 64
-modules; `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU
-41/41; `soc-elab` clean.
+across two passes.  §21.27 adds multi-register mask storage and LMUL>1 masked
+dispatch in VFU and HBLSU: the full VLEN-wide mask spans physical lane slices
+(word `w` in lane `w/ELEMS`, element `w%ELEMS`), mask prefetch/old-mask fetches
+cross lanes, per-pass mask slices feed `sxrv_mask_unit`, mask destinations
+assemble into the owning physical lane with a shared final-pass completion
+handshake, and the one-entry mask cache remains LMUL=1-only (bypassed for
+LMUL>1).  `done_now` waives mask completion for zero-length `writes_vreg=0`
+operations, and the per-instance element-count width is derived from `ELEMS`
+so the 4-lane simulation geometry's 512-element SEW8 slices do not truncate.
+Differential tests grow to 112 checks with LMUL4 SEW8 mask destination, masked
+add, masked store, masked `vma=0` load and masked `vma=0` compare across the
+lane boundary.  HOLSU indexed LMUL>1, masked LMUL>1 permutation/reduction,
+conversion LMUL>1, masked SFU, masked/fractional LMUL widen/narrow and widening
+reductions remain precise boundaries. Current counts: lane 166 / core 918 /
+differential 112; `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy
+43/0; `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
+`sim-int-div` 1 428/0; `sim-lmul` 76/0; `sim-perm` 30/0; `sim-mask-cache`
+21/0; sequencer 337/0; `tc-encodings` 103/103; `drivers` 64 modules;
+`sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
+`soc-elab` clean.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

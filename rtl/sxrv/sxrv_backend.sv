@@ -720,11 +720,11 @@ module sxrv_backend #(
   assign sel_hblsu_drain  = !holsu_busy && hblsu_busy;
   assign sel_bridge_drain = !holsu_busy && !hblsu_busy && mxu_bridge_busy;
   assign sel_vfu_drain    = !holsu_busy && !hblsu_busy && !mxu_bridge_busy && vfu_mk_busy;
-  // The VFU prefetch advances only on a request the lane actually accepted.  The lane accepts
-  // when its window is ready, which is the same condition the VFU gated its request with;
+  // The VFU prefetch advances only on a request the target lane actually accepted.  The lane
+  // accepts when its window is ready, so the grant requires the selected lane's readiness;
   // `sel_vfu_drain` says no memory owner has the port and the kill closes it like every other
   // drain request.
-  assign vfu_mk_drain_gnt = sel_vfu_drain && lane_drain_win_ready[0] && !kill;
+  assign vfu_mk_drain_gnt = sel_vfu_drain && (|(vfu_mk_drain_en & lane_drain_win_ready)) && !kill;
   // The fill port is shared by the loader, gather, and the VMRB bridge. The bridge's fill windows
   // are already 512-bit per lane; the gather's single granule goes at its window offset.
   always_comb begin
@@ -1586,7 +1586,8 @@ module sxrv_backend #(
           disp_req_i[p].uses_mask && unit_ready[int'(sxrv_pkg::FU_VFU)] &&
           !unit_gate[int'(sxrv_pkg::FU_VFU)])
         mask_dispatch_stall_c = 1'b1;
-    mask_drain_conflict_c = vfu_mk_drain_en[0] && !vfu_mk_drain_gnt;
+    mask_drain_conflict_c = (|(vfu_mk_drain_en & lane_drain_win_ready)) &&
+                            !vfu_mk_drain_gnt;
     mask_drain_mem_conflict_c = mask_drain_conflict_c &&
                                 (hblsu_busy || holsu_busy || mxu_bridge_busy);
     narrow_sfu_conflict_c = ((vfu_narrow_offer || vfu_narrow_busy) &&

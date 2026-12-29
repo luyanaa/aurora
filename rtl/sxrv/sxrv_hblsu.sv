@@ -130,12 +130,12 @@ module sxrv_hblsu #(
     // holds, and the run the scan produces is clamped to what is left of the page.
     parameter int unsigned PAGE_BYTES = 4096,
     parameter int unsigned PAGE_BEATS = PAGE_BYTES / BUS_BYTES,
-    // Mask geometry. The mask is one bit per element, packed, so a whole vector's mask is
-    // LANES*MAX_EPG*ELEMS bits at the narrowest width (SEW 8) and they all live in lane 0's slice
-    // (see sxrv_mask_unit). MASK_WORDS is how many 64-bit granules of that slice the fetch reads.
+    // Mask geometry. The mask is one bit per element, packed, so one base register's mask is
+    // LANES*MAX_EPG*ELEMS bits at the narrowest width (SEW 8). MASK_WORDS bounds the full LMUL=8
+    // mask register, which spans physical lane slices when its word index passes ELEMS.
     parameter int unsigned MAX_EPG    = sxrv_pkg::MAX_EPG,
     parameter int unsigned MASK_BITS  = LANES * MAX_EPG * ELEMS,
-    parameter int unsigned MASK_WORDS = (MASK_BITS + 63) / 64,
+    parameter int unsigned MASK_WORDS = (8 * MASK_BITS + 63) / 64,
     parameter int unsigned MK_W       = $clog2(MASK_WORDS + 1),
     // Depth of the write-side beat buffer, in beats. It used to have to be BEATS - a whole lane
     // burst - because the gate that admits a new beat did not count the beat arriving in the same
@@ -338,15 +338,18 @@ module sxrv_hblsu #(
   logic             vma_q;                    // ... and its masked-off elements are agnostic
   logic             op_ld_q;                  // ... and it is a load (for the phase hand-off)
   logic [REG_W-1:0] mask_reg_q;               // physical register v0 maps to
-  logic [MK_W-1:0]  mk_cnt_q;                 // next packed word (a granule of lane 0) to read
+  logic [MK_W-1:0]  mk_cnt_q;                 // next physical packed word to read
   logic [MK_W-1:0]  mk_word_q;                // ... and the one whose data is arriving now
   logic             mk_cap_q;                 // a packed word arrives this cycle
+  logic [LANE_W-1:0] mk_cap_lane_q;           // lane that served the arriving word
   // Ownership, since the software check cannot read intent: every register below is written by
   // exactly one always_ff. The mask phase owns mk_cnt_q/mk_word_q/mk_cap_q/packed_q (reset, accept
   // and its own capture), the completion engine owns cp_phase_q, and the written bitmap owns
   // wr_half. The main control FSM deliberately does not touch them - a second assignment of the
   // same value on reset is still a second driver, and Verilator does not report it.
-  logic [MASK_BITS-1:0] packed_q;             // the mask bits, positionally
+  logic [8*MASK_BITS-1:0] packed_q;           // full mask register bits, positionally
+  logic [MASK_BITS-1:0]   pass_packed_c;      // current pass's slice of the mask
+  logic [31:0]            pass_mask_bits_c, pass_mask_shift_c;
   logic             mk_done;
   logic [LANES-1:0][MAX_EPG*ELEMS-1:0] mask_el; // per-element predicate, from sxrv_mask_unit
   logic [LANES-1:0][2*ELEMS-1:0] mask_el_legacy; // the unit's SEW 64/32-compatible view
@@ -391,16 +394,15 @@ module sxrv_hblsu #(
     req_shift = sxrv_pkg::sxrv_vtype_epg_shift(req_i.vtype);
   end
   // LMUL=1 and fractional LMUL use one architectural register; LMUL=2/4/8 execute as
-  // one internal pass per architectural register.  Masked multi-register operations are
-  // still refused at accept because the mask path has single-register storage.
+  // one internal pass per architectural register.  A masked multi-register operation
+  // fetches its full mask once, then each pass consumes its slice through sxrv_mask_unit.
   logic lmul_ok;
   logic [6:0] lmul8;
   logic [3:0] lmul_regs_f;
   assign lmul8       = sxrv_pkg::sxrv_vtype_lmul8(req_i.vtype);
   assign lmul_regs_f = sxrv_pkg::sxrv_vtype_lmul_regs(req_i.vtype);
   assign lmul_ok     = (lmul8 != 7'd0) && (lmul_regs_f >= 4'd1) && (lmul_regs_f <= 4'd8);
-  assign width_ok    = (req_i.instr[14:12] == width_f3) && lmul_ok &&
-                       !(req_i.uses_mask && (lmul_regs_f > 4'd1));
+  assign width_ok    = (req_i.instr[14:12] == width_f3) && lmul_ok;
   // vstart >= vl means the instruction updates nothing; treat it as zero length so
   // no burst, translation or fill is issued for the operation.
   logic [63:0] eff_vl;
@@ -585,6 +587,16 @@ module sxrv_hblsu #(
   logic                     ld_ar_any;
   logic [LANES-1:0]         ld_fill_en;
 
+  // Current pass slice of the full mask register for multi-pass masked memory movements.
+  always_comb begin
+    pass_mask_bits_c  = 32'(LANES) * (32'(ELEMS) << int'(epg_shift_q));
+    pass_mask_shift_c = 32'(pass_q) * pass_mask_bits_c;
+    pass_packed_c     = '0;
+    for (int unsigned b = 0; b < MASK_BITS; b++)
+      if ((int'(pass_mask_shift_c) + int'(b)) < (8 * MASK_BITS))
+        pass_packed_c[b] = packed_q[int'(pass_mask_shift_c) + int'(b)];
+  end
+
   // The mask unit: one owner of the packed layout, shared with HOLSU and (later) the lane's
   // arithmetic. It is a wire, not a register: epg_shift_q is fixed for the whole operation.
   sxrv_mask_unit #(
@@ -593,7 +605,7 @@ module sxrv_hblsu #(
       .ELEM_BITS(ELEM_BITS),
       .MAX_EPG  (MAX_EPG)
   ) i_mask (
-      .packed_i    (packed_q),
+      .packed_i    (pass_packed_c),
       .epg_shift_i (epg_shift_q),
       .sew32_i     (1'b0),
       .elem_o      (mask_el_legacy),
@@ -909,20 +921,23 @@ module sxrv_hblsu #(
   logic [LANES-1:0][REG_W-1:0]        mk_dr_reg;
   logic [LANES-1:0][ELEM_W-1:0]       mk_dr_elem;
   logic [MK_W-1:0]                    mk_words;
+  logic [LANE_W-1:0]                  mk_req_lane_c;
+  logic [ELEM_W-1:0]                  mk_req_elem_c;
 
-  // How many packed words this operation needs: one bit per element, ceil(LANES*ECUR/64).
-  assign mk_words = MK_W'((int'(LANES) * int'(ELEMS) * int'(epg) + 63) / 64);
+  // How many packed words this operation needs: all LMUL group elements, one bit per element.
+  assign mk_words = MK_W'((int'(lmul_regs_q) * int'(LANES) * int'(ELEMS) * int'(epg) + 63) / 64);
+  assign mk_req_lane_c = LANE_W'(int'(mk_cnt_q) / ELEMS);
+  assign mk_req_elem_c = ELEM_W'(int'(mk_cnt_q) % ELEMS);
 
   always_comb begin
     mk_dr_en   = '0;
     mk_dr_reg  = {LANES{REG_W'(0)}};
     mk_dr_elem = '0;
-    // One lane: every mask bit of a 16384-bit register fits inside lane 0's slice, so reading the
-    // same granule from eight lanes would only fetch seven lanes of data that means nothing.
-    // A window is EPB packed words, so the whole mask of a 16384-bit register is one or two requests.
-    mk_dr_en[0]   = mk_active_q && (mk_cnt_q < mk_words);
-    mk_dr_reg[0]  = mask_reg_q;
-    mk_dr_elem[0] = ELEM_W'(mk_cnt_q);
+    if (mk_active_q && (mk_cnt_q < mk_words) && (int'(mk_req_lane_c) < LANES)) begin
+      mk_dr_en[mk_req_lane_c]   = drain_win_ready_i[mk_req_lane_c];
+      mk_dr_reg[mk_req_lane_c]  = mask_reg_q;
+      mk_dr_elem[mk_req_lane_c] = mk_req_elem_c;
+    end
   end
 
   // The phase ends one cycle after its last request, because that is when the last packed word
@@ -1688,33 +1703,34 @@ module sxrv_hblsu #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       mk_cap_q <= 1'b0;
+      mk_cap_lane_q <= '0;
       mk_cnt_q  <= '0;
       mk_word_q <= '0;
-      packed_q <= '0;
+      packed_q <= 0;
     end else if (accept) begin
       mk_cap_q  <= 1'b0;
+      mk_cap_lane_q <= '0;
       mk_cnt_q  <= '0;
       mk_word_q <= '0;
-      packed_q  <= '0;
+      packed_q  <= 0;
     end else if (mk_active_q) begin
       // The window that arrives now is the one addressed last cycle, not the one being addressed this
       // cycle: mk_word_q follows the address by one cycle so the capture lands in its place. A window
       // is EPB packed words and the address is its first one, so the capture is that many stores and
       // the phase is over in a cycle or two rather than one per word.
-      if (mk_cap_q && drain_valid_i[0])
+      if (mk_cap_q && drain_valid_i[mk_cap_lane_q])
         for (int unsigned w = 0; w < EPB; w++)
           if ((int'(mk_word_q) + w) < int'(mk_words))
-            packed_q[(int'(mk_word_q) + w) * 64 +: 64] <= drain_data_i[0][w*64 +: 64];
-      if (mk_dr_en[0]) begin
+            packed_q[(int'(mk_word_q) + w) * 64 +: 64] <=
+                drain_data_i[mk_cap_lane_q][w*64 +: 64];
+      if (|mk_dr_en) begin
         // The counter advances a window at a time and stops *at* the word count rather than past it.
-        // It is as wide as the count, so stepping past it wraps to zero and the phase never ends -
-        // which is exactly what the first version did against the small geometry of the
-        // address-channel bench, where one window is more than half the mask.
         mk_cnt_q  <= (int'(mk_cnt_q) + EPB >= int'(mk_words)) ? mk_words
                                                              : MK_W'(int'(mk_cnt_q) + EPB);
         mk_word_q <= mk_cnt_q;
+        mk_cap_lane_q <= mk_req_lane_c;
       end
-      mk_cap_q <= mk_dr_en[0];
+      mk_cap_q <= |mk_dr_en;
     end
   end
 
