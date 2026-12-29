@@ -103,7 +103,11 @@ module sxrv_cvxif_shim #(
     output logic [sxrv_pkg::VRF_PHYS_SIM-1:0] arch_bm_o,
     output logic [31:0]               perf_accept_o,
     output logic [31:0]               perf_dispatch_o,
-    output logic [31:0]               perf_dual_o
+    output logic [31:0]               perf_dual_o,
+    // Software-programmable fixed-point rounding mode and sticky saturation flag
+    // from the sequencer's vector CSR file (CSR_INTERNAL).
+    output logic [1:0]                vxrm_o,
+    output logic                      vxsat_o
 );
 
   // ---------------------------------------------------------------------------
@@ -213,7 +217,12 @@ module sxrv_cvxif_shim #(
   // Sequencer
   // ---------------------------------------------------------------------------
   sxrv_sequencer #(
-      .DISP_PORTS (DISP_PORTS)
+      .DISP_PORTS  (DISP_PORTS),
+      // In the integrated CVA6 machine the sequencer owns vstart/vxrm/vxsat/vcsr: CSR
+      // instructions targeting the vector CSR group are decoded into OP_VCSR entries and
+      // serialised with the vector queue, so software programming them is ordered against
+      // every unretired vector instruction.
+      .CSR_INTERNAL(1'b1)
   ) i_seq (
       .clk_i             (clk_i),
       .rst_ni            (rst_ni),
@@ -271,8 +280,9 @@ module sxrv_cvxif_shim #(
       .ret_commit_xid_o  (ret_commit_xid_o),
       .fflags_o          (),
       .fflags_clear_i    (1'b0),
-      .vxsat_o           (),
+      .vxsat_o           (vxsat_o),
       .vxsat_clear_i     (1'b0),
+      .vxrm_o            (vxrm_o),
       .busy_o            (busy_o),
       .empty_o           (empty_o),
       .full_o            (),

@@ -212,6 +212,37 @@ def main(argv: list[str] | None = None) -> int:
               f"{st['total']:6d} cells per granule, {st['depth']:3d} levels, "
               f"{st['total']:7d} per lane, {st['total'] * LANES:8d} machine", flush=True)
 
+    # The multiplier measured on its own and the ALU without it: the total ALU row above
+    # includes the multiplier leaf through black-box-free flattening, so these two rows
+    # separate the arithmetic structures instead of attributing the whole growth to MUL.
+    for mode, label in ((0, "A0 per-element"), (1, "A1 guard72"), (2, "A2 wide80")):
+        st = measure(f"int_alu_generic_nomul_m{mode}", "sxrv_int_alu", alu_srcs,
+                     ["ADDER_MODE", str(mode), "INCLUDE_MUL", "0"])
+        rows.append({"module": "sxrv_int_alu", "variant": f"ALU excluding MUL, {label}",
+                     "mode": mode, "sew": "all", "cells": st["total"], "depth": st["depth"],
+                     "per_lane": st["total"], "machine": st["total"] * LANES,
+                     "breakdown": st["cells"]})
+        print(f"  sxrv_int_alu     {('ALU excluding MUL, ' + label):<22} all: "
+              f"{st['total']:6d} cells per granule, {st['depth']:3d} levels", flush=True)
+
+    leaf_specs = [
+        ("sxrv_int_mul", "the multiplier leaf", ["rtl/sxrv/sxrv_int_mul.sv"], None),
+        ("sxrv_int_fixed", "the fixed-point leaf", ["rtl/sxrv/sxrv_int_fixed.sv"], None),
+        ("sxrv_int_narrow", "the narrowing leaf", ["rtl/sxrv/sxrv_int_narrow.sv"], None),
+        ("sxrv_int_widen", "the widening leaf", ["rtl/sxrv/sxrv_int_widen.sv"], None),
+        ("int_mul_mac_wrap", "MUL + MAC path",
+         ["rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_adder.sv",
+          "verif/formal/int_mul_mac_wrap.sv"], None),
+    ]
+    for top, variant, srcs, params in leaf_specs:
+        st = measure(f"leaf_{top}", top, [str((ROOT / s).relative_to(ROOT)) for s in srcs], params)
+        rows.append({"module": top, "variant": variant, "mode": "", "sew": "all",
+                     "cells": st["total"], "depth": st["depth"],
+                     "per_lane": st["total"], "machine": st["total"] * LANES,
+                     "breakdown": st["cells"]})
+        print(f"  {top:<17} {variant:<22} all: {st['total']:6d} cells, "
+              f"{st['depth']:3d} levels", flush=True)
+
     # The shifter, on its own: the partitioned barrel shifter is a leaf of its own, and
     # the width-generic row is the one that says what it costs at a runtime width.
     for code, bits in widths:

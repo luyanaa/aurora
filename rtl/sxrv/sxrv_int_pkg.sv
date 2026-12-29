@@ -209,6 +209,16 @@ package sxrv_int_pkg;
       f6           = instr[31:26];
       if (instr[6:0] != OPC_OP_V) return c;
       c.masked     = !instr[25];
+      // Widening integer arithmetic (2*SEW destination group) is executed by the VFU
+      // widening engine; the lane decoder only has to classify it as integer supported
+      // so the VFU can recognise and dispatch it.
+      if (sxrv_is_widening(instr)) begin
+        c.op_class = OC_INT;
+        c.widening = 1'b1;
+        c.src_mode = (f3 == F3_OPMVX) ? SM_VX : SM_VV;
+        sxrv_lane_ctrl = c;
+        return c;
+      end
       case (f3)
         // -------------------------------------------------- integer, vector-vector
         F3_OPIVV: begin
@@ -385,7 +395,8 @@ package sxrv_int_pkg;
     // v0: v0 carries the mask being read, so writing it would corrupt the predicate
     // mid-operation.  Mask-destination compares writing v0 remain legal.
     if (c.masked && !c.mask_dest && (instr[11:7] == 5'd0)) return 1'b0;
-    if (c.narrowing && (instr[24:20] == 5'd31)) return 1'b0;
+    if (c.widening) return sxrv_widening_group_ok(instr);
+    if (c.narrowing && !sxrv_narrow_group_ok(instr)) return 1'b0;
     return 1'b1;
   endfunction
 

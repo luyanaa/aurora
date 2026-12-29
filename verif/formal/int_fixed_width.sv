@@ -39,7 +39,8 @@ endmodule
 
 
 module int_alu_fixed #(
-    parameter logic [2:0] EW = 3'b011
+    parameter logic [2:0] EW = 3'b011,
+    parameter bit INCLUDE_MUL = 1'b1
 ) (
     input  logic [63:0] a,
     input  logic [63:0] b,
@@ -50,7 +51,7 @@ module int_alu_fixed #(
   sxrv_int_pkg::alu_func_e f;
   assign f = func;
 
-  sxrv_int_alu u (
+  sxrv_int_alu #(.INCLUDE_MUL(INCLUDE_MUL)) u (
       .a_i(a), .b_i(b), .elem_bits_i(EW), .func_i(f), .signed_i(sgn),
       .acc_i(64'd0), .vxrm_i(2'b00),
       .result_o(r), .sat_o()

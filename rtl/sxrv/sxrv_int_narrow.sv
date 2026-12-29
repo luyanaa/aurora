@@ -62,19 +62,19 @@ module sxrv_int_narrow_w #(
   endfunction
 
   always_comb begin
+    logic [SW-1:0] v;
+    logic [SW-1:0] shifted_u;
+    logic [SHW-1:0] sh;
+    logic [W-1:0] raw_sh;
+    logic g, st, lsb, inc;
+    logic [SW:0] u_sum;
+    logic signed [SW:0] v_ext, s_shift;
+    logic [W-1:0] r;
+    logic sat;
+
     result_o = '0;
     sat_o    = '0;
     for (int unsigned k = 0; k < EPG; k++) begin
-      automatic logic [SW-1:0] v;
-      automatic logic [SW-1:0] shifted_u;
-      automatic logic [SHW-1:0] sh;
-      automatic logic [W-1:0] raw_sh;
-      automatic logic g, st, lsb, inc;
-      automatic logic [SW:0] u_sum;
-      automatic logic signed [SW:0] v_ext, s_shift;
-      automatic logic [W-1:0] r;
-      automatic logic sat;
-
       v = src_i[k*SW +: SW];
       raw_sh = shift_i[k*W +: W];
       sh = raw_sh[SHW-1:0];
@@ -94,6 +94,7 @@ module sxrv_int_narrow_w #(
 
       r = '0;
       sat = 1'b0;
+      u_sum = '0;
 
       shifted_u = v >> sh;
       v_ext = $signed({v[SW-1], v});

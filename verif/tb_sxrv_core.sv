@@ -668,6 +668,12 @@ module tb_sxrv_core #(
   endfunction
 
   // Masked SEW16 unit-stride forms for the T42 load/store checks (vm = 0 selects v0).
+  function automatic logic [31:0] enc_widen(input logic [5:0] f6, input logic [2:0] f3,
+                                            input logic [4:0] vd, input logic [4:0] vs2,
+                                            input logic [4:0] vs1);
+    return {f6, 1'b1, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
   function automatic logic [31:0] enc_vld16_mask(input logic [4:0] vd, input logic [4:0] rs1);
     return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b0, sxrv_pkg::LUMOP_NORMAL, rs1,
             sxrv_pkg::WIDTH_16, vd, sxrv_pkg::OPC_LOAD_FP};
@@ -1609,8 +1615,8 @@ module tb_sxrv_core #(
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         if (dut.i_backend.unit_valid[f] && dut.i_backend.unit_ready[f])
           $display("  dispatch fu=%0d op=%0d instr=%h dst=%0d src1=%0d src2=%0d acc=%0d",
-                   f, dut.i_backend.unit_req[f].op, dut.i_backend.unit_req[f].instr, dut.i_backend.unit_req[f].pr_dst,
-                   dut.i_backend.unit_req[f].pr_src1, dut.i_backend.unit_req[f].pr_src2, dut.i_backend.unit_req[f].pr_acc);
+                   f, dut.i_backend.unit_req[f].op, dut.i_backend.unit_req[f].instr, dut.i_backend.unit_req[f].pr_dst_g.lo,
+                   dut.i_backend.unit_req[f].pr_src1, dut.i_backend.unit_req[f].pr_src2_g.lo, dut.i_backend.unit_req[f].pr_old_g.lo);
       end
     end
   end
@@ -1965,7 +1971,9 @@ module tb_sxrv_core #(
       input bit vta,
       input bit vma,
       input bit masked,
-      input int unsigned seed);
+      input int unsigned seed,
+      input logic [4:0] vs2_arg = 5'd2,
+      input logic [4:0] vd_arg  = 5'd4);
     localparam int unsigned SRC_BASE   = 32'h0003_0000;
     localparam int unsigned SHIFT_BASE = 32'h0003_0800;
     localparam int unsigned OLD_BASE   = 32'h0003_0C00;
@@ -2023,15 +2031,16 @@ module tb_sxrv_core #(
       // Width-matched loads (same vl as the narrowing operation) exercise the producer ->
       // narrow chain through the per-lane readiness frontier, including the high source
       // register pr_src2_hi.  Mask v0 is loaded as raw bytes because it is a bit vector.
-      issue((sew == 32) ? enc_vld32(5'd2, 5'd0) :
-            (sew == 16) ? enc_vld16(5'd2, 5'd0) : enc_vld8(5'd2, 5'd0),
+      issue((sew == 32) ? enc_vld32(vs2_arg, 5'd0) :
+            (sew == 16) ? enc_vld16(vs2_arg, 5'd0) : enc_vld8(vs2_arg, 5'd0),
             8'd20, 64'(SRC_BASE), 64'(vlmax), vt);
-      issue((sew == 32) ? enc_vld32(5'd3, 5'd0) :
-            (sew == 16) ? enc_vld16(5'd3, 5'd0) : enc_vld8(5'd3, 5'd0),
+      issue((sew == 32) ? enc_vld32(5'(vs2_arg + 5'd1), 5'd0) :
+            (sew == 16) ? enc_vld16(5'(vs2_arg + 5'd1), 5'd0) : enc_vld8(5'(vs2_arg + 5'd1), 5'd0),
             8'd21, 64'(SRC_BASE + 1024), 64'(vlmax), vt);
-      issue((sew == 32) ? enc_vld32(5'd4, 5'd0) :
-            (sew == 16) ? enc_vld16(5'd4, 5'd0) : enc_vld8(5'd4, 5'd0),
-            8'd22, 64'(OLD_BASE), 64'(vlmax), vt);
+      if (vd_arg != vs2_arg)
+        issue((sew == 32) ? enc_vld32(vd_arg, 5'd0) :
+              (sew == 16) ? enc_vld16(vd_arg, 5'd0) : enc_vld8(vd_arg, 5'd0),
+              8'd22, 64'(OLD_BASE), 64'(vlmax), vt);
       if (form == 2)
         issue((sew == 32) ? enc_vld32(5'd5, 5'd0) :
               (sew == 16) ? enc_vld16(5'd5, 5'd0) : enc_vld8(5'd5, 5'd0),
@@ -2047,24 +2056,24 @@ module tb_sxrv_core #(
       endcase
       if (form == 0) begin
         f3_sel = sxrv_pkg::F3_OPIVI;
-        opword = {2'b10, 2'b11, 1'b1, 5'd2, imm_arg, f3_sel, 5'd4, sxrv_pkg::OPC_OP_V};
+        opword = {2'b10, 2'b11, 1'b1, 5'd2, imm_arg, f3_sel, vd_arg, sxrv_pkg::OPC_OP_V};
       end else if (form == 1) begin
         f3_sel = sxrv_pkg::F3_OPIVX;
-        opword = {2'b10, 2'b11, 1'b1, 5'd2, 5'd10, f3_sel, 5'd4, sxrv_pkg::OPC_OP_V};
+        opword = {2'b10, 2'b11, 1'b1, 5'd2, 5'd10, f3_sel, vd_arg, sxrv_pkg::OPC_OP_V};
       end else begin
         f3_sel = sxrv_pkg::F3_OPIVV;
-        opword = {2'b10, 2'b11, 1'b1, 5'd2, 5'd5, f3_sel, 5'd4, sxrv_pkg::OPC_OP_V};
+        opword = {2'b10, 2'b11, 1'b1, 5'd2, 5'd5, f3_sel, vd_arg, sxrv_pkg::OPC_OP_V};
       end
       // f6 layout is {f6_hi[4:0]}; construct explicitly with the real funct6 constants.
       case (op)
-        2'd0: opword = {sxrv_pkg::F6_VNSRL,   ~masked, 5'd2, (form==0)?imm_arg:((form==1)?5'd10:5'd5), (form==0)?sxrv_pkg::F3_OPIVI:((form==1)?sxrv_pkg::F3_OPIVX:sxrv_pkg::F3_OPIVV), 5'd4, sxrv_pkg::OPC_OP_V};
-        2'd1: opword = {sxrv_pkg::F6_VNSRA,   ~masked, 5'd2, (form==0)?imm_arg:((form==1)?5'd10:5'd5), (form==0)?sxrv_pkg::F3_OPIVI:((form==1)?sxrv_pkg::F3_OPIVX:sxrv_pkg::F3_OPIVV), 5'd4, sxrv_pkg::OPC_OP_V};
-        2'd2: opword = {sxrv_pkg::F6_VNCLIPU, ~masked, 5'd2, (form==0)?imm_arg:((form==1)?5'd10:5'd5), (form==0)?sxrv_pkg::F3_OPIVI:((form==1)?sxrv_pkg::F3_OPIVX:sxrv_pkg::F3_OPIVV), 5'd4, sxrv_pkg::OPC_OP_V};
-        default: opword = {sxrv_pkg::F6_VNCLIP, ~masked, 5'd2, (form==0)?imm_arg:((form==1)?5'd10:5'd5), (form==0)?sxrv_pkg::F3_OPIVI:((form==1)?sxrv_pkg::F3_OPIVX:sxrv_pkg::F3_OPIVV), 5'd4, sxrv_pkg::OPC_OP_V};
+        2'd0: opword = {sxrv_pkg::F6_VNSRL,   ~masked, vs2_arg, (form==0)?imm_arg:((form==1)?5'd10:5'd5), (form==0)?sxrv_pkg::F3_OPIVI:((form==1)?sxrv_pkg::F3_OPIVX:sxrv_pkg::F3_OPIVV), vd_arg, sxrv_pkg::OPC_OP_V};
+        2'd1: opword = {sxrv_pkg::F6_VNSRA,   ~masked, vs2_arg, (form==0)?imm_arg:((form==1)?5'd10:5'd5), (form==0)?sxrv_pkg::F3_OPIVI:((form==1)?sxrv_pkg::F3_OPIVX:sxrv_pkg::F3_OPIVV), vd_arg, sxrv_pkg::OPC_OP_V};
+        2'd2: opword = {sxrv_pkg::F6_VNCLIPU, ~masked, vs2_arg, (form==0)?imm_arg:((form==1)?5'd10:5'd5), (form==0)?sxrv_pkg::F3_OPIVI:((form==1)?sxrv_pkg::F3_OPIVX:sxrv_pkg::F3_OPIVV), vd_arg, sxrv_pkg::OPC_OP_V};
+        default: opword = {sxrv_pkg::F6_VNCLIP, ~masked, vs2_arg, (form==0)?imm_arg:((form==1)?5'd10:5'd5), (form==0)?sxrv_pkg::F3_OPIVI:((form==1)?sxrv_pkg::F3_OPIVX:sxrv_pkg::F3_OPIVV), vd_arg, sxrv_pkg::OPC_OP_V};
       endcase
       issue(opword, 8'd25, (form == 1) ? scalar_arg : 64'd0, vl, vt, vstart);
-      issue((sew == 32) ? enc_vst32(5'd4, 5'd0) :
-            (sew == 16) ? enc_vst16(5'd4, 5'd0) : enc_vst8(5'd4, 5'd0),
+      issue((sew == 32) ? enc_vst32(vd_arg, 5'd0) :
+            (sew == 16) ? enc_vst16(vd_arg, 5'd0) : enc_vst8(vd_arg, 5'd0),
             8'd26, 64'(OUT_BASE), 64'(vlmax), vt);
       wait_idle(60000);
       repeat (2) @(negedge clk);
@@ -2132,6 +2141,265 @@ module tb_sxrv_core #(
       if (vxsat !== sat_any) bad++;
       check($sformatf("T54 SEW%0d op%0d form%0d rm%0d vl%0d vs%0d vta%0d vma%0d m%0d result/vxsat",
                       sew, op, form, rm, vl, vstart, vta, vma, masked), bad == 0);
+    end
+  endtask
+
+  // ---------------------------------------------------------------------------------
+  // T56 widening integer reference and case driver
+  // ---------------------------------------------------------------------------------
+  function automatic logic signed [127:0] t56_ext(input logic [63:0] raw,
+                                                  input int unsigned w,
+                                                  input logic sgn);
+    logic [127:0] mask, v;
+    begin
+      mask = (128'd1 << w) - 128'd1;
+      v = {64'd0, raw} & mask;
+      if (sgn && v[w-1]) v = v | ~mask;
+      return $signed(v);
+    end
+  endfunction
+
+  task automatic t56_run_case(
+      input int unsigned sew,
+      input logic [5:0] f6,
+      input logic [2:0] f3,
+      input logic [63:0] scalar_arg,
+      input logic [63:0] vl,
+      input logic [15:0] vstart,
+      input bit vta,
+      input bit vma,
+      input bit masked,
+      input int unsigned seed,
+      input logic [4:0] vd_arg = 5'd4,
+      input logic [4:0] vs2_arg = 5'd2,
+      input logic [4:0] vs1_arg = 5'd6,
+      input bit skip_old_init = 1'b0);
+    localparam int unsigned T56_SRC2 = 32'h0003_0000;
+    localparam int unsigned T56_SRC1 = 32'h0003_0800;
+    localparam int unsigned T56_OLD  = 32'h0003_1000;
+    localparam int unsigned T56_OUT  = 32'h0003_1800;
+    localparam int unsigned T56_MASK = 32'h0003_2200;
+    logic [8191:0]  src2_nar_flat, src1_nar_flat;
+    logic [16383:0] src2_wide_flat, old_flat, exp_flat, out_flat;
+    logic [1023:0]  mask_bits;
+    logic [2047:0]  exp_wr;
+    logic [63:0] vt_src, vt_dst, gotw, src2n, src1n, widev, oldv, scalar_e;
+    logic [31:0] opword;
+    logic [4:0] sof;
+    logic [2:0] sew_code_src, sew_code_dst;
+    logic wide_vs2, scalar1, is_mul, is_macc, is_sub, sign2, sign1;
+    int unsigned dpw, ew_bytes, dpw_bytes, vlmax_src, vlmax_dst;
+    int unsigned epg_shift_src, epg_shift_dst;
+    int unsigned w, e, b, bad, shown, checked, fc0;
+    logic prestart, active, moff, computed, preserve, agnostic, write_e;
+    logic [63:0] val, old_val, mask64;
+    logic signed [127:0] xv, yv, pv, rv, accv, elem_v, wmask;
+    begin
+      dpw       = 2 * sew;
+      ew_bytes  = sew / 8;
+      dpw_bytes = dpw / 8;
+      epg_shift_src = (sew == 32) ? 1 : ((sew == 16) ? 2 : 3);
+      epg_shift_dst = epg_shift_src - 1;
+      vlmax_src = L4 * ELEMS * (1 << epg_shift_src);
+      vlmax_dst = L4 * ELEMS * (1 << epg_shift_dst);
+      sew_code_src = (sew == 32) ? 3'b010 : ((sew == 16) ? 3'b001 : 3'b000);
+      sew_code_dst = (sew == 32) ? 3'b011 : ((sew == 16) ? 3'b010 : 3'b001);
+      wmask     = (128'd1 << dpw) - 128'd1;
+      vt_src    = {55'd0, vma, vta, sew_code_src, 3'b000};
+      vt_dst    = {55'd0, vma, vta, sew_code_dst, 3'b000};
+      src2_nar_flat = '0; src1_nar_flat = '0;
+      src2_wide_flat = '0; old_flat = '0; exp_flat = '0; exp_wr = '0;
+      mask_bits = '0; out_flat = '0;
+
+      wide_vs2 = (f6 >= 6'h34) && (f6 <= 6'h37);
+      is_macc  = (f6[5:2] == 4'hF);
+      is_mul   = (f6 == 6'h38) || (f6 == 6'h3A) || (f6 == 6'h3B) || is_macc;
+      is_sub   = (f6 == 6'h32) || (f6 == 6'h33) || (f6 == 6'h36) || (f6 == 6'h37);
+      scalar1  = (f3 == sxrv_pkg::F3_OPMVX);
+      sign2 = 1'b0; sign1 = 1'b0;
+      case (f6)
+        6'h30, 6'h32, 6'h34, 6'h36: begin sign2 = 1'b0; sign1 = 1'b0; end
+        6'h31, 6'h33, 6'h35, 6'h37: begin sign2 = 1'b1; sign1 = 1'b1; end
+        6'h38: begin sign2 = 1'b0; sign1 = 1'b0; end
+        6'h3A: begin sign2 = 1'b1; sign1 = 1'b0; end
+        6'h3B: begin sign2 = 1'b1; sign1 = 1'b1; end
+        6'h3C: begin sign2 = 1'b0; sign1 = 1'b0; end
+        6'h3D: begin sign2 = 1'b1; sign1 = 1'b1; end
+        6'h3E: begin sign2 = 1'b1; sign1 = 1'b0; end
+        6'h3F: begin sign2 = 1'b0; sign1 = 1'b1; end
+        default: begin sign2 = 1'b0; sign1 = 1'b0; end
+      endcase
+
+      // Build the architectural flat source / old-destination / mask data.
+      for (e = 0; e < vlmax_src; e++) begin
+        val = t54_src_val(sew, e, seed);
+        for (b = 0; b < ew_bytes; b++)
+          src2_nar_flat[(e * ew_bytes + b) * 8 +: 8] = val[b*8 +: 8];
+        val = t54_src_val(sew, e, seed + 3);
+        for (b = 0; b < ew_bytes; b++)
+          src1_nar_flat[(e * ew_bytes + b) * 8 +: 8] = val[b*8 +: 8];
+        val = t54_src_val(dpw, e, seed + 5);
+        for (b = 0; b < dpw_bytes; b++)
+          src2_wide_flat[(e * dpw_bytes + b) * 8 +: 8] = val[b*8 +: 8];
+        old_val = t54_old_val(dpw, e, seed + 9);
+        for (b = 0; b < dpw_bytes; b++)
+          old_flat[(e * dpw_bytes + b) * 8 +: 8] = old_val[b*8 +: 8];
+        if ((e * 5 + seed * 7) % 4 != 0) mask_bits[e] = 1'b1;
+      end
+
+      // Poke memory with the source, old destination, and mask data.  The wide-source
+      // forms (.wv/.wx) read an EMUL=2 group of 2*SEW elements, so the source buffer for
+      // them is the full 2048-byte wide flat (two registers); narrow forms use the
+      // 1024-byte narrow flat.
+      if (wide_vs2)
+        for (w = 0; w < 256; w++) poke64(T56_SRC2 + w * 8, src2_wide_flat[w*64 +: 64]);
+      else
+        for (w = 0; w < 128; w++) poke64(T56_SRC2 + w * 8, src2_nar_flat[w*64 +: 64]);
+      for (w = 0; w < 128; w++) poke64(T56_SRC1 + w * 8, src1_nar_flat[w*64 +: 64]);
+      for (w = 0; w < 256; w++) poke64(T56_OLD + w * 8, old_flat[w*64 +: 64]);
+      if (masked)
+        for (w = 0; w < 16; w++) poke64(T56_MASK + w * 8, mask_bits[w*64 +: 64]);
+
+      vxrm = 2'b00;
+      @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0;
+      @(negedge clk);
+      fc0 = fault_cnt;
+
+      // Initialise source and old-destination architectural registers.
+      if (!skip_old_init) begin
+        if (dpw == 64)
+          issue(enc_vld(vd_arg, 5'd0), 8'd20, 64'(T56_OLD), 64'(vlmax_dst), vt_dst);
+        else if (dpw == 32)
+          issue(enc_vld32(vd_arg, 5'd0), 8'd20, 64'(T56_OLD), 64'(vlmax_dst), vt_dst);
+        else
+          issue(enc_vld16(vd_arg, 5'd0), 8'd20, 64'(T56_OLD), 64'(vlmax_dst), vt_dst);
+        if (dpw == 64)
+          issue(enc_vld(5'(vd_arg + 5'd1), 5'd0), 8'd21, 64'(T56_OLD + 1024), 64'(vlmax_dst), vt_dst);
+        else if (dpw == 32)
+          issue(enc_vld32(5'(vd_arg + 5'd1), 5'd0), 8'd21, 64'(T56_OLD + 1024), 64'(vlmax_dst), vt_dst);
+        else
+          issue(enc_vld16(5'(vd_arg + 5'd1), 5'd0), 8'd21, 64'(T56_OLD + 1024), 64'(vlmax_dst), vt_dst);
+      end
+      if (wide_vs2) begin
+        if (dpw == 64) begin
+          issue(enc_vld(vs2_arg, 5'd0), 8'd22, 64'(T56_SRC2), 64'(vlmax_dst), vt_dst);
+          issue(enc_vld(5'(vs2_arg + 5'd1), 5'd0), 8'd23, 64'(T56_SRC2 + 1024), 64'(vlmax_dst), vt_dst);
+        end else if (dpw == 32) begin
+          issue(enc_vld32(vs2_arg, 5'd0), 8'd22, 64'(T56_SRC2), 64'(vlmax_dst), vt_dst);
+          issue(enc_vld32(5'(vs2_arg + 5'd1), 5'd0), 8'd23, 64'(T56_SRC2 + 1024), 64'(vlmax_dst), vt_dst);
+        end else begin
+          issue(enc_vld16(vs2_arg, 5'd0), 8'd22, 64'(T56_SRC2), 64'(vlmax_dst), vt_dst);
+          issue(enc_vld16(5'(vs2_arg + 5'd1), 5'd0), 8'd23, 64'(T56_SRC2 + 1024), 64'(vlmax_dst), vt_dst);
+        end
+      end else begin
+        if (sew == 32)
+          issue(enc_vld32(vs2_arg, 5'd0), 8'd22, 64'(T56_SRC2), 64'(vlmax_src), vt_src);
+        else if (sew == 16)
+          issue(enc_vld16(vs2_arg, 5'd0), 8'd22, 64'(T56_SRC2), 64'(vlmax_src), vt_src);
+        else
+          issue(enc_vld8(vs2_arg, 5'd0), 8'd22, 64'(T56_SRC2), 64'(vlmax_src), vt_src);
+      end
+      if (f3 == sxrv_pkg::F3_OPMVV) begin
+        if (sew == 32)
+          issue(enc_vld32(vs1_arg, 5'd0), 8'd24, 64'(T56_SRC1), 64'(vlmax_src), vt_src);
+        else if (sew == 16)
+          issue(enc_vld16(vs1_arg, 5'd0), 8'd24, 64'(T56_SRC1), 64'(vlmax_src), vt_src);
+        else
+          issue(enc_vld8(vs1_arg, 5'd0), 8'd24, 64'(T56_SRC1), 64'(vlmax_src), vt_src);
+      end
+      if (masked)
+        issue(enc_vld8(5'd0, 5'd0), 8'd25, 64'(T56_MASK), 64'd1024, 64'h0);
+
+      sof = (f3 == sxrv_pkg::F3_OPMVV) ? vs1_arg : 5'd10;
+      opword = {f6, ~masked, vs2_arg, sof, f3, vd_arg, sxrv_pkg::OPC_OP_V};
+      issue(opword, 8'd26, scalar1 ? scalar_arg : 64'd0, vl, vt_src, vstart);
+
+      // Store the two destination registers at the widened element width.
+      if (dpw == 64) begin
+        issue(enc_vst(vd_arg, 5'd0), 8'd27, 64'(T56_OUT), 64'(vlmax_dst), vt_dst);
+        issue(enc_vst(5'(vd_arg + 5'd1), 5'd0), 8'd28, 64'(T56_OUT + 1024), 64'(vlmax_dst), vt_dst);
+      end else if (dpw == 32) begin
+        issue(enc_vst32(vd_arg, 5'd0), 8'd27, 64'(T56_OUT), 64'(vlmax_dst), vt_dst);
+        issue(enc_vst32(5'(vd_arg + 5'd1), 5'd0), 8'd28, 64'(T56_OUT + 1024), 64'(vlmax_dst), vt_dst);
+      end else begin
+        issue(enc_vst16(vd_arg, 5'd0), 8'd27, 64'(T56_OUT), 64'(vlmax_dst), vt_dst);
+        issue(enc_vst16(5'(vd_arg + 5'd1), 5'd0), 8'd28, 64'(T56_OUT + 1024), 64'(vlmax_dst), vt_dst);
+      end
+      wait_idle(120000);
+      repeat (2) @(negedge clk);
+
+      for (w = 0; w < 256; w++) begin
+        peek64(T56_OUT + w * 8, gotw);
+        out_flat[w*64 +: 64] = gotw;
+      end
+
+      // Reference: element policy and widening arithmetic.
+      scalar_e = scalar_arg & ((64'd1 << sew) - 64'd1);
+      for (e = 0; e < vlmax_src; e++) begin
+        prestart = (e < int'(vstart));
+        active = (e >= int'(vstart)) && (e < int'(vl));
+        moff = active && masked && !mask_bits[e];
+        computed = active && !moff;
+        preserve = prestart || (moff && !vma) || ((e >= int'(vl)) && !vta);
+        agnostic = moff && vma;
+        write_e = computed || preserve || agnostic;
+        if (write_e) begin
+          src2n = 64'd0; src1n = 64'd0; widev = 64'd0; oldv = 64'd0;
+          for (b = 0; b < ew_bytes; b++) begin
+            src2n[b*8 +: 8] = src2_nar_flat[(e * ew_bytes + b) * 8 +: 8];
+            src1n[b*8 +: 8] = src1_nar_flat[(e * ew_bytes + b) * 8 +: 8];
+          end
+          for (b = 0; b < dpw_bytes; b++) begin
+            widev[b*8 +: 8] = src2_wide_flat[(e * dpw_bytes + b) * 8 +: 8];
+            oldv[b*8 +: 8] = old_flat[(e * dpw_bytes + b) * 8 +: 8];
+          end
+          elem_v = '0;
+          if (computed) begin
+            if (is_mul) begin
+              xv = t56_ext(src2n, sew, sign2);
+              yv = scalar1 ? t56_ext(scalar_e, sew, sign1) : t56_ext(src1n, sew, sign1);
+              pv = xv * yv;
+              if (is_macc) begin
+                accv = $signed({64'd0, oldv} & wmask);
+                elem_v = accv + pv;
+              end else begin
+                elem_v = pv;
+              end
+            end else begin
+              if (wide_vs2) xv = $signed({64'd0, widev} & wmask);
+              else          xv = t56_ext(src2n, sew, sign2);
+              yv = scalar1 ? t56_ext(scalar_e, sew, sign1) : t56_ext(src1n, sew, sign1);
+              elem_v = is_sub ? (xv - yv) : (xv + yv);
+            end
+          end else if (preserve) begin
+            elem_v = $signed({64'd0, oldv} & wmask);
+          end else begin
+            elem_v = $signed(wmask);
+          end
+          for (b = 0; b < dpw_bytes; b++) begin
+            exp_flat[(e * dpw_bytes + b) * 8 +: 8] = elem_v[b*8 +: 8];
+            exp_wr[e * dpw_bytes + b] = 1'b1;
+          end
+        end
+      end
+
+      bad = 0; shown = 0; checked = 0;
+      for (b = 0; b < 2048; b++) begin
+        if (exp_wr[b]) begin
+          checked++;
+          if (out_flat[b*8 +: 8] !== exp_flat[b*8 +: 8]) begin
+            bad++;
+            if (shown < 4) begin
+              $display("  T56 SEW%0d f6=%02h f3=%0d byte %0d got %02h want %02h",
+                       sew, f6, f3, b, out_flat[b*8 +: 8], exp_flat[b*8 +: 8]);
+              shown++;
+            end
+          end
+        end
+      end
+      if (fault_cnt != fc0) bad++;
+      check($sformatf("T56 SEW%0d f6=%02h f3=%0d vl%0d vs%0d vta%0d vma%0d m%0d",
+                      sew, f6, f3, vl, vstart, vta, vma, masked), bad == 0);
     end
   endtask
 
@@ -6674,7 +6942,7 @@ module tb_sxrv_core #(
     begin
       logic [31:0] nw;
       int unsigned fc0;
-      nw = 32'hbe12b157; // vnclip.wi v2, v1, 5
+      nw = 32'hbe22b257; // vnclip.wi v4, v2, 5 (aligned group, isolates ELEN check)
       fc0 = fault_cnt;
       issue(nw, 8'd290, 64'd0, 64'd4, 64'h18);
       wait_idle(4000);
@@ -6682,7 +6950,7 @@ module tb_sxrv_core #(
       check("T53 narrow vnclip.wi faults precisely as illegal instruction",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === nw) && (last_fault_id == 8'd290));
-      nw = 32'hb212b157; // vnsrl.wi v2, v1, 5
+      nw = 32'hb222b257; // vnsrl.wi v4, v2, 5
       fc0 = fault_cnt;
       issue(nw, 8'd291, 64'd0, 64'd4, 64'h18);
       wait_idle(4000);
@@ -6743,8 +7011,150 @@ module tb_sxrv_core #(
       case_no++;
       t54_run_case(16, 2'd0, 2'd0, 3'd0, 64'd0, 5'd4,
                    64'd512, 16'd512, 1'b1, 1'b1, 1'b0, case_no);
+      // Register-group alignment and destination overlap table at SEW32.
+      case_no++;
+      t54_run_case(32, 2'd2, 2'd1, 3'd0, 64'd0, 5'd1,
+                   64'd256, 16'd0, 1'b1, 1'b1, 1'b0, case_no, 5'd2, 5'd4);
+      case_no++;
+      t54_run_case(32, 2'd2, 2'd1, 3'd0, 64'd0, 5'd1,
+                   64'd256, 16'd0, 1'b1, 1'b1, 1'b0, case_no, 5'd2, 5'd2);
+      case_no++;
+      t54_run_case(32, 2'd2, 2'd1, 3'd0, 64'd0, 5'd1,
+                   64'd256, 16'd0, 1'b1, 1'b1, 1'b0, case_no, 5'd30, 5'd4);
+      // Reserved group cases must fault precisely with cause 2 and tval=instr.
+      begin
+        logic [31:0] bad_w;
+        int unsigned fc;
+        for (int unsigned bi = 0; bi < 3; bi++) begin
+          bad_w = (bi == 0) ? 32'hbe30b257 : ((bi == 1) ? 32'hbe20b1d7 : 32'hbff0b257);
+          fc = fault_cnt;
+          issue(bad_w, 8'(270 + bi), 64'd0, 64'd256,
+                64'h0000_0000_0000_00D0, 16'd0);
+          wait_idle(4000);
+          repeat (4) @(negedge clk);
+          check($sformatf("T55 reserved narrowing group encoding %0d faults cause 2", bi),
+                (fault_cnt == fc + 1) && (last_fault_cause == 4'd2) &&
+                (last_fault_tval[31:0] === bad_w));
+        end
+      end
       check("T54 narrowing tests exercised both saturating and non-saturating clips",
             (t54_sat_count > 0) && (t54_nosat_count > 0));
+    end
+
+    // ------------------- T56 widening integer group (EMUL=2 destination)
+    // Exercises the cross-lane widening engine at SEW 32/16/8: all widening add/sub and
+    // multiply/multiply-add encodings, all four formats (.vv/.vx/.wv/.wx where defined),
+    // mask/tail/prestart policy, and legal register-group overlap/alignment cases.  The
+    // reference computes each element from independent flat source arrays.
+    begin : t56_widen
+      int unsigned case_no;
+      int unsigned vlmax, epg_shift;
+      logic [63:0] scalar_v;
+      logic [5:0] mf6 [0:6];
+      case_no = 0;
+      scalar_v = 64'h0000_0000_0000_005A;
+      for (int unsigned wi = 0; wi < 3; wi++) begin
+        int unsigned sew;
+        sew = (wi == 0) ? 32 : ((wi == 1) ? 16 : 8);
+        epg_shift = (sew == 32) ? 1 : ((sew == 16) ? 2 : 3);
+        vlmax = L4 * ELEMS * (1 << epg_shift);
+        // Add/sub: eight funct6 values x both vector/scalar formats.
+        for (int unsigned fi = 0; fi < 8; fi++) begin
+          for (int unsigned sf = 0; sf < 2; sf++) begin
+            case_no++;
+            t56_run_case(sew, 6'h30 + 6'(fi), (sf == 0) ? sxrv_pkg::F3_OPMVV : sxrv_pkg::F3_OPMVX,
+                         scalar_v, 64'(vlmax), 16'd0, 1'b1, 1'b1, 1'b0, case_no);
+          end
+        end
+        // Multiply and multiply-add: vwmulu/vwmulsu/vwmul x .vv/.vx, and the four
+        // multiply-adds (vwmaccus has only the .vx encoding).
+        mf6[0] = 6'h38; mf6[1] = 6'h3A; mf6[2] = 6'h3B;
+        mf6[3] = 6'h3C; mf6[4] = 6'h3D; mf6[5] = 6'h3F; mf6[6] = 6'h3E;
+        for (int unsigned mi = 0; mi < 7; mi++) begin
+          int unsigned nf;
+          nf = (mf6[mi] == 6'h3E) ? 1 : 2;
+          for (int unsigned sf = 0; sf < nf; sf++) begin
+            logic [2:0] f3s;
+            f3s = (mf6[mi] == 6'h3E) ? sxrv_pkg::F3_OPMVX :
+                  ((sf == 0) ? sxrv_pkg::F3_OPMVV : sxrv_pkg::F3_OPMVX);
+            case_no++;
+            t56_run_case(sew, mf6[mi], f3s, scalar_v, 64'(vlmax), 16'd0,
+                         1'b1, 1'b1, 1'b0, case_no);
+          end
+        end
+        // Policy cases: masked, tail, prestart, and widening-MAC accumulation.
+        case_no++;
+        t56_run_case(sew, 6'h31, sxrv_pkg::F3_OPMVV, 64'd0,
+                     64'(vlmax), 16'd0, 1'b0, 1'b0, 1'b1, case_no);
+        case_no++;
+        t56_run_case(sew, 6'h35, sxrv_pkg::F3_OPMVV, 64'd0,
+                     64'(vlmax - 5), 16'd0, 1'b1, 1'b1, 1'b1, case_no);
+        case_no++;
+        t56_run_case(sew, 6'h31, sxrv_pkg::F3_OPMVX, scalar_v,
+                     64'(vlmax - 3), 16'd2, 1'b0, 1'b0, 1'b0, case_no);
+        case_no++;
+        t56_run_case(sew, 6'h3D, sxrv_pkg::F3_OPMVV, 64'd0,
+                     64'(vlmax - 7), 16'd3, 1'b0, 1'b1, 1'b1, case_no);
+        // Legal overlap/alignment boundaries (no old-destination merge needed).
+        case_no++;
+        t56_run_case(sew, 6'h31, sxrv_pkg::F3_OPMVV, 64'd0,
+                     64'(vlmax), 16'd0, 1'b1, 1'b1, 1'b0, case_no,
+                     5'd4, 5'd5, 5'd6, 1'b1);   // vs2=vd+1 high-half overlap legal
+        case_no++;
+        t56_run_case(sew, 6'h35, sxrv_pkg::F3_OPMVV, 64'd0,
+                     64'(vlmax), 16'd0, 1'b1, 1'b1, 1'b0, case_no,
+                     5'd2, 5'd2, 5'd6, 1'b1);   // .wv vs2 same wide group legal
+        case_no++;
+        t56_run_case(sew, 6'h31, sxrv_pkg::F3_OPMVV, 64'd0,
+                     64'(vlmax), 16'd0, 1'b1, 1'b1, 1'b0, case_no,
+                     5'd30, 5'd2, 5'd6, 1'b1);  // top destination group v30/v31 legal
+      end
+      check("T56 free list whole after widening cases", free_pr == 8'd32);
+    end
+
+    // ------------------- T57 widening register-group legality faults
+    begin : t57_widen_legal
+      int unsigned fc0;
+      logic [63:0] vt32;
+      logic [31:0] w;
+      vt32 = 64'h0000_0000_0000_00D0;   // SEW 32, m1, vta=1, vma=1
+      // Reserved encodings must fault precisely with cause 2 and tval=instr.
+      for (int unsigned bi = 0; bi < 9; bi++) begin
+        case (bi)
+          0: w = enc_widen(6'h31, sxrv_pkg::F3_OPMVV, 5'd5, 5'd2, 5'd6);  // odd vd
+          1: w = enc_widen(6'h31, sxrv_pkg::F3_OPMVV, 5'd31, 5'd2, 5'd6); // vd out of range
+          2: w = enc_widen(6'h35, sxrv_pkg::F3_OPMVV, 5'd4, 5'd3, 5'd6);  // .wv odd vs2 group
+          3: w = enc_widen(6'h35, sxrv_pkg::F3_OPMVV, 5'd4, 5'd31, 5'd6); // .wv vs2 out of range
+          4: w = enc_widen(6'h31, sxrv_pkg::F3_OPMVV, 5'd4, 5'd4, 5'd6);  // narrow vs2 low overlap
+          5: w = enc_widen(6'h31, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd4);  // narrow vs1 low overlap
+          6: w = enc_widen(6'h35, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd4);  // .wv narrow vs1 low overlap
+          7: w = enc_widen(6'h3E, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd6);  // reserved vwmaccus.vv
+          default: w = enc_widen(6'h31, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd6); // SEW64 below
+        endcase
+        fc0 = fault_cnt;
+        issue(w, 8'(300 + bi), 64'd0, 64'd4, (bi == 8) ? 64'h00D8 : vt32, 16'd0);
+        wait_idle(60000);
+        repeat (4) @(negedge clk);
+        check($sformatf("T57 widening reserved group %0d faults cause 2 tval", bi),
+              (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+              (last_fault_tval[31:0] === w));
+      end
+      // Legal boundary encodings must not fault.
+      begin
+        logic [31:0] okw [0:2];
+        okw[0] = enc_widen(6'h31, sxrv_pkg::F3_OPMVV, 5'd4, 5'd5, 5'd6);   // vs2=vd+1
+        okw[1] = enc_widen(6'h35, sxrv_pkg::F3_OPMVV, 5'd4, 5'd4, 5'd6);   // .wv vs2==vd
+        okw[2] = enc_widen(6'h31, sxrv_pkg::F3_OPMVV, 5'd30, 5'd2, 5'd6);  // vd=30
+        for (int unsigned oi = 0; oi < 3; oi++) begin
+          fc0 = fault_cnt;
+          issue(okw[oi], 8'(310 + oi), 64'd0, 64'd4, vt32, 16'd0);
+          wait_idle(60000);
+          repeat (4) @(negedge clk);
+          check($sformatf("T57 widening legal group %0d does not fault", oi),
+                fault_cnt == fc0);
+        end
+      end
+      check("T57 free list whole after widening legality checks", free_pr == 8'd32);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

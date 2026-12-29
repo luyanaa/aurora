@@ -1026,14 +1026,14 @@ module tb_hblsu_env #(
       // `vse64.v vs3,(rs1)` encodes vs3 in bits [11:7], the word's *destination* field, and
       // bits [24:20] carry the store sub-opcode (sumop) rather than a register. The renamed
       // mapping of vs3 therefore arrives on pr_acc, which is what the unit reads.
-      req.pr_acc  = 8'(vreg);
+      req.pr_old_g.lo  = 8'(vreg);
       req.pr_src1 = 8'(VREG_DECOY);
-      req.pr_src2 = 8'(VREG_DECOY);
+      req.pr_src2_g.lo = 8'(VREG_DECOY);
     end else begin
-      req.pr_dst  = 8'(vreg);             // vld writes vd
+      req.pr_dst_g.lo  = 8'(vreg);             // vld writes vd
       // The old mapping of vd: what a tail-undisturbed load copies its tail from. The sequencer
       // only keeps it alive when vta = 0, which is why the unit reads it only then.
-      req.pr_acc  = 8'(acc_reg);
+      req.pr_old_g.lo  = 8'(acc_reg);
     end
     req_is_store = is_store;
     req_valid    = 1'b1;

@@ -174,13 +174,19 @@ recovery, with five mask performance counters; T52 verifies cache reuse, zero ex
 windows on a hit, invalidation on v0 replacement and after a redirect or fault recovery.
 The physical-register lifecycle, sequencer kill and committed-map image also cross the
 CV-X-IF/SoC boundary so the integrated backend uses the same invalidation and recovery path.
-The follow-up in report 21 §21.16 adds the EMUL=2 source register group (`pr_src2_hi` in
-the RAT, VIQ/dispatch and RAW dependency) and the narrowing group `vnsrl/vnsra/vnclipu/vnclip`
-at SEW 32/16/8 through `sxrv_int_narrow.sv` and the cross-lane `sxrv_narrow.sv` engine
-(shared SFU read port + wr2, element policy for mask/prestart/tail/vma/vta, vxrm rounding,
-vxsat and chaining). T54 covers 82 end-to-end cases and `tb_sxrv_int_narrow` 7 936 vectors;
-SEW 64 remains an ELEN violation (T53); widening multiply and divide remain I5. Only LMUL=1
-is implemented. Final counts after §21.16: lane 166 / core 786 / differential 17;
+The follow-up in report 21 §21.16 adds the EMUL=2 source register group (a low/high
+`pr_group_t` descriptor in the RAT, VIQ/dispatch and RAW dependency) and the narrowing
+group `vnsrl/vnsra/vnclipu/vnclip` at SEW 32/16/8 through `sxrv_int_narrow.sv` and the
+cross-lane `sxrv_narrow.sv` engine (shared SFU read port + wr2, element policy for
+mask/prestart/tail/vma/vta, vxrm rounding, vxsat and chaining). §21.17 adds the full
+register-group legality table (alignment, range and low/high-half overlap) and the CVA6
+vector CSR path (`vstart/vxrm/vxsat/vcsr` access via SYSTEM CSR instructions, ordered
+against the vector queue, overlay patch 0006). §21.18 lands the widening integer group
+(`vwaddu/vwadd/vwsubu/vwsub`, `vwmulu/vwmulsu/vwmul`, `vwmaccu/vwmacc/vwmaccsu/vwmaccus`)
+with an EMUL=2 destination group, atomic two-register rename/commit/rollback, and SEW64
+still refused as an ELEN violation; it also adds the integer-datapath split measurements
+(ALU outside MUL, MUL, fixed, narrow, widen and MUL+MAC) to the PPA flow. Widen multiply/divide beyond this group and LMUL>1
+remain I5. Only LMUL=1 is implemented. Final counts after §21.16: lane 166 / core 786 / differential 17;
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0;
 sequencer 309/0; `tc-encodings` 78/78; `drivers` 58 modules; `sim-fp8cvt` 103/0;
 `sim-core32` 152/0; `sim-shim` 64/0; formal ALU 41/41; `soc-elab` clean.

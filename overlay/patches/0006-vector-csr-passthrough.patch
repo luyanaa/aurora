@@ -1,0 +1,67 @@
+# 0006 -- core/id_stage.sv + core/cva6.sv: vector CSR instructions and CSR state ports
+#
+# Routes scalar CSR instructions whose 12-bit address names the RVV vector CSR group
+# (vstart 0x008, vxsat 0x009, vxrm 0x00A, vcsr 0x00F, vl 0xC20, vtype 0xC21, vlenb 0xC22)
+# to the CV-X-IF sequencer, which owns the vector CSR file in CSR_INTERNAL mode and orders
+# the access with the vector queue.  CVA6's own CSR file still handles every other CSR
+# unchanged and the added lines sit inside `ifdef SXRV_CVXIF.
+#
+# Also exports the sequencer's vxrm and sticky vxsat outputs from cva6 so the SoC can
+# drive the backend's fixed-point rounding mode and observe the saturation flag.
+#
+# Apply with `git apply -p1` after 0001-0005.
+--- a/core/id_stage.sv
++++ b/core/id_stage.sv
+@@ -143,9 +143,23 @@
+   //
+   // Everything in the SXRV_CVXIF blocks is compiled out when the overlay is off,
+   // so an unpatched build is unchanged.
++  // Vector CSR instructions (SYSTEM opcode, CSR address in the RVV group) are
++  // claimed by the sequencer too: a CSR read/write must be ordered against the
++  // vector queue, so it cannot go through CVA6's scalar CSR file while older
++  // vector instructions are still in flight.  The six CSR funct3 values are
++  // accepted; 000 (ECALL/EBREAK) is left to the core.
++  function automatic logic sxrv_seq_csr(input logic [31:0] instr);
++    if (instr[6:0] != riscv::OpcodeSystem) return 1'b0;
++    if (!(instr[14:12] inside {3'b001, 3'b010, 3'b011, 3'b101, 3'b110, 3'b111}))
++      return 1'b0;
++    return (instr[31:20] inside {12'h008, 12'h009, 12'h00A, 12'h00F,
++                                 12'hC20, 12'hC21, 12'hC22});
++  endfunction
++
+   function automatic logic sxrv_seq_opcode(input logic [31:0] instr);
+     unique case (instr[6:0])
+       riscv::OpcodeVec: return 1'b1;  // 0x57 OP-V, the whole opcode
++      riscv::OpcodeSystem: return sxrv_seq_csr(instr);
+       // 0x07 / 0x27: only the widths that are not a scalar FP access in any
+       // configuration. 110/111/101 are the 32/64/16-bit vector widths; 001/010/
+       // 011 are flh/flw/fld and 000 is flb whenever XF8 is enabled, so those
+@@ -163,6 +177,7 @@
+   function automatic logic sxrv_scalar_dest(input logic [31:0] instr);
+     unique case (instr[6:0])
+       riscv::OpcodeVec: return !instr[31] || (instr[31:26] == 6'h3F);
++      riscv::OpcodeSystem: return sxrv_seq_csr(instr);
+       default: return 1'b0;
+     endcase
+   endfunction
+--- a/core/cva6.sv
++++ b/core/cva6.sv
+@@ -147,6 +147,9 @@
+     output logic [31:0]                             sxrv_perf_accept_o,
+     output logic [31:0]                             sxrv_perf_dispatch_o,
+     output logic [31:0]                             sxrv_perf_dual_o,
++    // software-programmable vector CSR values exported from the shim's sequencer
++    output logic [1:0]                              sxrv_vxrm_o,
++    output logic                                    sxrv_vxsat_o,
+     // physical-register lifecycle for the mask cache, and the sequencer kill for units
+     output logic                                    sxrv_pr_free_valid_o,
+     output logic [sxrv_pkg::PR_BITS-1:0]            sxrv_pr_free_id_o,
+@@ -454,6 +457,8 @@
+       .perf_accept_o  (sxrv_perf_accept_o),
+       .perf_dispatch_o(sxrv_perf_dispatch_o),
+       .perf_dual_o    (sxrv_perf_dual_o),
++      .vxrm_o         (sxrv_vxrm_o),
++      .vxsat_o        (sxrv_vxsat_o),
+       // physical-register lifecycle for the mask cache and the sequencer kill
+       .pr_free_valid_o(sxrv_pr_free_valid_o),
+       .pr_free_id_o   (sxrv_pr_free_id_o),

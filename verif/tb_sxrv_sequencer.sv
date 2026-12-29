@@ -41,6 +41,7 @@ module tb_sxrv_sequencer;
   logic [63:0]      issue_rs1, issue_rs2;
   logic             issue_rs_valid;
   logic [63:0]      vl, vtype;
+  logic [1:0]       seq_vxrm;
   logic             vl_valid;
   logic             kill_valid;
   logic [ID_W-1:0]  kill_id;
@@ -121,6 +122,7 @@ module tb_sxrv_sequencer;
       .fflags_clear_i    (fflags_clear),
       .vxsat_o           (),
       .vxsat_clear_i     (1'b0),
+      .vxrm_o            (seq_vxrm),
       .disp_valid_o      (disp_valid),
       .disp_ready_i      (disp_ready),
       .disp_req_o        (disp_req),
@@ -290,9 +292,9 @@ module tb_sxrv_sequencer;
       for (int unsigned p = 0; p < DISP_PORTS; p++) begin
         if (disp_fire[p]) begin
           dispatch_time[disp_req[p].id] <= cycle;
-          disp_dst[disp_req[p].id]      <= disp_req[p].pr_dst;
+          disp_dst[disp_req[p].id]      <= disp_req[p].pr_dst_g.lo;
           disp_src1[disp_req[p].id]     <= disp_req[p].pr_src1;
-          disp_src2[disp_req[p].id]     <= disp_req[p].pr_src2;
+          disp_src2[disp_req[p].id]     <= disp_req[p].pr_src2_g.lo;
         end
       end
       if (perf_dual != 0) saw_dual <= 1'b1;
@@ -1084,31 +1086,67 @@ module tb_sxrv_sequencer;
       // and execute through the cross-lane engine.  The source group has two registers;
       // vs2=31 would wrap past v31 and is refused.
       check("TC vnclip.wi doubles as legal OP_VALU with narrowing/signed/round/sat flags",
-            sxrv_decode(32'hbe12b157).valid && sxrv_decode(32'hbe12b157).op == OP_VALU &&
-            sxrv_is_narrowing(32'hbe12b157) && sxrv_lane_supported(32'hbe12b157) &&
-            (sxrv_lane_ctrl(32'hbe12b157).func == AF_NCLIP) &&
-            sxrv_lane_ctrl(32'hbe12b157).narrowing &&
-            sxrv_lane_ctrl(32'hbe12b157).signed_op &&
-            sxrv_lane_ctrl(32'hbe12b157).rounding &&
-            sxrv_lane_ctrl(32'hbe12b157).saturating &&
-            (sxrv_lane_ctrl(32'hbe12b157).src_mode == SM_VI));
+            sxrv_decode(32'hbe22b257).valid && sxrv_decode(32'hbe22b257).op == OP_VALU &&
+            sxrv_is_narrowing(32'hbe22b257) && sxrv_lane_supported(32'hbe22b257) &&
+            (sxrv_lane_ctrl(32'hbe22b257).func == AF_NCLIP) &&
+            sxrv_lane_ctrl(32'hbe22b257).narrowing &&
+            sxrv_lane_ctrl(32'hbe22b257).signed_op &&
+            sxrv_lane_ctrl(32'hbe22b257).rounding &&
+            sxrv_lane_ctrl(32'hbe22b257).saturating &&
+            (sxrv_lane_ctrl(32'hbe22b257).src_mode == SM_VI));
       check("TC vnclipu/vnsrl/vnsra decode to their narrowing functions",
-            (sxrv_lane_ctrl(32'hba12b157).func == AF_NCLIPU) &&
-            (sxrv_lane_ctrl(32'hb212b157).func == AF_NSRL) &&
-            (sxrv_lane_ctrl(32'hb612b157).func == AF_NSRA) &&
-            (!sxrv_lane_ctrl(32'hb212b157).signed_op) &&
-            sxrv_lane_ctrl(32'hb612b157).signed_op);
+            (sxrv_lane_ctrl(32'hba22b257).func == AF_NCLIPU) &&
+            (sxrv_lane_ctrl(32'hb222b257).func == AF_NSRL) &&
+            (sxrv_lane_ctrl(32'hb622b257).func == AF_NSRA) &&
+            (!sxrv_lane_ctrl(32'hb222b257).signed_op) &&
+            sxrv_lane_ctrl(32'hb622b257).signed_op);
       check("TC narrowing .wv/.wx forms decode with the right source mode",
-            (sxrv_lane_ctrl(32'hbe118157).src_mode == SM_VV) &&
-            (sxrv_lane_ctrl(32'hbe154157).src_mode == SM_VX) &&
-            (sxrv_lane_ctrl(32'hb2118157).func == AF_NSRL) &&
-            (sxrv_lane_ctrl(32'hba118157).func == AF_NCLIPU) &&
-            (sxrv_lane_ctrl(32'hb2154157).func == AF_NSRL) &&
-            (sxrv_lane_ctrl(32'hb6118157).func == AF_NSRA) &&
-            (sxrv_lane_ctrl(32'hb6154157).func == AF_NSRA) &&
-            sxrv_src1_is_vreg(32'hbe118157) && !sxrv_src1_is_vreg(32'hbe154157));
-      check("TC a narrowing group starting at v31 is refused",
-            !sxrv_lane_supported(32'hbff2b257));
+            (sxrv_lane_ctrl(32'hbe228257).src_mode == SM_VV) &&
+            (sxrv_lane_ctrl(32'hbe254257).src_mode == SM_VX) &&
+            (sxrv_lane_ctrl(32'hb2228257).func == AF_NSRL) &&
+            (sxrv_lane_ctrl(32'hba228257).func == AF_NCLIPU) &&
+            (sxrv_lane_ctrl(32'hb2254257).func == AF_NSRL) &&
+            (sxrv_lane_ctrl(32'hb6228257).func == AF_NSRA) &&
+            (sxrv_lane_ctrl(32'hb6254257).func == AF_NSRA) &&
+            sxrv_src1_is_vreg(32'hbe228257) && !sxrv_src1_is_vreg(32'hbe254257));
+      check("TC narrowing EMUL=2 alignment and overlap legality table",
+            sxrv_lane_supported(32'hbe20b257) &&   // v4,v2 legal
+            !sxrv_lane_supported(32'hbe30b257) &&  // v4,v3 odd source
+            sxrv_lane_supported(32'hbe20b157) &&   // v2,v2 low-half overlap legal
+            !sxrv_lane_supported(32'hbe20b1d7) &&  // v3,v2 high-half overlap
+            sxrv_lane_supported(32'hbfe0b257) &&   // v4,v30 top aligned group legal
+            !sxrv_lane_supported(32'hbff0b257));   // v4,v31 out of range
+      check("TC narrowing group helper accepts aligned legal groups and rejects wrap",
+            sxrv_reg_group_ok(5'd0, 2) && sxrv_reg_group_ok(5'd30, 2) &&
+            !sxrv_reg_group_ok(5'd31, 2) && !sxrv_reg_group_ok(5'd3, 2));
+
+      // ------------------------------------------------ I5a widening integer group
+      check("TC widening add/mul/macc decode as legal OP_VALU with widening flag",
+            sxrv_is_widening(32'hc621a257) && sxrv_is_widening(32'hd621a257) &&
+            sxrv_is_widening(32'he221a257) && sxrv_is_widening(32'hf6312257) &&
+            sxrv_lane_supported(32'hc621a257) &&
+            sxrv_lane_ctrl(32'hc621a257).widening &&
+            sxrv_lane_ctrl(32'hc6256257).src_mode == SM_VX &&
+            !sxrv_lane_ctrl(32'hc621a257).narrowing);
+      check("TC widening group legality: alignment, range and overlap",
+            sxrv_widening_group_ok(32'hc621a257) &&   // vwadd.vv v4,v2,v3
+            sxrv_widening_group_ok(32'hc6256257) &&   // vwadd.vx v4,v2,a0
+            sxrv_widening_group_ok(32'hd621a257) &&   // vwadd.wv v4,v2,v3
+            sxrv_widening_group_ok(32'hd6256257) &&   // vwadd.wx v4,v2,a0
+            !sxrv_widening_group_ok(32'hc621a2d7) &&  // odd vd
+            !sxrv_widening_group_ok(32'hc621afd7) &&  // vd=31 out of range
+            !sxrv_widening_group_ok(32'hd631a257) &&  // .wv odd vs2 group
+            !sxrv_widening_group_ok(32'hd7f1a257) &&  // .wv vs2=31 out of range
+            !sxrv_widening_group_ok(32'hc641a257) &&  // narrow vs2 == vd (low overlap)
+            !sxrv_widening_group_ok(32'hc6222257) &&  // narrow vs1 == vd
+            !sxrv_widening_group_ok(32'hd6222257) &&  // .wv narrow vs1 == vd
+            sxrv_widening_group_ok(32'hc651a257) &&   // narrow vs2 == vd+1 legal
+            sxrv_widening_group_ok(32'hd641a257) &&   // .wv vs2 == vd group legal
+            sxrv_widening_group_ok(32'hc621af57));    // vd=30 top pair legal
+      check("TC sxrv_reads_vd is set for widening multiply-add",
+            sxrv_reads_vd(32'hf6312257, 1'b1, '0, 1'b1, 1'b0) &&
+            sxrv_reads_vd(32'hfa256257, 1'b1, '0, 1'b1, 1'b0) &&
+            !sxrv_reads_vd(32'hc621a257, 1'b1, '0, 1'b1, 1'b0));
 
       // vstart nonzero makes the old destination a merge source (prestart preservation),
       // including for a mask destination and for unmasked operations under vta=1/vma=1.

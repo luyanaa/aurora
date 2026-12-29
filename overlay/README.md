@@ -40,6 +40,7 @@ four sits inside `` `ifdef SXRV_CVXIF ``, which is off by default.
 | `0003-commit-stage-issue-as-commit.patch` | `core/commit_stage.sv` | +61 | Issue-as-commit: a non-writing coprocessor operation at the head of the ROB is acknowledged without waiting for a result. And `rtl/sxrv/sxrv_store_gate.sv` in front of the admission of a vector memory operation. |
 | `0004-cva6-shim-instantiation.patch` | `core/cva6.sv` | +199 | Instantiates `sxrv_cvxif_shim.sv` with the core's own CV-X-IF typedefs, answers the pipeline from the shim's response net instead of the `cvxif_resp_i` port (B1), and exposes the shim's sequencer-facing ports as `sxrv_*` ports of `cva6`: the `(vl, vtype, vl_valid)` sideband, `flush`, two dispatch ports, eight completion channels, the DMA tag bitmap, the precise-fault channel, `empty`/`count`/`free_pr`, the physical-register free/alloc lifecycle, sequencer kill and committed-map image, and three performance counters. The sequencer is *not* instantiated; that is what makes `verif/tb_sxrv_shim.sv` the first compile the shim ever appears in. |
 | `0005-sxrv-translation-authority.patch` | `core/csr_regfile.sv`, `core/cva6_pipeline.sv`, `core/cva6.sv` | +56 | Carries the scalar core's privilege state out to the vector memory path: `priv`, the *effective* data privilege after `MPRV`/`MPP`, the already-M-mode-aware `en_ld_st_translation`, `satp.PPN`, `ASID`, `SUM`, `MXR`, the raw `MPRV`/`MPP` bits and the `sfence.vma` pulse, as ten `sxrv_*` ports of `cva6`. No state and no logic: each line is an assign from a net that already existed, which is the point - `satp`, `MPRV`, `ASID` and `sfence.vma` stay implemented once, in the scalar core, and the vector side reads them instead of deriving a second copy that would have to agree forever. The `sfence` pulse is a whole-cache flush because `commit_stage` does not retain the fence's rs1/rs2. |
+| `0006-vector-csr-passthrough.patch` | `core/id_stage.sv`, `core/cva6.sv` | +20 | Claims SYSTEM CSR instructions naming the RVV vector CSR group (`vstart/vxsat/vxrm/vcsr/vl/vtype/vlenb`) in the ID stage and forwards them through CV-X-IF to the sequencer, which owns the vector CSR file in `CSR_INTERNAL` mode and serialises each access with the vector queue. Also exports `sxrv_vxrm_o`/`sxrv_vxsat_o` so the backend's fixed-point rounding mode and sticky saturation flag are software-visible. |
 
 Why each hunk is this small:
 
@@ -140,10 +141,8 @@ copy needs them copied in, plus `rtl/sxrv/*.sv` on the file list for the two ins
 
 ## Status
 
-The three patches apply and elaborate, nothing more. Checked: `slang 12.1`, target
-`cv32a60x` (which sets `CvxifEn`), top `cva6_example_obi`, 0 errors and the same 12
-warnings with `SXRV_CVXIF` defined and undefined. Not checked: any simulation, the
-resulting netlist, and the shim itself, which is still not part of any compile — a full
-`cva6_top` plus shim build remains a P1 exit criterion (see
-`reports/09-cva6-1i2p-integration.md`). The area figures for these boundaries are pre-layout
-estimates recorded in `rtl/area/area_budget.csv`.
+All six patches apply and elaborate; the CVA6 + shim + backend SoC image builds and
+runs end to end (`make soc-sim`, including the vector CSR smoke program), and the shim
+is compiled against CVA6's own packed CV-X-IF typedefs by `make sim-shim`. The
+area figures for these boundaries are pre-layout estimates recorded in
+`rtl/area/area_budget.csv`.

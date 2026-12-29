@@ -284,8 +284,10 @@ module sxrv_backend #(
   logic                              vfu_mk_drain_gnt;
   logic                              vfu_narrow_busy;
   logic                              vfu_narrow_offer;
-  logic                              sfu_blocks_narrow, narrow_blocks_sfu;
-  logic                              p0_sfu_offer, p0_vfu_narrow_offer;
+  logic                              vfu_widen_busy;
+  logic                              vfu_widen_offer;
+  logic                              sfu_blocks_engine, engine_blocks_sfu;
+  logic                              p0_sfu_offer, p0_vfu_engine_offer;
 
   // ---------------------------------------------------------------------------
   // Port router: the two dispatch ports are not bound to units
@@ -323,6 +325,7 @@ module sxrv_backend #(
     // memory unit is busy).
     vfu_mask_offer = 1'b0;
     vfu_narrow_offer = 1'b0;
+    vfu_widen_offer = 1'b0;
     for (int unsigned p = 0; p < DISP_PORTS; p++) begin
       if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
           disp_req_i[p].uses_mask)
@@ -331,6 +334,10 @@ module sxrv_backend #(
           (disp_req_i[p].op == sxrv_pkg::OP_VALU) &&
           sxrv_pkg::sxrv_is_narrowing(disp_req_i[p].instr))
         vfu_narrow_offer = 1'b1;
+      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
+          (disp_req_i[p].op == sxrv_pkg::OP_VALU) &&
+          sxrv_pkg::sxrv_is_widening(disp_req_i[p].instr))
+        vfu_widen_offer = 1'b1;
     end
     sfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU)) ||
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_SFU)));
@@ -343,11 +350,12 @@ module sxrv_backend #(
   end
 
   assign p0_sfu_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU);
-  assign p0_vfu_narrow_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU) &&
+  assign p0_vfu_engine_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU) &&
                                (disp_req_i[0].op == sxrv_pkg::OP_VALU) &&
-                               sxrv_pkg::sxrv_is_narrowing(disp_req_i[0].instr);
-  assign sfu_blocks_narrow = sfu_offer && !p0_vfu_narrow_offer;
-  assign narrow_blocks_sfu = vfu_narrow_offer && !p0_sfu_offer;
+                               (sxrv_pkg::sxrv_is_narrowing(disp_req_i[0].instr) ||
+                                sxrv_pkg::sxrv_is_widening(disp_req_i[0].instr));
+  assign sfu_blocks_engine = sfu_offer && !p0_vfu_engine_offer;
+  assign engine_blocks_sfu = (vfu_narrow_offer || vfu_widen_offer) && !p0_sfu_offer;
 
   always_comb begin
     for (int unsigned f = 0; f < NUM_FU; f++) begin
@@ -378,7 +386,7 @@ module sxrv_backend #(
         // it is in flight and must not overlap a memory-unit transfer.  It also
         // uses the SFU lane port, so a narrowing VFU engine excludes it.
         unit_gate[f] = !hblsu_busy && !holsu_busy && !mxu_bridge_busy &&
-                       !vfu_narrow_busy && !narrow_blocks_sfu;
+                       !vfu_narrow_busy && !vfu_widen_busy && !engine_blocks_sfu;
       else if (f == int'(sxrv_pkg::FU_VFU)) begin
         // Path A shares the lane FP macro: one of VFU/SFU at a time.  If
         // both are offered while idle, the older port-0 entry wins.  A
@@ -392,11 +400,12 @@ module sxrv_backend #(
           unit_gate[f] = unit_gate[f] && !hblsu_busy && !holsu_busy &&
                          !mxu_bridge_busy && !vfu_mk_busy;
         if ((unit_req[f].op == sxrv_pkg::OP_VALU) &&
-            sxrv_pkg::sxrv_is_narrowing(unit_req[f].instr))
-          unit_gate[f] = unit_gate[f] && !sfu_busy && !sfu_blocks_narrow;
+            (sxrv_pkg::sxrv_is_narrowing(unit_req[f].instr) ||
+             sxrv_pkg::sxrv_is_widening(unit_req[f].instr)))
+          unit_gate[f] = unit_gate[f] && !sfu_busy && !sfu_blocks_engine;
       end
       else if (f == int'(sxrv_pkg::FU_SFU)) begin
-        unit_gate[f] = !vfu_narrow_busy && !narrow_blocks_sfu;
+        unit_gate[f] = !vfu_narrow_busy && !vfu_widen_busy && !engine_blocks_sfu;
         if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
           unit_gate[f] = unit_gate[f] && !vfu_busy &&
                          !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
@@ -440,7 +449,7 @@ module sxrv_backend #(
             (unit_req[f].op == sxrv_pkg::OP_VMREAD))) &&
           unit_valid[f] && unit_ready[f] && unit_req[f].writes_vreg) begin
         mem_start    = 1'b1;
-        mem_start_pr = unit_req[f].pr_dst;
+        mem_start_pr = unit_req[f].pr_dst_g.lo;
         mem_start_fu = $clog2(NUM_FU)'(f);
       end
     end
@@ -536,6 +545,7 @@ module sxrv_backend #(
       .mk_busy_o     (vfu_mk_busy),
       .busy_o       (vfu_busy),
       .narrow_busy_o(vfu_narrow_busy),
+      .widen_busy_o (vfu_widen_busy),
       .perf_done_o  (vfu_done),
       .perf_elems_o (vfu_elems),
       .perf_compute_o(vfu_compute),

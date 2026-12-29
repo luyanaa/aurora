@@ -78,7 +78,10 @@ module sxrv_int_alu #(
     // 80-bit adder per element. The choice is a parameter rather than a decision in the
     // code because it is an area decision, and ppa/flows/int_alu_area.py measures all
     // three through this leaf.
-    parameter int unsigned ADDER_MODE = 1
+    parameter int unsigned ADDER_MODE = 1,
+    // Measurement option: when 0 the multiplier leaf is omitted so the rest of the ALU can
+    // be weighed without it.  The functional lane always keeps the default 1.
+    parameter bit INCLUDE_MUL = 1'b1
 ) (
     // The first source operand: vs2, one 64-bit storage granule.
     input  logic [63:0]           a_i,
@@ -161,17 +164,24 @@ module sxrv_int_alu #(
     endcase
   end
 
-  sxrv_int_mul #(
-      .MAX_EPG (MAX_EPG)
-  ) u_mul (
-      .a_i        (mul_a),
-      .b_i        (mul_b),
-      .elem_bits_i(elem_bits_i),
-      .signed_a_i (mul_signed_a),
-      .signed_b_i (mul_signed_b),
-      .low_o      (mul_low_r),
-      .high_o     (mul_high_r)
-  );
+  generate
+    if (INCLUDE_MUL) begin : gen_mul
+      sxrv_int_mul #(
+          .MAX_EPG (MAX_EPG)
+      ) u_mul (
+          .a_i        (mul_a),
+          .b_i        (mul_b),
+          .elem_bits_i(elem_bits_i),
+          .signed_a_i (mul_signed_a),
+          .signed_b_i (mul_signed_b),
+          .low_o      (mul_low_r),
+          .high_o     (mul_high_r)
+      );
+    end else begin : gen_nomul
+      assign mul_low_r  = 64'd0;
+      assign mul_high_r = 64'd0;
+    end
+  endgenerate
 
   // vrsub is vs1 - vs2, so the operands enter the adder the other way round. Everything
   // else keeps RVV's order: vs2 op vs1.  The multiply-add group reuses the same adder:

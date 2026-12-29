@@ -105,6 +105,20 @@ BLOCKS = {
     "sxrv_hblsu": (["rtl/sxrv/sxrv_mask_unit.sv", "rtl/sxrv/sxrv_hblsu.sv"], ["sxrv/hblsu"],
                    "exact scope: one unit-stride memory unit, without the AXI interconnect it is "
                    "behind or the second master the machine plans"),
+    # Integer-datapath split measurements: ALU with/without the multiplier, multiplier only,
+    # fixed-point only, narrowing/widening leaves and the MUL+MAC path.  These are experiment
+    # tops; keep the default ADDER_MODE=1 unless --param overrides it.
+    "sxrv_int_alu": (["rtl/sxrv/sxrv_int_adder.sv", "rtl/sxrv/sxrv_int_shift.sv",
+                      "rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_fixed.sv",
+                      "rtl/sxrv/sxrv_int_alu.sv"], [],
+                     "composed integer ALU leaf; use --param ADDER_MODE=0/1/2 and INCLUDE_MUL=0/1"),
+    "sxrv_int_mul": (["rtl/sxrv/sxrv_int_mul.sv"], [], "multiplier leaf only"),
+    "sxrv_int_fixed": (["rtl/sxrv/sxrv_int_fixed.sv"], [], "fixed-point leaf only"),
+    "sxrv_int_narrow": (["rtl/sxrv/sxrv_int_narrow.sv"], [], "narrowing arithmetic leaf only"),
+    "sxrv_int_widen": (["rtl/sxrv/sxrv_int_widen.sv"], [], "widening arithmetic leaf only"),
+    "int_mul_mac_wrap": (["rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_adder.sv",
+                          "verif/formal/int_mul_mac_wrap.sv"], [],
+                         "MUL + MAC composition: multiplier, adder and 2-way select"),
 }
 
 STAT_AREA = re.compile(r"Chip area for module '\\?(\w+)':\s+([0-9.]+)")

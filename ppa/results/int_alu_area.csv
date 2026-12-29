@@ -11,13 +11,21 @@ sxrv_int_adder,A2 wide80,2,8,1163,18,1163,9304
 sxrv_int_adder,A2 wide80,2,16,1203,23,1203,9624
 sxrv_int_adder,A2 wide80,2,32,1233,28,1233,9864
 sxrv_int_adder,A2 wide80,2,64,1253,34,1253,10024
-sxrv_int_alu,the ALU leaf,,8,10966,57,10966,87728
-sxrv_int_alu,the ALU leaf,,16,15574,67,15574,124592
-sxrv_int_alu,the ALU leaf,,32,22699,79,22699,181592
-sxrv_int_alu,the ALU leaf,,64,37783,91,37783,302264
-sxrv_int_alu,"the generic leaf, A0 per-element",0,all,81099,140,81099,648792
-sxrv_int_alu,"the generic leaf, A1 guard72",1,all,83900,166,83900,671200
+sxrv_int_alu,the ALU leaf,,8,10973,57,10973,87784
+sxrv_int_alu,the ALU leaf,,16,15268,68,15268,122144
+sxrv_int_alu,the ALU leaf,,32,22485,79,22485,179880
+sxrv_int_alu,the ALU leaf,,64,39908,90,39908,319264
+sxrv_int_alu,"the generic leaf, A0 per-element",0,all,78835,140,78835,630680
+sxrv_int_alu,"the generic leaf, A1 guard72",1,all,85402,166,85402,683216
 sxrv_int_alu,"the generic leaf, A2 wide80",2,all,78835,140,78835,630680
+sxrv_int_alu,"ALU excluding MUL, A0 per-element",0,all,31631,100,31631,253048
+sxrv_int_alu,"ALU excluding MUL, A1 guard72",1,all,36666,125,36666,293328
+sxrv_int_alu,"ALU excluding MUL, A2 wide80",2,all,31598,100,31598,252784
+sxrv_int_mul,the multiplier leaf,,all,43769,55,43769,350152
+sxrv_int_fixed,the fixed-point leaf,,all,6465,38,6465,51720
+sxrv_int_narrow,the narrowing leaf,,all,12133,64,12133,97064
+sxrv_int_widen,the widening leaf,,all,19538,66,19538,156304
+int_mul_mac_wrap,MUL + MAC path,,all,38856,146,38856,310848
 sxrv_int_shift,the shifter leaf,,8,1554,29,1554,12432
 sxrv_int_shift,the shifter leaf,,16,1806,35,1806,14448
 sxrv_int_shift,the shifter leaf,,32,2080,41,2080,16640

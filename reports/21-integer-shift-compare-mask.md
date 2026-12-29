@@ -749,3 +749,154 @@ policy 43/0; `make sim-int-mul` 784/0; `make sim-fp8cvt` 103/0; `make sim-core32
 Remaining I5 scope: widening integer multiply (`vwmul/vwmacc*`) and divide, plus
 LMUL>1/fractional LMUL groups. Narrowing operates at LMUL=1 only, as the rest of the
 machine does.
+
+## 21.17 Register-group legality and the CVA6 vector CSR path (P0 follow-up)
+
+The review of §21.16 identified two P0 gaps: the narrowing legality check only rejected a
+source group starting at `v31`, ignoring alignment and destination/source overlap, and the
+CVA6 overlay still tied `vstart`, `vxrm`, `vxsat` and `vcsr` off.  Both are closed here.
+
+### 21.17.1 A general register-group legality check
+
+`sxrv_pkg` now has `sxrv_reg_group_ok(base, regs)` — a group must be power-of-two aligned
+and stay inside `v0..v31` — and two operand checkers built on it:
+
+* `sxrv_narrow_group_ok(instr)` requires the EMUL=2 `vs2` source group to be aligned and
+  in range, and rejects a destination that overlaps the group's high half (`vd == vs2+1`).
+  The low-half overlap `vd == vs2` remains legal, as the RVV overlap rule allows for a
+  narrower destination.  The narrow source test table is:
+
+  | instruction | encoding | disposition |
+  |---|---|---|
+  | `vnclip.wi v4,v2,1` | `be20b257` | legal |
+  | `vnclip.wi v4,v3,1` | `be30b257` | reserved (odd `vs2`), refused |
+  | `vnclip.wi v2,v2,1` | `be20b157` | legal (low-half overlap) |
+  | `vnclip.wi v3,v2,1` | `be20b1d7` | reserved (high-half overlap), refused |
+  | `vnclip.wi v4,v30,1` | `bfe0b257` | legal (top aligned group) |
+  | `vnclip.wi v4,v31,1` | `bff0b257` | refused (out of range) |
+
+* `sxrv_widening_group_ok(instr)` checks the EMUL=2 destination group, the EMUL=2 wide
+  `vs2` group of `.wv/.wx`, and the RVV overlap rule for a destination wider than a source
+  (a narrow source may overlap only the high half `vd+1`; `vd` is reserved).  Reserved
+  encodings fault precisely with illegal-instruction cause 2 and the instruction word in
+  `tval`; for widening groups the sequencer raises that fault as `fault_imm` before the
+  renamer can touch an out-of-range pair.
+
+The sequencer, RAT and VIQ carry a `pr_group_t {lo, hi}` descriptor with explicit pair
+flags instead of adding one-off `pr_*_hi` fields; the RAT allocates, remaps, commits, frees
+and rolls back two physical registers atomically for a group, and the VIQ RAW scan compares
+both slots of a producer against both slots of a consumer.  This is the descriptor widening
+(I5a) uses below.
+
+### 21.17.2 Vector CSRs through the CVA6 overlay
+
+The sequencer now decodes SYSTEM CSR instructions targeting the RVV vector CSR group
+(`vstart 0x008`, `vxsat 0x009`, `vxrm 0x00A`, `vcsr 0x00F`, `vl 0xC20`, `vtype 0xC21`,
+`vlenb 0xC22`) as `OP_VCSR`.  In `CSR_INTERNAL` mode (selected by the CV-X-IF shim) the
+sequencer owns the state:
+
+* `vxrm` is the 2-bit software rounding mode exported as `vxrm_o` to the backend;
+* `vxsat` is the sticky flag, cleared/set through `vxsat`/`vcsr` writes, with the legacy
+  clear pulse no longer able to swallow a same-cycle retirement saturation event;
+* `vcsr` reads `{vxrm[1:0], vxsat}` in bits `[2:0]` and writes both fields;
+* `vstart` has speculative and architectural copies: a successful vector completion clears
+  it, a fault commits the reported restart element back into the CSR, and a flush restores
+  the speculative copy from the architectural one;
+* `vl/vtype/vlenb` are read-only; a write attempt raises illegal-instruction cause 2.
+
+A `OP_VCSR` entry is ineligible for dispatch and blocks further issue (`vcsr_pending_o`)
+until it reaches the head and retires, so a CSR read observes every older vector retirement
+and a CSR write applies before any younger instruction is captured.  Reads return the old
+value on the CV-X-IF result channel (even for `rd=x0`, so the core waits for retirement and
+an illegal CSR write is a precise trap).
+
+Overlay patch `0006-vector-csr-passthrough.patch` claims these SYSTEM instructions in CVA6
+`id_stage` before its own CSR file and adds `sxrv_vxrm_o`/`sxrv_vxsat_o` outputs to `cva6`;
+the new `tb_sxrv_shim` T21 block checks 19 DUT assertions (CSR read/write, `vcsr`
+composition, `vlenb`, ordering behind an older vector op, `vstart` propagation/reset/fault
+commit and the read-only `vtype` fault).  `soc_smoke.S` gained a stage-3 CSR sequence and
+`make soc-sim` passes with 25 checks, 0 errors, including the CVA6 end-to-end path.
+`make sim-shim` reports 83/0 checks, `make overlay` verifies all six patches, and
+`make soc-elab` elaborates the patched core.
+
+## 21.18 The widening integer group (I5a) and integer-datapath split measurement
+
+The widening group at LMUL=1 is implemented for SEW 32, 16 and 8: `vwaddu`, `vwadd`,
+`vwsubu`, `vwsub` (`.vv/.vx/.wv/.wx`), `vwmulu`, `vwmulsu`, `vwmul` (`.vv/.vx`) and
+`vwmaccu`, `vwmacc`, `vwmaccsu` (`.vv/.vx`) plus `vwmaccus.vx`.  SEW 64 remains an ELEN
+violation (2*SEW=128 > 64) and faults precisely with cause 2 before any destination state
+is committed; the reserved `vwmaccus.vv` encoding is refused in the same way.
+
+### 21.18.1 Register group, legality and the widening engines
+
+* `sxrv_pkg` carries the general group descriptor `pr_group_t {lo, hi}` and the
+  `sxrv_is_widening`, `sxrv_widening_wide_vs2`, `sxrv_widening_macc` and
+  `sxrv_widening_group_ok` helpers.  A widening instruction has an aligned EMUL=2
+  destination group; `.wv/.wx` additionally requires an aligned EMUL=2 `vs2` group.  The
+  RVV overlap rule for a destination wider than a narrow source is enforced (the narrow
+  source may only touch the high half `vd+1`; `vd` is reserved) and the same rule applies
+  to the narrow `vs1` of `.wv`.  `.wv/.wx` wide `vs2` has the same EEW as the destination,
+  so its exact group overlap is legal.
+* The RAT allocates, remaps, commits, frees and rolls back a two-register group
+  atomically; the sequencer marks `dst_pair`/`src2_pair` entries and looks up both halves
+  through the descriptor; the VIQ compares both halves in its RAW scan and disables
+  chaining for widening operations so every source/old group is complete before the
+  engine starts.  A reserved group faults as `fault_imm` before the renamer can touch a
+  misaligned or out-of-range pair.
+* The arithmetic leaf `sxrv_int_widen.sv` is width-partitioned (W=8/16/32) with signed or
+  unsigned extension per operand, full 2*SEW products, MACC accumulation and wide-source
+  `.wv/.wx` add/sub.  The cross-lane `sxrv_widen.sv` engine walks the two destination
+  granules per element width through the shared lane SFU read port and `wr2` write port,
+  selects low/high destination registers with `wr_hi`, applies the same
+  `sxrv_elem_policy` for mask, prestart, tail and vma/vta policy, and reads the old
+  destination group for tail merge or MACC.  The backend serializes the engine with
+  `FU_SFU`; SEW64 and reserved encodings fault in the VFU with `tval=instr`.
+
+### 21.18.2 Split gate measurement
+
+`ppa/flows/int_alu_area.py` now also measures the ALU without its multiplier
+(`--param INCLUDE_MUL=0` in the flow), the multiplier and fixed-point leaves alone, the
+narrowing and widening leaves, and a MUL+MAC composition (`verif/formal/int_mul_mac_wrap.sv`).
+The generic-gate rows for the current tree are (cells per granule, logic levels;
+`all` means the runtime-width composite and the machine column is 8 lanes):
+
+| block | cells / levels | 8 lanes |
+|---|---:|---:|
+| ALU, generic A0 per-element | 78 835 / 140 | 630 680 |
+| ALU, generic A1 guard72 (default) | 85 402 / 166 | 683 216 |
+| ALU, generic A2 wide80 | 78 835 / 140 | 630 680 |
+| ALU excluding MUL, A0 | 31 631 / 100 | 253 048 |
+| ALU excluding MUL, A1 | 36 666 / 125 | 293 328 |
+| ALU excluding MUL, A2 | 31 598 / 100 | 252 784 |
+| multiplier leaf only | 43 769 / 55 | 350 152 |
+| fixed-point leaf only | 6 465 / 38 | 51 720 |
+| narrowing leaf only | 12 133 / 64 | 97 064 |
+| widening leaf only | 19 538 / 66 | 156 304 |
+| MUL + MAC path | 38 856 / 146 | 310 848 |
+| generic shifter leaf | 6 201 / 66 | 49 608 |
+
+The split says the ALU without MUL is 31.6-36.7 k cells (100-125 levels), while the
+isolated multiplier is 43.8 k cells and 55 levels; the multiplier is therefore the single
+largest integer leaf, and the MUL+MAC composition is 146 levels because product and
+accumulate share one combinational path.  The widening leaf (19.5 k cells, 66 levels) is
+comparable to the narrowing leaf (12.1 k, 64 levels) and both sit in the VFU side engines
+rather than in the per-lane single-width ALU.  A0 and A2 are cell-for-cell identical in
+this generic run (the 80-bit width lower bits are constant and fold), while A1 is 8.3 %
+larger and 18.6 % deeper; the two candidates remain open until PDK tech mapping, and the
+default stays A1 for its structural guard-bit arrangement.  The flow's source list and
+`asic_ppa.py` block entries now include the split experiment tops; PDK mapping
+(`make ppa-asic`) runs in the IIC container and is not part of `make check`.
+
+### 21.18.3 Verification and boundaries
+
+`verif/tb_sxrv_int_widen.sv` checks the width-partitioned leaf exhaustively over its
+widths/operation/sign/accumulate vectors (6 912 checks, 0 errors), and `make sim-int-core`
+passes lane 166/0, core 914/0 and differential 17/0.  The core T56 suite covers 108
+end-to-end cases across SEW32/16/8: every add/sub/mul/macc encoding and format, masking,
+tail/prestart/vma/vta policy, MACC accumulation, and legal overlap/alignment boundaries;
+T57 adds the reserved-group/SEW64/reserved-`vwmaccus.vv` fault checks (all cause 2 and
+`tval=instr`) plus legal boundary encodings.  The remaining integer scope is widening
+divide and LMUL>1/fractional LMUL groups (I5b/I5c), plus the pipelined multiplier/MAC
+datapath: the split numbers above price the combinational MUL+MAC path at 146 levels and
+motivate the lane result queue / staged CSA work, while the current lane remains
+op-serial and combinational for the next round.

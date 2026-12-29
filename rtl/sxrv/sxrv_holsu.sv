@@ -802,8 +802,8 @@ module sxrv_holsu #(
         // field [11:7] of the word and therefore arrives on pr_acc, not on a source port.
         // A store allocates no destination, so pr_dst means nothing to a scatter and
         // reading it here would drain whatever the allocator last handed out.
-        areg_q     <= REG_W'(disp_req_i.pr_src2);
-        dreg_q     <= REG_W'(instr_store ? disp_req_i.pr_acc : disp_req_i.pr_dst);
+        areg_q     <= REG_W'(disp_req_i.pr_src2_g.lo);
+        dreg_q     <= REG_W'(instr_store ? disp_req_i.pr_old_g.lo : disp_req_i.pr_dst_g.lo);
         if (!disp_ok) begin
           // Not an indexed access this unit can classify: complete at once with the
           // instruction word, like sxrv_vfu, rather than hold the queue behind it.

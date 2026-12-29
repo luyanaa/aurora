@@ -252,6 +252,9 @@ module sxrv_core #(
   // Blocking assignments into the unit ports are driven per port below; the array form
   // keeps the sequencer wiring readable.
   // ---------------------------------------------------------------------------
+  /* verilator lint_off UNUSEDSIGNAL */
+  logic [1:0] seq_vxrm_unused;
+  /* verilator lint_on UNUSEDSIGNAL */
   sxrv_sequencer #(
       .DISP_PORTS (DISP_PORTS),
       .NUM_FU     (NUM_FU),
@@ -317,6 +320,7 @@ module sxrv_core #(
       .fflags_clear_i (fflags_clear_i),
       .vxsat_o        (vxsat_o),
       .vxsat_clear_i  (vxsat_clear_i),
+      .vxrm_o         (seq_vxrm_unused),
       .empty_o        (empty_o),
       .full_o         (viq_full),
       .count_o        (viq_count_o),

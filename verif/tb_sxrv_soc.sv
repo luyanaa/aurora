@@ -160,6 +160,8 @@ module tb_sxrv_soc;
   logic [7:0]                      vec_free_pr;
   logic [31:0]                     vec_perf_accept, vec_perf_dispatch, vec_perf_dual;
   logic [31:0]                     vec_perf_elem, vec_perf_compute, vec_perf_stall;
+  logic [1:0]                      vec_vxrm;
+  logic                            vec_vxsat;
 
   logic vec_flush;
 
@@ -245,6 +247,8 @@ module tb_sxrv_soc;
       .sxrv_perf_accept_o(vec_perf_accept),
       .sxrv_perf_dispatch_o(vec_perf_dispatch),
       .sxrv_perf_dual_o  (vec_perf_dual),
+      .sxrv_vxrm_o       (vec_vxrm),
+      .sxrv_vxsat_o      (vec_vxsat),
       // overlay/patches/0005: the scalar core's privilege state, read-only on this side.
       .sxrv_priv_o       (auth_priv),
       .sxrv_data_priv_o  (auth_data_priv),
@@ -381,7 +385,7 @@ module tb_sxrv_soc;
       .dma_kind_o        (),
       .dma_ack_i         ('0),
       .frm_i             (3'b000),
-      .vxrm_i            (2'b00),
+      .vxrm_i            (vec_vxrm),
       .pr_free_valid_i   (vec_pr_free_valid),
       .pr_free_id_i      (vec_pr_free_id),
       .pr_alloc_valid_i  (vec_pr_alloc_valid),
@@ -1652,8 +1656,8 @@ module tb_sxrv_soc;
         if (vec_disp_fire[p])
           $display("[%0d] dispatch port%0d fu=%0d op=%0d instr=%08h rs1=%016h dst=%0d src1=%0d src2=%0d acc=%0d",
                    cycles, p, vec_disp_req[p].fu, vec_disp_req[p].op, vec_disp_req[p].instr,
-                   vec_disp_req[p].rs1, vec_disp_req[p].pr_dst, vec_disp_req[p].pr_src1,
-                   vec_disp_req[p].pr_src2, vec_disp_req[p].pr_acc);
+                   vec_disp_req[p].rs1, vec_disp_req[p].pr_dst_g.lo, vec_disp_req[p].pr_src1,
+                   vec_disp_req[p].pr_src2_g.lo, vec_disp_req[p].pr_old_g.lo);
       end
     end
   end

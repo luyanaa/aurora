@@ -1405,7 +1405,7 @@ module sxrv_hblsu #(
         // sub-opcode (sumop), not a register. The renamed mapping of that field therefore
         // arrives on pr_acc, and reading pr_src2 here would drain whatever register the
         // field's bit pattern happens to name.
-        reg_q       <= REG_W'((op_is_ld ? req_i.pr_dst : req_i.pr_acc));
+        reg_q       <= REG_W'((op_is_ld ? req_i.pr_dst_g.lo : req_i.pr_old_g.lo));
         // vl becomes the per-lane element count here, once, so every counter below compares
         // against a register instead of a vl-derived quantity. The granule count is derived from
         // it combinationally, because how many granules a lane's elements occupy depends on the
@@ -1426,7 +1426,7 @@ module sxrv_hblsu #(
         ta_q    <= req_i.vtype[6];
         tu_q    <= !req_i.vtype[6] && (eff_vl != 64'd0);
         vma_q   <= req_i.vtype[7];
-        acc_q   <= REG_W'(req_i.pr_acc);
+        acc_q   <= REG_W'(req_i.pr_old_g.lo);
         for (int unsigned l = 0; l < LANES; l++) begin
           automatic logic [1:0]    shift;
           automatic int unsigned   cap;
@@ -2206,12 +2206,12 @@ module sxrv_hblsu #(
             (eff_vl > 64'(LANES) * (64'(ELEMS) << int'(req_shift))))
           $display("sxrv_hblsu: note: vl=%0d is past the %0d-element register; clamping",
                    eff_vl, LANES * (ELEMS << int'(req_shift)));
-        if (op_is_ld && (32'(req_i.pr_dst) >= 32'(VRF_REGS)))
+        if (op_is_ld && (32'(req_i.pr_dst_g.lo) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: load destination %0d is outside the %0d-register VRF",
-                   req_i.pr_dst, VRF_REGS);
-        if (op_is_st && (32'(req_i.pr_acc) >= 32'(VRF_REGS)))
+                   req_i.pr_dst_g.lo, VRF_REGS);
+        if (op_is_st && (32'(req_i.pr_old_g.lo) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: store source %0d is outside the %0d-register VRF",
-                   req_i.pr_acc, VRF_REGS);
+                   req_i.pr_old_g.lo, VRF_REGS);
       end
     end
   end

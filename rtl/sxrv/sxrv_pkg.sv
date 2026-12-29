@@ -478,7 +478,8 @@ package sxrv_pkg;
     OP_VMREAD     = 5'd18, // vmread.v   committed accumulator half-tile -> VRF
     OP_VMWRITE    = 5'd19, // vmwrite.v  VRF half-tile -> COW accumulator working version
     OP_VMZERO     = 5'd20, // vmzero.m   allocate a zeroed accumulator working version
-    OP_VMFLUSH    = 5'd21  // vmflush.m  materialize the committed accumulator to SRAM
+    OP_VMFLUSH    = 5'd21, // vmflush.m  materialize the committed accumulator to SRAM
+    OP_VCSR       = 5'd22  // vector CSR access (vstart/vxsat/vxrm/vcsr/vl/vtype/vlenb)
   } op_e;
 
   // ---------------------------------------------------------------------------
@@ -491,6 +492,49 @@ package sxrv_pkg;
   localparam logic [6:0] OPC_OP_V     = 7'b1010111;   // 0x57
   localparam logic [6:0] OPC_CUSTOM0  = 7'b0001011;   // 0x0B: SX vector operations
   localparam logic [6:0] OPC_CUSTOM1  = 7'b0101011;   // 0x2B: matrix and DMA
+  localparam logic [6:0] OPC_SYSTEM   = 7'b1110011;   // 0x73: CSR instructions (vector CSRs)
+
+  // Vector CSR addresses (RVV 1.0).  The unprivileged group 0x008..0x00F and the
+  // read-only configuration CSRs 0xC20..0xC22 are the complete vector CSR set.
+  localparam logic [11:0] CSR_VSTART = 12'h008;
+  localparam logic [11:0] CSR_VXSAT  = 12'h009;
+  localparam logic [11:0] CSR_VXRM   = 12'h00A;
+  localparam logic [11:0] CSR_VCSR   = 12'h00F;
+  localparam logic [11:0] CSR_VL     = 12'hC20;
+  localparam logic [11:0] CSR_VTYPE  = 12'hC21;
+  localparam logic [11:0] CSR_VLENB  = 12'hC22;
+
+  function automatic logic sxrv_is_vcsr_addr(input logic [11:0] addr);
+    case (addr)
+      CSR_VSTART, CSR_VXSAT, CSR_VXRM, CSR_VCSR,
+      CSR_VL, CSR_VTYPE, CSR_VLENB: return 1'b1;
+      default: return 1'b0;
+    endcase
+  endfunction
+
+  // A SYSTEM CSR instruction targeting one of the vector CSRs.  funct3 = 000 is
+  // ECALL/EBREAK and the remaining funct3 values are the six CSR read/modify/write forms.
+  function automatic logic sxrv_is_vcsr_instr(input logic [31:0] instr);
+    case (instr[14:12])
+      3'b001, 3'b010, 3'b011, 3'b101, 3'b110, 3'b111:
+        return (instr[6:0] == OPC_SYSTEM) && sxrv_is_vcsr_addr(instr[31:20]);
+      default: return 1'b0;
+    endcase
+  endfunction
+
+  // Operations whose successful retirement clears vstart architecturally.  A vector
+  // instruction is allowed to be restarted at vstart and the architecture requires a
+  // normally completing vector instruction to leave vstart at zero; scalar and CSR
+  // instructions do not touch it.
+  function automatic logic sxrv_resets_vstart(input op_e op);
+    case (op)
+      OP_VALU, OP_VREC, OP_VSCAN, OP_VEXPAND, OP_VBREV,
+      OP_VLD, OP_VST, OP_VLD_ACC, OP_VST_ACC, OP_VGATHER, OP_VSCATTER,
+      OP_VMMACC, OP_VSFU, OP_VSETVL, OP_VMREAD, OP_VMWRITE,
+      OP_VMZERO, OP_VMFLUSH: return 1'b1;
+      default: return 1'b0;
+    endcase
+  endfunction
 
   // OP-V funct3 is the *format*, not an operator: it says where the second source comes
   // from (vector, scalar, immediate) and whether the datapath is integer or floating.
@@ -554,6 +598,22 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VNSRA     = 6'h2D;        // narrowing right shift arithmetic
   localparam logic [5:0] F6_VNCLIPU   = 6'h2E;        // narrowing unsigned fixed-point clip
   localparam logic [5:0] F6_VNCLIP    = 6'h2F;        // narrowing signed fixed-point clip
+  // Widening integer group (2*SEW destination, EMUL=2 destination register group).
+  localparam logic [5:0] F6_VWADDU    = 6'h30;        // vwaddu.vv/vx
+  localparam logic [5:0] F6_VWADD     = 6'h31;        // vwadd.vv/vx
+  localparam logic [5:0] F6_VWSUBU    = 6'h32;        // vwsubu.vv/vx
+  localparam logic [5:0] F6_VWSUB     = 6'h33;        // vwsub.vv/vx
+  localparam logic [5:0] F6_VWADDU_W  = 6'h34;        // vwaddu.wv/wx
+  localparam logic [5:0] F6_VWADD_W   = 6'h35;        // vwadd.wv/wx
+  localparam logic [5:0] F6_VWSUBU_W  = 6'h36;        // vwsubu.wv/wx
+  localparam logic [5:0] F6_VWSUB_W   = 6'h37;        // vwsub.wv/wx
+  localparam logic [5:0] F6_VWMULU    = 6'h38;        // vwmulu.vv/vx
+  localparam logic [5:0] F6_VWMULSU   = 6'h3A;        // vwmulsu.vv/vx (signed vs2)
+  localparam logic [5:0] F6_VWMUL     = 6'h3B;        // vwmul.vv/vx
+  localparam logic [5:0] F6_VWMACCU   = 6'h3C;        // vwmaccu.vv/vx
+  localparam logic [5:0] F6_VWMACC    = 6'h3D;        // vwmacc.vv/vx
+  localparam logic [5:0] F6_VWMACCUS  = 6'h3E;        // vwmaccus.vx
+  localparam logic [5:0] F6_VWMACCSU  = 6'h3F;        // vwmaccsu.vv/vx
   localparam logic [5:0] F6_VAADDU    = 6'h08;        // OPMVV/OPMVX: unsigned averaging add
   localparam logic [5:0] F6_VAADD     = 6'h09;        // OPMVV/OPMVX: signed averaging add
   localparam logic [5:0] F6_VASUBU    = 6'h0A;        // OPMVV/OPMVX: unsigned averaging sub
@@ -658,6 +718,17 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VFMA      = F6_VFMACC;    // legacy spelling, tb_sxrv_core
 
   // ---------------------------------------------------------------------------
+  // Physical-register group descriptor
+  // ---------------------------------------------------------------------------
+  // A vector register group is described as a low/high physical pair.  A single-register
+  // operand sets hi = lo so the same dependency and dispatch code can compare both slots
+  // without a special case; the pair flag next to it says whether the high slot is real.
+  typedef struct packed {
+    logic [PR_BITS-1:0] lo;
+    logic [PR_BITS-1:0] hi;
+  } pr_group_t;
+
+  // ---------------------------------------------------------------------------
   // Decode result
   // ---------------------------------------------------------------------------
   typedef struct packed {
@@ -690,14 +761,12 @@ package sxrv_pkg;
     logic [AR_BITS-1:0] vd_arch;
     logic [AR_BITS-1:0] vs1_arch;
     logic [AR_BITS-1:0] vs2_arch;
-    logic [PR_BITS-1:0] pr_dst;
-    logic [PR_BITS-1:0] pr_old;
+    pr_group_t   pr_dst_g;    // low/high physical registers of the renamed destination group
+    pr_group_t   pr_old_g;    // low/high old mappings displaced by this operation
+    pr_group_t   pr_src2_g;   // vs2 physical register / EMUL=2 source group
     logic [PR_BITS-1:0] pr_src1;
-    logic [PR_BITS-1:0] pr_src2;
-    // Second physical register of the EMUL=2 source group for a narrowing operation;
-    // equals pr_src2 when the operation is not narrowing, so the extra RAW comparator
-    // is a harmless duplicate in that case.
-    logic [PR_BITS-1:0] pr_src2_hi;
+    logic        dst_pair;    // destination is an EMUL=2 group (widening)
+    logic        src2_pair;   // vs2 is an EMUL=2 group (narrowing or widening .wv/.wx)
     logic        has_pr_dst;
     logic        wb;
     logic [4:0]  rd;
@@ -751,10 +820,12 @@ package sxrv_pkg;
     logic [AR_BITS-1:0] vd_arch;
     logic [AR_BITS-1:0] vs1_arch;
     logic [AR_BITS-1:0] vs2_arch;
-    logic [PR_BITS-1:0] pr_dst;
+    pr_group_t   pr_dst_g;    // destination group (lo always valid; hi when dst_pair)
+    pr_group_t   pr_src2_g;   // vs2 group (lo always; hi when src2_pair)
+    pr_group_t   pr_old_g;    // old mapping of vd (and vd+1 for a widening group)
     logic [PR_BITS-1:0] pr_src1;
-    logic [PR_BITS-1:0] pr_src2;
-    logic [PR_BITS-1:0] pr_src2_hi;  // high register of an EMUL=2 source group
+    logic        dst_pair;
+    logic        src2_pair;
     logic [63:0] rs1;
     logic [63:0] rs2;
     logic [63:0] vl;
@@ -763,10 +834,6 @@ package sxrv_pkg;
     logic        wb;
     logic [4:0]  rd;
     logic [XID_W-1:0] xid;
-    // Old mapping of vd, i.e. the register the operation reads as an accumulator
-    // (vfmacc-style read-modify-write). It is not pr_dst: pr_dst is the fresh physical
-    // register the result is written to, and reading that one would read garbage.
-    logic [PR_BITS-1:0] pr_acc;
     // The mask operand of a masked operation (vm = 0): the physical register v0 currently maps
     // to. Meaningful only when uses_mask is set.
     logic [PR_BITS-1:0] pr_mask;
@@ -928,7 +995,7 @@ package sxrv_pkg;
         // not a destination. Letting it through into d.vd is deliberate, because that is
         // the field the rest of the pipeline calls vd: with writes_vreg = 0 the renamer
         // allocates nothing, so the *old* mapping of that architectural register arrives
-        // on disp_req_i.pr_acc, which is the port a store has to read. sxrv_reads_vd
+        // on disp_req_i.pr_old_g.lo, which is the port a store has to read. sxrv_reads_vd
         // reports the store forms as readers of vd so the queue enforces the RAW on the
         // data register as well.
         OPC_STORE_FP: begin
@@ -1162,6 +1229,19 @@ package sxrv_pkg;
             default: ;                      // funct3 = 4..7 in the old map: now VMRB
           endcase
         end
+        // ---------------------------------------------------------------- vector CSRs
+        // CSR instructions naming the vector CSR group are claimed by the sequencer so
+        // that reads/writes are ordered with in-flight vector instructions (the queue
+        // serialises them).  Non-vector CSRs stay in the scalar core's CSR file.
+        OPC_SYSTEM: begin
+          if (sxrv_is_vcsr_instr(instr)) begin
+            d.valid       = 1'b1;
+            d.op          = OP_VCSR;
+            d.writes_vreg = 1'b0;
+            d.vs1         = '0;
+            d.vs2         = '0;
+          end
+        end
         default: d.valid = 1'b0;
       endcase
 
@@ -1171,7 +1251,11 @@ package sxrv_pkg;
       // the retry path is the vtype cache, not this decoder.
       // The scalar result port has two producers: dma.wait's status and a configuration
       // instruction's vl. Writing x0 is not a write, which is what the rd test is for.
-      d.wb = ((d.op == OP_DMA_WAIT) || d.is_vsetvl) && (d.rd != 5'd0);
+      // A vector CSR access always produces a CV-X-IF result (even when rd = x0) so the
+      // core waits for its retirement; that keeps an illegal CSR write precise and keeps
+      // scalar order with the vector queue.
+      d.wb = (d.op == OP_VCSR) ||
+             (((d.op == OP_DMA_WAIT) || d.is_vsetvl) && (d.rd != 5'd0));
       if (!d.valid) d.op = OP_NONE;
       return d;
     end
@@ -1221,7 +1305,7 @@ package sxrv_pkg;
   // field instead (through reads_vd). The queue uses this to avoid inventing RAW dependencies
   // from a matrix opcode's immediate fields.
   function automatic logic sxrv_uses_vrf_sources(input op_e op);
-    return !((op == OP_VMMACC) || sxrv_is_bridge(op));
+    return !((op == OP_VMMACC) || (op == OP_VCSR) || sxrv_is_bridge(op));
   endfunction
 
   // Does this operation touch memory? Used for in-order memory dispatch. The bridge is listed
@@ -1591,6 +1675,96 @@ package sxrv_pkg;
     end
   endfunction
 
+  // Is a vector register group legal for this base register and group size?
+  // EMUL/LMUL register groups must start on an aligned register and stay inside v0..v31.
+  function automatic logic sxrv_reg_group_ok(input logic [4:0] base,
+                                             input int unsigned regs);
+    begin
+      if (regs == 0) return 1'b0;
+      if ((int'(base) + int'(regs)) > 32) return 1'b0;
+      if ((int'(base) & (int'(regs) - 1)) != 0) return 1'b0;
+      return 1'b1;
+    end
+  endfunction
+
+  // Narrowing operand check: the EMUL=2 source group must be aligned and in range, and
+  // the narrower destination may overlap that group only at its lowest register (vd == vs2).
+  // Overlapping the high half (vd == vs2+1) is a reserved encoding.
+  function automatic logic sxrv_narrow_group_ok(input logic [31:0] instr);
+    logic [4:0] vs2, vd;
+    begin
+      vs2 = instr[24:20];
+      vd  = instr[11:7];
+      if (!sxrv_reg_group_ok(vs2, 2)) return 1'b0;
+      if (vd == (vs2 + 5'd1)) return 1'b0;
+      return 1'b1;
+    end
+  endfunction
+
+  // Is this a widening integer vector instruction (2*SEW result, EMUL=2 destination group)?
+  // Widening integer operations live in the OPMVV/OPMVX formats (funct3 010/110).
+  function automatic logic sxrv_is_widening(input logic [31:0] instr);
+    logic [2:0] f3;
+    logic [5:0] f6;
+    begin
+      if (instr[6:0] != OPC_OP_V) return 1'b0;
+      f3 = instr[14:12];
+      if ((f3 != F3_OPMVV) && (f3 != F3_OPMVX)) return 1'b0;
+      f6 = instr[31:26];
+      case (f6)
+        F6_VWADDU, F6_VWADD, F6_VWSUBU, F6_VWSUB,
+        F6_VWADDU_W, F6_VWADD_W, F6_VWSUBU_W, F6_VWSUB_W,
+        F6_VWMULU, F6_VWMULSU, F6_VWMUL,
+        F6_VWMACCU, F6_VWMACC, F6_VWMACCUS, F6_VWMACCSU: return 1'b1;
+        default: return 1'b0;
+      endcase
+    end
+  endfunction
+
+  // Do the .wv/.wx widening forms read their wide source from an EMUL=2 vs2 group?
+  function automatic logic sxrv_widening_wide_vs2(input logic [31:0] instr);
+    begin
+      return sxrv_is_widening(instr) &&
+             ((instr[31:26] == F6_VWADDU_W) || (instr[31:26] == F6_VWADD_W) ||
+              (instr[31:26] == F6_VWSUBU_W) || (instr[31:26] == F6_VWSUB_W));
+    end
+  endfunction
+
+  // Are these widening multiply-add forms (accumulator is the old EMUL=2 vd group)?
+  function automatic logic sxrv_widening_macc(input logic [31:0] instr);
+    begin
+      return sxrv_is_widening(instr) &&
+             ((instr[31:26] == F6_VWMACCU) || (instr[31:26] == F6_VWMACC) ||
+              (instr[31:26] == F6_VWMACCUS) || (instr[31:26] == F6_VWMACCSU));
+    end
+  endfunction
+
+  // Widening register-group legality.  The destination is an aligned EMUL=2 group; the
+  // wide vs2 source (.wv/.wx) is an aligned EMUL=2 group; each narrow vector source may
+  // overlap the destination group only in its highest-numbered register (vd+1), matching
+  // the RVV overlap rule for destination EEW > source EEW (vd itself is reserved).
+  function automatic logic sxrv_widening_group_ok(input logic [31:0] instr);
+    logic [4:0] vd, vs2, vs1;
+    logic [2:0] f3;
+    begin
+      vd  = instr[11:7];
+      vs2 = instr[24:20];
+      vs1 = instr[19:15];
+      f3  = instr[14:12];
+      // vwmaccus exists only in the .vx form; the .vv encoding is reserved.
+      if ((instr[31:26] == F6_VWMACCUS) && (f3 != F3_OPMVX)) return 1'b0;
+      if (!sxrv_reg_group_ok(vd, 2)) return 1'b0;
+      if (sxrv_widening_wide_vs2(instr)) begin
+        if (!sxrv_reg_group_ok(vs2, 2)) return 1'b0;
+        if ((f3 == F3_OPMVV) && (vs1 == vd)) return 1'b0; // .wv narrow vs1 cannot be vd
+      end else begin
+        if (vs2 == vd) return 1'b0;                       // narrow vs2 cannot be low half
+        if ((f3 == F3_OPMVV) && (vs1 == vd)) return 1'b0; // narrow vs1 cannot be low half
+      end
+      return 1'b1;
+    end
+  endfunction
+
   function automatic logic sxrv_reads_vd(input logic [31:0] instr,
                                          input logic vta,
                                          input decoded_t dec = '0,
@@ -1609,6 +1783,9 @@ package sxrv_pkg;
       // old destination is needed.
       if (sxrv_is_mask_dest(instr))
         return vstart_nz || ((instr[25] == 1'b0) && !vma);
+      // 1a. widening multiply-add writes the EMUL=2 destination group and consumes the old
+      // vd group as its accumulator, so it always reads the old destination mapping.
+      if (sxrv_widening_macc(instr)) return 1'b1;
       // 1. read-modify-write: vfmacc, identified by its (funct3, funct6) pair so that
       // the answer does not depend on the mask or on whether the datapath exists.
       if ((instr[6:0] == OPC_OP_V) &&

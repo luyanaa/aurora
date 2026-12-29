@@ -68,6 +68,8 @@ module sxrv_vfu #(
     // A narrowing operation is active in the cross-lane engine (shared SFU port);
     // the backend uses this to serialise it with FU_SFU operations.
     output logic                    narrow_busy_o,
+    // A widening operation is active in the cross-lane widening engine (same shared ports).
+    output logic                    widen_busy_o,
     // ------------------------------------------------------------ SFU lane sideband
     // The SFU controller drives one distributed operation across the same lanes;
     // its state is separate from the VFU operation slot so the two can overlap in
@@ -181,6 +183,8 @@ module sxrv_vfu #(
   logic [31:0]                  instr_q;
   logic [63:0]                  rs1_q;
   logic [sxrv_pkg::PR_BITS-1:0] src1_q, src2_q, src2_hi_q, dst_q, acc_q;
+  logic [sxrv_pkg::PR_BITS-1:0] dst_hi_q, acc_hi_q;
+  logic                         widen_op_q;
   logic                         op_supported_q;
   logic [N_LANES-1:0]           lane_active_q;   // lanes that must complete this operation
   logic [N_LANES-1:0]           lane_done_q;     // sticky per-operation lane completions
@@ -231,6 +235,16 @@ module sxrv_vfu #(
   logic [N_LANES-1:0][2*ELEMS-1:0]          vfu_mask_el_legacy;
   logic [N_LANES-1:0][ELEMS-1:0]            vfu_mask_gr;
   logic                         start_now;
+  logic                         widen_now, start_widen;
+  logic                         widen_done, widen_eng_busy;
+  logic [sxrv_pkg::PR_BITS-1:0] dst_hi_lane, acc_hi_lane;
+  logic [N_LANES-1:0]                    widen_rd_en, widen_rd_accept, widen_rd_valid;
+  logic [N_LANES-1:0][$clog2(REGS)-1:0]  widen_rd_reg;
+  logic [N_LANES-1:0][$clog2(ELEMS)-1:0] widen_rd_elem, widen_wr_elem;
+  logic [N_LANES-1:0][EBITS-1:0]         widen_rd_data, widen_wr_data;
+  logic [N_LANES-1:0]                    widen_wr_en, widen_wr_accept;
+  logic [N_LANES-1:0][EBITS/8-1:0]       widen_wr_be;
+  logic                                  widen_wr_hi;
 
   // ---------------------------------------------------------------------------
   // The mask destination's state
@@ -455,6 +469,7 @@ module sxrv_vfu #(
   assign disp_ready_o = !busy_q;
   assign busy_o       = busy_q;
   assign narrow_busy_o = narrow_op_q;
+  assign widen_busy_o  = widen_op_q || widen_eng_busy;
 
   // Phase 1 lanes implement OP_VALU only; everything else on this port faults. The mask
   // destination buffer holds ELEMS bytes per lane (SEW 8's 32 bytes a lane) and commits
@@ -465,14 +480,17 @@ module sxrv_vfu #(
   assign op_is_fp_now = sxrv_int_pkg::sxrv_lane_is_fp(
                           sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr));
   assign narrow_now = sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr).narrowing;
+  assign widen_now  = sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr).widening;
   // Masked integer arithmetic and masked comparisons execute; masked floating-point is legal RVV
   // but has no masked datapath yet, so it faults precisely rather than running unmasked.
-  // Narrowing consumes a 2*SEW source element; that must not exceed ELEN=64, so SEW 64 is
-  // refused precisely here (the lane decoder does not see vtype).
+  // Narrowing consumes a 2*SEW source element and widening produces a 2*SEW result; either
+  // must not exceed ELEN=64, so SEW 64 is refused precisely here (the lane decoder does not
+  // see vtype).
   assign op_supported = (disp_req_i.op == sxrv_pkg::OP_VALU) &&
                         sxrv_int_pkg::sxrv_lane_supported(disp_req_i.instr) &&
                         !(disp_req_i.uses_mask && op_is_fp_now) &&
-                        !(narrow_now && (disp_req_i.vtype[5:3] > 3'b010));
+                        !(narrow_now && (disp_req_i.vtype[5:3] > 3'b010)) &&
+                        !(widen_now && (disp_req_i.vtype[5:3] > 3'b010));
   // A rounding mode the macro-cell does not model is a property of the operation, not of the
   // datapath, so it is sampled once on the start cycle and reported as a precise fault.
   assign rm_fault = |lane_fault;
@@ -490,6 +508,7 @@ module sxrv_vfu #(
   always_comb begin
     start = '0;
     start_narrow = 1'b0;
+    start_widen = 1'b0;
     // A rounding mode the macro cannot honour stops the operation here: starting the lanes
     // would make them write results for an instruction that is about to fault.  A legal
     // zero-length no-op arrives with writes_vreg = 0: it completes without starting a lane,
@@ -502,11 +521,13 @@ module sxrv_vfu #(
         disp_req_i.writes_vreg && !disp_req_i.uses_mask && !need_mask_start_now) begin
       // Every lane participates even with a zero walk: the start/done pair is what restarts and
       // then completes the readiness-table lifetime of the destination in that lane.
-      if (narrow_now) start_narrow = 1'b1;
-      else            start = {N_LANES{1'b1}};
+      if (narrow_now)      start_narrow = 1'b1;
+      else if (widen_now)  start_widen  = 1'b1;
+      else                 start = {N_LANES{1'b1}};
     end else if (mask_fetch_q && mk_done && op_supported_q && !rm_fault_q && writes_vreg_q) begin
-      if (narrow_op_q) start_narrow = 1'b1;
-      else             start = {N_LANES{1'b1}};
+      if (narrow_op_q)     start_narrow = 1'b1;
+      else if (widen_op_q) start_widen  = 1'b1;
+      else                 start = {N_LANES{1'b1}};
     end
   end
 
@@ -531,10 +552,12 @@ module sxrv_vfu #(
   // so this has to arrive as a value - the register number alone would not be enough.
   assign scalar_lane = start_now ? disp_req_i.rs1 : rs1_q;
   assign src1_lane  = start_now ? disp_req_i.pr_src1 : src1_q;
-  assign src2_lane  = start_now ? disp_req_i.pr_src2 : src2_q;
-  assign src2_hi_lane = start_now ? disp_req_i.pr_src2_hi : src2_hi_q;
-  assign dst_lane   = start_now ? disp_req_i.pr_dst : dst_q;
-  assign acc_lane   = start_now ? disp_req_i.pr_acc : acc_q;
+  assign src2_lane  = start_now ? disp_req_i.pr_src2_g.lo : src2_q;
+  assign src2_hi_lane = start_now ? disp_req_i.pr_src2_g.hi : src2_hi_q;
+  assign dst_lane   = start_now ? disp_req_i.pr_dst_g.lo : dst_q;
+  assign acc_lane   = start_now ? disp_req_i.pr_old_g.lo : acc_q;
+  assign dst_hi_lane = start_now ? disp_req_i.pr_dst_g.hi : dst_hi_q;
+  assign acc_hi_lane = start_now ? disp_req_i.pr_old_g.hi : acc_hi_q;
   assign op_vtype   = start_now ? disp_req_i.vtype : vtype_q;
 
   // ---------------------------------------------------------------------------
@@ -705,8 +728,56 @@ module sxrv_vfu #(
       .vxsat_o     (narrow_vxsat)
   );
 
+  sxrv_widen #(
+      .N_LANES (N_LANES),
+      .REGS    (REGS),
+      .ELEMS   (ELEMS),
+      .EBITS   (EBITS),
+      .MAX_EPG (MAX_EPG_V)
+  ) u_widen (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .flush_i     (flush_i),
+      .start_i     (start_widen),
+      .instr_i     (instr_lane),
+      .vl_i        (op_vl),
+      .vstart_i    (op_vstart[15:0]),
+      .vtype_i     (op_vtype),
+      .scalar_i    (scalar_lane),
+      .src1_i      (src1_lane[$clog2(REGS)-1:0]),
+      .src2_lo_i   (src2_lane[$clog2(REGS)-1:0]),
+      .src2_hi_i   (src2_hi_lane[$clog2(REGS)-1:0]),
+      .dst_lo_i    (dst_lane[$clog2(REGS)-1:0]),
+      .dst_hi_i    (dst_hi_lane[$clog2(REGS)-1:0]),
+      .acc_lo_i    (acc_lane[$clog2(REGS)-1:0]),
+      .acc_hi_i    (acc_hi_lane[$clog2(REGS)-1:0]),
+      .mask_el_i   (vfu_mask_el),
+      .rd_en_o     (widen_rd_en),
+      .rd_reg_o    (widen_rd_reg),
+      .rd_elem_o   (widen_rd_elem),
+      .rd_accept_i (widen_rd_accept),
+      .rd_valid_i  (widen_rd_valid),
+      .rd_data_i   (widen_rd_data),
+      .wr_en_o     (widen_wr_en),
+      .wr_elem_o   (widen_wr_elem),
+      .wr_data_o   (widen_wr_data),
+      .wr_be_o     (widen_wr_be),
+      .wr_hi_o     (widen_wr_hi),
+      .wr_accept_i (widen_wr_accept),
+      .busy_o      (widen_eng_busy),
+      .done_o      (widen_done)
+  );
+
   always_comb begin
+    widen_rd_accept = '0;
+    widen_rd_valid  = '0;
+    widen_rd_data   = '0;
+    widen_wr_accept = '0;
     if (narrow_op_q) begin
+      widen_rd_accept = '0;
+      widen_rd_valid  = '0;
+      widen_rd_data   = '0;
+      widen_wr_accept = '0;
       eng_rd_en   = narrow_rd_en;
       eng_rd_reg  = narrow_rd_reg;
       eng_rd_elem = narrow_rd_elem;
@@ -718,6 +789,22 @@ module sxrv_vfu #(
       narrow_rd_valid  = cvt_rd_valid;
       narrow_rd_data   = cvt_rd_data;
       narrow_wr_accept = cvt_wr_accept;
+    end else if (widen_op_q) begin
+      eng_rd_en   = widen_rd_en;
+      eng_rd_reg  = widen_rd_reg;
+      eng_rd_elem = widen_rd_elem;
+      eng_wr_en   = widen_wr_en;
+      eng_wr_elem = widen_wr_elem;
+      eng_wr_data = widen_wr_data;
+      eng_wr_be   = widen_wr_be;
+      widen_rd_accept = cvt_rd_accept;
+      widen_rd_valid  = cvt_rd_valid;
+      widen_rd_data   = cvt_rd_data;
+      widen_wr_accept = cvt_wr_accept;
+      narrow_rd_accept = '0;
+      narrow_rd_valid  = '0;
+      narrow_rd_data   = '0;
+      narrow_wr_accept = '0;
     end else begin
       eng_rd_en   = cvt_rd_en;
       eng_rd_reg  = cvt_rd_reg;
@@ -790,6 +877,11 @@ module sxrv_vfu #(
         .narrow_active_i(narrow_op_q),
         .narrow_pr_dst_i(dst_lane),
         .narrow_done_i  (narrow_done),
+        .widen_start_i  (start_widen),
+        .widen_active_i (widen_op_q),
+        .widen_pr_dst_hi_i(dst_hi_lane),
+        .widen_wr_hi_i  (widen_wr_hi),
+        .widen_done_i   (widen_done),
         .fault_o       (lane_fault[l]),
         .flags_o       (lane_flags[l]),
         .vxsat_o       (lane_vxsat[l]),
@@ -836,7 +928,8 @@ module sxrv_vfu #(
   always_comb begin
     fault_now = busy_q && (!op_supported_q || rm_fault_q);
     done_now  = busy_q && (fault_now ||
-                          (narrow_op_q ? narrow_done
+                          (widen_op_q ? widen_done :
+                           narrow_op_q ? narrow_done
                                        : (&(lane_done_q | ~lane_active_q))));
   end
 
@@ -938,8 +1031,11 @@ module sxrv_vfu #(
       src2_q         <= '0;
       src2_hi_q      <= '0;
       narrow_op_q    <= 1'b0;
+      widen_op_q     <= 1'b0;
       writes_vreg_q  <= 1'b0;
       dst_q          <= '0;
+      dst_hi_q       <= '0;
+      acc_hi_q       <= '0;
       op_supported_q <= 1'b0;
       lane_active_q  <= '0;
       lane_done_q    <= '0;
@@ -969,6 +1065,7 @@ module sxrv_vfu #(
         lane_active_q <= '0;
         lane_done_q   <= '0;
         narrow_op_q   <= 1'b0;
+        widen_op_q    <= 1'b0;
       end else begin
         if (disp_valid_i && disp_ready_o) begin
           busy_q         <= 1'b1;
@@ -977,12 +1074,16 @@ module sxrv_vfu #(
           instr_q        <= disp_req_i.instr;
           rs1_q          <= disp_req_i.rs1;
           src1_q         <= disp_req_i.pr_src1;
-          src2_q         <= disp_req_i.pr_src2;
-          src2_hi_q      <= disp_req_i.pr_src2_hi;
+          src2_q         <= disp_req_i.pr_src2_g.lo;
+          src2_hi_q      <= disp_req_i.pr_src2_g.hi;
           narrow_op_q    <= narrow_now && op_supported && !rm_fault &&
                             disp_req_i.writes_vreg;
-          dst_q          <= disp_req_i.pr_dst;
-          acc_q          <= disp_req_i.pr_acc;
+          widen_op_q     <= widen_now && op_supported && !rm_fault &&
+                            disp_req_i.writes_vreg;
+          dst_q          <= disp_req_i.pr_dst_g.lo;
+          dst_hi_q       <= disp_req_i.pr_dst_g.hi;
+          acc_q          <= disp_req_i.pr_old_g.lo;
+          acc_hi_q       <= disp_req_i.pr_old_g.hi;
           writes_vreg_q  <= disp_req_i.writes_vreg;
           op_supported_q <= op_supported;
           rm_fault_q     <= rm_fault;
@@ -1003,7 +1104,7 @@ module sxrv_vfu #(
           mask_reg_q     <= REG_W_L'(disp_req_i.pr_mask);
           for (int unsigned l = 0; l < N_LANES; l++)
             lane_active_q[l] <= op_supported && !rm_fault && disp_req_i.writes_vreg &&
-                                !narrow_now;
+                                !narrow_now && !widen_now;
         end else begin
           for (int unsigned l = 0; l < N_LANES; l++)
             if (lane_done[l]) lane_done_q[l] <= 1'b1;
@@ -1063,6 +1164,7 @@ module sxrv_vfu #(
           lane_active_q <= '0;
           lane_done_q   <= '0;
           narrow_op_q   <= 1'b0;
+          widen_op_q    <= 1'b0;
           perf_q        <= perf_q + 32'd1;
         end
       end

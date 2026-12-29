@@ -37,7 +37,12 @@ module sxrv_sequencer #(
     // but the core passes N_LANES x ELEMS so a narrow instantiation cannot advertise a VLMAX
     // wider than the lanes can address - the vector CSRs and the `vsetvl` clamp both read it
     // from here rather than from the package.
-    parameter int unsigned VL_ELEMS    = sxrv_pkg::VL_ELEMS
+    parameter int unsigned VL_ELEMS    = sxrv_pkg::VL_ELEMS,
+    // When strict internal CSR ownership is selected the sequencer owns vxrm/vstart/
+    // vxsat/vcsr and executes vector CSR instructions itself, serialised with the VIQ.
+    // The standalone core keeps the external scalar-CSR sideband (default 0); the CVA6
+    // shim selects 1 so software can program the vector CSRs through CSR instructions.
+    parameter bit CSR_INTERNAL = 1'b0
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -111,6 +116,9 @@ module sxrv_sequencer #(
     // Fixed-point saturate flag accumulated since the last clear (sticky at retire).
     output logic                        vxsat_o,
     input  logic                        vxsat_clear_i,
+    // Current architectural vxrm (2-bit fixed-point rounding mode). In the integrated
+    // CVA6 machine this is the software-programmable CSR value exported to the backend.
+    output logic [1:0]                  vxrm_o,
     // The one kill every piece of execution state has to honour, exported rather than
     // reconstructed downstream: it is flush_i, kill_valid_i *and* the sequencer's own fault
     // recovery, and a unit that only sees flush_i keeps running through a fault. The core
@@ -164,11 +172,13 @@ module sxrv_sequencer #(
   logic [sxrv_pkg::IDX_W-1:0] commit_idx;
   logic [sxrv_pkg::XID_W-1:0] commit_xid;
 
-  logic [sxrv_pkg::AR_BITS-1:0] lookup_arch [5];
-  logic [sxrv_pkg::PR_BITS-1:0] lookup_pr   [5];
-  logic [sxrv_pkg::PR_BITS-1:0] alloc_pr;
+  logic [sxrv_pkg::AR_BITS-1:0] lookup_arch [6];
+  logic [sxrv_pkg::PR_BITS-1:0] lookup_pr   [6];
+  sxrv_pkg::pr_group_t          alloc_g;
   logic                         alloc_ok;
   logic                         alloc_req;
+  logic                         widening_now, widen_illegal;
+  logic                         dst_pair_now, src2_pair_now;
 
   logic                 accept_fire;
   logic                 push_ready;
@@ -184,6 +194,22 @@ module sxrv_sequencer #(
   logic [4:0]           retire_flags;
   logic                 retire_vxsat;
   logic                 vxsat_q;
+  logic                 retire_fault_viq;
+  logic                 csr_illegal;
+  logic                 vcsr_pending;
+  logic [15:0]          vstart_arch_q;
+  logic [15:0]          vstart_spec_q;
+  logic [1:0]           vxrm_q;
+  logic [11:0]          csr_addr;
+  logic [2:0]           csr_f3;
+  logic                 csr_is_imm;
+  logic [63:0]          csr_operand;
+  logic                 csr_write_req;
+  logic                 csr_readonly_addr;
+  logic [63:0]          csr_old, csr_new_raw, csr_new, csr_mask;
+  logic                 csr_vstart_we, csr_vxsat_we, csr_vxrm_we;
+  logic                 retire_sat_ev;
+  logic                 vxsat_after_ev;
   // Sticky FP exception accumulator. RVV puts these in the scalar `fflags` CSR, which the
   // integrated machine owns; the vector unit therefore exports the accumulation and lets the
   // integration decide where it lands, instead of keeping a second copy that can disagree.
@@ -200,6 +226,12 @@ module sxrv_sequencer #(
   sxrv_pkg::viq_entry_t entry_in;
 
   assign dec       = sxrv_pkg::sxrv_decode(issue_instr_i);
+  assign widening_now  = sxrv_pkg::sxrv_is_widening(issue_instr_i);
+  assign widen_illegal = widening_now && !sxrv_pkg::sxrv_widening_group_ok(issue_instr_i);
+  assign dst_pair_now  = widening_now && !widen_illegal;
+  assign src2_pair_now = !widen_illegal &&
+                         (sxrv_pkg::sxrv_is_narrowing(issue_instr_i) ||
+                          (widening_now && sxrv_pkg::sxrv_widening_wide_vs2(issue_instr_i)));
 
   // ---------------------------------------------------------------------------
   // Fault recovery: one transaction, not a per-register patch
@@ -299,9 +331,12 @@ module sxrv_sequencer #(
   assign vl_src    = vl_valid_i ? vl_i    : csr_vl;
   assign vtype_src = vl_valid_i ? vtype_i : csr_vtype;
   // vstart is owned by the scalar CSR file (it is written by traps and CSR instructions);
-  // the sideband is the architectural value seen by the instruction being accepted.
-  assign vstart_src    = {48'd0, vstart_i};
-  assign vstart_active = (vstart_i != 16'd0) && (vstart_src < vl_src);
+  // the sideband is the architectural value seen by the instruction being accepted.  In
+  // internal-CSR mode the sequencer's own speculative copy is the architectural value, so a
+  // vector instruction resets it for younger work and a fault commits the reported restart
+  // element back into the CSR.
+  assign vstart_src    = CSR_INTERNAL ? {48'd0, vstart_spec_q} : {48'd0, vstart_i};
+  assign vstart_active = (vstart_src != 64'd0) && (vstart_src < vl_src);
 
   sxrv_vcsr #(
       .VL_ELEMS (VL_ELEMS),
@@ -335,10 +370,14 @@ module sxrv_sequencer #(
   // v0, the mask. Architectural index zero is a constant, so this port costs one map read and
   // no extra decode; it is looked up for every instruction and used only where uses_mask is set.
   assign lookup_arch[3] = '0;
-  // The high half of an EMUL=2 source group for narrowing instructions; every other
-  // operation maps this port to vs2 itself so the queue sees no new dependency.
-  assign lookup_arch[4] = sxrv_pkg::sxrv_is_narrowing(issue_instr_i)
+  // The high half of an EMUL=2 source group (narrowing, or a widening .wv/.wx vs2);
+  // every other operation maps this port to vs2 itself.
+  assign lookup_arch[4] = src2_pair_now
                           ? sxrv_pkg::AR_BITS'(dec.vs2 + 5'd1) : dec.vs2;
+  // The high half of an EMUL=2 destination group (widening): the old mapping of vd+1 is
+  // needed for tail/mask merge and for a widening multiply-add accumulator.
+  assign lookup_arch[5] = dst_pair_now
+                          ? sxrv_pkg::AR_BITS'(dec.vd + 5'd1) : dec.vd;
   // A physical register is consumed only when the instruction is *enqueued*. Gating this
   // with issue_valid alone leaks one register per cycle whenever the VIQ is full and the
   // upstream keeps issue_valid high - the leak is invisible until the free list empties and
@@ -376,6 +415,9 @@ module sxrv_sequencer #(
     if (dec.writes_vreg && sxrv_pkg::sxrv_vl0_is_noop(dec.op) &&
         ((vl_src == 64'd0) || (vstart_src >= vl_src)))
       eff_writes_vreg = 1'b0;
+    // A reserved widening register-group encoding faults precisely before renaming gets a
+    // chance to touch an out-of-range or misaligned destination group.
+    if (widen_illegal) eff_writes_vreg = 1'b0;
   end
 
   // The allocation request is the accept, not a superset of it. `issue_valid && push_ready` was
@@ -391,11 +433,14 @@ module sxrv_sequencer #(
   // happened", used by the allocator and by the map it updates.
   assign alloc_req      = accept_fire && eff_writes_vreg;
 
-  // The mask cache invalidates when a physical register is released or reallocated.
+  // The mask cache invalidates when a physical register is released or reallocated.  For a
+  // pair, the low register is the one that can carry architectural v0 (widening vd is
+  // aligned even, so v0 is always the low slot); the high slot is reported only through the
+  // RAT free bitmap and the group-aware entry bookkeeping.
   assign pr_free_valid_o  = retire_fire && retire_entry.writes_vreg;
-  assign pr_free_id_o     = retire_fault ? retire_entry.pr_dst : retire_entry.pr_old;
+  assign pr_free_id_o     = retire_fault ? retire_entry.pr_dst_g.lo : retire_entry.pr_old_g.lo;
   assign pr_alloc_valid_o = accept_fire && eff_writes_vreg;
-  assign pr_alloc_id_o    = alloc_pr;
+  assign pr_alloc_id_o    = alloc_g.lo;
 
   sxrv_rat #(
       .ARCH (sxrv_pkg::ARCH_VREGS),
@@ -405,25 +450,29 @@ module sxrv_sequencer #(
       .rst_ni        (rst_ni),
       .flush_i       (flush_all),
       .alloc_valid_i (alloc_req),
-      .alloc_arch_i  (dec.vd),
-      .alloc_pr_o    (alloc_pr),
+      .alloc_nregs_i (dst_pair_now ? 2'd2 : 2'd1),
+      .alloc_g_o     (alloc_g),
       .alloc_ok_o    (alloc_ok),
       .remap_valid_i (accept_fire && eff_writes_vreg),
+      .remap_nregs_i (dst_pair_now ? 2'd2 : 2'd1),
       .remap_arch_i  (dec.vd),
-      .remap_pr_i    (alloc_pr),
+      .remap_g_i     (alloc_g),
       // A faulted instruction retires without committing anything: its mapping never
-      // reaches the architectural map, the register it allocated goes straight back to the
+      // reaches the architectural map, the register(s) it allocated go straight back to the
       // free list, and the map it overwrote is restored. Committing a faulted op would make
       // the architectural name point at a register no unit will ever write - every later
       // read of that name then returns whatever the register happened to contain.
       .commit_valid_i(retire_fire && retire_entry.writes_vreg && !retire_fault),
+      .commit_nregs_i(retire_entry.dst_pair ? 2'd2 : 2'd1),
       .commit_arch_i (retire_entry.vd_arch),
-      .commit_pr_i   (retire_entry.pr_dst),
+      .commit_g_i    (retire_entry.pr_dst_g),
       .free_valid_i  (retire_fire && retire_entry.writes_vreg),
-      .free_pr_i     (retire_fault ? retire_entry.pr_dst : retire_entry.pr_old),
+      .free_nregs_i  (retire_entry.dst_pair ? 2'd2 : 2'd1),
+      .free_g_i      (retire_fault ? retire_entry.pr_dst_g : retire_entry.pr_old_g),
       .rollback_valid_i(retire_fire && retire_entry.writes_vreg && retire_fault),
+      .rollback_nregs_i(retire_entry.dst_pair ? 2'd2 : 2'd1),
       .rollback_arch_i (retire_entry.vd_arch),
-      .rollback_pr_i   (retire_entry.pr_old),
+      .rollback_g_i    (retire_entry.pr_old_g),
       .lookup_arch_i (lookup_arch),
       .lookup_pr_o   (lookup_pr),
       .arch_bm_o     (arch_bm_o),
@@ -436,7 +485,7 @@ module sxrv_sequencer #(
   // fault_recover as well as flush_all: the cycle the fault retires is the last cycle in
   // which accepting an instruction would be pointless, and the cycle after it is the flush.
   assign issue_ready_o  = !flush_all && !fault_recover && push_ready && !hold_i &&
-                          (!eff_writes_vreg || alloc_ok);
+                          !vcsr_pending && (!eff_writes_vreg || alloc_ok);
   // CV-X-IF: accept tells the core the instruction has been taken. Asserting it merely
   // because the instruction decodes would lose it whenever the queue is full or a
   // physical register cannot be allocated, so it is gated by the same readiness that
@@ -457,11 +506,15 @@ module sxrv_sequencer #(
     entry_in.vd_arch      = dec.vd;
     entry_in.vs1_arch     = dec.vs1;
     entry_in.vs2_arch     = dec.vs2;
-    entry_in.pr_dst       = alloc_pr;
-    entry_in.pr_old       = lookup_pr[2];
+    entry_in.pr_dst_g.lo  = alloc_g.lo;
+    entry_in.pr_dst_g.hi  = alloc_g.hi;
+    entry_in.pr_old_g.lo  = lookup_pr[2];
+    entry_in.pr_old_g.hi  = lookup_pr[5];
     entry_in.pr_src1      = lookup_pr[0];
-    entry_in.pr_src2      = lookup_pr[1];
-    entry_in.pr_src2_hi   = lookup_pr[4];
+    entry_in.pr_src2_g.lo = lookup_pr[1];
+    entry_in.pr_src2_g.hi = lookup_pr[4];
+    entry_in.dst_pair     = dst_pair_now;
+    entry_in.src2_pair    = src2_pair_now;
     // The mask is always v0, so its architectural index is a constant and only the physical
     // mapping has to be looked up.
     entry_in.pr_mask      = lookup_pr[3];
@@ -500,15 +553,16 @@ module sxrv_sequencer #(
     // reads the *same* vtype the instruction was issued with, which is the one in the entry.
     // vsetvl needs its own exemption now that it is no longer a fence: a vsetvli issued under a
     // vill configuration is the instruction that clears it, not one that faults.
-    entry_in.fault_imm    = sxrv_pkg::sxrv_vtype_vill(vtype_src) && dec.valid &&
-                            !entry_in.is_fence && !entry_in.is_vsetvl && !entry_in.is_dmawait &&
-                            !entry_in.is_mxwait;
+    entry_in.fault_imm    = widen_illegal ||
+                            (sxrv_pkg::sxrv_vtype_vill(vtype_src) && dec.valid &&
+                             !entry_in.is_fence && !entry_in.is_vsetvl &&
+                             !entry_in.is_dmawait && !entry_in.is_mxwait);
     entry_in.dma_tag      = entry_in.is_mxwait ? issue_instr_i[30:28] : dec.dma_tag;
     entry_in.rs1          = issue_rs1_i;
     entry_in.rs2          = issue_rs2_i;
     entry_in.vl           = vl_src;
     entry_in.vtype        = vtype_src;
-    entry_in.vstart       = vstart_i;
+    entry_in.vstart       = vstart_src[15:0];
     entry_in.seq          = seq_cnt;
     // A configuration instruction carries the state it *establishes*, not the state it read:
     // that is what retirement commits, and what a younger instruction in the same queue must
@@ -549,7 +603,7 @@ module sxrv_sequencer #(
       .retire_ack_i   (retire_ack),
       .retire_entry_o (retire_entry),
       .retire_data_o  (retire_data),
-      .retire_fault_o (retire_fault),
+      .retire_fault_o (retire_fault_viq),
       .retire_flags_o (retire_flags),
       .retire_vxsat_o (retire_vxsat),
       .retire_tval_o  (retire_tval),
@@ -562,7 +616,8 @@ module sxrv_sequencer #(
       .full_o         (viq_full),
       .count_o        (viq_count),
       .barrier_o      (barrier_int),
-      .dual_dispatch_o(perf_dual_pulse)
+      .dual_dispatch_o(perf_dual_pulse),
+      .vcsr_pending_o (vcsr_pending)
   );
 
   // ---------------------------------------------------------------------------
@@ -577,13 +632,80 @@ module sxrv_sequencer #(
                           (!retire_entry.wb || result_ready_i);
   assign retire_fire    = retire_valid && retire_ack;
 
-  assign result_valid_o = retire_valid && retire_entry.wb && !flush_all;
-  assign result_id_o    = retire_entry.id;
-  assign result_data_o  = retire_data;
-  assign result_rd_o    = retire_entry.rd;
+  // A vector CSR instruction's read value is the architectural state before any write it
+  // performs; a write to a read-only configuration CSR is an illegal instruction.  This
+  // decode is purely combinational on the retiring entry - all older instructions have
+  // already retired, so the architectural state here is what software must observe.
+  always_comb begin
+    csr_addr = retire_entry.instr[31:20];
+    csr_f3   = retire_entry.instr[14:12];
+    csr_is_imm = csr_f3[2];
+    csr_operand = csr_is_imm ? {59'd0, retire_entry.instr[19:15]} : retire_entry.rs1;
+    case (csr_f3)
+      3'b001, 3'b101: csr_write_req = 1'b1;                 // CSRRW / CSRRWI
+      3'b010, 3'b110: csr_write_req = (retire_entry.instr[19:15] != 5'd0);
+      3'b011, 3'b111: csr_write_req = (retire_entry.instr[19:15] != 5'd0);
+      default:        csr_write_req = 1'b0;
+    endcase
+    csr_readonly_addr = (csr_addr == sxrv_pkg::CSR_VL) ||
+                        (csr_addr == sxrv_pkg::CSR_VTYPE) ||
+                        (csr_addr == sxrv_pkg::CSR_VLENB);
+    csr_illegal = (retire_entry.op == sxrv_pkg::OP_VCSR) &&
+                  csr_write_req && csr_readonly_addr;
+    csr_old  = 64'd0;
+    csr_mask = 64'd0;
+    case (csr_addr)
+      sxrv_pkg::CSR_VSTART: begin
+        csr_old  = {48'd0, vstart_arch_q};
+        csr_mask = 64'h0000_0000_0000_FFFF;
+      end
+      sxrv_pkg::CSR_VXSAT: begin
+        csr_old  = {63'd0, vxsat_q};
+        csr_mask = 64'h1;
+      end
+      sxrv_pkg::CSR_VXRM: begin
+        csr_old  = {62'd0, vxrm_q};
+        csr_mask = 64'h3;
+      end
+      sxrv_pkg::CSR_VCSR: begin
+        csr_old  = {61'd0, vxrm_q, vxsat_q};
+        csr_mask = 64'h7;
+      end
+      sxrv_pkg::CSR_VL:    csr_old = csr_vl_arch;
+      sxrv_pkg::CSR_VTYPE: csr_old = csr_vtype_arch;
+      sxrv_pkg::CSR_VLENB: csr_old = csr_vlenb;
+      default:             csr_old = 64'd0;
+    endcase
+    case (csr_f3)
+      3'b001, 3'b101: csr_new_raw = csr_operand;
+      3'b010, 3'b110: csr_new_raw = csr_old | csr_operand;
+      3'b011, 3'b111: csr_new_raw = csr_old & ~csr_operand;
+      default:        csr_new_raw = csr_old;
+    endcase
+    csr_new = csr_new_raw & csr_mask;
+  end
+
+  assign csr_vstart_we = retire_fire && !retire_fault &&
+                         (retire_entry.op == sxrv_pkg::OP_VCSR) && csr_write_req &&
+                         (csr_addr == sxrv_pkg::CSR_VSTART);
+  assign csr_vxsat_we  = retire_fire && !retire_fault &&
+                         (retire_entry.op == sxrv_pkg::OP_VCSR) && csr_write_req &&
+                         ((csr_addr == sxrv_pkg::CSR_VXSAT) ||
+                          (csr_addr == sxrv_pkg::CSR_VCSR));
+  assign csr_vxrm_we   = retire_fire && !retire_fault &&
+                         (retire_entry.op == sxrv_pkg::OP_VCSR) && csr_write_req &&
+                         ((csr_addr == sxrv_pkg::CSR_VXRM) ||
+                          (csr_addr == sxrv_pkg::CSR_VCSR));
+
   // A faulting operation never writes a scalar register, even when its encoding has an rd
   // (dma.wait with rd != x0). It still returns a result transaction so the core can release
   // the scoreboard entry, with we = 0, and the precise fault leaves on the fault channel.
+  assign retire_fault   = retire_fault_viq | csr_illegal;
+  assign result_valid_o = retire_valid && retire_entry.wb && !flush_all;
+  assign result_id_o    = retire_entry.id;
+  assign result_data_o  = retire_entry.is_vsetvl ? retire_entry.vl :
+                          ((retire_entry.op == sxrv_pkg::OP_VCSR) ? csr_old : retire_data);
+  assign result_rd_o    = retire_entry.rd;
   assign result_we_o    = retire_entry.wb && !retire_fault;
 
   // The fault pulse belongs to the retirement edge, for writing and non-writing operations
@@ -592,18 +714,20 @@ module sxrv_sequencer #(
   assign fault_id_o     = retire_entry.id;
   // An immediate fault has no unit to report a tval, so the instruction word is the tval - the same
   // value a unit fault carries, which is what makes the two indistinguishable to software.
-  assign fault_tval_o   = retire_entry.fault_imm ? {32'h0, retire_entry.instr} : retire_tval;
+  assign fault_tval_o   = (retire_entry.fault_imm || csr_illegal)
+                          ? {32'h0, retire_entry.instr} : retire_tval;
   // An immediate fault (the decoder's, or a unit's own admission) is an illegal instruction unless
   // the unit said otherwise; a fault raised by the unit's completion carries its own cause.
-  assign fault_cause_o  = retire_entry.fault_imm
+  assign fault_cause_o  = (retire_entry.fault_imm || csr_illegal)
                           ? 4'd2
                           : (retire_cause != 4'd0 ? retire_cause : 4'd13);
   // vstart is the unit's, not the sequencer's: only the unit knows which element it stopped at, and
   // an immediate fault stopped before element zero.
-  assign fault_vstart_o = retire_entry.fault_imm ? 16'd0 : retire_vstart;
+  assign fault_vstart_o = (retire_entry.fault_imm || csr_illegal) ? 16'd0 : retire_vstart;
 
   assign fflags_o       = fflags_q;
   assign vxsat_o        = vxsat_q;
+  assign vxrm_o         = vxrm_q;
 
 `ifdef SXRV_TRACE
   // A rename trace rather than an instruction trace: the fields that decide a physical register's
@@ -615,7 +739,7 @@ module sxrv_sequencer #(
     if (retire_fire)
       $display("TRACE %0t seq retire op=%0d flags=%b acc=%b fault=%0b wr=%0b dst=%0d old=%0d free=%0d",
                $time, retire_entry.op, retire_flags, fflags_q, retire_fault,
-               retire_entry.writes_vreg, retire_entry.pr_dst, retire_entry.pr_old, free_pr_o);
+               retire_entry.writes_vreg, retire_entry.pr_dst_g.lo, retire_entry.pr_old_g.lo, free_pr_o);
 `endif
   assign empty_o        = viq_empty;
   assign full_o         = viq_full;
@@ -630,10 +754,55 @@ module sxrv_sequencer #(
     else if (retire_fire && !retire_fault) fflags_q <= fflags_q | retire_flags;
   end
 
+  // Sticky vxsat.  A CSR write is ordered by the queue (the CSR entry retires at the head,
+  // after every older vector instruction); a simultaneous legacy clear pulse and retiring
+  // saturation event must not lose the new event, so the clear applies to the old state and
+  // the retirement event ORs in on top.
+  assign retire_sat_ev   = retire_fire && !retire_fault && retire_vxsat;
+  assign vxsat_after_ev  = (vxsat_q & ~vxsat_clear_i) | retire_sat_ev;
+
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)                 vxsat_q <= 1'b0;
-    else if (vxsat_clear_i)      vxsat_q <= 1'b0;
-    else if (retire_fire && !retire_fault) vxsat_q <= vxsat_q | retire_vxsat;
+    else if (csr_vxsat_we)       vxsat_q <= csr_new[0];
+    else                         vxsat_q <= vxsat_after_ev;
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)           vxrm_q <= 2'b00;
+    else if (csr_vxrm_we)  vxrm_q <= (csr_addr == sxrv_pkg::CSR_VCSR)
+                                     ? csr_new[2:1] : csr_new[1:0];
+  end
+
+  // Speculative and architectural vstart.  The speculative copy is what the next accepted
+  // vector instruction captures; a normally completing vector instruction resets it to zero
+  // for younger work, while a fault commits the reported restart index so the handler and
+  // the re-executed instruction see it.  A flush (external kill or fault recovery) drops
+  // the speculative copy back to the committed one.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      vstart_arch_q <= 16'd0;
+      vstart_spec_q <= 16'd0;
+    end else begin
+      // Architectural copy
+      if (csr_vstart_we)
+        vstart_arch_q <= csr_new[15:0];
+      else if (retire_fire && retire_fault)
+        vstart_arch_q <= fault_vstart_o;
+      else if (retire_fire && sxrv_pkg::sxrv_resets_vstart(retire_entry.op))
+        vstart_arch_q <= 16'd0;
+
+      // Speculative copy
+      if (flush_all)
+        vstart_spec_q <= vstart_arch_q;
+      else if (csr_vstart_we)
+        vstart_spec_q <= csr_new[15:0];
+      else if (retire_fire && retire_fault)
+        vstart_spec_q <= fault_vstart_o;
+      else if (accept_fire && sxrv_pkg::sxrv_resets_vstart(dec.op))
+        vstart_spec_q <= 16'd0;
+      else if (retire_fire && sxrv_pkg::sxrv_resets_vstart(retire_entry.op))
+        vstart_spec_q <= 16'd0;
+    end
   end
 
   // ---------------------------------------------------------------------------

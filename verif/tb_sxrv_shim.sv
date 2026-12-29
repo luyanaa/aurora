@@ -194,6 +194,9 @@ module tb_sxrv_shim;
   logic [sxrv_pkg::ID_W-1:0]        fault_id;
   logic [63:0]                      fault_tval;
   logic [3:0]        fault_cause;
+  logic [15:0]       fault_vstart;
+  logic [1:0]       vxrm_out;
+  logic             vxsat_out;
 
   sxrv_cvxif_shim #(
       .DISP_PORTS    (sxrv_pkg::DISP_PORTS),
@@ -224,6 +227,7 @@ module tb_sxrv_shim;
       .fault_id_o     (fault_id),
       .fault_tval_o   (fault_tval),
       .fault_cause_o  (fault_cause),
+      .fault_vstart_o (fault_vstart),
       .busy_o         (busy),
       .empty_o        (empty),
       .count_o        (count),
@@ -236,7 +240,9 @@ module tb_sxrv_shim;
       .arch_bm_o      (arch_bm),
       .perf_accept_o  (perf_accept),
       .perf_dispatch_o(perf_dispatch),
-      .perf_dual_o    (perf_dual)
+      .perf_dual_o    (perf_dual),
+      .vxrm_o         (vxrm_out),
+      .vxsat_o        (vxsat_out)
   );
 
   // -----------------------------------------------------------------------------------
@@ -257,6 +263,16 @@ module tb_sxrv_shim;
   logic [31:0]                  vfu_instr;
   logic                         vfu_done_valid;
   sxrv_pkg::done_t              vfu_done;
+  // Knobs the CSR/ordering tests set before dispatching a VFU operation: the completion
+  // reports a saturation flag and/or a precise fault with a restart vstart.
+  logic                         force_vfu_vxsat;
+  logic                         force_vfu_fault;
+  logic [3:0]                   force_vfu_cause;
+  logic [15:0]                  force_vfu_vstart;
+  logic                         vfu_vxsat_q;
+  logic                         vfu_fault_q;
+  logic [3:0]                   vfu_cause_q;
+  logic [15:0]                  vfu_vstart_q;
 
   // The writeback value the VFU model returns. Phase 1's opcode map sends dma.wait - the
   // one operation with an x-result - to FU_VFU, so this is the value the result channel
@@ -353,18 +369,29 @@ module tb_sxrv_shim;
         vfu_idx   <= disp_req[0].idx;
         vfu_xid   <= disp_req[0].xid;
         vfu_instr <= disp_req[0].instr;
+        vfu_vxsat_q  <= force_vfu_vxsat;
+        vfu_fault_q  <= force_vfu_fault;
+        vfu_cause_q  <= force_vfu_cause;
+        vfu_vstart_q <= force_vfu_vstart;
       end else if (disp_fire[1] && (disp_req[1].fu == sxrv_pkg::FU_VFU)) begin
         vfu_busy  <= 1'b1;
         vfu_idx   <= disp_req[1].idx;
         vfu_xid   <= disp_req[1].xid;
         vfu_instr <= disp_req[1].instr;
+        vfu_vxsat_q  <= force_vfu_vxsat;
+        vfu_fault_q  <= force_vfu_fault;
+        vfu_cause_q  <= force_vfu_cause;
+        vfu_vstart_q <= force_vfu_vstart;
       end else if (vfu_busy) begin
         vfu_busy       <= 1'b0;
         vfu_done_valid <= 1'b1;
         vfu_done.idx   <= vfu_idx;
         vfu_done.xid   <= vfu_xid;
         vfu_done.data  <= VFU_VALUE;
-        vfu_done.fault <= 1'b0;
+        vfu_done.fault <= vfu_fault_q;
+        vfu_done.vxsat <= vfu_vxsat_q;
+        vfu_done.cause <= vfu_fault_q ? vfu_cause_q : 4'd0;
+        vfu_done.vstart <= vfu_fault_q ? vfu_vstart_q : 16'd0;
         vfu_done.tval  <= 64'h0;
       end
     end
@@ -379,6 +406,8 @@ module tb_sxrv_shim;
   logic           fault_seen;
   logic [7:0]     fault_seen_id;
   logic [63:0]    fault_seen_tval;
+  logic [3:0]     fault_seen_cause;
+  logic [15:0]    fault_seen_vstart;
   logic           result_seen;
   logic           ack_we_seen;      // we of the last result, whatever its source
   logic [4:0]     ack_rd_seen;      // rd of the last result
@@ -398,6 +427,8 @@ module tb_sxrv_shim;
       fault_seen       <= 1'b0;
       fault_seen_id    <= '0;
       fault_seen_tval  <= '0;
+      fault_seen_cause <= '0;
+      fault_seen_vstart <= '0;
       result_seen      <= 1'b0;
       ack_we_seen      <= 1'b0;
       ack_rd_seen      <= '0;
@@ -431,6 +462,8 @@ module tb_sxrv_shim;
         fault_seen      <= 1'b1;
         fault_seen_id   <= fault_id;
         fault_seen_tval <= fault_tval;
+        fault_seen_cause <= fault_cause;
+        fault_seen_vstart <= fault_vstart;
       end
       // One assignment to one variable: two increments in two branches of the same
       // always_ff would leave only the last one standing - the same mistake the sequencer
@@ -481,6 +514,13 @@ module tb_sxrv_shim;
     w        = cust(sxrv_pkg::OPC_CUSTOM1, sxrv_pkg::C1_DMA_WAIT, rd, 5'd0);
     w[17:15] = tag;
     dma_wait = w;
+  endfunction
+
+  // Vector CSR instruction encoder: csr address [31:20], rs1/zimm [19:15], funct3 [14:12],
+  // rd [11:7], SYSTEM opcode.  funct3: 001 CSRRW, 010 CSRRS, 011 CSRRC, 101/110/111 imm.
+  function automatic logic [31:0] csr_word(input logic [11:0] addr, input logic [2:0] f3,
+                                          input logic [4:0] rd, input logic [4:0] rs1);
+    csr_word = {addr, rs1, f3, rd, 7'b1110011};
   endfunction
 
   // One CV-X-IF transaction, completed on a rising edge on which the request is valid, the
@@ -590,6 +630,10 @@ module tb_sxrv_shim;
     flush        = 1'b0;
     ready_mask   = '0;
     dma_tag_done = '0;
+    force_vfu_vxsat = 1'b0;
+    force_vfu_fault = 1'b0;
+    force_vfu_cause = 4'd0;
+    force_vfu_vstart = 16'd0;
     repeat (5) @(negedge clk);
     rst_n = 1'b1;
     repeat (2) @(negedge clk);
@@ -920,6 +964,149 @@ module tb_sxrv_shim;
     t20_dbg = 1'b0;
     chk("T20 both transactions retire", idle_ok);
     chk("T20 two accepts, two allocations, two releases", free_pr == 8'd32);
+
+    // ---------------------------------------------------------------------------------
+    // T21: software-accessible vector CSRs through CV-X-IF (CSR_INTERNAL)
+    // ---------------------------------------------------------------------------------
+    // The shim's sequencer owns the vector CSR file so these CSR instructions are
+    // serialised against the vector queue: a read sees all older retirements and a write
+    // takes effect before any younger vector instruction is captured.
+    begin : t21_csr
+      logic [31:0] cw;
+      logic        accepted_csr;
+      logic [63:0] disp_vstart;
+      int unsigned fc;
+
+      force_vfu_vxsat = 1'b0;
+      force_vfu_fault = 1'b0;
+      ready_mask = '0;
+
+      // Reset state through software reads: vxrm=0, vxsat=0, vcsr=0.
+      cw = csr_word(sxrv_pkg::CSR_VXRM, 3'b010, 5'd5, 5'd0); // csrrs x5, vxrm, x0
+      issue(cw, 2'd0, 32'h0, 32'h0, accepted_csr);
+      chk("T21 CSR read of vxrm accepted", accepted_csr === 1'b1);
+      wait_idle(200, idle_ok);
+      chk("T21 CSR read of vxrm returns zero after reset",
+          idle_ok && result_seen_we === 1'b1 && result_seen_rd === 5'd5 &&
+          result_seen_data === 32'd0);
+
+      // CSRRW x0, vxrm, x6 with rs1=2: writes vxrm and still returns a result (rd=x0).
+      cw = csr_word(sxrv_pkg::CSR_VXRM, 3'b001, 5'd0, 5'd6);
+      issue(cw, 2'd1, 32'd2, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 CSRRW sets vxrm from software", idle_ok && vxrm_out === 2'b10);
+
+      // Read vcsr: vxrm in [2:1], vxsat in [0] -> 2'b10 << 1 = 4.
+      cw = csr_word(sxrv_pkg::CSR_VCSR, 3'b010, 5'd5, 5'd0);
+      issue(cw, 2'd2, 32'h0, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 vcsr combines vxrm at [2:1] and vxsat at [0]",
+          idle_ok && result_seen_we === 1'b1 && result_seen_data === 32'd4);
+
+      // CSRRWI x0, vxsat, 1 sets the sticky saturation bit.
+      cw = csr_word(sxrv_pkg::CSR_VXSAT, 3'b101, 5'd0, 5'd1);
+      issue(cw, 2'd3, 32'h0, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 CSRRWI sets vxsat", idle_ok && vxsat_out === 1'b1);
+
+      // CSRRW x5, vcsr, x6 with x6=001 (vxsat=1, vxrm=00): old vcsr = 100+1 = 5.
+      cw = csr_word(sxrv_pkg::CSR_VCSR, 3'b001, 5'd5, 5'd6);
+      issue(cw, 2'd0, 32'd1, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 CSRRW vcsr returns old combined value and updates both fields",
+          idle_ok && result_seen_data === 32'd5 && vxrm_out === 2'b00 && vxsat_out === 1'b1);
+
+      // CSRRC x5, vxsat, x6 with x6=1 clears vxsat; old read is 1.
+      cw = csr_word(sxrv_pkg::CSR_VXSAT, 3'b011, 5'd5, 5'd6);
+      issue(cw, 2'd1, 32'd1, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 CSRRC clears vxsat and returns the old bit",
+          idle_ok && result_seen_data === 32'd1 && vxsat_out === 1'b0);
+
+      // vlenb read is constant VLEN/8.
+      cw = csr_word(sxrv_pkg::CSR_VLENB, 3'b010, 5'd5, 5'd0);
+      issue(cw, 2'd2, 32'h0, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 reading vlenb returns VLEN/8",
+          idle_ok && result_seen_data === 64'(sxrv_pkg::VLEN_BITS / 8));
+
+      // Ordering: hold a vector operation in the queue, queue a CSR read behind it, then
+      // verify a younger issue is refused until the CSR retires; the CSR read must observe
+      // the older vector operation's saturation event.
+      ready_mask = '0;
+      force_vfu_vxsat = 1'b1;
+      issue(instr_vadd, 2'd0, 32'h0, 32'h0, accepted_csr);
+      cw = csr_word(sxrv_pkg::CSR_VXSAT, 3'b010, 5'd5, 5'd0);
+      issue(cw, 2'd1, 32'h0, 32'h0, accepted_csr);
+      chk("T21 a CSR instruction queues behind an older vector operation",
+          accepted_csr === 1'b1 && count === 5'd2);
+      @(negedge clk);
+      chk("T21 a pending vector CSR blocks younger issue",
+          resp.issue_ready === 1'b0);
+      ready_mask[sxrv_pkg::FU_VFU] = 1'b1;
+      wait_idle(400, idle_ok);
+      chk("T21 the CSR read observes the older vector op's vxsat",
+          idle_ok && result_seen_data === 32'd1 && vxsat_out === 1'b1);
+      force_vfu_vxsat = 1'b0;
+      // Clear vxsat again for the fault/vstart tests.
+      cw = csr_word(sxrv_pkg::CSR_VXSAT, 3'b001, 5'd0, 5'd6);
+      issue(cw, 2'd2, 32'd0, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 clearing vxsat by CSRRW works", idle_ok && vxsat_out === 1'b0);
+
+      // vstart write reaches the dispatch request and is reset by successful completion.
+      cw = csr_word(sxrv_pkg::CSR_VSTART, 3'b001, 5'd0, 5'd6);
+      issue(cw, 2'd3, 32'd7, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 vstart CSR write accepted", idle_ok);
+      d_base = disp_events;
+      ready_mask = '0;
+      issue(instr_vadd, 2'd0, 32'h0, 32'h0, accepted_csr);
+      ready_mask[sxrv_pkg::FU_VFU] = 1'b1;
+      wait_dispatches(d_base + 1, disp_ok);
+      disp_vstart = disp_cap[0].vstart;
+      wait_idle(400, idle_ok);
+      chk("T21 vector dispatch receives the vstart CSR value",
+          disp_ok && disp_vstart === 64'd7);
+      cw = csr_word(sxrv_pkg::CSR_VSTART, 3'b010, 5'd5, 5'd0);
+      issue(cw, 2'd1, 32'h0, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 successful vector completion resets vstart to zero",
+          idle_ok && result_seen_data === 32'd0);
+
+      // Faulting vector operation commits its restart element to the vstart CSR and exposes
+      // it on the fault channel.
+      force_vfu_fault = 1'b1;
+      force_vfu_cause = 4'd13;
+      force_vfu_vstart = 16'd3;
+      fc = faults;
+      issue(instr_vadd, 2'd2, 32'h0, 32'h0, accepted_csr);
+      wait_idle(400, idle_ok);
+      repeat (2) @(negedge clk);
+      chk("T21 faulting vector op reports cause and vstart on the fault channel",
+          (faults == fc + 1) && fault_seen_cause === 4'd13 &&
+          fault_seen_vstart === 16'd3);
+      cw = csr_word(sxrv_pkg::CSR_VSTART, 3'b010, 5'd5, 5'd0);
+      issue(cw, 2'd3, 32'h0, 32'h0, accepted_csr);
+      wait_idle(200, idle_ok);
+      chk("T21 fault commits restart element into the vstart CSR",
+          idle_ok && result_seen_data === 32'd3);
+      force_vfu_fault = 1'b0;
+      force_vfu_vstart = 16'd0;
+      force_vfu_cause = 4'd0;
+
+      // A write to a read-only configuration CSR traps precisely as illegal instruction.
+      fc = faults;
+      cw = csr_word(sxrv_pkg::CSR_VTYPE, 3'b001, 5'd5, 5'd6);
+      issue(cw, 2'd0, 32'd0, 32'h0, accepted_csr);
+      wait_idle(400, idle_ok);
+      repeat (2) @(negedge clk);
+      chk("T21 write to read-only vtype faults cause 2 with tval=instr",
+          (faults == fc + 1) && fault_seen_tval === {32'h0, cw});
+      // wait_idle after fault recovery flush
+      wait_idle(400, idle_ok);
+      chk("T21 queue drains after the illegal CSR fault", idle_ok);
+    end
 
     // ---------------------------------------------------------------------------------
     // Summary

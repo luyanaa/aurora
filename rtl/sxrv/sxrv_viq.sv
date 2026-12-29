@@ -90,7 +90,11 @@ module sxrv_viq #(
     output logic                    full_o,
     output logic [$clog2(DEPTH+1)-1:0] count_o,
     output logic                    barrier_o,
-    output logic                    dual_dispatch_o
+    output logic                    dual_dispatch_o,
+    // A vector CSR instruction is in the queue: issue is held behind it so a CSR
+    // read/write is ordered against every older vector instruction and its result
+    // cannot race a younger instruction that would be captured before it retires.
+    output logic                    vcsr_pending_o
 );
 
   localparam int unsigned IDX_W = $clog2(DEPTH);
@@ -116,6 +120,12 @@ module sxrv_viq #(
   logic                 barrier_valid;
 
   logic [IDX_W-1:0]     push_idx;
+  // Does an entry's destination group contain physical register p?  Used by the RAW scan
+  // so a consumer of either half of an EMUL=2 destination sees the producer.
+  function automatic logic prg_has(input sxrv_pkg::viq_entry_t e,
+                                   input logic [sxrv_pkg::PR_BITS-1:0] p);
+    return (e.pr_dst_g.lo == p) || (e.dst_pair && (e.pr_dst_g.hi == p));
+  endfunction
   logic [CNT_W-1:0]     age [DEPTH];
   logic                 cand [DEPTH];
   logic                 cand1 [DEPTH];
@@ -163,6 +173,12 @@ module sxrv_viq #(
   assign empty_o     = (count == '0);
   assign count_o     = CNT_W'(count);
   assign barrier_o   = barrier_valid;
+
+  always_comb begin
+    vcsr_pending_o = 1'b0;
+    for (int unsigned i = 0; i < DEPTH; i++)
+      if (ent[i].valid && (ent[i].op == sxrv_pkg::OP_VCSR)) vcsr_pending_o = 1'b1;
+  end
 
   // ---------------------------------------------------------------------------
   // Age of every slot relative to the retire head
@@ -295,7 +311,7 @@ module sxrv_viq #(
       // what waits. The old gate here held it out of the candidates until `dma_done_i` was set and
       // then let it dispatch - to an FU slot it does not have (reports/16 section 16.11.2).
       if (ent[i].is_fence || ent[i].is_vsetvl || ent[i].is_dmawait ||
-          ent[i].is_mxwait) cand[i] = 1'b0;
+          ent[i].is_mxwait || (ent[i].op == sxrv_pkg::OP_VCSR)) cand[i] = 1'b0;
       if (ent[i].fault_imm) cand[i] = 1'b0;
       // A stream consumer neither jumps the stream sequence nor enters the MXU while its logical
       // A/B pair is still being produced; a stream fault completes at the head as a precise fault.
@@ -366,6 +382,13 @@ module sxrv_viq #(
           chainable[j] = dispatched[j] && (ent[j].vl_key == ent[i].vl_key) &&
                          !ent[j].uses_mask && !ent[i].uses_mask && !ent[j].fault_imm &&
                          (ent[i].fu != sxrv_pkg::FU_HOLSU);
+          // Widening uses a cross-lane EMUL=2 destination engine whose source/old group
+          // reads are not gated per element; let those operations start only after every
+          // older producer has completed, and likewise hold younger consumers of a
+          // widening producer until it completes.
+          if (chainable[j] && (sxrv_pkg::sxrv_is_widening(ent[i].instr) ||
+                               sxrv_pkg::sxrv_is_widening(ent[j].instr)))
+            chainable[j] = 1'b0;
           // The vs1 field of a .vx or .vi instruction is a scalar register number or an
           // immediate, not a vector register, so it is not a source of this operation and
           // must not create a dependency on whichever vector register the number happens to
@@ -373,17 +396,18 @@ module sxrv_viq #(
           // would be a false one, because the lane never reads that register.
           if (ent[j].writes_vreg && !chainable[j] &&
               sxrv_pkg::sxrv_uses_vrf_sources(ent[i].op) &&
-              ((ent[j].pr_dst == ent[i].pr_src2) ||
-               (ent[j].pr_dst == ent[i].pr_src2_hi) ||
+              (prg_has(ent[j], ent[i].pr_src2_g.lo) ||
+               (ent[i].src2_pair && prg_has(ent[j], ent[i].pr_src2_g.hi)) ||
                (sxrv_int_pkg::sxrv_src1_is_vreg(ent[i].instr) &&
-                (ent[j].pr_dst == ent[i].pr_src1))))
+                prg_has(ent[j], ent[i].pr_src1))))
             cand[i] = 1'b0;
           // A read-modify-write operation also consumes the register vd names, so it
           // depends on the producer of the *old* mapping. Renaming removed the WAR hazard
           // on vd; it did not remove this RAW, and leaving it out lets an FMA dispatch
           // while the load that fills its accumulator is still in flight.
           if (ent[j].writes_vreg && ent[i].reads_vd && !chainable[j] &&
-              (ent[j].pr_dst == ent[i].pr_old))
+              (prg_has(ent[j], ent[i].pr_old_g.lo) ||
+               (ent[i].dst_pair && prg_has(ent[j], ent[i].pr_old_g.hi))))
             cand[i] = 1'b0;
           // A masked operation reads v0, which is architectural register 0 - so the dependency is
           // against any older writer of v0, whatever the operation's own registers are.
@@ -469,10 +493,12 @@ module sxrv_viq #(
       disp_req_o[p].vd_arch       = ent[sel_idx[p]].vd_arch;
       disp_req_o[p].vs1_arch      = ent[sel_idx[p]].vs1_arch;
       disp_req_o[p].vs2_arch      = ent[sel_idx[p]].vs2_arch;
-      disp_req_o[p].pr_dst        = ent[sel_idx[p]].pr_dst;
+      disp_req_o[p].pr_dst_g      = ent[sel_idx[p]].pr_dst_g;
+      disp_req_o[p].pr_old_g      = ent[sel_idx[p]].pr_old_g;
       disp_req_o[p].pr_src1       = ent[sel_idx[p]].pr_src1;
-      disp_req_o[p].pr_src2       = ent[sel_idx[p]].pr_src2;
-      disp_req_o[p].pr_src2_hi    = ent[sel_idx[p]].pr_src2_hi;
+      disp_req_o[p].pr_src2_g     = ent[sel_idx[p]].pr_src2_g;
+      disp_req_o[p].dst_pair      = ent[sel_idx[p]].dst_pair;
+      disp_req_o[p].src2_pair     = ent[sel_idx[p]].src2_pair;
       disp_req_o[p].pr_mask       = ent[sel_idx[p]].pr_mask;
       disp_req_o[p].uses_mask     = ent[sel_idx[p]].uses_mask;
       disp_req_o[p].rs1           = ent[sel_idx[p]].rs1;
@@ -483,7 +509,6 @@ module sxrv_viq #(
       disp_req_o[p].wb            = ent[sel_idx[p]].wb;
       disp_req_o[p].rd            = ent[sel_idx[p]].rd;
       disp_req_o[p].xid           = ent[sel_idx[p]].xid;
-      disp_req_o[p].pr_acc        = ent[sel_idx[p]].pr_old;
       disp_req_o[p].writes_vreg   = ent[sel_idx[p]].writes_vreg;
     end
   end
@@ -498,12 +523,12 @@ module sxrv_viq #(
     for (int unsigned p = 0; p < PORTS; p++) begin
       if (disp_fire_o[p])
         $display("TRACE %0t disp p%0d op=%0d dst=%0d s1=%0d s2=%0d acc=%0d vl=%0d",
-                 $time, p, disp_req_o[p].op, disp_req_o[p].pr_dst, disp_req_o[p].pr_src1,
-                 disp_req_o[p].pr_src2, disp_req_o[p].pr_acc, disp_req_o[p].vl);
+                 $time, p, disp_req_o[p].op, disp_req_o[p].pr_dst_g.lo, disp_req_o[p].pr_src1,
+                 disp_req_o[p].pr_src2_g.lo, disp_req_o[p].pr_old_g.lo, disp_req_o[p].vl);
     end
     if (retire_valid_o && retire_ack_i)
       $display("TRACE %0t ret  op=%0d dst=%0d acc=%0d fault=%0b data=%h",
-               $time, retire_entry_o.op, retire_entry_o.pr_dst, retire_entry_o.pr_old,
+               $time, retire_entry_o.op, retire_entry_o.pr_dst_g.lo, retire_entry_o.pr_old_g.lo,
                retire_fault_o, retire_data_o);
   end
 `endif
@@ -604,7 +629,8 @@ module sxrv_viq #(
 
       // Fence completion: the oldest entry, a fence, with every older entry retired. A vsetvl
       // completes the same way - it has no unit to report it - but it sets no barrier.
-      if (ent[head].valid && (ent[head].is_fence || ent[head].is_vsetvl) && !completed[head])
+      if (ent[head].valid && (ent[head].is_fence || ent[head].is_vsetvl ||
+                               (ent[head].op == sxrv_pkg::OP_VCSR)) && !completed[head])
         completed[head] <= 1'b1;
       // dma.wait(tag) is the third: it completes at the head, and only when the transfer it names
       // has finished or failed. Which of the two decides the trap, so the fault is latched into the

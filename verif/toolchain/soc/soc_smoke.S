@@ -45,6 +45,7 @@
 .equ FAIL_VSET,   2
 .equ FAIL_VLOAD,  3
 .equ FAIL_VRESULT, 4
+.equ FAIL_CSR,    5
 
 _start:
     # The ISA says an FP or vector instruction raises an illegal-instruction exception while
@@ -120,6 +121,57 @@ _start:
     # wait on, or coherency); reports/15 section 15.40 records that as an open item instead of
     # leaving a check that depends on timing.
 
+    # ------------------------------------------------------------------ stage 3: vector CSRs
+    # These go through the CVA6 id_stage passthrough and the sequencer's internal vector
+    # CSR file; a scalar CSR read/write is ordered against the vector queue (overlay patch
+    # 0006 and report 21).  vlenb is VLEN/8 = 2048 for the 16384-bit register.
+    csrr    t0, vlenb
+    li      t1, 2048
+    bne     t0, t1, fail_csr
+    csrr    t0, vl
+    li      t1, 8
+    bne     t0, t1, fail_csr
+    csrr    t0, vtype
+    li      t1, 0xD8
+    bne     t0, t1, fail_csr
+    csrr    t0, vxrm
+    bnez    t0, fail_csr
+    li      t0, 2
+    csrw    vxrm, t0
+    csrr    t1, vxrm
+    bne     t0, t1, fail_csr
+    csrr    t1, vcsr
+    li      t2, 4
+    bne     t1, t2, fail_csr
+    li      t0, 1
+    csrw    vxsat, t0
+    csrr    t1, vxsat
+    bne     t1, t0, fail_csr
+    csrrc   t1, vxsat, t0
+    bne     t1, t0, fail_csr
+    csrr    t1, vxsat
+    bnez    t1, fail_csr
+    li      t0, 5
+    csrw    vcsr, t0
+    csrr    t1, vcsr
+    bne     t1, t0, fail_csr
+    csrr    t1, vxrm
+    li      t2, 2
+    bne     t1, t2, fail_csr
+    csrr    t1, vxsat
+    li      t2, 1
+    bne     t1, t2, fail_csr
+    csrw    vcsr, zero
+    csrr    t1, vcsr
+    bnez    t1, fail_csr
+    li      t0, 3
+    csrw    vstart, t0
+    csrr    t1, vstart
+    bne     t1, t0, fail_csr
+    vadd.vv v5, v1, v2
+    csrr    t1, vstart
+    bnez    t1, fail_csr
+
     # ------------------------------------------------------------------ done
     li      t0, DONE_ADDR
     li      t1, DONE_MAGIC
@@ -142,6 +194,9 @@ fail_vload:
     j       fail
 fail_vresult:
     li      a0, FAIL_VRESULT
+    j       fail
+fail_csr:
+    li      a0, FAIL_CSR
 fail:
     li      t0, FAIL_ADDR
     sd      a0, 0(t0)
