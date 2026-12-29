@@ -90,7 +90,13 @@ module sxrv_int_alu #(
     input  sxrv_int_pkg::alu_func_e   func_i,
     // Signed comparison, for the min/max functions.
     input  logic                  signed_i,
+    // Old destination (the accumulator/merge source) for the multiply-add group.
+    input  logic [63:0]           acc_i,
+    // Fixed-point rounding mode vxrm[1:0] (00 rnu, 01 rne, 10 rdn, 11 rod).
+    input  logic [1:0]            vxrm_i,
     output logic [63:0]           result_o,
+    // Per-slot saturation event for the saturating fixed-point operations.
+    output logic [MAX_EPG-1:0]    sat_o,
     // The compare group's result: one bit per element slot, the predicate of that element.
     //
     // The compare group does not produce a vector of elements - it produces a mask, and a
@@ -114,19 +120,88 @@ module sxrv_int_alu #(
   // two groups are later milestones, and the flags are computed and held here in the
   // meantime (see the sink at the end of the module).
   // ---------------------------------------------------------------------------
-  logic [63:0]        add_result;
+  // ---------------------------------------------------------------------------
+  // Fixed-point helpers and the multiplier leaf
+  // ---------------------------------------------------------------------------
+  logic [63:0] add_result;
   logic [MAX_EPG-1:0] add_carry, add_borrow, add_overflow, add_equal;
   logic [MAX_EPG-1:0] add_less_s, add_less_u;
 
+  // The integer multiplier is a leaf of its own. Its operands are muxed because vmadd /
+  // vnmsub multiply vs1 by the old destination, while the other forms multiply vs2 by vs1.
+  logic [63:0] mul_a, mul_b;
+  logic        mul_signed_a, mul_signed_b;
+  logic [63:0] mul_low_r, mul_high_r;
+  logic        is_mulacc;
+
+  always_comb begin
+    mul_a = a_i;
+    mul_b = b_i;
+    if ((func_i == sxrv_int_pkg::AF_MADD) || (func_i == sxrv_int_pkg::AF_NMSUB)) begin
+      mul_a = b_i;
+      mul_b = acc_i;
+    end
+    mul_signed_a = 1'b0;
+    mul_signed_b = 1'b0;
+    case (func_i)
+      sxrv_int_pkg::AF_MULH,
+      sxrv_int_pkg::AF_SMUL: begin
+        mul_signed_a = 1'b1;
+        mul_signed_b = 1'b1;
+      end
+      sxrv_int_pkg::AF_MULHSU: begin
+        mul_signed_a = 1'b1;
+        mul_signed_b = 1'b0;
+      end
+      sxrv_int_pkg::AF_MULHU: begin
+        mul_signed_a = 1'b0;
+        mul_signed_b = 1'b0;
+      end
+      default: ;
+    endcase
+  end
+
+  sxrv_int_mul #(
+      .MAX_EPG (MAX_EPG)
+  ) u_mul (
+      .a_i        (mul_a),
+      .b_i        (mul_b),
+      .elem_bits_i(elem_bits_i),
+      .signed_a_i (mul_signed_a),
+      .signed_b_i (mul_signed_b),
+      .low_o      (mul_low_r),
+      .high_o     (mul_high_r)
+  );
+
   // vrsub is vs1 - vs2, so the operands enter the adder the other way round. Everything
-  // else keeps RVV's order: vs2 op vs1.
-  logic        is_rsub, is_sub;
+  // else keeps RVV's order: vs2 op vs1.  The multiply-add group reuses the same adder:
+  // addend +/- low(product), with the addend selected per operation.
+  logic        is_rsub, is_sub, is_sat_sub, is_mulsub;
   logic [63:0] adder_a, adder_b;
 
-  assign is_rsub = (func_i == sxrv_int_pkg::AF_RSUB);
-  assign is_sub  = (func_i == sxrv_int_pkg::AF_SUB) || is_rsub;
-  assign adder_a = is_rsub ? b_i : a_i;
-  assign adder_b = is_rsub ? a_i : b_i;
+  assign is_rsub   = (func_i == sxrv_int_pkg::AF_RSUB);
+  assign is_sat_sub = (func_i == sxrv_int_pkg::AF_VSSUB) || (func_i == sxrv_int_pkg::AF_VSSUBU);
+  assign is_mulacc = (func_i == sxrv_int_pkg::AF_MACC) || (func_i == sxrv_int_pkg::AF_NMSAC) ||
+                     (func_i == sxrv_int_pkg::AF_MADD) || (func_i == sxrv_int_pkg::AF_NMSUB);
+  assign is_mulsub = (func_i == sxrv_int_pkg::AF_NMSAC) || (func_i == sxrv_int_pkg::AF_NMSUB);
+  assign is_sub    = (func_i == sxrv_int_pkg::AF_SUB) || is_rsub || is_sat_sub || is_mulsub;
+
+  always_comb begin
+    adder_a = a_i;
+    adder_b = b_i;
+    if (is_rsub) begin
+      adder_a = b_i;
+      adder_b = a_i;
+    end else if (is_mulacc) begin
+      if ((func_i == sxrv_int_pkg::AF_MACC) || (func_i == sxrv_int_pkg::AF_NMSAC)) begin
+        adder_a = acc_i;
+        adder_b = mul_low_r;
+      end else begin
+        adder_a = a_i;
+        adder_b = mul_low_r;
+      end
+    end
+  end
 
   sxrv_int_adder #(
       .MAX_EPG (MAX_EPG),
@@ -212,6 +287,8 @@ module sxrv_int_alu #(
   // the shifter's structure at all.
   // ---------------------------------------------------------------------------
   logic [1:0]         shift_op;
+  logic [2:0]         shift_rmode;
+  logic               shift_round;
   logic [63:0]        shift_result;
   logic [MAX_EPG-1:0] shift_guard, shift_sticky, shift_lsb;
 
@@ -220,10 +297,25 @@ module sxrv_int_alu #(
   always_comb begin
     case (func_i)
       sxrv_int_pkg::AF_SLL:  shift_op = 2'd2;
-      sxrv_int_pkg::AF_SRA:  shift_op = 2'd1;
+      sxrv_int_pkg::AF_SRA,
+      sxrv_int_pkg::AF_SSRA: shift_op = 2'd1;
       default:               shift_op = 2'd0;
     endcase
   end
+
+  // Map the architectural 2-bit vxrm to the shifter's 3-bit rounding selector. The
+  // selector's saturating-adder definition is in sxrv_int_shift: 0 rne, 1 rdn/truncate,
+  // 4 round-nearest-up (increment on guard), 5 round-to-odd.
+  always_comb begin
+    case (vxrm_i)
+      2'b00:   shift_rmode = 3'd4;   // rnu: inc = guard
+      2'b01:   shift_rmode = 3'd0;   // rne
+      2'b10:   shift_rmode = 3'd1;   // rdn
+      default: shift_rmode = 3'd5;   // rod
+    endcase
+  end
+  assign shift_round = (func_i == sxrv_int_pkg::AF_SSRL) ||
+                       (func_i == sxrv_int_pkg::AF_SSRA);
 
   sxrv_int_shift #(
       .MAX_EPG (MAX_EPG)
@@ -232,11 +324,8 @@ module sxrv_int_alu #(
       .b_i            (b_i),
       .elem_bits_i    (elem_bits_i),
       .op_i           (shift_op),
-      // The rounding mode and the rounding decision belong to the fixed-point group.
-      // No rounding shift is decoded yet, so both are off: the guard and the sticky bit
-      // are reported, and nothing is rounded.
-      .rmode_i        (3'd0),
-      .round_i        (1'b0),
+      .rmode_i        (shift_rmode),
+      .round_i        (shift_round),
       .result_o       (shift_result),
       .guard_o        (shift_guard),
       .sticky_o       (shift_sticky),
@@ -297,58 +386,45 @@ module sxrv_int_alu #(
   end
 
   // ---------------------------------------------------------------------------
-  // The multiply: per element, because a product's high half carries into the next one
-  //
-  // The low half of an element's product is not the low half of the granule's product,
-  // so the multiply cannot be a granule-wide operation - see the header. The product is
-  // truncated to the element's width, which is the low half of the product: the high
-  // half belongs to the widening multiply (vmulh), not to this one.
-  //
-  // The multiplication is done at 64 bits and truncated afterwards, rather than at the
-  // element's width, because a multiply at the element's width in SystemVerilog is a
-  // multiply *in* that width: the operands would be widened by the assignment and the
-  // product would be a full-width one, whose high bits would land in the next element.
+  // Fixed-point arithmetic: the saturating, averaging and fractional multiply logic is
+  // a width-partitioned leaf of its own (sxrv_int_fixed).
   // ---------------------------------------------------------------------------
-  function automatic logic [63:0] mul_elem(input logic [63:0] a,
-                                           input logic [63:0] b,
-                                           input logic [6:0]  w);
-    logic [63:0] mask;
-    logic [63:0] r;
-    begin
-      mask = (w == 7'd64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << w) - 64'd1);
-      r    = ((a & mask) * (b & mask)) & mask;
-      mul_elem = r;
-    end
-  endfunction
+  logic [63:0] sat_result;
+  logic [63:0] avg_result;
+  logic [63:0] smul_result;
+  logic [7:0]  fixed_sat_flags;
 
-  logic [63:0] mul_result;
-  // The product of one element, at the width of the element. The multiplication is done at
-  // 64 bits and cut afterwards, so the caller's slice is the only thing that narrows it -
-  // a call that passed a narrow slice into a 64-bit argument would be widened first, and
-  // the widening is the warning the lint would (rightly) raise.
-  logic [63:0] mul_tmp;
+  sxrv_int_fixed #(
+      .MAX_EPG (MAX_EPG)
+  ) u_fixed (
+      .a_i         (a_i),
+      .b_i         (b_i),
+      .acc_i       (acc_i),
+      .add_result  (add_result),
+      .add_carry   (8'(add_carry)),
+      .add_borrow  (8'(add_borrow)),
+      .add_overflow(8'(add_overflow)),
+      .mul_low     (mul_low_r),
+      .mul_high    (mul_high_r),
+      .elem_bits_i (elem_bits_i),
+      .func_i      (func_i),
+      .vxrm_i      (vxrm_i),
+      .sat_result  (sat_result),
+      .avg_result  (avg_result),
+      .smul_result (smul_result),
+      .sat_flags   (fixed_sat_flags)
+  );
 
-  always_comb begin
-    mul_result = '0;
-    mul_tmp    = '0;
-    case (elem_bits_i)
-      3'b000: for (int i = 0; i < 8; i++) begin
-        mul_tmp = mul_elem({56'd0, a_i[i*8 +: 8]}, {56'd0, b_i[i*8 +: 8]}, 7'd8);
-        mul_result[i*8 +: 8] = mul_tmp[7:0];
-      end
-      3'b001: for (int i = 0; i < 4; i++) begin
-        mul_tmp = mul_elem({48'd0, a_i[i*16 +: 16]}, {48'd0, b_i[i*16 +: 16]}, 7'd16);
-        mul_result[i*16 +: 16] = mul_tmp[15:0];
-      end
-      3'b010: begin
-        mul_tmp = mul_elem({32'd0, a_i[31:0]},  {32'd0, b_i[31:0]},  7'd32);
-        mul_result[31:0] = mul_tmp[31:0];
-        mul_tmp = mul_elem({32'd0, a_i[63:32]}, {32'd0, b_i[63:32]}, 7'd32);
-        mul_result[63:32] = mul_tmp[31:0];
-      end
-      default: mul_result = mul_elem(a_i, b_i, 7'd64);
-    endcase
-  end
+  // The multiply-accumulate and saturating-average results are already in add_result or
+  // avg_result; multiply high uses the multiplier's high output.
+  logic [63:0] mulh_result;
+  assign mulh_result = ((func_i == sxrv_int_pkg::AF_MULH) ||
+                        (func_i == sxrv_int_pkg::AF_MULHU) ||
+                        (func_i == sxrv_int_pkg::AF_MULHSU)) ? mul_high_r : mul_low_r;
+
+  // The saturation event of this instruction: from the fixed-point leaf. Slots past the
+  // active element count are never set by the leaf.
+  assign sat_o = fixed_sat_flags[MAX_EPG-1:0];
 
   // ---------------------------------------------------------------------------
   // The result
@@ -371,8 +447,26 @@ module sxrv_int_alu #(
       sxrv_int_pkg::AF_MOVE:  result_o = b_i;
       sxrv_int_pkg::AF_SLL,
       sxrv_int_pkg::AF_SRL,
-      sxrv_int_pkg::AF_SRA:   result_o = shift_result;
-      sxrv_int_pkg::AF_MUL:   result_o = mul_result;
+      sxrv_int_pkg::AF_SRA,
+      sxrv_int_pkg::AF_SSRL,
+      sxrv_int_pkg::AF_SSRA:  result_o = shift_result;
+      sxrv_int_pkg::AF_MUL,
+      sxrv_int_pkg::AF_MULHU,
+      sxrv_int_pkg::AF_MULH,
+      sxrv_int_pkg::AF_MULHSU: result_o = mulh_result;
+      sxrv_int_pkg::AF_MACC,
+      sxrv_int_pkg::AF_NMSAC,
+      sxrv_int_pkg::AF_MADD,
+      sxrv_int_pkg::AF_NMSUB: result_o = add_result;
+      sxrv_int_pkg::AF_VSADDU,
+      sxrv_int_pkg::AF_VSADD,
+      sxrv_int_pkg::AF_VSSUBU,
+      sxrv_int_pkg::AF_VSSUB: result_o = sat_result;
+      sxrv_int_pkg::AF_AADDU,
+      sxrv_int_pkg::AF_AADD,
+      sxrv_int_pkg::AF_ASUBU,
+      sxrv_int_pkg::AF_ASUB:  result_o = avg_result;
+      sxrv_int_pkg::AF_SMUL:  result_o = smul_result;
       // The compare group has no vector result: its result is the mask, which leaves
       // through `mask_o`. The result port is zero rather than the operand, so that a
       // consumer that ignores the mask cannot mistake the operand for an answer.
@@ -398,8 +492,7 @@ module sxrv_int_alu #(
   /* verilator lint_off UNUSEDSIGNAL */
   logic unused_flags;
   /* verilator lint_on UNUSEDSIGNAL */
-  assign unused_flags = ^{add_carry, add_borrow, add_overflow,
-                          shift_guard, shift_sticky, shift_lsb};
+  assign unused_flags = ^{add_borrow, shift_guard, shift_sticky, shift_lsb, fixed_sat_flags};
 
 endmodule
 

@@ -188,6 +188,7 @@ module sxrv_memctx (
     park_done.data  = '0;
     park_done.fault = 1'b0;
     park_done.flags = '0;
+    park_done.vxsat = 1'b0;
     park_done.tval  = '0;
     park_done.cause  = 4'd0;
     park_done.vstart = '0;

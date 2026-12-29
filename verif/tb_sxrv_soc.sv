@@ -370,6 +370,7 @@ module tb_sxrv_soc;
       .dma_kind_o        (),
       .dma_ack_i         ('0),
       .frm_i             (3'b000),
+      .vxrm_i            (2'b00),
       .perf_elem_o       (vec_perf_elem),
       .perf_compute_o    (vec_perf_compute),
       .perf_stall_o      (vec_perf_stall)

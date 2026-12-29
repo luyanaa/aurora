@@ -52,6 +52,10 @@ module sxrv_int_shift #(
 );
 
   // Per-stage element-boundary control, and the per-element control bits.
+  // These are built with generate/continuous assignments rather than a procedural
+  // double loop: every bit is a constant-position expression of the width code, and a
+  // procedural loop over 6 stages x 64 bits made the yosys proc_mux pass build a huge
+  // decision tree (and delayed the formal proof by seconds for every invocation).
   logic [63:0] keep_r [0:5];        // right shift: bit p takes old p+d
   logic [63:0] keep_l [0:5];        // left  shift: bit p takes old p-d
   logic [63:0] sel    [0:5];        // this element's shift amount has bit j set
@@ -61,95 +65,73 @@ module sxrv_int_shift #(
   logic [63:0] elem_base_mask;      // one bit at each element's LSB position
   logic [63:0] elem_top_mask;       // one bit at each element's MSB position
 
-  always_comb begin
-    sign_bits      = 64'd0;
-    elem_base_mask = 64'd0;
-    elem_top_mask  = 64'd0;
-    for (int j = 0; j < 6; j++) begin
-      keep_r[j] = 64'd0;
-      keep_l[j] = 64'd0;
-      sel[j]    = 64'd0;
-      gsrc_r[j] = 64'd0;
-      gsrc_l[j] = 64'd0;
-    end
+  generate
+    for (genvar gj = 0; gj < 6; gj++) begin : g_stage_ctrl
+      for (genvar gp = 0; gp < 64; gp++) begin : g_bit_ctrl
+        localparam int d = 1 << gj;
+        localparam bit KR8  = (gj < 3) && ((gp % 8)  < (8  - d));
+        localparam bit KR16 = (gj < 4) && ((gp % 16) < (16 - d));
+        localparam bit KR32 = (gj < 5) && ((gp % 32) < (32 - d));
+        localparam bit KR64 =            ((gp % 64) < (64 - d));
+        localparam bit KL8  = (gj < 3) && ((gp % 8)  >= d);
+        localparam bit KL16 = (gj < 4) && ((gp % 16) >= d);
+        localparam bit KL32 = (gj < 5) && ((gp % 32) >= d);
+        localparam bit KL64 =            ((gp % 64) >= d);
+        localparam bit GR8  = (gj < 3) && ((gp % 8)  == (d - 1));
+        localparam bit GR16 = (gj < 4) && ((gp % 16) == (d - 1));
+        localparam bit GR32 = (gj < 5) && ((gp % 32) == (d - 1));
+        localparam bit GR64 =            ((gp % 64) == (d - 1));
+        localparam bit GL8  = (gj < 3) && ((gp % 8)  == (8  - d));
+        localparam bit GL16 = (gj < 4) && ((gp % 16) == (16 - d));
+        localparam bit GL32 = (gj < 5) && ((gp % 32) == (32 - d));
+        localparam bit GL64 =            ((gp % 64) == (64 - d));
+        localparam int S8  = (gp / 8)  * 8  + 7;
+        localparam int S16 = (gp / 16) * 16 + 15;
+        localparam int S32 = (gp / 32) * 32 + 31;
+        localparam int S64 = 63;
+        localparam int B8  = (gp / 8)  * 8  + gj;
+        localparam int B16 = (gp / 16) * 16 + gj;
+        localparam int B32 = (gp / 32) * 32 + gj;
+        localparam int B64 = gj;
 
-    case (elem_bits_i)
-      3'b000: begin // SEW 8: eight elements, 3-stage amounts
-        for (int k = 0; k < 8; k++) begin
-          elem_base_mask[k*8]    = 1'b1;
-          elem_top_mask [k*8+7]  = 1'b1;
-          for (int p = 0; p < 8; p++) begin
-            sign_bits[k*8+p] = a_i[k*8+7];
-            for (int j = 0; j < 6; j++) begin
-              if (j < 3) begin
-                sel[j][k*8+p] = b_i[k*8+j];
-                if (p < 8 - (1 << j)) keep_r[j][k*8+p] = 1'b1;
-                if (p >= (1 << j))    keep_l[j][k*8+p] = 1'b1;
-              end
-            end
-          end
-          for (int j = 0; j < 3; j++) begin
-            gsrc_r[j][k*8 + (1 << j) - 1] = 1'b1;
-            gsrc_l[j][k*8 + 8 - (1 << j)] = 1'b1;
-          end
-        end
+        assign keep_r[gj][gp] = (elem_bits_i == 3'b000) ? KR8 :
+                                (elem_bits_i == 3'b001) ? KR16 :
+                                (elem_bits_i == 3'b010) ? KR32 : KR64;
+        assign keep_l[gj][gp] = (elem_bits_i == 3'b000) ? KL8 :
+                                (elem_bits_i == 3'b001) ? KL16 :
+                                (elem_bits_i == 3'b010) ? KL32 : KL64;
+        assign gsrc_r[gj][gp] = (elem_bits_i == 3'b000) ? GR8 :
+                                (elem_bits_i == 3'b001) ? GR16 :
+                                (elem_bits_i == 3'b010) ? GR32 : GR64;
+        assign gsrc_l[gj][gp] = (elem_bits_i == 3'b000) ? GL8 :
+                                (elem_bits_i == 3'b001) ? GL16 :
+                                (elem_bits_i == 3'b010) ? GL32 : GL64;
+        assign sel[gj][gp]    = (elem_bits_i == 3'b000) ? ((gj < 3) ? b_i[B8]  : 1'b0) :
+                                (elem_bits_i == 3'b001) ? ((gj < 4) ? b_i[B16] : 1'b0) :
+                                (elem_bits_i == 3'b010) ? ((gj < 5) ? b_i[B32] : 1'b0) :
+                                                          b_i[B64];
+        assign sign_bits[gp]  = (elem_bits_i == 3'b000) ? a_i[S8] :
+                                (elem_bits_i == 3'b001) ? a_i[S16] :
+                                (elem_bits_i == 3'b010) ? a_i[S32] : a_i[S64];
       end
-      3'b001: begin // SEW 16: four elements, 4-stage amounts
-        for (int k = 0; k < 4; k++) begin
-          elem_base_mask[k*16]    = 1'b1;
-          elem_top_mask [k*16+15] = 1'b1;
-          for (int p = 0; p < 16; p++) begin
-            sign_bits[k*16+p] = a_i[k*16+15];
-            for (int j = 0; j < 6; j++) begin
-              if (j < 4) begin
-                sel[j][k*16+p] = b_i[k*16+j];
-                if (p < 16 - (1 << j)) keep_r[j][k*16+p] = 1'b1;
-                if (p >= (1 << j))     keep_l[j][k*16+p] = 1'b1;
-              end
-            end
-          end
-          for (int j = 0; j < 4; j++) begin
-            gsrc_r[j][k*16 + (1 << j) - 1] = 1'b1;
-            gsrc_l[j][k*16 + 16 - (1 << j)] = 1'b1;
-          end
-        end
-      end
-      3'b010: begin // SEW 32: two elements, 5-stage amounts
-        for (int k = 0; k < 2; k++) begin
-          elem_base_mask[k*32]    = 1'b1;
-          elem_top_mask [k*32+31] = 1'b1;
-          for (int p = 0; p < 32; p++) begin
-            sign_bits[k*32+p] = a_i[k*32+31];
-            for (int j = 0; j < 6; j++) begin
-              if (j < 5) begin
-                sel[j][k*32+p] = b_i[k*32+j];
-                if (p < 32 - (1 << j)) keep_r[j][k*32+p] = 1'b1;
-                if (p >= (1 << j))     keep_l[j][k*32+p] = 1'b1;
-              end
-            end
-          end
-          for (int j = 0; j < 5; j++) begin
-            gsrc_r[j][k*32 + (1 << j) - 1] = 1'b1;
-            gsrc_l[j][k*32 + 32 - (1 << j)] = 1'b1;
-          end
-        end
-      end
-      default: begin // SEW 64: one element, 6-stage amount
-        elem_base_mask[0]  = 1'b1;
-        elem_top_mask [63] = 1'b1;
-        for (int j = 0; j < 6; j++) begin
-          sel[j] = {64{b_i[j]}};
-          for (int p = 0; p < 64; p++) begin
-            sign_bits[p] = a_i[63];
-            if (p < 64 - (1 << j)) keep_r[j][p] = 1'b1;
-            if (p >= (1 << j))     keep_l[j][p] = 1'b1;
-          end
-          gsrc_r[j][(1 << j) - 1] = 1'b1;
-          gsrc_l[j][64 - (1 << j)] = 1'b1;
-        end
-      end
-    endcase
-  end
+    end
+    for (genvar gp = 0; gp < 64; gp++) begin : g_masks
+      localparam bit EB8  = ((gp % 8)  == 0);
+      localparam bit EB16 = ((gp % 16) == 0);
+      localparam bit EB32 = ((gp % 32) == 0);
+      localparam bit EB64 = ((gp % 64) == 0);
+      localparam bit ET8  = ((gp % 8)  == 7);
+      localparam bit ET16 = ((gp % 16) == 15);
+      localparam bit ET32 = ((gp % 32) == 31);
+      localparam bit ET64 = ((gp % 64) == 63);
+      assign elem_base_mask[gp] = (elem_bits_i == 3'b000) ? EB8 :
+                                  (elem_bits_i == 3'b001) ? EB16 :
+                                  (elem_bits_i == 3'b010) ? EB32 : EB64;
+      assign elem_top_mask[gp]  = (elem_bits_i == 3'b000) ? ET8 :
+                                  (elem_bits_i == 3'b001) ? ET16 :
+                                  (elem_bits_i == 3'b010) ? ET32 : ET64;
+    end
+  endgenerate
 
   // The shared six-stage barrel shifter, plus guard/sticky collection from the bits
   // each stage drops at the element boundary.
@@ -266,6 +248,7 @@ module sxrv_int_shift #(
           3'd1:    inc[k] = 1'b0;
           3'd2:    inc[k] = (guard_pack[k] || sticky_pack[k]) && sign_pack[k];
           3'd3:    inc[k] = (guard_pack[k] || sticky_pack[k]) && !sign_pack[k];
+          3'd5:    inc[k] = !lsb_pack[k] && (guard_pack[k] || sticky_pack[k]); // rod
           default: inc[k] = guard_pack[k];
         endcase
       end

@@ -80,6 +80,7 @@ module tb_sxrv_core #(
   logic [31:0]      i_instr;
   logic [7:0]       i_id;
   logic [63:0]      i_rs1, i_rs2, i_vl, i_vtype;
+  logic [15:0]      i_vstart;
 
   // Result / fault
   logic             r_valid, r_ready, r_we;
@@ -128,6 +129,9 @@ module tb_sxrv_core #(
   logic [2:0]        frm = 3'b000;    // rounding mode side band, as the overlay will drive it
   logic [4:0]        fflags;          // sticky FP flags out of the sequencer
   logic              fflags_clear;    // software's fflags write, pulsed by T4c
+  logic [1:0]        vxrm = 2'b00;    // fixed-point rounding mode sideband
+  logic              vxsat;           // sticky fixed-point saturation flag
+  logic              vxsat_clear = 1'b0;
   logic              tb_flush;        // the redirect CVA6 would drive: a kill with no fault behind it
 
   sxrv_core #(
@@ -148,6 +152,7 @@ module tb_sxrv_core #(
       .issue_rs2_i     (i_rs2),
       .vl_i            (i_vl),
       .vtype_i         (i_vtype),
+      .vstart_i        (i_vstart),
       .kill_valid_i    (1'b0),
       .kill_id_i       (8'h0),
       .flush_i         (tb_flush),
@@ -225,6 +230,9 @@ module tb_sxrv_core #(
       .frm_i           (frm),
       .fflags_o        (fflags),
       .fflags_clear_i  (fflags_clear),
+      .vxrm_i          (vxrm),
+      .vxsat_o         (vxsat),
+      .vxsat_clear_i   (vxsat_clear),
       .empty_o         (empty),
       .viq_count_o     (viq_count),
       .free_pr_o       (free_pr),
@@ -469,6 +477,7 @@ module tb_sxrv_core #(
       .issue_rs2_i     ('0),
       .vl_i            (i8_vl),
       .vtype_i         (64'h18),
+      .vstart_i       (16'd0),
       .kill_valid_i    (1'b0),
       .kill_id_i       (8'h0),
       .flush_i         (1'b0),
@@ -525,6 +534,9 @@ module tb_sxrv_core #(
       .frm_i           (3'b000),
       .fflags_o        (),
       .fflags_clear_i  (1'b0),
+      .vxrm_i          (2'b00),
+      .vxsat_o         (),
+      .vxsat_clear_i   (1'b0),
       .empty_o         (),
       .viq_count_o     (),
       .free_pr_o       (),
@@ -740,6 +752,193 @@ module tb_sxrv_core #(
   function automatic logic [31:0] enc_opv_fp_m(input logic [5:0] f6, input logic [4:0] vd,
                                                input logic [4:0] vs1, input logic [4:0] vs2);
     return {f6, 1'b0, vs2, vs1, sxrv_pkg::F3_OPFVV, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // Format-explicit encoders for the fixed-point and multiply groups. Architectural
+  // operand order is (vd, vs2, vs1/rs1/uimm); the encoding puts vs2 in bits [24:20] and
+  // the second source in [19:15].
+  function automatic logic [31:0] enc_vvv(input logic [5:0] f6, input logic [2:0] f3,
+                                           input logic [4:0] vd, input logic [4:0] vs2,
+                                           input logic [4:0] vs1);
+    return {f6, 1'b1, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vvv_m(input logic [5:0] f6, input logic [2:0] f3,
+                                             input logic [4:0] vd, input logic [4:0] vs2,
+                                             input logic [4:0] vs1);
+    return {f6, 1'b0, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vvx(input logic [5:0] f6, input logic [2:0] f3,
+                                           input logic [4:0] vd, input logic [4:0] vs2,
+                                           input logic [4:0] rs1);
+    return {f6, 1'b1, vs2, rs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vvi(input logic [5:0] f6, input logic [2:0] f3,
+                                           input logic [4:0] vd, input logic [4:0] vs2,
+                                           input logic [4:0] imm);
+    return {f6, 1'b1, vs2, imm, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [63:0] t49_val(input int unsigned w, input int unsigned i,
+                                          input int unsigned sel);
+    logic [63:0] mask, v;
+    begin
+      mask = (w == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << w) - 64'd1);
+      case (sel)
+        0: case (i % 8)
+             0: v = mask;
+             1: v = 64'd1 << (w-1);
+             2: v = (64'd1 << (w-1)) - 64'd1;
+             3: v = 64'd0;
+             4: v = {8{8'h55}};
+             5: v = {8{8'hAA}};
+             6: v = 64'd1;
+             default: v = 64'(i * 37 + 17);
+           endcase
+        1: case (i % 8)
+             0: v = 64'd1;
+             1: v = 64'd1 << (w-1);
+             2: v = {8{8'h80}};
+             3: v = mask;
+             4: v = 64'd3;
+             5: v = 64'd7;
+             6: v = {8{8'h7F}};
+             default: v = 64'(i * 51 + 5);
+           endcase
+        default: case (i % 8)
+             0: v = 64'd0;
+             1: v = {8{8'h11}};
+             2: v = {8{8'h80}};
+             3: v = {8{8'h7F}};
+             4: v = 64'd1;
+             default: v = 64'(i * 29 + 9);
+           endcase
+      endcase
+      t49_val = v & mask;
+    end
+  endfunction
+
+  function automatic logic t49_fx_inc(input logic g, input logic st,
+                                      input logic lsb, input logic [1:0] rm);
+    begin
+      case (rm)
+        2'b00:   t49_fx_inc = g;
+        2'b01:   t49_fx_inc = g && (st || lsb);
+        2'b10:   t49_fx_inc = 1'b0;
+        default: t49_fx_inc = !lsb && (g || st);
+      endcase
+    end
+  endfunction
+
+  // One-element scalar reference for the fixed-point and multiply groups:
+  // {sat, result[63:0]}.  a is vs2, b is the second source (already truncated to SEW),
+  // acc is the old destination.
+  function automatic logic [64:0] t49_elem(
+      input logic [63:0] av, input logic [63:0] bv, input logic [63:0] accv,
+      input int unsigned w, input sxrv_int_pkg::alu_func_e f,
+      input logic [1:0] rm);
+    logic [63:0] mask, ea, eb, ec, er, ea_ext, eb_ext;
+    logic [63:0] sum;
+    logic [64:0] u65, v65, shifted;
+    logic signed [64:0] ssum, sdiff, smax, smin, sval, srounded;
+    logic signed [127:0] prod;
+    logic [127:0] pbits, stmask;
+    logic [6:0] sh;
+    logic g, st, lsb, inc, ov;
+    begin
+      mask = (w == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << w) - 64'd1);
+      ea = av & mask; eb = bv & mask; ec = accv & mask;
+      ea_ext = ea[w-1] ? (ea | ~mask) : ea;
+      eb_ext = eb[w-1] ? (eb | ~mask) : eb;
+      er = '0; ov = 1'b0;
+      smax = $signed((65'd1 << (w-1)) - 65'd1);
+      smin = -$signed(65'd1 << (w-1));
+      case (f)
+        sxrv_int_pkg::AF_VSADDU: begin
+          u65 = {1'b0, ea} + {1'b0, eb};
+          if (u65 > {1'b0, mask}) begin er = mask; ov = 1'b1; end
+          else er = u65[63:0] & mask;
+        end
+        sxrv_int_pkg::AF_VSADD: begin
+          ssum = $signed({{1{ea[w-1]}}, ea_ext}) + $signed({{1{eb[w-1]}}, eb_ext});
+          if (ssum > smax) begin er = 64'(smax) & mask; ov = 1'b1; end
+          else if (ssum < smin) begin er = 64'(smin) & mask; ov = 1'b1; end
+          else er = 64'(ssum) & mask;
+        end
+        sxrv_int_pkg::AF_VSSUBU: begin
+          if (ea < eb) begin er = 64'd0; ov = 1'b1; end else er = (ea - eb) & mask;
+        end
+        sxrv_int_pkg::AF_VSSUB: begin
+          sdiff = $signed({{1{ea[w-1]}}, ea_ext}) - $signed({{1{eb[w-1]}}, eb_ext});
+          if (sdiff > smax) begin er = 64'(smax) & mask; ov = 1'b1; end
+          else if (sdiff < smin) begin er = 64'(smin) & mask; ov = 1'b1; end
+          else er = 64'(sdiff) & mask;
+        end
+        sxrv_int_pkg::AF_AADDU, sxrv_int_pkg::AF_ASUBU: begin
+          if (f == sxrv_int_pkg::AF_AADDU) v65 = {1'b0, ea} + {1'b0, eb};
+          else                             v65 = {1'b0, ea} - {1'b0, eb};
+          g = v65[0]; lsb = v65[1]; inc = t49_fx_inc(g, 1'b0, lsb, rm);
+          shifted = (v65 >> 1) + {64'd0, inc};
+          er = shifted[63:0] & mask;
+        end
+        sxrv_int_pkg::AF_AADD, sxrv_int_pkg::AF_ASUB: begin
+          if (f == sxrv_int_pkg::AF_AADD)
+            ssum = $signed({{1{ea[w-1]}}, ea_ext}) + $signed({{1{eb[w-1]}}, eb_ext});
+          else
+            ssum = $signed({{1{ea[w-1]}}, ea_ext}) - $signed({{1{eb[w-1]}}, eb_ext});
+          g = ssum[0]; lsb = ssum[1]; inc = t49_fx_inc(g, 1'b0, lsb, rm);
+          srounded = ($signed(ssum) >>> 1) + $signed({64'd0, inc});
+          er = 64'(srounded) & mask;
+        end
+        sxrv_int_pkg::AF_SSRL, sxrv_int_pkg::AF_SSRA: begin
+          sh = 7'(eb & (64'(w) - 64'd1));
+          if (sh == 0) er = ea;
+          else begin
+            g = ea[sh-1];
+            st = |(ea & ((64'd1 << (sh-1)) - 64'd1));
+            if (f == sxrv_int_pkg::AF_SSRL) v65 = {1'b0, (ea >> sh)};
+            else v65 = {1'b0, 64'($signed(ea_ext) >>> sh)};
+            lsb = v65[0]; inc = t49_fx_inc(g, st, lsb, rm);
+            er = (v65[63:0] + {63'd0, inc}) & mask;
+          end
+        end
+        sxrv_int_pkg::AF_SMUL: begin
+          prod = $signed({{64{ea_ext[63]}}, ea_ext}) * $signed({{64{eb_ext[63]}}, eb_ext});
+          pbits = prod;
+          g = pbits[w-2];
+          stmask = (128'd1 << (w-2)) - 128'd1;
+          st = |(pbits & stmask);
+          lsb = pbits[w-1];
+          inc = t49_fx_inc(g, st, lsb, rm);
+          sval = $signed(prod >>> (w-1));
+          sval = sval + $signed({64'd0, inc});
+          if (sval > smax) begin er = 64'(smax) & mask; ov = 1'b1; end
+          else if (sval < smin) begin er = 64'(smin) & mask; ov = 1'b1; end
+          else er = 64'(sval) & mask;
+        end
+        sxrv_int_pkg::AF_MUL: er = (ea * eb) & mask;
+        sxrv_int_pkg::AF_MULHU: begin
+          prod = $signed({64'd0, ea}) * $signed({64'd0, eb});
+          pbits = prod; er = (pbits >> w) & mask;
+        end
+        sxrv_int_pkg::AF_MULH: begin
+          prod = $signed({{64{ea_ext[63]}}, ea_ext}) * $signed({{64{eb_ext[63]}}, eb_ext});
+          pbits = prod; er = (pbits >> w) & mask;
+        end
+        sxrv_int_pkg::AF_MULHSU: begin
+          prod = $signed({{64{ea_ext[63]}}, ea_ext}) * $signed({64'd0, eb});
+          pbits = prod; er = (pbits >> w) & mask;
+        end
+        sxrv_int_pkg::AF_MACC:  er = (ec + ((ea * eb) & mask)) & mask;
+        sxrv_int_pkg::AF_NMSAC: er = (ec - ((ea * eb) & mask)) & mask;
+        sxrv_int_pkg::AF_MADD:  er = (ea + ((ec * eb) & mask)) & mask;
+        sxrv_int_pkg::AF_NMSUB: er = (ea - ((ec * eb) & mask)) & mask;
+        default: er = ea;
+      endcase
+      t49_elem = {ov, er};
+    end
   endfunction
 
   // ---------------------------------------------------------------------------------
@@ -1286,7 +1485,8 @@ module tb_sxrv_core #(
   int unsigned timeouts;
   task automatic issue(input logic [31:0] instr, input logic [7:0] id,
                        input logic [63:0] rs1, input logic [63:0] vl,
-                       input logic [63:0] vtype = 64'h18);
+                       input logic [63:0] vtype = 64'h18,
+                       input logic [15:0] vstart = 16'd0);
     begin
       @(negedge clk);
       i_valid = 1'b1;
@@ -1296,6 +1496,7 @@ module tb_sxrv_core #(
       i_rs2   = '0;
       i_vl    = vl;
       i_vtype = vtype;
+      i_vstart = vstart;
       // accept is gated by readiness, so waiting for it is the whole handshake; the
       // extra cycle keeps two issues from sharing a rising edge in the counter monitors.
       // The transaction completes on a cycle where the request is valid, the coprocessor
@@ -1310,6 +1511,7 @@ module tb_sxrv_core #(
         timeouts++;
       end while (!(i_accept && i_ready) && timeouts < 100);
       i_valid = 1'b0;
+      i_vstart = 16'd0;
       // The CV-X-IF side band describes *this* transaction. Leaving i_vtype at the value just
       // issued is what configured the following test with SEW 32 and made a store fault on a
       // mismatch that did not exist; the contract is that it is only read while valid is high.
@@ -1329,7 +1531,8 @@ module tb_sxrv_core #(
   // wherever the test wants to observe the core in a known state between instructions.
   task automatic push(input logic [31:0] instr, input logic [7:0] id,
                       input logic [63:0] rs1, input logic [63:0] vl,
-                      input logic [63:0] vtype = 64'h18);
+                      input logic [63:0] vtype = 64'h18,
+                      input logic [15:0] vstart = 16'd0);
     int unsigned n;
     begin
       i_valid = 1'b1;
@@ -1339,6 +1542,7 @@ module tb_sxrv_core #(
       i_rs2   = '0;
       i_vl    = vl;
       i_vtype = vtype;
+      i_vstart = vstart;
       n = 0;
       do begin
         @(negedge clk);
@@ -1354,6 +1558,7 @@ module tb_sxrv_core #(
       @(negedge clk);
       i_valid = 1'b0;
       i_vtype = 64'h0;
+      i_vstart = 16'd0;
       @(negedge clk);
     end
   endtask
@@ -1661,6 +1866,7 @@ module tb_sxrv_core #(
     i_rs2    = '0;
     i_vl     = '0;
     i_vtype  = '0;
+    i_vstart = '0;
     i8_instr = '0;
     i8_id    = '0;
     i8_rs1   = '0;
@@ -5456,6 +5662,553 @@ module tb_sxrv_core #(
       end
     end
 
+    // ------------------- T48 vstart: prestart preservation, mask dest, vstart >= vl
+    begin
+      localparam int unsigned T48_A    = 32'h22000;
+      localparam int unsigned T48_B    = 32'h22400;
+      localparam int unsigned T48_OLD  = 32'h22800;
+      localparam int unsigned T48_OUT  = 32'h22C00;
+      localparam int unsigned T48_OLDM = 32'h23000;
+      localparam int unsigned T48_OUTM = 32'h23400;
+      logic [63:0] outw [8];
+      logic [63:0] got, oldv, mout;
+      int unsigned fc0, bad, i, free_base;
+      bit [31:0] opword;
+      logic [31:0] vld1, vld2, vld3, vst;
+
+      for (i = 0; i < 8; i++) begin
+        poke64(T48_A + i*8, 64'd100 + i);
+        poke64(T48_B + i*8, 64'd1000 + i);
+        poke64(T48_OLD + i*8, 64'hEE00 + i);
+      end
+      issue(enc_vld(5'd1, 5'd0), 8'd400, 64'(T48_A), 64'd8, 64'h18);
+      issue(enc_vld(5'd2, 5'd0), 8'd401, 64'(T48_B), 64'd8, 64'h18);
+      issue(enc_vld(5'd3, 5'd0), 8'd402, 64'(T48_OLD), 64'd8, 64'h18);
+      wait_idle(40000);
+
+      // vstart = 3 < vl = 8: elements 0..2 preserve old destination, 3..7 compute.
+      fc0 = fault_cnt;
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b000, 5'd3, 5'd1, 5'd2),
+            8'd405, 64'd0, 64'd8, 64'h18, 16'd3);
+      wait_idle(40000);
+      check("T48 vstart=3 vadd does not fault", fault_cnt == fc0);
+      issue(enc_vst(5'd3, 5'd0), 8'd406, 64'(T48_OUT), 64'd8, 64'h18);
+      wait_idle(40000);
+      for (i = 0; i < 8; i++) peek64(T48_OUT + i*8, outw[i]);
+      bad = 0;
+      for (i = 0; i < 8; i++) begin
+        got = outw[i];
+        oldv = (i < 3) ? (64'hEE00 + i) : ((64'd100 + i) + (64'd1000 + i));
+        if (got !== oldv) bad++;
+      end
+      check("T48 vstart=3 preserves prestart and computes the body", bad == 0);
+
+      // vstart >= vl is a no-op that leaves the destination untouched (and allocates nothing).
+      issue(enc_vld(5'd3, 5'd0), 8'd407, 64'(T48_OLD), 64'd8, 64'h18);
+      wait_idle(40000);
+      fc0 = fault_cnt;
+      free_base = free_pr;
+      free_min_seen = free_pr;
+      free_watch_en = 1'b1;
+      issue(enc_opv(sxrv_pkg::F6_VADD, 3'b000, 5'd3, 5'd1, 5'd2),
+            8'd408, 64'd0, 64'd8, 64'h18, 16'd8);
+      wait_idle(40000);
+      free_watch_en = 1'b0;
+      check("T48 vstart>=vl allocates no physical register and does not fault",
+            (free_min_seen == free_base) && (fault_cnt == fc0));
+      issue(enc_vst(5'd3, 5'd0), 8'd409, 64'(T48_OUT), 64'd8, 64'h18);
+      wait_idle(40000);
+      bad = 0;
+      for (i = 0; i < 8; i++) begin
+        peek64(T48_OUT + i*8, got);
+        if (got !== (64'hEE00 + i)) bad++;
+      end
+      check("T48 vstart>=vl preserves every destination element", bad == 0);
+
+      // Mask destination with nonzero vstart: bits 0..1 keep the old mask, bits 2..7 are
+      // the comparison predicates.  Elements 0..7 of v1/v2 are equal only at even indices.
+      for (i = 0; i < 8; i++) poke64(T48_A + i*8, (i == 1) ? 64'd103 : 64'd100);
+      for (i = 0; i < 8; i++) poke64(T48_B + i*8, 64'd100);
+      for (i = 0; i < 8; i++) poke64(T48_OLDM + i*8, (i == 0) ? 64'h0000_0000_0000_0002 : 64'd0);
+      issue(enc_vld8(5'd3, 5'd0), 8'd410, 64'(T48_OLDM), 64'd64, 64'h0);
+      issue(enc_vld(5'd1, 5'd0), 8'd411, 64'(T48_A), 64'd8, 64'h18);
+      issue(enc_vld(5'd2, 5'd0), 8'd412, 64'(T48_B), 64'd8, 64'h18);
+      wait_idle(40000);
+      fc0 = fault_cnt;
+      issue(enc_vcmp(sxrv_pkg::F6_VMSEQ, 5'd3, 5'd1, 5'd2),
+            8'd413, 64'd0, 64'd8, 64'h18, 16'd2);
+      wait_idle(40000);
+      check("T48 compare with vstart=2 does not fault", fault_cnt == fc0);
+      issue(enc_vst8(5'd3, 5'd0), 8'd414, 64'(T48_OUTM), 64'd8, 64'h0);
+      wait_idle(40000);
+      peek64(T48_OUTM, mout);
+      // old bits 0..1 = 2'b10; predicates for elements 2..7: elems 2,4,6 equal? We set
+      // element1=103, others 100 -> equal at 0,2,3,4,5,6,7; element 1 differs.
+      // So new bits 2..7 are all 1. Result byte 0 = (old & 0x03) | (0xFC) = 0xFE.
+      check("T48 mask destination preserves prestart bits and writes predicates from vstart",
+            mout[7:0] == 8'hFE);
+
+      // vstart >= vl on a mask destination leaves the entire old mask untouched.
+      issue(enc_vld8(5'd3, 5'd0), 8'd415, 64'(T48_OLDM), 64'd64, 64'h0);
+      wait_idle(40000);
+      issue(enc_vcmp(sxrv_pkg::F6_VMSEQ, 5'd3, 5'd1, 5'd2),
+            8'd416, 64'd0, 64'd8, 64'h18, 16'd8);
+      wait_idle(40000);
+      issue(enc_vst8(5'd3, 5'd0), 8'd417, 64'(T48_OUTM), 64'd64, 64'h0);
+      wait_idle(40000);
+      peek64(T48_OUTM, mout);
+      check("T48 mask destination with vstart>=vl is a no-op", mout[7:0] == 8'h02);
+
+      // vstart >= vl is also a no-op for unit-stride memory operations: a store writes
+      // nothing and a load leaves the destination unchanged.
+      for (i = 0; i < 8; i++) begin
+        poke64(T48_A + i*8, 64'hAA00 + i);
+        poke64(T48_OLD + i*8, 64'h5500 + i);
+        poke64(T48_OUT + i*8, 64'hDEAD_BEEF_DEAD_0000 + i);
+      end
+      issue(enc_vld(5'd3, 5'd0), 8'd418, 64'(T48_OLD), 64'd8, 64'h18);
+      wait_idle(40000);
+      issue(enc_vst(5'd3, 5'd0), 8'd419, 64'(T48_OUT), 64'd8, 64'h18, 16'd8);
+      wait_idle(40000);
+      bad = 0;
+      for (i = 0; i < 8; i++) begin
+        peek64(T48_OUT + i*8, got);
+        if (got !== (64'hDEAD_BEEF_DEAD_0000 + i)) bad++;
+      end
+      check("T48 a store with vstart>=vl writes no memory", bad == 0);
+      issue(enc_vld(5'd3, 5'd0), 8'd420, 64'(T48_A), 64'd8, 64'h18, 16'd8);
+      wait_idle(40000);
+      issue(enc_vst(5'd3, 5'd0), 8'd421, 64'(T48_OUT), 64'd8, 64'h18);
+      wait_idle(40000);
+      bad = 0;
+      for (i = 0; i < 8; i++) begin
+        peek64(T48_OUT + i*8, got);
+        if (got !== (64'h5500 + i)) bad++;
+      end
+      check("T48 a load with vstart>=vl leaves the destination unchanged", bad == 0);
+    end
+
+    // ------------------- T49 fixed-point group end to end (I3)
+    // Executes every I3 operation at all four SEWs, with the sideband vxrm rotating through
+    // the four rounding modes, and checks both the result elements and the sticky vxsat
+    // event.  The buffers hold 64 words (512 bytes), so vl = 64*epw elements spans two lanes
+    // at every width.
+    begin
+      localparam int unsigned T49_A    = 32'h24000;
+      localparam int unsigned T49_B    = 32'h24400;
+      localparam int unsigned T49_ACC  = 32'h24800;
+      localparam int unsigned T49_OUT  = 32'h24C00;
+      localparam int unsigned T49_MASK = 32'h25000;
+      logic [63:0] outw, w64, av, bv, cv, scalar_val, exp_res, got_e;
+      logic [64:0] ref65;
+      logic [31:0] opword, vld1, vld2, vld3, vst3;
+      logic [5:0]  f6;
+      logic [2:0]  f3;
+      logic [4:0]  imm;
+      sxrv_int_pkg::alu_func_e fxf;
+      int unsigned sew, bpe, epw, vla, w, e, i, opi, rm, bad, shown, fc0, tot_bad;
+      int unsigned kind;  // 0 vv, 1 vx, 2 vi
+      bit exp_sat, sat_seen;
+      logic [63:0] mask_w, b_elem, vtbase;
+
+      tot_bad = 0;
+      for (int unsigned si = 0; si < 4; si++) begin
+        case (si)
+          0: begin sew = 64; vtbase = 64'h0000_0000_0000_0018; vld1 = enc_vld(5'd1, 5'd0);  vld2 = enc_vld(5'd2, 5'd0);  vld3 = enc_vld(5'd3, 5'd0);  vst3 = enc_vst(5'd3, 5'd0);  end
+          1: begin sew = 32; vtbase = 64'h0000_0000_0000_0010; vld1 = enc_vld32(5'd1, 5'd0); vld2 = enc_vld32(5'd2, 5'd0); vld3 = enc_vld32(5'd3, 5'd0); vst3 = enc_vst32(5'd3, 5'd0); end
+          2: begin sew = 16; vtbase = 64'h0000_0000_0000_0008; vld1 = enc_vld16(5'd1, 5'd0); vld2 = enc_vld16(5'd2, 5'd0); vld3 = enc_vld16(5'd3, 5'd0); vst3 = enc_vst16(5'd3, 5'd0); end
+          default: begin sew = 8; vtbase = 64'h0000_0000_0000_0000; vld1 = enc_vld8(5'd1, 5'd0); vld2 = enc_vld8(5'd2, 5'd0); vld3 = enc_vld8(5'd3, 5'd0); vst3 = enc_vst8(5'd3, 5'd0); end
+        endcase
+        bpe = sew / 8; epw = 8 / bpe; vla = 64 * epw;
+        case (si)
+          0: f3 = 0;
+          default: f3 = 0;
+        endcase
+        // Pack A, B and the old-destination accumulator into 64-word buffers.
+        for (w = 0; w < 64; w++) begin
+          w64 = 64'd0; cv = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | ((t49_val(sew, i, 0) & 64'hFFFF_FFFF_FFFF_FFFF) << (e * bpe * 8));
+            cv  = cv  | ((t49_val(sew, i, 2) & 64'hFFFF_FFFF_FFFF_FFFF) << (e * bpe * 8));
+          end
+          poke64(T49_A + w*8, w64);
+          w64 = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | ((t49_val(sew, i, 1) & 64'hFFFF_FFFF_FFFF_FFFF) << (e * bpe * 8));
+          end
+          poke64(T49_B + w*8, w64);
+          poke64(T49_ACC + w*8, cv);
+        end
+        issue(vld1, 8'd180, 64'(T49_A), 64'(vla), vtbase);
+        issue(vld2, 8'd181, 64'(T49_B), 64'(vla), vtbase);
+        wait_idle(40000);
+        scalar_val = 64'hFFFF_FFFF_FFFF_FFF5;
+
+        for (opi = 0; opi < 17; opi++) begin
+          kind = 0; imm = 5'd0; f6 = 6'h0; f3 = sxrv_pkg::F3_OPIVV; fxf = sxrv_int_pkg::AF_NONE;
+          case (opi)
+            0:  begin f6 = sxrv_pkg::F6_VSADDU; f3 = sxrv_pkg::F3_OPIVV;  fxf = sxrv_int_pkg::AF_VSADDU; kind = 0; end
+            1:  begin f6 = sxrv_pkg::F6_VSADDU; f3 = sxrv_pkg::F3_OPIVI;  fxf = sxrv_int_pkg::AF_VSADDU; kind = 2; imm = 5'd5; end
+            2:  begin f6 = sxrv_pkg::F6_VSADD;  f3 = sxrv_pkg::F3_OPIVV;  fxf = sxrv_int_pkg::AF_VSADD;  kind = 0; end
+            3:  begin f6 = sxrv_pkg::F6_VSADD;  f3 = sxrv_pkg::F3_OPIVX;  fxf = sxrv_int_pkg::AF_VSADD;  kind = 1; end
+            4:  begin f6 = sxrv_pkg::F6_VSSUBU; f3 = sxrv_pkg::F3_OPIVV;  fxf = sxrv_int_pkg::AF_VSSUBU; kind = 0; end
+            5:  begin f6 = sxrv_pkg::F6_VSSUB;  f3 = sxrv_pkg::F3_OPIVV;  fxf = sxrv_int_pkg::AF_VSSUB;  kind = 0; end
+            6:  begin f6 = sxrv_pkg::F6_VAADDU; f3 = sxrv_pkg::F3_OPMVV;  fxf = sxrv_int_pkg::AF_AADDU;  kind = 0; end
+            7:  begin f6 = sxrv_pkg::F6_VAADDU; f3 = sxrv_pkg::F3_OPMVX;  fxf = sxrv_int_pkg::AF_AADDU;  kind = 1; end
+            8:  begin f6 = sxrv_pkg::F6_VAADD;  f3 = sxrv_pkg::F3_OPMVV;  fxf = sxrv_int_pkg::AF_AADD;   kind = 0; end
+            9:  begin f6 = sxrv_pkg::F6_VASUBU; f3 = sxrv_pkg::F3_OPMVV;  fxf = sxrv_int_pkg::AF_ASUBU;  kind = 0; end
+            10: begin f6 = sxrv_pkg::F6_VASUB;  f3 = sxrv_pkg::F3_OPMVV;  fxf = sxrv_int_pkg::AF_ASUB;   kind = 0; end
+            11: begin f6 = sxrv_pkg::F6_VSSRL;  f3 = sxrv_pkg::F3_OPIVV;  fxf = sxrv_int_pkg::AF_SSRL;   kind = 0; end
+            12: begin f6 = sxrv_pkg::F6_VSSRL;  f3 = sxrv_pkg::F3_OPIVI;  fxf = sxrv_int_pkg::AF_SSRL;   kind = 2; imm = 5'd3; end
+            13: begin f6 = sxrv_pkg::F6_VSSRA;  f3 = sxrv_pkg::F3_OPIVV;  fxf = sxrv_int_pkg::AF_SSRA;   kind = 0; end
+            14: begin f6 = sxrv_pkg::F6_VSSRA;  f3 = sxrv_pkg::F3_OPIVI;  fxf = sxrv_int_pkg::AF_SSRA;   kind = 2; imm = 5'd5; end
+            15: begin f6 = sxrv_pkg::F6_VSMUL;  f3 = sxrv_pkg::F3_OPIVV;  fxf = sxrv_int_pkg::AF_SMUL;   kind = 0; end
+            default: begin f6 = sxrv_pkg::F6_VSMUL; f3 = sxrv_pkg::F3_OPIVX; fxf = sxrv_int_pkg::AF_SMUL; kind = 1; end
+          endcase
+          rm = opi % 4;
+          vxrm = 2'(rm);
+          // Clear vxsat.
+          @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+          // Restore the old destination, run the operation, store the destination.
+          fc0 = fault_cnt;
+          issue(vld3, 8'd182, 64'(T49_ACC), 64'(vla), vtbase);
+          case (kind)
+            0: opword = enc_vvv(f6, f3, 5'd3, 5'd1, 5'd2);
+            1: opword = enc_vvx(f6, f3, 5'd3, 5'd1, 5'd10);
+            default: opword = enc_vvi(f6, f3, 5'd3, 5'd1, imm);
+          endcase
+          issue(opword, 8'd183, (kind == 1) ? scalar_val : 64'd0,
+                64'(vla), vtbase);
+          issue(vst3, 8'd184, 64'(T49_OUT), 64'(vla), vtbase);
+          wait_idle(40000);
+          repeat (2) @(negedge clk);
+          bad = 0; shown = 0; exp_sat = 1'b0;
+          mask_w = (sew == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << sew) - 64'd1);
+          for (w = 0; w < 64; w++) begin
+            peek64(T49_OUT + w*8, outw);
+            for (e = 0; e < epw; e++) begin
+              i = w * epw + e;
+              av = t49_val(sew, i, 0);
+              cv = t49_val(sew, i, 2);
+              if (kind == 0)      bv = t49_val(sew, i, 1);
+              else if (kind == 1) bv = scalar_val & mask_w;
+              else                bv = 64'(imm) & mask_w;
+              ref65 = t49_elem(av, bv, cv, sew, fxf, 2'(rm));
+              exp_res = ref65[63:0] & mask_w;
+              exp_sat = exp_sat | ref65[64];
+              got_e = (outw >> (e * bpe * 8)) & mask_w;
+              if (got_e !== exp_res) begin
+                bad++;
+                if (shown < 4) begin
+                  $display("  T49 SEW%0d op%0d elem %0d: got %h want %h (a=%h b=%h acc=%h rm=%0d)",
+                           sew, opi, i, got_e, exp_res, av, bv, cv, rm);
+                  shown++;
+                end
+              end
+            end
+          end
+          if (bad != 0) tot_bad++;
+          if (fault_cnt != fc0) bad++;
+          check($sformatf("T49 SEW%0d op %0d fixed-point result matches reference", sew, opi),
+                bad == 0);
+          check($sformatf("T49 SEW%0d op %0d vxsat event matches reference", sew, opi),
+                vxsat == exp_sat);
+        end
+      end
+      check("T49 fixed-point end-to-end result failures", tot_bad == 0);
+
+      // All four vxrm modes explicitly on vaaddu.vv at SEW8.
+      begin
+        localparam int unsigned T49_VLA8 = 8;
+        logic [63:0] ow;
+        for (int unsigned rmi = 0; rmi < 4; rmi++) begin
+          for (w = 0; w < 1; w++) poke64(T49_A, 64'hFF_E0_C0_80_7F_40_01_00);
+          poke64(T49_B, 64'h01_20_40_80_01_80_FF_03);
+          poke64(T49_ACC, 64'd0);
+          poke64(T49_MASK, 64'd0);
+          vxrm = 2'(rmi);
+          @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+          issue(enc_vld8(5'd1, 5'd0), 8'd185, 64'(T49_A), 64'(T49_VLA8), 64'h0);
+          issue(enc_vld8(5'd2, 5'd0), 8'd186, 64'(T49_B), 64'(T49_VLA8), 64'h0);
+          issue(enc_vld8(5'd3, 5'd0), 8'd187, 64'(T49_ACC), 64'(T49_VLA8), 64'h0);
+          issue(enc_vvv(sxrv_pkg::F6_VAADDU, sxrv_pkg::F3_OPMVV, 5'd3, 5'd1, 5'd2),
+                8'd188, 64'd0, 64'(T49_VLA8), 64'h0);
+          issue(enc_vst8(5'd3, 5'd0), 8'd189, 64'(T49_OUT), 64'(T49_VLA8), 64'h0);
+          wait_idle(10000);
+          peek64(T49_OUT, ow);
+          bad = 0;
+          for (e = 0; e < 8; e++) begin
+            logic [7:0] ae, be;
+            logic [64:0] r65;
+            ae = 8'(64'hFF_E0_C0_80_7F_40_01_00 >> (e*8));
+            be = 8'(64'h01_20_40_80_01_80_FF_03 >> (e*8));
+            r65 = t49_elem(64'(ae), 64'(be), 64'd0, 8, sxrv_int_pkg::AF_AADDU, 2'(rmi));
+            if (8'(ow >> (e*8)) !== r65[7:0]) bad++;
+          end
+          check($sformatf("T49 SEW8 vaaddu vxrm=%0d matches reference", rmi), bad == 0);
+        end
+      end
+
+      // Inactive masked elements must not set vxsat: put the overflowing bytes in the
+      // masked-off positions, then activate those positions and see the flag appear.
+      begin
+        logic [63:0] ow, exp;
+        // A/B bytes: odd elements 0x10+0x10 (no overflow), even elements 0xFF+0x01 (overflow).
+        w64 = 64'd0;
+        for (e = 0; e < 8; e++) w64 = w64 | ((e % 2 == 0 ? 64'hFF : 64'h10) << (e*8));
+        poke64(T49_A, w64);
+        w64 = 64'd0;
+        for (e = 0; e < 8; e++) w64 = w64 | ((e % 2 == 0 ? 64'h01 : 64'h10) << (e*8));
+        poke64(T49_B, w64);
+        poke64(T49_ACC, {8{8'hEE}});
+        // mask 0xAA: only odd elements active.
+        poke64(T49_MASK, 64'h0000_0000_0000_00AA);
+        vxrm = 2'b00;
+        @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+        issue(enc_vld8(5'd0, 5'd0), 8'd190, 64'(T49_MASK), 64'd8, 64'h0);
+        issue(enc_vld8(5'd1, 5'd0), 8'd191, 64'(T49_A), 64'd8, 64'h0);
+        issue(enc_vld8(5'd2, 5'd0), 8'd192, 64'(T49_B), 64'd8, 64'h0);
+        issue(enc_vld8(5'd3, 5'd0), 8'd193, 64'(T49_ACC), 64'd8, 64'h0);
+        issue(enc_vvv_m(sxrv_pkg::F6_VSADDU, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2),
+              8'd194, 64'd0, 64'd8, 64'h0);
+        issue(enc_vst8(5'd3, 5'd0), 8'd195, 64'(T49_OUT), 64'd8, 64'h0);
+        wait_idle(20000);
+        repeat (2) @(negedge clk);
+        peek64(T49_OUT, ow);
+        exp = 64'd0;
+        for (e = 0; e < 8; e++) exp = exp | ((e % 2 == 1 ? 64'h20 : 64'hEE) << (e*8));
+        check("T49 masked vsaddu inactive overflow does not set vxsat",
+              (ow === exp) && (vxsat === 1'b0));
+        // Activate the even elements (mask 0x55): the overflow is now computed and vxsat sets.
+        @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+        poke64(T49_MASK, 64'h0000_0000_0000_0055);
+        issue(enc_vld8(5'd0, 5'd0), 8'd196, 64'(T49_MASK), 64'd8, 64'h0);
+        issue(enc_vld8(5'd3, 5'd0), 8'd197, 64'(T49_ACC), 64'd8, 64'h0);
+        issue(enc_vvv_m(sxrv_pkg::F6_VSADDU, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2),
+              8'd198, 64'd0, 64'd8, 64'h0);
+        issue(enc_vst8(5'd3, 5'd0), 8'd199, 64'(T49_OUT), 64'd8, 64'h0);
+        wait_idle(20000);
+        repeat (2) @(negedge clk);
+        peek64(T49_OUT, ow);
+        exp = 64'd0;
+        for (e = 0; e < 8; e++) exp = exp | ((e % 2 == 0 ? 64'hFF : 64'hEE) << (e*8));
+        check("T49 masked vsaddu active overflow sets vxsat and saturates",
+              (ow === exp) && (vxsat === 1'b1));
+        // vxsat is sticky across a retiring non-saturating instruction until cleared.
+        issue(enc_vld8(5'd1, 5'd0), 8'd205, 64'(T49_A), 64'd8, 64'h0);
+        issue(enc_vld8(5'd2, 5'd0), 8'd206, 64'(T49_B), 64'd8, 64'h0);
+        issue(enc_vvv(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd4, 5'd1, 5'd2),
+              8'd207, 64'd0, 64'd8, 64'h0);
+        wait_idle(20000);
+        repeat (2) @(negedge clk);
+        check("T49 vxsat remains sticky across a non-saturating instruction",
+              vxsat === 1'b1);
+        @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+        check("T49 vxsat clears on software clear", vxsat === 1'b0);
+
+        // Prestart overflow must not set vxsat: element 0 overflows, elements 1..7 do not,
+        // and vstart=1 skips it; the prestart byte keeps the old destination.
+        w64 = 64'd0;
+        for (e = 0; e < 8; e++) w64 = w64 | ((e == 0 ? 64'hFF : 64'h10) << (e*8));
+        poke64(T49_A, w64);
+        w64 = 64'd0;
+        for (e = 0; e < 8; e++) w64 = w64 | ((e == 0 ? 64'h01 : 64'h10) << (e*8));
+        poke64(T49_B, w64);
+        poke64(T49_ACC, {8{8'hEE}});
+        issue(enc_vld8(5'd1, 5'd0), 8'd208, 64'(T49_A), 64'd8, 64'h0);
+        issue(enc_vld8(5'd2, 5'd0), 8'd209, 64'(T49_B), 64'd8, 64'h0);
+        issue(enc_vld8(5'd3, 5'd0), 8'd210, 64'(T49_ACC), 64'd8, 64'h0);
+        wait_idle(20000);
+        @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+        issue(enc_vvv(sxrv_pkg::F6_VSADDU, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2),
+              8'd211, 64'd0, 64'd8, 64'h0, 16'd1);
+        issue(enc_vst8(5'd3, 5'd0), 8'd212, 64'(T49_OUT), 64'd8, 64'h0);
+        wait_idle(20000);
+        repeat (2) @(negedge clk);
+        peek64(T49_OUT, ow);
+        exp = 64'd0;
+        for (e = 0; e < 8; e++) exp = exp | ((e == 0 ? 64'hEE : 64'h20) << (e*8));
+        check("T49 vstart prestart overflow preserves old byte and does not set vxsat",
+              (ow === exp) && (vxsat === 1'b0));
+      end
+    end
+
+    // ------------------- T50 integer multiply group end to end (I4)
+    // vmul/vmulh/vmulhu/vmulhsu and the multiply-accumulate forms at all four widths,
+    // against the same per-element reference (including mixed signed/unsigned high products
+    // and the old-destination read of vmacc/vnmsac/vmadd/vnmsub).
+    begin
+      localparam int unsigned T50_A   = 32'h25400;
+      localparam int unsigned T50_B   = 32'h25800;
+      localparam int unsigned T50_ACC = 32'h25C00;
+      localparam int unsigned T50_OUT = 32'h26000;
+      logic [63:0] outw, w64, av, bv, cv, scalar_val, exp_res, got_e, mask_w, vtbase;
+      logic [64:0] ref65;
+      logic [31:0] opword, vld1, vld2, vld3, vst3;
+      logic [5:0]  f6;
+      logic [2:0]  f3;
+      sxrv_int_pkg::alu_func_e fxf;
+      int unsigned sew, bpe, epw, vla, w, e, i, opi, bad, shown, fc0;
+      int unsigned kind;  // 0 vv, 1 vx
+      bit exp_sat;
+
+      for (int unsigned si = 0; si < 4; si++) begin
+        case (si)
+          0: begin sew = 64; vtbase = 64'h18; vld1 = enc_vld(5'd1, 5'd0);   vld2 = enc_vld(5'd2, 5'd0);   vld3 = enc_vld(5'd3, 5'd0);   vst3 = enc_vst(5'd3, 5'd0);   end
+          1: begin sew = 32; vtbase = 64'h10; vld1 = enc_vld32(5'd1, 5'd0); vld2 = enc_vld32(5'd2, 5'd0); vld3 = enc_vld32(5'd3, 5'd0); vst3 = enc_vst32(5'd3, 5'd0); end
+          2: begin sew = 16; vtbase = 64'h08; vld1 = enc_vld16(5'd1, 5'd0); vld2 = enc_vld16(5'd2, 5'd0); vld3 = enc_vld16(5'd3, 5'd0); vst3 = enc_vst16(5'd3, 5'd0); end
+          default: begin sew = 8; vtbase = 64'h00; vld1 = enc_vld8(5'd1, 5'd0); vld2 = enc_vld8(5'd2, 5'd0); vld3 = enc_vld8(5'd3, 5'd0); vst3 = enc_vst8(5'd3, 5'd0); end
+        endcase
+        bpe = sew / 8; epw = 8 / bpe; vla = 64 * epw;
+        for (w = 0; w < 64; w++) begin
+          w64 = 64'd0; cv = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | ((t49_val(sew, i, 0) & 64'hFFFF_FFFF_FFFF_FFFF) << (e * bpe * 8));
+            cv  = cv  | ((t49_val(sew, i, 2) & 64'hFFFF_FFFF_FFFF_FFFF) << (e * bpe * 8));
+          end
+          poke64(T50_A + w*8, w64);
+          w64 = 64'd0;
+          for (e = 0; e < epw; e++) begin
+            i = w * epw + e;
+            w64 = w64 | ((t49_val(sew, i, 1) & 64'hFFFF_FFFF_FFFF_FFFF) << (e * bpe * 8));
+          end
+          poke64(T50_B + w*8, w64);
+          poke64(T50_ACC + w*8, cv);
+        end
+        issue(vld1, 8'd200, 64'(T50_A), 64'(vla), vtbase);
+        issue(vld2, 8'd201, 64'(T50_B), 64'(vla), vtbase);
+        wait_idle(40000);
+        scalar_val = 64'hFFFF_FFFF_FFFF_FFFB;
+        vxrm = 2'b00;
+
+        for (opi = 0; opi < 12; opi++) begin
+          kind = 0; f6 = 6'h0; f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_NONE;
+          case (opi)
+            0:  begin f6 = sxrv_pkg::F6_VMUL;    f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_MUL;    kind = 0; end
+            1:  begin f6 = sxrv_pkg::F6_VMUL;    f3 = sxrv_pkg::F3_OPMVX; fxf = sxrv_int_pkg::AF_MUL;    kind = 1; end
+            2:  begin f6 = sxrv_pkg::F6_VMULHU;  f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_MULHU;  kind = 0; end
+            3:  begin f6 = sxrv_pkg::F6_VMULH;   f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_MULH;   kind = 0; end
+            4:  begin f6 = sxrv_pkg::F6_VMULHSU; f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_MULHSU; kind = 0; end
+            5:  begin f6 = sxrv_pkg::F6_VMULHSU; f3 = sxrv_pkg::F3_OPMVX; fxf = sxrv_int_pkg::AF_MULHSU; kind = 1; end
+            6:  begin f6 = sxrv_pkg::F6_VMACC;   f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_MACC;   kind = 0; end
+            7:  begin f6 = sxrv_pkg::F6_VMACC;   f3 = sxrv_pkg::F3_OPMVX; fxf = sxrv_int_pkg::AF_MACC;   kind = 1; end
+            8:  begin f6 = sxrv_pkg::F6_VNMSAC;  f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_NMSAC;  kind = 0; end
+            9:  begin f6 = sxrv_pkg::F6_VMADD;   f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_MADD;   kind = 0; end
+            10: begin f6 = sxrv_pkg::F6_VMADD;   f3 = sxrv_pkg::F3_OPMVX; fxf = sxrv_int_pkg::AF_MADD;   kind = 1; end
+            default: begin f6 = sxrv_pkg::F6_VNMSUB; f3 = sxrv_pkg::F3_OPMVV; fxf = sxrv_int_pkg::AF_NMSUB; kind = 0; end
+          endcase
+          @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+          fc0 = fault_cnt;
+          issue(vld3, 8'd202, 64'(T50_ACC), 64'(vla), vtbase);
+          if (kind == 0) opword = enc_vvv(f6, f3, 5'd3, 5'd1, 5'd2);
+          else           opword = enc_vvx(f6, f3, 5'd3, 5'd1, 5'd10);
+          issue(opword, 8'd203, (kind == 1) ? scalar_val : 64'd0, 64'(vla), vtbase);
+          issue(vst3, 8'd204, 64'(T50_OUT), 64'(vla), vtbase);
+          wait_idle(40000);
+          repeat (2) @(negedge clk);
+          bad = 0; shown = 0; exp_sat = 1'b0;
+          mask_w = (sew == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << sew) - 64'd1);
+          for (w = 0; w < 64; w++) begin
+            peek64(T50_OUT + w*8, outw);
+            for (e = 0; e < epw; e++) begin
+              i = w * epw + e;
+              av = t49_val(sew, i, 0);
+              cv = t49_val(sew, i, 2);
+              if (kind == 0) bv = t49_val(sew, i, 1);
+              else           bv = scalar_val & mask_w;
+              ref65 = t49_elem(av, bv, cv, sew, fxf, 2'b00);
+              exp_res = ref65[63:0] & mask_w;
+              exp_sat = exp_sat | ref65[64];
+              got_e = (outw >> (e * bpe * 8)) & mask_w;
+              if (got_e !== exp_res) begin
+                bad++;
+                if (shown < 4) begin
+                  $display("  T50 SEW%0d op%0d elem %0d: got %h want %h (a=%h b=%h acc=%h)",
+                           sew, opi, i, got_e, exp_res, av, bv, cv);
+                  shown++;
+                end
+              end
+            end
+          end
+          if (fault_cnt != fc0) bad++;
+          check($sformatf("T50 SEW%0d op %0d multiply result matches reference", sew, opi),
+                bad == 0);
+          check($sformatf("T50 SEW%0d op %0d does not set vxsat", sew, opi),
+                (vxsat == 1'b0) && !exp_sat);
+        end
+      end
+    end
+
+    // ------------------- T51 kill during a fixed-point op and CSR recovery
+    begin
+      localparam int unsigned T51_A   = 32'h26400;
+      localparam int unsigned T51_B   = 32'h26800;
+      localparam int unsigned T51_OLD = 32'h26C00;
+      localparam int unsigned T51_OUT = 32'h27000;
+      logic [63:0] ov, got;
+      int unsigned w, fc0, kills0, bad;
+      bit busy_at_kill;
+      for (w = 0; w < 128; w++) begin
+        poke64(T51_A + w*8, 64'hFFFF_FFFF_FFFF_FFFF);
+        poke64(T51_B + w*8, 64'd1);
+        poke64(T51_OLD + w*8, 64'h1234_0000_0000_0000 + w);
+        poke64(T51_OUT + w*8, 64'd0);
+      end
+      issue(enc_vld(5'd1, 5'd0), 8'd220, 64'(T51_A), 64'd128, 64'h18);
+      issue(enc_vld(5'd2, 5'd0), 8'd221, 64'(T51_B), 64'd128, 64'h18);
+      issue(enc_vld(5'd3, 5'd0), 8'd222, 64'(T51_OLD), 64'd128, 64'h18);
+      wait_idle(40000);
+      @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+      fc0 = fault_cnt;
+      // Start a saturating op with nonzero vstart, then kill it while it is walking.
+      issue(enc_vvv(sxrv_pkg::F6_VSADDU, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2),
+            8'd223, 64'd0, 64'd128, 64'h18, 16'd1);
+      busy_at_kill = 1'b0;
+      for (int unsigned n = 0; n < 200; n++) begin
+        @(negedge clk);
+        if (dut.i_backend.i_vfu.busy_o) begin busy_at_kill = 1'b1; break; end
+      end
+      kills0 = kill_cycles;
+      tb_flush = 1'b1;
+      @(negedge clk);
+      tb_flush = 1'b0;
+      wait_idle(40000);
+      repeat (4) @(negedge clk);
+      check("T51 the saturating operation was in flight before the redirect",
+            busy_at_kill && (kill_cycles > kills0));
+      check("T51 the kill produced no fault and no vxsat update",
+            (fault_cnt == fc0) && (vxsat === 1'b0));
+      check("T51 the speculative and architectural vector CSRs agree after the kill",
+            (dut.i_seq.i_vcsr.vl_spec_o == dut.i_seq.i_vcsr.vl_arch_o) &&
+            (dut.i_seq.i_vcsr.vtype_spec_o == dut.i_seq.i_vcsr.vtype_arch_o));
+      // The architectural destination must still be the old value the load committed.
+      issue(enc_vst(5'd3, 5'd0), 8'd224, 64'(T51_OUT), 64'd128, 64'h18);
+      wait_idle(40000);
+      bad = 0;
+      for (w = 0; w < 128; w++) begin
+        peek64(T51_OUT + w*8, got);
+        if (got !== (64'h1234_0000_0000_0000 + w)) bad++;
+      end
+      check("T51 a killed vstart instruction leaves the destination untouched", bad == 0);
+      // A subsequent normal vstart=0 saturating op runs and sets vxsat.
+      issue(enc_vvv(sxrv_pkg::F6_VSADDU, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2),
+            8'd225, 64'd0, 64'd128, 64'h18, 16'd0);
+      wait_idle(40000);
+      repeat (4) @(negedge clk);
+      check("T51 a subsequent vstart=0 saturating op sets vxsat", vxsat === 1'b1);
+      issue(enc_vst(5'd3, 5'd0), 8'd226, 64'(T51_OUT), 64'd128, 64'h18);
+      wait_idle(40000);
+      peek64(T51_OUT, got);
+      check("T51 the subsequent saturating op computes the saturated value",
+            got === 64'hFFFF_FFFF_FFFF_FFFF);
+      @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
+      check("T51 vxsat can be cleared after the recovery", vxsat === 1'b0);
+    end
+
+    $display("checks=%0d errors=%0d", checks, errors);
     $display("checks=%0d errors=%0d", checks, errors);
     if (errors != 0) $fatal(1, "tb_sxrv_core: %0d failure(s)", errors);
     $finish;

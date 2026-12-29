@@ -157,7 +157,17 @@ differential checks, `make sim-int-alu` 2 205 ALU / 38 policy checks, sequencer 
 checks and `make lint` clean. The shifter leaf now uses the shared six-stage barrel
 shifter (S1): the generic leaf falls from 10 920 cells/54 levels to 6 145/66, the fixed
 SEW 64 slice from 3 128/53 to 2 363/46, and the generic ALU A0 from 42 553 to 41 206 cells
-at 76 levels; `tb_sxrv_int_shift` remains 258/0 and the ALU formal proof passes.
+at 76 levels; `tb_sxrv_int_shift` remains 258/0. The follow-up pass in report 21 §21.14
+adds canonical `vill` (all low bits zero) with the vcsr assertion, rejects masked
+`vd == v0` arithmetic, wires `vstart`/prestart through the element policy, lane, VFU and
+memory no-ops, and lands the single-width fixed-point group (`vxrm`/`vxsat`, saturating
+add/sub, averaging, `vssrl`/`vssra`, `vsmul`) and the partitioned integer multiply and
+multiply-add group (`vmul`/`vmulh`/`vmulhu`/`vmulhsu`, `vmacc`/`vnmsac`/`vmadd`/`vnmsub`,
+`.vv`/`.vx` and `.vi` where defined). Final focused counts: `make sim-int-alu` 6 765 ALU
+/ 43 policy checks, `make sim-int-mul` 784, `make sim-int-core` 166 lane / 692 core / 17
+differential, sequencer 305, HBLSU 368, HOLSU 77, `make tc-encodings` 67, `make lint`
+clean and `make formal-int-alu` 41/41 per-function proofs SUCCESS. Widening multiply and
+narrowing clip remain I5 under EMUL=2; only LMUL=1 is implemented.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

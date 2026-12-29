@@ -22,11 +22,12 @@ module tb_sxrv_elem_policy;
   logic [1:0]          epg_shift;
   logic [GRAN_W-1:0]   gran;
   logic [COUNT_W-1:0]  compute;
+  logic [COUNT_W-1:0]  vstart;
   logic                vta;
   logic                vma;
   logic                mask_en;
   logic [MAX_EPG-1:0]  mask;
-  logic [MAX_EPG-1:0]  active, tail, masked, computed, preserve, agnostic, write;
+  logic [MAX_EPG-1:0]  prestart, active, tail, masked, computed, preserve, agnostic, write;
   logic [7:0]          byte_en;
   logic [7:0]          computed_byte_en;
   logic [7:0]          agnostic_byte_en;
@@ -50,10 +51,12 @@ module tb_sxrv_elem_policy;
       .epg_shift_i(epg_shift),
       .gran_i     (gran),
       .compute_i  (compute),
+      .vstart_i   (vstart),
       .vta_i      (vta),
       .vma_i      (vma),
       .mask_en_i  (mask_en),
       .mask_i     (mask),
+      .prestart_o (prestart),
       .active_o   (active),
       .tail_o     (tail),
       .masked_o   (masked),
@@ -89,6 +92,7 @@ module tb_sxrv_elem_policy;
     epg_shift = '0;
     gran      = '0;
     compute   = '0;
+    vstart    = '0;
     vta       = 1'b0;
     vma       = 1'b0;
     mask_en   = 1'b0;
@@ -173,6 +177,29 @@ module tb_sxrv_elem_policy;
     chk("mask past vl: a tail element under vta=1 and vma=1 is neither masked nor written",
         tail[1] && !masked[1] && !agnostic[1] && !preserve[1] && !write[1]);
 
+    // ------------------------------------------------------------- vstart / prestart
+    // Elements before vstart are prestart: never active, never masked/agnostic, always
+    // preserved and written.  vstart = 0 leaves the existing behaviour unchanged.
+    vstart = 9'd2;
+    drive(2'd3, 5'd0, 9'd8, 1'b1, 1'b1, 1'b0, 8'h00);
+    chk("vstart: slots below vstart are prestart and not active or tail",
+        (prestart[1:0] == 2'b11) && (active[1:0] == 2'b00) && (tail[1:0] == 2'b00));
+    chk("vstart: prestart slots are preserved even under vta=1, vma=1 and mask=0",
+        (preserve[1:0] == 2'b11) && (write[1:0] == 2'b11) &&
+        (masked[1:0] == 2'b00) && (agnostic[1:0] == 2'b00) && (computed[1:0] == 2'b00));
+    chk("vstart: body starts at slot 2 and remains active",
+        active[2] && computed[2] && !prestart[2]);
+    chk("vstart: prestart byte enables cover bytes 0 and 1 and not computed",
+        (byte_en[1:0] == 2'b11) && (computed_byte_en[1:0] == 2'b00));
+    // vstart crossing a granule boundary: SEW32 granule 1 holds elements 2 and 3, vstart=3
+    // makes element 2 prestart and element 3 active.
+    vstart = 9'd3;
+    drive(2'd1, 5'd1, 9'd8, 1'b0, 1'b0, 1'b0, 8'h00);
+    chk("vstart: SEW32 granule boundary splits prestart (element 2) from active (element 3)",
+        prestart[0] && !active[0] && preserve[0] && write[0] &&
+        !prestart[1] && active[1] && computed[1]);
+    vstart = 9'd0;
+
     // ------------------------------------------------------------- mask_en = 0
     drive(2'd3, 5'd0, 9'd8, 1'b0, 1'b0, 1'b0, 8'h00);
     chk("mask_en=0: no element is masked even with mask_i all zeroes",
@@ -237,19 +264,42 @@ module tb_sxrv_elem_policy;
         rm   = MAX_EPG'($urandom);
         total_elems = 32 << rsh;
         exp_active  = (int'(rc) < total_elems) ? int'(rc) : total_elems;
+        vstart = '0;
 
         for (int unsigned g = 0; g < 32; g++) begin
           drive(rsh, GRAN_W'(g), rc, rvta, 1'b0, rme, rm);
           for (int unsigned s = 0; s < MAX_EPG; s++) begin
-            if (active[s] || tail[s]) union_bits++;
+            if (prestart[s] || active[s] || tail[s]) union_bits++;
             if (active[s]) active_bits++;
-            if (active[s] && tail[s]) both_bits++;
+            if ((prestart[s] && active[s]) || (prestart[s] && tail[s]) ||
+                (active[s] && tail[s])) both_bits++;
           end
         end
 
         if (union_bits != total_elems) bad_union++;
         if (active_bits != exp_active) bad_active++;
         if (both_bits != 0) bad_overlap++;
+
+        // With a nonzero vstart, the body count is max(0, min(compute, total) - vstart).
+        vstart = COUNT_W'($urandom_range(0, 600));
+        begin
+          int unsigned exp_body;
+          int unsigned body_bits = 0;
+          int unsigned pre_bits = 0;
+          exp_body = (int'(rc) > int'(vstart)) ? (exp_active > int'(vstart) ? exp_active - int'(vstart) : 0)
+                                               : 0;
+          for (int unsigned g = 0; g < 32; g++) begin
+            drive(rsh, GRAN_W'(g), rc, rvta, 1'b0, rme, rm);
+            for (int unsigned s = 0; s < MAX_EPG; s++) begin
+              if (active[s]) body_bits++;
+              if (prestart[s]) pre_bits++;
+            end
+          end
+          if (body_bits != exp_body) bad_active++;
+          if (pre_bits != ((int'(vstart) < total_elems) ? int'(vstart) : total_elems))
+            bad_active++;
+        end
+        vstart = '0;
       end
       chk("random: active/tail union equals the element count of the lane",
           bad_union == 0);

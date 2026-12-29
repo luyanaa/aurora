@@ -58,37 +58,57 @@ package sxrv_int_pkg;
     OC_FP   = 2'd2    // the FP macro-cell
   } op_class_e;
 
-  typedef enum logic [4:0] {
-    AF_NONE = 5'd0,
-    AF_ADD  = 5'd1,   // vd = vs2 + vs1
-    AF_SUB  = 5'd2,   // vd = vs2 - vs1
-    AF_RSUB = 5'd3,   // vd = vs1 - vs2
-    AF_AND  = 5'd4,   // vd = vs2 & vs1
-    AF_OR   = 5'd5,   // vd = vs2 | vs1
-    AF_XOR  = 5'd6,   // vd = vs2 ^ vs1
-    AF_SLL  = 5'd7,   // vd = vs2 << (vs1 & (SEW-1))
-    AF_SRL  = 5'd8,   // vd = vs2 >> (vs1 & (SEW-1)), logical
-    AF_SRA  = 5'd9,   // vd = vs2 >> (vs1 & (SEW-1)), arithmetic
-    AF_MIN  = 5'd10,  // vd = min(vs2, vs1); signed when ctrl.signed_op
-    AF_MAX  = 5'd11,  // vd = max(vs2, vs1); signed when ctrl.signed_op
-    AF_MUL  = 5'd12,  // vd = vs2 * vs1 (the low half of the product)
-    AF_MOVE = 5'd13,  // vd = vs1 (vmv.v.v / vmv.v.x / vmv.v.i)
-    AF_FADD = 5'd14,  // IEEE-754 binary64
-    AF_FSUB = 5'd15,
-    AF_FMUL = 5'd16,
-    AF_FFMA = 5'd17,  // vd = vs2 * vs1 + vd, one rounding
+  typedef enum logic [5:0] {
+    AF_NONE = 6'd0,
+    AF_ADD  = 6'd1,   // vd = vs2 + vs1
+    AF_SUB  = 6'd2,   // vd = vs2 - vs1
+    AF_RSUB = 6'd3,   // vd = vs1 - vs2
+    AF_AND  = 6'd4,   // vd = vs2 & vs1
+    AF_OR   = 6'd5,   // vd = vs2 | vs1
+    AF_XOR  = 6'd6,   // vd = vs2 ^ vs1
+    AF_SLL  = 6'd7,   // vd = vs2 << (vs1 & (SEW-1))
+    AF_SRL  = 6'd8,   // vd = vs2 >> (vs1 & (SEW-1)), logical
+    AF_SRA  = 6'd9,   // vd = vs2 >> (vs1 & (SEW-1)), arithmetic
+    AF_MIN  = 6'd10,  // vd = min(vs2, vs1); signed when ctrl.signed_op
+    AF_MAX  = 6'd11,  // vd = max(vs2, vs1); signed when ctrl.signed_op
+    AF_MUL  = 6'd12,  // vd = vs2 * vs1 (the low half of the product)
+    AF_MOVE = 6'd13,  // vd = vs1 (vmv.v.v / vmv.v.x / vmv.v.i)
+    AF_FADD = 6'd14,  // IEEE-754 binary64
+    AF_FSUB = 6'd15,
+    AF_FMUL = 6'd16,
+    AF_FFMA = 6'd17,  // vd = vs2 * vs1 + vd, one rounding
     // The compare group. These produce a mask - one bit per element - and not a vector of
     // elements, so the datapath carries them out of the ALU on the mask port. The six are
     // separate values rather than one value with a signedness bit, because the signedness
     // is part of the *operation* (vmslt against vmsltu) and not a modifier of it: the
     // specification attaches it to the opcode, and a decode that had to remember which
     // opcode it came from would be a decode with two sources of truth.
-    AF_MSEQ  = 5'd18,  // vd[i] = (vs2[i] == vs1[i])
-    AF_MSNE  = 5'd19,  // vd[i] = (vs2[i] != vs1[i])
-    AF_MSLT  = 5'd20,  // vd[i] = (vs2[i] <  vs1[i]), signed
-    AF_MSLTU = 5'd21,  // vd[i] = (vs2[i] <  vs1[i]), unsigned
-    AF_MSLE  = 5'd22,  // vd[i] = (vs2[i] <= vs1[i]), signed
-    AF_MSLEU = 5'd23   // vd[i] = (vs2[i] <= vs1[i]), unsigned
+    AF_MSEQ  = 6'd18,  // vd[i] = (vs2[i] == vs1[i])
+    AF_MSNE  = 6'd19,  // vd[i] = (vs2[i] != vs1[i])
+    AF_MSLT  = 6'd20,  // vd[i] = (vs2[i] <  vs1[i]), signed
+    AF_MSLTU = 6'd21,  // vd[i] = (vs2[i] <  vs1[i]), unsigned
+    AF_MSLE  = 6'd22,  // vd[i] = (vs2[i] <= vs1[i]), signed
+    AF_MSLEU = 6'd23,  // vd[i] = (vs2[i] <= vs1[i]), unsigned
+    // Fixed-point and saturating groups (I3).
+    AF_VSADDU = 6'd24, // saturating unsigned add
+    AF_VSADD  = 6'd25, // saturating signed add
+    AF_VSSUBU = 6'd26, // saturating unsigned subtract
+    AF_VSSUB  = 6'd27, // saturating signed subtract
+    AF_AADDU  = 6'd28, // unsigned averaging add: roundoff_unsigned(vs2 + vs1, 1)
+    AF_AADD   = 6'd29, // signed averaging add: roundoff_signed(vs2 + vs1, 1)
+    AF_ASUBU  = 6'd30, // unsigned averaging subtract
+    AF_ASUB   = 6'd31, // signed averaging subtract
+    AF_SSRL   = 6'd32, // scaling rounding shift right logical
+    AF_SSRA   = 6'd33, // scaling rounding shift right arithmetic
+    AF_SMUL   = 6'd34, // signed fractional multiply with rounding and saturation
+    // Integer multiply/high/multiply-add groups (I4).
+    AF_MULHU  = 6'd35, // unsigned multiply high
+    AF_MULH   = 6'd36, // signed multiply high
+    AF_MULHSU = 6'd37, // signed vs2 * unsigned vs1 high
+    AF_MACC   = 6'd38, // +vs1*vs2 + vd
+    AF_NMSAC  = 6'd39, // -vs1*vs2 + vd
+    AF_MADD   = 6'd40, // +vs1*vd + vs2
+    AF_NMSUB  = 6'd41  // -vs1*vd + vs2
   } alu_func_e;
 
   typedef enum logic [1:0] {
@@ -178,6 +198,14 @@ package sxrv_int_pkg;
             F6_VSLL:  c.func = AF_SLL;
             F6_VSRL:  c.func = AF_SRL;
             F6_VSRA:  c.func = AF_SRA;
+            F6_VSADDU: begin c.func = AF_VSADDU; c.saturating = 1'b1; end
+            F6_VSADD:  begin c.func = AF_VSADD;  c.signed_op = 1'b1; c.saturating = 1'b1; end
+            F6_VSSUBU: begin c.func = AF_VSSUBU; c.saturating = 1'b1; end
+            F6_VSSUB:  begin c.func = AF_VSSUB;  c.signed_op = 1'b1; c.saturating = 1'b1; end
+            F6_VSSRL:  begin c.func = AF_SSRL; c.rounding = 1'b1; end
+            F6_VSSRA:  begin c.func = AF_SSRA; c.rounding = 1'b1; c.signed_op = 1'b1; end
+            F6_VSMUL:  begin c.func = AF_SMUL; c.signed_op = 1'b1;
+                             c.rounding = 1'b1; c.saturating = 1'b1; end
             // The compare group. The destination is a mask, not a vector of elements, and
             // the datapath has to be told so: the mask's layout is the packed one, and the
             // result leaves the ALU on the mask port rather than the result port.
@@ -202,6 +230,14 @@ package sxrv_int_pkg;
             F6_VSLL:  c.func = AF_SLL;
             F6_VSRL:  c.func = AF_SRL;
             F6_VSRA:  c.func = AF_SRA;
+            F6_VSADDU: begin c.func = AF_VSADDU; c.saturating = 1'b1; end
+            F6_VSADD:  begin c.func = AF_VSADD;  c.signed_op = 1'b1; c.saturating = 1'b1; end
+            F6_VSSUBU: begin c.func = AF_VSSUBU; c.saturating = 1'b1; end
+            F6_VSSUB:  begin c.func = AF_VSSUB;  c.signed_op = 1'b1; c.saturating = 1'b1; end
+            F6_VSSRL:  begin c.func = AF_SSRL; c.rounding = 1'b1; end
+            F6_VSSRA:  begin c.func = AF_SSRA; c.rounding = 1'b1; c.signed_op = 1'b1; end
+            F6_VSMUL:  begin c.func = AF_SMUL; c.signed_op = 1'b1;
+                             c.rounding = 1'b1; c.saturating = 1'b1; end
             // The compare group has a .vx form for every one of its six members: the
             // comparison is against the low SEW bits of x[rs1], which the lane broadcasts
             // into every element. The destination is still a mask.
@@ -225,6 +261,10 @@ package sxrv_int_pkg;
             F6_VSLL:  c.func = AF_SLL;
             F6_VSRL:  c.func = AF_SRL;
             F6_VSRA:  c.func = AF_SRA;
+            F6_VSADDU: begin c.func = AF_VSADDU; c.saturating = 1'b1; end
+            F6_VSADD:  begin c.func = AF_VSADD;  c.signed_op = 1'b1; c.saturating = 1'b1; end
+            F6_VSSRL:  begin c.func = AF_SSRL; c.rounding = 1'b1; end
+            F6_VSSRA:  begin c.func = AF_SSRA; c.rounding = 1'b1; c.signed_op = 1'b1; end
             // The compare group has a .vi form for four of its six members: vmseq, vmsne,
             // vmsleu and vmsle. The immediate is the signed five-bit one the specification
             // gives every vector immediate, and vmsleu.vi reads it as an unsigned value -
@@ -236,10 +276,40 @@ package sxrv_int_pkg;
             default: ;
           endcase
         end
-        // -------------------------------------------------- integer multiply group
+        // -------------------------------------------------- integer multiply / fixed group
         F3_OPMVV: begin
           case (f6)
-            F6_VMUL:  c.func = AF_MUL;
+            F6_VMUL:   c.func = AF_MUL;
+            F6_VMULHU: c.func = AF_MULHU;
+            F6_VMULH:  c.func = AF_MULH;
+            F6_VMULHSU: c.func = AF_MULHSU;
+            F6_VMACC:  c.func = AF_MACC;
+            F6_VNMSAC: c.func = AF_NMSAC;
+            F6_VMADD:  c.func = AF_MADD;
+            F6_VNMSUB: c.func = AF_NMSUB;
+            F6_VAADDU: c.func = AF_AADDU;
+            F6_VAADD:  begin c.func = AF_AADD; c.signed_op = 1'b1; end
+            F6_VASUBU: c.func = AF_ASUBU;
+            F6_VASUB:  begin c.func = AF_ASUB; c.signed_op = 1'b1; end
+            default: ;
+          endcase
+        end
+        // -------------------------------------------------- integer multiply/fixed vector-scalar
+        F3_OPMVX: begin
+          c.src_mode = SM_VX;
+          case (f6)
+            F6_VMUL:   c.func = AF_MUL;
+            F6_VMULHU: c.func = AF_MULHU;
+            F6_VMULH:  c.func = AF_MULH;
+            F6_VMULHSU: c.func = AF_MULHSU;
+            F6_VMACC:  c.func = AF_MACC;
+            F6_VNMSAC: c.func = AF_NMSAC;
+            F6_VMADD:  c.func = AF_MADD;
+            F6_VNMSUB: c.func = AF_NMSUB;
+            F6_VAADDU: c.func = AF_AADDU;
+            F6_VAADD:  begin c.func = AF_AADD; c.signed_op = 1'b1; end
+            F6_VASUBU: c.func = AF_ASUBU;
+            F6_VASUB:  begin c.func = AF_ASUB; c.signed_op = 1'b1; end
             default: ;
           endcase
         end
@@ -259,7 +329,7 @@ package sxrv_int_pkg;
       case (f3)
         F3_OPFVV:                     c.op_class = OC_FP;
         F3_OPIVV, F3_OPIVX, F3_OPIVI,
-        F3_OPMVV:                     c.op_class = OC_INT;
+        F3_OPMVV, F3_OPMVX:           c.op_class = OC_INT;
         default: ;
       endcase
       if (c.func == AF_NONE) c.op_class = OC_NONE;
@@ -296,7 +366,8 @@ package sxrv_int_pkg;
   // false RAW that would make a .vx add wait for an unrelated producer.
   function automatic logic sxrv_src1_is_vreg(input logic [31:0] instr);
     if (instr[6:0] != OPC_OP_V) return 1'b1;
-    return !((instr[14:12] == F3_OPIVX) || (instr[14:12] == F3_OPIVI));
+    return !((instr[14:12] == F3_OPIVX) || (instr[14:12] == F3_OPIVI) ||
+             (instr[14:12] == F3_OPMVX));
   endfunction
 
 endpackage

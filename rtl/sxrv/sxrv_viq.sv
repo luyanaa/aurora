@@ -65,6 +65,7 @@ module sxrv_viq #(
     output sxrv_pkg::viq_entry_t    retire_entry_o,
     output logic [63:0]             retire_data_o,
     output logic [4:0]              retire_flags_o,   // FP flags of the retiring instruction
+    output logic                    retire_vxsat_o,   // fixed-point saturate event of this instruction
     output logic                    retire_fault_o,
     output logic [63:0]             retire_tval_o,
     // The cause the unit reported for this entry's fault (0 when it reported none).
@@ -100,6 +101,7 @@ module sxrv_viq #(
   logic                 completed  [DEPTH];
   logic [63:0]          result_data [DEPTH];
   logic [4:0]           result_flags [DEPTH];
+  logic                 result_vxsat [DEPTH];
   logic                 result_fault [DEPTH];
   logic [63:0]          result_tval [DEPTH];
   logic [3:0]           result_cause [DEPTH];
@@ -475,6 +477,7 @@ module sxrv_viq #(
       disp_req_o[p].rs2           = ent[sel_idx[p]].rs2;
       disp_req_o[p].vl            = ent[sel_idx[p]].vl;
       disp_req_o[p].vtype         = ent[sel_idx[p]].vtype;
+      disp_req_o[p].vstart        = ent[sel_idx[p]].vstart;
       disp_req_o[p].wb            = ent[sel_idx[p]].wb;
       disp_req_o[p].rd            = ent[sel_idx[p]].rd;
       disp_req_o[p].xid           = ent[sel_idx[p]].xid;
@@ -518,6 +521,7 @@ module sxrv_viq #(
   assign commit_idx_o     = head;
   assign commit_xid_o     = ent[head].xid;
   assign retire_flags_o   = result_flags[head];
+  assign retire_vxsat_o   = result_vxsat[head];
   assign retire_tval_o  = result_tval[head];
   assign retire_cause_o = result_cause[head];
   assign retire_vstart_o = result_vstart[head];
@@ -540,6 +544,7 @@ module sxrv_viq #(
         completed[i]   <= 1'b0;
         result_data[i]  <= '0;
         result_flags[i] <= '0;
+        result_vxsat[i] <= 1'b0;
         result_fault[i] <= 1'b0;
         result_tval[i] <= '0;
         result_cause[i] <= 4'd0;
@@ -570,6 +575,7 @@ module sxrv_viq #(
           completed[done_i[f].idx]    <= 1'b1;
           result_data[done_i[f].idx]  <= done_i[f].data;
           result_flags[done_i[f].idx] <= done_i[f].flags;
+          result_vxsat[done_i[f].idx] <= done_i[f].vxsat;
           result_fault[done_i[f].idx] <= done_i[f].fault;
           result_tval[done_i[f].idx]  <= done_i[f].tval;
           result_cause[done_i[f].idx] <= done_i[f].cause;
@@ -609,6 +615,7 @@ module sxrv_viq #(
         // than retire whatever stale value was left there.
         result_data[head]  <= '0;
         result_flags[head] <= '0;
+        result_vxsat[head] <= 1'b0;
         result_vstart[head] <= '0;
         result_fault[head] <= dma_fault_i[ent[head].dma_tag];
         // 2 = illegal instruction (the descriptor was refused, so nothing was accessed), 7 = store
@@ -627,6 +634,7 @@ module sxrv_viq #(
           completed[head]     <= 1'b1;
           result_data[head]   <= '0;
           result_flags[head]  <= '0;
+        result_vxsat[head]  <= 1'b0;
           result_vstart[head] <= '0;
           result_fault[head]  <= 1'b0;
           result_cause[head]  <= 4'd0;
@@ -635,6 +643,7 @@ module sxrv_viq #(
           completed[head]     <= 1'b1;
           result_data[head]   <= '0;
           result_flags[head]  <= '0;
+        result_vxsat[head]  <= 1'b0;
           result_vstart[head] <= '0;
           result_fault[head]  <= 1'b1;
           result_cause[head]  <= mxwait_head_cause;
@@ -645,6 +654,7 @@ module sxrv_viq #(
         completed[head]     <= 1'b1;
         result_data[head]   <= '0;
         result_flags[head]  <= '0;
+        result_vxsat[head]  <= 1'b0;
         result_vstart[head] <= '0;
         result_fault[head]  <= 1'b1;
         result_cause[head]  <= mx_cause_c[head];
@@ -662,6 +672,7 @@ module sxrv_viq #(
         // dtype wait with no flags/vstart) cannot inherit a previous occupant's values.
         result_data[push_idx]   <= '0;
         result_flags[push_idx]  <= '0;
+        result_vxsat[push_idx]  <= 1'b0;
         result_fault[push_idx]  <= 1'b0;
         result_tval[push_idx]   <= '0;
         result_cause[push_idx]  <= 4'd0;

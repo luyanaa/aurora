@@ -332,6 +332,9 @@ module sxrv_holsu #(
   // and an unset vtype field reads as zero - which is SEW 8 architecturally and 64 by the
   // machine's own set of widths.
   logic       sew_ok;
+  // vstart >= vl makes the operation update nothing; treat it as zero length.
+  logic [63:0] eff_vl;
+  assign eff_vl = (64'(disp_req_i.vstart) >= disp_req_i.vl) ? 64'd0 : disp_req_i.vl;
   assign sew_ok        = (sxrv_pkg::sxrv_vtype_sew_impl(disp_req_i.vtype) == sxrv_pkg::ELEN_MAX);
   assign disp_ok       = instr_indexed && sew_ok &&
                          ((instr_opc == sxrv_pkg::OPC_LOAD_FP) ||
@@ -881,9 +884,9 @@ module sxrv_holsu #(
       rl_wr      <= '0;
       rl_rd      <= '0;
       base_q     <= disp_req_i.rs1;
-      vl_q       <= disp_req_i.vl;
+      vl_q       <= eff_vl;
       for (int unsigned l = 0; l < LANES; l++)
-        lstate[l] <= (disp_ok && (disp_req_i.vl > (64'(l) * 64'(ELEMS)))) ? L_A : L_N;
+        lstate[l] <= (disp_ok && (eff_vl > (64'(l) * 64'(ELEMS)))) ? L_A : L_N;
     end else begin
       for (int unsigned l = 0; l < LANES; l++) begin
         // A flush stops the element stream and nothing else: the counters, the beat
@@ -1207,8 +1210,8 @@ module sxrv_holsu #(
       fill_seen     <= '0;
       fill_count    <= '0;
       fills_this_op <= 0;
-      exp_fills_q   <= (disp_req_i.vl >= 64'(OP_ELEMS)) ? FW'(OP_ELEMS)
-                                                       : FW'(disp_req_i.vl);
+      exp_fills_q   <= (eff_vl >= 64'(OP_ELEMS)) ? FW'(OP_ELEMS)
+                                                       : FW'(eff_vl);
       req_owed      <= 1'b1;
     end else begin
       if (done_valid_o) begin
@@ -1320,9 +1323,9 @@ module sxrv_holsu #(
       // vl is obeyed, so a shorter operation is a shorter transaction stream rather than
       // a note in the log. What is still missing is the mask: vm = 0 does not decode, so
       // an element is either inside vl or not present at all.
-      if (disp_ok && (disp_req_i.vl > 64'(OP_ELEMS)))
+      if (disp_ok && (eff_vl > 64'(OP_ELEMS)))
         $fatal(1, "sxrv_holsu: vl=%0d is longer than the %0d elements of a register",
-               disp_req_i.vl, OP_ELEMS);
+               eff_vl, OP_ELEMS);
     end
     if (accept && !disp_ok)
       $display("sxrv_holsu: faulting dispatch that is not an indexed access (instr=%h)",

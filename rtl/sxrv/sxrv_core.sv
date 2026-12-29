@@ -73,6 +73,8 @@ module sxrv_core #(
     // Vector state sideband, captured with the instruction.
     input  logic [63:0]                 vl_i,
     input  logic [63:0]                 vtype_i,
+    // Architectural vstart from the scalar vector CSR file (16 bits holds VLMAX_max here).
+    input  logic [15:0]                 vstart_i,
     // ------------------------------------------------------------- kill / flush
     input  logic                        kill_valid_i,
     input  logic [sxrv_pkg::ID_W-1:0]   kill_id_i,
@@ -166,6 +168,10 @@ module sxrv_core #(
     // fflags CSR write) asserts. Sticky until cleared.
     output logic [4:0]                  fflags_o,
     input  logic                        fflags_clear_i,
+    // Fixed-point rounding mode side band (scalar vxrm CSR) and sticky vxsat accumulator.
+    input  logic [1:0]                  vxrm_i,
+    output logic                        vxsat_o,
+    input  logic                        vxsat_clear_i,
     output logic                        empty_o,
     output logic [4:0]                  viq_count_o,
     output logic [7:0]                  free_pr_o,
@@ -261,6 +267,7 @@ module sxrv_core #(
       .vl_i           (vl_i),
       .vtype_i        (vtype_i),
       .vl_valid_i     (VL_FROM_PORT),
+      .vstart_i       (vstart_i),
       .kill_valid_i   (kill_valid_i),
       .kill_id_i      (kill_id_i),
       .flush_i        (flush_i),
@@ -301,6 +308,8 @@ module sxrv_core #(
       .busy_o         (busy_o),
       .fflags_o       (fflags_o),
       .fflags_clear_i (fflags_clear_i),
+      .vxsat_o        (vxsat_o),
+      .vxsat_clear_i  (vxsat_clear_i),
       .empty_o        (empty_o),
       .full_o         (viq_full),
       .count_o        (viq_count_o),
@@ -415,6 +424,7 @@ module sxrv_core #(
       .dma_kind_o        (dma_kind),
       .dma_ack_i         (dma_ack),
       .frm_i             (frm_i),
+      .vxrm_i            (vxrm_i),
       .perf_elem_o       (perf_elem_o),
       .perf_compute_o    (perf_compute_o),
       .perf_stall_o      (perf_stall_o),

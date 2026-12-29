@@ -382,6 +382,10 @@ module sxrv_hblsu #(
     req_shift = sxrv_pkg::sxrv_vtype_epg_shift(req_i.vtype);
   end
   assign width_ok = (req_i.instr[14:12] == width_f3);
+  // vstart >= vl means the instruction updates nothing; treat it as zero length so
+  // no burst, translation or fill is issued for the operation.
+  logic [63:0] eff_vl;
+  assign eff_vl = (64'(req_i.vstart) >= req_i.vl) ? 64'd0 : req_i.vl;
 
   // A masked load under vma = 0 leaves the masked-off elements holding their previous architectural
   // value. The completion engine already copies granules out of the old mapping for an undisturbed
@@ -466,7 +470,7 @@ module sxrv_hblsu #(
   // perform - moves nothing, so it has nothing to translate and must not fault on a page it will
   // never touch.
   logic xlat_go;
-  assign xlat_go = xlat_en_i && (op_is_ld || op_is_st) && (req_i.vl != 64'd0);
+  assign xlat_go = xlat_en_i && (op_is_ld || op_is_st) && (eff_vl != 64'd0);
 
   // The mapping is not in yet. The two datapaths are gated on this being low, and the mask phase
   // hands over to them only once it is.
@@ -1420,7 +1424,7 @@ module sxrv_hblsu #(
         // registers rather than one inverted flag, because the first version of this unit carried
         // `vta_q = !vtype[6]` under a name that read as "agnostic" and every use inverted it.
         ta_q    <= req_i.vtype[6];
-        tu_q    <= !req_i.vtype[6] && (req_i.vl != 64'd0);
+        tu_q    <= !req_i.vtype[6] && (eff_vl != 64'd0);
         vma_q   <= req_i.vtype[7];
         acc_q   <= REG_W'(req_i.pr_acc);
         for (int unsigned l = 0; l < LANES; l++) begin
@@ -1428,8 +1432,8 @@ module sxrv_hblsu #(
           automatic int unsigned   cap;
           shift = req_shift;
           cap   = ELEMS << int'(shift);
-          op_n_q[l]   <= lane_granules(req_i.vl, 64'(l) * 64'(cap), shift);
-          op_slots[l] <= lane_slots(req_i.vl, 64'(l) * 64'(cap), shift);
+          op_n_q[l]   <= lane_granules(eff_vl, 64'(l) * 64'(cap), shift);
+          op_slots[l] <= lane_slots(eff_vl, 64'(l) * 64'(cap), shift);
         end
         // A masked operation reads v0 first, and only then starts its transfer: the mask phase
         // owns the drain port for as long as it runs.
@@ -1881,8 +1885,8 @@ module sxrv_hblsu #(
     // `vl` elements of G_BE/epg bytes each, less the last byte. Cast to 64 bits first: the product
     // is wider than 32 bits at the largest geometry, and a 32-bit product would wrap a long
     // vector's range onto its own base.
-    xl_last = req_i.rs1 + (req_i.vl * 64'(bpe)) - 64'(1);
-    if (req_i.vl == 64'd0) xl_last = req_i.rs1;
+    xl_last = req_i.rs1 + (eff_vl * 64'(bpe)) - 64'(1);
+    if (eff_vl == 64'd0) xl_last = req_i.rs1;
   end
 
   sxrv_xlate #(
@@ -1896,7 +1900,7 @@ module sxrv_hblsu #(
       .start_i         (xl_start),
       .base_i          (req_i.rs1),
       .last_i          (xl_last),
-      .has_access_i    (req_i.vl != 64'd0),
+      .has_access_i    (eff_vl != 64'd0),
       .is_store_i      (op_is_st),
       .asid_i          (xlat_asid_i),
       .busy_o          (xl_busy),
@@ -2196,12 +2200,12 @@ module sxrv_hblsu #(
       end
       if (accept) begin
         // The footprint is the vl-bounded one, so a vl = 0 operation has none at all.
-        if (64'(req_i.rs1) + op_bytes(req_i.vl, req_shift) > 64'h1_0000_0000)
+        if (64'(req_i.rs1) + op_bytes(eff_vl, req_shift) > 64'h1_0000_0000)
           $fatal(1, "sxrv_hblsu: request does not fit the 32-bit AXI address space");
         if ((op_is_ld || op_is_st) &&
-            (req_i.vl > 64'(LANES) * (64'(ELEMS) << int'(req_shift))))
+            (eff_vl > 64'(LANES) * (64'(ELEMS) << int'(req_shift))))
           $display("sxrv_hblsu: note: vl=%0d is past the %0d-element register; clamping",
-                   req_i.vl, LANES * (ELEMS << int'(req_shift)));
+                   eff_vl, LANES * (ELEMS << int'(req_shift)));
         if (op_is_ld && (32'(req_i.pr_dst) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: load destination %0d is outside the %0d-register VRF",
                    req_i.pr_dst, VRF_REGS);

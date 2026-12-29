@@ -10,10 +10,12 @@
 //     the boundary between computed and tail can therefore fall inside a granule;
 //   - a masked-off element is not computed; under `vma = 0` (mask undisturbed) it is
 //     *preserved* from the merge source, under `vma = 1` (mask agnostic) it is written with all
-//     ones.  Masking applies only to active elements (below vl): an element at or past vl is
-//     governed by `vta` alone;
+//     ones.  Masking applies only to body elements (vstart <= index < vl): an element at or past
+//     vl is governed by `vta` alone;
 //   - a tail element under `vta = 1` is architecturally undefined: it is neither preserved nor
-//     written, unlike a tail element under `vta = 0`.
+//     written, unlike a tail element under `vta = 0`;
+//   - prestart elements (index < vstart) are never computed, masked or made agnostic: they are
+//     preserved from the old destination regardless of vma/vta or the mask.
 
 `ifndef SXRV_ELEM_POLICY_SV
 `define SXRV_ELEM_POLICY_SV
@@ -26,11 +28,13 @@ module sxrv_elem_policy #(
     input  logic [1:0]         epg_shift_i,   // log2(elements per granule): 0 = one element, 3 = eight
     input  logic [GRAN_W-1:0]  gran_i,        // the granule's index inside the lane
     input  logic [COUNT_W-1:0] compute_i,     // how many elements of the lane are below vl
+    input  logic [COUNT_W-1:0] vstart_i,      // first element to execute (lane-local)
     input  logic                vta_i,         // tail agnostic
     input  logic                vma_i,         // mask agnostic (vtype[7])
     input  logic                mask_en_i,     // the operation carries a mask
     input  logic [MAX_EPG-1:0] mask_i,        // this granule's mask predicates, one bit per element
-    output logic [MAX_EPG-1:0] active_o,      // the element is below vl
+    output logic [MAX_EPG-1:0] prestart_o,    // the element is before vstart
+    output logic [MAX_EPG-1:0] active_o,      // the element is in [vstart, vl)
     output logic [MAX_EPG-1:0] tail_o,        // the element is at or past vl
     output logic [MAX_EPG-1:0] masked_o,      // the active element is masked off
     output logic [MAX_EPG-1:0] computed_o,    // the datapath computes the element
@@ -78,14 +82,18 @@ module sxrv_elem_policy #(
       assign slot_in = (NW'(SLOT) < n_elems);
       assign gidx    = (XW'(gran_i) << sh) + XW'(SLOT);
 
-      assign active_o[SLOT]   = slot_in && (gidx < XW'(compute_i));
-      assign tail_o[SLOT]     = slot_in && !active_o[SLOT];
+      assign prestart_o[SLOT] = slot_in && (gidx < XW'(vstart_i));
+      assign active_o[SLOT]   = slot_in && !prestart_o[SLOT] && (gidx < XW'(compute_i));
+      assign tail_o[SLOT]     = slot_in && !prestart_o[SLOT] && !active_o[SLOT];
       // Masking applies to active elements only.  Past vl the element is tail and the tail
-      // policy decides it, whatever v0 says.
+      // policy decides it, whatever v0 says.  Prestart elements are outside both sets and are
+      // preserved unconditionally.
       assign masked_o[SLOT]   = active_o[SLOT] && mask_en_i && !mask_i[SLOT];
       assign computed_o[SLOT] = active_o[SLOT] && !masked_o[SLOT];
       assign agnostic_o[SLOT] = masked_o[SLOT] && vma_i;
-      assign preserve_o[SLOT] = (masked_o[SLOT] && !vma_i) || (tail_o[SLOT] && !vta_i);
+      assign preserve_o[SLOT] = prestart_o[SLOT] ||
+                                (masked_o[SLOT] && !vma_i) ||
+                                (tail_o[SLOT] && !vta_i);
       assign write_o[SLOT]    = computed_o[SLOT] || preserve_o[SLOT] || agnostic_o[SLOT];
     end
   endgenerate

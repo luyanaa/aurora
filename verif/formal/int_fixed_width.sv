@@ -43,7 +43,7 @@ module int_alu_fixed #(
 ) (
     input  logic [63:0] a,
     input  logic [63:0] b,
-    input  logic [4:0]  func,
+    input  logic [5:0]  func,
     input  logic        sgn,
     output logic [63:0] r
 );
@@ -52,7 +52,8 @@ module int_alu_fixed #(
 
   sxrv_int_alu u (
       .a_i(a), .b_i(b), .elem_bits_i(EW), .func_i(f), .signed_i(sgn),
-      .result_o(r)
+      .acc_i(64'd0), .vxrm_i(2'b00),
+      .result_o(r), .sat_o()
   );
 endmodule
 

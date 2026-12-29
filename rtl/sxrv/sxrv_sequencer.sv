@@ -58,6 +58,8 @@ module sxrv_sequencer #(
     input  logic [63:0]                 vl_i,
     input  logic [63:0]                 vtype_i,
     input  logic                        vl_valid_i,
+    // Architectural vstart sideband (scalar CSR owner supplies it with each instruction).
+    input  logic [15:0]                 vstart_i,
     // ---------------------------------------------------------------- kill / flush
     input  logic                        kill_valid_i,
     input  logic [sxrv_pkg::ID_W-1:0]   kill_id_i,
@@ -106,6 +108,9 @@ module sxrv_sequencer #(
     // exports the accumulation rather than a second copy that could disagree with it.
     output logic [4:0]                  fflags_o,
     input  logic                        fflags_clear_i,
+    // Fixed-point saturate flag accumulated since the last clear (sticky at retire).
+    output logic                        vxsat_o,
+    input  logic                        vxsat_clear_i,
     // The one kill every piece of execution state has to honour, exported rather than
     // reconstructed downstream: it is flush_i, kill_valid_i *and* the sequencer's own fault
     // recovery, and a unit that only sees flush_i keeps running through a fault. The core
@@ -172,6 +177,8 @@ module sxrv_sequencer #(
   logic [63:0]          retire_data;
   logic                 retire_fault;
   logic [4:0]           retire_flags;
+  logic                 retire_vxsat;
+  logic                 vxsat_q;
   // Sticky FP exception accumulator. RVV puts these in the scalar `fflags` CSR, which the
   // integrated machine owns; the vector unit therefore exports the accumulation and lets the
   // integration decide where it lands, instead of keeping a second copy that can disagree.
@@ -271,6 +278,8 @@ module sxrv_sequencer #(
   logic [63:0]          csr_vlenb;
   logic [63:0]          vl_src;
   logic [63:0]          vtype_src;
+  logic [63:0]          vstart_src;
+  logic                 vstart_active;
 
   assign vset_kind       = sxrv_pkg::sxrv_vset_kind(issue_instr_i);
   assign vset_vtypei     = sxrv_pkg::sxrv_vset_vtypei(issue_instr_i, issue_rs2_i);
@@ -284,6 +293,10 @@ module sxrv_sequencer #(
   // The overlay's copy when it drives one, the file's own speculative value otherwise.
   assign vl_src    = vl_valid_i ? vl_i    : csr_vl;
   assign vtype_src = vl_valid_i ? vtype_i : csr_vtype;
+  // vstart is owned by the scalar CSR file (it is written by traps and CSR instructions);
+  // the sideband is the architectural value seen by the instruction being accepted.
+  assign vstart_src    = {48'd0, vstart_i};
+  assign vstart_active = (vstart_i != 16'd0) && (vstart_src < vl_src);
 
   sxrv_vcsr #(
       .VL_ELEMS (VL_ELEMS),
@@ -349,7 +362,10 @@ module sxrv_sequencer #(
 
   always_comb begin
     eff_writes_vreg = dec.writes_vreg;
-    if (dec.writes_vreg && (vl_src == 64'd0) && sxrv_pkg::sxrv_vl0_is_noop(dec.op))
+    // RVV: vstart >= vl (including vl = 0) means no destination element is updated, not
+    // even an agnostic tail.  Treat it as the same no-allocation no-op as vl = 0.
+    if (dec.writes_vreg && sxrv_pkg::sxrv_vl0_is_noop(dec.op) &&
+        ((vl_src == 64'd0) || (vstart_src >= vl_src)))
       eff_writes_vreg = 1'b0;
   end
 
@@ -444,7 +460,8 @@ module sxrv_sequencer #(
     // second case is the one that used to be missing: a short vadd could dispatch while the
     // load that owns the tail of its destination was still in flight, and the merge then
     // read a register that had not been written yet. vta is bit 6 of vtype (vma is 7).
-    entry_in.reads_vd     = sxrv_pkg::sxrv_reads_vd(issue_instr_i, vtype_src[6], dec, vtype_src[7]);
+    entry_in.reads_vd     = sxrv_pkg::sxrv_reads_vd(issue_instr_i, vtype_src[6], dec,
+                                                     vtype_src[7], vstart_active);
     // vsetvl is *not* a fence. It has no unit to dispatch to - the VIQ keeps it ineligible for
     // that reason alone - and when this line was written the vector CSR file did not exist, so
     // the only honest behaviour was to accept the instruction, retire it in order and leave
@@ -475,6 +492,7 @@ module sxrv_sequencer #(
     entry_in.rs2          = issue_rs2_i;
     entry_in.vl           = vl_src;
     entry_in.vtype        = vtype_src;
+    entry_in.vstart       = vstart_i;
     entry_in.seq          = seq_cnt;
     // A configuration instruction carries the state it *establishes*, not the state it read:
     // that is what retirement commits, and what a younger instruction in the same queue must
@@ -482,6 +500,7 @@ module sxrv_sequencer #(
     if (dec.op == sxrv_pkg::OP_VSETVL) begin
       entry_in.vtype = vset_vtype_next;
       entry_in.vl    = vset_vl_next;
+      entry_in.vstart = 16'd0;   // vset{i}vl{i} resets vstart
     end
   end
 
@@ -516,6 +535,7 @@ module sxrv_sequencer #(
       .retire_data_o  (retire_data),
       .retire_fault_o (retire_fault),
       .retire_flags_o (retire_flags),
+      .retire_vxsat_o (retire_vxsat),
       .retire_tval_o  (retire_tval),
       .retire_vstart_o(retire_vstart),
       .retire_cause_o (retire_cause),
@@ -567,6 +587,7 @@ module sxrv_sequencer #(
   assign fault_vstart_o = retire_entry.fault_imm ? 16'd0 : retire_vstart;
 
   assign fflags_o       = fflags_q;
+  assign vxsat_o        = vxsat_q;
 
 `ifdef SXRV_TRACE
   // A rename trace rather than an instruction trace: the fields that decide a physical register's
@@ -591,6 +612,12 @@ module sxrv_sequencer #(
     if (!rst_ni)                 fflags_q <= '0;
     else if (fflags_clear_i)     fflags_q <= '0;
     else if (retire_fire && !retire_fault) fflags_q <= fflags_q | retire_flags;
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)                 vxsat_q <= 1'b0;
+    else if (vxsat_clear_i)      vxsat_q <= 1'b0;
+    else if (retire_fire && !retire_fault) vxsat_q <= vxsat_q | retire_vxsat;
   end
 
   // ---------------------------------------------------------------------------

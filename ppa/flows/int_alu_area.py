@@ -165,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     # leaf's own cells and none of the composed one's.
     alu_srcs = [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_adder.sv",
                 "rtl/sxrv/sxrv_int_alu.sv", "rtl/sxrv/sxrv_int_shift.sv",
+                "rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_fixed.sv",
                 "verif/formal/int_fixed_width.sv"]
     shift_srcs = [str(shim.relative_to(ROOT)), "rtl/sxrv/sxrv_int_shift.sv",
                   "verif/formal/int_fixed_width.sv"]

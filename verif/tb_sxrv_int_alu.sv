@@ -43,10 +43,13 @@ module tb_sxrv_int_alu;
   logic [2:0]          ew;
   sxrv_int_pkg::alu_func_e fn;
   logic                sgn;
+  logic [63:0]         acc;
+  logic [1:0]          vxrm;
   logic [63:0]         result;
   // The compare group's result: one bit per element slot. It comes out on its own port
   // and is checked against a per-element reference of its own.
   logic [7:0]          mask;
+  logic [7:0]          sat;
 
   sxrv_int_alu dut (
       .a_i         (a),
@@ -54,19 +57,25 @@ module tb_sxrv_int_alu;
       .elem_bits_i (ew),
       .func_i      (fn),
       .signed_i    (sgn),
+      .acc_i       (acc),
+      .vxrm_i      (vxrm),
       .result_o    (result),
+      .sat_o       (sat),
       .mask_o      (mask)
   );
 
   // Combinational DUT: settle, then sample. Every drive is one vector.
   task automatic do_alu(input logic [63:0] av, input logic [63:0] bv,
                         input logic [2:0] code, input sxrv_int_pkg::alu_func_e f,
-                        input logic s);
+                        input logic s, input logic [63:0] accv = 64'd0,
+                        input logic [1:0] rmv = 2'b00);
     a = av;
     b = bv;
     ew = code;
     fn = f;
     sgn = s;
+    acc = accv;
+    vxrm = rmv;
 `ifdef VERILATOR_TIMING
     // Let the combinational DUT settle before sampling. The guard is only so a
     // lint-only pass without --timing does not reject the delay control.
@@ -126,6 +135,24 @@ module tb_sxrv_int_alu;
       sxrv_int_pkg::AF_MSLTU: func_name = "msltu";
       sxrv_int_pkg::AF_MSLE:  func_name = "msle";
       sxrv_int_pkg::AF_MSLEU: func_name = "msleu";
+      sxrv_int_pkg::AF_VSADDU: func_name = "vsaddu";
+      sxrv_int_pkg::AF_VSADD:  func_name = "vsadd";
+      sxrv_int_pkg::AF_VSSUBU: func_name = "vssubu";
+      sxrv_int_pkg::AF_VSSUB:  func_name = "vssub";
+      sxrv_int_pkg::AF_AADDU:  func_name = "vaaddu";
+      sxrv_int_pkg::AF_AADD:   func_name = "vaadd";
+      sxrv_int_pkg::AF_ASUBU:  func_name = "vasubu";
+      sxrv_int_pkg::AF_ASUB:   func_name = "vasub";
+      sxrv_int_pkg::AF_SSRL:   func_name = "vssrl";
+      sxrv_int_pkg::AF_SSRA:   func_name = "vssra";
+      sxrv_int_pkg::AF_SMUL:   func_name = "vsmul";
+      sxrv_int_pkg::AF_MULHU:  func_name = "vmulhu";
+      sxrv_int_pkg::AF_MULH:   func_name = "vmulh";
+      sxrv_int_pkg::AF_MULHSU: func_name = "vmulhsu";
+      sxrv_int_pkg::AF_MACC:   func_name = "vmacc";
+      sxrv_int_pkg::AF_NMSAC:  func_name = "vnmsac";
+      sxrv_int_pkg::AF_MADD:   func_name = "vmadd";
+      sxrv_int_pkg::AF_NMSUB:  func_name = "vnmsub";
       default:           func_name = "other";
     endcase
   endfunction
@@ -213,6 +240,159 @@ module tb_sxrv_int_alu;
     end
   endfunction
 
+  function automatic logic fx_inc_ref(input logic g, input logic st,
+                                      input logic lsb, input logic [1:0] rm);
+    begin
+      case (rm)
+        2'b00:   fx_inc_ref = g;
+        2'b01:   fx_inc_ref = g && (st || lsb);
+        2'b10:   fx_inc_ref = 1'b0;
+        default: fx_inc_ref = !lsb && (g || st);
+      endcase
+    end
+  endfunction
+
+  // Reference for the I3/I4 fixed-point and multiply functions: returns
+  // {sat[7:0], result[63:0]}.
+  function automatic logic [71:0] ref_fixed(
+      input logic [63:0] av, input logic [63:0] bv, input logic [63:0] accv,
+      input int unsigned ebits, input sxrv_int_pkg::alu_func_e f,
+      input logic [1:0] rm);
+    logic [63:0] mask, ea, eb, ec, ea_ext, eb_ext, er;
+    logic [63:0] res;
+    logic [7:0]  satv;
+    logic [6:0]  sh;
+    logic        is_signed;
+    logic [64:0] sum65, diff65, sh65, rounded65;
+    logic signed [64:0] ssum, sdiff, smax, smin, sval, srounded;
+    logic signed [127:0] prod, p128a, p128b;
+    logic [127:0] prodbits, sticky_mask128;
+    logic [7:0]  n;
+    logic        g, st, lsb, inc, ov;
+    int unsigned i;
+    begin
+      n = 64 / ebits;
+      mask = (ebits == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << ebits) - 64'd1);
+      res = '0; satv = '0;
+      for (i = 0; i < 8; i++) begin
+        if (i < n) begin
+          ea = (av >> (i * ebits)) & mask;
+          eb = (bv >> (i * ebits)) & mask;
+          ec = (accv >> (i * ebits)) & mask;
+          ea_ext = ea[ebits-1] ? (ea | ~mask) : ea;
+          eb_ext = eb[ebits-1] ? (eb | ~mask) : eb;
+          er = 64'd0; ov = 1'b0;
+          smax = $signed((65'd1 << (ebits - 1)) - 65'd1);
+          smin = -$signed(65'd1 << (ebits - 1));
+          case (f)
+            sxrv_int_pkg::AF_VSADDU: begin
+              sum65 = {1'b0, ea} + {1'b0, eb};
+              if (sum65 > {1'b0, mask}) begin er = mask; ov = 1'b1; end
+              else er = sum65[63:0] & mask;
+            end
+            sxrv_int_pkg::AF_VSADD: begin
+              ssum = $signed({{1{ea[ebits-1]}}, ea_ext}) + $signed({{1{eb[ebits-1]}}, eb_ext});
+              if (ssum > smax) begin er = 64'(smax) & mask; ov = 1'b1; end
+              else if (ssum < smin) begin er = 64'(smin) & mask; ov = 1'b1; end
+              else er = 64'(ssum) & mask;
+            end
+            sxrv_int_pkg::AF_VSSUBU: begin
+              if (ea < eb) begin er = 64'd0; ov = 1'b1; end
+              else er = (ea - eb) & mask;
+            end
+            sxrv_int_pkg::AF_VSSUB: begin
+              sdiff = $signed({{1{ea[ebits-1]}}, ea_ext}) - $signed({{1{eb[ebits-1]}}, eb_ext});
+              if (sdiff > smax) begin er = 64'(smax) & mask; ov = 1'b1; end
+              else if (sdiff < smin) begin er = 64'(smin) & mask; ov = 1'b1; end
+              else er = 64'(sdiff) & mask;
+            end
+            sxrv_int_pkg::AF_AADDU,
+            sxrv_int_pkg::AF_ASUBU: begin
+              if (f == sxrv_int_pkg::AF_AADDU) sum65 = {1'b0, ea} + {1'b0, eb};
+              else                             sum65 = {1'b0, ea} - {1'b0, eb};
+              g = sum65[0]; lsb = sum65[1];
+              inc = fx_inc_ref(g, 1'b0, lsb, rm);
+              rounded65 = (sum65 >> 1) + {64'd0, inc};
+              er = rounded65[63:0] & mask;
+            end
+            sxrv_int_pkg::AF_AADD,
+            sxrv_int_pkg::AF_ASUB: begin
+              if (f == sxrv_int_pkg::AF_AADD)
+                ssum = $signed({{1{ea[ebits-1]}}, ea_ext}) + $signed({{1{eb[ebits-1]}}, eb_ext});
+              else
+                ssum = $signed({{1{ea[ebits-1]}}, ea_ext}) - $signed({{1{eb[ebits-1]}}, eb_ext});
+              g = ssum[0]; lsb = ssum[1];
+              inc = fx_inc_ref(g, 1'b0, lsb, rm);
+              srounded = ($signed(ssum) >>> 1) + $signed({64'd0, inc});
+              er = 64'(srounded) & mask;
+            end
+            sxrv_int_pkg::AF_SSRL,
+            sxrv_int_pkg::AF_SSRA: begin
+              sh = 7'(eb & (64'(ebits) - 64'd1));
+              if (sh == 0) begin
+                er = ea;
+              end else begin
+                g = ea[sh-1];
+                st = |(ea & ((64'd1 << (sh-1)) - 64'd1));
+                if (f == sxrv_int_pkg::AF_SSRL) sum65 = {1'b0, (ea >> sh)};
+                else sum65 = {1'b0, 64'($signed(ea_ext) >>> sh)};
+                lsb = sum65[0];
+                inc = fx_inc_ref(g, st, lsb, rm);
+                er = (sum65[63:0] + {63'd0, inc}) & mask;
+              end
+            end
+            sxrv_int_pkg::AF_SMUL: begin
+              p128a = {{64{ea_ext[63]}}, ea_ext};
+              p128b = {{64{eb_ext[63]}}, eb_ext};
+              prod = p128a * p128b;
+              prodbits = prod;
+              g = prodbits[ebits-2];
+              sticky_mask128 = (128'd1 << (ebits-2)) - 128'd1;
+              st = |(prodbits & sticky_mask128);
+              lsb = prodbits[ebits-1];
+              inc = fx_inc_ref(g, st, lsb, rm);
+              sval = $signed(prod >>> (ebits - 1));
+              sval = sval + $signed({64'd0, inc});
+              if (sval > smax) begin er = 64'(smax) & mask; ov = 1'b1; end
+              else if (sval < smin) begin er = 64'(smin) & mask; ov = 1'b1; end
+              else er = 64'(sval) & mask;
+            end
+            sxrv_int_pkg::AF_MUL: er = (ea * eb) & mask;
+            sxrv_int_pkg::AF_MULHU: begin
+              p128a = {{64{1'b0}}, ea};
+              p128b = {{64{1'b0}}, eb};
+              prod = p128a * p128b;
+              prodbits = prod;
+              er = (prodbits >> ebits) & mask;
+            end
+            sxrv_int_pkg::AF_MULH: begin
+              p128a = {{64{ea_ext[63]}}, ea_ext};
+              p128b = {{64{eb_ext[63]}}, eb_ext};
+              prod = p128a * p128b;
+              prodbits = prod;
+              er = (prodbits >> ebits) & mask;
+            end
+            sxrv_int_pkg::AF_MULHSU: begin
+              p128a = {{64{ea_ext[63]}}, ea_ext};
+              p128b = {{64{1'b0}}, eb};
+              prod = p128a * p128b;
+              prodbits = prod;
+              er = (prodbits >> ebits) & mask;
+            end
+            sxrv_int_pkg::AF_MACC: er = (ec + ((ea * eb) & mask)) & mask;
+            sxrv_int_pkg::AF_NMSAC: er = (ec - ((ea * eb) & mask)) & mask;
+            sxrv_int_pkg::AF_MADD: er = (ea + ((ec * eb) & mask)) & mask;
+            sxrv_int_pkg::AF_NMSUB: er = (ea - ((ec * eb) & mask)) & mask;
+            default: er = ea;
+          endcase
+          res = res | ((er & mask) << (i * ebits));
+          satv[i] = ov;
+        end
+      end
+      ref_fixed = {satv, res};
+    end
+  endfunction
+
   // ---------------------------------------------------------------------------
   // Run
   // ---------------------------------------------------------------------------
@@ -227,6 +407,8 @@ module tb_sxrv_int_alu;
 
     a = 64'd0;
     b = 64'd0;
+    acc = 64'd0;
+    vxrm = 2'b00;
     ew = EW64;
     fn = sxrv_int_pkg::AF_ADD;
     sgn = 1'b0;
@@ -510,6 +692,72 @@ module tb_sxrv_int_alu;
           for (l = n; l < 8; l++)
             chk($sformatf("random compare %0d-bit %s slot %0d is not an element",
                           ebits, func_name(f), l), mask[l] == 1'b0);
+        end
+      end
+    end
+
+    // ------------------------------------------------------------- 11. fixed-point and multiply
+    // All the I3/I4 operations at all four widths, random operands and all four vxrm modes,
+    // against the per-element reference (including the saturation-event mask).
+    begin
+      logic [63:0] acc_r, exp_res;
+      logic [7:0]  exp_sat;
+      logic [71:0] refp;
+      int unsigned fxk, wii, vii;
+      sxrv_int_pkg::alu_func_e fxf;
+      for (wii = 0; wii < 4; wii++) begin
+        case (wii)
+          0: begin ebits = 8;  code = EW8;  end
+          1: begin ebits = 16; code = EW16; end
+          2: begin ebits = 32; code = EW32; end
+          default: begin ebits = 64; code = EW64; end
+        endcase
+        n = 64 / ebits;
+        emask = (ebits == 64) ? 64'hFFFF_FFFF_FFFF_FFFF : ((64'd1 << ebits) - 64'd1);
+        for (fxk = 0; fxk < 19; fxk++) begin
+          case (fxk)
+            0: fxf = sxrv_int_pkg::AF_VSADDU;
+            1: fxf = sxrv_int_pkg::AF_VSADD;
+            2: fxf = sxrv_int_pkg::AF_VSSUBU;
+            3: fxf = sxrv_int_pkg::AF_VSSUB;
+            4: fxf = sxrv_int_pkg::AF_AADDU;
+            5: fxf = sxrv_int_pkg::AF_AADD;
+            6: fxf = sxrv_int_pkg::AF_ASUBU;
+            7: fxf = sxrv_int_pkg::AF_ASUB;
+            8: fxf = sxrv_int_pkg::AF_SSRL;
+            9: fxf = sxrv_int_pkg::AF_SSRA;
+            10: fxf = sxrv_int_pkg::AF_SMUL;
+            11: fxf = sxrv_int_pkg::AF_MUL;
+            12: fxf = sxrv_int_pkg::AF_MULHU;
+            13: fxf = sxrv_int_pkg::AF_MULH;
+            14: fxf = sxrv_int_pkg::AF_MULHSU;
+            15: fxf = sxrv_int_pkg::AF_MACC;
+            16: fxf = sxrv_int_pkg::AF_NMSAC;
+            17: fxf = sxrv_int_pkg::AF_MADD;
+            default: fxf = sxrv_int_pkg::AF_NMSUB;
+          endcase
+          for (vii = 0; vii < 8; vii++) begin
+            aa = {$urandom, $urandom};
+            bb = {$urandom, $urandom};
+            acc_r = {$urandom, $urandom};
+            // Bias some operands to extremes to hit saturation edges.
+            if (vii == 0) begin aa = {8{8'h80}}; bb = {8{8'h7f}}; acc_r = {8{8'hff}}; end
+            if (vii == 1) begin aa = {8{8'hff}}; bb = {8{8'h01}}; acc_r = {8{8'h7f}}; end
+            do_alu(aa, bb, code, fxf, 1'b0, acc_r, 2'(vii & 3));
+            refp = ref_fixed(aa, bb, acc_r, ebits, fxf, 2'(vii & 3));
+            exp_res = refp[63:0];
+            exp_sat = refp[71:64];
+            for (l = 0; l < n; l++) begin
+              got_lane = (result >> (l * ebits)) & emask;
+              exp_lane = (exp_res >> (l * ebits)) & emask;
+              chk($sformatf("fixed %0d-bit %s lane %0d res (vxrm %0d)",
+                            ebits, func_name(fxf), l, vii & 3),
+                  got_lane == exp_lane);
+              chk($sformatf("fixed %0d-bit %s lane %0d sat (vxrm %0d)",
+                            ebits, func_name(fxf), l, vii & 3),
+                  sat[l] == exp_sat[l]);
+            end
+          end
         end
       end
     end

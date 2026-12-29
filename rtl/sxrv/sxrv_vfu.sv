@@ -57,6 +57,7 @@ module sxrv_vfu #(
     input  logic                    fill_finish_i,
     input  logic [sxrv_pkg::PR_BITS-1:0] fill_finish_pr_i,
     input  logic [2:0]              frm_i,          // rounding mode from the scalar CSR side band
+    input  logic [1:0]              vxrm_i,         // fixed-point rounding mode side band
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
     // ------------------------------------------------------------ SFU lane sideband
@@ -177,6 +178,10 @@ module sxrv_vfu #(
   logic [N_LANES-1:0]           lane_busy;
   logic [N_LANES-1:0][4:0]      lane_flags;
   logic [N_LANES-1:0]           lane_fault;
+  logic [N_LANES-1:0]           lane_vxsat;
+  logic                         vxsat_all;
+  logic [1:0]                   vxrm_q;
+  logic [1:0]                   vxrm_lane;
   logic                         rm_fault;    // the macro cannot honour the requested rounding
   logic                         rm_fault_q;
   logic [4:0]                   flags_all;      // OR over the lanes that ran this operation
@@ -190,6 +195,7 @@ module sxrv_vfu #(
   // same request the dispatch carried.
   logic [63:0]                  vl_q;
   logic [63:0]                  vtype_q;
+  logic [15:0]                  vstart_q;
   logic                         vta_q, vma_q, altfmt_q;
   logic [1:0]                   epg_shift_op;
   // Mask prefetch state.  packed_q is in the architectural, positional layout: bit i is the
@@ -242,26 +248,34 @@ module sxrv_vfu #(
   logic [1:0] epg_shift;
   logic [31:0] cap_elems;
   logic [63:0] op_vl;
+  logic [63:0] op_vstart;
+  logic [N_LANES-1:0][CW-1:0] vstart_l;
 
   assign epg_shift = sxrv_pkg::sxrv_vtype_epg_shift(disp_req_i.vtype);
   assign start_now = disp_valid_i && disp_ready_o;
   // On the dispatch cycle the lanes (when started immediately) see the request; on a delayed
   // start they see the copies captured on the dispatch edge.
   assign op_vl        = start_now ? disp_req_i.vl     : vl_q;
+  assign op_vstart    = start_now ? {48'd0, disp_req_i.vstart} : {48'd0, vstart_q};
   assign epg_shift_op = start_now ? epg_shift         : epg_shift_q;
   assign cap_elems    = 32'(ELEMS) << epg_shift_op;
   assign vta          = start_now ? disp_req_i.vtype[6] : vta_q;
   assign vma          = start_now ? disp_req_i.vtype[7] : vma_q;
   assign altfmt_lane  = start_now ? disp_req_i.vtype[8] : altfmt_q;
+  assign vxrm_lane    = start_now ? vxrm_i : vxrm_q;
 
   always_comb begin
     for (int unsigned l = 0; l < N_LANES; l++) begin
       automatic int unsigned base = l * int'(cap_elems);
       automatic int unsigned left = (op_vl > 64'(base)) ? int'(op_vl) - base : 0;
+      automatic int unsigned vleft;
       elems[l] = (left > int'(cap_elems)) ? CW'(cap_elems) : CW'(left);
       // vta (vtype bit 6) is 1 for tail-agnostic operations: the tail need not be merged and
       // a lane with no computed elements is not started at all.
       walk[l]  = vta ? elems[l] : CW'(cap_elems);
+      // Each lane sees vstart clamped to its local element slice [base, base+cap_elems).
+      vleft = (op_vstart > 64'(base)) ? int'(op_vstart) - base : 0;
+      vstart_l[l] = (vleft > int'(cap_elems)) ? CW'(cap_elems) : CW'(vleft);
     end
   end
 
@@ -392,6 +406,7 @@ module sxrv_vfu #(
   logic op_supported;
   logic op_is_fp_now;
   logic need_fetch_now;
+  logic need_mask_start_now;
   logic need_old_mask_now;
   assign op_is_fp_now = sxrv_int_pkg::sxrv_lane_is_fp(
                           sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr));
@@ -405,7 +420,14 @@ module sxrv_vfu #(
   assign rm_fault = |lane_fault;
   assign need_fetch_now = disp_req_i.uses_mask && op_supported && !rm_fault &&
                           disp_req_i.writes_vreg;
-  assign need_old_mask_now = need_fetch_now && mask_op_now && !disp_req_i.vtype[7];
+  // A mask destination needs the old destination mask either for mask-undisturbed inactive
+  // bits (vma = 0) or to preserve the bits before a nonzero vstart.  An unmasked compare
+  // with nonzero vstart has no v0 fetch but still needs this old-mask phase.
+  assign need_old_mask_now = mask_op_now && op_supported && !rm_fault &&
+                             disp_req_i.writes_vreg &&
+                             ((disp_req_i.uses_mask && !disp_req_i.vtype[7]) ||
+                              (disp_req_i.vstart != 16'd0));
+  assign need_mask_start_now = need_fetch_now || need_old_mask_now;
 
   always_comb begin
     start = '0;
@@ -417,7 +439,7 @@ module sxrv_vfu #(
     // An unmasked operation starts on the dispatch cycle.  A masked one waits for its mask
     // fetch; once mk_done is high the stored request starts every lane together.
     if (disp_valid_i && disp_ready_o && op_supported && !rm_fault &&
-        disp_req_i.writes_vreg && !disp_req_i.uses_mask) begin
+        disp_req_i.writes_vreg && !disp_req_i.uses_mask && !need_mask_start_now) begin
       // Every lane participates even with a zero walk: the start/done pair is what restarts and
       // then completes the readiness-table lifetime of the destination in that lane.
       start = {N_LANES{1'b1}};
@@ -584,8 +606,10 @@ module sxrv_vfu #(
         .pr_dst_i      (dst_lane),
         .pr_acc_i      (acc_lane),
         .elems_i       (elems[l]),
+        .vstart_i      (vstart_l[l]),
         .epg_shift_i   (epg_shift_op),
         .frm_i         (frm_i),
+        .vxrm_i        (vxrm_lane),
         .vta_i         (vta),
         .vma_i         (vma),
         .altfmt_i      (altfmt_lane),
@@ -618,6 +642,7 @@ module sxrv_vfu #(
         .cvt_lane_done_i(cvt_lane_done[l]),
         .fault_o       (lane_fault[l]),
         .flags_o       (lane_flags[l]),
+        .vxsat_o       (lane_vxsat[l]),
         .busy_o        (lane_busy[l]),
         .done_o        (lane_done[l]),
         // The mask destination: the lanes hand their predicates over a byte at a time, and
@@ -668,8 +693,13 @@ module sxrv_vfu #(
   // rather than relied on to be zero.
   always_comb begin
     flags_all = '0;
-    for (int unsigned l = 0; l < N_LANES; l++)
-      if (lane_active_q[l]) flags_all = flags_all | lane_flags[l];
+    vxsat_all = 1'b0;
+    for (int unsigned l = 0; l < N_LANES; l++) begin
+      if (lane_active_q[l]) begin
+        flags_all = flags_all | lane_flags[l];
+        vxsat_all = vxsat_all | lane_vxsat[l];
+      end
+    end
   end
 
   // Mask prefetch: one packed word window at a time out of lane 0's slice.  A request is
@@ -695,8 +725,8 @@ module sxrv_vfu #(
       packed_q        <= '0;
       old_packed_q    <= '0;
     end else if (disp_valid_i && disp_ready_o) begin
-      mask_fetch_q    <= need_fetch_now;
-      old_fetch_q     <= 1'b0;
+      mask_fetch_q    <= need_mask_start_now;
+      old_fetch_q     <= !need_fetch_now && need_old_mask_now;
       need_old_mask_q <= need_old_mask_now;
       mk_cap_q        <= 1'b0;
       mk_cnt_q        <= '0;
@@ -758,9 +788,11 @@ module sxrv_vfu #(
       epg_shift_q    <= 2'd0;
       vl_q           <= '0;
       vtype_q        <= '0;
+      vstart_q       <= '0;
       vta_q          <= 1'b0;
       vma_q          <= 1'b0;
       altfmt_q       <= 1'b0;
+      vxrm_q         <= 2'b00;
       mask_reg_q     <= '0;
     end else begin
       done_valid_o <= 1'b0;
@@ -793,9 +825,11 @@ module sxrv_vfu #(
           epg_shift_q    <= epg_shift;
           vl_q           <= disp_req_i.vl;
           vtype_q        <= disp_req_i.vtype;
+          vstart_q       <= disp_req_i.vstart;
           vta_q          <= disp_req_i.vtype[6];
           vma_q          <= disp_req_i.vtype[7];
           altfmt_q       <= disp_req_i.vtype[8];
+          vxrm_q         <= vxrm_i;
           mask_reg_q     <= REG_W_L'(disp_req_i.pr_mask);
           for (int unsigned l = 0; l < N_LANES; l++)
             lane_active_q[l] <= op_supported && !rm_fault && disp_req_i.writes_vreg;
@@ -813,13 +847,18 @@ module sxrv_vfu #(
               automatic int unsigned addr = int'(mbytes_per_lane) * l + int'(mask_blk_idx[l]);
               automatic logic [7:0] pbits = packed_q[int'(addr)*8 +: 8];
               automatic logic [7:0] obits = old_packed_q[int'(addr)*8 +: 8];
+              automatic logic [7:0] prebits;
               automatic logic [7:0] merged;
+              for (int b = 0; b < 8; b++)
+                prebits[b] = ((int'(addr) * 8 + b) < int'(vstart_q));
               // Active elements (v0 bit 1) carry the comparison result from the lane.  Inactive
               // elements of a masked comparison follow vma: mask-undisturbed keeps the old
               // destination mask bit, mask-agnostic writes a 1 (a legal agnostic value).
               if (instr_q[25]) merged = mask_blk_data[l];
               else             merged = (mask_blk_data[l] & pbits) |
                                         ((vma_q ? 8'hFF : obits) & ~pbits);
+              // Prestart mask bits are undisturbed regardless of vma/vta and the mask.
+              merged = (merged & ~prebits) | (obits & prebits);
               mbuf_q[addr*8 +: 8] <= merged;
               mbuf_vld_q[addr]    <= 1'b1;
             end
@@ -839,6 +878,7 @@ module sxrv_vfu #(
           // sticky OR of every lane that ran: a faulted operation reports none, it did not
           // complete an arithmetic result.
           done_o.flags  <= fault_now ? 5'd0 : flags_all;
+          done_o.vxsat  <= fault_now ? 1'b0 : vxsat_all;
           done_o.fault   <= fault_now;
           // 2 = illegal instruction. The VFU's fault is always "this encoding is not an
           // operation the datapath can execute", and a unit that reports a fault without a

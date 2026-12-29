@@ -540,6 +540,27 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VMUL      = 6'h25;        // OPMVV: vd = vs2 * vs1 (low)
   localparam logic [5:0] F6_VSRL      = 6'h28;        // OPIVV
   localparam logic [5:0] F6_VSRA      = 6'h29;        // OPIVV
+  // Fixed-point group and integer multiply/multiply-add. The same funct6 numbers appear
+  // in different formats: vssra and vnmsub are both 0x2B, vsmul and vmulh are both 0x27,
+  // vsra/vssra and vmadd/vnmsub are told apart by the format (funct3) alone.
+  localparam logic [5:0] F6_VSADDU    = 6'h20;        // OPIVV/OPIVX/OPIVI: saturating unsigned add
+  localparam logic [5:0] F6_VSADD     = 6'h21;        // OPIVV/OPIVX/OPIVI: saturating signed add
+  localparam logic [5:0] F6_VSSUBU    = 6'h22;        // OPIVV/OPIVX: saturating unsigned sub
+  localparam logic [5:0] F6_VSSUB     = 6'h23;        // OPIVV/OPIVX: saturating signed sub
+  localparam logic [5:0] F6_VSMUL     = 6'h27;        // OPIVV/OPIVX: fractional signed multiply
+  localparam logic [5:0] F6_VSSRL     = 6'h2A;        // OPIVV/OPIVX/OPIVI: scaling rounding shift right logical
+  localparam logic [5:0] F6_VSSRA     = 6'h2B;        // OPIVV/OPIVX/OPIVI: scaling rounding shift right arithmetic
+  localparam logic [5:0] F6_VAADDU    = 6'h08;        // OPMVV/OPMVX: unsigned averaging add
+  localparam logic [5:0] F6_VAADD     = 6'h09;        // OPMVV/OPMVX: signed averaging add
+  localparam logic [5:0] F6_VASUBU    = 6'h0A;        // OPMVV/OPMVX: unsigned averaging sub
+  localparam logic [5:0] F6_VASUB     = 6'h0B;        // OPMVV/OPMVX: signed averaging sub
+  localparam logic [5:0] F6_VMULHU    = 6'h24;        // OPMVV/OPMVX: unsigned multiply high
+  localparam logic [5:0] F6_VMULHSU   = 6'h26;        // OPMVV/OPMVX: signed vs2 * unsigned vs1 high
+  localparam logic [5:0] F6_VMULH     = 6'h27;        // OPMVV/OPMVX: signed multiply high
+  localparam logic [5:0] F6_VMADD     = 6'h29;        // OPMVV/OPMVX: +vs1*vd + vs2
+  localparam logic [5:0] F6_VNMSUB    = 6'h2B;        // OPMVV/OPMVX: -vs1*vd + vs2
+  localparam logic [5:0] F6_VMACC     = 6'h2D;        // OPMVV/OPMVX: +vs1*vs2 + vd
+  localparam logic [5:0] F6_VNMSAC    = 6'h2F;        // OPMVV/OPMVX: -vs1*vs2 + vd
   // The compare group. These six produce a *mask* - one bit per element - rather than a
   // vector of elements, so their destination's layout is the packed mask layout and not the
   // element layout: the predicate of element i is bit i of the destination, whatever the
@@ -705,6 +726,7 @@ package sxrv_pkg;
     // read anywhere else: the units still get the full 64-bit field on the dispatch request.
     logic [11:0] vl_key;
     logic [63:0] vtype;
+    logic [15:0] vstart;       // architectural vstart captured with the instruction
     logic [5:0]  seq;          // allocation order, monotonic, wraps at 64
     logic [XID_W-1:0] xid;     // transaction id, echoed by the unit and matched on completion
   } viq_entry_t;
@@ -728,6 +750,7 @@ package sxrv_pkg;
     logic [63:0] rs2;
     logic [63:0] vl;
     logic [63:0] vtype;
+    logic [15:0] vstart;
     logic        wb;
     logic [4:0]  rd;
     logic [XID_W-1:0] xid;
@@ -807,6 +830,8 @@ package sxrv_pkg;
     // {NV, DZ, OF, UF, NX} raised by the elements of this instruction. Sticky in the core's
     // accumulator until software clears it; a unit that raises none drives zeros.
     logic [4:0]  flags;
+    // Fixed-point saturate flag (vxsat) raised by any active computed element.
+    logic        vxsat;
     logic [63:0] tval;
     // The element a restart must resume at, which is what `vstart` will be set to when this fault
     // becomes a trap. A unit that faults before it has moved anything reports zero, and one that
@@ -984,7 +1009,8 @@ package sxrv_pkg;
             // number happens to name. The lane does not read that field at all in those
             // formats - it uses the captured scalar value or the immediate - and the queue
             // does not treat it as a source (see sxrv_int_pkg::sxrv_src1_is_vreg).
-            if ((f3 == F3_OPIVX) || (f3 == F3_OPIVI)) d.vs1 = 5'd0;
+            if ((f3 == F3_OPIVX) || (f3 == F3_OPIVI) || (f3 == F3_OPMVX))
+              d.vs1 = 5'd0;
           end
         end
         // ---------------------------------------------------------------- custom-0
@@ -1541,7 +1567,8 @@ package sxrv_pkg;
   function automatic logic sxrv_reads_vd(input logic [31:0] instr,
                                          input logic vta,
                                          input decoded_t dec = '0,
-                                         input logic vma = 1'b1);
+                                         input logic vma = 1'b1,
+                                         input logic vstart_nz = 1'b0);
     decoded_t d;
     begin
       d = dec;
@@ -1554,12 +1581,19 @@ package sxrv_pkg;
       // the inactive bits are agnostic and this machine writes ones, so no dependency on the
       // old destination is needed.
       if (sxrv_is_mask_dest(instr))
-        return (instr[25] == 1'b0) && !vma;
+        return vstart_nz || ((instr[25] == 1'b0) && !vma);
       // 1. read-modify-write: vfmacc, identified by its (funct3, funct6) pair so that
       // the answer does not depend on the mask or on whether the datapath exists.
       if ((instr[6:0] == OPC_OP_V) &&
           ((instr[14:12] == F3_OPFVV) || (instr[14:12] == F3_OPFVF)) &&
           (instr[31:26] == F6_VFMACC))
+        return 1'b1;
+      // The integer multiply-add group (vmacc/vnmsac overwrite the addend; vmadd/vnmsub
+      // overwrite the multiplicand) all read the old vd.
+      if ((instr[6:0] == OPC_OP_V) &&
+          ((instr[14:12] == F3_OPMVV) || (instr[14:12] == F3_OPMVX)) &&
+          ((instr[31:26] == F6_VMACC) || (instr[31:26] == F6_VNMSAC) ||
+           (instr[31:26] == F6_VMADD) || (instr[31:26] == F6_VNMSUB)))
         return 1'b1;
       // 3. store forms read their data register from bits [11:7]. The VRF-to-accumulator
       //    bridge write uses the same field as its source register, and it is always a read
@@ -1579,6 +1613,9 @@ package sxrv_pkg;
       // mask clears keeps the old destination, so the old mapping is a real source.  The
       // compare group has already returned above: its destination is the mask itself.
       if ((d.op == OP_VALU) && d.uses_mask && !vma) return 1'b1;
+      // 2a''. a nonzero vstart leaves the prestart elements undisturbed, so a renaming
+      // implementation copies them from the old destination even when vta/vma are agnostic.
+      if (d.writes_vreg && vstart_nz) return 1'b1;
       // 2b. tail merge into the renamed destination: vta = 0 is tail-undisturbed.
       return (d.writes_vreg && !vta);
     end

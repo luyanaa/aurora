@@ -100,6 +100,7 @@ module tb_sxrv_sequencer;
       .hold_i            (hold_issue),
       .vl_i              (vl),
       .vtype_i           (vtype),
+      .vstart_i          (16'd0),
       .vl_valid_i        (vl_valid),
       .kill_valid_i      (kill_valid),
       .kill_id_i         (kill_id),
@@ -118,6 +119,8 @@ module tb_sxrv_sequencer;
       .fault_vstart_o    (fault_vstart),
       .fflags_o          (fflags),
       .fflags_clear_i    (fflags_clear),
+      .vxsat_o           (),
+      .vxsat_clear_i     (1'b0),
       .disp_valid_o      (disp_valid),
       .disp_ready_i      (disp_ready),
       .disp_req_o        (disp_req),
@@ -753,6 +756,7 @@ module tb_sxrv_sequencer;
   // `vsetvli t0, a0, e64, m1` form is rejected by this assembler, which is worth knowing because
   // the older form is what most RVV examples still show.
   task automatic decode_toolchain();
+    logic [31:0] w;
     begin
       // vsetvli t0, a0, e64, m1, ta, ma
       check("TC vsetvli (ta, ma) -> OP_VSETVL writing rd",
@@ -1005,6 +1009,81 @@ module tb_sxrv_sequencer;
             (sxrv_decode(32'h0616f227).op == OP_VSCATTER));
       // vlse64.v v5, (a1), a4   - strided, which the HBLSU cannot address yet
       check("TC vlse64.v is not decoded", !sxrv_decode(32'h0ae5f287).valid);
+
+      // ---------------------------------------------------- I3 fixed-point group
+      // The words below are emitted by the assembler from verif/toolchain/rvv_encodings.S.
+      check("TC vssrl.vv -> AF_SSRL, vector source",
+            sxrv_lane_supported(32'haa118157) &&
+            (sxrv_lane_ctrl(32'haa118157).func == AF_SSRL) &&
+            (sxrv_lane_ctrl(32'haa118157).src_mode == SM_VV));
+      check("TC vssrl.vx -> AF_SSRL, scalar source",
+            sxrv_lane_supported(32'haa154157) &&
+            (sxrv_lane_ctrl(32'haa154157).func == AF_SSRL) &&
+            (sxrv_lane_ctrl(32'haa154157).src_mode == SM_VX));
+      check("TC vssrl.vi -> AF_SSRL, immediate source",
+            sxrv_lane_supported(32'haa12b157) &&
+            (sxrv_lane_ctrl(32'haa12b157).func == AF_SSRL) &&
+            (sxrv_lane_ctrl(32'haa12b157).src_mode == SM_VI));
+      check("TC vssra.vv/vx/vi -> AF_SSRA",
+            (sxrv_lane_ctrl(32'hae118157).func == AF_SSRA) &&
+            (sxrv_lane_ctrl(32'hae154157).func == AF_SSRA) &&
+            (sxrv_lane_ctrl(32'hae12b157).func == AF_SSRA));
+      check("TC vaaddu.vx -> AF_AADDU, scalar source",
+            (sxrv_lane_ctrl(32'h22156157).func == AF_AADDU) &&
+            (sxrv_lane_ctrl(32'h22156157).src_mode == SM_VX));
+      check("TC vaadd.vv -> AF_AADD", sxrv_lane_ctrl(32'h2611a157).func == AF_AADD);
+      check("TC vasubu.vx -> AF_ASUBU, scalar source",
+            (sxrv_lane_ctrl(32'h2a156157).func == AF_ASUBU) &&
+            (sxrv_lane_ctrl(32'h2a156157).src_mode == SM_VX));
+      check("TC vasub.vv -> AF_ASUB", sxrv_lane_ctrl(32'h2e11a157).func == AF_ASUB);
+      check("TC vsmul.vv/vx -> AF_SMUL",
+            (sxrv_lane_ctrl(32'h9e118157).func == AF_SMUL) &&
+            (sxrv_lane_ctrl(32'h9e154157).func == AF_SMUL));
+      check("TC vsaddu.vi -> AF_VSADDU, immediate source",
+            (sxrv_lane_ctrl(32'h8212b157).func == AF_VSADDU) &&
+            (sxrv_lane_ctrl(32'h8212b157).src_mode == SM_VI));
+      check("TC vsadd.vx -> AF_VSADD, scalar source",
+            (sxrv_lane_ctrl(32'h86154157).func == AF_VSADD) &&
+            (sxrv_lane_ctrl(32'h86154157).src_mode == SM_VX));
+      check("TC vssubu.vv/vssub.vx -> AF_VSSUBU/AF_VSSUB",
+            (sxrv_lane_ctrl(32'h8a118157).func == AF_VSSUBU) &&
+            (sxrv_lane_ctrl(32'h8e154157).func == AF_VSSUB));
+      // ---------------------------------------------------- I4 multiply group
+      check("TC vmul.vx -> AF_MUL, scalar source, vs1 not a vector source",
+            (sxrv_lane_ctrl(32'h96156157).func == AF_MUL) &&
+            (sxrv_lane_ctrl(32'h96156157).src_mode == SM_VX) &&
+            !sxrv_src1_is_vreg(32'h96156157));
+      check("TC vmulhu.vv -> AF_MULHU", sxrv_lane_ctrl(32'h9211a157).func == AF_MULHU);
+      check("TC vmulh.vx -> AF_MULH, scalar source",
+            (sxrv_lane_ctrl(32'h9e156157).func == AF_MULH) &&
+            (sxrv_lane_ctrl(32'h9e156157).src_mode == SM_VX));
+      check("TC vmulhsu.vv -> AF_MULHSU", sxrv_lane_ctrl(32'h9a11a157).func == AF_MULHSU);
+      check("TC vmacc.vx -> AF_MACC, scalar source, reads old vd",
+            (sxrv_lane_ctrl(32'hb6156157).func == AF_MACC) &&
+            (sxrv_lane_ctrl(32'hb6156157).src_mode == SM_VX) &&
+            sxrv_reads_vd(32'hb6156157, 1'b1, '0, 1'b1));
+      check("TC vnmsac.vv -> AF_NMSAC, reads old vd",
+            (sxrv_lane_ctrl(32'hbe30a157).func == AF_NMSAC) &&
+            sxrv_reads_vd(32'hbe30a157, 1'b1, '0, 1'b1));
+      check("TC vmadd.vx -> AF_MADD, scalar source, reads old vd",
+            (sxrv_lane_ctrl(32'ha6156157).func == AF_MADD) &&
+            (sxrv_lane_ctrl(32'ha6156157).src_mode == SM_VX) &&
+            sxrv_reads_vd(32'ha6156157, 1'b1, '0, 1'b1));
+      check("TC vnmsub.vv -> AF_NMSUB, reads old vd",
+            (sxrv_lane_ctrl(32'hae30a157).func == AF_NMSUB) &&
+            sxrv_reads_vd(32'hae30a157, 1'b1, '0, 1'b1));
+      check("TC vmulh/vmulhu/vmulhsu do not read old vd",
+            !sxrv_reads_vd(32'h9e156157, 1'b1, '0, 1'b1) &&
+            !sxrv_reads_vd(32'h9211a157, 1'b1, '0, 1'b1));
+
+      // vstart nonzero makes the old destination a merge source (prestart preservation),
+      // including for a mask destination and for unmasked operations under vta=1/vma=1.
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VADD, 1'b1, 5'd1, 5'd3, 5'd2);
+      check("T0 nonzero vstart reads old vd for the prestart merge",
+            sxrv_reads_vd(w, 1'b1, '0, 1'b1, 1'b1));
+      w = enc_vfull(sxrv_pkg::F3_OPIVV, sxrv_pkg::F6_VMSEQ, 1'b1, 5'd3, 5'd1, 5'd2);
+      check("T0 nonzero vstart reads old vd for a mask destination",
+            sxrv_reads_vd(w, 1'b1, '0, 1'b1, 1'b1));
     end
   endtask
 

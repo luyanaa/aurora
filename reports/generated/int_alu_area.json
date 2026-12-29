@@ -220,17 +220,17 @@
     "variant": "the ALU leaf",
     "mode": "",
     "sew": 8,
-    "cells_per_granule": 5052,
-    "logic_levels": 37,
-    "cells_per_lane": 5052,
-    "cells_machine": 40416,
+    "cells_per_granule": 10966,
+    "logic_levels": 57,
+    "cells_per_lane": 10966,
+    "cells_machine": 87728,
     "breakdown": {
-      "$_AND_": 2285,
-      "$_MUX_": 538,
-      "$_NOT_": 123,
-      "$_OR_": 1277,
-      "$_XOR_": 826,
-      "$scopeinfo": 3
+      "$_AND_": 4728,
+      "$_MUX_": 1306,
+      "$_NOT_": 343,
+      "$_OR_": 2361,
+      "$_XOR_": 2215,
+      "$scopeinfo": 13
     }
   },
   {
@@ -238,17 +238,17 @@
     "variant": "the ALU leaf",
     "mode": "",
     "sew": 16,
-    "cells_per_granule": 7149,
-    "logic_levels": 40,
-    "cells_per_lane": 7149,
-    "cells_machine": 57192,
+    "cells_per_granule": 15574,
+    "logic_levels": 67,
+    "cells_per_lane": 15574,
+    "cells_machine": 124592,
     "breakdown": {
-      "$_AND_": 3337,
-      "$_MUX_": 590,
-      "$_NOT_": 107,
-      "$_OR_": 1693,
-      "$_XOR_": 1419,
-      "$scopeinfo": 3
+      "$_AND_": 7050,
+      "$_MUX_": 1302,
+      "$_NOT_": 319,
+      "$_OR_": 3241,
+      "$_XOR_": 3649,
+      "$scopeinfo": 13
     }
   },
   {
@@ -256,17 +256,17 @@
     "variant": "the ALU leaf",
     "mode": "",
     "sew": 32,
-    "cells_per_granule": 10716,
-    "logic_levels": 44,
-    "cells_per_lane": 10716,
-    "cells_machine": 85728,
+    "cells_per_granule": 22699,
+    "logic_levels": 79,
+    "cells_per_lane": 22699,
+    "cells_machine": 181592,
     "breakdown": {
-      "$_AND_": 5109,
-      "$_MUX_": 648,
-      "$_NOT_": 97,
-      "$_OR_": 2349,
-      "$_XOR_": 2510,
-      "$scopeinfo": 3
+      "$_AND_": 10625,
+      "$_MUX_": 1328,
+      "$_NOT_": 307,
+      "$_OR_": 4536,
+      "$_XOR_": 5890,
+      "$scopeinfo": 13
     }
   },
   {
@@ -274,17 +274,17 @@
     "variant": "the ALU leaf",
     "mode": "",
     "sew": 64,
-    "cells_per_granule": 17045,
-    "logic_levels": 52,
-    "cells_per_lane": 17045,
-    "cells_machine": 136360,
+    "cells_per_granule": 37783,
+    "logic_levels": 91,
+    "cells_per_lane": 37783,
+    "cells_machine": 302264,
     "breakdown": {
-      "$_AND_": 8251,
-      "$_MUX_": 709,
-      "$_NOT_": 91,
-      "$_OR_": 3514,
-      "$_XOR_": 4477,
-      "$scopeinfo": 3
+      "$_AND_": 17983,
+      "$_MUX_": 1371,
+      "$_NOT_": 301,
+      "$_OR_": 7138,
+      "$_XOR_": 10977,
+      "$scopeinfo": 13
     }
   },
   {
@@ -292,17 +292,17 @@
     "variant": "the generic leaf, A0 per-element",
     "mode": 0,
     "sew": "all",
-    "cells_per_granule": 41206,
-    "logic_levels": 76,
-    "cells_per_lane": 41206,
-    "cells_machine": 329648,
+    "cells_per_granule": 81099,
+    "logic_levels": 140,
+    "cells_per_lane": 81099,
+    "cells_machine": 648792,
     "breakdown": {
-      "$_AND_": 17305,
-      "$_MUX_": 7852,
-      "$_NOT_": 612,
-      "$_OR_": 6814,
-      "$_XOR_": 8621,
-      "$scopeinfo": 2
+      "$_AND_": 34688,
+      "$_MUX_": 10589,
+      "$_NOT_": 1123,
+      "$_OR_": 14722,
+      "$_XOR_": 19965,
+      "$scopeinfo": 12
     }
   },
   {
@@ -310,17 +310,17 @@
     "variant": "the generic leaf, A1 guard72",
     "mode": 1,
     "sew": "all",
-    "cells_per_granule": 46355,
-    "logic_levels": 105,
-    "cells_per_lane": 46355,
-    "cells_machine": 370840,
+    "cells_per_granule": 83900,
+    "logic_levels": 166,
+    "cells_per_lane": 83900,
+    "cells_machine": 671200,
     "breakdown": {
-      "$_AND_": 15051,
-      "$_MUX_": 16246,
-      "$_NOT_": 612,
-      "$_OR_": 7084,
-      "$_XOR_": 7360,
-      "$scopeinfo": 2
+      "$_AND_": 31383,
+      "$_MUX_": 19006,
+      "$_NOT_": 1123,
+      "$_OR_": 14586,
+      "$_XOR_": 17790,
+      "$scopeinfo": 12
     }
   },
   {
@@ -328,17 +328,17 @@
     "variant": "the generic leaf, A2 wide80",
     "mode": 2,
     "sew": "all",
-    "cells_per_granule": 42826,
-    "logic_levels": 76,
-    "cells_per_lane": 42826,
-    "cells_machine": 342608,
+    "cells_per_granule": 78835,
+    "logic_levels": 140,
+    "cells_per_lane": 78835,
+    "cells_machine": 630680,
     "breakdown": {
-      "$_AND_": 17977,
-      "$_MUX_": 7852,
-      "$_NOT_": 612,
-      "$_OR_": 7088,
-      "$_XOR_": 9295,
-      "$scopeinfo": 2
+      "$_AND_": 33743,
+      "$_MUX_": 10589,
+      "$_NOT_": 1123,
+      "$_OR_": 14333,
+      "$_XOR_": 19035,
+      "$scopeinfo": 12
     }
   },
   {
@@ -346,15 +346,15 @@
     "variant": "the shifter leaf",
     "mode": "",
     "sew": 8,
-    "cells_per_granule": 1518,
-    "logic_levels": 28,
-    "cells_per_lane": 1518,
-    "cells_machine": 12144,
+    "cells_per_granule": 1554,
+    "logic_levels": 29,
+    "cells_per_lane": 1554,
+    "cells_machine": 12432,
     "breakdown": {
-      "$_AND_": 592,
+      "$_AND_": 608,
       "$_MUX_": 328,
-      "$_NOT_": 40,
-      "$_OR_": 493,
+      "$_NOT_": 50,
+      "$_OR_": 503,
       "$_XOR_": 64,
       "$scopeinfo": 1
     }
@@ -364,15 +364,15 @@
     "variant": "the shifter leaf",
     "mode": "",
     "sew": 16,
-    "cells_per_granule": 1786,
-    "logic_levels": 34,
-    "cells_per_lane": 1786,
-    "cells_machine": 14288,
+    "cells_per_granule": 1806,
+    "logic_levels": 35,
+    "cells_per_lane": 1806,
+    "cells_machine": 14448,
     "breakdown": {
-      "$_AND_": 692,
+      "$_AND_": 700,
       "$_MUX_": 388,
-      "$_NOT_": 28,
-      "$_OR_": 613,
+      "$_NOT_": 34,
+      "$_OR_": 619,
       "$_XOR_": 64,
       "$scopeinfo": 1
     }
@@ -382,15 +382,15 @@
     "variant": "the shifter leaf",
     "mode": "",
     "sew": 32,
-    "cells_per_granule": 2068,
-    "logic_levels": 40,
-    "cells_per_lane": 2068,
-    "cells_machine": 16544,
+    "cells_per_granule": 2080,
+    "logic_levels": 41,
+    "cells_per_lane": 2080,
+    "cells_machine": 16640,
     "breakdown": {
-      "$_AND_": 800,
+      "$_AND_": 804,
       "$_MUX_": 450,
-      "$_NOT_": 20,
-      "$_OR_": 733,
+      "$_NOT_": 24,
+      "$_OR_": 737,
       "$_XOR_": 64,
       "$scopeinfo": 1
     }
@@ -400,15 +400,15 @@
     "variant": "the shifter leaf",
     "mode": "",
     "sew": 64,
-    "cells_per_granule": 2363,
-    "logic_levels": 46,
-    "cells_per_lane": 2363,
-    "cells_machine": 18904,
+    "cells_per_granule": 2371,
+    "logic_levels": 47,
+    "cells_per_lane": 2371,
+    "cells_machine": 18968,
     "breakdown": {
-      "$_AND_": 915,
+      "$_AND_": 917,
       "$_MUX_": 513,
-      "$_NOT_": 15,
-      "$_OR_": 855,
+      "$_NOT_": 18,
+      "$_OR_": 858,
       "$_XOR_": 64,
       "$scopeinfo": 1
     }
@@ -418,15 +418,15 @@
     "variant": "the generic leaf",
     "mode": "",
     "sew": "all",
-    "cells_per_granule": 6145,
+    "cells_per_granule": 6201,
     "logic_levels": 66,
-    "cells_per_lane": 6145,
-    "cells_machine": 49160,
+    "cells_per_lane": 6201,
+    "cells_machine": 49608,
     "breakdown": {
-      "$_AND_": 3147,
-      "$_MUX_": 939,
-      "$_NOT_": 102,
-      "$_OR_": 1757,
+      "$_AND_": 3168,
+      "$_MUX_": 974,
+      "$_NOT_": 116,
+      "$_OR_": 1743,
       "$_XOR_": 200
     }
   }

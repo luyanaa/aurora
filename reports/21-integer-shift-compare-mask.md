@@ -306,16 +306,16 @@ lane has one ALU instance on its 64-bit granule datapath):
 | the adder, A0 per-element | 1163 (18) | 1203 (23) | 1233 (28) | 1253 (34) |
 | the adder, A1 guard72 | 1246 (28) | 1247 (30) | 1250 (32) | 1253 (34) |
 | the adder, A2 wide80 | 1163 (18) | 1203 (23) | 1233 (28) | 1253 (34) |
-| the ALU leaf (composite) | 5052 (37) | 7149 (40) | 10716 (44) | 17045 (52) |
-| the shifter leaf | 1518 (28) | 1786 (34) | 2068 (40) | 2363 (46) |
+| the ALU leaf (composite) | 10966 (57) | 15574 (67) | 22699 (79) | 37783 (91) |
+| the shifter leaf | 1554 (29) | 1806 (35) | 2080 (41) | 2371 (47) |
 
 (parentheses: logic levels)
 
 | the generic leaf | cells per granule | logic levels | cells per lane | cells per 8-lane machine |
 | --- | --- | --- | --- | --- |
-| A0 per-element | 41 206 | 76 | 41 206 | 329 648 |
-| A1 guard72 (the default) | 46 355 | 105 | 46 355 | 370 840 |
-| A2 wide80 | 42 826 | 76 | 42 826 | 342 608 |
+| A0 per-element | 81 099 | 140 | 81 099 | 648 792 |
+| A1 guard72 (the default) | 83 900 | 166 | 83 900 | 671 200 |
+| A2 wide80 | 78 835 | 140 | 78 835 | 630 680 |
 
 **Area-accounting correction.** The earlier per-lane column multiplied the per-granule
 count by 32, as if a lane held 32 ALU instances. `sxrv_lane` has one `u_int_alu`
@@ -349,6 +349,8 @@ Three notes on reading these numbers against report 20:
   expansion would remove it). At fixed width A2 synthesises to A0 cell for cell; in the
   runtime-width composite a residual of 1 620 cells (about 3.9 %, same 76 levels) survives
   from the 80-bit extension under the runtime element width.
+
+After the I3/I4 leaves were added (`sxrv_int_mul.sv`, `sxrv_int_fixed.sv`), the composed ALU rows above grow to 10 966 (57), 15 574 (67), 22 699 (79) and 37 783 (91) cells for SEW 8/16/32/64, and the generic A0/A1/A2 rows to 81 099/83 900/78 835 cells (140/166/140 levels). The shifter rows in that re-measure are 1 554 (29), 1 806 (35), 2 080 (41), 2 371 (47) and 6 201 (66) generic. The growth is the multiplier leaf and the fixed-point leaf now included in the composed leaf rather than black boxes; the ALU wrapper still counts one lane instance, not 32 granules.
 
 ## 21.8 The verification
 
@@ -444,8 +446,8 @@ is what makes "not implemented" an illegal instruction rather than a page fault.
 - **The adder still extracts its elements with a runtime shift.** The known fix is the
   constant-layout expansion, deferred to the milestone that re-measures the ALU's cost
   balance anyway.
-- **The multiplier is still in the ALU**, in four width-specific copies. I4 moves it into
-  `sxrv_int_mul.sv`.
+- **The multiplier moved into `sxrv_int_mul.sv` in I4**, with a width-partitioned fixed-point
+  leaf in `sxrv_int_fixed.sv`. Widening multiply, narrowing clip and division remain I5.
 - **The mask destination does not go through the policy's byte map.** The policy's write map
   is element-granular, because a vector's elements are what it maps; a mask's granule is
   eight *bytes* of a bit vector, and the mask's write takes all the byte enables of the
@@ -468,9 +470,9 @@ is what makes "not implemented" an illegal instruction rather than a page fault.
 | I0 | the geometry, the element policy and the leaves | done |
 | I1 | the partitioned add/sub/logic in the lane, the adder's flags, min/max, and the `.vx`/`.vi` forms of the whole group | done |
 | I2 | the shift, the compare-to-mask group, the mask destination | **done** |
-| I3 | the fixed-point group: `vxrm`, `vxsat`, the rounding modes and the saturating forms | next |
-| I4 | the partitioned multiply and the multiply-accumulate forms | |
-| I5 | the divide, and the widening and narrowing forms with `LMUL`/`EMUL` | |
+| I3 | the fixed-point group: `vxrm`, `vxsat`, the rounding modes and the saturating forms | **done** |
+| I4 | the partitioned multiply and the multiply-accumulate forms | **done** (single-width) |
+| I5 | the divide, and the widening and narrowing forms with `LMUL`/`EMUL` | next |
 
 The compare group's `.vx` and `.vi` forms came out of I2's scope as the architecture
 defines them, and they cost a decode: the datapath already broadcast a scalar or an
@@ -576,13 +578,59 @@ lane 166/0, core 427/0, differential 17/0; `make sim-int-alu` is ALU 2 205/0 and
 `vtype` bits `[62:9]` are reserved (bit 63 is the read-only `vill` bit). The resolver
 used to mask the input to `[8:0]`, which made a `vsetvl` register input with high bits
 set silently look legal. `sxrv_vset_vtypei` now passes the whole `rs2` register value
-for `VSET_VL`, and `sxrv_vtype_resolve` sets `vill` whenever any bit outside `[8:0]` is
+for `VSET_VL`, and `sxrv_vtype_resolve` returns `VTYPE_VILL` **alone** - all XLEN-1
+lower bits zero, as the specification requires - whenever any bit outside `[8:0]` is
 set, as well as for LMUL other than 1, a reserved SEW encoding, or `altfmt` at SEW 64.
-The resolved vtype drops the reserved bits so `sxrv_vcsr`'s `vtype[62:9] == 0`
-invariant and the resolver's idempotence hold. `vsetvli`/`vsetivli` immediates are
-zero-extended by construction. The sequencer bench adds direct resolver checks and
-checks `vsetvl` with reserved bit 9, bit 62 and the vill bit itself, each forcing
-`vill` and `vl = 0`, plus a trapped vector instruction under the reserved-bit
-configuration; the legal `vsetvli` restores the configuration. Sequencer bench:
-275 checks / 0 errors; `make lint` clean (275 includes the P0 sequencer expectation
-updates and these P1 checks).
+The sequencer checks the three reported cases (`0x001`, `0x210`, `0x118`) and reserved
+bit 9/62/vill inputs, each resolving to exact `VTYPE_VILL` with `vl = 0`, plus a trapped
+vector instruction under the reserved-bit configuration and restoration by a legal
+`vsetvli`. `sxrv_vcsr` now asserts `!vtype[63] || (vtype[62:0] == 0 && vl == 0)`.
+The P0 masked-arithmetic follow-up also rejects a masked non-mask-destination
+instruction whose `vd` is `v0` (reserved by RVV) in `sxrv_lane_supported`; masked
+compares writing `v0` and masked operations reading `v0` as a data source remain legal.
+T47 adds the four directed cases. Sequencer bench: 305 checks / 0 errors; `make lint`
+clean.
+
+## 21.14 Post-milestone P1 vstart, I3 fixed-point and I4 multiply
+
+**vstart.** The architectural `vstart` is carried from the scalar CSR sideband into
+each VIQ entry and dispatch request (`vstart[15:0]`), clamped per lane; `sxrv_elem_policy`
+now has `vstart_i` and `prestart_o`, with prestart elements preserved regardless of the
+mask, `vma` or `vta`. `vstart >= vl` is a no-op at the sequencer for vector writes and in
+the HBLSU/HOLSU for memory transfers. A mask destination with nonzero `vstart` fetches
+the old destination mask (even when unmasked), preserves bits below `vstart`, and
+computes predicates from `vstart` onward. Prestart and masked-off elements are excluded
+from `vxsat` by gating the fixed-point saturation output with the policy's computed slots.
+`vxrm` is a sideband input, `vxsat` is an OR over active lanes carried through
+`done_t.vxsat` and the VIQ to a sticky retire-time accumulator with a software clear.
+T48 covers `vstart >= vl`, prestart preservation, nonzero-`vstart` mask destinations and
+`vstart >= vl` memory no-ops; T49 covers masked/inactive and prestart `vxsat` exclusion
+and sticky clear; T51 kills a saturating operation mid-flight and checks that the
+destination, `vxsat`, and the speculative/architectural vector CSRs recover.
+
+**I3 fixed-point.** `sxrv_int_fixed.sv` holds width-partitioned saturating add/subtract
+(`vsaddu/vsadd/vssubu/vssub`), averaging (`vaaddu/vaadd/vasubu/vasub`),
+rounding scaling shifts (`vssrl/vssra` through the shifter with the fixed-point rounding
+mapping) and signed fractional multiply (`vsmul`, using the multiplier leaf's full
+product). `vxrm` maps 0 rnu / 1 rne / 2 rdn / 3 rod; `vxsat` is the per-element saturation
+OR. A `vxsat` sticky flag and `vxrm` sideband are exposed at the core boundary. T49 runs
+all 17 I3 forms at SEW 64/32/16/8 against a per-element reference and checks both result
+and `vxsat`, with dedicated all-four-mode `vaaddu` checks and inactive/prestart `vxsat`
+checks.
+
+**I4 multiply.** `sxrv_int_mul.sv` is a width-partitioned leaf returning packed low and
+high SEW-bit halves with independent signedness (`signed_a_i`, `signed_b_i` for
+`vmulhsu`). The ALU composes it for `vmul/vmulh/vmulhu/vmulhsu` and the destructive
+multiply-add forms `vmacc/vnmsac/vmadd/vnmsub` (the latter reusing the adder with the
+appropriate product and addend), including `.vx` and the old-destination read in
+`reads_vd`. T50 checks all 11 forms at all four widths against the reference, and
+`tb_sxrv_int_mul` checks the leaf at all widths (784 checks). Widening multiply
+(`vwmul/vwmacc*`) and narrowing clip (`vnclip*`) require EMUL=2 register groups and remain
+in I5; only LMUL=1 is implemented.
+
+**Verification after these passes.** `make sim-int-core`: lane 166/0, core 692/0,
+differential 17/0; `make sim-int-alu`: ALU 6 765/0 over 66 583 vectors, policy 43/0;
+`make sim-int-mul`: 784/0; sequencer 305/0; `tb_sxrv_hblsu` 368/0; `tb_sxrv_holsu`
+77/0; `make tc-encodings` 67/67; `make lint` clean. `make formal-int-alu` now runs
+`scripts/run_formal_int_alu.py`, proving the independent reference per implemented
+function code (41 proofs; `vsmul` per width); all SUCCESS.

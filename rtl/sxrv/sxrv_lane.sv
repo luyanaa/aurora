@@ -101,8 +101,10 @@ module sxrv_lane #(
     // granules, so it is sized from the widest geometry: at SEW 8 a lane holds 256 elements in
     // the 32 granules it owns.
     input  logic [sxrv_pkg::ELEM_COUNT_W-1:0] elems_i,      // elements this lane computes
+    input  logic [sxrv_pkg::ELEM_COUNT_W-1:0] vstart_i,     // prestart boundary, lane-local
     input  logic [1:0]                   epg_shift_i,  // log2(elements per granule): 0 = SEW 64 ... 3 = SEW 8
     input  logic [2:0]                   frm_i,        // RISC-V rounding mode for FP operations
+    input  logic [1:0]                   vxrm_i,       // fixed-point rounding mode
     input  logic                         vta_i,        // vtype[6]: 1 = tail agnostic
     input  logic                         vma_i,        // vtype[7]: 1 = mask agnostic
     input  logic                         altfmt_i,     // vtype[8]: SEW16 uses BF16 when set
@@ -145,6 +147,7 @@ module sxrv_lane #(
     output logic                         fault_o,
     output logic                         busy_o,
     output logic                         done_o,       // one pulse, one operation
+    output logic                         vxsat_o,      // fixed-point saturation occurred in active elements
     // ---------------------------------------------------------------- loader fill
     input  logic                         fill_en_i,
     input  logic [$clog2(REGS)-1:0]      fill_reg_i,
@@ -278,6 +281,7 @@ module sxrv_lane #(
   logic [4:0]       imm_q;
   logic [CW-1:0]      walk_q;        // elements to write: computed ones plus the tail
   logic [CW-1:0]      compute_q;     // elements below vl
+  logic [CW-1:0]      vstart_q;      // prestart boundary for this lane
   // The element geometry of this operation: how many elements a granule holds and how wide each
   // of them is. The shift is the logarithm, so it is what goes into an index computation, and the
   // count and the width follow from it: one 64-bit element at shift 0, two 32-bit ones at
@@ -362,6 +366,7 @@ module sxrv_lane #(
   // that survives the operation for the completion packet. RVV accumulates into the scalar
   // `fflags` CSR; this lane exposes the accumulation and the core decides where it goes.
   logic [4:0]         flags_q;
+  logic               vxsat_q;
 
   // Register-file ports
   logic [NRD-1:0]                       rd_en;
@@ -528,6 +533,11 @@ module sxrv_lane #(
     // wait for a producer whose result it cannot use.
     return !mask_op &&
            ((ctrl_q.func == sxrv_int_pkg::AF_FFMA) ||
+            (ctrl_q.func == sxrv_int_pkg::AF_MACC) ||
+            (ctrl_q.func == sxrv_int_pkg::AF_NMSAC) ||
+            (ctrl_q.func == sxrv_int_pkg::AF_MADD) ||
+            (ctrl_q.func == sxrv_int_pkg::AF_NMSUB) ||
+            (gap < vstart_q) ||
             (!is_fp_op && mask_kept(gran)) ||
             (((gap + CW'(epg_q) - 1'b1) >= compute_q) && (!vta_i || is_fp_op)));
   endfunction
@@ -862,7 +872,9 @@ module sxrv_lane #(
   logic imm_unsigned;
   assign imm_unsigned = (ctrl_q.func == sxrv_int_pkg::AF_SLL) ||
                         (ctrl_q.func == sxrv_int_pkg::AF_SRL) ||
-                        (ctrl_q.func == sxrv_int_pkg::AF_SRA);
+                        (ctrl_q.func == sxrv_int_pkg::AF_SRA) ||
+                        (ctrl_q.func == sxrv_int_pkg::AF_SSRL) ||
+                        (ctrl_q.func == sxrv_int_pkg::AF_SSRA);
 
   // The value of *one* element, right-justified in a 64-bit word: the .vx scalar truncated to
   // the element width, or the .vi immediate sign-extended (or zero-extended, for the shift
@@ -1130,6 +1142,7 @@ module sxrv_lane #(
   // layout puts every mask bit in one lane's slice, while the elements are spread over
   // all of them), and until that is answered the bits have no home.
   logic [sxrv_pkg::MAX_EPG-1:0] alu_mask;
+  logic [sxrv_pkg::MAX_EPG-1:0] alu_sat;
   // The compare result gated by the element policy: a masked-off element's mask bit is zero,
   // and an unmasked comparison computes every slot.  The policy is declared below; this signal
   // is assigned after it.
@@ -1141,7 +1154,10 @@ module sxrv_lane #(
       .elem_bits_i(elem_vsew_q),
       .func_i    (ctrl_q.func),
       .signed_i  (ctrl_q.signed_op),
+      .acc_i     (op_acc),
+      .vxrm_i    (vxrm_i),
       .result_o  (alu_result),
+      .sat_o     (alu_sat),
       .mask_o    (alu_mask)
   );
 
@@ -1249,7 +1265,7 @@ module sxrv_lane #(
     end
   end
 
-  logic [sxrv_pkg::MAX_EPG-1:0] pol_active, pol_tail, pol_masked;
+  logic [sxrv_pkg::MAX_EPG-1:0] pol_prestart, pol_active, pol_tail, pol_masked;
   logic [sxrv_pkg::MAX_EPG-1:0] pol_computed, pol_preserve, pol_agnostic, pol_write;
   logic [7:0]                   pol_byte_en, pol_comp_bytes, pol_agn_bytes;
 
@@ -1261,10 +1277,12 @@ module sxrv_lane #(
       .epg_shift_i       (epg_shift_q),
       .gran_i            (elem_q),
       .compute_i         (compute_q),
+      .vstart_i          (vstart_q),
       .vta_i             (vta_i),
       .vma_i             (vma_i),
       .mask_en_i         (mask_en),
       .mask_i            (mask_gran),
+      .prestart_o        (pol_prestart),
       .active_o          (pol_active),
       .tail_o            (pol_tail),
       .masked_o          (pol_masked),
@@ -1720,6 +1738,7 @@ module sxrv_lane #(
       imm_q        <= '0;
       walk_q       <= '0;
       compute_q    <= '0;
+      vstart_q     <= '0;
       collect_q    <= 1'b0;
       elem_q       <= '0;
       opv_q        <= '0;
@@ -1733,6 +1752,7 @@ module sxrv_lane #(
       fp_q_c       <= '0;
       fp_q_flags   <= '0;
       flags_q      <= '0;
+      vxsat_q      <= 1'b0;
       fp_q_wr      <= '0;
       fp_q_ret     <= '0;
       fp_q_rd      <= '0;
@@ -1804,6 +1824,7 @@ module sxrv_lane #(
         walk_q       <= mask_now ? CW'(ELEMS * epg_now)
                                  : (vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now));
         compute_q    <= mask_now ? CW'(ELEMS * epg_now) : CW'(elems_i);
+        vstart_q     <= CW'(vstart_i);
         epg_shift_q  <= epg_shift_i;
         altfmt_q     <= altfmt_i;
         epg_q        <= epg_now;
@@ -1813,6 +1834,7 @@ module sxrv_lane #(
                                   : (vta_i ? CW'(elems_i) : CW'(ELEMS * epg_now))) != '0;
         elem_q       <= '0;
         flags_q      <= '0;
+        vxsat_q      <= 1'b0;
         opv_q        <= '0;
         req_q        <= '0;
         hold_valid_q <= 1'b0;
@@ -1833,6 +1855,8 @@ module sxrv_lane #(
         mask_landed_q<= mask_landed_d;
         fp_q_cnt     <= fp_q_cnt_d;
         if (fp_done) flags_q <= flags_q | fp_status;
+        if (element_done && !is_fp_op)
+          vxsat_q <= vxsat_q | (|(alu_sat & pol_computed));
         // Queue write and read pointers move independently: both can happen in one cycle, and
         // the entry written this cycle is never the one read (the count says it is full first).
         if (fp_q_push) begin
@@ -1880,6 +1904,7 @@ module sxrv_lane #(
   // the VFU samples it in the cycle the last lane finishes, which is one cycle before a
   // registered copy would be valid.
   assign flags_o        = flags_q | (fp_done ? fp_status : 5'd0);
+  assign vxsat_o        = vxsat_q;
   assign perf_elem_o    = perf_q;
   assign perf_compute_o = comp_q;
   assign perf_stall_o   = stall_q;

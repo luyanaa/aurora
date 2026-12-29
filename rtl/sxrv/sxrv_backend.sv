@@ -170,6 +170,7 @@ module sxrv_backend #(
     // Rounding mode for FP vector operations: the scalar `frm` CSR, supplied as a side band.
     // The vector unit does not own the CSR and must not cache it.
     input  logic [2:0]                  frm_i,
+    input  logic [1:0]                  vxrm_i,
     // ------------------------------------------------------------- counters
     output logic [31:0]                 perf_elem_o,
     output logic [31:0]                 perf_compute_o,
@@ -460,6 +461,7 @@ module sxrv_backend #(
       .fill_finish_i (mem_fill_finish_c),
       .fill_finish_pr_i(mem_fill_pr_q),
       .frm_i        (frm_i),
+      .vxrm_i       (vxrm_i),
       .done_valid_o (done_valid_o[int'(sxrv_pkg::FU_VFU)]),
       .done_o       (done_o[int'(sxrv_pkg::FU_VFU)]),
       .sfu_start_i  (sfu_start),
