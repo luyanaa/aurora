@@ -1615,8 +1615,8 @@ module tb_sxrv_core #(
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         if (dut.i_backend.unit_valid[f] && dut.i_backend.unit_ready[f])
           $display("  dispatch fu=%0d op=%0d instr=%h dst=%0d src1=%0d src2=%0d acc=%0d",
-                   f, dut.i_backend.unit_req[f].op, dut.i_backend.unit_req[f].instr, dut.i_backend.unit_req[f].pr_dst_g.lo,
-                   dut.i_backend.unit_req[f].pr_src1, dut.i_backend.unit_req[f].pr_src2_g.lo, dut.i_backend.unit_req[f].pr_old_g.lo);
+                   f, dut.i_backend.unit_req[f].op, dut.i_backend.unit_req[f].instr, dut.i_backend.unit_req[f].pr_dst_g.r[0],
+                   dut.i_backend.unit_req[f].pr_src1, dut.i_backend.unit_req[f].pr_src2_g.r[0], dut.i_backend.unit_req[f].pr_old_g.r[0]);
       end
     end
   end
@@ -4512,7 +4512,8 @@ module tb_sxrv_core #(
       check("T33b SEW=64 vsfu faults precisely",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad_instr));
-      // LMUL = 2 (vtype has vlmul=001: 0x11 in SEW32 -> vill set by resolve).
+      // LMUL = 2 (vtype has vlmul=001: 0x11 at SEW32).  The resolver accepts the legal
+      // group now; the SFU's own LMUL=1 gate still refuses it precisely.
       bad_instr = enc_vsfu(6'd1, 1'b1, 5'd2, 5'd1);
       fc0 = fault_cnt;
       issue(bad_instr, 8'd213, 64'd0, 64'd256, 64'h11);

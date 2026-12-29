@@ -120,11 +120,17 @@ module sxrv_viq #(
   logic                 barrier_valid;
 
   logic [IDX_W-1:0]     push_idx;
-  // Does an entry's destination group contain physical register p?  Used by the RAW scan
-  // so a consumer of either half of an EMUL=2 destination sees the producer.
-  function automatic logic prg_has(input sxrv_pkg::viq_entry_t e,
-                                   input logic [sxrv_pkg::PR_BITS-1:0] p);
-    return (e.pr_dst_g.lo == p) || (e.dst_pair && (e.pr_dst_g.hi == p));
+  // Do two physical-register groups share a member?  Used by the RAW scan so every
+  // member of an LMUL/EMUL group sees the producer of any matching member.
+  function automatic logic prg_overlaps(input sxrv_pkg::pr_group_t a,
+                                        input sxrv_pkg::pr_group_t b);
+    begin
+      for (int unsigned i = 0; i < 8; i++)
+        for (int unsigned j = 0; j < 8; j++)
+          if ((i < int'(a.n)) && (j < int'(b.n)) && (a.r[i] == b.r[j]))
+            return 1'b1;
+      return 1'b0;
+    end
   endfunction
   logic [CNT_W-1:0]     age [DEPTH];
   logic                 cand [DEPTH];
@@ -396,18 +402,16 @@ module sxrv_viq #(
           // would be a false one, because the lane never reads that register.
           if (ent[j].writes_vreg && !chainable[j] &&
               sxrv_pkg::sxrv_uses_vrf_sources(ent[i].op) &&
-              (prg_has(ent[j], ent[i].pr_src2_g.lo) ||
-               (ent[i].src2_pair && prg_has(ent[j], ent[i].pr_src2_g.hi)) ||
+              (prg_overlaps(ent[j].pr_dst_g, ent[i].pr_src2_g) ||
                (sxrv_int_pkg::sxrv_src1_is_vreg(ent[i].instr) &&
-                prg_has(ent[j], ent[i].pr_src1))))
+                prg_overlaps(ent[j].pr_dst_g, ent[i].pr_src1_g))))
             cand[i] = 1'b0;
           // A read-modify-write operation also consumes the register vd names, so it
           // depends on the producer of the *old* mapping. Renaming removed the WAR hazard
           // on vd; it did not remove this RAW, and leaving it out lets an FMA dispatch
           // while the load that fills its accumulator is still in flight.
           if (ent[j].writes_vreg && ent[i].reads_vd && !chainable[j] &&
-              (prg_has(ent[j], ent[i].pr_old_g.lo) ||
-               (ent[i].dst_pair && prg_has(ent[j], ent[i].pr_old_g.hi))))
+              prg_overlaps(ent[j].pr_dst_g, ent[i].pr_old_g))
             cand[i] = 1'b0;
           // A masked operation reads v0, which is architectural register 0 - so the dependency is
           // against any older writer of v0, whatever the operation's own registers are.
@@ -495,6 +499,7 @@ module sxrv_viq #(
       disp_req_o[p].vs2_arch      = ent[sel_idx[p]].vs2_arch;
       disp_req_o[p].pr_dst_g      = ent[sel_idx[p]].pr_dst_g;
       disp_req_o[p].pr_old_g      = ent[sel_idx[p]].pr_old_g;
+      disp_req_o[p].pr_src1_g     = ent[sel_idx[p]].pr_src1_g;
       disp_req_o[p].pr_src1       = ent[sel_idx[p]].pr_src1;
       disp_req_o[p].pr_src2_g     = ent[sel_idx[p]].pr_src2_g;
       disp_req_o[p].dst_pair      = ent[sel_idx[p]].dst_pair;
@@ -523,12 +528,12 @@ module sxrv_viq #(
     for (int unsigned p = 0; p < PORTS; p++) begin
       if (disp_fire_o[p])
         $display("TRACE %0t disp p%0d op=%0d dst=%0d s1=%0d s2=%0d acc=%0d vl=%0d",
-                 $time, p, disp_req_o[p].op, disp_req_o[p].pr_dst_g.lo, disp_req_o[p].pr_src1,
-                 disp_req_o[p].pr_src2_g.lo, disp_req_o[p].pr_old_g.lo, disp_req_o[p].vl);
+                 $time, p, disp_req_o[p].op, disp_req_o[p].pr_dst_g.r[0], disp_req_o[p].pr_src1,
+                 disp_req_o[p].pr_src2_g.r[0], disp_req_o[p].pr_old_g.r[0], disp_req_o[p].vl);
     end
     if (retire_valid_o && retire_ack_i)
       $display("TRACE %0t ret  op=%0d dst=%0d acc=%0d fault=%0b data=%h",
-               $time, retire_entry_o.op, retire_entry_o.pr_dst_g.lo, retire_entry_o.pr_old_g.lo,
+               $time, retire_entry_o.op, retire_entry_o.pr_dst_g.r[0], retire_entry_o.pr_old_g.r[0],
                retire_fault_o, retire_data_o);
   end
 `endif

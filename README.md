@@ -196,13 +196,21 @@ remains the default; sky130 leaf 61.3 vs 61.8 kGE, MAC path 27.3 vs 27.2 kGE, pi
 93.6 vs 89.5 kGE with 64 fewer flops) and I5b integer divide/remainder
 (`vdivu/vdiv/vremu/vrem` `.vv/.vx`) with a shared iterative divider (72/68/66/65-cycle
 latency at SEW 8/16/32/64, 9.5 kGE on sky130), 1 428 divider checks, 10 more targeted
-differential checks (differential now 46) and 87 assembler-verified encodings. General
-and fractional LMUL, reduction and permutation remain I5c; only LMUL=1 is implemented.
-Current counts: lane 166 / core 914 / differential 46; `sim-int-narrow` 7 936/0;
-`sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0;
-`sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0; sequencer 318/0; `tc-encodings`
-87/87; `drivers` 63 modules; `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0;
-formal ALU 41/41; `soc-elab` clean.
+differential checks (differential now 46) and 87 assembler-verified encodings.
+§21.21 adds the general/fractional LMUL register-group infrastructure: vtype
+acceptance of LMUL 1..8 and fractional 1/2..1/8 with `LMUL >= SEW/ELEN`, VLMAX
+scaling, an 8-member `pr_group_t`, atomic RAT group allocate/remap/commit/free/
+rollback, generalized alignment/overlap legality, VIQ group dependencies, and
+multi-pass VFU execution for unmasked ordinary vector ALU/FP/MAC at LMUL 2/4/8.
+Fractional LMUL uses the existing single-register paths; LMUL>1 memory, widening/
+narrowing, masked/mask-destination and SFU operations fault precisely until the
+wider datapaths/mask storage land. Reduction/permutation and real-kernel mask-cache
+statistics remain. Current counts: lane 166 / core 914 / differential 56;
+`sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul`
+784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0;
+`sim-lmul` 60/0; sequencer 326/0; `tc-encodings` 87/87; `drivers` 63 modules;
+`sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
+`soc-elab` clean.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

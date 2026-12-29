@@ -77,7 +77,7 @@ module sxrv_vcsr #(
   // implemented one, so that a configuration the resolver does not accept - vill, or a narrow
   // width - reports the width the machine actually has rather than one it does not.
   function automatic logic [63:0] vlmax_of(input logic [63:0] vtype);
-    return 64'(VLEN_BITS) / 64'(sxrv_pkg::sxrv_vtype_sew_impl(vtype));
+    return sxrv_pkg::sxrv_vtype_vlmax(vtype, VLEN_BITS);
   endfunction
 
   logic [63:0] vtype_spec, vl_spec;

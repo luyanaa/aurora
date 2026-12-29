@@ -381,7 +381,14 @@ module sxrv_hblsu #(
     endcase
     req_shift = sxrv_pkg::sxrv_vtype_epg_shift(req_i.vtype);
   end
-  assign width_ok = (req_i.instr[14:12] == width_f3);
+  // The unit is one architectural register wide.  Fractional LMUL fits inside that one
+  // register with a smaller VLMAX and is served; LMUL>1 spans multiple destination/source
+  // registers and is refused precisely at accept until the group datapaths land.
+  logic lmul_ok;
+  logic [6:0] lmul8;
+  assign lmul8   = sxrv_pkg::sxrv_vtype_lmul8(req_i.vtype);
+  assign lmul_ok = (lmul8 != 7'd0) && (lmul8 <= 7'd8);
+  assign width_ok = (req_i.instr[14:12] == width_f3) && lmul_ok;
   // vstart >= vl means the instruction updates nothing; treat it as zero length so
   // no burst, translation or fill is issued for the operation.
   logic [63:0] eff_vl;
@@ -1405,7 +1412,7 @@ module sxrv_hblsu #(
         // sub-opcode (sumop), not a register. The renamed mapping of that field therefore
         // arrives on pr_acc, and reading pr_src2 here would drain whatever register the
         // field's bit pattern happens to name.
-        reg_q       <= REG_W'((op_is_ld ? req_i.pr_dst_g.lo : req_i.pr_old_g.lo));
+        reg_q       <= REG_W'((op_is_ld ? req_i.pr_dst_g.r[0] : req_i.pr_old_g.r[0]));
         // vl becomes the per-lane element count here, once, so every counter below compares
         // against a register instead of a vl-derived quantity. The granule count is derived from
         // it combinationally, because how many granules a lane's elements occupy depends on the
@@ -1426,7 +1433,7 @@ module sxrv_hblsu #(
         ta_q    <= req_i.vtype[6];
         tu_q    <= !req_i.vtype[6] && (eff_vl != 64'd0);
         vma_q   <= req_i.vtype[7];
-        acc_q   <= REG_W'(req_i.pr_old_g.lo);
+        acc_q   <= REG_W'(req_i.pr_old_g.r[0]);
         for (int unsigned l = 0; l < LANES; l++) begin
           automatic logic [1:0]    shift;
           automatic int unsigned   cap;
@@ -2206,12 +2213,12 @@ module sxrv_hblsu #(
             (eff_vl > 64'(LANES) * (64'(ELEMS) << int'(req_shift))))
           $display("sxrv_hblsu: note: vl=%0d is past the %0d-element register; clamping",
                    eff_vl, LANES * (ELEMS << int'(req_shift)));
-        if (op_is_ld && (32'(req_i.pr_dst_g.lo) >= 32'(VRF_REGS)))
+        if (op_is_ld && (32'(req_i.pr_dst_g.r[0]) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: load destination %0d is outside the %0d-register VRF",
-                   req_i.pr_dst_g.lo, VRF_REGS);
-        if (op_is_st && (32'(req_i.pr_old_g.lo) >= 32'(VRF_REGS)))
+                   req_i.pr_dst_g.r[0], VRF_REGS);
+        if (op_is_st && (32'(req_i.pr_old_g.r[0]) >= 32'(VRF_REGS)))
           $display("sxrv_hblsu: note: store source %0d is outside the %0d-register VRF",
-                   req_i.pr_old_g.lo, VRF_REGS);
+                   req_i.pr_old_g.r[0], VRF_REGS);
       end
     end
   end

@@ -292,9 +292,9 @@ module tb_sxrv_sequencer;
       for (int unsigned p = 0; p < DISP_PORTS; p++) begin
         if (disp_fire[p]) begin
           dispatch_time[disp_req[p].id] <= cycle;
-          disp_dst[disp_req[p].id]      <= disp_req[p].pr_dst_g.lo;
+          disp_dst[disp_req[p].id]      <= disp_req[p].pr_dst_g.r[0];
           disp_src1[disp_req[p].id]     <= disp_req[p].pr_src1;
-          disp_src2[disp_req[p].id]     <= disp_req[p].pr_src2_g.lo;
+          disp_src2[disp_req[p].id]     <= disp_req[p].pr_src2_g.r[0];
         end
       end
       if (perf_dual != 0) saw_dual <= 1'b1;
@@ -788,17 +788,19 @@ module tb_sxrv_sequencer;
       check("TC writing the vill bit through vtypei also produces vill alone",
             sxrv_vtype_resolve(64'h8000_0000_0000_0018) == sxrv_pkg::VTYPE_VILL);
       // The specification requires all XLEN-1 low bits of vtype to be zero when vill is set.
-      check("TC illegal vsew encoding produces vill alone (0x001)",
-            sxrv_vtype_resolve(64'h0000_0000_0000_0001) == sxrv_pkg::VTYPE_VILL);
-      check("TC LMUL != 1 produces vill alone (0x210)",
-            sxrv_vtype_resolve(64'h0000_0000_0000_0210) == sxrv_pkg::VTYPE_VILL);
+      check("TC reserved vsew encoding 100 produces vill alone (0x020)",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0020) == sxrv_pkg::VTYPE_VILL);
+      check("TC reserved vlmul encoding 100 produces vill alone (0x01c)",
+            sxrv_vtype_resolve(64'h0000_0000_0000_001c) == sxrv_pkg::VTYPE_VILL);
+      check("TC integral LMUL=2 resolves legally at SEW64 (0x019)",
+            sxrv_vtype_resolve(64'h0000_0000_0000_0019) == 64'h19);
       check("TC altfmt at SEW 64 produces vill alone (0x118)",
             sxrv_vtype_resolve(64'h0000_0000_0000_0118) == sxrv_pkg::VTYPE_VILL);
       check("TC resolver is idempotent on a vill result",
             sxrv_vtype_resolve(sxrv_vtype_resolve(64'h0000_0000_0000_0218)) ==
             sxrv_vtype_resolve(64'h0000_0000_0000_0218));
-      check("TC LMUL other than 1 sets vill alone",
-            sxrv_vtype_resolve(64'h0000_0000_0000_0019) == sxrv_pkg::VTYPE_VILL);
+      check("TC fractional LMUL=1/2 at SEW64 sets vill (0x01f)",
+            sxrv_vtype_resolve(64'h0000_0000_0000_001f) == sxrv_pkg::VTYPE_VILL);
       // vle64.v v1, (a1)
       check("TC vle64.v -> OP_VLD on the HBLSU, vd = v1, rs1 = a1",
             sxrv_decode(32'h0205f087).valid && (sxrv_decode(32'h0205f087).op == OP_VLD) &&
@@ -1581,6 +1583,27 @@ module tb_sxrv_sequencer;
     wait_cycles(40);
     check("T16 the doubled vl reaches the datapath", dis_vl == 2 * 64'(VL_ELEMS));
 
+    // LMUL=2 at SEW32 doubles VLMAX again; fractional LMUL=1/2 halves it back to the
+    // LMUL=1 count.  The encoded vtypei strings follow the same vsew/vlmul field layout.
+    issue(enc_vsetvli(5'd5, 5'd0, 11'b000_0_0_010_001), 8'd220);
+    wait_cycles(10);
+    check("T16 SEW32 LMUL2 resolves and doubles VLMAX to 4 x VL_ELEMS",
+          (dut.i_vcsr.vtype_spec_o == 64'h11) &&
+          (dut.i_vcsr.vl_spec_o == 4 * 64'(VL_ELEMS)));
+    issue(enc_vsetvli(5'd5, 5'd0, 11'b000_0_0_010_111), 8'd221);
+    wait_cycles(10);
+    check("T16 SEW32 fractional LMUL1/2 resolves with VLMAX 1 x VL_ELEMS",
+          (dut.i_vcsr.vtype_spec_o == 64'h17) &&
+          (dut.i_vcsr.vl_spec_o == 64'(VL_ELEMS)));
+    issue(enc_vsetvli(5'd5, 5'd0, 11'b000_0_0_011_111), 8'd222);
+    wait_cycles(10);
+    check("T16 SEW64 fractional LMUL1/2 is illegal (vill, vl=0)",
+          (dut.i_vcsr.vtype_spec_o == sxrv_pkg::VTYPE_VILL) &&
+          (dut.i_vcsr.vl_spec_o == 64'd0));
+    // Restore SEW64 LMUL1 for the altfmt/reserved checks below.
+    issue(enc_vsetvli(5'd5, 5'd0, VTYPEI_E64M1), 8'd223);
+    wait_cycles(10);
+
     // SEW 8 and SEW 16 are legal widths now (integer elements, the FP16/BF16 formats and
     // the FP8 conversion container), so the surviving half of the vill contract is the
     // reserved encodings: altfmt (vtype[8]) at SEW 64 is one of them.
@@ -2116,6 +2139,40 @@ module tb_sxrv_sequencer;
             (free_pr == base_free) && (dut.i_rat.arch[8] == m0));
       vl = 64'd256;
       vtype = 64'h0;
+    end
+
+    // ------------------- T27 general LMUL group allocation and legality
+    begin
+      int unsigned f0;
+      logic [7:0] free0;
+      logic [sxrv_pkg::PR_BITS-1:0] a6, a7;
+      vl_valid = 1'b0;
+      @(negedge clk);
+      free0 = free_pr;
+      issue_rs(enc_vsetvli(5'd5, 5'd6, 8'hD9), 8'd400, 64'd64, 64'd0);
+      wait_cycles(10);
+      check("T27 vsetvli sets SEW64 LMUL2",
+            dut.i_vcsr.vtype_spec_o == 64'hD9);
+      @(negedge clk);
+      f0 = fault_events;
+      issue(32'h022202d7, 8'd401);   // vadd vd5 (misaligned at LMUL2)
+      wait_cycles(20);
+      check("T27 LMUL2 misaligned destination faults precisely",
+            (fault_events == f0 + 1) && (fault_cause_seen == 4'd2) &&
+            (fault_tval_seen[31:0] == 32'h022202d7));
+      check("T27 rejected group allocates nothing", free_pr == free0);
+      a6 = dut.i_rat.arch[6];
+      a7 = dut.i_rat.arch[7];
+      @(negedge clk);
+      f0 = fault_events;
+      issue(32'h02220357, 8'd402);   // vadd vd6,vs2=2,vs1=4 (all aligned groups)
+      wait_empty(600);
+      check("T27 aligned LMUL2 group completes and commits both members",
+            (fault_events == f0) && (free_pr == free0) &&
+            (dut.i_rat.arch[6] != a6) && (dut.i_rat.arch[7] != a7) &&
+            (dut.i_rat.spec[6] == dut.i_rat.arch[6]) &&
+            (dut.i_rat.spec[7] == dut.i_rat.arch[7]));
+      vl = 64'd256; vtype = 64'h0; vl_valid = 1'b1;
     end
 
     $display("---------------------------------------------");

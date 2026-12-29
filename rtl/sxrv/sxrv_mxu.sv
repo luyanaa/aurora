@@ -406,9 +406,9 @@ module sxrv_mxu #(
                         (disp_req_i.op == OP_VMWRITE) ? MXBR_WRITE :
                         (disp_req_i.op == OP_VMZERO)  ? MXBR_ZERO  : MXBR_FLUSH;
   assign br_vreg_f    = (disp_req_i.op == OP_VMREAD)
-                        ? disp_req_i.pr_dst_g.lo[REG_W-1:0]
+                        ? disp_req_i.pr_dst_g.r[0][REG_W-1:0]
                         : ((disp_req_i.op == OP_VMWRITE)
-                           ? disp_req_i.pr_old_g.lo[REG_W-1:0] : '0);
+                           ? disp_req_i.pr_old_g.r[0][REG_W-1:0] : '0);
 
   // A zero bit without an acquire is not an operation: there is no base to replace and a bare clear
   // would be a fifth mode. Residency itself is not a legality property (reports/16 section

@@ -121,7 +121,7 @@ SOC_DEFS   ?=
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
-        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
+        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -288,6 +288,12 @@ sim-int-mul:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_int_mul --Mdir $(BUILD)/obj_int_mul \
 	  -o sim_int_mul rtl/sxrv/sxrv_int_mul.sv verif/tb_sxrv_int_mul.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_int_mul/sim_int_mul
+
+sim-lmul:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_lmul --Mdir $(BUILD)/obj_lmul \
+	  -o sim_lmul $(PKG) rtl/sxrv/sxrv_rat.sv verif/tb_sxrv_lmul.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_lmul/sim_lmul
 
 sim-int-div:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -702,7 +708,7 @@ regress-cva6-prepare:
 # only checks that look at the adder's three structures or at the ALU per width. The
 # end-to-end integer run (sim-int-core) is not, because `sim` and `sim-diff` already cover it.
 check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sim-fp8cvt sfu-gen-check area anchors overlay gen-check tc-encodings \
-      sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-mul-csa sim-int-narrow sim-int-widen sim-int-pipe sim-int-div sim-mask-cache formal-int-adder formal-int-alu
+      sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-mul-csa sim-int-narrow sim-int-widen sim-int-pipe sim-int-div sim-lmul sim-mask-cache formal-int-adder formal-int-alu
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

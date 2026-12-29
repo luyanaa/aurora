@@ -11,7 +11,7 @@
 // Instruction encoding map (v1) — three namespaces, no overlap
 // ===========================================================================
 //   1. the standard RVV 1.0 subset that the datapath executes, in the standard
-//      encodings, SEW = 64 / LMUL = 1 only;
+//      encodings, with the SEW and LMUL ranges checked by the vtype resolver;
 //   2. the standard vector-configuration encodings (OP-V funct3 = 111), decoded and
 //      retired as a no-op until the vector CSR file exists;
 //   3. the SX extensions, moved wholesale into custom-0 (0x0B) and custom-1 (0x2B).
@@ -724,13 +724,23 @@ package sxrv_pkg;
   // ---------------------------------------------------------------------------
   // Physical-register group descriptor
   // ---------------------------------------------------------------------------
-  // A vector register group is described as a low/high physical pair.  A single-register
-  // operand sets hi = lo so the same dependency and dispatch code can compare both slots
-  // without a special case; the pair flag next to it says whether the high slot is real.
+  // A vector register group up to LMUL=8 is described by its physical register list and
+  // the number of valid entries (0 for an unused source, 1..8 for a real group).  Member
+  // i is the mapping of architectural register base+i; a fractional LMUL group is one
+  // architectural register (n=1), while LMUL 2/4/8 give n=2/4/8.  Keeping the whole list
+  // in the entry lets rename, dependency, dispatch and free/rollback handle every group
+  // size through one descriptor instead of a widening-only pair.
   typedef struct packed {
-    logic [PR_BITS-1:0] lo;
-    logic [PR_BITS-1:0] hi;
+    logic [7:0][PR_BITS-1:0] r;
+    logic [3:0]              n;
   } pr_group_t;
+
+  // Architectural register counts for one instruction's renamed groups (dst/old share n).
+  typedef struct packed {
+    logic [3:0] dst_n;
+    logic [3:0] src1_n;
+    logic [3:0] src2_n;
+  } instr_groups_t;
 
   // ---------------------------------------------------------------------------
   // Decode result
@@ -765,10 +775,11 @@ package sxrv_pkg;
     logic [AR_BITS-1:0] vd_arch;
     logic [AR_BITS-1:0] vs1_arch;
     logic [AR_BITS-1:0] vs2_arch;
-    pr_group_t   pr_dst_g;    // low/high physical registers of the renamed destination group
-    pr_group_t   pr_old_g;    // low/high old mappings displaced by this operation
-    pr_group_t   pr_src2_g;   // vs2 physical register / EMUL=2 source group
-    logic [PR_BITS-1:0] pr_src1;
+    pr_group_t   pr_dst_g;    // physical registers of the renamed destination group
+    pr_group_t   pr_old_g;    // old mappings displaced by this operation
+    pr_group_t   pr_src2_g;   // vs2 source group (EMUL-dependent)
+    pr_group_t   pr_src1_g;   // vs1 vector source group
+    logic [PR_BITS-1:0] pr_src1; // low member of pr_src1_g, kept for existing probes
     logic        dst_pair;    // destination is an EMUL=2 group (widening)
     logic        src2_pair;   // vs2 is an EMUL=2 group (narrowing or widening .wv/.wx)
     logic        has_pr_dst;
@@ -824,10 +835,11 @@ package sxrv_pkg;
     logic [AR_BITS-1:0] vd_arch;
     logic [AR_BITS-1:0] vs1_arch;
     logic [AR_BITS-1:0] vs2_arch;
-    pr_group_t   pr_dst_g;    // destination group (lo always valid; hi when dst_pair)
-    pr_group_t   pr_src2_g;   // vs2 group (lo always; hi when src2_pair)
-    pr_group_t   pr_old_g;    // old mapping of vd (and vd+1 for a widening group)
-    logic [PR_BITS-1:0] pr_src1;
+    pr_group_t   pr_dst_g;    // destination group (r[0..n-1])
+    pr_group_t   pr_src2_g;   // vs2 group
+    pr_group_t   pr_old_g;    // old mapping of vd group
+    pr_group_t   pr_src1_g;   // vs1 vector source group
+    logic [PR_BITS-1:0] pr_src1; // low member of pr_src1_g
     logic        dst_pair;
     logic        src2_pair;
     logic [63:0] rs1;
@@ -999,7 +1011,7 @@ package sxrv_pkg;
         // not a destination. Letting it through into d.vd is deliberate, because that is
         // the field the rest of the pipeline calls vd: with writes_vreg = 0 the renamer
         // allocates nothing, so the *old* mapping of that architectural register arrives
-        // on disp_req_i.pr_old_g.lo, which is the port a store has to read. sxrv_reads_vd
+        // on disp_req_i.pr_old_g.r[0], which is the port a store has to read. sxrv_reads_vd
         // reports the store forms as readers of vd so the queue enforces the RAW on the
         // data register as well.
         OPC_STORE_FP: begin
@@ -1442,8 +1454,11 @@ package sxrv_pkg;
   //   1. vtype carries vill in the top bit of the XLEN-wide register (bit 63 here) and
   //      nothing above bit 8 otherwise: bits [62:9] are reserved and a vtype with any of
   //      them set is unsupported, not silently truncated. A vtype this datapath cannot
-  //      honour - reserved bits [62:9], a reserved vsew encoding, any LMUL other than 1,
-  //      altfmt at SEW 64 - sets vill, and vill forces vl = 0. All four element widths are
+  //      honour - reserved bits [62:9], a reserved vsew or vlmul encoding, fractional LMUL
+  //      below SEW/ELEN, altfmt at SEW 64 - sets vill, and vill forces vl = 0.  The legal
+  //      fractional LMUL settings are 1/8 at SEW 8, 1/4 up to SEW 16, 1/2 up to SEW 32,
+  //      and 1 only at SEW 64; integer LMUL 2/4/8 are accepted at every width and scale
+  //      VLMAX and the architectural register group.  All four element widths are
   //      implemented: the register file stores 64-bit granules and a narrower element is a
   //      fraction of one, which is why SEW 32, 16 and 8 cost a granule split rather than a
   //      second register file.
@@ -1510,6 +1525,86 @@ package sxrv_pkg;
     end
   endfunction
 
+  // LMUL encoding.  The architectural field is three bits:
+  //   000=1, 001=2, 010=4, 011=8, 101=1/8, 110=1/4, 111=1/2, 100=reserved.
+  // The helper returns LMUL*8 as an integer 1/2/4/8/16/32/64 so fractional and integer
+  // values share one arithmetic representation (0 means reserved/invalid).
+  function automatic logic [6:0] sxrv_vtype_lmul8(input logic [63:0] vtype);
+    case (vtype[2:0])
+      3'b000:  sxrv_vtype_lmul8 = 7'd8;
+      3'b001:  sxrv_vtype_lmul8 = 7'd16;
+      3'b010:  sxrv_vtype_lmul8 = 7'd32;
+      3'b011:  sxrv_vtype_lmul8 = 7'd64;
+      3'b101:  sxrv_vtype_lmul8 = 7'd1;
+      3'b110:  sxrv_vtype_lmul8 = 7'd2;
+      3'b111:  sxrv_vtype_lmul8 = 7'd4;
+      default: sxrv_vtype_lmul8 = 7'd0;
+    endcase
+  endfunction
+
+  // Number of architectural registers in a vector group at the base width: 1 for every
+  // fractional LMUL and for LMUL=1, then 2/4/8 for LMUL=2/4/8.  Zero marks invalid LMUL.
+  function automatic logic [3:0] sxrv_vtype_lmul_regs(input logic [63:0] vtype);
+    logic [6:0] l8;
+    begin
+      l8 = sxrv_vtype_lmul8(vtype);
+      if (l8 == 7'd0) return 4'd0;
+      if (l8 < 7'd8)  return 4'd1;
+      return 4'(l8 / 7'd8);
+    end
+  endfunction
+
+  function automatic logic sxrv_vtype_lmul_fractional(input logic [63:0] vtype);
+    logic [6:0] l8;
+    begin
+      l8 = sxrv_vtype_lmul8(vtype);
+      return (l8 != 7'd0) && (l8 < 7'd8);
+    end
+  endfunction
+
+  function automatic logic sxrv_vtype_lmul_multiple(input logic [63:0] vtype);
+    logic [6:0] l8;
+    begin
+      l8 = sxrv_vtype_lmul8(vtype);
+      return l8 > 7'd8;
+    end
+  endfunction
+
+  // VLMAX = LMUL * VLEN / SEW.  lmul8 carries the LMUL in eighths, so the integer
+  // rounding is done once here.  All legal configurations have an exact result.
+  function automatic logic [63:0] sxrv_vtype_vlmax(input logic [63:0] vtype,
+                                                    input int unsigned vlen_bits);
+    logic [6:0] l8;
+    int unsigned sew;
+    begin
+      if (vtype[63]) return 64'd0;
+      l8 = sxrv_vtype_lmul8(vtype);
+      if (l8 == 7'd0) return 64'd0;
+      sew = sxrv_vtype_sew_impl(vtype);
+      return (64'(vlen_bits) * 64'(l8)) / (64'(sew) * 64'd8);
+    end
+  endfunction
+
+  // Architectural register count for an operand whose effective element width is EEW.
+  // EMUL = LMUL * EEW / SEW; a fractional EMUL below one register still occupies one
+  // architectural register, and an EMUL above eight registers is not representable.
+  function automatic logic [3:0] sxrv_vtype_emul_regs(input logic [63:0] vtype,
+                                                       input int unsigned eew);
+    logic [6:0] l8;
+    int unsigned sew, emul8;
+    begin
+      if (vtype[63]) return 4'd0;
+      l8 = sxrv_vtype_lmul8(vtype);
+      if ((l8 == 7'd0) || (eew == 0)) return 4'd0;
+      sew = sxrv_vtype_sew_impl(vtype);
+      emul8 = (int'(l8) * int'(eew)) / int'(sew);
+      if (emul8 == 0) return 4'd1;
+      if (emul8 > 64) return 4'd0;
+      if (emul8 < 8)  return 4'd1;
+      return 4'(emul8 / 8);
+    end
+  endfunction
+
   // The architectural vtype: the fields kept, vill computed, never trusted from software.
   function automatic logic [63:0] sxrv_vtype_resolve(input logic [63:0] vtypei);
     logic [63:0] t;
@@ -1528,8 +1623,15 @@ package sxrv_pkg;
       // specification requires the remaining XLEN-1 bits to be zero (not just the
       // reserved input bits cleared), and the resolver therefore returns VTYPE_VILL
       // alone rather than ORing it onto the truncated fields.
-      if (high_bits || (t[2:0] != VLMUL_1) || (t[5:3] > VSEW_64) ||
-          (t[8] && (t[5:3] == VSEW_64)))
+      if (high_bits || (t[5:3] > VSEW_64) || (t[8] && (t[5:3] == VSEW_64)))
+        return VTYPE_VILL;
+      // Fractional LMUL is legal only when LMUL >= SEW/ELEN, i.e. every element fits
+      // inside a fractional register group and the vector unit of the architecture has
+      // at least one element of storage.  This rejects LMUL=1/2 at SEW64, LMUL=1/4 at
+      // SEW32/64, etc., and the reserved vlmul=100 encoding.
+      if (sxrv_vtype_lmul8(t) == 7'd0) return VTYPE_VILL;
+      if ((int'(sxrv_vtype_lmul8(t)) * int'(ELEN_BITS)) <
+          (int'(sxrv_vtype_sew(t)) * 8))
         return VTYPE_VILL;
       return t;
     end
@@ -1617,11 +1719,10 @@ package sxrv_pkg;
     logic [63:0] vlmax;
     begin
       if (vtype[63]) return 64'h0;                 // vill: no element is legal
-      // The maximum length is VLEN over the *implemented* element width, not the
-      // architectural one: the machine serves SEW 32 and SEW 64, and a vtype it cannot
-      // serve is read at the width it does serve. Asking the architectural question here
-      // would make a narrow vtype claim eight times the elements the machine can hold.
-      vlmax = 64'(vlen_bits) / 64'(sxrv_vtype_sew_impl(vtype));
+      // VLMAX = LMUL * VLEN / SEW, with fractional LMUL carried in eighths by
+      // sxrv_vtype_vlmax().  The width uses the implemented SEW so a malformed raw vtype
+      // cannot claim elements the datapath does not carry.
+      vlmax = sxrv_vtype_vlmax(vtype, vlen_bits);
       if (avl >= vlmax) return vlmax;
       return avl;
     end
@@ -1681,6 +1782,7 @@ package sxrv_pkg;
 
   // Is a vector register group legal for this base register and group size?
   // EMUL/LMUL register groups must start on an aligned register and stay inside v0..v31.
+  // A fractional LMUL/EMUL group has one register and any base is aligned.
   function automatic logic sxrv_reg_group_ok(input logic [4:0] base,
                                              input int unsigned regs);
     begin
@@ -1691,21 +1793,21 @@ package sxrv_pkg;
     end
   endfunction
 
-  // Narrowing operand check: the EMUL=2 source group must be aligned and in range, and
-  // the narrower destination may overlap that group only at its lowest register (vd == vs2).
-  // Overlapping the high half (vd == vs2+1) is a reserved encoding.
-  function automatic logic sxrv_narrow_group_ok(input logic [31:0] instr);
-    logic [4:0] vs2, vd;
+  // Do two architectural register groups share at least one register?
+  function automatic logic sxrv_group_overlap(input logic [4:0] base_a,
+                                              input int unsigned na,
+                                              input logic [4:0] base_b,
+                                              input int unsigned nb);
     begin
-      vs2 = instr[24:20];
-      vd  = instr[11:7];
-      if (!sxrv_reg_group_ok(vs2, 2)) return 1'b0;
-      if (vd == (vs2 + 5'd1)) return 1'b0;
-      return 1'b1;
+      for (int unsigned i = 0; i < 8; i++)
+        for (int unsigned j = 0; j < 8; j++)
+          if ((i < na) && (j < nb) && ((int'(base_a) + int'(i)) == (int'(base_b) + int'(j))))
+            return 1'b1;
+      return 1'b0;
     end
   endfunction
 
-  // Is this a widening integer vector instruction (2*SEW result, EMUL=2 destination group)?
+  // Is this a widening integer vector instruction (2*SEW result, EMUL=2*LMUL destination)?
   // Widening integer operations live in the OPMVV/OPMVX formats (funct3 010/110).
   function automatic logic sxrv_is_widening(input logic [31:0] instr);
     logic [2:0] f3;
@@ -1725,7 +1827,7 @@ package sxrv_pkg;
     end
   endfunction
 
-  // Do the .wv/.wx widening forms read their wide source from an EMUL=2 vs2 group?
+  // Do the .wv/.wx widening forms read their wide source from an EMUL=2*LMUL vs2 group?
   function automatic logic sxrv_widening_wide_vs2(input logic [31:0] instr);
     begin
       return sxrv_is_widening(instr) &&
@@ -1734,7 +1836,7 @@ package sxrv_pkg;
     end
   endfunction
 
-  // Are these widening multiply-add forms (accumulator is the old EMUL=2 vd group)?
+  // Are these widening multiply-add forms (accumulator is the old EMUL=2*LMUL vd group)?
   function automatic logic sxrv_widening_macc(input logic [31:0] instr);
     begin
       return sxrv_is_widening(instr) &&
@@ -1743,13 +1845,45 @@ package sxrv_pkg;
     end
   endfunction
 
-  // Widening register-group legality.  The destination is an aligned EMUL=2 group; the
-  // wide vs2 source (.wv/.wx) is an aligned EMUL=2 group; each narrow vector source may
-  // overlap the destination group only in its highest-numbered register (vd+1), matching
-  // the RVV overlap rule for destination EEW > source EEW (vd itself is reserved).
-  function automatic logic sxrv_widening_group_ok(input logic [31:0] instr);
+  // Narrowing register-group legality at the current LMUL.  The EMUL=2*LMUL source group
+  // must be aligned and in range; the LMUL destination may overlap that wide source group
+  // only when it occupies its lowest-numbered part (vd == vs2), matching the RVV narrowing
+  // overlap rule.  For a fractional LMUL both physical groups are one register and that
+  // same equality relation is the only overlap.  A vector vs1 shift source is also checked
+  // at the base LMUL width.
+  function automatic logic sxrv_narrow_group_ok(input logic [31:0] instr,
+                                                input logic [63:0] vtype = 64'h18);
     logic [4:0] vd, vs2, vs1;
     logic [2:0] f3;
+    logic [3:0] n_lmul, n_src2;
+    begin
+      vd  = instr[11:7];
+      vs2 = instr[24:20];
+      vs1 = instr[19:15];
+      f3  = instr[14:12];
+      n_lmul = sxrv_vtype_lmul_regs(vtype);
+      n_src2 = sxrv_vtype_emul_regs(vtype, 2 * sxrv_vtype_sew_impl(vtype));
+      if ((n_lmul == 0) || (n_src2 == 0)) return 1'b0;
+      if (!sxrv_reg_group_ok(vd, int'(n_lmul))) return 1'b0;
+      if (!sxrv_reg_group_ok(vs2, int'(n_src2))) return 1'b0;
+      if (sxrv_group_overlap(vd, int'(n_lmul), vs2, int'(n_src2)) && (vd != vs2)) return 1'b0;
+      // The .vv form reads a vector shift-amount group at the base LMUL width; .vx and
+      // .vi carry a scalar/immediate in the same field.
+      if ((f3 == F3_OPIVV) && !sxrv_reg_group_ok(vs1, int'(n_lmul))) return 1'b0;
+      return 1'b1;
+    end
+  endfunction
+
+  // Widening register-group legality at the current LMUL.  Destination and wide source are
+  // EMUL=2*LMUL and must be aligned and inside v0..v31.  A narrow vector source (base LMUL)
+  // may overlap the destination group only in its highest-numbered LMUL registers
+  // (start == vd + LMUL); this specialises to the LMUL=1 rule that allows vd+1 and rejects
+  // vd.  The wide `.wv/.wx` vs2 group may equal (or be disjoint from) the destination.
+  function automatic logic sxrv_widening_group_ok(input logic [31:0] instr,
+                                                  input logic [63:0] vtype = 64'h18);
+    logic [4:0] vd, vs2, vs1;
+    logic [2:0] f3;
+    logic [3:0] n_lmul, n_dst;
     begin
       vd  = instr[11:7];
       vs2 = instr[24:20];
@@ -1757,14 +1891,133 @@ package sxrv_pkg;
       f3  = instr[14:12];
       // vwmaccus exists only in the .vx form; the .vv encoding is reserved.
       if ((instr[31:26] == F6_VWMACCUS) && (f3 != F3_OPMVX)) return 1'b0;
-      if (!sxrv_reg_group_ok(vd, 2)) return 1'b0;
+      n_lmul = sxrv_vtype_lmul_regs(vtype);
+      n_dst  = sxrv_vtype_emul_regs(vtype, 2 * sxrv_vtype_sew_impl(vtype));
+      if ((n_lmul == 0) || (n_dst == 0) || (n_dst > 4'd8)) return 1'b0;
+      if (!sxrv_reg_group_ok(vd, int'(n_dst))) return 1'b0;
       if (sxrv_widening_wide_vs2(instr)) begin
-        if (!sxrv_reg_group_ok(vs2, 2)) return 1'b0;
-        if ((f3 == F3_OPMVV) && (vs1 == vd)) return 1'b0; // .wv narrow vs1 cannot be vd
+        if (!sxrv_reg_group_ok(vs2, int'(n_dst))) return 1'b0;
       end else begin
-        if (vs2 == vd) return 1'b0;                       // narrow vs2 cannot be low half
-        if ((f3 == F3_OPMVV) && (vs1 == vd)) return 1'b0; // narrow vs1 cannot be low half
+        if (!sxrv_reg_group_ok(vs2, int'(n_lmul))) return 1'b0;
+        if (sxrv_group_overlap(vs2, int'(n_lmul), vd, int'(n_dst)) &&
+            (int'(vs2) != int'(vd) + int'(n_dst) - int'(n_lmul)))
+          return 1'b0;
       end
+      if (f3 != F3_OPMVX) begin
+        if (!sxrv_reg_group_ok(vs1, int'(n_lmul))) return 1'b0;
+        if (sxrv_group_overlap(vs1, int'(n_lmul), vd, int'(n_dst)) &&
+            (int'(vs1) != int'(vd) + int'(n_dst) - int'(n_lmul)))
+          return 1'b0;
+      end
+      return 1'b1;
+    end
+  endfunction
+
+  // Architectural group sizes for one instruction under vtype.  Only group sizes are
+  // computed here; correctness of the overlap rules is sxrv_instr_group_ok below.
+  function automatic instr_groups_t sxrv_instr_groups(input logic [31:0] instr,
+                                                      input logic [63:0] vtype);
+    instr_groups_t g;
+    decoded_t d;
+    logic [2:0] f3;
+    logic [3:0] n_lmul, n_emul2;
+    logic src1_vreg;
+    begin
+      d = sxrv_decode(instr);
+      f3 = instr[14:12];
+      n_lmul = sxrv_vtype_lmul_regs(vtype);
+      if (n_lmul == 4'd0) n_lmul = 4'd1;
+      n_emul2 = sxrv_vtype_emul_regs(vtype, 2 * sxrv_vtype_sew_impl(vtype));
+      if (n_emul2 == 4'd0) n_emul2 = 4'd1;
+      g.dst_n  = n_lmul;
+      g.src1_n = 4'd0;
+      g.src2_n = 4'd0;
+      if (!d.valid) begin
+        g.dst_n = 4'd1; g.src1_n = 4'd1; g.src2_n = 4'd1;
+      end else if (sxrv_is_widening(instr)) begin
+        g.dst_n  = n_emul2;
+        g.src2_n = sxrv_widening_wide_vs2(instr) ? n_emul2 : n_lmul;
+        g.src1_n = (f3 == F3_OPMVX) ? 4'd0 : n_lmul;
+      end else if (sxrv_is_narrowing(instr)) begin
+        g.dst_n  = n_lmul;
+        g.src2_n = n_emul2;
+        g.src1_n = (f3 == F3_OPIVV) ? n_lmul : 4'd0;
+      end else begin
+        src1_vreg = !((f3 == F3_OPIVX) || (f3 == F3_OPIVI) ||
+                      (f3 == F3_OPMVX) || (f3 == F3_OPFVF));
+        case (d.op)
+          OP_VLD: begin
+            g.dst_n = n_lmul; g.src1_n = 4'd0; g.src2_n = 4'd0;
+          end
+          OP_VST: begin
+            g.dst_n = n_lmul; g.src1_n = 4'd0; g.src2_n = 4'd0;
+          end
+          OP_VGATHER: begin
+            g.dst_n = d.writes_vreg ? n_lmul : 4'd1;
+            g.src1_n = 4'd0;
+            g.src2_n = n_lmul;
+          end
+          OP_VSCATTER: begin
+            g.dst_n = n_lmul;
+            g.src1_n = 4'd0;
+            g.src2_n = n_lmul;
+          end
+          OP_VALU, OP_VREC, OP_VSCAN, OP_VEXPAND, OP_VBREV, OP_VSFU: begin
+            g.dst_n = sxrv_is_mask_dest(instr) ? 4'd1 : n_lmul;
+            g.src2_n = n_lmul;
+            g.src1_n = src1_vreg ? n_lmul : 4'd0;
+          end
+          default: begin
+            g.dst_n = 4'd1; g.src1_n = 4'd0; g.src2_n = 4'd0;
+          end
+        endcase
+      end
+      return g;
+    end
+  endfunction
+
+  // Complete register-group legality and overlap check for an instruction under vtype.
+  // This is the single definition used by the sequencer before renaming; a false answer
+  // is a reserved register-group encoding (precise illegal instruction, not wrong data).
+  function automatic logic sxrv_instr_group_ok(input logic [31:0] instr,
+                                               input logic [63:0] vtype = 64'h18);
+    decoded_t d;
+    instr_groups_t g;
+    logic [4:0] vd, vs1, vs2;
+    logic [3:0] n_lmul;
+    begin
+      if (vtype[63]) return 1'b1; // vill is reported by the vtype path, not a group fault
+      if (sxrv_vtype_lmul8(vtype) == 7'd0) return 1'b0;
+      d = sxrv_decode(instr);
+      if (!d.valid) return 1'b1;
+      vd  = instr[11:7];
+      vs1 = instr[19:15];
+      vs2 = instr[24:20];
+      n_lmul = sxrv_vtype_lmul_regs(vtype);
+      if (sxrv_is_widening(instr)) return sxrv_widening_group_ok(instr, vtype);
+      if (sxrv_is_narrowing(instr)) return sxrv_narrow_group_ok(instr, vtype);
+      g = sxrv_instr_groups(instr, vtype);
+      case (d.op)
+        OP_VLD, OP_VST: begin
+          if (!sxrv_reg_group_ok(vd, int'(g.dst_n))) return 1'b0;
+        end
+        OP_VGATHER, OP_VSCATTER: begin
+          if (d.writes_vreg && !sxrv_reg_group_ok(vd, int'(g.dst_n))) return 1'b0;
+          if (!d.writes_vreg && (d.op == OP_VSCATTER) && !sxrv_reg_group_ok(vd, int'(g.dst_n)))
+            return 1'b0;
+          if (!sxrv_reg_group_ok(vs2, int'(g.src2_n))) return 1'b0;
+        end
+        OP_VALU, OP_VREC, OP_VSCAN, OP_VEXPAND, OP_VBREV: begin
+          if (!sxrv_reg_group_ok(vd, int'(g.dst_n))) return 1'b0;
+          if (!sxrv_reg_group_ok(vs2, int'(g.src2_n))) return 1'b0;
+          if ((g.src1_n != 4'd0) && !sxrv_reg_group_ok(vs1, int'(g.src1_n))) return 1'b0;
+        end
+        OP_VSFU: begin
+          if (d.writes_vreg && !sxrv_reg_group_ok(vd, int'(g.dst_n))) return 1'b0;
+          if (!sxrv_reg_group_ok(vs2, int'(g.src2_n))) return 1'b0;
+        end
+        default: ;
+      endcase
       return 1'b1;
     end
   endfunction

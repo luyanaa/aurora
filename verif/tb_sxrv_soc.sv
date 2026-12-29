@@ -1656,8 +1656,8 @@ module tb_sxrv_soc;
         if (vec_disp_fire[p])
           $display("[%0d] dispatch port%0d fu=%0d op=%0d instr=%08h rs1=%016h dst=%0d src1=%0d src2=%0d acc=%0d",
                    cycles, p, vec_disp_req[p].fu, vec_disp_req[p].op, vec_disp_req[p].instr,
-                   vec_disp_req[p].rs1, vec_disp_req[p].pr_dst_g.lo, vec_disp_req[p].pr_src1,
-                   vec_disp_req[p].pr_src2_g.lo, vec_disp_req[p].pr_old_g.lo);
+                   vec_disp_req[p].rs1, vec_disp_req[p].pr_dst_g.r[0], vec_disp_req[p].pr_src1,
+                   vec_disp_req[p].pr_src2_g.r[0], vec_disp_req[p].pr_old_g.r[0]);
       end
     end
   end

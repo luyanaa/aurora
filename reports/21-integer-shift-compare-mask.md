@@ -1121,3 +1121,98 @@ STA was run, and static-width packing is the obvious follow-up if this leaf beco
 critical path.  Remaining P2/I5c scope is general/fractional LMUL, reduction, permutation,
 and real-kernel mask-cache/prefetch collision statistics; `sxrv_int_alu` remains the
 pre-divide combinational reference, while `sxrv_int_pipe` executes the iterative divide.
+
+## 21.21 General and fractional LMUL register groups
+
+### 21.21.1 vtype, VLMAX and group legality
+
+`rtl/sxrv/sxrv_pkg.sv` now accepts every architectural `vlmul` encoding except the
+reserved `3'b100`: integer LMUL 2/4/8 at every element width and fractional LMUL
+1/2, 1/4 and 1/8 subject to the RVV rule `LMUL >= SEW/ELEN` (so 1/8 is legal only at
+SEW 8, 1/4 up to SEW 16, 1/2 up to SEW 32 and 1 only at SEW 64).  The helpers
+`sxrv_vtype_lmul8`, `sxrv_vtype_lmul_regs`, `sxrv_vtype_emul_regs` and
+`sxrv_vtype_vlmax` express LMUL in eighths and implement `VLMAX = LMUL * VLEN / SEW`;
+`sxrv_vcsr` uses the same `vlmax` function for its assertions and `sxrv_vset_vl` uses
+it for the clamp, so the CSR file and the configuration arithmetic cannot disagree.
+
+Legality and overlap are centralized in `sxrv_instr_groups` and
+`sxrv_instr_group_ok(instr, vtype)`.  The generic register-group check covers ordinary
+same-width groups at LMUL 2/4/8 (power-of-two alignment and range inside `v0..v31`,
+fractional groups are one-register groups with no alignment constraint), generalized
+narrowing (EMUL=2*LMUL source, destination may overlap only at the low-numbered part
+`vd == vs2`) and generalized widening (EMUL=2*LMUL destination, narrow sources may
+overlap only in the highest-numbered LMUL registers, wide `.wv/.wx` vs2 may equal the
+destination group).  For LMUL=1 the widening/narrowing checks reduce exactly to the
+previous pair rules, while LMUL=2/4/8 move whole multi-register groups through the
+same rules.
+
+The physical-register descriptor `pr_group_t` now carries up to eight physical IDs
+and a member count instead of a fixed low/high pair.  `sxrv_rat` allocates, remaps,
+commits, frees and rolls back 1..8 members atomically, and exposes three group-base
+lookups plus the single v0 mask lookup; a group's architectural members are
+mapped to independent physical registers and move together through commit, free and
+rollback.  The sequencer computes the destination/source1/source2 group sizes from
+`sxrv_instr_groups`, builds the descriptors from the RAT lookups, marks reserved
+group encodings as precise illegal instructions before allocation (`group_illegal`),
+and passes full descriptors to the VIQ and units.  `sxrv_viq` now compares complete
+groups for RAW and old-destination dependencies instead of a pair of slots.
+
+### 21.21.2 Multi-pass VFU execution and precise boundaries
+
+`rtl/sxrv/sxrv_vfu.sv` executes an ordinary unmasked `OP_VALU` group of LMUL 2/4/8
+as N sequential register passes.  For pass p it uses `pr_*_g.r[p]` for all operands,
+sets the VFU element base to `p * (N_LANES * ELEMS << epg_shift)` and clamps `vl`,
+`vstart` and the per-lane counts against that window.  The collector and pipelined
+integer ALU are unchanged; each pass writes one register member through the lane
+write port and completes that member's readiness lifetime.  VFU flags and `vxsat`
+are ORed across passes, and the pipe's result FIFO / policy handles tail-merge and
+mask/tail policy without new datapath state.
+
+Fractional LMUL uses the same single-register lane and memory paths with the smaller
+VLMAX, so it requires no new execution engine; ordinary vector arithmetic and unit
+stride memory work at fractional LMUL.  The explicit boundaries are:
+
+* Unmasked ordinary `OP_VALU` (including integer multiply/divide and FP arithmetic)
+  at LMUL 2/4/8 is executed by the multi-pass VFU.
+* Masked `OP_VALU` and mask-destination compares above LMUL=1 are refused precisely
+  in the VFU until the wider mask storage (up to VLEN mask bits at LMUL=8, SEW8) is
+  added; fractional LMUL fits the existing mask path.
+* Widening/narrowing cross-lane engines and the SFU remain LMUL=1 engines; any other
+  LMUL reaches their precise illegal-instruction fault rather than computing a
+  different layout.
+* HBLSU/HOLSU accept fractional LMUL (single-register) and refuse LMUL>1 at accept
+  with cause 2, because their unit-stride/indexed group datapaths are still
+  one-register wide.  A faulting group operation has already been renamed by the
+  sequencer, so the retire rollback/free path is what returns all of its members.
+
+### 21.21.3 Verification
+
+* New `verif/tb_sxrv_lmul.sv` (unit bench, `make sim-lmul`) checks 60 cases: every
+  `vlmul` encoding, the fractional `LMUL >= SEW/ELEN` rule, VLMAX scaling, EMUL
+  group counts, generic group alignment/range, the generalized narrowing/widening
+  overlap tables (including all six instructions from the review), fractional
+  one-register groups, and RAT allocate/remap/commit/free/rollback for group sizes
+  1/2/4/8 including atomic failure at an empty free list and flush recovery.
+* `tb_sxrv_sequencer` grows to 326 checks: the assembler/decoder TC table covers the
+  new LMUL-configuration cases and T27 checks LMUL=2 misaligned replacement faults
+  precisely without allocating, then a legal aligned LMUL=2 group commits both
+  members and returns the free list.
+* `verif/tb_sxrv_diff.sv` grows to 56 checks (was 46).  New targeted cases:
+  fractional LMUL=1/2 SEW32 VLMAX clamp and vadd, fractional LMUL=1/2 at SEW64 vill,
+  LMUL=2 vadd across a register boundary (300 elements), LMUL=2 vmacc using the old
+  destination group, LMUL=4 and LMUL=8 group vadd (allocating/committing/freeing 4/8
+  members with zero-work passes), the architectural vtype value reaching CSR, an
+  LMUL=2 misaligned-destination precise fault, and a free-list balance check.
+* `make sim-int-core`: lane 166/0, core 914/0, differential 56/0.  The direct
+  `tb_sxrv_hblsu` (368/0) and `tb_sxrv_holsu` (77/0) benches also pass after the group
+  field rename and the LMUL>1 unit gate; `sim-int-alu` 6 765/0 + policy 43/0,
+  `sim-int-pipe` 8 003/0, `sim-int-div` 1 428/0 and `sim-int-shift` 258/0 remain
+  green.
+* `make lint` is clean, `make drivers` reports 63 modules, and `make tc-encodings`
+  still matches 87 words.  No new PPA mapping is claimed for the wider group
+  descriptor; the RAT/VIQ area impact is a follow-up measurement.
+
+Remaining scope: reduction/permutation (and real-kernel mask-cache/prefetch/drain/
+masked-VALU collision statistics), plus extending LMUL>1 through memory, masked VFU,
+widening/narrowing and SFU datapaths.  The register-group infrastructure and
+fractional/LMUL2-8 ordinary VFU path are in place for those next changes.

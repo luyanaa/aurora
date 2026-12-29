@@ -206,9 +206,9 @@ module sxrv_sfu #(
   assign lane_start_o = accept && legal_f && disp_req_i.writes_vreg;
   assign lane_op_o    = accept ? op_f : op_q;
   assign lane_vta_o   = accept ? disp_req_i.vtype[6] : vta_q;
-  assign lane_src_o   = accept ? disp_req_i.pr_src2_g.lo : src_q;
-  assign lane_dst_o   = accept ? disp_req_i.pr_dst_g.lo : dst_q;
-  assign lane_acc_o   = accept ? disp_req_i.pr_old_g.lo : acc_q;
+  assign lane_src_o   = accept ? disp_req_i.pr_src2_g.r[0] : src_q;
+  assign lane_dst_o   = accept ? disp_req_i.pr_dst_g.r[0] : dst_q;
+  assign lane_acc_o   = accept ? disp_req_i.pr_old_g.r[0] : acc_q;
   assign lane_vl_o     = accept ? disp_req_i.vl : vl_q;
   assign lane_altfmt_o = accept ? disp_req_i.vtype[8] : altfmt_q;
   assign lane_scalar_o = accept ? disp_req_i.rs1[31:0] : scalar_q;
@@ -309,9 +309,9 @@ module sxrv_sfu #(
           vta_q          <= disp_req_i.vtype[6];
           altfmt_q       <= disp_req_i.vtype[8];
           scalar_q       <= disp_req_i.rs1[31:0];
-          src_q          <= disp_req_i.pr_src2_g.lo;
-          dst_q          <= disp_req_i.pr_dst_g.lo;
-          acc_q          <= disp_req_i.pr_old_g.lo;
+          src_q          <= disp_req_i.pr_src2_g.r[0];
+          dst_q          <= disp_req_i.pr_dst_g.r[0];
+          acc_q          <= disp_req_i.pr_old_g.r[0];
           if (legal_f && (op_f == SFU_TBL_LOAD)) begin
             desc_addr_q <= disp_req_i.rs1[31:0];
             tbl_state_q <= TBL_AR;

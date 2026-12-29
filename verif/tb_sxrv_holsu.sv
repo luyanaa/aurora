@@ -789,8 +789,8 @@ module tb_holsu_env #(
     disp_req.op     = sxrv_pkg::sxrv_decode(disp_req.instr).op;
     disp_req.fu     = sxrv_pkg::FU_HOLSU;
     disp_req.pr_src1 = 8'(DECOY);         // a gather must not read vs1
-    disp_req.pr_src2_g.lo = 8'(areg);
-    disp_req.pr_dst_g.lo  = 8'(dst);
+    disp_req.pr_src2_g.r[0] = 8'(areg);
+    disp_req.pr_dst_g.r[0]  = 8'(dst);
     disp_req.idx     = idx;
     disp_req.xid     = sxrv_pkg::XID_W'(req_xid);
     disp_valid       = 1'b1;
@@ -807,9 +807,9 @@ module tb_holsu_env #(
     disp_req.op     = sxrv_pkg::sxrv_decode(disp_req.instr).op;
     disp_req.fu     = sxrv_pkg::FU_HOLSU;
     disp_req.pr_src1 = 8'(DECOY);
-    disp_req.pr_src2_g.lo = 8'(areg);
-    disp_req.pr_old_g.lo  = 8'(dreg);
-    disp_req.pr_dst_g.lo  = 8'(dst_field);      // a store allocates no destination: ignored
+    disp_req.pr_src2_g.r[0] = 8'(areg);
+    disp_req.pr_old_g.r[0]  = 8'(dreg);
+    disp_req.pr_dst_g.r[0]  = 8'(dst_field);      // a store allocates no destination: ignored
     disp_req.idx     = idx;
     disp_req.xid     = sxrv_pkg::XID_W'(req_xid);
     disp_valid       = 1'b1;
@@ -829,13 +829,13 @@ module tb_holsu_env #(
     // scatter's data register is vs3 and reaches the unit on pr_acc.
     disp_req.pr_src1 = 8'(DECOY);
     if (sxrv_pkg::sxrv_decode(instr).op == sxrv_pkg::OP_VSCATTER) begin
-      disp_req.pr_src2_g.lo = 8'(pr1);
-      disp_req.pr_old_g.lo  = 8'(pr2);
-      disp_req.pr_dst_g.lo  = 8'(prd);
+      disp_req.pr_src2_g.r[0] = 8'(pr1);
+      disp_req.pr_old_g.r[0]  = 8'(pr2);
+      disp_req.pr_dst_g.r[0]  = 8'(prd);
     end else begin
-      disp_req.pr_src2_g.lo = 8'(pr2);
-      disp_req.pr_old_g.lo  = 8'(DECOY);
-      disp_req.pr_dst_g.lo  = 8'(prd);
+      disp_req.pr_src2_g.r[0] = 8'(pr2);
+      disp_req.pr_old_g.r[0]  = 8'(DECOY);
+      disp_req.pr_dst_g.r[0]  = 8'(prd);
     end
     disp_req.idx     = idx;
     disp_req.xid     = sxrv_pkg::XID_W'(req_xid);

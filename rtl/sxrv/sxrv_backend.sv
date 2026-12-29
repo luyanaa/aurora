@@ -449,7 +449,7 @@ module sxrv_backend #(
             (unit_req[f].op == sxrv_pkg::OP_VMREAD))) &&
           unit_valid[f] && unit_ready[f] && unit_req[f].writes_vreg) begin
         mem_start    = 1'b1;
-        mem_start_pr = unit_req[f].pr_dst_g.lo;
+        mem_start_pr = unit_req[f].pr_dst_g.r[0];
         mem_start_fu = $clog2(NUM_FU)'(f);
       end
     end

@@ -336,7 +336,11 @@ module sxrv_holsu #(
   logic [63:0] eff_vl;
   assign eff_vl = (64'(disp_req_i.vstart) >= disp_req_i.vl) ? 64'd0 : disp_req_i.vl;
   assign sew_ok        = (sxrv_pkg::sxrv_vtype_sew_impl(disp_req_i.vtype) == sxrv_pkg::ELEN_MAX);
-  assign disp_ok       = instr_indexed && sew_ok &&
+  logic lmul_ok;
+  logic [6:0] lmul8;
+  assign lmul8   = sxrv_pkg::sxrv_vtype_lmul8(disp_req_i.vtype);
+  assign lmul_ok = (lmul8 != 7'd0) && (lmul8 <= 7'd8);
+  assign disp_ok       = instr_indexed && sew_ok && lmul_ok &&
                          ((instr_opc == sxrv_pkg::OPC_LOAD_FP) ||
                           (instr_opc == sxrv_pkg::OPC_STORE_FP) ||
                           (instr_opc == sxrv_pkg::OPC_OP_V));
@@ -802,8 +806,8 @@ module sxrv_holsu #(
         // field [11:7] of the word and therefore arrives on pr_acc, not on a source port.
         // A store allocates no destination, so pr_dst means nothing to a scatter and
         // reading it here would drain whatever the allocator last handed out.
-        areg_q     <= REG_W'(disp_req_i.pr_src2_g.lo);
-        dreg_q     <= REG_W'(instr_store ? disp_req_i.pr_old_g.lo : disp_req_i.pr_dst_g.lo);
+        areg_q     <= REG_W'(disp_req_i.pr_src2_g.r[0]);
+        dreg_q     <= REG_W'(instr_store ? disp_req_i.pr_old_g.r[0] : disp_req_i.pr_dst_g.r[0]);
         if (!disp_ok) begin
           // Not an indexed access this unit can classify: complete at once with the
           // instruction word, like sxrv_vfu, rather than hold the queue behind it.

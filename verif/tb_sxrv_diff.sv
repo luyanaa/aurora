@@ -539,6 +539,10 @@ module tb_sxrv_diff;
     check($sformatf("targeted fault %s: cause 2 and tval", name),
           (fault_count == fc0 + 1) && (last_fault_cause == 4'd2) &&
           (last_fault_tval === instr));
+    if (!((fault_count == fc0 + 1) && (last_fault_cause == 4'd2) &&
+          (last_fault_tval === instr)))
+      $display("  (fault debug: fc=%0d fc0=%0d cause=%0d tval=%h want=%h)",
+               fault_count, fc0, last_fault_cause, last_fault_tval, instr);
     repeat (4) @(posedge clk);
   endtask
 
@@ -559,6 +563,9 @@ module tb_sxrv_diff;
     result = '0;
     guard = 0;
     id = 8'(checks & 8'hff);
+    // Always launch from a falling edge so the valid pulse spans a rising edge even
+    // when the caller arrives here after a non-clock-aligned memory helper.
+    @(negedge clk);
     while (!i_ready && (guard < 64)) begin
       @(negedge clk);
       guard++;
@@ -1172,6 +1179,157 @@ module tb_sxrv_diff;
         if (got32 !== ((a32[i] / b32[i]) + b32[i])) bad++;
       end
       check("targeted: chained vdivu -> vadd result matches reference", bad == 0);
+
+      // ---- general/fractional LMUL: configuration, group multi-pass and legality ----
+      begin : lmul_tests
+        localparam logic [31:0] LMA = 32'h8003_5000;
+        localparam logic [31:0] LMB = 32'h8003_6000;
+        localparam logic [31:0] LMC = 32'h8003_7000;
+        localparam logic [31:0] LMO = 32'h8003_8000;
+        logic [63:0] la [0:511], lb [0:511], lc [0:511];
+        logic [63:0] g64;
+        logic [7:0] free_before;
+        int unsigned ei;
+        bit lok;
+
+        free_before = free_pr;
+        for (ei = 0; ei < 400; ei++) begin
+          la[ei] = 64'h0000_0000_0000_1000 + 64'(ei * 3);
+          lb[ei] = 64'h0000_0000_0000_0200 + 64'(ei * 5);
+          lc[ei] = 64'h0000_0000_0010_0000 + 64'(ei);
+          if (ei < 300) begin
+            wr64(LMA + 8*ei, la[ei]);
+            wr64(LMB + 8*ei, lb[ei]);
+            wr64(LMC + 8*ei, lc[ei]);
+          end
+        end
+
+        // Fractional LMUL=1/2 at SEW32: VLMAX is half of LMUL=1 (VL_ELEMS here),
+        // and an AVL above VLMAX clamps to it.  Then run an ordinary vadd with vl=64
+        // through the single-register fractional path.
+        vset_config(64'd1000, 8'hD7);       // SEW32, LMUL=1/2, ta, ma
+        csr_read(sxrv_pkg::CSR_VL, csr_val);
+        check("targeted: fractional LMUL1/2 SEW32 clamps VL to VLMAX",
+              csr_val == 64'(sxrv_pkg::VL_ELEMS));
+        for (ei = 0; ei < 64; ei++) begin
+          a32[ei] = 32'h0000_1000 + 32'(ei * 7);
+          b32[ei] = 32'h0000_0040 + 32'(ei * 11);
+          wr32(TA + 4*ei, a32[ei]);
+          wr32(TB + 4*ei, b32[ei]);
+        end
+        vset_config(64'd64, 8'hD7);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(TA), 64'd0, unused64, lok);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0, unused64, lok);
+        issue_word(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd4, 5'd2, 5'd3),
+                   64'd0, 64'd0, unused64, lok);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, lok);
+        bad = 0;
+        for (ei = 0; ei < 64; ei++) begin
+          rd32(TOUT + 4*ei, got32);
+          if (got32 !== (a32[ei] + b32[ei])) bad++;
+        end
+        check("targeted: fractional LMUL1/2 vadd matches reference", bad == 0);
+
+        // Fractional LMUL=1/2 at SEW64 is reserved (LMUL < SEW/ELEN) and becomes vill.
+        vset_config(64'd64, 8'hDF);         // SEW64, LMUL=1/2 -> vill
+        csr_read(sxrv_pkg::CSR_VTYPE, csr_val);
+        check("targeted: fractional LMUL1/2 at SEW64 sets vill and vl=0",
+              csr_val[63] && (csr_val[62:0] == 63'd0));
+
+        // LMUL=2 SEW64: load the two source groups one register at a time with
+        // vsetvli LMUL=1, then execute vadd over vl=300 so the operation crosses the
+        // first/second register pass.  vta=1 leaves the unused tail untouched.
+        vset_config(64'd256, 8'hD8);        // SEW64 LMUL1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(LMA), 64'd0, unused64, lok);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(LMB), 64'd0, unused64, lok);
+        vset_config(64'd44, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd3, 5'd10), 64'(LMA + 2048), 64'd0, unused64, lok);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd5, 5'd10), 64'(LMB + 2048), 64'd0, unused64, lok);
+        vset_config(64'd300, 8'hD9);        // SEW64 LMUL2 ta,ma
+        issue_word(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd6, 5'd2, 5'd4),
+                   64'd0, 64'd0, unused64, lok);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(LMO), 64'd0, unused64, lok);
+        vset_config(64'd44, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(LMO + 2048), 64'd0, unused64, lok);
+        bad = 0;
+        for (ei = 0; ei < 300; ei++) begin
+          if (ei < 256) rd64(LMO + 8*ei, g64);
+          else          rd64(LMO + 2048 + 8*(ei - 256), g64);
+          if (g64 !== (la[ei] + lb[ei])) bad++;
+        end
+        check("targeted: LMUL2 vadd group multi-pass matches 300-element reference", bad == 0);
+
+        // LMUL=2 vmacc: old destination group v6/v7 is the accumulator; initialise it
+        // one register at a time, run the multiply-add, and check the same 300 elements.
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(LMC), 64'd0, unused64, lok);
+        vset_config(64'd44, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(LMC + 2048), 64'd0, unused64, lok);
+        vset_config(64'd300, 8'hD9);
+        issue_word(enc_vop(sxrv_pkg::F6_VMACC, sxrv_pkg::F3_OPMVV, 5'd6, 5'd2, 5'd4),
+                   64'd0, 64'd0, unused64, lok);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(LMO), 64'd0, unused64, lok);
+        vset_config(64'd44, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(LMO + 2048), 64'd0, unused64, lok);
+        bad = 0;
+        for (ei = 0; ei < 300; ei++) begin
+          if (ei < 256) rd64(LMO + 8*ei, g64);
+          else          rd64(LMO + 2048 + 8*(ei - 256), g64);
+          if (g64 !== (lc[ei] + la[ei] * lb[ei])) bad++;
+        end
+        check("targeted: LMUL2 vmacc uses old destination group and matches reference", bad == 0);
+
+        // LMUL=4 and LMUL=8 groups exercise the full group allocator (4/8 members)
+        // and the multi-pass start/done sequence, even when the later passes are
+        // entirely past vl (zero-walk lanes still complete their groupscore lifetime).
+        vset_config(64'd128, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(LMA), 64'd0, unused64, lok);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd8, 5'd10), 64'(LMB), 64'd0, unused64, lok);
+        vset_config(64'd128, 8'hDA);        // SEW64 LMUL4 ta,ma
+        issue_word(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd12, 5'd4, 5'd8),
+                   64'd0, 64'd0, unused64, lok);
+        vset_config(64'd128, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd12, 5'd10), 64'(LMO), 64'd0, unused64, lok);
+        bad = 0;
+        for (ei = 0; ei < 128; ei++) begin
+          rd64(LMO + 8*ei, g64);
+          if (g64 !== (la[ei] + lb[ei])) bad++;
+        end
+        check("targeted: LMUL4 vadd group matches reference", bad == 0);
+
+        vset_config(64'd64, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd8, 5'd10), 64'(LMA), 64'd0, unused64, lok);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd24, 5'd10), 64'(LMB), 64'd0, unused64, lok);
+        vset_config(64'd64, 8'hDB);         // SEW64 LMUL8 ta,ma
+        issue_word(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd16, 5'd8, 5'd24),
+                   64'd0, 64'd0, unused64, lok);
+        vset_config(64'd64, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd16, 5'd10), 64'(LMO), 64'd0, unused64, lok);
+        bad = 0;
+        for (ei = 0; ei < 64; ei++) begin
+          rd64(LMO + 8*ei, g64);
+          if (g64 !== (la[ei] + lb[ei])) begin
+            bad++;
+            if (bad <= 4)
+              $display("  (LMUL8 mismatch ei=%0d got=%h want=%h)", ei, g64, la[ei]+lb[ei]);
+          end
+        end
+        check("targeted: LMUL8 vadd group matches reference", bad == 0);
+
+        // Reserved group alignment at LMUL=2 must fault precisely before touching the
+        // destination mapping, and the free list must be unchanged afterwards.
+        vset_config(64'd64, 8'hD9);
+        csr_read(sxrv_pkg::CSR_VTYPE, csr_val);
+        check("targeted: LMUL2 configuration reaches the architectural vtype",
+              csr_val == 64'hD9);
+        issue_expect_fault(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd5, 5'd2, 5'd4),
+                           "LMUL2 misaligned destination v5");
+        vset_config(64'd64, 8'hD8);
+        check("targeted: general/fractional LMUL leaves the free list balanced",
+              free_pr == free_before);
+      end
     end
 
     $display("---------------------------------------------");

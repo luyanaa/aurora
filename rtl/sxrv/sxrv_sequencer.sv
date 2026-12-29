@@ -172,13 +172,17 @@ module sxrv_sequencer #(
   logic [sxrv_pkg::IDX_W-1:0] commit_idx;
   logic [sxrv_pkg::XID_W-1:0] commit_xid;
 
-  logic [sxrv_pkg::AR_BITS-1:0] lookup_arch [6];
-  logic [sxrv_pkg::PR_BITS-1:0] lookup_pr   [6];
+  logic [sxrv_pkg::AR_BITS-1:0] lookup_base [3];
+  sxrv_pkg::pr_group_t          lookup_g [3];
+  logic [sxrv_pkg::PR_BITS-1:0] lookup_mask_pr;
   sxrv_pkg::pr_group_t          alloc_g;
   logic                         alloc_ok;
   logic                         alloc_req;
-  logic                         widening_now, widen_illegal;
+  logic                         widening_now, group_illegal;
   logic                         dst_pair_now, src2_pair_now;
+  sxrv_pkg::instr_groups_t      instr_groups;
+  logic [3:0]                   dst_n_now, src1_n_now, src2_n_now;
+  logic [63:0]                  vtype_src_safe;
 
   logic                 accept_fire;
   logic                 push_ready;
@@ -227,11 +231,21 @@ module sxrv_sequencer #(
 
   assign dec       = sxrv_pkg::sxrv_decode(issue_instr_i);
   assign widening_now  = sxrv_pkg::sxrv_is_widening(issue_instr_i);
-  assign widen_illegal = widening_now && !sxrv_pkg::sxrv_widening_group_ok(issue_instr_i);
-  assign dst_pair_now  = widening_now && !widen_illegal;
-  assign src2_pair_now = !widen_illegal &&
-                         (sxrv_pkg::sxrv_is_narrowing(issue_instr_i) ||
-                          (widening_now && sxrv_pkg::sxrv_widening_wide_vs2(issue_instr_i)));
+  // General LMUL/EMUL group legality is evaluated once, against the vtype the instruction
+  // will run under, before any allocation or map update.  A reserved group alignment,
+  // range or overlap is a precise fault at retirement.
+  assign group_illegal = !sxrv_pkg::sxrv_instr_group_ok(issue_instr_i, vtype_src_safe);
+  always_comb begin
+    instr_groups = sxrv_pkg::sxrv_instr_groups(issue_instr_i, vtype_src_safe);
+    dst_n_now  = (instr_groups.dst_n  == 4'd0) ? 4'd1 : instr_groups.dst_n;
+    src1_n_now = instr_groups.src1_n;
+    src2_n_now = instr_groups.src2_n;
+    if (dst_n_now > 4'd8) dst_n_now = 4'd8;
+    if (src1_n_now > 4'd8) src1_n_now = 4'd8;
+    if (src2_n_now > 4'd8) src2_n_now = 4'd8;
+  end
+  assign dst_pair_now  = (dst_n_now > 4'd1);
+  assign src2_pair_now = (src2_n_now > 4'd1);
 
   // ---------------------------------------------------------------------------
   // Fault recovery: one transaction, not a per-register patch
@@ -330,6 +344,7 @@ module sxrv_sequencer #(
   // The overlay's copy when it drives one, the file's own speculative value otherwise.
   assign vl_src    = vl_valid_i ? vl_i    : csr_vl;
   assign vtype_src = vl_valid_i ? vtype_i : csr_vtype;
+  assign vtype_src_safe = vtype_src;
   // vstart is owned by the scalar CSR file (it is written by traps and CSR instructions);
   // the sideband is the architectural value seen by the instruction being accepted.  In
   // internal-CSR mode the sequencer's own speculative copy is the architectural value, so a
@@ -362,22 +377,13 @@ module sxrv_sequencer #(
   );
 
   // ---------------------------------------------------------------------------
-  // Rename: four read ports (vs1, vs2, vd, and v0 for a masked operation) and one allocate port.
+  // Rename: three architectural group bases (vs1, vs2, old vd) plus the single mask v0.
+  // Each group base expands to up to eight physical lookups inside sxrv_rat; the group
+  // sizes from sxrv_instr_groups bound how many entries the entry and VIQ use.
   // ---------------------------------------------------------------------------
-  assign lookup_arch[0] = dec.vs1;
-  assign lookup_arch[1] = dec.vs2;
-  assign lookup_arch[2] = dec.vd;
-  // v0, the mask. Architectural index zero is a constant, so this port costs one map read and
-  // no extra decode; it is looked up for every instruction and used only where uses_mask is set.
-  assign lookup_arch[3] = '0;
-  // The high half of an EMUL=2 source group (narrowing, or a widening .wv/.wx vs2);
-  // every other operation maps this port to vs2 itself.
-  assign lookup_arch[4] = src2_pair_now
-                          ? sxrv_pkg::AR_BITS'(dec.vs2 + 5'd1) : dec.vs2;
-  // The high half of an EMUL=2 destination group (widening): the old mapping of vd+1 is
-  // needed for tail/mask merge and for a widening multiply-add accumulator.
-  assign lookup_arch[5] = dst_pair_now
-                          ? sxrv_pkg::AR_BITS'(dec.vd + 5'd1) : dec.vd;
+  assign lookup_base[0] = dec.vs1;
+  assign lookup_base[1] = dec.vs2;
+  assign lookup_base[2] = dec.vd;
   // A physical register is consumed only when the instruction is *enqueued*. Gating this
   // with issue_valid alone leaks one register per cycle whenever the VIQ is full and the
   // upstream keeps issue_valid high - the leak is invisible until the free list empties and
@@ -415,9 +421,9 @@ module sxrv_sequencer #(
     if (dec.writes_vreg && sxrv_pkg::sxrv_vl0_is_noop(dec.op) &&
         ((vl_src == 64'd0) || (vstart_src >= vl_src)))
       eff_writes_vreg = 1'b0;
-    // A reserved widening register-group encoding faults precisely before renaming gets a
-    // chance to touch an out-of-range or misaligned destination group.
-    if (widen_illegal) eff_writes_vreg = 1'b0;
+    // A reserved register-group encoding (alignment, range or overlap) faults precisely
+    // before renaming gets a chance to touch an out-of-range or misaligned group.
+    if (group_illegal) eff_writes_vreg = 1'b0;
   end
 
   // The allocation request is the accept, not a superset of it. `issue_valid && push_ready` was
@@ -438,9 +444,9 @@ module sxrv_sequencer #(
   // aligned even, so v0 is always the low slot); the high slot is reported only through the
   // RAT free bitmap and the group-aware entry bookkeeping.
   assign pr_free_valid_o  = retire_fire && retire_entry.writes_vreg;
-  assign pr_free_id_o     = retire_fault ? retire_entry.pr_dst_g.lo : retire_entry.pr_old_g.lo;
+  assign pr_free_id_o     = retire_fault ? retire_entry.pr_dst_g.r[0] : retire_entry.pr_old_g.r[0];
   assign pr_alloc_valid_o = accept_fire && eff_writes_vreg;
-  assign pr_alloc_id_o    = alloc_g.lo;
+  assign pr_alloc_id_o    = alloc_g.r[0];
 
   sxrv_rat #(
       .ARCH (sxrv_pkg::ARCH_VREGS),
@@ -450,11 +456,11 @@ module sxrv_sequencer #(
       .rst_ni        (rst_ni),
       .flush_i       (flush_all),
       .alloc_valid_i (alloc_req),
-      .alloc_nregs_i (dst_pair_now ? 2'd2 : 2'd1),
+      .alloc_nregs_i (dst_n_now),
       .alloc_g_o     (alloc_g),
       .alloc_ok_o    (alloc_ok),
       .remap_valid_i (accept_fire && eff_writes_vreg),
-      .remap_nregs_i (dst_pair_now ? 2'd2 : 2'd1),
+      .remap_nregs_i (dst_n_now),
       .remap_arch_i  (dec.vd),
       .remap_g_i     (alloc_g),
       // A faulted instruction retires without committing anything: its mapping never
@@ -463,18 +469,19 @@ module sxrv_sequencer #(
       // the architectural name point at a register no unit will ever write - every later
       // read of that name then returns whatever the register happened to contain.
       .commit_valid_i(retire_fire && retire_entry.writes_vreg && !retire_fault),
-      .commit_nregs_i(retire_entry.dst_pair ? 2'd2 : 2'd1),
+      .commit_nregs_i(retire_entry.pr_dst_g.n),
       .commit_arch_i (retire_entry.vd_arch),
       .commit_g_i    (retire_entry.pr_dst_g),
       .free_valid_i  (retire_fire && retire_entry.writes_vreg),
-      .free_nregs_i  (retire_entry.dst_pair ? 2'd2 : 2'd1),
+      .free_nregs_i  (retire_fault ? retire_entry.pr_dst_g.n : retire_entry.pr_old_g.n),
       .free_g_i      (retire_fault ? retire_entry.pr_dst_g : retire_entry.pr_old_g),
       .rollback_valid_i(retire_fire && retire_entry.writes_vreg && retire_fault),
-      .rollback_nregs_i(retire_entry.dst_pair ? 2'd2 : 2'd1),
+      .rollback_nregs_i(retire_entry.pr_dst_g.n),
       .rollback_arch_i (retire_entry.vd_arch),
       .rollback_g_i    (retire_entry.pr_old_g),
-      .lookup_arch_i (lookup_arch),
-      .lookup_pr_o   (lookup_pr),
+      .lookup_base_i (lookup_base),
+      .lookup_g_o    (lookup_g),
+      .lookup_mask_pr_o(lookup_mask_pr),
       .arch_bm_o     (arch_bm_o),
       .free_count_o  (free_pr_o)
   );
@@ -506,18 +513,19 @@ module sxrv_sequencer #(
     entry_in.vd_arch      = dec.vd;
     entry_in.vs1_arch     = dec.vs1;
     entry_in.vs2_arch     = dec.vs2;
-    entry_in.pr_dst_g.lo  = alloc_g.lo;
-    entry_in.pr_dst_g.hi  = alloc_g.hi;
-    entry_in.pr_old_g.lo  = lookup_pr[2];
-    entry_in.pr_old_g.hi  = lookup_pr[5];
-    entry_in.pr_src1      = lookup_pr[0];
-    entry_in.pr_src2_g.lo = lookup_pr[1];
-    entry_in.pr_src2_g.hi = lookup_pr[4];
+    entry_in.pr_dst_g     = alloc_g;
+    entry_in.pr_dst_g.n   = dst_n_now;
+    entry_in.pr_old_g     = lookup_g[2];
+    entry_in.pr_old_g.n   = dst_n_now;
+    entry_in.pr_src1_g    = lookup_g[0];
+    entry_in.pr_src1_g.n  = src1_n_now;
+    entry_in.pr_src1      = lookup_g[0].r[0];
+    entry_in.pr_src2_g    = lookup_g[1];
+    entry_in.pr_src2_g.n  = src2_n_now;
     entry_in.dst_pair     = dst_pair_now;
     entry_in.src2_pair    = src2_pair_now;
-    // The mask is always v0, so its architectural index is a constant and only the physical
-    // mapping has to be looked up.
-    entry_in.pr_mask      = lookup_pr[3];
+    // The mask is always architectural v0, mapped by the RAT at index zero.
+    entry_in.pr_mask      = lookup_mask_pr;
     entry_in.uses_mask    = dec.uses_mask;
     entry_in.has_pr_dst   = eff_writes_vreg;
     entry_in.wb           = dec.wb;
@@ -553,9 +561,10 @@ module sxrv_sequencer #(
     // reads the *same* vtype the instruction was issued with, which is the one in the entry.
     // vsetvl needs its own exemption now that it is no longer a fence: a vsetvli issued under a
     // vill configuration is the instruction that clears it, not one that faults.
-    entry_in.fault_imm    = widen_illegal ||
+    entry_in.fault_imm    = group_illegal ||
                             (sxrv_pkg::sxrv_vtype_vill(vtype_src) && dec.valid &&
                              !entry_in.is_fence && !entry_in.is_vsetvl &&
+                             (dec.op != sxrv_pkg::OP_VCSR) &&
                              !entry_in.is_dmawait && !entry_in.is_mxwait);
     entry_in.dma_tag      = entry_in.is_mxwait ? issue_instr_i[30:28] : dec.dma_tag;
     entry_in.rs1          = issue_rs1_i;
@@ -739,7 +748,7 @@ module sxrv_sequencer #(
     if (retire_fire)
       $display("TRACE %0t seq retire op=%0d flags=%b acc=%b fault=%0b wr=%0b dst=%0d old=%0d free=%0d",
                $time, retire_entry.op, retire_flags, fflags_q, retire_fault,
-               retire_entry.writes_vreg, retire_entry.pr_dst_g.lo, retire_entry.pr_old_g.lo, free_pr_o);
+               retire_entry.writes_vreg, retire_entry.pr_dst_g.r[0], retire_entry.pr_old_g.r[0], free_pr_o);
 `endif
   assign empty_o        = viq_empty;
   assign full_o         = viq_full;
