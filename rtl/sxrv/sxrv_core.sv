@@ -56,6 +56,10 @@ module sxrv_core #(
     // because a vsetvli updates the CSR and nothing else, and it becomes the default as soon as
     // the overlay reads vl back from the sequencer rather than keeping its own copy.
     parameter bit          VL_FROM_PORT = 1'b1,
+    // When set, the sequencer owns the vector CSRs and executes the SYSTEM CSR
+    // instructions itself (the CVA6 overlay selects this).  The standalone core keeps
+    // the external scalar-CSR sideband by default.
+    parameter bit          CSR_INTERNAL = 1'b0,
     // SFU implementation option: PWL (path B) or MICRO (path A), default from
     // the generated design point (`SFU_MODE` generator option).
     parameter sxrv_sfu_pkg::sfu_impl_e SFU_MODE = sxrv_sfu_pkg::sfu_impl_e'(`SXRV_CFG_SFU_MODE)
@@ -253,7 +257,7 @@ module sxrv_core #(
   // keeps the sequencer wiring readable.
   // ---------------------------------------------------------------------------
   /* verilator lint_off UNUSEDSIGNAL */
-  logic [1:0] seq_vxrm_unused;
+  logic [1:0] seq_vxrm_csr;
   /* verilator lint_on UNUSEDSIGNAL */
   sxrv_sequencer #(
       .DISP_PORTS (DISP_PORTS),
@@ -261,7 +265,8 @@ module sxrv_core #(
       // The architectural vector length of this instance, not of the die: VLMAX has to be what
       // the lanes can hold, or `vsetvl` returns an element count the tail of which no lane
       // addresses and the operation silently truncates.
-      .VL_ELEMS   (N_LANES * ELEMS)
+      .VL_ELEMS   (N_LANES * ELEMS),
+      .CSR_INTERNAL(CSR_INTERNAL)
   ) i_seq (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),
@@ -320,7 +325,7 @@ module sxrv_core #(
       .fflags_clear_i (fflags_clear_i),
       .vxsat_o        (vxsat_o),
       .vxsat_clear_i  (vxsat_clear_i),
-      .vxrm_o         (seq_vxrm_unused),
+      .vxrm_o         (seq_vxrm_csr),
       .empty_o        (empty_o),
       .full_o         (viq_full),
       .count_o        (viq_count_o),
@@ -439,7 +444,7 @@ module sxrv_core #(
       .dma_kind_o        (dma_kind),
       .dma_ack_i         (dma_ack),
       .frm_i             (frm_i),
-      .vxrm_i            (vxrm_i),
+      .vxrm_i            (CSR_INTERNAL ? seq_vxrm_csr : vxrm_i),
       .pr_free_valid_i   (seq_pr_free_valid),
       .pr_free_id_i      (seq_pr_free_id),
       .pr_alloc_valid_i  (seq_pr_alloc_valid),

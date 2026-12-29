@@ -39,7 +39,7 @@ SFU  := rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_coeff.sv \
         rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv \
         rtl/sxrv/sxrv_sfu_lane.sv rtl/sxrv/sxrv_sfu.sv rtl/sxrv/sxrv_sfu_reduce.sv
 EXEC := $(PKG) $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_adder.sv \
-        rtl/sxrv/sxrv_int_alu.sv rtl/sxrv/sxrv_int_shift.sv rtl/sxrv/sxrv_int_mul.sv rtl/sxrv/sxrv_int_fixed.sv \
+        rtl/sxrv/sxrv_int_alu.sv rtl/sxrv/sxrv_int_pipe.sv rtl/sxrv/sxrv_int_shift.sv rtl/sxrv/sxrv_int_mul.sv rtl/sxrv/sxrv_int_fixed.sv \
         rtl/sxrv/sxrv_elem_policy.sv \
         rtl/sxrv/sxrv_groupscore.sv rtl/sxrv/sxrv_lane.sv
 # The mask register's layout, shared by every consumer of a predicate.
@@ -49,7 +49,7 @@ MSK  := $(PKG) rtl/sxrv/sxrv_mask_unit.sv
 # own formal targets, and the lane still uses the width-generic ALU.
 INTD := rtl/sxrv/sxrv_int_alu.sv rtl/sxrv/sxrv_int_adder.sv rtl/sxrv/sxrv_int_shift.sv \
         rtl/sxrv/sxrv_int_mul.sv rtl/sxrv/sxrv_int_fixed.sv rtl/sxrv/sxrv_int_narrow.sv \
-        rtl/sxrv/sxrv_int_widen.sv rtl/sxrv/sxrv_elem_policy.sv
+        rtl/sxrv/sxrv_int_widen.sv rtl/sxrv/sxrv_int_pipe.sv rtl/sxrv/sxrv_elem_policy.sv
 # The matrix unit: formats and alignment, the fused dot product, the accumulator tile and the
 # block that sequences them, and the FU adapter that decodes `vmmacc.k32` onto the block.
 # `sxrv_mxu` is in `$(CORE)` because `sxrv_backend` instantiates it on the FU_MXU port, so every
@@ -77,7 +77,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
         $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_groupscore.sv \
         rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_adder.sv rtl/sxrv/sxrv_int_alu.sv \
-        rtl/sxrv/sxrv_int_shift.sv rtl/sxrv/sxrv_int_mul.sv rtl/sxrv/sxrv_int_fixed.sv rtl/sxrv/sxrv_int_narrow.sv \
+        rtl/sxrv/sxrv_int_pipe.sv rtl/sxrv/sxrv_int_shift.sv rtl/sxrv/sxrv_int_mul.sv rtl/sxrv/sxrv_int_fixed.sv rtl/sxrv/sxrv_int_narrow.sv \
         rtl/sxrv/sxrv_int_widen.sv rtl/sxrv/sxrv_elem_policy.sv \
         rtl/sxrv/sxrv_lane.sv \
         rtl/sxrv/sxrv_mask_cache.sv \
@@ -119,7 +119,7 @@ SOC_DEFS   ?=
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
-        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
+        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -180,7 +180,7 @@ lint:
 	@echo "lint sxrv_dma"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma $(DMA) || exit 1
 	@echo "lint sxrv_dma_axi"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_axi $(DMAX) || exit 1
 	@echo "lint sxrv_dma_pack"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_dma_pack $(PACK) || exit 1
-	@for top in sxrv_int_alu sxrv_int_adder sxrv_int_shift sxrv_int_mul sxrv_int_fixed sxrv_int_narrow sxrv_int_widen sxrv_elem_policy; do \
+	@for top in sxrv_int_alu sxrv_int_adder sxrv_int_shift sxrv_int_mul sxrv_int_fixed sxrv_int_narrow sxrv_int_widen sxrv_int_pipe sxrv_elem_policy; do \
 	  echo "lint $$top"; $(VERILATOR) $(LINT_FLAGS) --top-module $$top $(PKG) $(INTD) || exit 1; \
 	done
 
@@ -266,6 +266,14 @@ sim-int-widen:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_int_widen --Mdir $(BUILD)/obj_int_widen \
 	  -o sim_int_widen rtl/sxrv/sxrv_int_widen.sv verif/tb_sxrv_int_widen.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_int_widen/sim_int_widen
+
+sim-int-pipe:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_int_pipe --Mdir $(BUILD)/obj_int_pipe \
+	  -o sim_int_pipe $(PKG) rtl/sxrv/sxrv_int_adder.sv rtl/sxrv/sxrv_int_alu.sv \
+	  rtl/sxrv/sxrv_int_shift.sv rtl/sxrv/sxrv_int_mul.sv rtl/sxrv/sxrv_int_fixed.sv \
+	  rtl/sxrv/sxrv_int_pipe.sv verif/tb_sxrv_int_pipe.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_int_pipe/sim_int_pipe
 
 sim-mask-cache:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -679,7 +687,7 @@ regress-cva6-prepare:
 # only checks that look at the adder's three structures or at the ALU per width. The
 # end-to-end integer run (sim-int-core) is not, because `sim` and `sim-diff` already cover it.
 check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sim-fp8cvt sfu-gen-check area anchors overlay gen-check tc-encodings \
-      sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-mask-cache formal-int-adder formal-int-alu
+      sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-mask-cache formal-int-adder formal-int-alu
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

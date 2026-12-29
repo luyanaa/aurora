@@ -185,11 +185,17 @@ against the vector queue, overlay patch 0006). §21.18 lands the widening intege
 (`vwaddu/vwadd/vwsubu/vwsub`, `vwmulu/vwmulsu/vwmul`, `vwmaccu/vwmacc/vwmaccsu/vwmaccus`)
 with an EMUL=2 destination group, atomic two-register rename/commit/rollback, and SEW64
 still refused as an ELEN violation; it also adds the integer-datapath split measurements
-(ALU outside MUL, MUL, fixed, narrow, widen and MUL+MAC) to the PPA flow. Widen multiply/divide beyond this group and LMUL>1
-remain I5. Only LMUL=1 is implemented. Final counts after §21.16: lane 166 / core 786 / differential 17;
-`sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0;
-sequencer 309/0; `tc-encodings` 78/78; `drivers` 58 modules; `sim-fp8cvt` 103/0;
-`sim-core32` 152/0; `sim-shim` 64/0; formal ALU 41/41; `soc-elab` clean.
+(ALU outside MUL, MUL, fixed, narrow, widen and MUL+MAC) to the PPA flow. §21.19 moves the
+lane integer datapath to the two-stage `sxrv_int_pipe.sv` with an 8-entry fall-through
+result FIFO (latency 2, II=1, 4 002-check pipe bench), adds 19 targeted differential
+checks (group overlap, vstart, RAW/WAW and CSR ordering; differential now 36), and
+records the sky130 split mappings (ALU excluding MUL ~11 kGE, MUL 61.8 kGE, fixed 4.6,
+narrow 9.0, widen 24.6, MUL+MAC 27.2, pipelined pipe 79.0 kGE with 517 FF). Widen
+multiply/divide beyond this group and LMUL>1 remain I5. Only LMUL=1 is implemented.
+Current counts: lane 166 / core 914 / differential 36; `sim-int-narrow` 7 936/0;
+`sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0; `sim-int-pipe` 4 002/0;
+sequencer 313/0; `tc-encodings` 79/79; `drivers` 60 modules; `sim-fp8cvt` 103/0;
+`sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41; `soc-elab` clean.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

@@ -1150,38 +1150,42 @@ module sxrv_lane #(
                     (!sxrv_pkg::FP_MACRO_ROUNDING && (frm_i != sxrv_pkg::FRM_RNE)));
 
   // -----------------------------------------------------------------------------
-  // Element ALU (integer)
+  // Pipelined integer datapath
   // -----------------------------------------------------------------------------
-  // The integer ALU is a module of its own rather than a function in the lane, because it is
-  // the part of the datapath that will grow: a partitioned adder, a shifter and a comparator
-  // are three different structures, and a function would hide them inside one expression.
-  // It takes the *effective* second source, so the .vx and .vi formats are a mux in front of
-  // the ALU rather than three copies of it.
-  logic [EBITS-1:0] alu_result;
-  // The compare group's result: one bit per element slot of this granule. It is the
-  // predicate of each element, and it is the material the mask destination is written
-  // from. Nothing writes it yet: the destination is a cross-lane question (the mask
-  // layout puts every mask bit in one lane's slice, while the elements are spread over
-  // all of them), and until that is answered the bits have no home.
-  logic [sxrv_pkg::MAX_EPG-1:0] alu_mask;
-  logic [sxrv_pkg::MAX_EPG-1:0] alu_sat;
-  // The compare result gated by the element policy: a masked-off element's mask bit is zero,
-  // and an unmasked comparison computes every slot.  The policy is declared below; this signal
-  // is assigned after it.
+  // The combinational ALU leaf remains the reference block; the lane instantiates the
+  // two-stage integer pipe instead.  Stage 1 registers the adder/shifter/multiplier
+  // results, stage 2 selects the fixed-point/MAC/result path, and the output is consumed
+  // by a small fall-through result FIFO so the collector can launch one element per
+  // cycle while a blocked write queues behind it.
+  logic                         int_in_valid, int_in_ready, int_in_fire;
+  logic                         int_out_valid, int_out_accept, int_out_fire;
+  logic [EBITS-1:0]             int_result;
+  logic [sxrv_pkg::MAX_EPG-1:0] int_mask, int_sat;
   logic [sxrv_pkg::MAX_EPG-1:0] cmp_mask;
 
-  sxrv_int_alu u_int_alu (
-      .a_i       (op_vs2),
-      .b_i       (vs1_eff),
-      .elem_bits_i(elem_vsew_q),
-      .func_i    (ctrl_q.func),
-      .signed_i  (ctrl_q.signed_op),
-      .acc_i     (op_acc),
-      .vxrm_i    (vxrm_i),
-      .result_o  (alu_result),
-      .sat_o     (alu_sat),
-      .mask_o    (alu_mask)
-  );
+  // Metadata carried alongside the pipeline register for the element now leaving it.
+  // The arithmetic result is combined with the element's policy maps only at the output
+  // stage, so the lane's collector is free to accept the next element on the same edge.
+  logic [63:0]                  m1_comp_bits_q, m1_ones_bits_q, m1_acc_q;
+  logic [EW-1:0]                m1_elem_q;
+  logic [BE_W-1:0]              m1_be_q;
+  logic [3:0]                   m1_comp_cnt_q;
+
+  // Result FIFO for pipelined integer writes.  It absorbs write-port denials (a loader
+  // fill or an FP result has priority) without stalling the pipeline, and bypasses to
+  // wr0 when empty and ready so the common path is one register + the output mux.
+  localparam int unsigned IQ = 8;
+  localparam int unsigned IQ_W = $clog2(IQ);
+  localparam logic [IQ_W:0] IQ_FULL = (IQ_W + 1)'(IQ);
+  logic [IQ-1:0][EBITS-1:0] iq_data;
+  logic [IQ-1:0][EW-1:0]    iq_elem;
+  logic [IQ-1:0][BE_W-1:0]  iq_be;
+  logic [IQ-1:0][3:0]       iq_comp;
+  logic [IQ_W-1:0]          iq_wr, iq_rd;
+  logic [IQ_W:0]            iq_cnt, iq_cnt_d;
+  logic                     iq_nonempty, iq_full, iq_push, iq_pop;
+  logic                     int_direct_write;
+  logic                     wr_src_hold, wr_src_fp, wr_src_iq, wr_src_direct;
 
   // -----------------------------------------------------------------------------
   // The mask's bytes
@@ -1230,7 +1234,7 @@ module sxrv_lane #(
   logic mask_byte_full;
   assign mask_byte_full = mk_bit_sum >= 5'd8;
 
-  assign mask_blk_valid_o = mask_op && element_done && mask_byte_full;
+  assign mask_blk_valid_o = mask_op && int_out_fire && mask_byte_full;
   assign mask_blk_o       = mk_byte_app;
   assign mask_blk_idx_o   = mk_idx_q;
 
@@ -1318,7 +1322,6 @@ module sxrv_lane #(
   );
 
   assign slot_done = pol_computed;
-  assign cmp_mask  = alu_mask & pol_computed;
 
   // How many elements the queued FP granule completed. It is the population count of the
   // slots the cell computed: the element width does not matter for the count, only the
@@ -1354,6 +1357,40 @@ module sxrv_lane #(
     end
   end
 
+  // The two-stage integer pipeline.  Stage 1 receives the collected operands while the
+  // collector is free to start the next granule; stage 2's output is the arithmetic result
+  // for the element launched one cycle earlier.  The metadata stage captured below carries
+  // that element's policy maps and old destination, so the result merge happens at output
+  // time without holding the collector.
+  assign int_in_valid = all_here && !is_fp_op;
+  assign int_in_fire  = int_in_valid && int_in_ready;
+  assign int_out_fire = int_out_valid && int_out_accept;
+
+  sxrv_int_pipe #(
+      .MAX_EPG (sxrv_pkg::MAX_EPG)
+  ) u_int_pipe (
+      .clk_i      (clk_i),
+      .rst_ni     (rst_ni),
+      .flush_i    (flush_i),
+      .valid_i    (int_in_valid),
+      .a_i        (op_vs2),
+      .b_i        (vs1_eff),
+      .acc_i      (op_acc),
+      .elem_bits_i(elem_vsew_q),
+      .func_i     (ctrl_q.func),
+      .signed_i   (ctrl_q.signed_op),
+      .vxrm_i     (vxrm_i),
+      .slot_en_i  (pol_computed),
+      .ready_o    (int_in_ready),
+      .valid_o    (int_out_valid),
+      .accept_i   (int_out_accept),
+      .result_o   (int_result),
+      .sat_o      (int_sat),
+      .mask_o     (int_mask)
+  );
+
+  assign cmp_mask = int_mask;
+
   // An element below vl is computed; an element at or past vl keeps the accumulator, which is the
   // tail merge. A lane with no computed elements is therefore a pure copy.
   //
@@ -1364,24 +1401,32 @@ module sxrv_lane #(
   // a value into a byte that belongs to nobody, and the byte is part of a *renamed* register,
   // so what is there is whatever the register's previous owner left behind.
   always_comb begin
-    // Computed bytes come from the ALU, masked-off agnostic bytes are all ones, and preserved
-    // bytes (tail undisturbed or mask undisturbed) come from the old destination.
-    el_val = (alu_result & comp_bits) | ones_bits |
-             (op_acc & ~(comp_bits | ones_bits));
-    el_be  = pol_byte_en;
+    // Computed bytes come from the pipelined result, masked-off agnostic bytes are all ones,
+    // and preserved bytes (tail undisturbed or mask undisturbed) come from the old destination.
+    el_val = (int_result & m1_comp_bits_q) | m1_ones_bits_q |
+             (m1_acc_q & ~(m1_comp_bits_q | m1_ones_bits_q));
+    el_be  = m1_be_q;
   end
 
   always_comb begin
-    wr_req  = 1'b1;
-    wr0_elem= elem_q;
-    wr0_data= el_val;
-    wr0_be  = el_be;
+    wr_req       = 1'b0;
+    wr0_elem     = '0;
+    wr0_data     = '0;
+    wr0_be       = '0;
+    wr_src_hold  = 1'b0;
+    wr_src_fp    = 1'b0;
+    wr_src_iq    = 1'b0;
+    wr_src_direct= 1'b0;
     if (hold_valid_q) begin
-      wr0_elem = hold_elem_q;
-      wr0_data = hold_data_q;
-      wr0_be   = hold_be_q;
+      wr_req      = 1'b1;
+      wr_src_hold = 1'b1;
+      wr0_elem    = hold_elem_q;
+      wr0_data    = hold_data_q;
+      wr0_be      = hold_be_q;
     end else if (fp_head_ready) begin
-      wr0_elem = fp_q_elem[fp_q_rd];
+      wr_req    = 1'b1;
+      wr_src_fp = 1'b1;
+      wr0_elem  = fp_q_elem[fp_q_rd];
       if (!fp_q_en[fp_q_rd]) begin
         // Nothing in this granule was computed: it is a copy of the old destination.
         wr0_data = fp_q_c[fp_q_rd];
@@ -1404,15 +1449,18 @@ module sxrv_lane #(
         wr0_data = fp_q_data[fp_q_rd];
       end
       wr0_be   = fp_q_be[fp_q_rd];
-    end else if (all_here && !is_fp_op) begin
-      wr0_elem = elem_q;
-      wr0_data = el_val;
-      wr0_be   = el_be;
-    end else begin
-      wr_req  = 1'b0;
-      wr0_elem= '0;
-      wr0_data= '0;
-      wr0_be  = '0;
+    end else if (iq_nonempty) begin
+      wr_req    = 1'b1;
+      wr_src_iq = 1'b1;
+      wr0_elem  = iq_elem[iq_rd];
+      wr0_data  = iq_data[iq_rd];
+      wr0_be    = iq_be[iq_rd];
+    end else if (int_out_valid && !mask_op && (el_be != '0)) begin
+      wr_req       = 1'b1;
+      wr_src_direct= 1'b1;
+      wr0_elem     = m1_elem_q;
+      wr0_data     = el_val;
+      wr0_be       = el_be;
     end
     // A mask destination writes no element: the result of a comparison is the mask, and the
     // mask is written by the unit that assembles it out of the lanes' predicates.
@@ -1430,6 +1478,29 @@ module sxrv_lane #(
       wr0_data = mask_wr_data_i;
       wr0_be   = {BE_W{1'b1}};
     end
+  end
+
+  assign iq_nonempty = (iq_cnt != '0);
+  assign iq_full     = (iq_cnt == IQ_FULL);
+  assign iq_pop      = wr_src_iq && wr_req && wr0_ready && !flush_i;
+  assign int_direct_write = wr_src_direct && wr_req && wr0_ready && !flush_i;
+  // The pipeline output is consumed when the downstream can take it: a fall-through direct
+  // write, a FIFO push (with room or freed by a same-cycle pop), a mask byte, or an
+  // element that has no bytes to write.
+  assign int_out_accept = mask_op ? 1'b1 :
+                          (el_be == '0) ? 1'b1 :
+                          !iq_nonempty ? 1'b1 :
+                          (!iq_full || iq_pop);
+  assign iq_push = int_out_valid && int_out_accept && !mask_op &&
+                   (el_be != '0) && !int_direct_write;
+
+  always_comb begin
+    iq_cnt_d = iq_cnt;
+    unique case ({iq_push, iq_pop})
+      2'b10:   iq_cnt_d = iq_cnt + 1'b1;
+      2'b01:   iq_cnt_d = iq_cnt - 1'b1;
+      default: iq_cnt_d = iq_cnt;
+    endcase
   end
 
   // The mask's write and the element's write share the lane's one write port, and the port's
@@ -1466,7 +1537,7 @@ module sxrv_lane #(
   // A mask destination writes no element - its result is the mask, and the mask is written
   // by the unit that assembles it - so its element is consumed as soon as its operands are
   // here.
-  assign element_done = all_here && ((!is_fp_op && (mask_op ? 1'b1 : wr0_en)) ||
+  assign element_done = all_here && ((!is_fp_op && int_in_ready) ||
                                      (is_fp_op && fp_valid));
 
 `ifndef SXRV_SYNTH
@@ -1658,7 +1729,7 @@ module sxrv_lane #(
     // The queue count follows the push/pop pair, not two independent assignments: a cycle that
     // launches one element and writes another would otherwise add one and subtract nothing.
     // (Same shape as the VIQ occupancy bug in report 15 section 3.1, and the same fix.)
-    fp_head_write = fp_head_ready && wr0_ready && !hold_valid_q;
+    fp_head_write = wr_src_fp && wr_req && wr0_ready && !flush_i;
     fp_q_push     = fp_valid;
     fp_q_pop      = fp_head_write;
     unique case ({fp_q_push, fp_q_pop})
@@ -1676,7 +1747,7 @@ module sxrv_lane #(
     // A mask destination writes no element: the elements it produces are the mask's bits,
     // and they are counted when they are compared rather than when they are written.
     if (mask_op) begin
-      if (element_done) begin
+      if (int_out_fire) begin
         perf_d = perf_q + {28'd0, epg_q};
         comp_d = comp_q + {28'd0, epg_q};
       end
@@ -1687,15 +1758,16 @@ module sxrv_lane #(
         if (hold_en_q) comp_d = comp_q + {28'd0, hold_cnt_q};
       end else if (fp_head_write) begin
         if (fp_q_en[fp_q_rd]) comp_d = comp_q + {28'd0, fp_q_ndone};
-      end else if (all_here && !is_fp_op) begin
-        // As many elements retired as the granule carried computed ones.
-        comp_d = comp_q + {28'd0, n_slot_done};
+      end else if (wr_src_iq) begin
+        comp_d = comp_q + {28'd0, iq_comp[iq_rd]};
+      end else if (wr_src_direct) begin
+        comp_d = comp_q + {28'd0, m1_comp_cnt_q};
       end
     end
 
     // The mask's byte: the predicates of this granule are appended to the byte under
     // construction, and the byte is handed over when it is full.
-    if (mask_op && element_done) begin
+    if (mask_op && int_out_fire) begin
       mk_byte_d = mk_byte_app;
       mk_bit_d  = mk_bit_sum[3:0];
       if (mask_byte_full) begin
@@ -1706,7 +1778,7 @@ module sxrv_lane #(
 
     // Capture whatever arrived, unless the element completes this cycle (then the data is
     // used where it stands and the registers are not needed).
-    if (!all_here) begin
+    if (!element_done) begin
       for (int unsigned p = 0; p < OP_PORTS; p++)
         if (rd_valid_vfu[p] && req_q[p]) begin
           opv_d[p] = 1'b1;
@@ -1727,25 +1799,14 @@ module sxrv_lane #(
       end
     end
 
-    // An integer element that completed but could not write takes the hold register. A mask
-    // destination writes no element, so it never parks one: its element is consumed by the
-    // comparison itself.
-    if (all_here && !is_fp_op && !mask_op && !wr0_en && !wr0_ready && !hold_valid_q) begin
-      hold_valid_d = 1'b1;
-      hold_en_d    = dat_en;
-      hold_cnt_d   = n_slot_done;
-      hold_data_d  = el_val;
-      hold_be_d    = el_be;
-      hold_elem_d  = elem_q;
-    end
-
     // Completion: nothing collecting, no result in flight, nothing parked.
     //
     // The lane that holds the mask waits for the mask to land: the operation is not
     // complete until its destination holds the result, and the destination of a mask
     // destination *is* the mask. The other lanes' slices are past the end of the mask, so
     // they have nothing to wait for and finish with their walk.
-    if (!start_i && !collect_d && (fp_q_cnt_d == '0) && !hold_valid_d)
+    if (!start_i && !collect_d && (fp_q_cnt_d == '0) && (iq_cnt_d == '0) &&
+        !int_out_valid && !hold_valid_d)
       done_d = busy_o && (!mask_op || !mask_target_i || mask_landed_d);
     if (done_d) busy_d = 1'b0;
   end
@@ -1877,8 +1938,8 @@ module sxrv_lane #(
         mask_landed_q<= mask_landed_d;
         fp_q_cnt     <= fp_q_cnt_d;
         if (fp_done) flags_q <= flags_q | fp_status;
-        if (element_done && !is_fp_op)
-          vxsat_q <= vxsat_q | (|(alu_sat & pol_computed));
+        if (int_out_fire)
+          vxsat_q <= vxsat_q | (|int_sat);
         // Queue write and read pointers move independently: both can happen in one cycle, and
         // the entry written this cycle is never the one read (the count says it is full first).
         if (fp_q_push) begin
@@ -1919,6 +1980,50 @@ module sxrv_lane #(
         stall_q      <= stall_d;
         busy_o       <= busy_d;
       end
+    end
+  end
+
+  // -----------------------------------------------------------------------------
+  // Integer pipeline metadata and result FIFO
+  // -----------------------------------------------------------------------------
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      m1_comp_bits_q <= '0;
+      m1_ones_bits_q <= '0;
+      m1_acc_q       <= '0;
+      m1_elem_q      <= '0;
+      m1_be_q        <= '0;
+      m1_comp_cnt_q  <= '0;
+      iq_wr          <= '0;
+      iq_rd          <= '0;
+      iq_cnt         <= '0;
+    end else if (flush_i) begin
+      iq_wr  <= '0;
+      iq_rd  <= '0;
+      iq_cnt <= '0;
+    end else if (start_i) begin
+      iq_wr  <= '0;
+      iq_rd  <= '0;
+      iq_cnt <= '0;
+    end else begin
+      if (int_in_fire) begin
+        m1_comp_bits_q <= comp_bits;
+        m1_ones_bits_q <= ones_bits;
+        m1_acc_q       <= op_acc;
+        m1_elem_q      <= elem_q;
+        m1_be_q        <= pol_byte_en;
+        m1_comp_cnt_q  <= n_slot_done;
+      end
+      if (iq_push) begin
+        iq_data[iq_wr] <= el_val;
+        iq_elem[iq_wr] <= m1_elem_q;
+        iq_be[iq_wr]   <= el_be;
+        iq_comp[iq_wr] <= m1_comp_cnt_q;
+        iq_wr          <= iq_wr + 1'b1;
+      end
+      if (iq_pop)
+        iq_rd <= iq_rd + 1'b1;
+      iq_cnt <= iq_cnt_d;
     end
   end
 

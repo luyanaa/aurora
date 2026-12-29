@@ -900,3 +900,111 @@ divide and LMUL>1/fractional LMUL groups (I5b/I5c), plus the pipelined multiplie
 datapath: the split numbers above price the combinational MUL+MAC path at 146 levels and
 motivate the lane result queue / staged CSA work, while the current lane remains
 op-serial and combinational for the next round.
+
+## 21.19 Pipelined integer lane, targeted ISA differentials and sky130 split mapping
+
+### 21.19.1 Two-stage integer pipe in the lane
+
+`rtl/sxrv/sxrv_int_pipe.sv` replaces the combinational `sxrv_int_alu` inside
+`sxrv_lane`.  It splits the 140-level generic combinational ALU into two registered
+stages without duplicating the arithmetic leaves:
+
+* **Stage 1** (from the collected operands to the `p1` register bank) computes the
+  multiplier product (`sxrv_int_mul`), the shifter result (`sxrv_int_shift`) and the
+  adder result/flags (`sxrv_int_adder`) for non-MAC operations, and registers the
+  operands, control, element width, vxrm, and policy slot mask with them.
+* **Stage 2** (from the `p1` registers to the output) computes `sxrv_int_fixed`, selects
+  min/max/logic/shift/mul/fixed results, forms compare masks and saturation flags, and
+  runs the multiply-add through the same adder instance.  The lane executes one
+  instruction at a time, so the single adder is time-shared: non-MAC operations use it
+  in stage 1, while MAC operations use it in stage 2 on the registered product and
+  accumulator (they do not need it in stage 1).  Fixed-point multiply (`vsmul`) uses the
+  stage-1 product and the stage-2 fixed leaf.
+
+The module is a one-entry pipeline register with ready/accept handshake (`valid_i`,
+`ready_o`, `valid_o`, `accept_i`); `tb_sxrv_int_pipe` measures latency 1 cycle after an
+accepted input with II=1.  In the lane, the two-stage pipe is followed by an 8-entry
+fall-through result FIFO (`iq_*`) that absorbs write-port denials without stalling the
+collector; the common case writes directly to `wr0`, so the collector still accepts one
+granule per cycle (L9 still reports 35 cycles for a 32-element vector add, zero stalls).
+Element metadata (`m1_*`: element index, byte enable, computed/agnostic byte masks, old
+destination, computed-slot count) travels beside the pipe register.  Mask destinations
+assemble their bytes from the stage-2 mask output, `vxsat` accumulates from stage-2
+masked saturation flags, and lane completion waits for both the pipe and the result FIFO
+to drain.
+
+Latency from operand collection to VRF write is two cycles (operand accept, stage-1
+register, write edge) and initiation interval is one granule per cycle for every integer
+group; the shared adder is still one leaf and the shifter/multiplier/fixed leaf instances
+are not duplicated.  `tb_sxrv_int_pipe.sv` checks the pipe against the combinational
+`sxrv_int_alu` across 500 operations × 8 elements (4 002 checks, random backpressure and
+all integer functions/widths/sign/vxrm), including the latency-1/II-1 check.
+
+### 21.19.2 Targeted ISA differentials (17 → 36 checks)
+
+`tb_sxrv_diff.sv` now instantiates the standalone core with `CSR_INTERNAL=1` (the new
+core parameter forwards the sequencer's `vxrm_o` and internal CSR state to the backend)
+and adds 19 targeted differential checks using independent reference functions and
+SV-computed expectations, on top of the 17 Spike-golden STREAM checks:
+
+* **vstart**: `csrw vstart,5` then a 64-element `vadd.vv` verifies prestart preservation,
+  body computation, and that the retiring vector operation clears the internal `vstart`;
+  `vstart=64 >= vl` verifies the no-op leaves the destination unchanged.
+* **RAW/WAW chains**: two loads, `vadd`, `vsub` writing `v4` again, `vadd` consuming `v4`
+  and a store are issued without draining between instructions and check the final
+  `((A+B)-A)+B = 2B` result (rename/VIQ dependency ordering).
+* **Register-group overlap**: `vnclip.wi v2,v2,1` low-half overlap legal and its result
+  matches the signed rounding/clipping reference; reserved high-half overlap
+  `vnclip.wi v3,v2,1` faults cause 2 with the instruction word in `tval`; widening
+  `vwadd.vv v4,v5,v3` (vs2 = vd+1) is legal and matches; reserved narrow low overlap
+  `vwadd.vv v4,v4,v3` faults; same-EEW `vwadd.wv v4,v4,v3` is legal and matches.
+* **CSR ordering**: saturating `vsaddu.vv` is queued before a `csrrs vxsat` read without
+  draining; the CSR read observes the saturation set by the retiring vector instruction
+  and the vector result is all ones.  `vxsat` clear/read, `vcsr` combined write/read, and
+  `vxrm=rdn` vs `vxrm=rnu` on `vssrl.vv` verify the software-programmable rounding mode
+  reaches the backend.
+
+The three new files extend the verification surface from arithmetic correctness to the
+register-group legality, restart and retirement-order interactions the review called
+out; `make sim-int-core` reports core 914/0, lane 166/0 and differential 36/0.
+
+### 21.19.3 Actual sky130 mapping of the split blocks
+
+Host yosys/slang mapped the split tops to the `sky130_fd_sc_hd` library at the flow's
+default 5 000 ps target (NAND2 = 3.7536 µm²; GE = cell area / NAND2 area).  Experiments
+used `asic_ppa.py --toolchain host --pdk sky130 --no-merge`; the new parameter-tagged
+experiment naming keeps candidate scripts and logs distinct so they can run side by
+side.  The completed split mappings are:
+
+| block / configuration | sky130 cells | FF | area (µm²) | GE | kGE |
+|---|---:|---:|---:|---:|---:|
+| ALU excluding MUL, `ADDER_MODE=0` | 14 278 | 0 | 41 738.8 | 11 120 | 11.1 |
+| ALU excluding MUL, `ADDER_MODE=1` | 14 282 | 0 | 41 001.8 | 10 923 | 10.9 |
+| ALU excluding MUL, `ADDER_MODE=2` | 14 296 | 0 | 41 662.5 | 11 099 | 11.1 |
+| fixed-point leaf | 5 476 | 0 | 17 184.0 | 4 578 | 4.6 |
+| multiplier leaf | 69 292 | 0 | 232 108.9 | 61 836 | 61.8 |
+| narrowing leaf | 12 016 | 0 | 33 813.7 | 9 008 | 9.0 |
+| widening leaf | 27 744 | 0 | 92 232.2 | 24 572 | 24.6 |
+| MUL + MAC path | 31 476 | 0 | 102 184.3 | 27 223 | 27.2 |
+| two-stage integer pipe (`sxrv_int_pipe`) | 89 436 | 517 | 296 459.3 | 78 980 | 79.0 |
+
+The host mapping also caught a latent RTL multi-driver that Verilator had accepted:
+`sxrv_int_shift.sv` assigned `sign_bits[gp]` inside every one of the six stage loops
+(genvar `gj`), so Yosys saw the same signal driven several times even though the
+expressions were identical.  The assignment is now guarded to `gj == 0`; the shift
+leaf's 258 checks and the 41/41 formal ALU proof still pass.  `asic_ppa.py` also tags
+experiment scripts and logs with the `--param` values so candidate mappings can run in
+parallel without overwriting each other.
+
+The split maps show why the multiplier remains the area focus: the multiplier leaf is
+61.8 kGE (and the high/low product leaf keeps both halves), while all other split leaves
+together are tens of kGE; the MAC-only path is 27.2 kGE because the high half is unused
+and folds away, leaving product-low plus the shared adder.  The ALU without MUL is about
+11 kGE across all three adder structures; A1 guard72 has the smallest mapped area in
+this run (10.9 kGE against 11.1 kGE for A0/A2), though all three are within 2 % at this
+130 nm target and the generic A0/A2 equivalence remains.  The pipelined ALU is 79.0 kGE
+with 517 flip-flops; its two register stages remove the 140-level generic critical path
+at the cost of registers and the result FIFO (the exact stage-1/stage-2 timing split is
+the next STA gate; the combinational ALU rows are retained as the baseline).  These are
+sky130 block-level mappings, not Aurora's target-node timing closure; the flow keeps
+both adder candidates open.

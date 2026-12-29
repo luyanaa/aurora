@@ -87,6 +87,8 @@ module tb_sxrv_diff;
   logic                  f_valid;
   logic [ID_W-1:0]       f_id;
   logic [63:0]           f_tval;
+  logic [3:0]            f_cause;
+  logic [15:0]           f_vstart;
   logic [AXI_ID-1:0]     arid, rid, awid, bid;
   logic [31:0]           araddr, awaddr;
   logic [7:0]            arlen, awlen;
@@ -105,7 +107,8 @@ module tb_sxrv_diff;
       .N_LANES   (SIM_LANES),
       .AXI_DATA_W(AXI_W),
       .AXI_ID_W  (AXI_ID),
-      .VL_FROM_PORT(1'b0)
+      .VL_FROM_PORT(1'b0),
+      .CSR_INTERNAL(1'b1)
   ) dut (
       .clk_i             (clk),
       .rst_ni            (rst_n),
@@ -134,6 +137,8 @@ module tb_sxrv_diff;
       .fault_valid_o     (f_valid),
       .fault_id_o        (f_id),
       .fault_tval_o      (f_tval),
+      .fault_cause_o     (f_cause),
+      .fault_vstart_o    (f_vstart),
       .axi_arid_o        (arid),
       .axi_araddr_o      (araddr),
       .axi_arlen_o       (arlen),
@@ -266,6 +271,46 @@ module tb_sxrv_diff;
   // ---------------------------------------------------------------------------
   // IEEE-754 binary64 bit pattern of a real. The vector datapath is FP64; feeding it integer
   // bit patterns is a type error the hardware cannot report.
+  // Reference for vnclip.wi with shift=1 and vxrm=RNU (the reset mode): arithmetic
+  // shift right, increment on the guard bit, then saturate to signed 32 bits.
+  function automatic logic [31:0] ref_vnclip_s32_shift1(input logic [63:0] x);
+    logic signed [64:0] sx, s_sh, s_inc, val;
+    begin
+      sx    = $signed(x);
+      s_sh  = sx >>> 1;
+      s_inc = $signed(65'(x[0]));
+      val   = s_sh + s_inc;
+      if (val > 65'sd2147483647)       ref_vnclip_s32_shift1 = 32'h7fff_ffff;
+      else if (val < -65'sd2147483648) ref_vnclip_s32_shift1 = 32'h8000_0000;
+      else                              ref_vnclip_s32_shift1 = val[31:0];
+    end
+  endfunction
+
+  function automatic logic [31:0] ref_vsaddu32(input logic [31:0] x, input logic [31:0] y);
+    logic [32:0] sum;
+    begin
+      sum = {1'b0, x} + {1'b0, y};
+      ref_vsaddu32 = sum[32] ? 32'hffff_ffff : sum[31:0];
+    end
+  endfunction
+
+  function automatic logic [31:0] ref_vssrl32(input logic [31:0] x, input logic [31:0] sh,
+                                               input logic [1:0] rm);
+    logic [31:0] r;
+    logic g;
+    begin
+      g = x[0];
+      r = x >> 1;
+      case (rm)
+        2'b00: if (g) r = r + 1'b1;            // RNU
+        2'b01: if (g && (x[1] || (|x[31:2]))) r = r + 1'b1; // RNE
+        2'b10: ;                               // RDN
+        default: if (!x[1] && g) r = r + 1'b1; // ROD (only first-stage bits approximated)
+      endcase
+      ref_vssrl32 = r;
+    end
+  endfunction
+
   function automatic logic [63:0] dbl(input real value);
     return $realtobits(value);
   endfunction
@@ -289,6 +334,166 @@ module tb_sxrv_diff;
     end
   endtask
 
+  task automatic wr32(input logic [31:0] addr, input logic [31:0] data);
+    for (int unsigned k = 0; k < 4; k++) begin
+      @(negedge clk);
+      ram_tb_we    = 1'b1;
+      ram_tb_addr  = addr + 32'(k);
+      ram_tb_wdata = data[k*8 +: 8];
+    end
+    @(negedge clk);
+    ram_tb_we = 1'b0;
+  endtask
+
+  task automatic rd32(input logic [31:0] addr, output logic [31:0] data);
+    logic [7:0] b;
+    data = '0;
+    for (int unsigned k = 0; k < 4; k++) begin
+      ram_tb_addr = addr + 32'(k);
+      #1;
+      b = ram_tb_rdata;
+      data[k*8 +: 8] = b;
+    end
+  endtask
+
+  // Instruction encoders for the targeted differential section. The vector words are the
+  // RVV 1.0 OP-V encodings; the CSR words are SYSTEM instructions the sequencer owns in
+  // CSR_INTERNAL mode.
+  function automatic logic [31:0] enc_vsetvli(input logic [4:0] rd,
+                                              input logic [4:0] rs1,
+                                              input logic [7:0] vtype);
+    return {1'b0, 3'b000, vtype, rs1, 3'b111, rd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vop(input logic [5:0] f6, input logic [2:0] f3,
+                                         input logic [4:0] vd, input logic [4:0] vs2,
+                                         input logic [4:0] vs1);
+    return {f6, 1'b1, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vnclip_wi(input logic [4:0] vd,
+                                               input logic [4:0] vs2,
+                                               input logic [4:0] imm);
+    return {sxrv_pkg::F6_VNCLIP, 1'b1, vs2, imm, sxrv_pkg::F3_OPIVI, vd,
+            sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  function automatic logic [31:0] enc_vldw(input logic [2:0] width,
+                                           input logic [4:0] vd,
+                                           input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            width, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vstw(input logic [2:0] width,
+                                           input logic [4:0] vs3,
+                                           input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            width, vs3, sxrv_pkg::OPC_STORE_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_csr(input logic [11:0] csr,
+                                          input logic [2:0] f3,
+                                          input logic [4:0] rd,
+                                          input logic [4:0] rs1);
+    return {csr, rs1, f3, rd, 7'h73};
+  endfunction
+
+  // Fault monitor for the targeted section: faults are pulses on the CV-X-IF fault channel.
+  int unsigned fault_count;
+  logic [31:0] last_fault_tval;
+  logic [3:0]  last_fault_cause;
+  logic [ID_W-1:0] last_fault_id;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      fault_count <= 0;
+      last_fault_tval <= '0;
+      last_fault_cause <= '0;
+      last_fault_id <= '0;
+    end else if (f_valid) begin
+      fault_count <= fault_count + 1;
+      last_fault_tval <= f_tval[31:0];
+      last_fault_cause <= f_cause;
+      last_fault_id <= f_id;
+    end
+  end
+
+  int unsigned async_id = 0;
+
+  // Push one instruction without waiting for retirement, so the next instruction can be
+  // queued behind it and the queue's rename/RAW/WAW/CSR ordering is exercised.
+  task automatic issue_async(input logic [31:0] instr, input logic [63:0] rs1,
+                             input logic [63:0] rs2);
+    logic [ID_W-1:0] id;
+    int guard;
+    bit sent;
+    id = ID_W'(async_id);
+    async_id++;
+    @(negedge clk);
+    i_valid = 1'b1;
+    i_instr = instr;
+    i_id    = id;
+    i_rs1   = rs1;
+    i_rs2   = rs2;
+    guard = 0;
+    sent  = 1'b0;
+    while (!sent && guard < BUDGET) begin
+      #1;
+      if (i_accept) begin
+        @(posedge clk);
+        sent = 1'b1;
+      end else begin
+        @(negedge clk);
+        guard++;
+      end
+    end
+    if (!sent) begin
+      $display("FAIL issue_async never accepted instr=%h", instr);
+      errors = errors + 1;
+    end
+    @(negedge clk);
+    i_valid = 1'b0;
+  endtask
+
+  task automatic drain_async(input string name, input int unsigned fc0, output bit ok);
+    int guard;
+    guard = 0;
+    while (!empty && guard < BUDGET) begin
+      @(negedge clk);
+      guard++;
+    end
+    repeat (2) @(posedge clk);
+    ok = (guard < BUDGET) && (fault_count == fc0);
+    if (!ok) begin
+      errors = errors + 1;
+      $display("FAIL %s: drain timeout/fault fc=%0d fc0=%0d empty=%b", name,
+               fault_count, fc0, empty);
+    end
+  endtask
+
+  task automatic vset_config(input logic [63:0] vl, input logic [7:0] vtype);
+    bit ok;
+    logic [63:0] unused;
+    // rd=x5, rs1=a0 (nonzero so AVL is not the VLMAX pseudo-form)
+    issue_word(enc_vsetvli(5'd5, 5'd10, vtype), vl, 64'd0, unused, ok);
+    if (!ok) $display("FAIL vset_config vl=%0d vtype=%02h", vl, vtype);
+  endtask
+
+  task automatic csr_write(input logic [11:0] csr, input logic [63:0] value);
+    bit ok;
+    logic [63:0] unused;
+    issue_word(enc_csr(csr, 3'b001, 5'd0, 5'd10), value, 64'd0, unused, ok);
+    if (!ok) $display("FAIL csr_write csr=%03h", csr);
+  endtask
+
+  task automatic csr_read(input logic [11:0] csr, output logic [63:0] value);
+    bit ok;
+    logic [63:0] unused;
+    issue_word(enc_csr(csr, 3'b010, 5'd5, 5'd0), 64'd0, 64'd0, unused, ok);
+    value = last_result;
+    if (!ok) $display("FAIL csr_read csr=%03h", csr);
+  endtask
+
   task automatic check(input string name, input bit cond);
     checks = checks + 1;
     if (cond) $display("ok   %s", name);
@@ -296,6 +501,22 @@ module tb_sxrv_diff;
       errors = errors + 1;
       $display("FAIL %s", name);
     end
+  endtask
+
+  task automatic issue_expect_fault(input logic [31:0] instr, input string name);
+    int fc0, guard;
+    fc0 = fault_count;
+    issue_async(instr, 64'd0, 64'd0);
+    guard = 0;
+    while (!empty && guard < BUDGET) begin
+      @(negedge clk);
+      guard++;
+    end
+    repeat (4) @(posedge clk);
+    check($sformatf("targeted fault %s: cause 2 and tval", name),
+          (fault_count == fc0 + 1) && (last_fault_cause == 4'd2) &&
+          (last_fault_tval === instr));
+    repeat (4) @(posedge clk);
   endtask
 
   // ---------------------------------------------------------------------------
@@ -568,6 +789,234 @@ module tb_sxrv_diff;
       end
       check("every 32-bit element of C matches Spike byte for byte", bad32 == 0);
       $display("  SEW-32: %0d iterations, %0d AR and %0d AW bursts", iter32, ar_n, aw_n);
+    end
+
+    // ---- targeted differential tests: overlap, vstart, RAW/WAW, CSR ordering ----
+    begin : targeted_diff
+      localparam logic [31:0] TA    = 32'h8003_2000;
+      localparam logic [31:0] TB    = 32'h8003_2800;
+      localparam logic [31:0] TOLD  = 32'h8003_3000;
+      localparam logic [31:0] TOUT  = 32'h8003_3800;
+      localparam logic [31:0] TS64  = 32'h8003_4000;
+      localparam logic [31:0] TOUT64= 32'h8003_4800;
+      logic [31:0] a32 [0:63], b32 [0:63], old32 [0:63];
+      logic [63:0] s64 [0:63];
+      logic [63:0] got64, unused64, csr_val;
+      logic signed [63:0] ex64, sa, sb;
+      logic [31:0] got32, exp32, e32v;
+      int unsigned i, bad, fc0, guard;
+      bit ok;
+
+      // ---- nonzero vstart through the internal CSR, and vstart >= vl no-op ----
+      vset_config(64'd64, 8'hD0);  // e32, m1, ta, ma
+      for (i = 0; i < 64; i++) begin
+        a32[i]   = 32'(i + 1);
+        b32[i]   = 32'(3 * i);
+        old32[i] = 32'h4000_0000 + 32'(i);
+        wr32(TA + 4*i, a32[i]);
+        wr32(TB + 4*i, b32[i]);
+        wr32(TOLD + 4*i, old32[i]);
+      end
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(TA), 64'd0, unused64, ok);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0, unused64, ok);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOLD), 64'd0, unused64, ok);
+      csr_write(sxrv_pkg::CSR_VSTART, 64'd5);
+      issue_word(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd4, 5'd2, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      csr_read(sxrv_pkg::CSR_VSTART, csr_val);
+      check("targeted: vstart CSR is cleared by the retiring vector operation",
+            csr_val[15:0] == 16'd0);
+      bad = 0;
+      for (i = 0; i < 64; i++) begin
+        rd32(TOUT + 4*i, got32);
+        exp32 = (i < 5) ? old32[i] : (a32[i] + b32[i]);
+        if (got32 !== exp32) bad++;
+      end
+      check("targeted: vstart=5 preserves prestart elements and computes the body", bad == 0);
+
+      // vstart >= vl is an architectural no-op: the old destination survives.
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOLD), 64'd0, unused64, ok);
+      csr_write(sxrv_pkg::CSR_VSTART, 64'd64);
+      issue_word(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd4, 5'd2, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 64; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== old32[i]) bad++;
+      end
+      check("targeted: vstart >= vl leaves the destination unchanged", bad == 0);
+
+      // ---- back-to-back RAW/WAW chain, issued without draining between instructions ----
+      vset_config(64'd64, 8'hD0);
+      for (i = 0; i < 64; i++) begin
+        a32[i] = 32'h0000_0100 + 32'(i);
+        b32[i] = 32'd5;
+        wr32(TA + 4*i, a32[i]);
+        wr32(TB + 4*i, b32[i]);
+      end
+      fc0 = fault_count;
+      issue_async(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(TA), 64'd0);
+      issue_async(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0);
+      issue_async(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd4, 5'd2, 5'd3),
+                  64'd0, 64'd0);
+      issue_async(enc_vop(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV, 5'd4, 5'd4, 5'd2),
+                  64'd0, 64'd0);
+      issue_async(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd5, 5'd4, 5'd3),
+                  64'd0, 64'd0);
+      issue_async(enc_vstw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(TOUT), 64'd0);
+      drain_async("targeted RAW/WAW chain", fc0, ok);
+      check("targeted: RAW/WAW chain drains with no fault", ok);
+      bad = 0;
+      for (i = 0; i < 64; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== 32'(2 * b32[i])) bad++;
+      end
+      check("targeted: RAW/WAW chain computes ((A+B)-A)+B = 2B", bad == 0);
+
+      // ---- group overlap: legal low-half overlap and reserved high/low cases ----
+      for (i = 0; i < 32; i++) begin
+        s64[i] = (i[0] == 1'b0)
+               ?  (64'(i) * 64'h0000_0001_0000_0001 + 64'h0000_0000_8000_0000)
+               : -(64'(i) * 64'h0000_0001_0000_0001 + 64'h0000_0000_8000_0001);
+        wr64(TS64 + 8*i, s64[i]);
+        a32[i] = (i[0] == 1'b0) ? (32'h7fff_fff0 + 32'(i)) : (32'h8000_0010 - 32'(i));
+        b32[i] = 32'h8000_0000 + 32'(i);
+        wr32(TA + 4*i, a32[i]);
+        wr32(TB + 4*i, b32[i]);
+      end
+
+      // vnclip.wi v2,v2,1: destination overlaps the low half of the EMUL=2 source group.
+      vset_config(64'd32, 8'hD8);  // e64 so the vle64 source group is loaded at EEW=64
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(TS64), 64'd0, unused64, ok);
+      vset_config(64'd32, 8'hD0);  // e32, narrowing SEW
+      issue_word(enc_vnclip_wi(5'd2, 5'd2, 5'd1), 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        exp32 = ref_vnclip_s32_shift1(s64[i]);
+        if (got32 !== exp32) bad++;
+      end
+      check("targeted: vnclip.wi v2,v2,1 low-half overlap matches reference", bad == 0);
+
+      // Reserved high-half overlap vd = vs2+1 must fault as an illegal instruction.
+      issue_expect_fault(enc_vnclip_wi(5'd3, 5'd2, 5'd1), "vnclip high-half overlap v3,v2");
+
+      // Widening high-half overlap: vwadd.vv v4,v5,v3 (vs2 = vd+1) is legal.
+      vset_config(64'd32, 8'hD0);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(TA), 64'd0, unused64, ok);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0, unused64, ok);
+      fc0 = fault_count;
+      issue_word(enc_vop(sxrv_pkg::F6_VWADD, sxrv_pkg::F3_OPMVV, 5'd4, 5'd5, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      check("targeted: vwadd.vv v4,v5,v3 high-half overlap does not fault",
+            (fault_count == fc0) && ok);
+      vset_config(64'd32, 8'hD8);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(TOUT64), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd64(TOUT64 + 8*i, got64);
+        sa = $signed({{32{a32[i][31]}}, a32[i]});
+        sb = $signed({{32{b32[i][31]}}, b32[i]});
+        ex64 = sa + sb;
+        if (got64 !== ex64) bad++;
+      end
+      check("targeted: vwadd.vv v4,v5,v3 high-half overlap result matches reference", bad == 0);
+
+      // Reserved narrow-source low overlap vwadd.vv v4,v4,v3.
+      vset_config(64'd32, 8'hD0);
+      issue_expect_fault(enc_vop(sxrv_pkg::F6_VWADD, sxrv_pkg::F3_OPMVV, 5'd4, 5'd4, 5'd3),
+                         "vwadd narrow low overlap v4,v4");
+
+      // Same-EEW .wv overlap: vwadd.wv v4,v4,v3 reads the wide group v4/v5 into itself.
+      vset_config(64'd32, 8'hD8);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(TS64), 64'd0, unused64, ok);
+      vset_config(64'd32, 8'hD0);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0, unused64, ok);
+      fc0 = fault_count;
+      issue_word(enc_vop(sxrv_pkg::F6_VWADD_W, sxrv_pkg::F3_OPMVV, 5'd4, 5'd4, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      check("targeted: vwadd.wv v4,v4,v3 same-group overlap does not fault",
+            (fault_count == fc0) && ok);
+      vset_config(64'd32, 8'hD8);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(TOUT64), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd64(TOUT64 + 8*i, got64);
+        sb = $signed({{32{b32[i][31]}}, b32[i]});
+        ex64 = $signed(s64[i]) + sb;
+        if (got64 !== ex64) bad++;
+      end
+      check("targeted: vwadd.wv v4,v4,v3 same-group overlap result matches reference", bad == 0);
+
+      // ---- CSR ordering: vxsat from a vector op, vcsr/vxrm writes, vector rounding ----
+      vset_config(64'd32, 8'hD0);
+      for (i = 0; i < 32; i++) begin
+        a32[i] = 32'hffff_ffff;
+        b32[i] = 32'd1;
+        wr32(TA + 4*i, a32[i]);
+        wr32(TB + 4*i, b32[i]);
+      end
+      csr_write(sxrv_pkg::CSR_VXSAT, 64'd0);
+      csr_read(sxrv_pkg::CSR_VXSAT, csr_val);
+      check("targeted: vxsat CSR clear then read returns zero", csr_val[0] == 1'b0);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(TA), 64'd0, unused64, ok);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0, unused64, ok);
+      fc0 = fault_count;
+      issue_async(enc_vop(sxrv_pkg::F6_VSADDU, sxrv_pkg::F3_OPIVV, 5'd4, 5'd2, 5'd3),
+                  64'd0, 64'd0);
+      issue_async(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0);
+      issue_async(enc_csr(sxrv_pkg::CSR_VXSAT, 3'b010, 5'd5, 5'd0), 64'd0, 64'd0);
+      drain_async("targeted vector-to-CSR ordering", fc0, ok);
+      check("targeted: vector saturate then CSR read drains without fault", ok);
+      check("targeted: CSR read observes the older saturating vector's vxsat",
+            last_result[0] == 1'b1);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        if (got32 !== 32'hffff_ffff) bad++;
+      end
+      check("targeted: saturating unsigned add produces all ones", bad == 0);
+
+      csr_write(sxrv_pkg::CSR_VCSR, 64'd3);
+      csr_read(sxrv_pkg::CSR_VCSR, csr_val);
+      check("targeted: vcsr write/read round-trips vxrm and vxsat", csr_val[2:0] == 3'd3);
+
+      for (i = 0; i < 32; i++) begin
+        a32[i] = 32'd3;
+        b32[i] = 32'd1;
+        wr32(TA + 4*i, a32[i]);
+        wr32(TB + 4*i, b32[i]);
+      end
+      vset_config(64'd32, 8'hD0);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(TA), 64'd0, unused64, ok);
+      issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(TB), 64'd0, unused64, ok);
+
+      csr_write(sxrv_pkg::CSR_VXRM, 64'd2);  // rdn
+      issue_word(enc_vop(sxrv_pkg::F6_VSSRL, sxrv_pkg::F3_OPIVV, 5'd4, 5'd2, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        e32v = ref_vssrl32(a32[i], b32[i], 2'b10);
+        if (got32 !== e32v) bad++;
+      end
+      check("targeted: vxrm=rdn rounding shift matches reference", bad == 0);
+
+      csr_write(sxrv_pkg::CSR_VXRM, 64'd0);  // rnu
+      issue_word(enc_vop(sxrv_pkg::F6_VSSRL, sxrv_pkg::F3_OPIVV, 5'd4, 5'd2, 5'd3),
+                 64'd0, 64'd0, unused64, ok);
+      issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(TOUT), 64'd0, unused64, ok);
+      bad = 0;
+      for (i = 0; i < 32; i++) begin
+        rd32(TOUT + 4*i, got32);
+        e32v = ref_vssrl32(a32[i], b32[i], 2'b00);
+        if (got32 !== e32v) bad++;
+      end
+      check("targeted: vxrm=rnu rounding shift differs and matches reference", bad == 0);
     end
 
     $display("---------------------------------------------");

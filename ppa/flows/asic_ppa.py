@@ -112,6 +112,10 @@ BLOCKS = {
                       "rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_fixed.sv",
                       "rtl/sxrv/sxrv_int_alu.sv"], [],
                      "composed integer ALU leaf; use --param ADDER_MODE=0/1/2 and INCLUDE_MUL=0/1"),
+    "sxrv_int_pipe": (["rtl/sxrv/sxrv_int_adder.sv", "rtl/sxrv/sxrv_int_shift.sv",
+                       "rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_fixed.sv",
+                       "rtl/sxrv/sxrv_int_pipe.sv"], [],
+                      "two-stage pipelined integer ALU used by the lane (stage-1/2 registers)"),
     "sxrv_int_mul": (["rtl/sxrv/sxrv_int_mul.sv"], [], "multiplier leaf only"),
     "sxrv_int_fixed": (["rtl/sxrv/sxrv_int_fixed.sv"], [], "fixed-point leaf only"),
     "sxrv_int_narrow": (["rtl/sxrv/sxrv_int_narrow.sv"], [], "narrowing arithmetic leaf only"),
@@ -261,14 +265,19 @@ def main(argv: list[str] | None = None) -> int:
         for top in blocks:
             sources, budget_rows, caveat = BLOCKS[top]
             budget_row = "+".join(budget_rows)
-            log = LOGS / f"asic_{pname}_{top}.{toolchain}.log"
+            # Parameter overrides are experiments: give each one its own script and log so
+            # multiple candidate mappings can run side by side without overwriting evidence.
+            tag = ""
+            if args.param:
+                tag = "_" + "_".join(p.replace("=", "") for p in args.param)
+            log = LOGS / f"asic_{pname}_{top}{tag}.{toolchain}.log"
             if args.from_logs:
                 if not log.exists():
                     print(f"  {top}: no log for {pname}; skipped", flush=True)
                     continue
                 out = log.read_text()
             else:
-                script = BUILD / f"{top}_{pname}.ys"
+                script = BUILD / f"{top}{tag}_{pname}.ys"
                 script.write_text(yosys_script(top, sources, pdk, delay, toolchain, args.param))
                 out = run_in_container(
                     f"yosys -s {script.relative_to(ROOT)} 2>&1 | tee {log.relative_to(ROOT)}",

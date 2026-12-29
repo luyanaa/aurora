@@ -110,9 +110,11 @@ module sxrv_int_shift #(
                                 (elem_bits_i == 3'b001) ? ((gj < 4) ? b_i[B16] : 1'b0) :
                                 (elem_bits_i == 3'b010) ? ((gj < 5) ? b_i[B32] : 1'b0) :
                                                           b_i[B64];
-        assign sign_bits[gp]  = (elem_bits_i == 3'b000) ? a_i[S8] :
-                                (elem_bits_i == 3'b001) ? a_i[S16] :
-                                (elem_bits_i == 3'b010) ? a_i[S32] : a_i[S64];
+        if (gj == 0) begin : g_sign_bits
+          assign sign_bits[gp] = (elem_bits_i == 3'b000) ? a_i[S8] :
+                                 (elem_bits_i == 3'b001) ? a_i[S16] :
+                                 (elem_bits_i == 3'b010) ? a_i[S32] : a_i[S64];
+        end
       end
     end
     for (genvar gp = 0; gp < 64; gp++) begin : g_masks
