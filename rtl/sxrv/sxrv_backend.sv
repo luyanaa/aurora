@@ -171,6 +171,11 @@ module sxrv_backend #(
     // The vector unit does not own the CSR and must not cache it.
     input  logic [2:0]                  frm_i,
     input  logic [1:0]                  vxrm_i,
+    // Physical-register release/reuse events for mask-cache invalidation.
+    input  logic                        pr_free_valid_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] pr_free_id_i,
+    input  logic                        pr_alloc_valid_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] pr_alloc_id_i,
     // ------------------------------------------------------------- counters
     output logic [31:0]                 perf_elem_o,
     output logic [31:0]                 perf_compute_o,
@@ -183,7 +188,12 @@ module sxrv_backend #(
     output logic [31:0]                 perf_bridge_drain_stall_o,
     output logic [31:0]                 perf_bridge_copy_cycles_o,
     output logic [31:0]                 perf_bridge_lsu_conflict_o,
-    output logic [31:0]                 perf_bridge_bytes_o
+    output logic [31:0]                 perf_bridge_bytes_o,
+    output logic [31:0]                 perf_mask_ops_o,
+    output logic [31:0]                 perf_mask_hits_o,
+    output logic [31:0]                 perf_mask_windows_o,
+    output logic [31:0]                 perf_mask_busy_o,
+    output logic [31:0]                 perf_mask_inval_o
 );
 
   // Every fill and drain path in this file carries elements, and the lanes, both load/store
@@ -462,6 +472,10 @@ module sxrv_backend #(
       .fill_finish_pr_i(mem_fill_pr_q),
       .frm_i        (frm_i),
       .vxrm_i       (vxrm_i),
+      .pr_free_valid_i(pr_free_valid_i),
+      .pr_free_id_i (pr_free_id_i),
+      .pr_alloc_valid_i(pr_alloc_valid_i),
+      .pr_alloc_id_i(pr_alloc_id_i),
       .done_valid_o (done_valid_o[int'(sxrv_pkg::FU_VFU)]),
       .done_o       (done_o[int'(sxrv_pkg::FU_VFU)]),
       .sfu_start_i  (sfu_start),
@@ -500,7 +514,12 @@ module sxrv_backend #(
       .perf_done_o  (vfu_done),
       .perf_elems_o (vfu_elems),
       .perf_compute_o(vfu_compute),
-      .perf_stall_o (vfu_stall)
+      .perf_stall_o (vfu_stall),
+      .perf_mask_ops_o(perf_mask_ops_o),
+      .perf_mask_hits_o(perf_mask_hits_o),
+      .perf_mask_windows_o(perf_mask_windows_o),
+      .perf_mask_busy_o(perf_mask_busy_o),
+      .perf_mask_inval_o(perf_mask_inval_o)
   );
 
   // ---------------------------------------------------------------------------

@@ -634,3 +634,50 @@ differential 17/0; `make sim-int-alu`: ALU 6 765/0 over 66 583 vectors, policy 4
 77/0; `make tc-encodings` 67/67; `make lint` clean. `make formal-int-alu` now runs
 `scripts/run_formal_int_alu.py`, proving the independent reference per implemented
 function code (41 proofs; `vsmul` per width); all SUCCESS.
+
+
+## 21.15 Mask prefetch cache and performance counters
+
+The mask prefetch path now has a one-entry 256-byte cache (`sxrv_mask_cache.sv`) in
+front of the drain-port fetch. The cache holds 2048 bits of data (`256 B`), tagged by the
+physical register ID of v0, the element-width shift (`epg_shift`, so masks of different
+SEW are not confused), and an 8-bit version. A global epoch increments on every fill and
+every invalidation; the stored version is the epoch at fill time, so a stale or recycled
+tag cannot match. It is invalidated explicitly on physical-register release (RAT
+`free_valid`/`free_pr`), on allocation/reuse (`alloc_valid`/`alloc_pr`), and on exception
+recovery/redirect (`flush_i`). A lookup in the same cycle as an invalidation cannot hit,
+and a fill whose physical register is released or reused on the same edge is discarded.
+The sequencer exports the two register lifecycle events through the backend to the VFU;
+the CV-X-IF shim/CVA6 boundary also exports them (plus the sequencer kill and its
+committed-map image) so the SoC backend has the same invalidation and recovery path,
+not a tie-off. A hit bypasses the drain-port
+windows and starts from the cached packed mask; a miss fills the cache as the normal v0
+phase completes. The old-destination phase of a masked comparison is unchanged: even on
+a v0 cache hit it still fetches the old destination mask when `vma = 0` or `vstart != 0`.
+
+The VFU exposes five 32-bit performance counters through the backend/core boundary:
+`perf_mask_ops_o` (masked operations needing v0), `perf_mask_hits_o`, `perf_mask_windows_o`
+(drain windows actually issued by the mask prefetch path, including the old-mask phase),
+`perf_mask_busy_o` (cycles the mask fetch state is busy), and `perf_mask_inval_o` (valid
+entries invalidated, including flush). T52 in `tb_sxrv_core` confirms: a cold masked add
+misses and computes correctly; a second masked add with the same physical v0 hits, adds no
+drain window, and spends fewer prefetch-busy cycles; replacing v0 raises the invalidation
+counter, misses, refetches and applies the new predicate; a redirect/flush invalidates the
+cache; and a precise fault's exception recovery also invalidates it while preserving the
+committed v0 mapping, so the next masked add misses and is correct. `tb_sxrv_mask_cache`
+adds 21 unit checks covering tag match/mismatch, unrelated free, cached-PR free, cached-PR
+reuse/alloc, same-cycle hit suppression, same-cycle fill rejection, flush only when valid,
+and post-flush refill.
+
+The narrowing fixed-point encodings (`vnclipu/vnclip` and `vnsrl/vnsra`, funct6
+`0x2C-0x2F` in the vector-immediate/vector formats) require an `EMUL=2` source register
+group and remain I5/`LMUL > 1` work under the current single-register datapath. They are
+legal RVV instructions decoded as `OP_VALU` and explicitly refused by the lane unit with
+illegal-instruction cause 2 and the instruction word in `tval`; T53 checks this for
+`vnclip.wi` and `vnsrl.wi`, and the toolchain-encoding table includes all four narrow
+samples so the boundary is asserted rather than silently mis-executed.
+
+Updated focused evidence: `make sim-int-core` lane 166/0, core 703/0, differential 17/0;
+`make sim-mask-cache` 21/0; sequencer 307/0; `make tc-encodings` 71/71; `make lint`
+clean; `make sim-int-alu` 6 765/0 + policy 43/0; `make sim-int-mul` 784/0; `make sim-shim`
+64/0; `make soc-elab` elaborates with the patched CVA6.

@@ -165,9 +165,17 @@ add/sub, averaging, `vssrl`/`vssra`, `vsmul`) and the partitioned integer multip
 multiply-add group (`vmul`/`vmulh`/`vmulhu`/`vmulhsu`, `vmacc`/`vnmsac`/`vmadd`/`vnmsub`,
 `.vv`/`.vx` and `.vi` where defined). Final focused counts: `make sim-int-alu` 6 765 ALU
 / 43 policy checks, `make sim-int-mul` 784, `make sim-int-core` 166 lane / 692 core / 17
-differential, sequencer 305, HBLSU 368, HOLSU 77, `make tc-encodings` 67, `make lint`
-clean and `make formal-int-alu` 41/41 per-function proofs SUCCESS. Widening multiply and
-narrowing clip remain I5 under EMUL=2; only LMUL=1 is implemented.
+differential, sequencer 307, HBLSU 368, HOLSU 77, `make tc-encodings` 71, `make
+sim-mask-cache` 21, `make lint` clean and `make formal-int-alu` 41/41 per-function proofs
+SUCCESS (final core count 703). The follow-up in report 21 §21.15 adds a 256-byte
+one-entry mask prefetch cache keyed by physical register ID, SEW shift and an 8-bit
+version, invalidated on physical-register release, reuse/allocation and flush/exception
+recovery, with five mask performance counters; T52 verifies cache reuse, zero extra drain
+windows on a hit, invalidation on v0 replacement and after a redirect or fault recovery.
+The physical-register lifecycle, sequencer kill and committed-map image also cross the
+CV-X-IF/SoC boundary so the integrated backend uses the same invalidation and recovery path. Widening multiply
+and narrowing clip remain I5 under EMUL=2; narrowing encodings fault precisely with
+illegal-instruction cause 2 (T53). Only LMUL=1 is implemented.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

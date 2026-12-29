@@ -186,6 +186,9 @@ module tb_sxrv_shim;
   logic                             busy, empty;
   logic [4:0]                       count;
   logic [7:0]                       free_pr;
+  logic                             pr_free_valid, pr_alloc_valid, kill_o;
+  logic [sxrv_pkg::PR_BITS-1:0]     pr_free_id, pr_alloc_id;
+  logic [sxrv_pkg::VRF_PHYS_SIM-1:0] arch_bm;
   logic [31:0]                      perf_accept, perf_dispatch, perf_dual;
   logic                             fault_valid;
   logic [sxrv_pkg::ID_W-1:0]        fault_id;
@@ -225,6 +228,12 @@ module tb_sxrv_shim;
       .empty_o        (empty),
       .count_o        (count),
       .free_pr_o      (free_pr),
+      .pr_free_valid_o(pr_free_valid),
+      .pr_free_id_o   (pr_free_id),
+      .pr_alloc_valid_o(pr_alloc_valid),
+      .pr_alloc_id_o  (pr_alloc_id),
+      .kill_o         (kill_o),
+      .arch_bm_o      (arch_bm),
       .perf_accept_o  (perf_accept),
       .perf_dispatch_o(perf_dispatch),
       .perf_dual_o    (perf_dual)

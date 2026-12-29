@@ -83,6 +83,17 @@
 #     Accept, dispatch and same-cycle dual-dispatch counters. "One issue port, two vector
 #     dispatches per cycle" is the 1i-2p claim of reports/09, and perf_dual_o is the only
 #     place in a CVA6 build where it can be measured.
+# sxrv_pr_free_valid_o, sxrv_pr_free_id_o, sxrv_pr_alloc_valid_o, sxrv_pr_alloc_id_o
+#     The sequencer's physical-register release and allocation events, crossed into every
+#     unit's reach so the mask cache in the vector backend validates its physical-register
+#     + version tag exactly as it does in sxrv_core: free and reuse drop the entry.
+# sxrv_kill_o, sxrv_arch_bm_o
+#     The sequencer's single kill (external flush, commit kill, fault recovery) and
+#     the committed-map image that travels with it. The backend's units need them for
+#     the same reason sxrv_core routes its sequencer kill and arch map: a cache entry
+#     must not survive exception recovery, a fill or drain computed from discarded
+#     state must not land on the same edge, and the lanes' readiness tables must see
+#     which physical registers are architectural after the squash.
 # Not exported, on purpose: busy_o (complement of empty_o), full_o, barrier_o,
 # perf_fence_stall_o. Each is either derived from an exported port or is a Phase 2
 # measurement, and every port costs a wire across the SoC boundary.
@@ -124,10 +135,19 @@
 #    outputs, exported for the same reason as the grant: the tile map lives with the backend
 #    outside the shim, and without them a completed resident accumulator would stay pending
 #    forever. They are outputs, so the CVA6 build's default port list is unchanged.
+# 4. The mask prefetch cache (reports/21 section 21.15) is in the backend's VFU, while the
+#    renamer that releases and allocates physical registers lives in the shim's sequencer.
+#    Without the lifecycle crossing the boundary the cache could hold a stale mask
+#    after v0 is rewritten and its physical register recycled. sxrv_pr_free_valid_o /
+#    sxrv_pr_free_id_o / sxrv_pr_alloc_valid_o / sxrv_pr_alloc_id_o carry the sequencer's
+#    existing lifecycle outputs, sxrv_kill_o carries its flush_o, and sxrv_arch_bm_o
+#    carries its committed-map image so the backend sees the same kill and map sxrv_core
+#    gives it (including fault recovery). They are outputs, so the default CVA6 port
+#    list is unchanged.
 diff --git a/core/cva6.sv b/core/cva6.sv
 --- a/core/cva6.sv
 +++ b/core/cva6.sv
-@@ -74,6 +74,54 @@
+@@ -74,6 +74,61 @@
      output cvxif_req_t cvxif_req_o,
      // CVXIF response - SUBSYSTEM
      input cvxif_resp_t cvxif_resp_i,
@@ -178,11 +198,18 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +    output logic [31:0]                             sxrv_perf_accept_o,
 +    output logic [31:0]                             sxrv_perf_dispatch_o,
 +    output logic [31:0]                             sxrv_perf_dual_o,
++    // physical-register lifecycle for the mask cache, and the sequencer kill for units
++    output logic                                    sxrv_pr_free_valid_o,
++    output logic [sxrv_pkg::PR_BITS-1:0]            sxrv_pr_free_id_o,
++    output logic                                    sxrv_pr_alloc_valid_o,
++    output logic [sxrv_pkg::PR_BITS-1:0]            sxrv_pr_alloc_id_o,
++    output logic                                    sxrv_kill_o,
++    output logic [sxrv_pkg::VRF_PHYS_SIM-1:0]       sxrv_arch_bm_o,
 +`endif
      // noc request, can be AXI or OpenPiton - SUBSYSTEM
      output noc_req_t noc_req_o,
      // noc response, can be AXI or OpenPiton - SUBSYSTEM
-@@ -246,6 +294,130 @@
+@@ -246,6 +301,143 @@
    // Pipeline
    // -------------------
  
@@ -251,6 +278,12 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +  //       same-cycle dual-dispatch counters. The 1i-2p decision in reports/09 rests on
 +  //       "two dispatches per cycle from one issue port", and this counter is the only
 +  //       place in a CVA6 build where that claim can be measured.
++  //   sxrv_pr_free_valid_o, sxrv_pr_free_id_o, sxrv_pr_alloc_valid_o, sxrv_pr_alloc_id_o
++  //       the sequencer's physical-register release/allocation events. The mask cache
++  //       lives in the backend's VFU outside the shim, so it needs the same events
++  //       sxrv_core routes to invalidate on release/reuse; sxrv_kill_o is the
++  //       sequencer's flush_o and sxrv_arch_bm_o its committed-map image, so exception
++  //       recovery reaches the backend for both the cache and the readiness tables.
 +  // ---------------------------------------------------------------------------------
 +
 +  // The coprocessor's response net. With the define on, the CV-X-IF responder is inside
@@ -306,14 +339,21 @@ diff --git a/core/cva6.sv b/core/cva6.sv
 +      .free_pr_o      (sxrv_free_pr_o),
 +      .perf_accept_o  (sxrv_perf_accept_o),
 +      .perf_dispatch_o(sxrv_perf_dispatch_o),
-+      .perf_dual_o    (sxrv_perf_dual_o)
++      .perf_dual_o    (sxrv_perf_dual_o),
++      // physical-register lifecycle for the mask cache and the sequencer kill
++      .pr_free_valid_o(sxrv_pr_free_valid_o),
++      .pr_free_id_o   (sxrv_pr_free_id_o),
++      .pr_alloc_valid_o(sxrv_pr_alloc_valid_o),
++      .pr_alloc_id_o  (sxrv_pr_alloc_id_o),
++      .kill_o         (sxrv_kill_o),
++      .arch_bm_o      (sxrv_arch_bm_o)
 +  );
 +`endif
 +
    cva6_pipeline #(
        // CVA6 config
        .CVA6Cfg                   (CVA6Cfg),
-@@ -293,7 +465,14 @@
+@@ -293,7 +485,14 @@
        .debug_req_i(debug_req_i),
        .rvfi_probes_o(rvfi_probes_o),
        .cvxif_req_o(cvxif_req_o),

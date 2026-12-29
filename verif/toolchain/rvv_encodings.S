@@ -78,3 +78,7 @@ vmacc.vx   v2, a0, v1
 vnmsac.vv  v2, v1, v3
 vmadd.vx   v2, a0, v1
 vnmsub.vv  v2, v1, v3
+vnclip.wi  v2, v1, 5
+vnclipu.wi v2, v1, 5
+vnsrl.wi   v2, v1, 5
+vnsra.wi   v2, v1, 5

@@ -189,7 +189,12 @@ module sxrv_core #(
     output logic [31:0]                 perf_bridge_drain_stall_o,
     output logic [31:0]                 perf_bridge_copy_cycles_o,
     output logic [31:0]                 perf_bridge_lsu_conflict_o,
-    output logic [31:0]                 perf_bridge_bytes_o
+    output logic [31:0]                 perf_bridge_bytes_o,
+    output logic [31:0]                 perf_mask_ops_o,
+    output logic [31:0]                 perf_mask_hits_o,
+    output logic [31:0]                 perf_mask_windows_o,
+    output logic [31:0]                 perf_mask_busy_o,
+    output logic [31:0]                 perf_mask_inval_o
 );
 
   logic        viq_full;
@@ -216,6 +221,8 @@ module sxrv_core #(
   // registers still hold architectural contents after a squash, and after the first rename that set
   // is no longer "the first ARCH_VREGS indices".
   logic [sxrv_pkg::VRF_PHYS_SIM-1:0]        seq_arch_bm;
+  logic                                     seq_pr_free_valid, seq_pr_alloc_valid;
+  logic [sxrv_pkg::PR_BITS-1:0]             seq_pr_free_id, seq_pr_alloc_id;
 
   // The commit grant, routed to every unit that can write architectural state the pipeline cannot
   // undo: the two memory units (a store) and the matrix unit (a drain of the accumulator tile). Each
@@ -314,6 +321,10 @@ module sxrv_core #(
       .full_o         (viq_full),
       .count_o        (viq_count_o),
       .free_pr_o      (free_pr_o),
+      .pr_free_valid_o(seq_pr_free_valid),
+      .pr_free_id_o   (seq_pr_free_id),
+      .pr_alloc_valid_o(seq_pr_alloc_valid),
+      .pr_alloc_id_o  (seq_pr_alloc_id),
       .barrier_o      (barrier_o),
       .perf_accept_o  (perf_accept_o),
       .perf_dispatch_o(perf_dispatch_o),
@@ -425,6 +436,10 @@ module sxrv_core #(
       .dma_ack_i         (dma_ack),
       .frm_i             (frm_i),
       .vxrm_i            (vxrm_i),
+      .pr_free_valid_i   (seq_pr_free_valid),
+      .pr_free_id_i      (seq_pr_free_id),
+      .pr_alloc_valid_i  (seq_pr_alloc_valid),
+      .pr_alloc_id_i     (seq_pr_alloc_id),
       .perf_elem_o       (perf_elem_o),
       .perf_compute_o    (perf_compute_o),
       .perf_stall_o      (perf_stall_o),
@@ -433,7 +448,12 @@ module sxrv_core #(
       .perf_bridge_drain_stall_o(perf_bridge_drain_stall_o),
       .perf_bridge_copy_cycles_o(perf_bridge_copy_cycles_o),
       .perf_bridge_lsu_conflict_o(perf_bridge_lsu_conflict_o),
-      .perf_bridge_bytes_o(perf_bridge_bytes_o)
+      .perf_bridge_bytes_o(perf_bridge_bytes_o),
+      .perf_mask_ops_o   (perf_mask_ops_o),
+      .perf_mask_hits_o  (perf_mask_hits_o),
+      .perf_mask_windows_o(perf_mask_windows_o),
+      .perf_mask_busy_o  (perf_mask_busy_o),
+      .perf_mask_inval_o (perf_mask_inval_o)
   );
 
   assign viq_full_o         = viq_full;

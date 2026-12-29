@@ -140,6 +140,10 @@ module tb_sxrv_sequencer;
       .full_o            (full),
       .count_o           (count),
       .free_pr_o         (free_pr),
+      .pr_free_valid_o   (),
+      .pr_free_id_o      (),
+      .pr_alloc_valid_o  (),
+      .pr_alloc_id_o     (),
       .barrier_o         (barrier),
       .perf_accept_o     (perf_accept),
       .perf_dispatch_o   (perf_dispatch),
@@ -1075,6 +1079,16 @@ module tb_sxrv_sequencer;
       check("TC vmulh/vmulhu/vmulhsu do not read old vd",
             !sxrv_reads_vd(32'h9e156157, 1'b1, '0, 1'b1) &&
             !sxrv_reads_vd(32'h9211a157, 1'b1, '0, 1'b1));
+
+      // Widening/narrowing forms (vnsrl/vnsra/vnclipu/vnclip) need an EMUL=2 source
+      // register group; they decode as legal OP_VALU instructions but the lane unit
+      // rejects them precisely - the I5/EMUL=2 boundary is explicit, not a silent truncation.
+      check("TC vnclip.wi decodes as legal RVV and is refused by the lane",
+            sxrv_decode(32'hbe12b157).valid && sxrv_decode(32'hbe12b157).op == OP_VALU &&
+            !sxrv_lane_supported(32'hbe12b157));
+      check("TC vnclipu.wi/vnsrl.wi/vnsra.wi are refused by the lane",
+            !sxrv_lane_supported(32'hba12b157) && !sxrv_lane_supported(32'hb212b157) &&
+            !sxrv_lane_supported(32'hb612b157));
 
       // vstart nonzero makes the old destination a merge source (prestart preservation),
       // including for a mask destination and for unmasked operations under vta=1/vma=1.

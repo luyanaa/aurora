@@ -143,6 +143,11 @@ module sxrv_sequencer #(
     output logic                        full_o,
     output logic [4:0]                  count_o,
     output logic [7:0]                  free_pr_o,
+    // Physical-register lifecycle events for the mask cache invalidation.
+    output logic                        pr_free_valid_o,
+    output logic [sxrv_pkg::PR_BITS-1:0] pr_free_id_o,
+    output logic                        pr_alloc_valid_o,
+    output logic [sxrv_pkg::PR_BITS-1:0] pr_alloc_id_o,
     output logic                        barrier_o,
     output logic [31:0]                 perf_accept_o,
     output logic [31:0]                 perf_dispatch_o,
@@ -381,6 +386,12 @@ module sxrv_sequencer #(
   // rename below uses, which is the property worth having: one definition of "this operation
   // happened", used by the allocator and by the map it updates.
   assign alloc_req      = accept_fire && eff_writes_vreg;
+
+  // The mask cache invalidates when a physical register is released or reallocated.
+  assign pr_free_valid_o  = retire_fire && retire_entry.writes_vreg;
+  assign pr_free_id_o     = retire_fault ? retire_entry.pr_dst : retire_entry.pr_old;
+  assign pr_alloc_valid_o = accept_fire && eff_writes_vreg;
+  assign pr_alloc_id_o    = alloc_pr;
 
   sxrv_rat #(
       .ARCH (sxrv_pkg::ARCH_VREGS),

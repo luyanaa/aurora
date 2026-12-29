@@ -58,6 +58,11 @@ module sxrv_vfu #(
     input  logic [sxrv_pkg::PR_BITS-1:0] fill_finish_pr_i,
     input  logic [2:0]              frm_i,          // rounding mode from the scalar CSR side band
     input  logic [1:0]              vxrm_i,         // fixed-point rounding mode side band
+    // Physical-register free/reuse events for mask-cache invalidation.
+    input  logic                    pr_free_valid_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] pr_free_id_i,
+    input  logic                    pr_alloc_valid_i,
+    input  logic [sxrv_pkg::PR_BITS-1:0] pr_alloc_id_i,
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
     // ------------------------------------------------------------ SFU lane sideband
@@ -112,7 +117,14 @@ module sxrv_vfu #(
     output logic [31:0]             perf_done_o,    // operations completed
     output logic [31:0]             perf_elems_o,   // elements written by all lanes
     output logic [31:0]             perf_compute_o, // of those, elements actually computed
-    output logic [31:0]             perf_stall_o    // cycles lost to a denied bank read
+    output logic [31:0]             perf_stall_o,   // cycles lost to a denied bank read
+    // Mask prefetch/cache counters: ops needing v0, cache hits, drain windows requested,
+    // cycles with the prefetch path busy, and invalidations (free/reuse/exception).
+    output logic [31:0]             perf_mask_ops_o,
+    output logic [31:0]             perf_mask_hits_o,
+    output logic [31:0]             perf_mask_windows_o,
+    output logic [31:0]             perf_mask_busy_o,
+    output logic [31:0]             perf_mask_inval_o
 );
 
   // Element counts are elements, not granules: at SEW 32 a lane holds twice as many elements as
@@ -202,7 +214,9 @@ module sxrv_vfu #(
   // predicate of element i; sxrv_mask_unit re-slices it per lane for the lanes' mask ports.
   logic                         mask_fetch_q;
   logic [REG_W_L-1:0]           mask_reg_q;
-  logic [MK_W-1:0]              mk_cnt_q, mk_word_q, mk_words;
+  logic [sxrv_pkg::PR_BITS-1:0] mask_pr_full_q;
+  logic                         mask_from_cache_q;
+  logic [MK_W-1:0]              mk_cnt_q, mk_word_q, mk_words, mk_words_disp;
   logic                         mk_cap_q;
   logic [MASK_BITS-1:0]         packed_q;
   logic                         need_old_mask_q;
@@ -325,6 +339,45 @@ module sxrv_vfu #(
   // vma = 1 the inactive bits are overwritten with ones, so the old destination is not a
   // source and no second phase runs.
   assign mk_words = MK_W'((int'(N_LANES) * int'(ELEMS) * (1 << int'(epg_shift_q)) + 63) / 64);
+  assign mk_words_disp = MK_W'((int'(N_LANES) * int'(ELEMS) * (1 << int'(epg_shift)) + 63) / 64);
+  localparam int unsigned MK_CACHE_BITS = 2048;   // 256 B data capacity
+  logic [MK_CACHE_BITS-1:0] cache_data_o, cache_fill_data;
+  logic                     cache_hit_raw, cache_hit_now, cache_inval, cache_fill_valid;
+  logic                     need_fetch_now, need_mask_start_now, need_old_mask_now;
+  logic [31:0]              perf_mask_ops_q, perf_mask_hits_q, perf_mask_windows_q;
+  logic [31:0]              perf_mask_busy_q, perf_mask_inval_q;
+
+  always_comb begin
+    cache_fill_data = '0;
+    cache_fill_data[MASK_BITS-1:0] = packed_q;
+  end
+  assign cache_fill_valid = v0_done && !mask_from_cache_q && !flush_i;
+  assign cache_hit_now    = need_fetch_now && cache_hit_raw;
+
+  sxrv_mask_cache #(
+      .DATA_BITS (MK_CACHE_BITS),
+      .PR_BITS   (sxrv_pkg::PR_BITS),
+      .EPG_BITS  (2),
+      .VER_BITS  (8)
+  ) u_mk_cache (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .flush_i     (flush_i),
+      .free_valid_i(pr_free_valid_i),
+      .free_pr_i   (pr_free_id_i),
+      .alloc_valid_i(pr_alloc_valid_i),
+      .alloc_pr_i  (pr_alloc_id_i),
+      .req_pr_i    (disp_req_i.pr_mask),
+      .req_epg_i   (epg_shift),
+      .hit_o       (cache_hit_raw),
+      .data_o      (cache_data_o),
+      .fill_valid_i(cache_fill_valid),
+      .fill_pr_i   (mask_pr_full_q),
+      .fill_epg_i  (epg_shift_q),
+      .fill_data_i (cache_fill_data),
+      .inval_o     (cache_inval)
+  );
+
   always_comb begin
     mk_drain_en_o   = '0;
     mk_drain_reg_o  = {N_LANES{REG_W_L'(0)}};
@@ -405,9 +458,6 @@ module sxrv_vfu #(
   // mask path; the destination is no longer refused below SEW 32.
   logic op_supported;
   logic op_is_fp_now;
-  logic need_fetch_now;
-  logic need_mask_start_now;
-  logic need_old_mask_now;
   assign op_is_fp_now = sxrv_int_pkg::sxrv_lane_is_fp(
                           sxrv_int_pkg::sxrv_lane_ctrl(disp_req_i.instr));
   // Masked integer arithmetic and masked comparisons execute; masked floating-point is legal RVV
@@ -715,6 +765,8 @@ module sxrv_vfu #(
       mk_word_q       <= '0;
       packed_q        <= '0;
       old_packed_q    <= '0;
+      mask_from_cache_q <= 1'b0;
+      mask_pr_full_q  <= '0;
     end else if (flush_i) begin
       mask_fetch_q    <= 1'b0;
       old_fetch_q     <= 1'b0;
@@ -724,15 +776,24 @@ module sxrv_vfu #(
       mk_word_q       <= '0;
       packed_q        <= '0;
       old_packed_q    <= '0;
+      mask_from_cache_q <= 1'b0;
+      mask_pr_full_q  <= '0;
     end else if (disp_valid_i && disp_ready_o) begin
       mask_fetch_q    <= need_mask_start_now;
       old_fetch_q     <= !need_fetch_now && need_old_mask_now;
       need_old_mask_q <= need_old_mask_now;
       mk_cap_q        <= 1'b0;
-      mk_cnt_q        <= '0;
       mk_word_q       <= '0;
-      packed_q        <= '0;
       old_packed_q    <= '0;
+      mask_from_cache_q <= cache_hit_now;
+      mask_pr_full_q  <= disp_req_i.pr_mask;
+      if (cache_hit_now) begin
+        packed_q <= cache_data_o[MASK_BITS-1:0];
+        mk_cnt_q <= mk_words_disp;
+      end else begin
+        packed_q <= '0;
+        mk_cnt_q <= '0;
+      end
     end else if (mask_fetch_q) begin
       if (mk_cap_q && drain_valid_o[0])
         for (int unsigned w = 0; w < MK_EPB; w++)
@@ -749,6 +810,7 @@ module sxrv_vfu #(
       end
       mk_cap_q <= mk_drain_en_o[0] && mk_drain_gnt_i;
       if (v0_done) begin
+        mask_from_cache_q <= 1'b0;
         if (need_old_mask_q) begin
           old_fetch_q <= 1'b1;
           mk_cnt_q    <= '0;
@@ -897,6 +959,33 @@ module sxrv_vfu #(
   end
 
   assign perf_done_o = perf_q;
+
+  assign perf_mask_ops_o     = perf_mask_ops_q;
+  assign perf_mask_hits_o    = perf_mask_hits_q;
+  assign perf_mask_windows_o = perf_mask_windows_q;
+  assign perf_mask_busy_o    = perf_mask_busy_q;
+  assign perf_mask_inval_o   = perf_mask_inval_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      perf_mask_ops_q     <= '0;
+      perf_mask_hits_q    <= '0;
+      perf_mask_windows_q <= '0;
+      perf_mask_busy_q    <= '0;
+      perf_mask_inval_q   <= '0;
+    end else begin
+      if (disp_valid_i && disp_ready_o && need_fetch_now) begin
+        perf_mask_ops_q <= perf_mask_ops_q + 32'd1;
+        if (cache_hit_now) perf_mask_hits_q <= perf_mask_hits_q + 32'd1;
+      end
+      if (mk_drain_en_o[0] && mk_drain_gnt_i)
+        perf_mask_windows_q <= perf_mask_windows_q + 32'd1;
+      if (mask_fetch_q)
+        perf_mask_busy_q <= perf_mask_busy_q + 32'd1;
+      if (cache_inval)
+        perf_mask_inval_q <= perf_mask_inval_q + 32'd1;
+    end
+  end
 
 `ifndef SXRV_SYNTH
   // ---------------------------------------------------------------------------------------------

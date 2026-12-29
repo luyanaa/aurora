@@ -133,6 +133,8 @@ module tb_sxrv_core #(
   logic              vxsat;           // sticky fixed-point saturation flag
   logic              vxsat_clear = 1'b0;
   logic              tb_flush;        // the redirect CVA6 would drive: a kill with no fault behind it
+  logic [31:0]       perf_mask_ops, perf_mask_hits, perf_mask_windows;
+  logic [31:0]       perf_mask_busy, perf_mask_inval;
 
   sxrv_core #(
       .N_LANES    (L4),
@@ -248,7 +250,12 @@ module tb_sxrv_core #(
       .perf_bridge_drain_stall_o(perf_bridge_drain_stall),
       .perf_bridge_copy_cycles_o(perf_bridge_copy_cycles),
       .perf_bridge_lsu_conflict_o(perf_bridge_lsu_conflict),
-      .perf_bridge_bytes_o(perf_bridge_bytes)
+      .perf_bridge_bytes_o(perf_bridge_bytes),
+      .perf_mask_ops_o  (perf_mask_ops),
+      .perf_mask_hits_o (perf_mask_hits),
+      .perf_mask_windows_o(perf_mask_windows),
+      .perf_mask_busy_o (perf_mask_busy),
+      .perf_mask_inval_o(perf_mask_inval)
   );
 
   // Optional random AXI backpressure for T28: both ports pass through channel enables that are
@@ -550,7 +557,12 @@ module tb_sxrv_core #(
       .perf_bridge_drain_stall_o (),
       .perf_bridge_copy_cycles_o (),
       .perf_bridge_lsu_conflict_o(),
-      .perf_bridge_bytes_o       ()
+      .perf_bridge_bytes_o       (),
+      .perf_mask_ops_o           (),
+      .perf_mask_hits_o          (),
+      .perf_mask_windows_o       (),
+      .perf_mask_busy_o          (),
+      .perf_mask_inval_o         ()
   );
 
   sxrv_axi_ram #(
@@ -6206,6 +6218,201 @@ module tb_sxrv_core #(
             got === 64'hFFFF_FFFF_FFFF_FFFF);
       @(negedge clk); vxsat_clear = 1'b1; @(negedge clk); vxsat_clear = 1'b0; @(negedge clk);
       check("T51 vxsat can be cleared after the recovery", vxsat === 1'b0);
+    end
+
+    // ------------------- T52 mask cache reuse and prefetch performance counters
+    // Two masked adds using the same physical v0 reuse the 256-byte mask cache: the second
+    // operation must hit and issue no additional drain window.  Replacing v0 with a new mask
+    // invalidates via the physical-register free/reuse path, and a redirect/exception recovery
+    // invalidates via flush; both force a refetch and the new mask must take effect.
+    begin
+      localparam int unsigned T52_A    = 32'h28000;
+      localparam int unsigned T52_B    = 32'h28400;
+      localparam int unsigned T52_OLD  = 32'h28800;
+      localparam int unsigned T52_OUT  = 32'h28C00;
+      localparam int unsigned T52_MASK = 32'h29000;
+      localparam logic [63:0] VT_MASK  = 64'h0000_0000_0000_0058; // SEW64, vta=1, vma=0
+      logic [63:0] got, a_v;
+      int unsigned i, bad, ops0, hits0, win0, busy0, inv0;
+      int unsigned ops1, hits1, win1, inv1, busy1, busy2;
+      logic [31:0] opword;
+
+      for (i = 0; i < 8; i++) begin
+        poke64(T52_A + i*8, 64'h1000_0000_0000_0000 + i);
+        poke64(T52_B + i*8, 64'h2000_0000_0000_0000 + i);
+        poke64(T52_OLD + i*8, 64'hEE00_0000_0000_0000 + i);
+        poke64(T52_OUT + i*8, 64'd0);
+      end
+      // Mask A: all 128 bits set (two 64-bit words cover the 4-lane core's SEW64 mask).
+      poke64(T52_MASK, 64'hFFFF_FFFF_FFFF_FFFF);
+      poke64(T52_MASK + 8, 64'hFFFF_FFFF_FFFF_FFFF);
+      for (i = 2; i < 8; i++) poke64(T52_MASK + i*8, 64'd0);
+
+      issue(enc_vld8(5'd0, 5'd0), 8'd270, 64'(T52_MASK), 64'd64, 64'h0);
+      issue(enc_vld(5'd1, 5'd0), 8'd271, 64'(T52_A), 64'd8, 64'h18);
+      issue(enc_vld(5'd2, 5'd0), 8'd272, 64'(T52_B), 64'd8, 64'h18);
+      issue(enc_vld(5'd3, 5'd0), 8'd273, 64'(T52_OLD), 64'd8, 64'h18);
+      wait_idle(40000);
+      @(negedge clk);
+      ops0 = perf_mask_ops; hits0 = perf_mask_hits; win0 = perf_mask_windows;
+      busy0 = perf_mask_busy; inv0 = perf_mask_inval;
+      bad = 0;
+
+      // First masked add: cache miss, one v0 fetch, result uses all-active mask.
+      opword = enc_vvv_m(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2);
+      issue(enc_vld(5'd3, 5'd0), 8'd274, 64'(T52_OLD), 64'd8, 64'h18);
+      issue(opword, 8'd275, 64'd0, 64'd8, VT_MASK);
+      issue(enc_vst(5'd3, 5'd0), 8'd276, 64'(T52_OUT), 64'd8, 64'h18);
+      wait_idle(40000);
+      repeat (2) @(negedge clk);
+      for (i = 0; i < 8; i++) begin
+        peek64(T52_OUT + i*8, got);
+        if (got !== ((64'h1000_0000_0000_0000 + i) + (64'h2000_0000_0000_0000 + i)))
+          bad++;
+      end
+      ops1 = perf_mask_ops; hits1 = perf_mask_hits; win1 = perf_mask_windows;
+      busy1 = perf_mask_busy;
+      check("T52 first masked add on a cold cache computes correctly and misses",
+            (bad == 0) && (ops1 == ops0 + 1) && (hits1 == hits0) && (win1 > win0));
+
+      // Second masked add with the same v0: cache hit, no additional drain window.
+      opword = enc_vvv_m(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2);
+      issue(enc_vld(5'd3, 5'd0), 8'd277, 64'(T52_OLD), 64'd8, 64'h18);
+      issue(opword, 8'd278, 64'd0, 64'd8, VT_MASK);
+      issue(enc_vst(5'd3, 5'd0), 8'd279, 64'(T52_OUT), 64'd8, 64'h18);
+      wait_idle(40000);
+      repeat (2) @(negedge clk);
+      bad = 0;
+      for (i = 0; i < 8; i++) begin
+        peek64(T52_OUT + i*8, got);
+        if (got !== ((64'h1000_0000_0000_0000 + i) + (64'h2000_0000_0000_0000 + i)))
+          bad++;
+      end
+      busy2 = perf_mask_busy;
+      check("T52 second masked add hits the mask cache with no extra drain window",
+            (bad == 0) && (perf_mask_ops == ops1 + 1) &&
+            (perf_mask_hits == hits1 + 1) && (perf_mask_windows == win1));
+      check("T52 a cache hit spends fewer prefetch-busy cycles than a miss",
+            (busy2 > busy1) && ((busy2 - busy1) < (busy1 - busy0)));
+
+      // Replace v0 with a new mask (bits 0 and 2 set). The old v0 physical register is freed
+      // and the new mask must be refetched and used; inactive elements preserve old v3.
+      poke64(T52_MASK, 64'h0000_0000_0000_0005);
+      poke64(T52_MASK + 8, 64'd0);
+      for (i = 2; i < 8; i++) poke64(T52_MASK + i*8, 64'd0);
+      issue(enc_vld8(5'd0, 5'd0), 8'd280, 64'(T52_MASK), 64'd64, 64'h0);
+      wait_idle(40000);
+      @(negedge clk);
+      inv1 = perf_mask_inval;
+      check("T52 freeing/replacing v0 invalidates the mask cache entry", inv1 > inv0);
+      opword = enc_vvv_m(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2);
+      issue(enc_vld(5'd3, 5'd0), 8'd281, 64'(T52_OLD), 64'd8, 64'h18);
+      issue(opword, 8'd282, 64'd0, 64'd8, VT_MASK);
+      issue(enc_vst(5'd3, 5'd0), 8'd283, 64'(T52_OUT), 64'd8, 64'h18);
+      wait_idle(40000);
+      repeat (2) @(negedge clk);
+      bad = 0;
+      for (i = 0; i < 8; i++) begin
+        peek64(T52_OUT + i*8, got);
+        if (i == 0 || i == 2)
+          a_v = (64'h1000_0000_0000_0000 + i) + (64'h2000_0000_0000_0000 + i);
+        else
+          a_v = 64'hEE00_0000_0000_0000 + i;
+        if (got !== a_v) bad++;
+      end
+      check("T52 a replaced v0 mask misses, refetches, and applies the new predicate",
+            (bad == 0) && (perf_mask_ops == ops1 + 2) &&
+            (perf_mask_hits == hits1 + 1) && (perf_mask_windows > win1));
+
+      // Flush/exception recovery invalidates the cached entry even if v0's architectural
+      // mapping survives; the next use must refetch and still compute the new mask.
+      wait_idle(40000);
+      @(negedge clk);
+      inv1 = perf_mask_inval;
+      tb_flush = 1'b1;
+      @(negedge clk);
+      tb_flush = 1'b0;
+      repeat (4) @(negedge clk);
+      wait_idle(40000);
+      @(negedge clk);
+      check("T52 a redirect/flush invalidates the mask cache", perf_mask_inval > inv1);
+      ops0 = perf_mask_ops; hits0 = perf_mask_hits; win0 = perf_mask_windows;
+      issue(enc_vld(5'd3, 5'd0), 8'd284, 64'(T52_OLD), 64'd8, 64'h18);
+      issue(opword, 8'd285, 64'd0, 64'd8, VT_MASK);
+      issue(enc_vst(5'd3, 5'd0), 8'd286, 64'(T52_OUT), 64'd8, 64'h18);
+      wait_idle(40000);
+      repeat (2) @(negedge clk);
+      bad = 0;
+      for (i = 0; i < 8; i++) begin
+        peek64(T52_OUT + i*8, got);
+        if (i == 0 || i == 2)
+          a_v = (64'h1000_0000_0000_0000 + i) + (64'h2000_0000_0000_0000 + i);
+        else
+          a_v = 64'hEE00_0000_0000_0000 + i;
+        if (got !== a_v) bad++;
+      end
+      check("T52 after flush the next masked add misses and is correct",
+            (bad == 0) &&
+            (perf_mask_ops == ops0 + 1) && (perf_mask_hits == hits0) &&
+            (perf_mask_windows > win0));
+
+      // Fault recovery (the precise trap path, not just an external redirect) also
+      // invalidates the cached entry. The faulting instruction must not disturb the
+      // committed v0 mapping, and the next masked add must miss/refetch correctly.
+      wait_idle(40000);
+      @(negedge clk);
+      inv1 = perf_mask_inval;
+      issue(32'hbe12b157, 8'd287, 64'd0, 64'd4, 64'h18); // vnclip.wi -> illegal at lane
+      wait_idle(4000);
+      repeat (8) @(negedge clk);
+      wait_idle(40000);
+      @(negedge clk);
+      check("T52 exception recovery invalidates the mask cache",
+            perf_mask_inval > inv1);
+      ops0 = perf_mask_ops; hits0 = perf_mask_hits; win0 = perf_mask_windows;
+      opword = enc_vvv_m(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, 5'd3, 5'd1, 5'd2);
+      issue(enc_vld(5'd3, 5'd0), 8'd288, 64'(T52_OLD), 64'd8, 64'h18);
+      issue(opword, 8'd289, 64'd0, 64'd8, VT_MASK);
+      issue(enc_vst(5'd3, 5'd0), 8'd290, 64'(T52_OUT), 64'd8, 64'h18);
+      wait_idle(40000);
+      repeat (2) @(negedge clk);
+      bad = 0;
+      for (i = 0; i < 8; i++) begin
+        peek64(T52_OUT + i*8, got);
+        if (i == 0 || i == 2)
+          a_v = (64'h1000_0000_0000_0000 + i) + (64'h2000_0000_0000_0000 + i);
+        else
+          a_v = 64'hEE00_0000_0000_0000 + i;
+        if (got !== a_v) bad++;
+      end
+      check("T52 after exception recovery the next masked add misses and is correct",
+            (bad == 0) && (perf_mask_ops == ops0 + 1) &&
+            (perf_mask_hits == hits0) && (perf_mask_windows > win0));
+    end
+
+    // ------------------- T53 narrowing fixed-point encodings fail precisely (I5 boundary)
+    // vnclip/vnsrl/vnsra need an EMUL=2 source register group; LMUL=1 only.  They decode as
+    // legal RVV, the unit reports illegal instruction with the instruction word in tval, and
+    // the destination register is not modified.
+    begin
+      logic [31:0] nw;
+      int unsigned fc0;
+      nw = 32'hbe12b157; // vnclip.wi v2, v1, 5
+      fc0 = fault_cnt;
+      issue(nw, 8'd290, 64'd0, 64'd4, 64'h18);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T53 narrow vnclip.wi faults precisely as illegal instruction",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === nw) && (last_fault_id == 8'd290));
+      nw = 32'hb212b157; // vnsrl.wi v2, v1, 5
+      fc0 = fault_cnt;
+      issue(nw, 8'd291, 64'd0, 64'd4, 64'h18);
+      wait_idle(4000);
+      repeat (4) @(negedge clk);
+      check("T53 narrow vnsrl.wi also faults with cause 2",
+            (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
+            (last_fault_tval[31:0] === nw));
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

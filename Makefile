@@ -79,6 +79,7 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_int_shift.sv rtl/sxrv/sxrv_int_mul.sv rtl/sxrv/sxrv_int_fixed.sv \
         rtl/sxrv/sxrv_elem_policy.sv \
         rtl/sxrv/sxrv_lane.sv \
+        rtl/sxrv/sxrv_mask_cache.sv \
         rtl/sxrv/sxrv_cvt.sv \
         rtl/sxrv/sxrv_mask_unit.sv \
         rtl/sxrv/sxrv_vfu.sv rtl/sxrv/sxrv_fu_null.sv \
@@ -117,7 +118,7 @@ SOC_DEFS   ?=
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
-        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
+        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -138,6 +139,8 @@ lint:
 	done
 	@echo "lint sxrv_mask_unit"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mask_unit \
 	  $(MSK) || exit 1
+	@echo "lint sxrv_mask_cache"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_mask_cache \
+	  $(PKG) rtl/sxrv/sxrv_mask_cache.sv || exit 1
 	@echo "lint sxrv_groupscore"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_groupscore \
 	  $(PKG) rtl/sxrv/sxrv_groupscore.sv || exit 1
 	@echo "lint sxrv_axi_ram"; $(VERILATOR) $(LINT_FLAGS) --top-module sxrv_axi_ram \
@@ -246,6 +249,12 @@ sim-int-alu:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_elem_policy --Mdir $(BUILD)/obj_int_pol \
 	  -o sim_int_pol $(PKG) rtl/sxrv/sxrv_elem_policy.sv verif/tb_sxrv_elem_policy.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_int_pol/sim_int_pol
+
+sim-mask-cache:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mask_cache --Mdir $(BUILD)/obj_mask_cache \
+	  -o sim_mask_cache $(PKG) rtl/sxrv/sxrv_mask_cache.sv verif/tb_sxrv_mask_cache.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_mask_cache/sim_mask_cache
 
 sim-int-mul:
 	@mkdir -p $(BUILD) $(TMPDIR)
@@ -653,7 +662,7 @@ regress-cva6-prepare:
 # only checks that look at the adder's three structures or at the ALU per width. The
 # end-to-end integer run (sim-int-core) is not, because `sim` and `sim-diff` already cover it.
 check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sim-fp8cvt sfu-gen-check area anchors overlay gen-check tc-encodings \
-      sim-int-alu sim-int-adder sim-int-shift sim-int-mul formal-int-adder formal-int-alu
+      sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-mask-cache formal-int-adder formal-int-alu
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
 # verif/toolchain/rvv_encodings.S is the source and the script fails if the two disagree. Skips

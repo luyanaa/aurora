@@ -151,6 +151,10 @@ module tb_sxrv_soc;
   logic                            vec_fault_valid;
   logic [sxrv_pkg::ID_W-1:0]       vec_fault_id;
   logic [63:0]                     vec_fault_tval;
+  logic                            vec_kill;
+  logic                            vec_pr_free_valid, vec_pr_alloc_valid;
+  logic [sxrv_pkg::PR_BITS-1:0]    vec_pr_free_id, vec_pr_alloc_id;
+  logic [sxrv_pkg::VRF_PHYS_SIM-1:0] vec_arch_bm;
   logic                            vec_empty;
   logic [4:0]                      vec_count;
   logic [7:0]                      vec_free_pr;
@@ -232,6 +236,12 @@ module tb_sxrv_soc;
       .sxrv_empty_o      (vec_empty),
       .sxrv_count_o      (vec_count),
       .sxrv_free_pr_o    (vec_free_pr),
+      .sxrv_pr_free_valid_o(vec_pr_free_valid),
+      .sxrv_pr_free_id_o (vec_pr_free_id),
+      .sxrv_pr_alloc_valid_o(vec_pr_alloc_valid),
+      .sxrv_pr_alloc_id_o(vec_pr_alloc_id),
+      .sxrv_kill_o       (vec_kill),
+      .sxrv_arch_bm_o    (vec_arch_bm),
       .sxrv_perf_accept_o(vec_perf_accept),
       .sxrv_perf_dispatch_o(vec_perf_dispatch),
       .sxrv_perf_dual_o  (vec_perf_dual),
@@ -289,10 +299,11 @@ module tb_sxrv_soc;
       .disp_req_i        (vec_disp_req),
       .done_valid_o      (vec_done_valid),
       .done_o            (vec_done),
-      .kill_i            (1'b0),
-      // No kill in this bench, so the committed mask is never sampled. It is still given the identity,
-      // which is what the renamer holds from reset, rather than left dangling.
-      .arch_bm_i         ((sxrv_pkg::VRF_PHYS_SIM'($unsigned(64'h1) << sxrv_pkg::ARCH_VREGS)) - 1'b1),
+      .kill_i            (vec_kill),
+      // The committed map image travels with the sequencer kill (fault recovery or an
+      // external flush), so the lanes' readiness tables keep exactly the architectural
+      // registers after a squash instead of an identity map that only matched reset.
+      .arch_bm_i         (vec_arch_bm),
       .st_commit_valid_i (vec_st_commit_valid),
       .st_commit_idx_i   (vec_st_commit_idx),
       .st_commit_xid_i   (vec_st_commit_xid),
@@ -371,9 +382,18 @@ module tb_sxrv_soc;
       .dma_ack_i         ('0),
       .frm_i             (3'b000),
       .vxrm_i            (2'b00),
+      .pr_free_valid_i   (vec_pr_free_valid),
+      .pr_free_id_i      (vec_pr_free_id),
+      .pr_alloc_valid_i  (vec_pr_alloc_valid),
+      .pr_alloc_id_i     (vec_pr_alloc_id),
       .perf_elem_o       (vec_perf_elem),
       .perf_compute_o    (vec_perf_compute),
-      .perf_stall_o      (vec_perf_stall)
+      .perf_stall_o      (vec_perf_stall),
+      .perf_mask_ops_o   (),
+      .perf_mask_hits_o  (),
+      .perf_mask_windows_o(),
+      .perf_mask_busy_o  (),
+      .perf_mask_inval_o ()
   );
 
   logic [VEC_DW-1:0] vec_rdata;
