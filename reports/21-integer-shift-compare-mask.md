@@ -2686,3 +2686,65 @@ collision).  The RAT serial allocator, stored group-bitmap VIQ ready scan and
 target-node STA of the CSA multiplier, SFU/cross-lane shared-port optimization, and
 GEMM+Softmax milestone 3 (online Softmax + double-buffered matrix stream) remain the
 next performance/architecture items.
+
+
+## 21.42 GEMM+Softmax milestone 3: online Softmax across a double-buffered FP8 matrix stream
+
+`verif/tb_sxrv_diff.sv` now carries the three-panel acceptance (`180 -> 189 checks`),
+and the matrix-stream descriptor validator in `rtl/sxrv/sxrv_mx_stream.sv` accepts
+`MXF_FP8` (3) beside `MXF_INT8` (4).  The feed already expands each packed byte into the
+low byte of a 32-bit operand word (the upper bytes decode as FP8 zero), so the existing
+FP8 FEDP rail produces a binary32 accumulator and no new matrix datapath was required.
+
+The differential bench attaches the DMA AXI master to a second 256 KiB AXI RAM holding
+three stream descriptors and the packed E4M3 A/B panels (four K=4 blocks per panel, K=16
+per panel).  Each panel is produced into accumulator 3 by
+`mxstream.start -> 4 x vmmacc.s -> mxstream.wait`, read into the VRF with two `vmread`
+half-tiles, and folded into an 8-row online Softmax whose running state stays in the
+VRF: v1..v8 hold row maxima, v9..v16 row sums, v17..v24 24-column row outputs, v25/v26
+the two half-tiles, v27..v29 temporaries, v30 `vid`, v31 zero, and v0 the current
+8-column segment mask.  For each row the chain is `vfredmax` seeded with the running
+maximum, `exp(old_m - new_m)` broadcast over 32 lanes to rescale the accumulated outputs
+and sums, `exp(x - new_m)`, `vfredosum` into the running sum, then `vslideup` plus
+vma=0 masked integer `vadd` to insert the eight new exponentials into the right column
+segment while preserving every earlier panel.  After the third panel `vsfu.rcp` and
+`vfmul` normalize each row in place.  The only vector-memory transaction in the whole
+sequence is the final 8 x 24 store (one 96-byte row inside each 64-byte-aligned 128-byte
+slot); the panel loop recorded zero vector AR/AW handshakes and the slot padding and
+guard words retained their sentinels.
+
+The reference decodes the identical FP8 bytes, forms each panel score in binary64, runs
+the same online recurrence (max, rescale, sum) across all three panels and normalizes.
+Measured: **max absolute error 1.661e-06**, **max row-mass error 5.801e-06**, scale
+range `[0.0821, 1.0]` with 16 nontrivial updates (every row's two later panels), 12
+logical stream blocks, 24 feed commits, 48 FEDP-active cycles and **54 cycles of
+DMA/MXU busy overlap**.  The checks cover no fault, no intermediate vector memory
+traffic, stream block/commit/FEDP counts, overlap > 0, nontrivial rescaling in the
+reference, output accuracy, per-row mass, sentinel/padding preservation and final store
+completion.
+
+Two test-authoring faults were caught by the machine and are worth recording: a
+`vrgather.vx` with `vd == vs2` is an illegal register-group encoding and faults precisely
+(the first pass had tried to broadcast in place), and a 96-byte row stride put row 1 at
+`...F460`, which fails the AXI model's beat-alignment assertion; the fixes use a distinct
+temporary for the broadcast and a 128-byte aligned output stride.  Focused verification
+after this step: `make sim-diff` **189/0** (the new block adds 9 checks and the full
+differential run takes about 7m26s wall on the simulation core); `make lint` clean;
+`make overlay` verifies all 9 patches; `make anchors` passes all 6 anchors;
+`make gen-check` clean; `make sim` remains **918/0** (sequencer 349/0, peripherals
+66/0, lane 166/0, groupscore 56/0, PTW 46/0, xlate 35/0, mask unit 27/0, HBLSU AR
+40/0, HBLSU 389/0 at the three ST_FIFO depths, HOLSU 107/0, core 703/0 and 918/0) and
+`make sim-mx` passes all eight matrix/DMA benches (its last feed bench is 43/0).
+
+Remaining boundaries after this step: milestone 3 is verified as a software-visible
+instruction sequence over the existing matrix-stream and VFU/SFU engines, not as a fused
+background-epilogue hardware path: each panel's online update runs after the stream
+wait, while the double-buffered overlap measured here is DMA versus MXU inside the
+panel's K blocks.  The remaining roadmap items are target-process STA of `MUL_IMPL=0`
+(segmented) versus `MUL_IMPL=1` (CSA) for WNS/TNS, power and reachable frequency at the
+target SDC and register boundary before changing the default, and SFU/cross-lane
+shared-port optimization (the VFU/SFU/permutation VRF read and write port arbitration).
+Earlier boundaries still stand: an older scalar fault that resolves after younger vector
+retirement is not rolled back, HBLSU store prestart/write-bus faults are not converted, a
+rejected-issue CV-X-IF writeback can collide with a returning scalar result, and the RAT
+serial allocator and stored group-bitmap VIQ ready scan await target-node timing.

@@ -2553,9 +2553,13 @@ The instruction encodings reuse the existing custom-1 space with bit 31 set:
   the descriptor pointer in `rs1`. Its 32-byte memory descriptor reinterprets the DMA
   layout: `a_base[63:0]`, `b_base[127:64]`, `a_stride[159:128]`, `b_stride[191:160]`,
   `blocks[207:192]`, `k_steps[26]`, `k_last[27]`, `format[226:224]`, `flags[29]`,
-  matching tag `[30]` and `first_panel[31] bit 0`. The first version requires packed INT8,
-  64-byte-aligned bases/strides, `flags = 0`, `k_steps/k_last` in 1..8, matching
-  descriptor/start tags, non-overflowing addresses and one active stream.
+  matching tag `[30]` and `first_panel[31] bit 0`. The validator accepts packed INT8 (4)
+  or packed FP8 E4M3 (3), requires 64-byte-aligned bases/strides, `flags = 0`,
+  `k_steps/k_last` in 1..8, matching descriptor/start tags, non-overflowing addresses and
+  one active stream. The feed expands one packed byte into the low byte of each 32-bit
+  operand word, which feeds both the exact INT8 path and the FP8 FEDP path (upper bytes
+  decode as FP8 zero); `verif/tb_sxrv_diff.sv` exercises the FP8 stream through the full
+  online-Softmax integration (reports/21 section 21.42).
 * `mxstream.wait` is custom-1 `dma.wait` with bit 31 = 1 and the group tag in bits
   `[30:28]`. It is completed at the VIQ head without dispatch, and its group slot is
   acknowledged only on retirement, through a separate `mxwait_ack` signal rather than the

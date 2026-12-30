@@ -10,7 +10,7 @@
 //   blocks                         number of logical K-blocks (1..65535)
 //   k_steps, k_last                K words per ordinary block and for the final block (1..8;
 //                                  k_last = 0 repeats k_steps)
-//   format                         MXF_INT8 (4)
+//   format                         MXF_INT8 (4) or MXF_FP8 (3)
 //   flags                          must be zero in this first version
 //   completion tag                 must equal the tag carried by mxstream.start
 //   first_panel                    starting physical panel (alternates each block)
@@ -144,7 +144,8 @@ module sxrv_mx_stream #(
     p_ok = (p_blocks != 16'd0) &&
            (p_k_steps8 >= 8'd1) && (p_k_steps8 < 8'd9) &&
            ((p_k_last8 == 8'd0) || ((p_k_last8 >= 8'd1) && (p_k_last8 < 8'd9))) &&
-           (p_format == 3'(sxrv_mx_pkg::MXF_INT8)) &&
+           ((p_format == 3'(sxrv_mx_pkg::MXF_INT8)) ||
+            (p_format == 3'(sxrv_mx_pkg::MXF_FP8))) &&
            (p_flags == 8'd0) &&
            (aux_desc_data_i[231:227] == 5'd0) &&
            (aux_desc_data_i[247:243] == 5'd0) &&

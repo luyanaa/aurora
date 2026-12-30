@@ -102,6 +102,17 @@ module tb_sxrv_diff;
   logic [4:0]            viq_count;
   logic [7:0]            free_pr;
   logic [31:0]           perf_accept, perf_dispatch, perf_dual, perf_fence;
+  // DMA AXI master (matrix-stream descriptors and A/B operand reads).
+  logic [AXI_ID-1:0]     dma_arid, dma_rid, dma_awid, dma_bid;
+  logic [31:0]           dma_araddr, dma_awaddr;
+  logic [7:0]            dma_arlen, dma_awlen;
+  logic [2:0]            dma_arsize, dma_awsize;
+  logic [1:0]            dma_arburst, dma_awburst, dma_rresp, dma_bresp;
+  logic                  dma_arvalid, dma_arready, dma_rlast, dma_rvalid, dma_rready;
+  logic                  dma_awvalid, dma_awready, dma_wlast, dma_wvalid, dma_wready;
+  logic                  dma_bvalid, dma_bready;
+  logic [AXI_W-1:0]      dma_rdata, dma_wdata;
+  logic [AXI_W/8-1:0]    dma_wstrb;
 
   sxrv_core #(
       .N_LANES   (SIM_LANES),
@@ -168,38 +179,38 @@ module tb_sxrv_diff;
       .axi_bresp_i       (bresp),
       .axi_bvalid_i      (bvalid),
       .axi_bready_o      (bready),
-      // The DMA's port: this build has no DMA client, so the channel is tied idle. A `dma.2d`
-      // started here would wait forever for an `arready` that nothing drives - which is honest, and
-      // why the comment is here rather than a silent zero.
-      .dma_arid_o        (),
-      .dma_araddr_o      (),
-      .dma_arlen_o       (),
-      .dma_arsize_o      (),
-      .dma_arburst_o     (),
-      .dma_arvalid_o     (),
-      .dma_arready_i     (1'b0),
-      .dma_rid_i         ('0),
-      .dma_rdata_i       ('0),
-      .dma_rresp_i       (2'b00),
-      .dma_rlast_i       (1'b0),
-      .dma_rvalid_i      (1'b0),
-      .dma_rready_o      (),
-      .dma_awid_o        (),
-      .dma_awaddr_o      (),
-      .dma_awlen_o       (),
-      .dma_awsize_o      (),
-      .dma_awburst_o     (),
-      .dma_awvalid_o     (),
-      .dma_awready_i     (1'b0),
-      .dma_wdata_o       (),
-      .dma_wstrb_o       (),
-      .dma_wlast_o       (),
-      .dma_wvalid_o      (),
-      .dma_wready_i      (1'b0),
-      .dma_bid_i         ('0),
-      .dma_bresp_i       (2'b00),
-      .dma_bvalid_i      (1'b0),
-      .dma_bready_o      (),
+      // The DMA's own AXI port: stream descriptors and packed A/B operand panels are preloaded
+      // in a separate backing store, so the matrix stream can run without touching the vector
+      // test's array memory. The panel destinations are internal MXU windows, not memory writes.
+      .dma_arid_o        (dma_arid),
+      .dma_araddr_o      (dma_araddr),
+      .dma_arlen_o       (dma_arlen),
+      .dma_arsize_o      (dma_arsize),
+      .dma_arburst_o     (dma_arburst),
+      .dma_arvalid_o     (dma_arvalid),
+      .dma_arready_i     (dma_arready),
+      .dma_rid_i         (dma_rid),
+      .dma_rdata_i       (dma_rdata),
+      .dma_rresp_i       (dma_rresp),
+      .dma_rlast_i       (dma_rlast),
+      .dma_rvalid_i      (dma_rvalid),
+      .dma_rready_o      (dma_rready),
+      .dma_awid_o        (dma_awid),
+      .dma_awaddr_o      (dma_awaddr),
+      .dma_awlen_o       (dma_awlen),
+      .dma_awsize_o      (dma_awsize),
+      .dma_awburst_o     (dma_awburst),
+      .dma_awvalid_o     (dma_awvalid),
+      .dma_awready_i     (dma_awready),
+      .dma_wdata_o       (dma_wdata),
+      .dma_wstrb_o       (dma_wstrb),
+      .dma_wlast_o       (dma_wlast),
+      .dma_wvalid_o      (dma_wvalid),
+      .dma_wready_i      (dma_wready),
+      .dma_bid_i         (dma_bid),
+      .dma_bresp_i       (dma_bresp),
+      .dma_bvalid_i      (dma_bvalid),
+      .dma_bready_o      (dma_bready),
       // The core exports the bitmap but not its retirement: the acknowledge comes from its own
       // queue, and `dma_kind` never leaves the queue either.
       .dma_done_o        (),
@@ -273,6 +284,53 @@ module tb_sxrv_diff;
       .tb_addr_i (ram_tb_addr),
       .tb_data_i (ram_tb_wdata),
       .tb_rdata_o(ram_tb_rdata)
+  );
+
+  logic dma_ram_tb_we;
+  logic [31:0] dma_ram_tb_addr;
+  logic [7:0] dma_ram_tb_wdata, dma_ram_tb_rdata;
+
+  sxrv_axi_ram #(
+      .DATA_W   (AXI_W),
+      .ID_W     (AXI_ID),
+      .LATENCY  (4),
+      .BASE_ADDR(32'h0000_0000)
+  ) i_dma_ram (
+      .clk_i     (clk),
+      .rst_ni    (rst_n),
+      .arid_i    (dma_arid),
+      .araddr_i  (dma_araddr),
+      .arlen_i   (dma_arlen),
+      .arsize_i  (dma_arsize),
+      .arburst_i (dma_arburst),
+      .arvalid_i (dma_arvalid),
+      .arready_o (dma_arready),
+      .rid_o     (dma_rid),
+      .rdata_o   (dma_rdata),
+      .rresp_o   (dma_rresp),
+      .rlast_o   (dma_rlast),
+      .rvalid_o  (dma_rvalid),
+      .rready_i  (dma_rready),
+      .awid_i    (dma_awid),
+      .awaddr_i  (dma_awaddr),
+      .awlen_i   (dma_awlen),
+      .awsize_i  (dma_awsize),
+      .awburst_i (dma_awburst),
+      .awvalid_i (dma_awvalid),
+      .awready_o (dma_awready),
+      .wdata_i   (dma_wdata),
+      .wstrb_i   (dma_wstrb),
+      .wlast_i   (dma_wlast),
+      .wvalid_i  (dma_wvalid),
+      .wready_o  (dma_wready),
+      .bid_o     (dma_bid),
+      .bresp_o   (dma_bresp),
+      .bvalid_o  (dma_bvalid),
+      .bready_i  (dma_bready),
+      .tb_we_i   (dma_ram_tb_we),
+      .tb_addr_i (dma_ram_tb_addr),
+      .tb_data_i (dma_ram_tb_wdata),
+      .tb_rdata_o(dma_ram_tb_rdata)
   );
 
   // ---------------------------------------------------------------------------
@@ -470,6 +528,64 @@ module tb_sxrv_diff;
     end
   endtask
 
+  task automatic wr64_dma(input logic [31:0] addr, input logic [63:0] data);
+    for (int unsigned k = 0; k < 8; k++) begin
+      @(negedge clk);
+      dma_ram_tb_we    = 1'b1;
+      dma_ram_tb_addr  = addr + 32'(k);
+      dma_ram_tb_wdata = data[k*8 +: 8];
+    end
+    @(negedge clk);
+    dma_ram_tb_we = 1'b0;
+  endtask
+
+  task automatic wr32_dma(input logic [31:0] addr, input logic [31:0] data);
+    for (int unsigned k = 0; k < 4; k++) begin
+      @(negedge clk);
+      dma_ram_tb_we    = 1'b1;
+      dma_ram_tb_addr  = addr + 32'(k);
+      dma_ram_tb_wdata = data[k*8 +: 8];
+    end
+    @(negedge clk);
+    dma_ram_tb_we = 1'b0;
+  endtask
+
+  // FP8 E4M3 helpers for the online-Softmax matrix-stream test. The matrix stream expands
+  // each packed byte into one live byte per 32-bit word (upper three bytes zero, which decode
+  // as FP8 zero), so the same byte array is both the operand image and the reference source.
+  function automatic logic [7:0] fp8_of_real(input real v);
+    logic [9:0] r;
+    begin
+      r = sxrv_pkg::sxrv_f32_to_fp8(sxrv_pkg::sxrv_real_to_f32(v), 1'b0);
+      return r[7:0];
+    end
+  endfunction
+
+  function automatic real fp8_to_real(input logic [7:0] b);
+    return sxrv_pkg::sxrv_f32_to_real(sxrv_pkg::sxrv_fp8_to_f32(b, 1'b0));
+  endfunction
+
+  // Panel p's operand values: A scales with (p+1), so every panel multiplies its base scores
+  // by (p+1) and the running row maximum strictly rises. B's columns rotate by panel so the
+  // winning column changes even while the score set keeps its shape.
+  function automatic logic [7:0] online_a_byte(input int p, input int k, input int m);
+    real v;
+    begin
+      v = real'(1 + ((m + 2*k) % 4)) * 0.125 * real'(p + 1);
+      return fp8_of_real(v);
+    end
+  endfunction
+
+  function automatic logic [7:0] online_b_byte(input int p, input int k, input int c);
+    int ce;
+    real v;
+    begin
+      ce = (c + 3*p) % 8;
+      v = real'(1 + ((2*k + 3*ce) % 4)) * 0.125;
+      return fp8_of_real(v);
+    end
+  endfunction
+
   // Instruction encoders for the targeted differential section. The vector words are the
   // RVV 1.0 OP-V encodings; the CSR words are SYSTEM instructions the sequencer owns in
   // CSR_INTERNAL mode.
@@ -490,6 +606,32 @@ module tb_sxrv_diff;
                                             input logic [4:0] vd, input logic [4:0] vs2,
                                             input logic [4:0] vs1);
     return {f6, vm, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // Masked integer add: vd = vs2 + vs1 where v0 is set (vma=0 keeps the old vd elsewhere).
+  function automatic logic [31:0] enc_vop_masked(input logic [5:0] f6,
+                                                 input logic [4:0] vd,
+                                                 input logic [4:0] vs2,
+                                                 input logic [4:0] vs1);
+    return {f6, 1'b0, vs2, vs1, sxrv_pkg::F3_OPIVV, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // Matrix-stream instructions: the bit-31-set custom-1 family used by the matrix stream.
+  function automatic logic [31:0] enc_mxstart(input logic [2:0] tag, input logic [4:0] rs1);
+    return {1'b1, tag, 2'b00, 1'b0, 5'b0, rs1, sxrv_pkg::C1_DMA2D, 5'b0,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  function automatic logic [31:0] enc_mxwait(input logic [2:0] tag, input logic [4:0] rd);
+    return {1'b1, tag, 2'b00, 1'b0, 5'b0, 5'b0, sxrv_pkg::C1_DMA_WAIT, rd,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  function automatic logic [31:0] enc_mxvmmacc(input logic [2:0] tag, input logic [4:0] k,
+                                               input logic [2:0] acc, input logic store,
+                                               input logic load, input logic [2:0] fmt);
+    return {1'b1, tag, 2'b00, 1'b1, fmt, 1'b0, 1'b0, k, sxrv_pkg::C1_VMMACC,
+            {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
   function automatic logic [31:0] enc_vnclip_wi(input logic [4:0] vd,
@@ -650,6 +792,27 @@ module tb_sxrv_diff;
     end
   endtask
 
+  // Wait until the matrix-stream group, producer and feed panels have fully returned to idle.
+  task automatic wait_stream_clean(input int unsigned limit);
+    int guard;
+    guard = 0;
+    while ((busy || !empty || dut.i_backend.mx_group_any ||
+            dut.i_backend.mx_stream_busy_sink ||
+            (dut.i_backend.mx_feed_panel_state != '0) ||
+            dut.i_backend.i_mx_group.cleanup_q) && (guard < limit)) begin
+      @(negedge clk);
+      guard++;
+    end
+    if (guard >= limit) begin
+      $display("FAIL wait_stream_clean timed out busy=%b empty=%b group=%b stream=%b panels=%b cleanup=%b",
+               busy, empty, dut.i_backend.mx_group_any,
+               dut.i_backend.mx_stream_busy_sink,
+               dut.i_backend.mx_feed_panel_state,
+               dut.i_backend.i_mx_group.cleanup_q);
+      errors = errors + 1;
+    end
+  endtask
+
   task automatic vset_config(input logic [63:0] vl, input logic [7:0] vtype);
     bit ok;
     logic [63:0] unused;
@@ -781,6 +944,23 @@ module tb_sxrv_diff;
     end
   end
 
+  // Matrix-stream observations used by the online-Softmax milestone: logical blocks produced
+  // and DMA/MXU busy-overlap cycles (the stream's double-buffer overlap).
+  int unsigned mx_prod_events;
+  int unsigned dma_mxu_overlap_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      mx_prod_events    <= 0;
+      dma_mxu_overlap_q <= 0;
+    end else begin
+      if (dut.i_backend.mx_prod_block_valid)
+        mx_prod_events <= mx_prod_events + 1;
+      if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy &&
+          dut.i_backend.mxu_busy_sink)
+        dma_mxu_overlap_q <= dma_mxu_overlap_q + 1;
+    end
+  end
+
   // ---------------------------------------------------------------------------
   // The golden array
   // ---------------------------------------------------------------------------
@@ -817,6 +997,9 @@ module tb_sxrv_diff;
     ram_tb_we  = 1'b0;
     ram_tb_addr= '0;
     ram_tb_wdata = '0;
+    dma_ram_tb_we = 1'b0;
+    dma_ram_tb_addr = '0;
+    dma_ram_tb_wdata = '0;
     last_we    = 1'b0;
     n_words    = 0;
 
@@ -4328,6 +4511,331 @@ module tb_sxrv_diff;
               max_err2 < 1.0e-4);
         check("targeted: matrix accumulator via vmread -> VRF Softmax totals to one",
               ((sum_out2 - 1.0) < 1.0e-4) && ((1.0 - sum_out2) < 1.0e-4));
+      end
+
+      // ---- GEMM+Softmax milestone 3: online Softmax across double-buffered matrix stream ----
+      // Three output panels are produced one after another by the hardware matrix-stream
+      // producer (four K=4 FP8 blocks each) into accumulator 3. Each panel is read straight
+      // into the VRF with vmread, and an 8-row online Softmax updates its running row maxima,
+      // row sums and rescaling factors entirely in vector registers. The only vector-memory
+      // traffic outside initialization is the final normalized 8 x 24 store; no panel scores
+      // or intermediate state are written to memory. The row state (max/sum/output) lives in
+      // v1..v24, the two half-tiles arrive in v25/v26, v27..v29 are temporaries, v30 is vid and
+      // v31 is the zero vector. The masked integer insert keeps v0 as the current 8-column
+      // segment mask while vma=0 preserves the other columns of v17..v24.
+      begin : online_softmax_stream_test
+        localparam logic [31:0] SM_INIT = 32'h8003_F900;
+        localparam logic [31:0] SM_OUT  = 32'h8003_F400;
+        localparam logic [31:0] DMA_A   = 32'h0001_0000;
+        localparam logic [31:0] DMA_B   = 32'h0001_2000;
+        localparam logic [31:0] DMA_DESC= 32'h0001_4000;
+        logic [63:0] unused_os;
+        logic [63:0] aw_word, bw_word, desc_w;
+        logic [31:0] got32;
+        bit lok_os;
+        int unsigned p, b, s, m, c, kk;
+        int unsigned row_off, srcreg, maxreg, sumreg, outreg;
+        int unsigned fc0, aw_before, ar_before, prod0, commits0, fedp0, overlap0;
+        int unsigned commits_delta, fedp_delta, overlap_delta;
+        real max_err_os, max_mass_err_os, mass_os, yv_os, err_os;
+        real ref_out [0:23];
+        real ref_score [0:23];
+        real ref_y [0:191];
+        real ref_m, ref_l, panel_max, new_m, scale_os, exp_os, sum_e;
+        real min_scale_os, max_scale_os;
+        int unsigned scale_updates;
+        int unsigned sentinel_bad;
+
+        fc0 = fault_count;
+        // Fill the output region and its two guards with sentinels before the vector stores.
+        for (m = 0; m < 258; m++)
+          wr32(SM_OUT - 32'd4 + 4*m, 32'hFACE_0000 + 32'(m));
+        wr32(SM_INIT, 32'hFF80_0000); // one -inf seed for the max reductions
+
+        // Packed FP8 E4M3 operand blocks: one byte per element, N=8 columns/rows per K-step,
+        // four K-steps per block, four blocks per panel. Each block is a 64-byte slot.
+        for (p = 0; p < 3; p++) begin
+          for (b = 0; b < 4; b++) begin
+            for (s = 0; s < 4; s++) begin
+              aw_word = 64'd0;
+              bw_word = 64'd0;
+              for (m = 0; m < 8; m++) begin
+                aw_word[m*8 +: 8] = online_a_byte(int'(p), int'(b*4 + s), int'(m));
+                bw_word[m*8 +: 8] = online_b_byte(int'(p), int'(b*4 + s), int'(m));
+              end
+              wr64_dma(DMA_A + p*256 + b*64 + s*8, aw_word);
+              wr64_dma(DMA_B + p*256 + b*64 + s*8, bw_word);
+            end
+          end
+          wr64_dma(DMA_DESC + p*64,      {32'd0, 32'(DMA_A + p*256)});
+          wr64_dma(DMA_DESC + p*64 + 8,  {32'd0, 32'(DMA_B + p*256)});
+          wr64_dma(DMA_DESC + p*64 + 16, {32'd64, 32'd64});
+          // first_panel=0, tag=0, flags=0, format=MXF_FP8(3), k_last=0, k_steps=4, blocks=4
+          desc_w = {8'd0, 8'd0, 8'd0, {5'd0, 3'(sxrv_mx_pkg::MXF_FP8)},
+                    8'd0, 8'd4, 16'd4};
+          wr64_dma(DMA_DESC + p*64 + 24, desc_w);
+        end
+
+        // Initial state: vid = 0..31, zero = 0, running max = -inf, sums and outputs = 0.
+        vset_config(64'd32, 8'h10); // SEW32, LMUL1, vta=0, vma=0
+        issue_word(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, 5'd30, 5'd0, 5'd17),
+                   64'd0, 64'd0, unused_os, lok_os); // vid.v v30
+        issue_word(enc_vop(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV,
+                           5'd31, 5'd30, 5'd30),
+                   64'd0, 64'd0, unused_os, lok_os); // v31 = 0
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd1, 5'd10), 64'(SM_INIT),
+                   64'd0, unused_os, lok_os);
+        // vrgather's source and destination may not overlap: copy lane 0 through v2 first.
+        issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX, 5'd2, 5'd1, 5'd10),
+                   64'd0, 64'd0, unused_os, lok_os); // broadcast lane 0 (-inf) to v2
+        issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX, 5'd1, 5'd2, 5'd10),
+                   64'd0, 64'd0, unused_os, lok_os); // ... and into v1
+        for (m = 3; m <= 8; m++)
+          issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX, 5'(m), 5'd1, 5'd10),
+                     64'd0, 64'd0, unused_os, lok_os);
+        for (m = 9; m <= 24; m++)
+          issue_word(enc_vop(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV,
+                             5'(m), 5'd31, 5'd31),
+                     64'd0, 64'd0, unused_os, lok_os);
+
+        aw_before = aw_n;
+        ar_before = ar_n;
+        prod0     = mx_prod_events;
+        commits0  = dut.i_backend.mx_feed_commits;
+        fedp0     = dut.i_backend.mxu_fedp_sink;
+        overlap0  = dma_mxu_overlap_q;
+
+        for (p = 0; p < 3; p++) begin
+          // One independent matrix-stream descriptor and four K=4 FP8 consumer passes.
+          vset_config(64'd8, 8'h10);
+          issue_word(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, 3'd3, 1'b0),
+                     64'd0, 64'd0, unused_os, lok_os);
+          issue_word(enc_mxstart(3'd0, 5'd10), 64'(DMA_DESC + p*64),
+                     64'd0, unused_os, lok_os);
+          for (b = 0; b < 4; b++)
+            issue_word(enc_mxvmmacc(3'd0, 5'd4, 3'd3, 1'b0, (b == 0),
+                                    3'(sxrv_mx_pkg::MXF_FP8)),
+                       64'd0, 64'd0, unused_os, lok_os);
+          issue_word(enc_mxwait(3'd0, 5'd0), 64'd0, 64'd0, unused_os, lok_os);
+          wait_stream_clean(40000);
+
+          // Read the committed 8x8 FP32 accumulator as two 4x8 half-tiles.
+          vset_config(64'd32, 8'h10);
+          issue_word(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd25, 3'd3, 1'b0),
+                     64'd0, 64'd0, unused_os, lok_os);
+          issue_word(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd26, 3'd3, 1'b1),
+                     64'd0, 64'd0, unused_os, lok_os);
+
+          // v0 = mask for this panel's eight output columns: (vid - 8p) <= 7.
+          issue_word(enc_vop(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVX,
+                             5'd29, 5'd30, 5'd10), 64'(p*8),
+                     64'd0, unused_os, lok_os);
+          issue_word(enc_vop(6'h1C, sxrv_pkg::F3_OPIVI, 5'd0, 5'd29, 5'd7),
+                     64'd0, 64'd0, unused_os, lok_os); // vmsleu.vi v0,v29,7
+
+          for (m = 0; m < 8; m++) begin
+            row_off = (m % 4) * 8;
+            srcreg  = (m < 4) ? 25 : 26;
+            maxreg  = 1 + m;
+            sumreg  = 9 + m;
+            outreg  = 17 + m;
+            vset_config(64'd8, 8'h10);
+            // Extract row m of this 4x8 half-tile into v27[0..7].
+            issue_word(enc_vop(6'h0f, sxrv_pkg::F3_OPIVX,
+                               5'd27, 5'(srcreg), 5'd10), 64'(row_off),
+                       64'd0, unused_os, lok_os);
+            if (p == 0) begin
+              // First panel initializes the max and sum states (no -inf exponent).
+              issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX,
+                                 5'd28, 5'(maxreg), 5'd10), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vop(6'h07, sxrv_pkg::F3_OPFVV,
+                                 5'(maxreg), 5'd27, 5'd28), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX,
+                                 5'd29, 5'(maxreg), 5'd10), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV,
+                                 5'd27, 5'd27, 5'd29), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vsfu(6'd0, 5'd27, 5'd27), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vop(6'h03, sxrv_pkg::F3_OPFVV,
+                                 5'(sumreg), 5'd27, 5'd31), 64'd0,
+                         64'd0, unused_os, lok_os);
+            end else begin
+              // Running max update, rescale factor exp(old_m - new_m), and rescaling of the
+              // accumulated panel outputs/sums before appending this panel's exponentials.
+              // vrgather's destination must not alias its source, so old/new max use v28/v29.
+              vset_config(64'd32, 8'h10);
+              issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX,
+                                 5'd28, 5'(maxreg), 5'd10), 64'd0,
+                         64'd0, unused_os, lok_os); // old max in all 32 lanes
+              vset_config(64'd8, 8'h10);
+              issue_word(enc_vop(6'h07, sxrv_pkg::F3_OPFVV,
+                                 5'(maxreg), 5'd27, 5'd28), 64'd0,
+                         64'd0, unused_os, lok_os);
+              vset_config(64'd32, 8'h10);
+              issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX,
+                                 5'd29, 5'(maxreg), 5'd10), 64'd0,
+                         64'd0, unused_os, lok_os); // new max in all 32 lanes
+              issue_word(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV,
+                                 5'd28, 5'd28, 5'd29), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vsfu(6'd0, 5'd28, 5'd28), 64'd0,
+                         64'd0, unused_os, lok_os); // scale in all 32 lanes
+              issue_word(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV,
+                                 5'(outreg), 5'(outreg), 5'd28), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV,
+                                 5'd28, 5'(sumreg), 5'd28), 64'd0,
+                         64'd0, unused_os, lok_os);
+              vset_config(64'd8, 8'h10);
+              issue_word(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV,
+                                 5'd27, 5'd27, 5'd29), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vsfu(6'd0, 5'd27, 5'd27), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vop(6'h03, sxrv_pkg::F3_OPFVV,
+                                 5'd29, 5'd27, 5'd31), 64'd0,
+                         64'd0, unused_os, lok_os);
+              issue_word(enc_vop(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV,
+                                 5'(sumreg), 5'd28, 5'd29), 64'd0,
+                         64'd0, unused_os, lok_os);
+            end
+            // Append the eight new exponentials into out[m]'s panel segment. vslideup moves
+            // v27[0..7] to lanes 8p..8p+7 and the masked integer add copies only those lanes
+            // (vma=0 preserves every earlier panel and leaves the rest untouched).
+            vset_config(64'd32, 8'h10);
+            issue_word(enc_vop(6'h0e, sxrv_pkg::F3_OPIVX,
+                               5'd29, 5'd27, 5'd10), 64'(p*8),
+                       64'd0, unused_os, lok_os);
+            issue_word(enc_vop_masked(sxrv_pkg::F6_VADD,
+                                      5'(outreg), 5'd29, 5'd31),
+                       64'd0, 64'd0, unused_os, lok_os);
+          end
+        end
+
+        commits_delta = dut.i_backend.mx_feed_commits - commits0;
+        fedp_delta    = dut.i_backend.mxu_fedp_sink - fedp0;
+        overlap_delta = dma_mxu_overlap_q - overlap0;
+        check("online-softmax: three panels raised no fault", fault_count == fc0);
+        check("online-softmax: vector memory had no intermediate reads or writes",
+              (ar_n == ar_before) && (aw_n == aw_before));
+        check("online-softmax: stream produced and fed 12 logical blocks",
+              ((mx_prod_events - prod0) == 12) &&
+              (commits_delta == 24) && (fedp_delta == 48));
+        check("online-softmax: double-buffered stream overlapped DMA with MXU",
+              overlap_delta > 0);
+
+        // Divide every row's accumulated numerators by its final row sum in the VRF.
+        vset_config(64'd32, 8'h10);
+        for (m = 0; m < 8; m++) begin
+          sumreg = 9 + m;
+          outreg = 17 + m;
+          issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVX,
+                             5'd27, 5'(sumreg), 5'd10), 64'd0,
+                     64'd0, unused_os, lok_os);
+          issue_word(enc_vsfu(6'd3, 5'd27, 5'd27), 64'd0,
+                     64'd0, unused_os, lok_os); // 1 / row sum
+          issue_word(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV,
+                             5'(outreg), 5'(outreg), 5'd27), 64'd0,
+                     64'd0, unused_os, lok_os);
+        end
+
+        // The only vector stores in this test: eight rows of 24 final probabilities.
+        vset_config(64'd24, 8'h10);
+        for (m = 0; m < 8; m++)
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'(17 + m), 5'd10),
+                     64'(SM_OUT + m*128), 64'd0, unused_os, lok_os);
+
+        // Reference: decode the exact same FP8 bytes, run the online recurrence in binary64
+        // (max, exp rescale, running sum) across the three panels, then normalize.
+        max_err_os = 0.0;
+        max_mass_err_os = 0.0;
+        min_scale_os = 1.0;
+        max_scale_os = 1.0;
+        scale_updates = 0;
+        for (m = 0; m < 8; m++) begin
+          ref_m = -1.0e30;
+          ref_l = 0.0;
+          for (c = 0; c < 24; c++) ref_out[c] = 0.0;
+          for (p = 0; p < 3; p++) begin
+            for (c = 0; c < 8; c++) begin
+              ref_score[c] = 0.0;
+              for (b = 0; b < 4; b++)
+                for (s = 0; s < 4; s++) begin
+                  kk = b*4 + s;
+                  ref_score[c] = ref_score[c] +
+                    fp8_to_real(online_a_byte(int'(p), int'(kk), int'(m))) *
+                    fp8_to_real(online_b_byte(int'(p), int'(kk), int'(c)));
+                end
+            end
+            panel_max = ref_score[0];
+            for (c = 1; c < 8; c++)
+              if (ref_score[c] > panel_max) panel_max = ref_score[c];
+            new_m = (panel_max > ref_m) ? panel_max : ref_m;
+            if (p == 0) begin
+              scale_os = 0.0;
+              ref_l = 0.0;
+            end else begin
+              scale_os = $exp(ref_m - new_m);
+              if (scale_os < min_scale_os) min_scale_os = scale_os;
+              if (scale_os > max_scale_os) max_scale_os = scale_os;
+              if ((scale_os < 0.99) || (scale_os > 1.01)) scale_updates++;
+              for (c = 0; c < 24; c++) ref_out[c] = ref_out[c] * scale_os;
+              ref_l = ref_l * scale_os;
+            end
+            sum_e = 0.0;
+            for (c = 0; c < 8; c++) begin
+              exp_os = $exp(ref_score[c] - new_m);
+              ref_out[p*8 + c] = exp_os;
+              sum_e = sum_e + exp_os;
+            end
+            ref_l = ref_l + sum_e;
+            ref_m = new_m;
+          end
+          mass_os = 0.0;
+          for (c = 0; c < 24; c++) begin
+            ref_y[m*24 + c] = ref_out[c] / ref_l;
+            rd32(SM_OUT + m*128 + c*4, got32);
+            yv_os = sxrv_pkg::sxrv_f32_to_real(got32);
+            err_os = yv_os - ref_y[m*24 + c];
+            if (err_os < 0.0) err_os = -err_os;
+            if (err_os > max_err_os) max_err_os = err_os;
+            mass_os = mass_os + yv_os;
+          end
+          err_os = mass_os - 1.0;
+          if (err_os < 0.0) err_os = -err_os;
+          if (err_os > max_mass_err_os) max_mass_err_os = err_os;
+        end
+
+        sentinel_bad = 0;
+        rd32(SM_OUT - 32'd4, got32);
+        if (got32 !== 32'hFACE_0000) sentinel_bad++;
+        rd32(SM_OUT + 32'd1024, got32);
+        if (got32 !== 32'hFACE_0101) sentinel_bad++;
+        // Each row is stored into a 96-byte prefix of its 128-byte 64B-aligned slot; the
+        // 32-byte padding between rows and the trailing guard must stay at their sentinels.
+        for (m = 0; m < 8; m++)
+          for (c = 24; c < 32; c++) begin
+            rd32(SM_OUT + m*128 + c*4, got32);
+            if (got32 !== (32'hFACE_0000 + 32'(m*32 + c + 1))) sentinel_bad++;
+          end
+
+        $display("  online softmax stream: max_abs_err=%0.3e max_mass_err=%0.3e scale=[%0.4f,%0.4f] updates=%0d panels_events=%0d dma_mxu_overlap=%0d",
+                 max_err_os, max_mass_err_os, min_scale_os, max_scale_os,
+                 scale_updates, mx_prod_events - prod0, overlap_delta);
+        check("online-softmax: reference panels exercised nontrivial rescaling",
+              (scale_updates > 0) && (min_scale_os < 0.95));
+        check("online-softmax: 8x24 normalized output matches FP64 online reference",
+              max_err_os < 2.0e-4);
+        check("online-softmax: each of the eight output rows totals to one",
+              max_mass_err_os < 1.0e-4);
+        check("online-softmax: final stores touched only the 768-byte output region",
+              sentinel_bad == 0);
+        check("online-softmax: final vector stores reached memory",
+              aw_n > aw_before);
       end
 
     end

@@ -332,9 +332,14 @@ OP-V passthrough, `sxrv_trap_o`/`sxrv_redirect_o` kill speculative VIQ entries o
 trap/redirect edge, and `soc-irq` (41/0, 3191 cycles, `+lat=16`) checks pending
 interrupt-before-load, load-fault-before-interrupt (vstart 128 preserved), scalar-trap
 killing a completed speculative VFU `vadd`, and older-vector survival plus wrong-path
-suppression across a mispredicted `jalr`.  Existing SoC tests stay green with the commit
-gate: smoke 25/0, `soc-vs` 12/0, stream 11/0, gather 11/0, `soc-trap` 21/0.
-Current counts: lane 166 / core 918 / differential 180; HOLSU 107/0;
+suppression across a mispredicted `jalr`.  §21.42 completes GEMM+Softmax milestone 3:
+`mxstream` now accepts packed FP8 E4M3 descriptors and a three-panel, 8-row online
+Softmax runs from `vmmacc.s`/`vmread` through VRF max/sum/rescale state to the final
+normalized store with no intermediate memory writeback (max error 1.661e-06, max mass
+error 5.801e-06, 54 cycles of DMA/MXU stream overlap; differential 189).
+Existing SoC tests stay green with the commit gate: smoke 25/0, `soc-vs` 12/0, stream
+11/0, gather 11/0, `soc-trap` 21/0.
+Current counts: lane 166 / core 918 / differential 189; HOLSU 107/0;
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
 `sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-perm` 33/0; `sim-mask-cache`
