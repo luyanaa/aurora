@@ -7198,6 +7198,11 @@ module tb_sxrv_core #(
       int unsigned ops1, hits1, win1, busy1, inv1, dc1, dmc1, ds1;
       int unsigned ops2, hits2, win2, busy2, inv2, dc2, dmc2, ds2;
       int unsigned nsc1, esc1;
+      int unsigned mix_cyc;
+      int unsigned wnsc0, wnsc1, wesc0, wesc1;
+      int unsigned mix_bad4, mix_bad5;
+      real mix_err, mix_want, mix_bound;
+      logic [63:0] mix_got;
       int unsigned fc0, bad;
       bit ok;
 
@@ -7313,17 +7318,24 @@ module tb_sxrv_core #(
       ds2 = perf_mask_dispatch_stall;
 
       // ---- mixed narrowing + SFU kernel for shared-port contention ----
-      issue(enc_vld32(5'd1, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_32);
-      issue(enc_vld32(5'd2, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_32);
-      issue(enc_vld32(5'd3, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_32);
+      // FP32 source for the SFU: alternating 1.0 and 0.0 words in the old mask region.
+      // The narrowing source is a SEW32 EMUL=2 group, so load its wide source at SEW64
+      // across all four lanes (values of all ones shifted right by one become zero).
+      for (int unsigned k = 0; k < (KS_VL / 2); k++)
+        poke64(KS_MASK + 8*k, {32'h0000_0000, 32'h3F80_0000});
+      issue(enc_vld32(5'd1, 5'd0), 8'(idn++), 64'(KS_MASK), 64'(KS_VL), VT_32);
+      issue(enc_vld(5'd2, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_64);
+      issue(enc_vld(5'd3, 5'd0), 8'(idn++), 64'(KS_A), 64'(KS_VL), VT_64);
       wait_idle(40000);
       @(negedge clk);
       nsc0 = perf_narrow_sfu_conflict;
       esc0 = perf_engine_sfu_conflict;
       begin
         logic [31:0] nw;
+        int unsigned c0;
         nw = {sxrv_pkg::F6_VNSRL, 1'b1, 5'd2, 5'd1, sxrv_pkg::F3_OPIVI, 5'd4,
               sxrv_pkg::OPC_OP_V}; // vnsrl.wi v4, v2, 1 (EMUL2 source v2/v3)
+        c0 = cyc;
         for (int unsigned k = 0; k < 8; k++) begin
           push(nw, 8'(idn++), 64'd0, 64'(KS_VL), VT_32);
           push(enc_vsfu(6'd0, 1'b1, 5'd5, 5'd1), 8'(idn++), 64'd0, 64'(KS_VL), VT_32);
@@ -7333,10 +7345,69 @@ module tb_sxrv_core #(
         i_vstart = 16'd0;
         @(negedge clk);
         wait_idle(400000);
+        mix_cyc = cyc - c0;
       end
       @(negedge clk);
       nsc1 = perf_narrow_sfu_conflict;
       esc1 = perf_engine_sfu_conflict;
+
+      // Check the concurrent narrow/SFU results after the timer snapshot: v4 is all zero
+      // (vnsrl of the alternating 1/0 source pair) and v5 alternates exp(1), 1.
+      issue(enc_vst32(5'd4, 5'd0), 8'(idn++), 64'(KS_C), 64'(KS_VL), VT_32);
+      issue(enc_vst32(5'd5, 5'd0), 8'(idn++), 64'(KS_C + 32'h400), 64'(KS_VL), VT_32);
+      wait_idle(40000);
+      mix_bad4 = 0;
+      mix_bad5 = 0;
+      mix_err = 0.0;
+      for (int unsigned k = 0; k < 128; k++) begin
+        pk32(KS_C + k*4, mix_got);
+        if (mix_got[31:0] !== 32'd0) begin
+          mix_bad4++;
+          if (mix_bad4 <= 4)
+            $display("  T58 narrow elem %0d got %08h want 00000000", k, mix_got[31:0]);
+        end
+      end
+      for (int unsigned k = 0; k < 16; k++) begin
+        pk32(KS_C + 32'h400 + k*4, mix_got);
+        mix_want = ((k % 2) == 0) ? $exp(1.0) : 1.0;
+        mix_err = sxrv_pkg::sxrv_f32_to_real(mix_got[31:0]) - real'(mix_want);
+        if (mix_err < 0.0) mix_err = -mix_err;
+        mix_bound = mix_want / 4096.0 + 1.0 / 32768.0;
+        if (mix_err > mix_bound) begin
+          mix_bad5++;
+          if (mix_bad5 <= 4)
+            $display("  T58 SFU elem %0d got %08h want %g err %g bound %g",
+                     k, mix_got[31:0], mix_want, mix_err, mix_bound);
+        end
+      end
+      check("T58 concurrent narrow result is zero across the active row", mix_bad4 == 0);
+      check("T58 concurrent SFU exp result meets the P=12/A=15 bound", mix_bad5 == 0);
+
+      // A widening instruction occupies both A (low) and B (high) destination lifetimes while
+      // an SFU operation occupies C; verify the three-producer groupscore and port arbiter keep
+      // them independent and the free list balanced.
+      @(negedge clk);
+      wnsc0 = perf_narrow_sfu_conflict;
+      wesc0 = perf_engine_sfu_conflict;
+      begin
+        for (int unsigned k = 0; k < 4; k++) begin
+          push(enc_widen(6'h30, sxrv_pkg::F3_OPMVV, 5'd6, 5'd2, 5'd1),
+               8'(idn++), 64'd0, 64'(KS_VL), VT_32);
+          push(enc_vsfu(6'd0, 1'b1, 5'd8, 5'd1),
+               8'(idn++), 64'd0, 64'(KS_VL), VT_32);
+        end
+        i_valid = 1'b0;
+        i_vtype = 64'h0;
+        i_vstart = 16'd0;
+        @(negedge clk);
+        wait_idle(400000);
+      end
+      @(negedge clk);
+      wnsc1 = perf_narrow_sfu_conflict;
+      wesc1 = perf_engine_sfu_conflict;
+      check("T58 concurrent widen/SFU kernel completes with balanced free list",
+            (fault_cnt == fc0) && (free_pr == 8'd32) &&
+            ((wesc1 - wesc0) > 0));
 
       bad = 0;
       if (fault_cnt != fc0) bad++;
@@ -7364,8 +7435,8 @@ module tb_sxrv_core #(
                ops2 - ops0, hits2 - hits0, win2 - win0, busy2 - busy0, inv2 - inv0);
       $display("mask-stats: drain_conflict=%0d drain_mem_conflict=%0d masked_valu_stall=%0d",
                dc2 - dc0, dmc2 - dmc0, ds2 - ds0);
-      $display("mask-stats: narrow_sfu_conflict=%0d engine_sfu_conflict=%0d",
-               nsc1 - nsc0, esc1 - esc0);
+      $display("mask-stats: narrow_sfu_conflict=%0d engine_sfu_conflict=%0d mixed_cycles=%0d",
+               nsc1 - nsc0, esc1 - esc0, mix_cyc);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

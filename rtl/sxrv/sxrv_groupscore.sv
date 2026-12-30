@@ -135,6 +135,16 @@ module sxrv_groupscore #(
     input  logic                        wr_b_valid_i,
     input  logic [PR_BITS-1:0]          wr_b_pr_i,
     input  logic [$clog2(ELEMS)-1:0]    wr_b_elem_i,
+    // Third compute producer (the in-lane SFU arithmetic engine): independent
+    // destination and write observation so a VFU cross-lane engine (port B) and
+    // an SFU arithmetic operation (port C) can overlap without sharing a lifetime.
+    input  logic                        start_c_i,
+    input  logic                        writes_vreg_c_i,
+    input  logic [PR_BITS-1:0]          pr_dst_c_i,
+    input  logic                        finish_c_i,
+    input  logic                        wr_c_valid_i,
+    input  logic [PR_BITS-1:0]          wr_c_pr_i,
+    input  logic [$clog2(ELEMS)-1:0]    wr_c_elem_i,
     // The datapath's write port, one granule, in element order.
     input  logic                        wr0_valid_i,
     input  logic [PR_BITS-1:0]          wr0_pr_i,
@@ -182,6 +192,17 @@ module sxrv_groupscore #(
   logic [SLOTS-1:0][NQ-1:0]    q_hit;
   logic [CW-1:0]               w0_cnt, w1_cnt, wb_cnt, fin_cnt, fin_b_cnt;
   logic [CW-1:0]               q_cnt [NQ];
+  // The in-lane SFU arithmetic engine has at most one operation in flight,
+  // so its third compute-producer lifetime gets one fixed slot rather than a
+  // second full allocator/counter table column.  The slot participates in the
+  // same query and write-advance rules as the live-set slots.
+  logic                        c_vld_q;
+  logic [PW-1:0]               c_tag_q;
+  logic [CW-1:0]               c_cnt_q;
+  logic                        clear_c_vld;
+  logic [PW-1:0]               clear_c_pr;
+  logic                        c_finish_now;
+  logic [CW-1:0]               c_base_eff, c_nxt, c_fb_nxt;
 
   always_comb begin
     for (int unsigned s = 0; s < SLOTS; s++) begin
@@ -209,6 +230,7 @@ module sxrv_groupscore #(
       q_cnt[q] = '0;
       for (int unsigned s = 0; s < SLOTS; s++)
         if (q_hit[s][q]) q_cnt[q] = slot_cnt_q[s];
+      if (c_vld_q && (c_tag_q == PW'(q_pr_i[q]))) q_cnt[q] = c_cnt_q;
     end
   end
 
@@ -231,7 +253,8 @@ module sxrv_groupscore #(
   always_comb begin
     for (int unsigned q = 0; q < NQ; q++) begin
       logic hit;
-      hit = |q_hit_col(q);
+      hit = (|q_hit_col(q)) ||
+            (c_vld_q && (c_tag_q == PW'(q_pr_i[q])));
       q_ready_o[q] = hit ? (q_cnt[q] > CW'(q_elem_i[q])) : started_q[PW'(q_pr_i[q])];
     end
     for (int unsigned p = 0; p < PHYS; p++)
@@ -241,11 +264,12 @@ module sxrv_groupscore #(
   // ---------------------------------------------------------------------------
   // Allocation, release and the reset a dispatch performs
   // ---------------------------------------------------------------------------
-  // Three primary producers can start in the same cycle now: the VFU compute
-  // operation, a memory fill, and the SFU compute operation.  A small array of
-  // allocators reserves one free slot per unique register; the first three are
-  // the primary events and the last three absorb a write-without-dispatch
-  // fallback if the table somehow missed a start.
+  // Three primary live-set producers can start in the same cycle: the VFU
+  // compute operation, a memory fill, and the VFU cross-lane/SFU-conversion
+  // engine.  The in-lane SFU arithmetic engine uses its dedicated slot above.
+  // A small array of allocators reserves one free slot per unique register;
+  // the first three are the primary events and the last three absorb a
+  // write-without-dispatch fallback if the table somehow missed a start.
   localparam int unsigned NALLOC = 6;
   logic [NALLOC-1:0]           alloc_vld, alloc_ok;
   logic [NALLOC-1:0][PW-1:0]   alloc_pr;
@@ -266,6 +290,8 @@ module sxrv_groupscore #(
     clear_pr    = PW'(pr_dst_i);
     clear_b_vld = start_b_i && writes_vreg_b_i;
     clear_b_pr  = PW'(pr_dst_b_i);
+    clear_c_vld = start_c_i && writes_vreg_c_i;
+    clear_c_pr  = PW'(pr_dst_c_i);
   end
 
   function automatic logic alloc_has_pr(input logic [PW-1:0] pr);
@@ -296,12 +322,11 @@ module sxrv_groupscore #(
       alloc_vld[1] = 1'b1;
       alloc_pr[1]  = PW'(fill_start_pr_i);
     end
-    // Primary C: SFU compute dispatch.
+    // Primary C: VFU cross-lane engine (and SFU conversion engine) dispatch.
     if (clear_b_vld && !(|start_b_hit) && !alloc_has_pr(PW'(pr_dst_b_i))) begin
       alloc_vld[2] = 1'b1;
       alloc_pr[2]  = PW'(pr_dst_b_i);
     end
-
     // Write-without-dispatch fallbacks, one per write port, into the extra
     // allocator entries.  Suppressed when any entry or primary already names
     // the same register this cycle.
@@ -349,6 +374,14 @@ module sxrv_groupscore #(
     end
   end
 
+  assign c_finish_now = finish_c_i && writes_vreg_c_i &&
+                        c_vld_q && (c_tag_q == PW'(pr_dst_c_i));
+  assign c_base_eff   = clear_c_vld ? '0 : c_cnt_q;
+  assign c_nxt        = step(c_base_eff, wr_c_valid_i, PW'(wr_c_pr_i), wr_c_elem_i,
+                             clear_c_vld ? clear_c_pr : c_tag_q);
+  assign c_fb_nxt     = step('0, wr_c_valid_i, PW'(wr_c_pr_i), wr_c_elem_i,
+                             PW'(wr_c_pr_i));
+
   // ---------------------------------------------------------------------------
   // Frontier advance
   // ---------------------------------------------------------------------------
@@ -378,6 +411,9 @@ module sxrv_groupscore #(
       slot_vld_q  <= '0;
       slot_tag_q  <= '0;
       slot_cnt_q  <= '0;
+      c_vld_q     <= 1'b0;
+      c_tag_q     <= '0;
+      c_cnt_q     <= '0;
     end else if (flush_i) begin
       // A kill returns this table to the committed state, because that is what the register file holds
       // again: every producer in flight is gone, so no register is mid-lifetime, and the registers the
@@ -388,6 +424,9 @@ module sxrv_groupscore #(
       for (int unsigned p = 0; p < PHYS; p++)
         started_q[p] <= flush_map_i[p];
       slot_vld_q  <= '0;
+      c_vld_q     <= 1'b0;
+      c_tag_q     <= '0;
+      c_cnt_q     <= '0;
     end else begin
       for (int unsigned s = 0; s < SLOTS; s++) begin
         logic        alloc_this, reset_this, free_this;
@@ -432,16 +471,36 @@ module sxrv_groupscore #(
         end
       end
 
+      // Dedicated SFU slot: one lifetime, freed on finish or frontier saturation.
+      if (clear_c_vld) begin
+        c_vld_q <= (c_nxt != CW_FULL);
+        c_tag_q <= clear_c_pr;
+        c_cnt_q <= c_nxt;
+      end else if (c_vld_q) begin
+        if (c_finish_now || (c_nxt == CW_FULL))
+          c_vld_q <= 1'b0;
+        else
+          c_cnt_q <= c_nxt;
+      end else if (wr_c_valid_i && (wr_c_elem_i == '0) &&
+                   !started_q[PW'(wr_c_pr_i)]) begin
+        c_vld_q <= (c_fb_nxt != CW_FULL);
+        c_tag_q <= PW'(wr_c_pr_i);
+        c_cnt_q <= c_fb_nxt;
+      end
+
       for (int unsigned p = 0; p < PHYS; p++) begin
         logic first_write, clears, finishes, finishes_mem;
         first_write = (wr0_valid_i && (PW'(wr0_pr_i) == PW'(p)) && (wr0_elem_i == '0)) ||
                       (wr_b_valid_i && (PW'(wr_b_pr_i) == PW'(p)) && (wr_b_elem_i == '0)) ||
+                      (wr_c_valid_i && (PW'(wr_c_pr_i) == PW'(p)) && (wr_c_elem_i == '0)) ||
                       (wr1_valid_i[0] && (PW'(wr1_pr_i) == PW'(p)) && (wr1_elem_i == '0));
         clears      = (clear_vld && (PW'(pr_dst_i) == PW'(p))) ||
                       (clear_b_vld && (PW'(pr_dst_b_i) == PW'(p))) ||
+                      (clear_c_vld && (PW'(pr_dst_c_i) == PW'(p))) ||
                       (fill_start_i && (PW'(fill_start_pr_i) == PW'(p)));
         finishes    = (finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p))) ||
-                      (finish_b_i && writes_vreg_b_i && (PW'(pr_dst_b_i) == PW'(p)));
+                      (finish_b_i && writes_vreg_b_i && (PW'(pr_dst_b_i) == PW'(p))) ||
+                      (finish_c_i && writes_vreg_c_i && (PW'(pr_dst_c_i) == PW'(p)));
         finishes_mem = fill_finish_i && (PW'(fill_finish_pr_i) == PW'(p));
         // A write that arrives with its own dispatch wins over the clear: it proves the lifetime has
         // begun, which is the only thing this bit is asked.

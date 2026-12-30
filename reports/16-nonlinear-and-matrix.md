@@ -3022,6 +3022,44 @@ elements/cycle across eight lanes** in steady state. Tail policy supports `vta=0
 old-vd copy and `vta=1` zero/untouched tail; directed tests cover a full
 64-element/lane RCP vector in **34 cycles**.
 
+**Shared SFU/cross-lane port arbitration (Path B).** The in-lane PWL arithmetic
+SFU and the VFU cross-lane engines (narrowing, widening, permutation and FP8
+conversion) share each lane's dedicated SFU read port and `wr2` write port.
+`verif/tb_sxrv_core.sv` T58 measured the old whole-operation serialisation as
+3844 contention cycles for narrow/SFU (and identically for all-engine/SFU).
+In Path B, the backend now allows a PWL arithmetic SFU dispatch to overlap a
+narrow/widen/permutation engine; `sxrv_lane` presents each requester only when
+its own source frontier is ready (separate groupscore readiness queries q5 for
+the engine channel and q6 for the SFU engine), round-robins both the read port
+and the `wr2` write port per cycle (`rd_turn_q`, `wr_turn_q`), and remembers
+the one-cycle read-return owner (`rd_owner_q`) so the two engines see only
+their own valid/data.  The VFU cross-lane engine keeps its destination
+lifetime on groupscore producer port B and the in-lane SFU arithmetic engine
+uses a dedicated one-entry slot (`start_c`/`wr_c`/`finish_c`): one fixed
+`{valid, tag, count}` slot suffices because at most one SFU arithmetic
+operation is in flight per lane, so the generic third producer column and its
+extra allocator are avoided.  At sky130 host mapping (`sxrv_groupscore`,
+200 MHz, 5 000 ps ABC target) the dedicated slot costs **34.1 kGE/lane, 40 442
+cells and 414 FF**, against the 26.8 kGE/lane, 31 166 cells and 400 FF before
+the shared-port work (+7.3 kGE, +27.2%, 14 FF); a first generic third-port
+implementation cost 37.1 kGE/lane (44 292 cells), so the one-entry slot saves
+3.0 kGE/lane.  The extra cost is the added readiness query port plus slot
+comparators and is the measured PPA price of concurrent PWL SFU + VFU
+cross-lane execution.
+
+Conversions still occupy the VFU engine channel (and the SFU controller), so
+the backend keeps whole-operation ordering between a conversion and
+narrow/widen/permutation in both directions, with port-0 priority for a
+same-cycle pair; `sxrv_sfu.busy_cvt_o` is a registered classification of the
+in-flight operation to avoid a combinational loop through the request decode.
+Path A (micro) also keeps its serialised VFU/SFU gates because both use the
+shared lane FP macro.  In the T58 mixed narrow/SFU kernel the contention
+counters fall to **382 cycles** for both narrow/SFU and all-engine/SFU
+(−90.1%), while the mixed kernel runs 3605 cycles with concurrent results
+checked (narrow row all zero, SFU `exp` within the P=12/A=15 bound) and a
+second widen/SFU kernel confirms the three-producer frontier and balanced
+free list.
+
 **Path A (micro-sequenced), selected by `SFU_MODE = SFU_IMPL_MICRO`
 (`sfu_mode = "micro"`).** The same range/classification data drives a per-lane
 micro-FSM that runs packed FP32 FMA (`y = a*t + b`) and, for `log2`, one extra

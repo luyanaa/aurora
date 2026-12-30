@@ -336,10 +336,15 @@ suppression across a mispredicted `jalr`.  §21.42 completes GEMM+Softmax milest
 `mxstream` now accepts packed FP8 E4M3 descriptors and a three-panel, 8-row online
 Softmax runs from `vmmacc.s`/`vmread` through VRF max/sum/rescale state to the final
 normalized store with no intermediate memory writeback (max error 1.661e-06, max mass
-error 5.801e-06, 54 cycles of DMA/MXU stream overlap; differential 189).
+error 5.801e-06, 54 cycles of DMA/MXU stream overlap; differential 189).  §21.43
+arbitrates the per-lane shared SFU read/`wr2` write ports between the PWL arithmetic
+SFU and VFU cross-lane engines with round-robin ownership and a one-entry groupscore
+SFU slot: T58 narrow/SFU and engine/SFU contention falls 3844 -> 382 cycles (-90.1%),
+with concurrent narrow/SFU and widen/SFU results checked; groupscore maps to 34.1 kGE/lane
+on sky130 host (26.8 -> 34.1 kGE, +14 FF) and target-node STA remains unavailable.
 Existing SoC tests stay green with the commit gate: smoke 25/0, `soc-vs` 12/0, stream
 11/0, gather 11/0, `soc-trap` 21/0.
-Current counts: lane 166 / core 918 / differential 189; HOLSU 107/0;
+Current counts: lane 166 / core 921 / differential 189; HOLSU 107/0;
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
 `sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-perm` 33/0; `sim-mask-cache`

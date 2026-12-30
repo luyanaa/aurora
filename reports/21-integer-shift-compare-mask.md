@@ -2748,3 +2748,92 @@ Earlier boundaries still stand: an older scalar fault that resolves after younge
 retirement is not rolled back, HBLSU store prestart/write-bus faults are not converted, a
 rejected-issue CV-X-IF writeback can collide with a returning scalar result, and the RAT
 serial allocator and stored group-bitmap VIQ ready scan await target-node timing.
+
+## 21.43 SFU/cross-lane shared-port concurrency and dedicated groupscore slot
+
+Before this section, the in-lane SFU and the VFU cross-lane engines
+(`narrow`/`widen`/`perm`/FP8 conversion) shared each lane's dedicated SFU read
+port and `wr2` write port, and the backend serialised the two whole operations
+(`sxrv_backend`: an engine offer waited on every SFU busy and an SFU offer
+waited on every engine busy).  T58 in `verif/tb_sxrv_core.sv` recorded that
+boundary directly: the eight-pair mixed narrow/SFU kernel produced **3844**
+narrow/SFU contention cycles and **3844** all-engine/SFU cycles.
+
+The shared port is now arbitrated per cycle instead of owned by one
+whole-operation gate.  In `rtl/sxrv/sxrv_lane.sv`:
+
+* the engine channel (`eng_active = cvt || narrow || widen || perm`) and the
+  in-lane SFU arithmetic engine (`sfu_busy_int`) present independent read and
+  write requests, each already gated by its own groupscore source-readiness
+  query (q5 for the engine, q6 for the SFU; `NQ` rises from 6 to 7);
+* each port round-robins the two requesters (`rd_turn_q`, `wr_turn_q`); a
+  denied or unready requester simply retries, matching the engines' existing
+  `rd_accept`/`wr_accept` handshakes.  The `wr2` address is selected from the
+  granted requester (`eng_dst_b` vs. the SFU destination);
+* the one-cycle read return is tagged by `rd_owner_q`, so
+  `cvt_rd_valid`/`sfu_rd_valid` and their data ports split the shared read
+  response without adding a second read port; and
+* flush resets the arbiter turn and ownership state.
+
+Destination readiness needed one more lifetime producer at the same time.  The
+VFU engine keeps groupscore producer port B (`start_b`/`wr_b`/`finish_b`),
+while SFU arithmetic starts, writes and finishes on the new port C.  The first
+implementation gave port C a full live-set column (7 allocators, extra
+slot-matching counters): at sky130 host mapping that cost **37.1 kGE/lane**
+(44 292 cells, 400 FF) against **26.8 kGE/lane** (31 166 cells, 400 FF) before
+the change.  Because an in-lane SFU arithmetic engine has at most one operation
+in flight, `rtl/sxrv/sxrv_groupscore.sv` instead keeps one dedicated
+`{c_vld_q, c_tag_q, c_cnt_q}` slot outside the live-set slot array.  That slot
+joins the query match/count mux, advances its own frontier with the existing
+`step` function, participates in the write-without-dispatch fallback, and is
+released on `finish_c` or frontier saturation; `started_q` observes C first
+writes, clears and finishes.  No allocator is added (`NALLOC` remains 6) and
+`SLOTS` is unchanged.  The resulting groupscore cost is **34.1 kGE/lane**
+(40 442 cells, 414 FF), +7.3 kGE (+27.2%) and +14 FF over the pre-change row,
+saving 3.0 kGE/lane versus the generic third column.  `ppa/results/asic_ppa.csv`
+is updated; the remaining cost is the added query port and slot comparators.
+
+In `rtl/sxrv/sxrv_backend.sv`, Path B (`SFU_MODE = PWL`) now:
+
+* lets PWL arithmetic/table SFU offers overlap narrow/widen/permutation engine
+  operation through the lane arbiter;
+* keeps FP8 conversions serialised against narrow/widen/permutation in both
+  directions because a conversion occupies both the SFU controller and the VFU
+  engine channel, with the existing port-0 priority for a same-cycle offer;
+  `rtl/sxrv/sxrv_sfu.sv` exports a registered `busy_cvt_o =
+  busy_q && sfu_op_is_cvt(op_q)` so the backend gate does not form a
+  combinational loop through the request decode (the first attempt failed
+  lint with `UNOPTFLAT`); and
+* leaves Path A (`MICRO`) on the old serialised gates, since Path A SFU and
+  VFU share the lane's packed FP macro.  Table load/select still excludes
+  engines and memory units as before.
+
+**Verification.**  `verif/tb_sxrv_groupscore.sv` ties the new C inputs off and
+stays at **56/0**.  T58 keeps the masked/unmasked kernel checks and the
+prefetch-cache statistics unchanged (memory kernel 933 vs 875 cycles, 32-add
+compute kernel 1251 vs 1219, 40 masked ops/39 hits/1 window, drain conflicts
+0) and now uses a real FP32 SFU source plus a SEW64-loaded EMUL=2 narrowing
+source.  It checks the concurrent narrow result row is all zero, the
+concurrent `vsfu.exp` result meets the P=12/A=15 bound, and a second
+widen/SFU kernel completes with a balanced free list (`free_pr == 32`) and
+positive engine/SFU overlap.  Measured in that run: **narrow/SFU contention
+382 cycles, all-engine/SFU contention 382 cycles** (down from 3844 each,
+−90.1%), with `mixed_cycles = 3605` for the eight-pair narrow/SFU kernel.
+Full `make sim` is **921/0** (three new T58 checks: core 703/0 and 921/0,
+lane 166/0, groupscore 56/0, sequencer 349/0, HBLSU 389/0 at three ST_FIFO
+depths, HOLSU 107/0); `sim-diff` 189/0; `sim-fp8cvt` 103/0; `make lint`
+clean; `make drivers` 64 modules; `make ppa-check` 24 rows/0 failures;
+`make overlay` 9 patches; `make anchors` 6; `make gen-check` clean.
+
+**Tradeoff and remaining boundary.**  The +7.3 kGE/lane groupscore cost and
+the per-lane 2:1 read/write port muxes are the PPA price of PWL SFU/VFU
+concurrency; Path A remains serialised, and a conversion still blocks
+cross-lane engines for its full lifetime.  The repository contains only open
+PDKs (`sky130`, `gf180`, `ihp-sg13g2`) and the FPGA XDC
+(`ppa/constraints/sxrv_fpga.xdc`); no target-process Liberty/SDC exists, so
+target-node WNS/TNS, power and reachable frequency for the new shared-port
+mux/arbitration path (and for `MUL_IMPL=0` versus CSA, which remains on the
+default segmented multiplier) cannot be run here.  The sky130 host numbers
+above are mapping evidence and a relative area cost, not target-stack STA.
+The RAT serial allocator and stored group-bitmap VIQ ready scan likewise
+remain target-node timing items.

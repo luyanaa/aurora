@@ -317,6 +317,9 @@ module sxrv_backend #(
   logic                              engine_sfu_conflict_c, narrow_sfu_conflict_c;
   logic                              sfu_blocks_engine, engine_blocks_sfu;
   logic                              p0_sfu_offer, p0_vfu_engine_offer;
+  logic                              vfu_engine_offer, vfu_engine_busy;
+  logic                              sfu_cvt_offer, p0_sfu_cvt_offer, sfu_cvt_busy;
+  logic                              engine_blocks_cvt, cvt_blocks_engine;
 
   // ---------------------------------------------------------------------------
   // Port router: the two dispatch ports are not bound to units
@@ -380,11 +383,21 @@ module sxrv_backend #(
     sfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU)) ||
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_SFU)));
     sfu_tbl_offer = 1'b0;
-    for (int unsigned p = 0; p < DISP_PORTS; p++)
+    sfu_cvt_offer = 1'b0;
+    p0_sfu_cvt_offer = 1'b0;
+    for (int unsigned p = 0; p < DISP_PORTS; p++) begin
       if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_SFU) &&
           (disp_req_i[p].op == sxrv_pkg::OP_VSFU) &&
           (disp_req_i[p].instr[31:26] == 6'd13))
         sfu_tbl_offer = 1'b1;
+      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_SFU) &&
+          (disp_req_i[p].op == sxrv_pkg::OP_VSFU) &&
+          sxrv_sfu_pkg::sfu_op_is_cvt(
+              sxrv_sfu_pkg::sfu_op_from_instr(disp_req_i[p].instr))) begin
+        sfu_cvt_offer = 1'b1;
+        if (p == 0) p0_sfu_cvt_offer = 1'b1;
+      end
+    end
   end
 
   assign p0_sfu_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU);
@@ -395,6 +408,16 @@ module sxrv_backend #(
                                 (sxrv_pkg::sxrv_cross_op(disp_req_i[0].instr) != sxrv_pkg::XOP_NONE));
   assign sfu_blocks_engine = sfu_offer && !p0_vfu_engine_offer;
   assign engine_blocks_sfu = (vfu_narrow_offer || vfu_widen_offer || vfu_perm_offer) && !p0_sfu_offer;
+  assign vfu_engine_offer  = vfu_narrow_offer || vfu_widen_offer || vfu_perm_offer;
+  assign vfu_engine_busy   = vfu_narrow_busy || vfu_widen_busy || vfu_perm_busy;
+
+
+  // Path-B PWL arithmetic SFU operations and VFU cross-lane engines can run
+  // concurrently through the lane's round-robin shared-port arbiter.  A
+  // conversion still uses the VFU engine channel, so it keeps the old
+  // whole-operation ordering against narrow/widen/perm.
+  assign engine_blocks_cvt = vfu_engine_offer && !p0_sfu_cvt_offer;
+  assign cvt_blocks_engine = sfu_cvt_offer && !p0_vfu_engine_offer;
 
   always_comb begin
     for (int unsigned f = 0; f < NUM_FU; f++) begin
@@ -445,15 +468,26 @@ module sxrv_backend #(
         if ((unit_req[f].op == sxrv_pkg::OP_VALU) &&
             (sxrv_pkg::sxrv_is_narrowing(unit_req[f].instr) ||
              sxrv_pkg::sxrv_is_widening(unit_req[f].instr) ||
-             (sxrv_pkg::sxrv_cross_op(unit_req[f].instr) != sxrv_pkg::XOP_NONE)))
-          unit_gate[f] = unit_gate[f] && !sfu_busy && !sfu_blocks_engine;
+             (sxrv_pkg::sxrv_cross_op(unit_req[f].instr) != sxrv_pkg::XOP_NONE))) begin
+          if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
+            unit_gate[f] = unit_gate[f] && !sfu_busy && !sfu_blocks_engine;
+          else
+            unit_gate[f] = unit_gate[f] && !sfu_cvt_busy && !cvt_blocks_engine;
+        end
       end
       else if (f == int'(sxrv_pkg::FU_SFU)) begin
-        unit_gate[f] = !vfu_narrow_busy && !vfu_widen_busy && !vfu_perm_busy &&
-                       !engine_blocks_sfu;
-        if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
-          unit_gate[f] = unit_gate[f] && !vfu_busy &&
+        if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO) begin
+          unit_gate[f] = !vfu_narrow_busy && !vfu_widen_busy && !vfu_perm_busy &&
+                         !engine_blocks_sfu && !vfu_busy &&
                          !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
+        end else if (sfu_cvt_offer) begin
+          unit_gate[f] = !vfu_engine_busy && !engine_blocks_cvt;
+        end else begin
+          // PWL arithmetic/table SFU may overlap a VFU cross-lane engine; the
+          // lane arbiter interleaves the shared read/wr2 ports and the VFU/ SFU
+          // destination lifetimes use separate groupscore producer ports.
+          unit_gate[f] = 1'b1;
+        end
         if (unit_req[f].uses_mask)
           unit_gate[f] = unit_gate[f] && !hblsu_busy && !holsu_busy &&
                          !mxu_bridge_busy && !vfu_mk_busy && !vfu_mask_offer &&
@@ -632,6 +666,7 @@ module sxrv_backend #(
       .done_valid_o (done_valid_o[int'(sxrv_pkg::FU_SFU)]),
       .done_o       (done_o[int'(sxrv_pkg::FU_SFU)]),
       .busy_o       (sfu_busy),
+      .busy_cvt_o   (sfu_cvt_busy),
       .lane_start_o (sfu_start),
       .lane_op_o    (sfu_op),
       .lane_elems_o (sfu_elems),

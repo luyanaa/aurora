@@ -37,6 +37,11 @@ module sxrv_sfu #(
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
     output logic                    busy_o,
+    // Registered classification of the operation in flight: high only while a
+    // FP8 conversion owns the VFU engine channel.  The backend uses this to keep
+    // conversion serialised against cross-lane VFU engines without forming a
+    // combinational path through the request decode.
+    output logic                    busy_cvt_o,
     // Lane sideband routed through the lane array container
     output logic                    lane_start_o,
     output sxrv_sfu_pkg::sfu_op_e   lane_op_o,
@@ -416,6 +421,7 @@ module sxrv_sfu #(
   end
 
   assign busy_o = busy_q || (|lane_busy_i) || (tbl_state_q != TBL_IDLE) || mask_fetch_q;
+  assign busy_cvt_o = busy_q && sfu_op_is_cvt(op_q);
 
   // External descriptor fetch port: a single 64-byte AXI beat at desc_addr_q;
   // the descriptor word is in the low 64 bits of the returned beat.
