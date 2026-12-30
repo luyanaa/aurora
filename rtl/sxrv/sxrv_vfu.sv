@@ -140,7 +140,7 @@ module sxrv_vfu #(
   localparam int unsigned MAX_EPG_V      = sxrv_pkg::MAX_EPG;
   localparam int unsigned CW = $clog2(MAX_EPG_V * ELEMS + 1);
   localparam int unsigned PASS_MASK_BITS = N_LANES * MAX_EPG_V * ELEMS;
-  localparam int unsigned MASK_REG_BITS  = N_LANES * 64 * ELEMS; // full mask register (VLEN bits)
+  localparam int unsigned MASK_REG_BITS  = N_LANES * EBITS * ELEMS; // full mask/register raw bits (VLEN)
   localparam int unsigned MASK_REG_WORDS = MASK_REG_BITS / 64;
   localparam int unsigned MK_W           = $clog2(MASK_REG_WORDS + 1);
   localparam int unsigned MK_EPB         = sxrv_pkg::VRF_FILL_GRANS;   // packed words per drain window
@@ -583,10 +583,10 @@ module sxrv_vfu #(
         sxrv_pkg::XOP_VCOMPRESS:
           cross_supported = (disp_req_i.instr[25] == 1'b1) &&
                             (disp_req_i.vstart == 16'd0) &&
-                            (vlmax_now_c <= 64'(ELEMS * EBITS));
+                            (vlmax_now_c <= 64'(N_LANES * ELEMS * EBITS));
         sxrv_pkg::XOP_VIOTA:
           cross_supported = (disp_req_i.vstart == 16'd0) &&
-                            (vlmax_now_c <= 64'(ELEMS * EBITS));
+                            (vlmax_now_c <= 64'(N_LANES * ELEMS * EBITS));
         sxrv_pkg::XOP_VID:
           cross_supported = (disp_req_i.instr[24:20] == 5'd0);
         sxrv_pkg::XOP_VRGATHER_VV, sxrv_pkg::XOP_VRGATHER_SCAL,
@@ -619,10 +619,11 @@ module sxrv_vfu #(
                           !((lmul8_now == 7'd8) ||
                             (!disp_req_i.uses_mask && (lmul_regs_now > 4'd1) &&
                              (lmul_regs_now <= 4'd4))));
+  // Masked cross-lane operations fetch the full packed v0 mask before the first pass,
+  // and sxrv_perm indexes it by the global element index across both passes and group
+  // members.  Masked LMUL>1 reductions/permutations therefore execute on the same path.
   assign op_supported = (cross_now != sxrv_pkg::XOP_NONE) ?
-                        (cross_supported && (lmul8_now != 7'd0) &&
-                         !((lmul_regs_now > 4'd1) &&
-                           (disp_req_i.uses_mask || mask_op_now)))
+                        (cross_supported && (lmul8_now != 7'd0))
                         : lane_op_supported;
   // A rounding mode the macro-cell does not model is a property of the operation, not of the
   // datapath, so it is sampled once on the start cycle and reported as a precise fault.
@@ -1036,7 +1037,7 @@ module sxrv_vfu #(
       .src2_g_i    (perm_src2_g),
       .dst_g_i     (perm_dst_g),
       .old_g_i     (perm_old_g),
-      .mask_el_i   (vfu_mask_el),
+      .mask_bits_i (packed_q),
       .rd_en_o     (perm_rd_en),
       .rd_reg_o    (perm_rd_reg),
       .rd_elem_o   (perm_rd_elem),

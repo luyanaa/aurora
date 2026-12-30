@@ -1813,3 +1813,66 @@ SEW=64, masked LMUL>1 permutations/reductions, conversion LMUL>1, masked SFU, ma
 fractional LMUL widening/narrowing, LMUL=8 widening/narrowing (EMUL=16 reserved), widening
 reductions, and the wider register-group legality/CSR integration items tracked in the
 roadmap.
+
+## 21.29 Masked LMUL>1 cross-lane permutations and reductions
+
+### 21.29.1 Flat mask semantics and VFU dispatch
+
+The cross-lane engine (`sxrv_perm`) previously indexed the mask through a
+per-pass `mask_el_i` lane/element view.  That view is local to one register pass,
+so masked LMUL>1 operations were refused in the VFU.  The engine now takes the
+packed architectural mask bit vector (`mask_bits_i`, `VLEN` bits) directly: bit
+`g` is the predicate of global element `g` across the whole LMUL group.  This is
+the same positional packed representation the VFU already fetches for
+`packed_q`, and it makes both per-pass permutation slots (`slot_gidx_c =
+pass*reg_elems + local`) and single-pass reductions over the whole source group
+(`red_d_q = 0..vl`) index the same mask bit without pass/lane arithmetic.
+
+The VFU cross-op support check removes the LMUL>1 masked refusal and passes
+`packed_q` to `sxrv_perm`.  Masked cross-lane operations still use the normal
+VFU mask-prefetch path before pass 0: `mk_words` scales with the LMUL group, the
+packed mask is fetched once from the physical lane slices, and the mask persists
+across every destination pass while old-destination reads remain per group
+member.  `v0` fetch/policy therefore works for masked LMUL=2/4/8 vrgather,
+slides, vid, reductions and the existing LMUL1 forms.
+
+### 21.29.2 Full-width mask source and VIOTA/compression passes
+
+`viota.m` and `vcompress.vm` source their mask from a vector register operand
+(vs2/vs1) rather than v0.  The engine's `src_mask_q` is widened from one lane
+slice to the full `VLEN` register bit vector, and its mask loader walks 64-bit
+words across physical lane slices (`lane = word/ELEMS`, `elem = word%ELEMS`)
+instead of stopping at lane 0.  The VFU's VLMAX gate for these two operations is
+likewise widened from one lane slice to `N_LANES*ELEMS*EBITS` bits, so LMUL>1 /
+SEW8 mask source registers up to the full VLEN can be served.  VIOTA pre-start
+counts and VCOMPRESS skip ranks remain global-element based and now read the
+complete source mask across lanes and group passes.
+
+### 21.29.3 Verification and remaining boundaries
+
+* `verif/tb_sxrv_perm.sv` grows from 30 to **33 checks**:
+  - masked LMUL2 SEW32 `vrgather.vv` across both destination passes with v0
+    mask bits in pass 0 and pass 1, checking `vma=0` old-destination
+    preservation on inactive elements and `vta=0` tail preservation;
+  - masked LMUL2 SEW32 `vredsum.vs` across both source group members with mask
+    bits in both halves and a seed, checking the exact sum;
+  - LMUL8 SEW8 `viota.m` with source-mask bits spanning lane 0 and lane 1
+    (bits 0..511), checking all 512 destination elements including agnostic
+    tail ones.
+* `verif/tb_sxrv_diff.sv` grows from 116 to **118 checks** through the full
+  core/VFU path:
+  - masked LMUL2 SEW32 `vrgather.vv` VL=600 under `vma=0`/`vta=0`, with v0
+    loaded from memory and mask bits for both passes, checking selected data,
+    masked-off old values and tail old values;
+  - masked LMUL2 SEW32 `vredsum.vs` VL=600 over a two-register source group
+    with a masked seed, checking the full sum across both group members.
+
+Focused verification after this step: `sim-perm` 33/0; differential 118/0;
+core 918/0; `sim-lmul` 76/0; `sim-mask-cache` 21/0; `sim-shim` 83/0;
+`sim-sfu` reduce/lane/math/micro 23/10/3/17; `make lint` clean; `make drivers`
+64 modules; `make tc-encodings` 103/103; `make gen-check` clean.
+
+Remaining boundaries: conversion LMUL>1, masked SFU, masked/fractional LMUL
+widening/narrowing, LMUL=8 widening/narrowing (EMUL=16 reserved), widening
+reductions, HOLSU indexed widths below SEW64, and the wider register-group
+legality/CSR integration items.

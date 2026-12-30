@@ -2076,6 +2076,86 @@ module tb_sxrv_diff;
                 bad == 0);
         end
 
+        // ---- masked LMUL>1 cross-lane permutations and reductions ----
+        begin : masked_perm_red_test
+          localparam logic [31:0] P_DATA = 32'h8000_0000; // 1024 x 32-bit data
+          localparam logic [31:0] P_IDX  = 32'h8000_2000; // 1024 x 32-bit gather indices
+          localparam logic [31:0] P_OLD  = 32'h8000_4000; // 1024 x 32-bit old dest
+          localparam logic [31:0] P_OUT  = 32'h8000_6000; // 1024 x 32-bit gather result
+          localparam logic [31:0] P_MASK = 32'h8000_8000; // 128 bytes = 1024 mask bits
+          localparam logic [31:0] P_SEED = 32'h8000_8400; // 32-bit reduction seed
+          localparam logic [31:0] P_RED  = 32'h8000_8500; // 32-bit reduction result
+          int unsigned g, k;
+          logic [31:0] mword, got32;
+          logic [63:0] exp64;
+          bit mbit;
+          bit [31:0] expected;
+
+          for (g = 0; g < 1024; g++) begin
+            wr32(P_DATA + 4*g, 32'h0000_1000 + 32'(g));
+            wr32(P_IDX  + 4*g, 32'((g * 7 + 5) % 1024));
+            wr32(P_OLD  + 4*g, 32'h0000_2000 + 32'(g));
+          end
+          for (k = 0; k < 32; k++) begin
+            mword = 32'd0;
+            for (int unsigned b = 0; b < 32; b++) begin
+              automatic int unsigned gg = k * 32 + b;
+              if ((gg < 600) && ((gg % 3) != 0)) mword[b] = 1'b1;
+            end
+            wr32(P_MASK + 4*k, mword);
+          end
+          wr32(P_SEED, 32'd7);
+
+          // Source data group v4..v5, index group v6..v7, old destination v8..v9.
+          vset_config(64'd1024, 8'hD1); // SEW32 LMUL2 ta/ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(P_DATA), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 6'd6, 5'd10), 64'(P_IDX), 64'd0,
+                     unused64, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(P_OLD), 64'd0,
+                     unused64, lok);
+          // Pack 1024 mask bits into v0 with a LMUL1 SEW8 load (128 bytes, lane0).
+          vset_config(64'd128, 8'hC0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(P_MASK), 64'd0,
+                     unused64, lok);
+
+          // Masked LMUL2 vrgather.vv v8, v4, v6 under v0.t, VL=600, vta=0/vma=0.
+          // Pass 0 covers elements 0..511; pass 1 covers 512..599 with mask bits in
+          // the second half of the mask register.
+          vset_config(64'd600, 8'h11);
+          issue_word({6'h0c, 1'b0, 5'd4, 5'd6, sxrv_pkg::F3_OPIVV, 5'd8,
+                      sxrv_pkg::OPC_OP_V}, 64'd0, 64'd0, unused64, lok);
+          vset_config(64'd1024, 8'hD1);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(P_OUT), 64'd0,
+                     unused64, lok);
+          bad = 0;
+          for (g = 0; g < 1024; g++) begin
+            rd32(P_OUT + 4*g, got32);
+            mbit = ((g < 600) && ((g % 3) != 0));
+            exp64 = mbit ? (64'h1000 + ((g * 7 + 5) % 1024)) : (64'h2000 + g);
+            if (32'(got32) !== 32'(exp64)) bad++;
+          end
+          check("targeted: masked LMUL2 vrgather uses full v0 mask and preserves tail",
+                bad == 0);
+
+          // Masked LMUL2 vredsum.vs v2, v4, v3 over all 600 masked elements.
+          vset_config(64'd1, 8'hD0); // SEW32 LMUL1 ta/ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(P_SEED), 64'd0,
+                     unused64, lok);
+          vset_config(64'd600, 8'hD1); // SEW32 LMUL2 ta/ma
+          issue_word({6'h00, 1'b0, 5'd4, 5'd3, sxrv_pkg::F3_OPMVV, 5'd2,
+                      sxrv_pkg::OPC_OP_V}, 64'd0, 64'd0, unused64, lok);
+          vset_config(64'd1, 8'hD0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(P_RED), 64'd0,
+                     unused64, lok);
+          expected = 32'd7;
+          for (g = 0; g < 600; g++)
+            if ((g % 3) != 0) expected = expected + 32'h1000 + 32'(g);
+          rd32(P_RED, got32);
+          check("targeted: masked LMUL2 vredsum spans both source group members",
+                got32 == expected);
+        end
+
         // Reserved group alignment at LMUL=2 must fault precisely before touching the
         // destination mapping, and the free list must be unchanged afterwards.
         vset_config(64'd64, 8'hD9);

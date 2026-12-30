@@ -26,6 +26,11 @@
 // preserve the old destination.  The old destination is only read when at
 // least one element needs preserving, matching the sequencer's reads_vd
 // dependency contract.
+//
+// Masks are flat packed bit vectors (bit i is element i over the whole LMUL
+// group), so per-pass permutations and single-pass reductions over a source
+// group share one lookup.  VCOMPRESS/VIOTA mask-source registers are loaded
+// across all physical lane slices of the register's VLEN-bit raw bit vector.
 
 `ifndef SXRV_PERM_SV
 `define SXRV_PERM_SV
@@ -52,7 +57,11 @@ module sxrv_perm #(
     input  sxrv_pkg::pr_group_t                    src2_g_i,
     input  sxrv_pkg::pr_group_t                    dst_g_i,
     input  sxrv_pkg::pr_group_t                    old_g_i,
-    input  logic [N_LANES-1:0][MAX_EPG*ELEMS-1:0]  mask_el_i,
+    // Packed architectural mask bits for the whole vector (bit i is element i).
+    // For LMUL>1 this spans group members as well as lanes, so a flat vector is the
+    // only representation that works for both per-pass permutations and single-pass
+    // reductions over the whole source group.
+    input  logic [N_LANES*ELEMS*EBITS-1:0]        mask_bits_i,
     // Dedicated SFU read port (one lane/granule per request)
     output logic [N_LANES-1:0]                     rd_en_o,
     output logic [N_LANES-1:0][$clog2(REGS)-1:0]   rd_reg_o,
@@ -78,7 +87,7 @@ module sxrv_perm #(
   localparam int unsigned RW      = (REGS > 1) ? $clog2(REGS) : 1;
   localparam int unsigned NG      = N_LANES * ELEMS;            // granules per register
   localparam int unsigned VLEN    = N_LANES * ELEMS * EBITS;    // bits per register
-  localparam int unsigned MASK_BITS_L = ELEMS * EBITS;          // one lane slice = lane 0 mask area
+  localparam int unsigned MASK_BITS_L = N_LANES * ELEMS * EBITS; // full packed mask / register raw bits
   localparam int unsigned RLW     = (N_LANES > 1) ? $clog2(N_LANES) : 1;
 
   typedef enum logic [4:0] {
@@ -230,18 +239,11 @@ module sxrv_perm #(
   endfunction
 
   function automatic logic v0_mask_bit_func(
-      input logic [N_LANES-1:0][MAX_EPG*ELEMS-1:0] mel,
-      input int unsigned epg_shift,
+      input logic [MASK_BITS_L-1:0] bits,
       input logic [31:0] gidx);
-    int unsigned cap, lane, elem;
     begin
-      cap  = int'(ELEMS) << epg_shift;
-      lane = int'(gidx) / cap;
-      elem = int'(gidx) % cap;
-      if ((lane < N_LANES) && (elem < MAX_EPG*ELEMS))
-        return mel[lane][elem];
-      else
-        return 1'b0;
+      if (int'(gidx) < MASK_BITS_L) return bits[int'(gidx)];
+      else                          return 1'b0;
     end
   endfunction
 
@@ -301,8 +303,8 @@ module sxrv_perm #(
     reg_elems_c   = 32'(N_LANES) * cap_elems_c;
     pass_start_c  = 32'(pass_q) * reg_elems_c;
     arch_vlmax_c  = sxrv_vtype_vlmax(vtype_q, VLEN);
-    if (((arch_vlmax_c + 64'd63) >> 6) > 64'(ELEMS))
-      mask_load_cnt_c = 32'(ELEMS);
+    if (((arch_vlmax_c + 64'd63) >> 6) > 64'(N_LANES * ELEMS))
+      mask_load_cnt_c = 32'(N_LANES * ELEMS);
     else
       mask_load_cnt_c = 32'((arch_vlmax_c + 64'd63) >> 6);
     case (sew_shift_c)
@@ -501,7 +503,7 @@ module sxrv_perm #(
       dst_g_q           <= '0;
       old_g_q           <= '0;
       op_q              <= XOP_NONE;
-      src_mask_q        <= '0;
+      src_mask_q        <= 0;
       mask_load_idx_q   <= '0;
       mask_load_cnt_q   <= '0;
       dg_q              <= '0;
@@ -554,7 +556,7 @@ module sxrv_perm #(
             dst_g_q          <= dst_g_i;
             old_g_q          <= old_g_i;
             op_q             <= sxrv_cross_op(instr_i);
-            src_mask_q       <= '0;
+            src_mask_q       <= 0;
             mask_load_idx_q  <= '0;
             mask_load_cnt_q  <= '0;
             dg_q             <= '0;
@@ -610,7 +612,7 @@ module sxrv_perm #(
             state_q <= ST_GRAN_START;
           end else begin
             if (maskbit(src_mask_q, iota_scan_q) &&
-                (!masked_c || v0_mask_bit_func(mask_el_i, int'(sew_shift_c), iota_scan_q)))
+                (!masked_c || v0_mask_bit_func(mask_bits_i, iota_scan_q)))
               iota_count_q <= iota_count_q + 32'd1;
             iota_scan_q <= iota_scan_q + 32'd1;
           end
@@ -661,7 +663,7 @@ module sxrv_perm #(
             red_feed_last_q  <= 1'b1;
             state_q          <= ST_RED_FEED;
           end else if (!masked_c ||
-                       v0_mask_bit_func(mask_el_i, int'(sew_shift_c), red_d_q)) begin
+                       v0_mask_bit_func(mask_bits_i, red_d_q)) begin
             automatic addr_t a;
             a = elem_addr(red_d_q, src2_g_q, int'(sew_shift_c));
             req_lane_q <= a.lane;
@@ -719,7 +721,7 @@ module sxrv_perm #(
             slot_q          <= 4'd0;
             state_q         <= ST_GRAN_START;
           end else if (!masked_c ||
-                       v0_mask_bit_func(mask_el_i, int'(sew_shift_c), red_d_q)) begin
+                       v0_mask_bit_func(mask_bits_i, red_d_q)) begin
             automatic addr_t a;
             a = elem_addr(red_d_q, src2_g_q, 0);
             req_lane_q <= a.lane;
@@ -807,7 +809,7 @@ module sxrv_perm #(
             prestart = ({48'd0, vstart_q} > 64'(slot_gidx_c));
             tail     = (vl_q <= 64'(slot_gidx_c));
             mactive  = !masked_c ||
-                       v0_mask_bit_func(mask_el_i, int'(sew_shift_c), slot_gidx_c);
+                       v0_mask_bit_func(mask_bits_i, slot_gidx_c);
             nxt_read = 1'b0;
             nxt_direct = 1'b0;
             nxt_agn = 1'b0;
@@ -993,8 +995,10 @@ module sxrv_perm #(
             RK_MASK: begin
               src_mask_q[int'(mask_load_idx_q)*64 +: 64] <= rd_data_q;
               if ((mask_load_idx_q + 32'd1) < mask_load_cnt_q) begin
-                mask_load_idx_q <= mask_load_idx_q + 32'd1;
-                req_elem_q      <= EW'(mask_load_idx_q + 32'd1);
+                automatic int unsigned nw = int'(mask_load_idx_q) + 1;
+                mask_load_idx_q <= 32'(nw);
+                req_lane_q      <= LW'(nw / ELEMS);
+                req_elem_q      <= EW'(nw % ELEMS);
                 state_q         <= ST_READ_REQ;
               end else if (op_q == XOP_VIOTA) begin
                 iota_count_q <= 32'd0;

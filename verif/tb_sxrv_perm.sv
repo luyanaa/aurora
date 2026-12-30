@@ -12,7 +12,7 @@ module tb_sxrv_perm;
 
   localparam int unsigned N       = 2;
   localparam int unsigned E       = 4;
-  localparam int unsigned R       = 8;
+  localparam int unsigned R       = 16;
   localparam int unsigned EB      = 64;
   localparam int unsigned MEPG    = 8;
   localparam int unsigned VLEN    = N * E * EB;   // 512 bits
@@ -30,7 +30,7 @@ module tb_sxrv_perm;
   logic [15:0] vstart = '0;
   logic [2:0]  pass = '0;
   pr_group_t src1_g = '0, src2_g = '0, dst_g = '0, old_g = '0;
-  logic [N-1:0][MEPG*E-1:0] mask_el = '0;
+  logic [N*E*EB-1:0] mask_bits = '0;
 
   logic [N-1:0] rd_en, rd_accept, rd_valid;
   logic [N-1:0][RW-1:0] rd_reg;
@@ -78,7 +78,7 @@ module tb_sxrv_perm;
       .instr_i(instr), .vtype_i(vtype), .vl_i(vl), .vstart_i(vstart),
       .scalar_i(scalar), .frm_i(3'b000), .pass_i(pass),
       .src1_g_i(src1_g), .src2_g_i(src2_g), .dst_g_i(dst_g), .old_g_i(old_g),
-      .mask_el_i(mask_el),
+      .mask_bits_i(mask_bits),
       .rd_en_o(rd_en), .rd_reg_o(rd_reg), .rd_elem_o(rd_elem),
       .rd_accept_i(rd_accept), .rd_valid_i(rd_valid), .rd_data_i(rd_data),
       .wr_en_o(wr_en), .wr_elem_o(wr_elem), .wr_data_o(wr_data),
@@ -110,7 +110,7 @@ module tb_sxrv_perm;
     for (int unsigned r = 0; r < R; r++)
       for (int unsigned l = 0; l < N; l++)
         for (int unsigned g = 0; g < E; g++) mem[r][l][g] = 64'h0;
-    for (int unsigned l = 0; l < N; l++) mask_el[l] = '0;
+    mask_bits = '0;
   endtask
 
   // Element addressing matching sxrv_perm's group layout.
@@ -195,18 +195,18 @@ module tb_sxrv_perm;
 
   task automatic set_maskreg_bit(input int unsigned phys, input int unsigned bit_idx,
                                  input logic val);
-    int unsigned gran, b;
-    gran = bit_idx / 64;
+    int unsigned word, lane, gran, b;
+    word = bit_idx / 64;
     b = bit_idx % 64;
-    if (gran < E) mem[phys][0][gran][b] = val;
+    lane = word / E;
+    gran = word % E;
+    if ((lane < N) && (gran < E)) mem[phys][lane][gran][b] = val;
   endtask
 
   task automatic set_v0_bit(input int unsigned shift, input int unsigned gidx, input logic val);
-    int unsigned cap, lane, e;
-    cap = E << shift;
-    lane = gidx / cap;
-    e = gidx % cap;
-    if ((lane < N) && (e < MEPG*E)) mask_el[lane][e] = val;
+    // Flat packed mask: bit gidx is the predicate of element gidx; shift is kept in the
+    // signature so existing calls document the SEW they were written for.
+    if ((gidx < N*E*EB) && (shift < 32'd4)) mask_bits[gidx] = val;
   endtask
 
   task automatic make_group(output pr_group_t g, input int unsigned base, input int unsigned n);
@@ -821,6 +821,95 @@ module tb_sxrv_perm;
         if (get_elem(g_dst, 1, 8 + i) !== (64'h2200_0000 + 8 + i)) bad++;
       end
       chk("fractional LMUL=1/2 vrgather uses VLMAX=8 and preserves tail", bad == 0);
+    end
+
+    // ------------------------------------- masked LMUL2 vrgather (v0 bits span passes)
+    clear_mem();
+    make_group(g_s2, 0, 2);  // data group
+    make_group(g_s1, 2, 2);  // index group
+    make_group(g_dst, 4, 2);
+    make_group(g_old, 6, 2);
+    src1_g = g_s1; src2_g = g_s2; dst_g = g_dst; old_g = g_old;
+    for (i = 0; i < 32; i++) begin
+      set_elem(g_s2, 1, i, 32, 32'h1000_0000 + i);
+      set_elem(g_s1, 1, i, 32, 32'((i * 5 + 3) % 32));
+      set_old_elem(g_old, 1, i, 32, 32'h2000_0000 + i);
+      set_v0_bit(1, i, (i < 24) && ((i % 3) == 0));
+    end
+    // vm=0, vd=v4, vs2=v0 (data), vs1=v2 (index)
+    w = {6'h0c, 1'b0, 5'd0, 5'd2, 3'b000, 5'd4, OPC_OP_V};
+    vt = vt_of(SE32, LM2, 1'b0, 1'b0); // tu, mu
+    run_engine(w, vt, 64'd24, 16'd0, 64'd0, 0);
+    run_engine(w, vt, 64'd24, 16'd0, 64'd0, 1);
+    begin
+      int unsigned bad = 0;
+      for (i = 0; i < 32; i++) begin
+        logic [63:0] want;
+        if ((i < 24) && ((i % 3) == 0))
+          want = 64'h1000_0000 + ((i * 5 + 3) % 32);
+        else
+          want = 64'h2000_0000 + i;
+        if (get_elem(g_dst, 1, i) !== want) bad++;
+      end
+      chk("masked LMUL2 vrgather uses flat v0 bits across both passes", bad == 0);
+    end
+
+    // ------------------------------------- masked LMUL2 reduction over the whole group
+    clear_mem();
+    make_group(g_s1, 0, 1);  // seed
+    make_group(g_s2, 2, 2);  // LMUL2 source group
+    make_group(g_dst, 4, 1);
+    make_group(g_old, 5, 1);
+    src1_g = g_s1; src2_g = g_s2; dst_g = g_dst; old_g = g_old;
+    set_elem(g_s1, 1, 0, 32, 32'd7);
+    for (i = 0; i < 32; i++) begin
+      set_elem(g_s2, 1, i, 32, 32'h1000 + i);
+      set_v0_bit(1, i, (i == 0) || (i == 3) || (i == 10) || (i == 17) || (i == 23));
+    end
+    w = {6'h00, 1'b0, 5'd2, 5'd0, 3'b010, 5'd4, OPC_OP_V}; // vm=0 vredsum.vs
+    vt = vt_of(SE32, LM2, 1'b1, 1'b1);
+    run_engine(w, vt, 64'd24, 16'd0, 64'd0, 0);
+    begin
+      logic [63:0] expv;
+      expv = 64'd7 + 64'h1000 + 64'h1003 + 64'h100A + 64'h1011 + 64'h1017;
+      chk("masked LMUL2 vredsum uses mask bits from both source members",
+          get_elem(g_dst, 1, 0) === expv);
+    end
+
+    // ------------------------------------- LMUL8 SEW8 viota: source mask crosses lane slices
+    clear_mem();
+    make_group(g_s1, 0, 1);
+    make_group(g_s2, 1, 1);  // source mask register
+    make_group(g_dst, 4, 8); // eight destination members
+    make_group(g_old, 12, 4);
+    src1_g = g_s1; src2_g = g_s2; dst_g = g_dst; old_g = g_old;
+    set_maskreg_bit(1, 0,   1);
+    set_maskreg_bit(1, 4,   1);
+    set_maskreg_bit(1, 255, 1); // last bit of lane 0's slice
+    set_maskreg_bit(1, 256, 1); // first bit of lane 1's slice
+    set_maskreg_bit(1, 260, 1);
+    set_maskreg_bit(1, 299, 1);
+    w = {6'h14, 1'b1, 5'd1, 5'd16, 3'b010, 5'd4, OPC_OP_V}; // viota.m v4, v1
+    vt = vt_of(SE8, 3'b011, 1'b1, 1'b1); // LMUL8, ta/ma
+    for (int unsigned p = 0; p < 8; p++)
+      run_engine(w, vt, 64'd300, 16'd0, 64'd0, p);
+    begin
+      int unsigned bad = 0;
+      for (int unsigned g = 0; g < 512; g++) begin
+        logic [63:0] expv;
+        int unsigned cnt;
+        cnt = 0;
+        for (int unsigned j = 0; j < g; j++)
+          if ((j == 0) || (j == 4) || (j == 255) || (j == 256) ||
+              (j == 260) || (j == 299)) cnt++;
+        expv = (g < 300) ? 64'(cnt) : 64'hFF;
+        if (get_elem(g_dst, 3, g) !== expv) begin
+          bad++;
+          if (bad < 4)
+            $display("  LMUL8 viota g=%0d got=%h want=%h", g, get_elem(g_dst, 3, g), expv);
+        end
+      end
+      chk("LMUL8 SEW8 viota reads source-mask bits across both lane slices", bad == 0);
     end
 
     // ---------------------------------------------------------- FP64 reductions

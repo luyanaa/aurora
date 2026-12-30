@@ -252,15 +252,21 @@ and a gather completion pass filling prestart/masked-undisturbed/tail elements
 from the old destination (or agnostic ones) for a complete readiness frontier.
 The HOLSU bench grows to 89 checks (multi-pass bypass, masked gather/scatter,
 two-page translated gather and warm scatter), differential to 116 and the
-sequencer to 340.  Masked LMUL>1 permutation/reduction, conversion LMUL>1,
-masked SFU, masked/fractional LMUL widen/narrow, LMUL=8 widen/narrow,
-widening reductions and HOLSU widths below SEW64 remain boundaries. Current
-counts: lane 166 / core 918 / differential 116; `sim-int-narrow` 7 936/0;
-`sim-int-alu` 6 765/0 + policy 43/0; `sim-int-mul` 784/0; `sim-int-pipe`
-8 003/0; `sim-int-mul-csa` 8 768/0; `sim-int-div` 1 428/0; `sim-lmul` 76/0;
-`sim-perm` 30/0; `sim-mask-cache` 21/0; sequencer 340/0; `tc-encodings`
-103/103; `drivers` 64 modules; `sim-fp8cvt` 103/0; `sim-core32` 152/0;
-`sim-shim` 83/0; formal ALU 41/41; `soc-elab` clean.
+sequencer to 340.  §21.29 makes cross-lane masked operations LMUL>1-aware:
+`sxrv_perm` takes the flat packed v0 mask bit vector (global element index
+across passes/group members), the VFU removes the masked cross-op refusal and
+passes full mask storage, and `viota.m`/`vcompress.vm` source-mask loading spans
+the full VLEN across lane slices (with the VIOTA/VCOMPRESS VLMAX gate widened
+accordingly).  Tests cover masked LMUL2 vrgather/reduction and LMUL8 SEW8
+cross-lane iota.  Conversion LMUL>1, masked SFU, masked/fractional LMUL
+widen/narrow, LMUL=8 widen/narrow, widening reductions and HOLSU widths below
+SEW64 remain boundaries. Current counts: lane 166 / core 918 / differential
+118; `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
+`sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
+`sim-int-div` 1 428/0; `sim-lmul` 76/0; `sim-perm` 33/0; `sim-mask-cache`
+21/0; sequencer 340/0; `tc-encodings` 103/103; `drivers` 64 modules;
+`sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
+`soc-elab` clean.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay
