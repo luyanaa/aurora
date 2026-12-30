@@ -14,6 +14,9 @@
 // the vector work. If a later experiment needs a different scalar core (RV32, no FPU, no MMU)
 // it gets its own directory next to this one rather than editing this file.
 //
+// RVV is set so mstatus.VS is writable and mstatus.SD tracks VS: the actual vector datapath is
+// still behind CV-X-IF (XFVec remains 0), while CVA6 owns the VS field and the VS=Off trap.
+//
 // HaltAddress = 0x800 and ExceptionAddress = 0x810 are upstream's boot convention: the boot
 // vector at boot_addr_i must branch to one of them. The SoC testbench preloads a program whose
 // very first instruction is a jump, so neither address is used today; they are kept because a
@@ -73,7 +76,7 @@ package cva6_config_pkg;
       RVA: bit'(1),
       RVB: bit'(1),
       ZKN: bit'(1),
-      RVV: bit'(0),
+      RVV: bit'(1),
       RVC: bit'(1),
       RVH: bit'(0),
       RVZCB: bit'(0),

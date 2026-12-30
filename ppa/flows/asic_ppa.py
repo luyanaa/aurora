@@ -78,6 +78,18 @@ BLOCKS = {
                         "rtl/sxrv/sxrv_vcsr.sv", "rtl/sxrv/sxrv_sequencer.sv"],
                        ["sxrv/rename_file", "sxrv/issue_queue_and_dispatch"],
                        "the top instantiates rat + viq, so the budget is the sum"),
+    # Group-rename slices requested for the LMUL=8 review: one top for the RAT
+    # lookup/allocation cone, one for commit/free/flush recovery, and one for the
+    # VIQ group-RAW scan plus ready selection with the queue state live.
+    "rat_lookup_alloc_wrap": (["rtl/sxrv/sxrv_rat.sv",
+                               "verif/formal/rat_lookup_alloc_wrap.sv"], [],
+                              "RAT lookup/allocation/remap slice; commit/free/flush tied off"),
+    "rat_free_flush_wrap": (["rtl/sxrv/sxrv_rat.sv",
+                             "verif/formal/rat_free_flush_wrap.sv"], [],
+                            "RAT commit/free/flush recovery slice; lookup/remap tied off"),
+    "viq_ready_wrap": (["rtl/sxrv/sxrv_viq.sv",
+                        "verif/formal/viq_ready_wrap.sv"], [],
+                       "VIQ group-RAW dependency scan and ready selection with dispatch outputs observed"),
     "sxrv_l2tlb": (["rtl/sxrv/sxrv_l2tlb.sv"], ["sxrv/shared_l2tlb"], "exact scope"),
     "sxrv_macrofusion": (["rtl/sxrv/sxrv_macrofusion.sv"], [],
                          "budget row covers the CVA6-side integration, not this matcher"),
@@ -172,7 +184,7 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
         # declared next to the logic that owns them, and rewriting that layout to satisfy a linter
         # is a bigger change than this measurement needs. The relaxation is stated here rather than
         # hidden, and it is the only one the flow uses.
-        f"read_slang --allow-use-before-declare -DSXRV_SYNTH -Irtl/sxrv{g} --top {top} "
+        f"read_slang --allow-use-before-declare --unroll-limit=100000 -DSXRV_SYNTH -Irtl/sxrv{g} --top {top} "
         f"rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_int_pkg.sv "
         f"{reads}",
         f"hierarchy -top {top}",

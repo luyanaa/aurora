@@ -120,8 +120,8 @@ SOC_DEFS   ?=
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
-        soc-prog-gather soc-gather soc-diff-gather \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
+        soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
         sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -708,6 +708,10 @@ ppa-vrf:
 ppa-sfu:
 	$(PYTHON) ppa/flows/sfu_options.py
 
+# Generic-gate breakdown of the RAT/VIQ group-rename slices (no PDK/ABC dependency).
+ppa-rename-group:
+	$(PYTHON) ppa/flows/rename_group_generic.py
+
 # CVA6 regression: runs the upstream core itself, not just our anchors inside it.
 regress-cva6:
 	$(PYTHON) regression/cva6/run.py
@@ -911,6 +915,15 @@ soc-prog-smode:
 
 soc-smode: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_stream_smode.hex +kernel=smode +osd=4
+
+# OS-visible vector state: mstatus.VS/sstatus.VS, VS=Off precise traps, Dirty
+# update, user-mode vector CSR access and vector register/CSR save-restore.
+soc-prog-vs:
+	@./scripts/build_soc_prog.sh soc_vs
+
+soc-vs: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_vs.hex \
+	  +data=verif/toolchain/golden/soc_vs_data.hex +kernel=vs
 
 # The memory latency sweep of reports/15 section 15.104, which is what decides whether a second load context
 # pays: the kernel cycles, the load operation's own wait, and the cycles a *ready* load spends behind another

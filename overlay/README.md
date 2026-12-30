@@ -7,7 +7,7 @@ directory holds the piece that attaches SX-RV to it.
 | --- | --- | --- |
 | `sxrv_cvxif_shim.sv` | The only module that knows both CVA6's packed CV-X-IF types and the sequencer's flat ports. Unpacks issue/register/commit, packs result, exports the fault channel. | Inside the CVA6 build only — it takes `x_issue_req_t` and friends as `parameter type`. |
 | `anchors.json` | The six attachment points: file, exact anchor line, required change, area. Checked by `scripts/check_anchors.py`. | — |
-| `patches/` | The four phase-1 changes as unified diffs: `core/id_stage.sv` twice, `core/commit_stage.sv` once, `core/cva6.sv` once. Applied to a **copy** of the pinned commit. | `git apply -p1`, from the root of that copy. |
+| `patches/` | The seven overlay changes as unified diffs (id-stage, commit-stage, shim instantiation, translation authority, vector CSR passthrough and vector-VS state). Applied to a **copy** of the pinned commit. | `git apply -p1`, from the root of that copy. |
 | `../scripts/apply_overlay.py` | Extracts the pinned commit with `git archive` into `build/cva6-overlay` and applies `patches/` in order. `--check` is the dry run. | — |
 
 ## Why an anchor map instead of a patch
@@ -28,10 +28,10 @@ The map says *where*; the patches say *what*, in the only form a compiler can an
 `apply_overlay.py --check` is the third check, next to `make anchors`: the map can still be
 accurate while the diff has drifted, and only an apply catches that.
 
-## The four patches
+## The seven patches
 
-Applied in order from the root of a tree at the pinned commit. Every added line of all
-four sits inside `` `ifdef SXRV_CVXIF ``, which is off by default.
+Applied in order from the root of a tree at the pinned commit. Every added line of the
+scalar-side patches sits inside `` `ifdef SXRV_CVXIF ``, which is off by default.
 
 | Patch | File | Lines | What the hunk does |
 | --- | --- | --- | --- |
@@ -41,6 +41,7 @@ four sits inside `` `ifdef SXRV_CVXIF ``, which is off by default.
 | `0004-cva6-shim-instantiation.patch` | `core/cva6.sv` | +199 | Instantiates `sxrv_cvxif_shim.sv` with the core's own CV-X-IF typedefs, answers the pipeline from the shim's response net instead of the `cvxif_resp_i` port (B1), and exposes the shim's sequencer-facing ports as `sxrv_*` ports of `cva6`: the `(vl, vtype, vl_valid)` sideband, `flush`, two dispatch ports, eight completion channels, the DMA tag bitmap, the precise-fault channel, `empty`/`count`/`free_pr`, the physical-register free/alloc lifecycle, sequencer kill and committed-map image, and three performance counters. The sequencer is *not* instantiated; that is what makes `verif/tb_sxrv_shim.sv` the first compile the shim ever appears in. |
 | `0005-sxrv-translation-authority.patch` | `core/csr_regfile.sv`, `core/cva6_pipeline.sv`, `core/cva6.sv` | +56 | Carries the scalar core's privilege state out to the vector memory path: `priv`, the *effective* data privilege after `MPRV`/`MPP`, the already-M-mode-aware `en_ld_st_translation`, `satp.PPN`, `ASID`, `SUM`, `MXR`, the raw `MPRV`/`MPP` bits and the `sfence.vma` pulse, as ten `sxrv_*` ports of `cva6`. No state and no logic: each line is an assign from a net that already existed, which is the point - `satp`, `MPRV`, `ASID` and `sfence.vma` stay implemented once, in the scalar core, and the vector side reads them instead of deriving a second copy that would have to agree forever. The `sfence` pulse is a whole-cache flush because `commit_stage` does not retain the fence's rs1/rs2. |
 | `0006-vector-csr-passthrough.patch` | `core/id_stage.sv`, `core/cva6.sv` | +20 | Claims SYSTEM CSR instructions naming the RVV vector CSR group (`vstart/vxsat/vxrm/vcsr/vl/vtype/vlenb`) in the ID stage and forwards them through CV-X-IF to the sequencer, which owns the vector CSR file in `CSR_INTERNAL` mode and serialises each access with the vector queue. Also exports `sxrv_vxrm_o`/`sxrv_vxsat_o` so the backend's fixed-point rounding mode and sticky saturation flag are software-visible. |
+| `0007-vector-vs-state.patch` | `core/id_stage.sv`, `core/commit_stage.sv`, `core/csr_regfile.sv`, `core/cva6_pipeline.sv` | +79 | Makes `mstatus.VS`/`sstatus.VS` and `SD` OS-visible: csr_regfile exports `vs_o`, consumes `dirty_vs_state_i`, marks VS Dirty and folds it into SD; commit_stage marks a non-faulting CVXIF vector commit dirty; id_stage takes `vs_i` and raises a precise illegal-instruction exception for any vector instruction or vector CSR access while VS=Off. The SoC target sets `RVV=1` in `rtl_cfg_pkg.sv` so the field is writable while the datapath remains behind CV-X-IF (`XFVec=0`). |
 
 Why each hunk is this small:
 
@@ -130,7 +131,7 @@ the correction.
 
 ```
 python3 scripts/apply_overlay.py --check        # every patch still applies, deps/cva6 untouched
-python3 scripts/apply_overlay.py                # build/cva6-overlay: pinned commit + four patches
+python3 scripts/apply_overlay.py                # build/cva6-overlay: pinned commit + seven patches
 python3 scripts/apply_overlay.py --dest /tmp/x  # somewhere else
 ```
 

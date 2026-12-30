@@ -4141,6 +4141,96 @@ module tb_sxrv_diff;
         vset_config(64'd64, 8'hD0);
       end
 
+      // ---- single-row Softmax in VRF (GEMM+Softmax milestone 1) ----
+      // One row of 16 FP32 values is loaded, reduced (max), exponentiated and
+      // normalized entirely in vector registers: vfredmax broadcasts through a
+      // vrgather, vfsub/scalar-free shift, vsfu.exp/vsfu.rcp, ordered vfredosum,
+      // and vfmul. Only the row input and softmax output touch memory; the max,
+      // exponentials, sum and reciprocal stay in the VRF. Checked against a
+      // double-precision reference for both element error and total mass.
+      begin : softmax_vrf_test
+        localparam logic [31:0] SM_X   = 32'h8003_E000;
+        localparam logic [31:0] SM_SD  = 32'h8003_E080;
+        localparam logic [31:0] SM_Z   = 32'h8003_E100;
+        localparam logic [31:0] SM_SM  = 32'h8003_E180;
+        localparam logic [31:0] SM_OUT = 32'h8003_E200;
+        logic [31:0] sm_x [0:15];
+        logic [31:0] sm_ref [0:15];
+        logic [31:0] sm_got;
+        logic [63:0] unused_sm;
+        real max_err, sum_out, err, yv;
+        bit lok_sm;
+        int unsigned si;
+        sm_x[0]  = 32'hc0000000; sm_x[1]  = 32'hbfe00000;
+        sm_x[2]  = 32'hbfc00000; sm_x[3]  = 32'hbfa00000;
+        sm_x[4]  = 32'hbf800000; sm_x[5]  = 32'hbf400000;
+        sm_x[6]  = 32'hbf000000; sm_x[7]  = 32'hbe800000;
+        sm_x[8]  = 32'h00000000; sm_x[9]  = 32'h3e800000;
+        sm_x[10] = 32'h3f000000; sm_x[11] = 32'h3f400000;
+        sm_x[12] = 32'h3f800000; sm_x[13] = 32'h3fa00000;
+        sm_x[14] = 32'h3fc00000; sm_x[15] = 32'h3fe00000;
+        sm_ref[0]  = 32'h3bada49d; sm_ref[1]  = 32'h3bdef649;
+        sm_ref[2]  = 32'h3c0f24fc; sm_ref[3]  = 32'h3c37cd18;
+        sm_ref[4]  = 32'h3c6c015e; sm_ref[5]  = 32'h3c9784b8;
+        sm_ref[6]  = 32'h3cc28db3; sm_ref[7]  = 32'h3cf9cfc8;
+        sm_ref[8]  = 32'h3d2061dc; sm_ref[9]  = 32'h3d4def55;
+        sm_ref[10] = 32'h3d84367b; sm_ref[11] = 32'h3da9c3be;
+        sm_ref[12] = 32'h3dd9fb6a; sm_ref[13] = 32'h3e0bf280;
+        sm_ref[14] = 32'h3e33b223; sm_ref[15] = 32'h3e66bbea;
+        for (si = 0; si < 16; si++) begin
+          wr32(SM_X + 4*si, sm_x[si]);
+          wr32(SM_SD + 4*si, (si == 0) ? 32'hff800000 : 32'h0);
+          wr32(SM_Z + 4*si, 32'h0);
+          wr32(SM_SM + 4*si, 32'h0);
+          wr32(SM_OUT + 4*si, 32'h0);
+        end
+        vset_config(64'd16, 8'hD0); // SEW32 LMUL1 ta/ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd1, 5'd10), 64'(SM_X), 64'd0,
+                   unused_sm, lok_sm);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(SM_SD), 64'd0,
+                   unused_sm, lok_sm);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd6, 5'd10), 64'(SM_Z), 64'd0,
+                   unused_sm, lok_sm);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd10, 5'd10), 64'(SM_SM), 64'd0,
+                   unused_sm, lok_sm);
+        // v4 = max(v1) seeded from v3[0] = -inf.
+        issue_word(enc_vop(6'h07, sxrv_pkg::F3_OPFVV, 5'd4, 5'd1, 5'd3),
+                   64'd0, 64'd0, unused_sm, lok_sm);
+        // v5 = broadcast(v4[0]) through index vector v6 = 0.
+        issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVV, 5'd5, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_sm, lok_sm);
+        // v7 = x - max.
+        issue_word(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, 5'd7, 5'd1, 5'd5),
+                   64'd0, 64'd0, unused_sm, lok_sm);
+        // v8 = exp(x - max), v11 = ordered sum seeded from v10[0] = 0.
+        issue_word(enc_vsfu(6'd0, 5'd8, 5'd7), 64'd0, 64'd0, unused_sm, lok_sm);
+        issue_word(enc_vop(6'h03, sxrv_pkg::F3_OPFVV, 5'd11, 5'd8, 5'd10),
+                   64'd0, 64'd0, unused_sm, lok_sm);
+        // v12 = broadcast(sum), v13 = 1/sum, v14 = exp / sum.
+        issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVV, 5'd12, 5'd11, 5'd6),
+                   64'd0, 64'd0, unused_sm, lok_sm);
+        issue_word(enc_vsfu(6'd3, 5'd13, 5'd12), 64'd0, 64'd0, unused_sm, lok_sm);
+        issue_word(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, 5'd14, 5'd8, 5'd13),
+                   64'd0, 64'd0, unused_sm, lok_sm);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd14, 5'd10), 64'(SM_OUT), 64'd0,
+                   unused_sm, lok_sm);
+        max_err = 0.0;
+        sum_out = 0.0;
+        for (si = 0; si < 16; si++) begin
+          rd32(SM_OUT + 4*si, sm_got);
+          yv = sxrv_pkg::sxrv_f32_to_real(sm_got);
+          err = yv - sxrv_pkg::sxrv_f32_to_real(sm_ref[si]);
+          if (err < 0.0) err = -err;
+          if (err > max_err) max_err = err;
+          sum_out = sum_out + yv;
+        end
+        $display("  softmax VRF: max_abs_err=%0.3e mass=%0.9f", max_err, sum_out);
+        check("targeted: single-row Softmax in VRF matches FP64 reference within 1e-4",
+              max_err < 1.0e-4);
+        check("targeted: single-row Softmax in VRF totals to one within 1e-4",
+              ((sum_out - 1.0) < 1.0e-4) && ((1.0 - sum_out) < 1.0e-4));
+      end
+
     end
 
     $display("---------------------------------------------");

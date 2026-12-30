@@ -1,0 +1,214 @@
+# 0007 -- vector architectural state: mstatus.VS, sstatus.VS and VS=Off trapping
+#
+# CVA6's CSR file already models mstatus.VS / sstatus.VS and SD, but in the
+# CVA6Cfg.RVV=0 target that field is hardwired Off and no instruction checks it.
+# This patch makes the integrated vector state OS-visible:
+#   * RVV=1 in soc/sxrv_c64a6/rtl_cfg_pkg.sv legalises mstatus.VS/sstatus.VS and
+#     misa.V while leaving the vector datapath behind CV-X-IF (XFVec=0);
+#   * csr_regfile exports vs_o, accepts dirty_vs_state_i from commit, marks
+#     mstatus.VS Dirty on a retired vector instruction and includes VS in SD;
+#   * commit_stage drives dirty_vs_state_o for a non-faulting CVXIF commit;
+#   * id_stage receives vs_i and turns any claimed vector instruction or vector
+#     CSR access into a precise illegal-instruction exception while VS=Off.
+#
+# Every added line is inside `ifdef SXRV_CVXIF, so the default build remains
+# upstream-identical. Apply after 0001-0006.
+diff --git a/core/commit_stage.sv b/core/commit_stage.sv
+--- a/core/commit_stage.sv
++++ b/core/commit_stage.sv
+@@ -35,6 +35,10 @@
+     output exception_t exception_o,
+     // Mark the F state as dirty - CSR_REGFILE
+     output logic dirty_fp_state_o,
++`ifdef SXRV_CVXIF
++    // Mark the V state as dirty - CSR_REGFILE
++    output logic dirty_vs_state_o,
++`endif
+     // TO_BE_COMPLETED - CSR_REGFILE
+     input logic single_step_i,
+     // Trigger module
+@@ -174,6 +178,17 @@
+           (CVA6Cfg.FpPresent && ariane_pkg::is_rd_fpr(commit_instr_i[i].op)));
+     end
+   end
++`ifdef SXRV_CVXIF
++  // SX-RV: a retiring CVXIF vector operation makes the architectural V state dirty.
++  // Exception entries are excluded: a rejected instruction changed no vector state.
++  always_comb begin : dirty_vs_state
++    dirty_vs_state_o = 1'b0;
++    for (int i = 0; i < CVA6Cfg.NrCommitPorts; i++) begin
++      dirty_vs_state_o |= commit_ack_o[i] & (commit_instr_i[i].fu == CVXIF) &
++                          !commit_instr_i[i].ex.valid;
++    end
++  end
++`endif
+ 
+   assign commit_tran_id_o = commit_instr_i[0].trans_id;
+ 
+diff --git a/core/csr_regfile.sv b/core/csr_regfile.sv
+--- a/core/csr_regfile.sv
++++ b/core/csr_regfile.sv
+@@ -56,6 +56,10 @@
+     output logic [CVA6Cfg.XLEN-1:0] csr_rdata_o,
+     // Mark the FP state as dirty - COMMIT_STAGE
+     input logic dirty_fp_state_i,
++`ifdef SXRV_CVXIF
++    // SX-RV: vector state dirty event from the commit stage
++    input logic dirty_vs_state_i,
++`endif
+     // Write fflags register e.g.: we are retiring a floating point instruction - COMMIT_STAGE
+     input logic csr_write_fflags_i,
+     // PC of instruction accessing the CSR - COMMIT_STAGE
+@@ -93,6 +97,10 @@
+     output riscv::xs_t fs_o,
+     // Floating point extension virtual status - ID_STAGE
+     output riscv::xs_t vfs_o,
++`ifdef SXRV_CVXIF
++    // Vector extension status - ID_STAGE
++    output riscv::xs_t vs_o,
++`endif
+     // Floating-Point Occurred Exceptions - COMMIT_STAGE
+     output logic [4:0] fflags_o,
+     // Floating-Point Dynamic Rounding Mode - EX_STAGE
+@@ -475,6 +483,9 @@
+   ) : csr_addr;
+   assign fs_o = mstatus_q.fs;
+   assign vfs_o = (CVA6Cfg.RVH) ? vsstatus_q.fs : riscv::Off;
++`ifdef SXRV_CVXIF
++  assign vs_o = mstatus_q.vs;
++`endif
+   // ----------------
+   // CSR Read logic
+   // ----------------
+@@ -2217,9 +2228,20 @@
+         end
+       end
+     end
++`ifdef SXRV_CVXIF
++    if (dirty_vs_state_i) begin
++      mstatus_d.vs = riscv::Dirty;
++      if (CVA6Cfg.RVH) begin
++        if (v_q) vsstatus_d.vs = riscv::Dirty;
++      end
++    end
++`endif
+     // hardwired extension registers
+     if (CVA6Cfg.RVS || CVA6Cfg.RVF) begin
+       mstatus_d.sd = (mstatus_d.xs == riscv::Dirty) | (mstatus_d.fs == riscv::Dirty);
++`ifdef SXRV_CVXIF
++      mstatus_d.sd = mstatus_d.sd | (mstatus_d.vs == riscv::Dirty);
++`endif
+     end else begin
+       mstatus_d.sd = riscv::Off;
+     end
+diff --git a/core/cva6_pipeline.sv b/core/cva6_pipeline.sv
+--- a/core/cva6_pipeline.sv
++++ b/core/cva6_pipeline.sv
+@@ -460,6 +460,9 @@
+   // CSR Commit
+   logic csr_commit_commit_ex;
+   logic dirty_fp_state;
++`ifdef SXRV_CVXIF
++  logic dirty_vs_state;
++`endif
+   // LSU Commit
+   logic lsu_commit_commit_ex;
+   logic lsu_commit_ready_ex_commit;
+@@ -493,6 +496,9 @@
+   logic [4:0] fflags_csr_commit;
+   riscv::xs_t fs;
+   riscv::xs_t vfs;
++`ifdef SXRV_CVXIF
++  riscv::xs_t vs;
++`endif
+   logic [2:0] frm_csr_id_issue_ex;
+   logic [6:0] fprec_csr_ex;
+   logic enable_translation_csr_ex;
+@@ -708,6 +714,9 @@
+       .v_i                 (v),
+       .fs_i                (fs),
+       .vfs_i               (vfs),
++`ifdef SXRV_CVXIF
++      .vs_i                (vs),
++`endif
+       .frm_i               (frm_csr_id_issue_ex),
+       .irq_i               (irq_i),
+       .irq_ctrl_i          (irq_ctrl_csr_id),
+@@ -1091,6 +1100,9 @@
+       .flush_dcache_i(dcache_flush_o),
+       .exception_o(ex_commit),
+       .dirty_fp_state_o(dirty_fp_state),
++`ifdef SXRV_CVXIF
++      .dirty_vs_state_o(dirty_vs_state),
++`endif
+       .single_step_i(single_step_csr_commit),
+       .commit_instr_i(commit_instr_id_commit),
+       .commit_drop_i(commit_drop_id_commit),
+@@ -1168,6 +1180,9 @@
+       .csr_wdata_i                        (csr_wdata_commit_csr),
+       .csr_rdata_o                        (csr_rdata_csr_commit),
+       .dirty_fp_state_i                   (dirty_fp_state),
++`ifdef SXRV_CVXIF
++      .dirty_vs_state_i                   (dirty_vs_state),
++`endif
+       .csr_write_fflags_i                 (csr_write_fflags_commit_cs),
+       .pc_i                               (pc_commit),
+       .csr_exception_o                    (csr_exception_csr_commit),
+@@ -1183,6 +1198,9 @@
+       .v_o                                (v),
+       .fs_o                               (fs),
+       .vfs_o                              (vfs),
++`ifdef SXRV_CVXIF
++      .vs_o                               (vs),
++`endif
+       .fflags_o                           (fflags_csr_commit),
+       .frm_o                              (frm_csr_id_issue_ex),
+       .fprec_o                            (fprec_csr_ex),
+diff --git a/core/id_stage.sv b/core/id_stage.sv
+--- a/core/id_stage.sv
++++ b/core/id_stage.sv
+@@ -66,6 +66,10 @@
+     input riscv::xs_t fs_i,
+     // Floating point extension virtual status - CSR_REGFILE
+     input riscv::xs_t vfs_i,
++`ifdef SXRV_CVXIF
++    // Vector extension status - CSR_REGFILE
++    input riscv::xs_t vs_i,
++`endif
+     // Floating point dynamic rounding mode - CSR_REGFILE
+     input logic [2:0] frm_i,
+     // Level sensitive (async) interrupts - SUBSYSTEM
+@@ -530,6 +534,23 @@
+ `ifdef SXRV_CVXIF
+       // SX-RV passthrough (patch 0001): the sequencer owns these opcodes
+       if (sxrv_seq_opcode(instruction_deco[i])) begin
++`ifdef SXRV_CVXIF
++        // RVV: any vector instruction or vector-CSR access with mstatus.VS = Off
++        // raises an illegal-instruction exception in the scalar core.  The trap
++        // is precise and leaves the vector backend untouched.
++        if (vs_i == riscv::Off) begin
++          decoded_instruction[i].valid        = 1'b1;
++          decoded_instruction[i].fu           = ariane_pkg::CVXIF;
++          decoded_instruction[i].op           = ariane_pkg::OFFLOAD;
++          decoded_instruction[i].rs1          = instruction_deco[i][19:15];
++          decoded_instruction[i].rs2          = instruction_deco[i][24:20];
++          decoded_instruction[i].rd           = 5'b0;
++          decoded_instruction[i].use_imm      = 1'b0;
++          decoded_instruction[i].ex.valid     = 1'b1;
++          decoded_instruction[i].ex.cause     = riscv::ILLEGAL_INSTR;
++          decoded_instruction[i].ex.tval      = {{(CVA6Cfg.XLEN-32){1'b0}}, instruction_deco[i]};
++        end else begin
++`endif
+         // no illegal-instruction trap from here: the coprocessor answers the
+         // issue transaction and rejects what it does not implement
+         decoded_instruction[i].ex.valid = 1'b0;
+@@ -550,6 +571,9 @@
+         // unrelated instruction. ex.tval is read only when ex.valid is set, and
+         // ex.valid is cleared just above, so nothing else consumes this bit.
+         decoded_instruction[i].ex.tval = sxrv_seq_mem(instruction_deco[i]) ? 'd1 : 'd0;
++`ifdef SXRV_CVXIF
++        end
++`endif
+       end
+ `endif
+     end

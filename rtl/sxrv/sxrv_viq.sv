@@ -121,15 +121,18 @@ module sxrv_viq #(
 
   logic [IDX_W-1:0]     push_idx;
   // Do two physical-register groups share a member?  Used by the RAW scan so every
-  // member of an LMUL/EMUL group sees the producer of any matching member.
+  // member of an LMUL/EMUL group sees the producer of any matching member.  The
+  // 8x8 comparisons are formed in parallel and reduced with one reduction OR: the
+  // original early-return loop became a 64-deep priority mux chain in synthesis.
   function automatic logic prg_overlaps(input sxrv_pkg::pr_group_t a,
                                         input sxrv_pkg::pr_group_t b);
+    logic [63:0] hits;
     begin
       for (int unsigned i = 0; i < 8; i++)
         for (int unsigned j = 0; j < 8; j++)
-          if ((i < int'(a.n)) && (j < int'(b.n)) && (a.r[i] == b.r[j]))
-            return 1'b1;
-      return 1'b0;
+          hits[i*8 + j] = (i < int'(a.n)) && (j < int'(b.n)) &&
+                          (a.r[i] == b.r[j]);
+      return |hits;
     end
   endfunction
   logic [CNT_W-1:0]     age [DEPTH];

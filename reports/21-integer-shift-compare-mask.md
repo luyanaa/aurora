@@ -2417,3 +2417,113 @@ core 918/0; `make lint` clean; `make drivers` 64 modules; `make tc-encodings`
 Remaining boundaries: ordered and segment indexed load/store forms (mop=11 and
 nf>1), SFU mask prefetch bypassing the VFU mask cache, and wider register-group
 legality/CSR integration items.
+
+## 21.36 OS-visible vector state: mstatus.VS, sstatus.VS and VS=Off traps
+
+### 21.36.1 CVA6 integration and precise VS=gating
+
+The CVA6 target now sets `RVV=1` in `soc/sxrv_c64a6/rtl_cfg_pkg.sv` (with
+`XFVec=0`, so the datapath stays behind CV-X-IF) to make `mstatus.VS`,
+`sstatus.VS`, `mstatus.SD` and `misa.V` architecturally visible.  A new overlay
+patch `0007-vector-vs-state.patch` wires the field through the scalar core:
+
+* `csr_regfile` exports `vs_o`, consumes `dirty_vs_state_i`, sets VS to Dirty on
+  a retired vector operation and includes VS Dirty in `mstatus.SD`;
+* `commit_stage` drives `dirty_vs_state_o` for a non-faulting `CVXIF` commit
+  (faulting/illegal entries are excluded);
+* `id_stage` receives `vs_i` and, when it is `riscv::Off`, turns any claimed
+  OP-V instruction or vector-CSR SYSTEM instruction into a precise
+  `ILLEGAL_INSTR` exception (`tval` = instruction word) instead of forwarding
+  it to the sequencer.
+
+The patch is guarded by `ifdef SXRV_CVXIF` and the default upstream CVA6 build
+stays byte-identical.
+
+### 21.36.2 SoC acceptance program
+
+`verif/toolchain/soc/soc_vs.S` (`make soc-vs`, image `soc_vs.hex` + data image
+`soc_vs_data.hex`) adds a 12-check SoC acceptance across the OS-visible state:
+
+* reset `mstatus.VS` is Off;
+* with VS Off a vector instruction and a vector CSR access each trap with cause 2;
+* writing `mstatus.VS=Initial` is visible through both `mstatus` and `sstatus`;
+* executing `vsetvli`/`vadd.vv` moves VS to Dirty and sets `mstatus.SD`;
+* clearing VS again traps and leaves the destination vector register untouched;
+* `sstatus.VS` is a legal write path;
+* user mode: a vector operation and `csrr mstatus` trap with VS Off, while with
+  VS On a user-mode vector CSR write/read and `vsetvli` execute; an `ecall`
+  returns to M-mode through the trap handler;
+* vector CSRs (`vstart`, `vxrm`, `vxsat`, `vcsr`) and vector registers survive a
+  save/clobber/restore sequence;
+* with `vstart=4` and VL=8, elements 0..3 keep the old destination and elements
+  4..7 compute the body; the hardware reports `vstart=0` after normal retire.
+
+The testbench (`verif/tb_sxrv_soc.sv` kernel `vs`) verifies the program status
+word, the no-failure code, and all four output arrays through the memory back
+door after the vector queue drains.  Existing SoC regressions remain green with
+`RVV=1`: smoke 25/0, stream 11/0, gather 11/0.
+
+## 21.37 Single-row Softmax in the VRF (GEMM+Softmax milestone 1)
+
+Added one full-core differential check (`verif/tb_sxrv_diff.sv`, 175 -> **177
+checks**) that keeps the whole Softmax chain in vector registers after loading
+the row: `vfredmax.vs` with a `-inf` seed, `vrgather.vv` to broadcast the
+maximum, `vfsub.vv`, `vsfu.exp`, `vfredosum.vs` with a zero seed,
+`vrgather.vv` to broadcast the denominator, `vsfu.rcp` and `vfmul.vv`.  Only
+the 16-element FP32 input row and final 16-element output touch memory.  Against
+a binary64 reference over x_i = -2 + 0.25i, the measured maximum absolute error
+is **2.980e-07** and the total mass is **1.000000705**; the checks require both
+within 1e-4.  This is milestone 1 of the GEMM+Softmax plan; the matrix
+accumulator-to-RVV and online-softmax double-buffer milestones remain follow-on
+integration work.
+
+## 21.38 RAT/VIQ group-rename synthesis breakdown and parallel group overlap
+
+Generic-gate synthesis slices (`ppa/flows/rename_group_generic.py`, output
+`ppa/results/rename_group_generic.csv`, host Yosys read_slang + ``techmap`` + LTP)
+measure the LMUL=8 group structures separately from the full top:
+
+| slice | cells | FFs | logic levels |
+| --- | ---: | ---: | ---: |
+| `sxrv_rat` full | 111 802 | 704 | 1 975 |
+| `rat_lookup_alloc_wrap` (commit/free/flush tied off) | 51 020 | 448 | 1 938 |
+| `rat_free_flush_wrap` (lookup/remap tied off) | 88 523 | 448 | 1 975 |
+| `group_overlap_wrap` (one 8x8 group pair, before fix) | 3 511 | 0 | 967 |
+| `group_overlap_wrap` (after parallel OR reduction) | 1 269 | 0 | 14 |
+
+The RAT slices are overlap-inclusive (both retain the free-list priority chain),
+so they are not additive; the full RAT row is the reference.  The serial RAT
+allocation priority loop is now the obvious next timing target (1 938-1 975
+generic levels).
+
+The VIQ's `prg_overlaps` function used an early `return 1` inside the nested
+8x8 loop; Yosys compiled that into a 64-term priority mux chain (967 levels for
+one pair).  It now forms all 64 comparisons in parallel into a packed vector
+and returns a single reduction OR: the leaf drops to **1 269 cells and 14
+levels**, a 2.8x area reduction and 69x depth reduction with identical
+behaviour.  The VIQ ready-scan slice (`viq_ready_wrap`, queue state live, dispatch outputs
+observed) synthesises to 66 789 cells / 2 713 FFs / 179 levels at `DEPTH=4`
+and 990 196 cells / 10 793 FFs / 808 levels at the shipped `DEPTH=16`; the
+quadratic group scan dominates the queue, while the leaf's parallel-overlap fix
+removes the serialized 64-term priority chain per pair.  This is the PPA
+evidence for keeping the direct 8x8 compare for the leaf and considering a
+stored destination bitmap only after target-node STA; the RAT allocator
+prefix/tree change and a queue-ready scan with shared group bitmaps are the
+larger timing opportunities.
+
+Focused verification after this step: differential 177/0 (including the
+single-row VRF Softmax error/mass checks); sequencer 349/0; `sim-lmul` 104/0;
+`sim-fp8cvt` 103/0; `sim-shim` 83/0; `soc-vs` 12/0; SoC smoke 25/0, stream
+11/0 and gather 11/0; `make overlay` verifies all 7 patches; `make anchors`
+passes all 6 anchors; `make lint` clean; `make drivers` 64 modules;
+`make tc-encodings` 103/103; `make gen-check` clean; `make ppa-check` clean;
+`ppa/flows/rename_group_generic.py` reproduced all 6 slice rows.
+
+Remaining boundaries after this step: the nonzero-vstart trap-handler
+re-execution and precise ordering between vector faults and asynchronous
+scalar interrupts still need the vector fault channel wired into CVA6's
+commit-stage fault gate; the RAT serial priority allocator remains the largest
+generic-depth item (1 938-1 975 levels) and a stored group-bitmap VIQ ready
+scan is deferred until target-node STA; GEMM+Softmax milestones 2 and 3
+(matrix accumulator directly into RVV Softmax, then online Softmax with
+double-buffered matrix stream) remain follow-on integration.

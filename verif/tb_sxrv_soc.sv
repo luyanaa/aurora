@@ -89,6 +89,13 @@ module tb_sxrv_soc;
   // the matrix requires - a load page fault (13) and a store page fault (15) - are what happened.
   localparam logic [63:0] SSTAT_ADDR = 64'h0000_0000_8000_1010;
   localparam logic [63:0] SSTAT_EXPECT = 64'h0000_0000_0000_0F0D_02;
+  // The vector-state image's status and result windows.
+  localparam logic [63:0] VSV_ADDR = 64'h0000_0000_8000_1020;
+  localparam logic [63:0] VS_OUT    = 64'h0000_0000_8000_3400;
+  localparam logic [63:0] VS_OUT2   = 64'h0000_0000_8000_3440;
+  localparam logic [63:0] VS_OUT3   = 64'h0000_0000_8000_3480;
+  localparam logic [63:0] VS_OUTP   = 64'h0000_0000_8000_34C0;
+  localparam logic [63:0] VS_PASS   = 64'h0000_0056_535F_4F4B;
   // The two result arrays the vector unit stores: A + B = 3 at DATA_ADDR + 0x800 and
   // A + 2B = 5 at DATA_ADDR + 0x200, eight elements each, written by vse64 and therefore in
   // memory with no cache in the way. These are what this testbench checks. A scalar copy of the
@@ -1920,6 +1927,50 @@ module tb_sxrv_soc;
   // questions: smoke has a single result address to poll and eight elements to compare, while the
   // loop has no completion signal other than its own trap and 1024 elements to compare, and the
   // failures worth printing are a count, a first index and which strips went wrong.
+  // The OS-visible vector state acceptance kernel: the program checks mstatus.VS /
+  // sstatus.VS traps and transitions in software, while the testbench verifies the
+  // vector outputs that prove the preciser traps/changes did not touch vector state
+  // and that the save/restore + nonzero-vstart paths produced the expected arrays.
+  task automatic run_vs_kernel();
+    int unsigned i, bad;
+    logic [63:0] exp;
+    for (i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+    chk("the vs kernel reached its trap loop", same_pc_count > 50);
+    for (i = 0; i < 1000000; i++) begin
+      @(negedge clk);
+      if (vec_empty && (vec_count == 5'd0)) break;
+    end
+    chk("the vector queue drained after the vs kernel", vec_empty && (vec_count == 5'd0));
+    peek_addr = VSV_ADDR;
+    #1;
+    chk("the vs kernel completed all architectural state checks", peek_data == VS_PASS);
+    bad = 0;
+    for (int unsigned e = 0; e < 8; e++) begin
+      exp = 64'h300 + 64'(2 * e);
+      peek_addr = VS_OUT + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+      peek_addr = VS_OUT2 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+      peek_addr = VS_OUTP + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+      peek_addr = VS_OUT3 + 64'(e) * 64'd8;
+      #1;
+      exp = (e < 4) ? (64'h5000 + 64'(e)) : (64'h300 + 64'(2 * e));
+      if (peek_data !== exp) bad++;
+    end
+    chk("the vs kernel stored the expected gather/add, restore, VS-off and vstart arrays",
+        bad == 0);
+    peek_addr = FAIL_ADDR;
+    #1;
+    chk("the vs kernel reported no failure code", peek_data == 64'd0);
+  endtask
+
   task automatic run_stream_kernel(input bit dual, input bit gather);
     int unsigned   bad, first_bad;
     logic [63:0]   exp;
@@ -2092,9 +2143,10 @@ module tb_sxrv_soc;
     if ((kernel_name != "smoke") && (kernel_name != "stream") && (kernel_name != "dual") &&
         (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather") &&
         (kernel_name != "chain") && (kernel_name != "indep") &&
-        (kernel_name != "indep16") && (kernel_name != "smode")) begin
+        (kernel_name != "indep16") && (kernel_name != "smode") &&
+        (kernel_name != "vs")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode)",
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs)",
                kernel_name);
     end
 
@@ -2117,6 +2169,8 @@ module tb_sxrv_soc;
 
     if (kernel_name == "gather") begin
       run_stream_kernel(1'b0, 1'b1);
+    end else if (kernel_name == "vs") begin
+      run_vs_kernel();
     end else if (kernel_name == "chain") begin
       // The dependent chain: K in-order adds that each read the register the previous one writes.
       chain_kernel = 1'b1;

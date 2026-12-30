@@ -1,0 +1,7 @@
+block,cell_count,ff_count,logic_levels
+sxrv_rat,111802,704,1975
+rat_lookup_alloc_wrap,51020,448,1938
+rat_free_flush_wrap,88523,448,1975
+group_overlap_wrap,1269,0,14
+viq_ready_wrap_d4,66789,2713,179
+viq_ready_wrap_d16,990196,10793,808
