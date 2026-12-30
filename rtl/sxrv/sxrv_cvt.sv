@@ -23,14 +23,17 @@
 // the cvfpu/FPnew builds are supported) and then narrows with the validated
 // sxrv_f32_to_fp8 helper.  Per-element {NV,NX} are ORed into flags_o.
 //
-// Tail policy mirrors sxrv_sfu_lane_pwl's granule implementation: vta=1 writes
-// only the output granules that contain active elements, zero-filling inactive
-// element slots inside the last written granule; vta=0 also merges the old
-// accumulator bytes into inactive slots of the last partial granule and copies
-// every remaining destination granule from pr_acc (full 8-byte granules).  The
-// write port always carries all eight byte enables, matching SFU's granule
-// writes; partial-granule byte-level tail exactness is not attempted beyond
-// the element-slot merge above.
+// Tail policy for unmasked, vstart=0 conversions mirrors the original engine:
+// vta=1 writes only the output granules that contain active elements,
+// zero-filling inactive element slots inside the last written granule; vta=0
+// also merges the old accumulator bytes into inactive slots of the last partial
+// granule and copies every remaining destination granule from pr_acc.  Masked
+// (vm=0) or nonzero-vstart conversions use sxrv_elem_policy per output granule
+// with the packed v0 mask supplied by the SFU controller: computed slots carry
+// converted bytes, prestart / mask-undisturbed / tail-undisturbed slots keep
+// the old destination bytes, and masked-agnostic or tail-agnostic slots are
+// written as all ones, with byte enables carrying the per-slot write policy.
+// Flags are gated to computed elements only.
 
 `ifndef SXRV_CVT_SV
 `define SXRV_CVT_SV
@@ -51,6 +54,10 @@ module sxrv_cvt #(
     input  logic [31:0]                       scalar_i,    // inv_scale binary32
     input  logic                              altfmt_i,    // 1 = E5M2, 0 = E4M3
     input  logic                              vta_i,
+    input  logic                              vma_i,
+    input  logic                              mask_en_i,
+    input  logic [15:0]                       vstart_i,
+    input  logic [32*N_LANES*ELEMS-1:0]       mask_bits_i,
     input  sxrv_pkg::pr_group_t               src_g_i,
     input  logic [2:0]                        pass_i,
     input  logic [sxrv_pkg::PR_BITS-1:0]      dst_pr_i,
@@ -98,6 +105,8 @@ module sxrv_cvt #(
   localparam int unsigned RW   = $clog2(REGS);
   localparam int unsigned LW   = (N_LANES > 1) ? $clog2(N_LANES) : 1;
   localparam int unsigned BE_W = EBITS / 8;
+  localparam int unsigned MASK_BITS = 32 * N_LANES * ELEMS;
+  localparam int unsigned POL_CW = $clog2(8 * ELEMS + 1);
 
   typedef enum logic [3:0] {
     C_IDLE        = 4'd0,
@@ -121,7 +130,8 @@ module sxrv_cvt #(
   logic [63:0]         vl_q;
   logic [31:0]         inv_scale_q;
   logic                e5m2_q;
-  logic                vta_q;
+  logic                vta_q, vma_q, masked_q;
+  logic [15:0]         vstart_q;
   sxrv_pkg::pr_group_t src_g_q;
   logic [2:0]          cpass_q;
   logic [sxrv_pkg::PR_BITS-1:0] dst_pr_q, acc_pr_q;
@@ -189,6 +199,83 @@ module sxrv_cvt #(
       active_c = (rem > 64'(epg_c)) ? epg_c : 4'(rem);
     end
     needed_c = 6'(active_c) * 6'(win_c);
+  end
+
+  // Per-element output policy: uses the shared elem_policy leaf so masked
+  // conversions, prestart, tail and vma/vta match the lanes and narrow/widen.
+  logic [1:0] epg_shift_c;
+  always_comb begin
+    case (wout_c)
+      3'd2:    epg_shift_c = 2'd2; // 4 x 16-bit elements per granule
+      3'd4:    epg_shift_c = 2'd1; // 2 x 32-bit elements per granule
+      default: epg_shift_c = 2'd3; // 8 x FP8 elements per granule
+    endcase
+  end
+  logic [EW-1:0] gran_idx_c;
+  logic [POL_CW-1:0] compute_lane_c, vstart_lane_c;
+  logic [7:0] mask_gran_c;
+  logic [7:0] pol_prestart, pol_active, pol_tail, pol_masked;
+  logic [7:0] pol_computed, pol_preserve, pol_agnostic, pol_write;
+  logic [7:0] pol_byte_en, pol_comp_bytes, pol_agn_bytes, pol_agn_ext;
+  always_comb begin
+    int unsigned elems_lane, lane_i, pass_epr, gidx;
+    logic [63:0] lane_base, pass_base, vs_g, rem;
+    elems_lane = ELEMS << int'(epg_shift_c);
+    pass_epr   = NG << int'(epg_shift_c);
+    lane_i     = int'(y_q) / ELEMS;
+    pass_base  = 64'(int'(cpass_q)) * 64'(pass_epr);
+    lane_base  = 64'(lane_i) * 64'(elems_lane);
+    rem        = 64'd0;
+    gidx       = 0;
+    if (vl_q > lane_base) begin
+      rem = vl_q - lane_base;
+      compute_lane_c = (rem > 64'(elems_lane)) ? POL_CW'(elems_lane) : POL_CW'(rem);
+    end else begin
+      compute_lane_c = '0;
+    end
+    vs_g = 64'(vstart_q);
+    if (vs_g > (pass_base + lane_base)) begin
+      rem = vs_g - pass_base - lane_base;
+      vstart_lane_c = (rem > 64'(elems_lane)) ? POL_CW'(elems_lane) : POL_CW'(rem);
+    end else begin
+      vstart_lane_c = '0;
+    end
+    gran_idx_c = EW'(int'(y_q) % ELEMS);
+    mask_gran_c = '0;
+    for (int unsigned sl = 0; sl < 8; sl++) begin
+      gidx = int'(cpass_q) * pass_epr + int'(y_q) * int'(epg_c) + sl;
+      if ((sl < int'(epg_c)) && masked_q && (gidx < MASK_BITS) && (sl < 8))
+        mask_gran_c[sl] = mask_bits_i[gidx];
+    end
+  end
+  sxrv_elem_policy #(
+      .MAX_EPG (8),
+      .GRAN_W  (EW),
+      .COUNT_W (POL_CW)
+  ) u_pol (
+      .epg_shift_i        (epg_shift_c),
+      .gran_i             (gran_idx_c),
+      .compute_i          (compute_lane_c),
+      .vstart_i           (vstart_lane_c),
+      .vta_i              (vta_q),
+      .vma_i              (vma_q),
+      .mask_en_i          (masked_q),
+      .mask_i             (mask_gran_c),
+      .prestart_o         (pol_prestart),
+      .active_o           (pol_active),
+      .tail_o             (pol_tail),
+      .masked_o           (pol_masked),
+      .computed_o         (pol_computed),
+      .preserve_o         (pol_preserve),
+      .agnostic_o         (pol_agnostic),
+      .write_o            (pol_write),
+      .byte_en_o          (pol_byte_en),
+      .computed_byte_en_o (pol_comp_bytes),
+      .agnostic_byte_en_o (pol_agn_bytes)
+  );
+  always_comb begin
+    for (int unsigned sl = 0; sl < 8; sl++)
+      pol_agn_ext[sl] = pol_agnostic[sl] || (pol_tail[sl] && vta_q);
   end
 
   // Lane / local granule of the current output granule and of the next fetch.
@@ -298,15 +385,59 @@ module sxrv_cvt #(
   assign fp8_hi_c = sxrv_pkg::sxrv_f32_to_fp8(fp_result_i[63:32], e5m2_q);
 
   // ---------------------------------------------------------------------------
-  // Accumulator merge for the inactive element slots of a partial granule
+  // Output granule construction and old-destination merge.  Masked or
+  // non-zero-vstart conversions use the per-element policy; an unmasked,
+  // vstart=0 conversion keeps the original vta=0 partial-granule merge.
   // ---------------------------------------------------------------------------
-  logic [63:0] acc_merge_c;
+  logic use_pol_c, need_old_c;
+  assign use_pol_c = masked_q || (vstart_q != 16'd0);
   always_comb begin
-    acc_merge_c = out_gran_q;
-    for (int unsigned j = 0; j < 8; j++) begin
-      if ((j / int'(wout_c)) >= int'(active_c))
-        acc_merge_c[j*8 +: 8] = rd_data_i[y_lane_c][j*8 +: 8];
+    if (use_pol_c) need_old_c = |pol_preserve;
+    else           need_old_c = !vta_q && (active_c < epg_c);
+  end
+  logic [63:0] build_gran_c;
+  logic [7:0] build_be_c;
+  logic comp0_c, comp1_c;
+  always_comb begin
+    logic [63:0] old_g;
+    int unsigned slot;
+    old_g = rd_data_i[y_lane_c];
+    slot = 0;
+    build_gran_c = 64'd0;
+    build_be_c   = 8'hFF;
+    if (use_pol_c) begin
+      build_be_c = 8'd0;
+      for (int unsigned j = 0; j < 8; j++) begin
+        slot = j >> (3 - int'(epg_shift_c));
+        if (slot < int'(epg_c)) begin
+          if (pol_computed[slot]) begin
+            build_gran_c[j*8 +: 8] = out_gran_q[j*8 +: 8];
+            build_be_c[j] = 1'b1;
+          end else if (pol_preserve[slot]) begin
+            build_gran_c[j*8 +: 8] = old_g[j*8 +: 8];
+            build_be_c[j] = 1'b1;
+          end else if (pol_agn_ext[slot]) begin
+            build_gran_c[j*8 +: 8] = 8'hFF;
+            build_be_c[j] = 1'b1;
+          end
+        end
+      end
+    end else begin
+      build_gran_c = out_gran_q;
+      for (int unsigned j = 0; j < 8; j++) begin
+        if ((j / int'(wout_c)) >= int'(active_c))
+          build_gran_c[j*8 +: 8] = old_g[j*8 +: 8];
+        else
+          build_gran_c[j*8 +: 8] = out_gran_q[j*8 +: 8];
+      end
     end
+  end
+  always_comb begin
+    comp0_c = use_pol_c ? ((int'(p_q)*2 < 8) && pol_computed[int'(p_q)*2])
+                        : act0_c;
+    comp1_c = use_pol_c ? (((int'(p_q)*2 + 1) < 8) &&
+                           pol_computed[int'(p_q)*2 + 1])
+                        : act1_c;
   end
 
   // ---------------------------------------------------------------------------
@@ -336,7 +467,7 @@ module sxrv_cvt #(
           wr_en_o[y_lane_c]   = 1'b1;
           wr_elem_o[y_lane_c] = y_elem_c;
           wr_data_o[y_lane_c] = out_gran_q;
-          wr_be_o[y_lane_c]   = {BE_W{1'b1}};
+          wr_be_o[y_lane_c]   = BE_W'(build_be_c);
         end
         C_TAIL_WRITE: begin
           wr_en_o[y_lane_c]   = 1'b1;
@@ -360,6 +491,9 @@ module sxrv_cvt #(
       inv_scale_q <= '0;
       e5m2_q      <= 1'b0;
       vta_q       <= 1'b0;
+      vma_q       <= 1'b0;
+      masked_q    <= 1'b0;
+      vstart_q    <= 16'd0;
       src_g_q     <= '0;
       cpass_q     <= 3'd0;
       dst_pr_q    <= '0;
@@ -390,6 +524,9 @@ module sxrv_cvt #(
             inv_scale_q <= scalar_i;
             e5m2_q      <= altfmt_i;
             vta_q       <= vta_i;
+            vma_q       <= vma_i;
+            masked_q    <= mask_en_i;
+            vstart_q    <= vstart_i;
             src_g_q     <= src_g_i;
             cpass_q     <= pass_i;
             dst_pr_q    <= dst_pr_i;
@@ -469,18 +606,22 @@ module sxrv_cvt #(
             if (act0_c) out_gran_q[int'(p_q)*16 +: 8]     <= fp8_lo_c[7:0];
             if (act1_c) out_gran_q[int'(p_q)*16 + 8 +: 8] <= fp8_hi_c[7:0];
             flags_q <= flags_q |
-                       (act0_c ? {fp8_lo_c[9], 3'b000, fp8_lo_c[8]} : 5'd0) |
-                       (act1_c ? {fp8_hi_c[9], 3'b000, fp8_hi_c[8]} : 5'd0);
+                       ((act0_c && comp0_c) ?
+                        {fp8_lo_c[9], 3'b000, fp8_lo_c[8]} : 5'd0) |
+                       ((act1_c && comp1_c) ?
+                        {fp8_hi_c[9], 3'b000, fp8_hi_c[8]} : 5'd0);
             p_q <= p_q + 1'b1;
             state_q <= C_PAIR_REQ;
           end
         end
 
         C_CHECK_ACC: begin
-          if (!vta_q && (active_c < epg_c))
+          if (need_old_c) begin
             state_q <= C_ACC_REQ;
-          else
+          end else begin
+            if (use_pol_c) out_gran_q <= build_gran_c;
             state_q <= C_WRITE;
+          end
         end
 
         C_ACC_REQ: begin
@@ -489,7 +630,7 @@ module sxrv_cvt #(
 
         C_ACC_DATA: begin
           if (rd_valid_i[y_lane_c]) begin
-            out_gran_q <= acc_merge_c;
+            out_gran_q <= build_gran_c;
             state_q    <= C_WRITE;
           end
         end
@@ -550,7 +691,8 @@ module sxrv_cvt #(
   assign flags_o     = flags_q;
 
   logic unused_ok;
-  assign unused_ok = &{1'b0, dst_pr_q};
+  assign unused_ok = &{1'b0, dst_pr_q, pol_prestart, pol_active, pol_masked,
+                       pol_write, pol_byte_en, pol_comp_bytes, pol_agn_bytes};
 
 endmodule
 

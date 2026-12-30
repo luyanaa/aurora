@@ -45,6 +45,9 @@ module sxrv_sfu #(
     output logic                    lane_vma_o,
     output logic [N_LANES-1:0][$clog2(2*ELEMS+1)-1:0] lane_vstart_o,
     output logic [N_LANES-1:0][2*ELEMS-1:0] lane_mask_o,
+    output logic [32*N_LANES*ELEMS-1:0] lane_mask_bits_o,
+    output logic                        lane_mask_en_o,
+    output logic [15:0]                 lane_vstart_g_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_src_o,
     output sxrv_pkg::pr_group_t          lane_src_g_o,
     output logic [2:0]                   lane_pass_o,
@@ -87,7 +90,7 @@ module sxrv_sfu #(
   localparam int unsigned ELEM_W_L = $clog2(ELEMS);
   localparam int unsigned LANE_W_L = (N_LANES > 1) ? $clog2(N_LANES) : 1;
   localparam int unsigned PASS_MASK_BITS  = N_LANES * 2 * ELEMS;
-  localparam int unsigned SFU_MASK_BITS   = 8 * PASS_MASK_BITS;
+  localparam int unsigned SFU_MASK_BITS   = 16 * PASS_MASK_BITS;
   localparam int unsigned SFU_MASK_WORDS  = (SFU_MASK_BITS + 63) / 64;
   localparam int unsigned SFU_MASK_PAD    = SFU_MASK_WORDS * 64;
   localparam int unsigned MK_W            = $clog2(SFU_MASK_WORDS + 1);
@@ -104,6 +107,7 @@ module sxrv_sfu #(
   logic [31:0]      perf_q;
   sfu_op_e          op_q;
   logic [63:0]      vl_q;
+  logic [63:0]      vtype_q;
   logic             vta_q;
   logic             altfmt_q;
   logic [31:0]      scalar_q;
@@ -207,9 +211,9 @@ module sxrv_sfu #(
   // register-group alignment/range/overlap rules, and the conversion pass loop
   // below selects one destination register at a time.
   assign lmul_ok   = lmul_valid_f;
-  // Non-conversion arithmetic primitives accept masked and unmasked forms; the
-  // FP8 conversions and the table-directory operations keep the unmasked-only gate.
-  assign vm_ok     = (is_cvt_f || is_tbl_admin_f) ? disp_req_i.instr[25] : 1'b1;
+  // Arithmetic primitives and FP8 conversions accept masked and unmasked forms;
+  // the table-directory operations keep the unmasked-only gate.
+  assign vm_ok     = is_tbl_admin_f ? disp_req_i.instr[25] : 1'b1;
   assign cvt_vs1_ok = (disp_req_i.instr[19:15] == 5'd0);
   // Capacity of the conversion vector at the wide side is the architectural
   // VLMAX for this vtype; a direct sideband vl beyond it is refused precisely.
@@ -314,7 +318,7 @@ module sxrv_sfu #(
     cvt_local_vl_c = (rem > 64'(cvt_epr_c)) ? 64'(cvt_epr_c) : rem;
   end
   assign lane_start_o = (accept && legal_f && disp_req_i.writes_vreg &&
-                         !(disp_req_i.uses_mask && !is_cvt_f)) ||
+                         !disp_req_i.uses_mask) ||
                         masked_start_now || sfu_start_next;
   assign lane_op_o    = accept ? op_f : op_q;
   assign lane_vta_o   = accept ? disp_req_i.vtype[6] : vta_q;
@@ -325,6 +329,7 @@ module sxrv_sfu #(
   assign lane_acc_o   = accept ? disp_req_i.pr_old_g.r[0] : grp_old_q.r[pass_sel_c];
   assign lane_vl_o     = is_cvt_sel ? cvt_local_vl_c :
                          (accept ? disp_req_i.vl : vl_q);
+  assign lane_vstart_g_o = accept ? disp_req_i.vstart : vstart_q;
   assign lane_altfmt_o = accept ? disp_req_i.vtype[8] : altfmt_q;
   assign lane_scalar_o = accept ? disp_req_i.rs1[31:0] : scalar_q;
   assign lane_vma_o    = accept ? disp_req_i.vtype[7] : vma_q;
@@ -333,7 +338,11 @@ module sxrv_sfu #(
   // window at a time through the shared lane drain port before pass 0 starts.
   always_comb begin
     int unsigned bits;
-    bits = int'(lmul_regs_q) * PASS_MASK_BITS;
+    if (sfu_op_is_cvt(op_q))
+      bits = int'(sxrv_pkg::sxrv_vtype_vlmax(vtype_q,
+                                              N_LANES * ELEMS * sxrv_pkg::ELEN_BITS));
+    else
+      bits = int'(lmul_regs_q) * PASS_MASK_BITS;
     mk_words_c = MK_W'((bits + 63) / 64);
     if (mk_words_c == '0) mk_words_c = MK_W'(1);
   end
@@ -355,9 +364,9 @@ module sxrv_sfu #(
   assign mk_busy_o = mask_fetch_q;
   assign mk_done   = mask_fetch_q && (mk_cnt_q >= mk_words_c) && !mk_cap_q;
   assign accept_masked_start = accept && legal_f && disp_req_i.writes_vreg &&
-                               disp_req_i.uses_mask && !is_cvt_f;
+                               disp_req_i.uses_mask;
   assign masked_start_now = mask_fetch_q && mk_done && !fault_q && !flush_i;
-  assign mask_en_now_c = accept ? (disp_req_i.uses_mask && !is_cvt_f) : mask_en_q;
+  assign mask_en_now_c = accept ? disp_req_i.uses_mask : mask_en_q;
 
   always_comb begin
     pass_mask_c = '0;
@@ -387,6 +396,8 @@ module sxrv_sfu #(
       lane_mask_o_int[l] = mask_en_now_c ? lane_mask_c[l] : {2*ELEMS{1'b1}};
   end
   assign lane_mask_o = lane_mask_o_int;
+  assign lane_mask_bits_o = mask_bits_q[32*N_LANES*ELEMS-1:0];
+  assign lane_mask_en_o   = mask_en_now_c;
 
   always_comb begin
     done_now_vec = lane_pending_q & ~lane_done_i;
@@ -427,6 +438,7 @@ module sxrv_sfu #(
       perf_q         <= '0;
       op_q           <= SFU_NONE;
       vl_q           <= '0;
+      vtype_q        <= '0;
       vta_q          <= 1'b0;
       altfmt_q       <= 1'b0;
       scalar_q       <= '0;
@@ -508,13 +520,14 @@ module sxrv_sfu #(
                              !accept_masked_start) ? {N_LANES{1'b1}} : '0;
           op_q           <= op_f;
           vl_q           <= disp_req_i.vl;
+          vtype_q        <= disp_req_i.vtype;
           vta_q          <= disp_req_i.vtype[6];
           vma_q          <= disp_req_i.vtype[7];
           altfmt_q       <= disp_req_i.vtype[8];
           scalar_q       <= disp_req_i.rs1[31:0];
           lmul_regs_q    <= lmul_regs_f;
           vstart_q       <= disp_req_i.vstart;
-          mask_en_q      <= disp_req_i.uses_mask && !is_cvt_f;
+          mask_en_q      <= disp_req_i.uses_mask;
           mask_reg_q     <= REG_W_L'(disp_req_i.pr_mask);
           mask_bits_q    <= '0;
           mask_fetch_q   <= accept_masked_start;

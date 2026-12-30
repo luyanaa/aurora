@@ -4507,15 +4507,15 @@ module tb_sxrv_core #(
       check("T33b unsupported vsfu sub-op faults precisely",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad_instr));
-      // Masked form of an FP8 conversion: non-conversion SFU primitives now
-      // accept vm=0, but conversions remain unmasked-only in this datapath.
+      // Masked FP8 conversions are legal now, but their destination may not
+      // overlap the mask register v0; that overlap is a precise fault.
       bad_instr = {sxrv_pkg::F6_VF8CVTW_F32, 1'b0, 5'd2, 5'd0,
-                   sxrv_pkg::F3_OPFVV, 5'd4, sxrv_pkg::OPC_OP_V};
+                   sxrv_pkg::F3_OPFVV, 5'd0, sxrv_pkg::OPC_OP_V};
       fc0 = fault_cnt;
       issue(bad_instr, 8'd211, 64'd0, 64'd256, 64'h10);
       wait_idle(4000);
       repeat (4) @(negedge clk);
-      check("T33b masked conversion vsfu faults precisely",
+      check("T33b masked conversion to v0 faults precisely",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad_instr));
       // SEW = 64 (vta = 0 means bit6=0, vill clear).

@@ -917,12 +917,12 @@ module tb_sxrv_fp8cvt;
     // =================================================================================
     begin : illegal
       logic [31:0] bad;
-      // vm=0 (masked) widen f16
+      // vm=0 (masked) with destination v0 overlaps the mask source and faults.
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h30, 1'b0, 5'd2, 5'd1);
+      bad = enc_cvt(6'h30, 1'b0, 5'd0, 5'd1);
       issue(bad, 64'd0, 64'd8, vt(16, 1'b1, 1'b0));
       wait_idle();
-      check("D vm=0 fault cause 2 tval=instr",
+      check("D masked vd=v0 fault cause 2 tval=instr",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad));
       // vs1 != 0

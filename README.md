@@ -273,9 +273,9 @@ pointers are tied to the single register, and `sxrv_widen` walks a
 one-register destination stream for fractional groups.  Tests cover masked
 LMUL2 `vnsrl`/`vwaddu`, fractional LMUL1/2 SEW32 masked narrow/widen and
 fractional LMUL1/4 SEW16 masked widen/narrow with lane/mask/tail checks.
-Masked FP8 conversions, the unmasked seed-v0 `vfwredusum`/FP8 BF16 conversion
-encoding collision, LMUL=8 widen/narrow (EMUL=16 reserved) and HOLSU widths
-below SEW64 remain boundaries.  §21.32 adds widening reductions:
+The unmasked seed-v0 `vfwredusum`/FP8 BF16 conversion encoding collision,
+LMUL=8 widen/narrow (EMUL=16 reserved) and HOLSU widths below SEW64 remain
+boundaries.  §21.32 adds widening reductions:
 `vwredsumu/vwredsum.vs` and `vfwredusum/vfwredosum.vs` are classified as
 cross-lane reductions with single-register scalar dest/seed and LMUL source
 groups, destination geometry/tail at 2*SEW, FP16/BF16→FP32 and FP32→FP64
@@ -290,11 +290,18 @@ vl and source-group/pass sidebands to the VFU, and `sxrv_cvt` maps the source
 group flat stream across members with widened fetch counters, per-member tail
 policy and flags accumulation; tests cover LMUL2/4/8 widening/narrowing,
 BF16 0x31 routing, legal high-half overlap, fractional LMUL and fault cases.
-Current counts: lane 166 / core 918 / differential 148; `sim-int-narrow`
-7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
+§21.34 adds masked FP8 conversions (`vm=0`): decode sets `uses_mask`, the SFU
+controller prefetches the full packed v0 bit vector through the shared drain
+path with mask storage widened for LMUL8 SEW16 and VLMAX-scaled word counts,
+and `sxrv_cvt` applies the shared element policy per output granule (prestart
+and vma0/vta0 slots preserve the old destination, masked/tail agnostic slots
+write ones, flags are gated to computed slots, and masked destination v0 faults
+precisely).  Tests cover masked widening/narrowing with vstart, masks, vma/vta
+and LMUL2 passes.  Current counts: lane 166 / core 918 / differential 152;
+`sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
 `sim-int-div` 1 428/0; `sim-lmul` 97/0; `sim-perm` 33/0; `sim-mask-cache`
-21/0; sequencer 345/0; `tc-encodings` 103/103; `drivers` 64 modules;
+21/0; sequencer 349/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
 `soc-elab` clean.
 

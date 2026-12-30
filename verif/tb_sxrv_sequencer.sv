@@ -756,9 +756,8 @@ module tb_sxrv_sequencer;
       check("T0 a masked gather under vma = 0 reads vd", sxrv_reads_vd(w, 1'b1, '0, 1'b0));
       check("T0 a masked gather under vma = 1 does not read vd",
             !sxrv_reads_vd(w, 1'b1, '0, 1'b1));
-      // Masked SFU primitives decode with the mask flag; the FP8 conversions and
-      // table-directory encodings stay unmasked-only (the SFU controller faults a
-      // masked conversion, and the decode carries no v0 dependency for them).
+      // Masked SFU primitives and FP8 conversions decode with the mask flag;
+      // the table-directory encodings remain unmasked-only.
       w = {6'd3, 1'b0, 5'd8, 5'b0, sxrv_pkg::C0_VSFU, 5'd4, sxrv_pkg::OPC_CUSTOM0};
       d = sxrv_decode(w);
       check("T0 masked vsfu decodes with uses_mask and writes vreg",
@@ -773,8 +772,16 @@ module tb_sxrv_sequencer;
       w = {sxrv_pkg::F6_VF8CVTW_F32, 1'b0, 5'd2, 5'd0,
            sxrv_pkg::F3_OPFVV, 5'd4, sxrv_pkg::OPC_OP_V};
       d = sxrv_decode(w);
-      check("T0 masked FP8 conversion decodes without a v0 mask dependency",
-            d.valid && (d.op == sxrv_pkg::OP_VSFU) && !d.uses_mask);
+      check("T0 masked FP8 conversion decodes with a v0 mask dependency",
+            d.valid && (d.op == sxrv_pkg::OP_VSFU) && d.uses_mask);
+      check("T0 masked FP8 conversion reads vd under vma = 0",
+            sxrv_reads_vd(w, 1'b1, '0, 1'b0));
+      check("T0 masked FP8 conversion reads vd for vta = 0 tail",
+            sxrv_reads_vd(w, 1'b0, '0, 1'b1));
+      check("T0 masked FP8 conversion does not read vd under vma = 1/vta = 1",
+            !sxrv_reads_vd(w, 1'b1, '0, 1'b1));
+      check("T0 masked FP8 conversion reads vd for nonzero vstart",
+            sxrv_reads_vd(w, 1'b1, '0, 1'b1, 1'b1));
     end
   endtask
 

@@ -2257,3 +2257,83 @@ Remaining boundaries: masked FP8 conversions, the unmasked seed-`v0`
 arithmetic (EMUL=16 reserved), HOLSU indexed widths below SEW64, SFU mask
 prefetch bypassing the VFU mask cache, and wider register-group
 legality/CSR integration items.
+
+## 21.34 Masked FP8 conversions (vm=0)
+
+### 21.34.1 Decode, mask prefetch and transport
+
+The OP-V/OPFVV FP8 conversion branch of `sxrv_decode` now sets
+`d.uses_mask = !instr[25]` like the custom-0 SFU branch, and the SFU controller
+accepts masked conversions (`vm_ok` only requires `vm=1` for the table-directory
+operations).  A masked conversion starts only after the same packed v0
+prefetch used by masked SFU primitives completes; the VIQ orders v0 as a source
+through `uses_mask` and `sxrv_reads_vd` now sees masked conversion as an old-vd
+reader when `vma=0`, when the tail is undisturbed (`vta=0`), or when
+`vstart != 0`.
+
+Mask storage is enlarged to the widest masked conversion group
+(`16 * PASS_MASK_BITS`: LMUL=8 SEW16 is 8192 bits in the 4-lane/64-granule
+configuration) and the prefetch word count for a conversion is derived from the
+vtype VLMAX rather than the SEW-32 `PASS_MASK_BITS` scale.  The SFU controller
+exports the packed mask, mask enable and scalar global vstart beside the
+existing per-pass sidebands; the backend routes them to the VFU and into
+`sxrv_cvt`.  The shared drain arbitration already serialises SFU mask prefetch
+against VFU/memory/bridge owners, so no new port arbitration was added.
+
+### 21.34.2 Per-element conversion policy
+
+`sxrv_cvt` instantiates the shared `sxrv_elem_policy` leaf for each output
+granule, with `epg_shift` selected from the output element width (3 for FP8
+narrowing, 2 for 16-bit widening, 1 for 32-bit widening).  The mask bit for slot
+`s` of output granule `y` is read from the full packed group mask at global
+element index `pass * cvt_epr + y * epg + s`; `cvt_epr = NG * epg` is the
+number of output elements per destination register.  Prestart (`vstart`),
+mask-undisturbed (`vma=0`) and tail-undisturbed (`vta=0`) slots preserve the old
+destination bytes, masked-agnostic (`vma=1`) and tail-agnostic (`vta=1`) slots
+write all ones, and computed slots carry the converted bytes.  Per-byte write
+enables from the policy drive `wr_be_o`; a per-granule old-destination read is
+issued whenever any preserve slot exists.
+
+The original unmasked, `vstart=0` path is retained for the existing
+`sim-fp8cvt` 103-check baseline (including its zero-filled partial granule under
+`vta=1`).  Nonzero-vstart conversions use the same policy path with masking
+disabled, so prestart elements are preserved.  Narrowing flags are gated to
+policy-computed slots only, so masked-off or prestart elements cannot raise
+`NV`/`NX`.  A masked conversion with destination `v0` is refused precisely in
+the SFU controller, and table-directory operations remain unmasked-only.  The
+unmasked seed-`v0` `vfwredusum`/BF16 conversion `0x31` collision is unchanged;
+a masked `funct6=0x31` form is still classified as the widening FP sum
+reduction, not the custom BF16 conversion.
+
+### 21.34.3 Verification and remaining boundaries
+
+* `verif/tb_sxrv_sequencer.sv`: 345 → **349 checks**.  Updated the masked
+  conversion decode check to require `uses_mask`, and added `sxrv_reads_vd`
+  checks for `vma=0`, `vta=0`, `vma=1/vta=1` and nonzero `vstart`.
+* `verif/tb_sxrv_diff.sv`: 148 → **152 checks**.  Added four full-core masked
+  conversion tests:
+  - masked LMUL1 SEW32 `vf8cvtw.f32` VL=96 with `vstart=5`, vma=0/vta=0 and
+    mask holes preserving prestart, holes and destination tail;
+  - masked LMUL1 SEW16 `vf8cvtw.f16` VL=19 with vma=1/vta=1 writing all-ones
+    agnostic body and last tail slot;
+  - masked LMUL1 SEW32 `vf8cvtn.f32` VL=13 preserving holes and tail while
+    converting set bits with `inv_scale=1.0`;
+  - masked LMUL2 SEW16 `vf8cvtw.f16` VL=1500 across both destination passes
+    with a 2048-bit packed v0 mask and old-destination preservation.
+  The former masked-conversion fault check now tests the precise masked
+  destination-`v0` refusal.
+* `verif/tb_sxrv_fp8cvt.sv`: **103/0** checks preserved; the former vm=0 fault
+  check now covers the masked destination-`v0` precise fault.
+* `verif/tb_sxrv_core.sv`: T33b's masked conversion check now tests the
+  destination-`v0` precise fault, keeping the **918/0** core baseline.
+
+Focused verification after this step: differential 152/0; sequencer 349/0;
+`sim-lmul` 97/0; `sim-fp8cvt` 103/0; core 918/0; `sim-shim` 83/0; `make lint`
+clean; `make drivers` 64 modules; `make tc-encodings` 103/103; `make
+gen-check` clean.
+
+Remaining boundaries: the unmasked seed-`v0` `vfwredusum`/FP8 BF16 conversion
+encoding collision (and its masked widening-reduction classification),
+LMUL=8 widening/narrowing arithmetic (EMUL=16 reserved), HOLSU indexed widths
+below SEW64, SFU mask prefetch bypassing the VFU mask cache, and wider
+register-group legality/CSR integration items.

@@ -1856,13 +1856,13 @@ module tb_sxrv_diff;
             check("targeted: masked vsfu vma=1 fills agnostic slots with ones", bad == 0);
           end
 
-          // Masked FP8 conversion remains an unsupported encoding.
+          // A masked FP8 conversion may not write the mask register v0.
           begin
             logic [31:0] bad_cvt;
             vset_config(64'd64, 8'h10);
             bad_cvt = {sxrv_pkg::F6_VF8CVTW_F32, 1'b0, 5'd2, 5'd0,
-                       sxrv_pkg::F3_OPFVV, 5'd4, sxrv_pkg::OPC_OP_V};
-            issue_expect_fault(bad_cvt, "masked FP8 conversion");
+                       sxrv_pkg::F3_OPFVV, 5'd0, sxrv_pkg::OPC_OP_V};
+            issue_expect_fault(bad_cvt, "masked FP8 conversion with destination v0");
           end
 
           // A masked SFU primitive may not write the mask register v0.
@@ -3287,9 +3287,11 @@ module tb_sxrv_diff;
       begin : fp8cvt_group_tests
         localparam logic [31:0] CF_SRC = 32'h8000_A000;
         localparam logic [31:0] CF_OLD = 32'h8000_C000;
+        localparam logic [31:0] CF_MASK = 32'h8000_C800;
         localparam logic [31:0] CF_OUT = 32'h8000_D000;
         logic [63:0] cfq, unused_cf;
-        logic [31:0] cfw;
+        logic [31:0] cfw, cfmw;
+        int unsigned mk, mb, mi;
         logic [15:0] cf16;
         logic [9:0]  cf10;
         logic [7:0]  cfexp;
@@ -3580,7 +3582,191 @@ module tb_sxrv_diff;
         check("targeted: LMUL8 SEW16 vf8cvtw.f16 spans eight dest regs and zero-active passes",
               bad_cf == 0);
 
-        // (9) Reserved conversion group encodings fault precisely.
+        // (9) Masked widening LMUL1 SEW32 vf8cvtw.f32: v0 prefetch,
+        // prestart=5, vma=0/vta=0, holes preserved from old destination.
+        for (q = 0; q < 16; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_fp8b(q*8 + b);
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        for (mk = 0; mk < 8; mk++) begin
+          cfmw = 32'd0;
+          for (mb = 0; mb < 32; mb++) begin
+            mi = mk * 32 + mb;
+            if ((mi >= 5) && (mi < 96) && ((mi % 4) != 0)) cfmw[mb] = 1'b1;
+          end
+          wr32(CF_MASK + 4*mk, cfmw);
+        end
+        vset_config(64'd32, 8'hC0); // SEW8 LMUL1 ta,ma (32 bytes -> 256 mask bits)
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(CF_MASK), 64'd0,
+                   unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd96, 8'h10); // SEW32 LMUL1 vta=0 vma=0
+        csr_write(sxrv_pkg::CSR_VSTART, 64'd5);
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VF8CVTW_F32, 1'b0, sxrv_pkg::F3_OPFVV,
+                              5'd4, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        csr_write(sxrv_pkg::CSR_VSTART, 64'd0);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 2048; k++) begin
+          mi = k / 4;
+          if ((mi >= 5) && (mi < 96) && ((mi % 4) != 0)) begin
+            cfw = sxrv_pkg::sxrv_fp8_to_f32(cf_fp8b(mi), 1'b0);
+            cfexp = cfw[(k % 4)*8 +: 8];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) begin
+            bad_cf++;
+            if (bad_cf <= 4) $display("  (masked widen f32 k=%0d got=%02h want=%02h)",
+                                      k, ram_tb_rdata, cfexp);
+          end
+        end
+        check("targeted: masked LMUL1 SEW32 vf8cvtw.f32 uses v0/vstart/vma0/vta0",
+              bad_cf == 0);
+
+        // (10) Masked widening LMUL1 SEW16 vf8cvtw.f16 with vma=1/vta=1:
+        // active even elements compute; inactive body and the last tail slot
+        // are agnostic all-ones.
+        for (q = 0; q < 4; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_fp8b(q*8 + b);
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        wr32(CF_MASK, 32'h0005_5555); // even elements 0,2,4,... set within 19 bits
+        wr32(CF_MASK + 4, 32'd0);
+        vset_config(64'd8, 8'hC0); // SEW8 LMUL1, 8 bytes = 64 mask bits
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(CF_MASK), 64'd0,
+                   unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd19, 8'hC8); // SEW16 LMUL1 vta=1 vma=1
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VF8CVTW_F16, 1'b0, sxrv_pkg::F3_OPFVV,
+                              5'd4, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 40; k++) begin
+          mi = k / 2;
+          if ((mi < 19) && ((mi % 2) == 0)) begin
+            cf16 = sxrv_pkg::sxrv_fp8_to_f16(cf_fp8b(mi), 1'b0);
+            cfexp = (k % 2) ? cf16[15:8] : cf16[7:0];
+          end else begin
+            cfexp = 8'hFF;
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) begin
+            bad_cf++;
+            if (bad_cf <= 4) $display("  (masked agnostic f16 k=%0d got=%02h want=%02h)",
+                                      k, ram_tb_rdata, cfexp);
+          end
+        end
+        check("targeted: masked LMUL1 SEW16 vf8cvtw.f16 writes vma1/vta1 agnostic ones",
+              bad_cf == 0);
+
+        // (11) Masked narrowing LMUL1 SEW32 vf8cvtn.f32: holes and tail keep
+        // the old destination while set mask bits convert with inv_scale=1.0.
+        for (q = 0; q < 7; q++) begin
+          cfw = sxrv_pkg::sxrv_fp8_to_f32(cf_fp8v(2*q), 1'b0);
+          cfq[31:0] = cfw;
+          cfw = sxrv_pkg::sxrv_fp8_to_f32(cf_fp8v(2*q + 1), 1'b0);
+          cfq[63:32] = cfw;
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        for (mk = 0; mk < 2; mk++) begin
+          cfmw = 32'd0;
+          for (mb = 0; mb < 32; mb++) begin
+            mi = mk * 32 + mb;
+            if ((mi < 13) && ((mi % 3) != 0)) cfmw[mb] = 1'b1;
+          end
+          wr32(CF_MASK + 4*mk, cfmw);
+        end
+        vset_config(64'd8, 8'hC0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(CF_MASK), 64'd0,
+                   unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd1, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd13, 8'h10); // SEW32 LMUL1 vta=0 vma=0
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VF8CVTN_F32, 1'b0, sxrv_pkg::F3_OPFVV,
+                              5'd2, 5'd1, 5'd0), 64'h3F80_0000, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 2048; k++) begin
+          if ((k < 13) && ((k % 3) != 0)) begin
+            cf10 = sxrv_pkg::sxrv_f32_to_fp8(
+                       sxrv_pkg::sxrv_fp8_to_f32(cf_fp8v(k), 1'b0), 1'b0);
+            cfexp = cf10[7:0];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) begin
+            bad_cf++;
+            if (bad_cf <= 4) $display("  (masked narrow f32 k=%0d got=%02h want=%02h)",
+                                      k, ram_tb_rdata, cfexp);
+          end
+        end
+        check("targeted: masked LMUL1 SEW32 vf8cvtn.f32 preserves holes and tail",
+              bad_cf == 0);
+
+        // (12) Masked LMUL2 SEW16 vf8cvtw.f16 across two destination passes:
+        // packed v0 bits cover the full 2048-bit group; vma=0/vta=0 preserves
+        // old destination for holes and the tail of both members.
+        for (q = 0; q < 188; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_fp8b(q*8 + b);
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        for (mk = 0; mk < 64; mk++) begin
+          cfmw = 32'd0;
+          for (mb = 0; mb < 32; mb++) begin
+            mi = mk * 32 + mb;
+            if ((mi >= 2) && (mi < 1500) && ((mi % 7) != 0)) cfmw[mb] = 1'b1;
+          end
+          wr32(CF_MASK + 4*mk, cfmw);
+        end
+        vset_config(64'd256, 8'hC0); // SEW8 LMUL1, 256 bytes = 2048 mask bits
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(CF_MASK), 64'd0,
+                   unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd1500, 8'h09); // SEW16 LMUL2 vta=0 vma=0
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VF8CVTW_F16, 1'b0, sxrv_pkg::F3_OPFVV,
+                              5'd6, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OUT + 2048), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 4096; k++) begin
+          mi = k / 2;
+          if ((mi >= 2) && (mi < 1500) && ((mi % 7) != 0)) begin
+            cf16 = sxrv_pkg::sxrv_fp8_to_f16(cf_fp8b(mi), 1'b0);
+            cfexp = (k % 2) ? cf16[15:8] : cf16[7:0];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) begin
+            bad_cf++;
+            if (bad_cf <= 4) $display("  (masked LMUL2 f16 k=%0d got=%02h want=%02h)",
+                                      k, ram_tb_rdata, cfexp);
+          end
+        end
+        check("targeted: masked LMUL2 SEW16 vf8cvtw.f16 spans passes from packed v0",
+              bad_cf == 0);
+
+        // (13) Reserved conversion group encodings fault precisely.
         vset_config(64'd64, 8'hC9); // SEW16 LMUL2
         issue_expect_fault(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
                                    5'd4, 5'd4, 5'd0),

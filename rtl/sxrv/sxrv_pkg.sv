@@ -1194,6 +1194,7 @@ package sxrv_pkg;
             d.op          = OP_VSFU;
             d.fu          = FU_SFU;
             d.writes_vreg = 1'b1;
+            d.uses_mask   = !instr[25];
             d.vs1         = instr[24:20];
           end else begin
             // Arithmetic: the seven formats. Every funct6 in them is a well-formed RVV
