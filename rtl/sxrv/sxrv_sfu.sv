@@ -7,9 +7,10 @@
 //
 // One operation is in flight at a time.  Arithmetic and tbl_sel accept only
 // OP_VSFU under SEW=32 with vm=1 and a supported sub-operation; non-conversion
-// primitives run one architectural-register pass at a time, so LMUL=2/4/8 and
-// fractional LMUL execute as multi-pass groups over the renamed register group.
-// FP8 conversions remain LMUL=1.  All other encodings complete with a precise
+// primitives and FP8 conversions run one destination-register pass at a time,
+// so LMUL=2/4/8 and fractional LMUL execute as multi-pass groups over the
+// renamed register group (conversions have distinct source/destination group
+// sizes derived from the wide vtype SEW and the FP8 EEW=8).  All other encodings complete with a precise
 // illegal-instruction fault (cause 2, tval = instruction word) without touching
 // the lanes.  The Path-B tbl_load operation fetches one 64-bit descriptor word
 // from memory over the backend's shared AXI master (a single 64-byte beat at a
@@ -45,6 +46,8 @@ module sxrv_sfu #(
     output logic [N_LANES-1:0][$clog2(2*ELEMS+1)-1:0] lane_vstart_o,
     output logic [N_LANES-1:0][2*ELEMS-1:0] lane_mask_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_src_o,
+    output sxrv_pkg::pr_group_t          lane_src_g_o,
+    output logic [2:0]                   lane_pass_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_dst_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_acc_o,
     output logic [63:0]                 lane_vl_o,
@@ -89,6 +92,7 @@ module sxrv_sfu #(
   localparam int unsigned SFU_MASK_PAD    = SFU_MASK_WORDS * 64;
   localparam int unsigned MK_W            = $clog2(SFU_MASK_WORDS + 1);
   localparam int unsigned MK_EPB          = sxrv_pkg::VRF_FILL_GRANS;
+  localparam int unsigned CVT_REG_BYTES   = N_LANES * ELEMS * (sxrv_pkg::ELEN_BITS / 8);
 
   logic             busy_q;
   logic             noop_q;
@@ -111,6 +115,13 @@ module sxrv_sfu #(
   logic       lmul_valid_f;
   logic [3:0] lmul_regs_f;
   logic [3:0] lmul_regs_q;
+  logic [3:0] conv_narrow_regs_f;
+  logic [3:0] dst_regs_f;
+  logic       is_cvt_sel;
+  sfu_op_e    op_sel;
+  logic [2:0] cvt_wout_c;
+  int unsigned cvt_epr_c;
+  logic [63:0] cvt_vl_cur_c, cvt_local_vl_c;
   logic [15:0] vstart_q;
   logic       vma_q;
   logic       mask_en_q;
@@ -191,24 +202,31 @@ module sxrv_sfu #(
   end
   assign lmul_valid_f = (sxrv_pkg::sxrv_vtype_lmul8(disp_req_i.vtype) != 7'd0);
   assign lmul_regs_f  = sxrv_pkg::sxrv_vtype_lmul_regs(disp_req_i.vtype);
-  // Non-conversion primitives support the full legal LMUL range (one pass per
-  // architectural register); FP8 conversions still use the single-register engine.
-  assign lmul_ok   = is_cvt_f ? (disp_req_i.vtype[2:0] == 3'b000) : lmul_valid_f;
+  // All supported SFU operations, including FP8 conversions, execute over the
+  // full legal LMUL range; the sequencer has already applied the per-width
+  // register-group alignment/range/overlap rules, and the conversion pass loop
+  // below selects one destination register at a time.
+  assign lmul_ok   = lmul_valid_f;
   // Non-conversion arithmetic primitives accept masked and unmasked forms; the
   // FP8 conversions and the table-directory operations keep the unmasked-only gate.
   assign vm_ok     = (is_cvt_f || is_tbl_admin_f) ? disp_req_i.instr[25] : 1'b1;
   assign cvt_vs1_ok = (disp_req_i.instr[19:15] == 5'd0);
-  // Capacity of the register at the wide side: 2 (32-bit) or 4 (16-bit) wide
-  // elements per 64-bit granule.  Widening is capped by the destination at the
-  // output width; narrowing is capped by the source at the input width (which
-  // the vsetvl VLMAX clamp normally enforces already, checked here as well so
-  // a direct sideband vl cannot walk the engine off the vector).
+  // Capacity of the conversion vector at the wide side is the architectural
+  // VLMAX for this vtype; a direct sideband vl beyond it is refused precisely.
   always_comb begin
-    int unsigned cap;
-    cap = N_LANES * ELEMS *
-          ((op_f == SFU_CVTW_F32 || op_f == SFU_CVTN_F32) ? 2 : 4);
-    cvt_cap = 64'(cap);
+    cvt_cap = sxrv_pkg::sxrv_vtype_vlmax(disp_req_i.vtype,
+                                         N_LANES * ELEMS * sxrv_pkg::ELEN_BITS);
     cvt_cap_ok = (disp_req_i.vl <= cvt_cap);
+  end
+  // Destination register count for the pass loop.  Non-conversion SFU
+  // primitives use the LMUL group; FP8 widening has the wide destination group
+  // at LMUL and FP8 narrowing has the narrow destination group at EMUL=LMUL*8/SEW.
+  assign conv_narrow_regs_f = sxrv_pkg::sxrv_vtype_emul_regs(disp_req_i.vtype, 8);
+  always_comb begin
+    dst_regs_f = lmul_regs_f;
+    if (is_cvt_f && !sxrv_pkg::sxrv_is_fp8cvt_widen(disp_req_i.instr))
+      dst_regs_f = (conv_narrow_regs_f == 4'd0) ? 4'd1 : conv_narrow_regs_f;
+    if (dst_regs_f == 4'd0) dst_regs_f = 4'd1;
   end
   assign is_tbl_admin_f = sfu_op_is_tbl_admin(op_f);
   assign op_ok     = sfu_op_supported(op_f) || is_tbl_admin_f;
@@ -277,15 +295,36 @@ module sxrv_sfu #(
   // the backend offers the next operation on the dispatch port.
   assign sfu_start_next = busy_q && !fault_q && restart_q && !(|lane_busy_i) &&
                           (tbl_state_q == TBL_IDLE) && !flush_i && !mask_fetch_q;
+  assign op_sel      = accept ? op_f : op_q;
+  assign is_cvt_sel  = sfu_op_is_cvt(op_sel);
+  // For a conversion pass, the engine works on the element slice whose output
+  // lands in the current destination register: epr = register bytes / output
+  // element width bytes.  Pass local vl clamps the global vl into that slice.
+  always_comb begin
+    logic [63:0] base, rem;
+    case (op_sel)
+      SFU_CVTW_F16, SFU_CVTW_BF16: cvt_wout_c = 3'd2;
+      SFU_CVTW_F32:                cvt_wout_c = 3'd4;
+      default:                     cvt_wout_c = 3'd1;  // narrowing output is one FP8 byte
+    endcase
+    cvt_epr_c = CVT_REG_BYTES / int'(cvt_wout_c);
+    cvt_vl_cur_c = accept ? disp_req_i.vl : vl_q;
+    base = 64'(int'(pass_sel_c)) * 64'(cvt_epr_c);
+    rem  = (cvt_vl_cur_c > base) ? (cvt_vl_cur_c - base) : 64'd0;
+    cvt_local_vl_c = (rem > 64'(cvt_epr_c)) ? 64'(cvt_epr_c) : rem;
+  end
   assign lane_start_o = (accept && legal_f && disp_req_i.writes_vreg &&
                          !(disp_req_i.uses_mask && !is_cvt_f)) ||
                         masked_start_now || sfu_start_next;
   assign lane_op_o    = accept ? op_f : op_q;
   assign lane_vta_o   = accept ? disp_req_i.vtype[6] : vta_q;
   assign lane_src_o   = accept ? disp_req_i.pr_src2_g.r[0] : grp_src_q.r[pass_sel_c];
+  assign lane_src_g_o = accept ? disp_req_i.pr_src2_g : grp_src_q;
+  assign lane_pass_o  = 3'(pass_sel_c);
   assign lane_dst_o   = accept ? disp_req_i.pr_dst_g.r[0] : grp_dst_q.r[pass_sel_c];
   assign lane_acc_o   = accept ? disp_req_i.pr_old_g.r[0] : grp_old_q.r[pass_sel_c];
-  assign lane_vl_o     = accept ? disp_req_i.vl : vl_q;
+  assign lane_vl_o     = is_cvt_sel ? cvt_local_vl_c :
+                         (accept ? disp_req_i.vl : vl_q);
   assign lane_altfmt_o = accept ? disp_req_i.vtype[8] : altfmt_q;
   assign lane_scalar_o = accept ? disp_req_i.rs1[31:0] : scalar_q;
   assign lane_vma_o    = accept ? disp_req_i.vtype[7] : vma_q;
@@ -487,9 +526,9 @@ module sxrv_sfu #(
           dst_q          <= disp_req_i.pr_dst_g.r[0];
           acc_q          <= disp_req_i.pr_old_g.r[0];
           pass_q         <= 3'd0;
-          last_pass_q    <= (legal_f && disp_req_i.writes_vreg && !is_cvt_f &&
-                             (lmul_regs_f > 4'd1))
-                            ? 3'(lmul_regs_f - 4'd1) : 3'd0;
+          last_pass_q    <= (legal_f && disp_req_i.writes_vreg &&
+                             (dst_regs_f > 4'd1))
+                            ? 3'(dst_regs_f - 4'd1) : 3'd0;
           restart_q      <= 1'b0;
           acc_flags_q    <= '0;
           grp_src_q      <= disp_req_i.pr_src2_g;

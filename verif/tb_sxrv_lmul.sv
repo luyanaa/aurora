@@ -314,6 +314,78 @@ module tb_sxrv_lmul;
             sxrv_cross_op(wide31) == XOP_RED_FP && sxrv_is_widening_red(wide31));
     end
 
+    // FP8 conversion group sizing, alignment and overlap for LMUL>1 and
+    // fractional configurations (wide side at vtype SEW, FP8 side at EEW=8).
+    begin
+      logic [63:0] v2_16 = vt(3'b001, 3'b001); // SEW16 LMUL2
+      logic [63:0] v4_32 = vt(3'b010, 3'b010); // SEW32 LMUL4
+      logic [63:0] v8_16 = vt(3'b001, 3'b011); // SEW16 LMUL8
+      logic [63:0] v2_32 = vt(3'b010, 3'b001); // SEW32 LMUL2
+      logic [63:0] vf_16 = vt(3'b001, 3'b111); // SEW16 LMUL1/2
+      logic [63:0] vf_32 = vt(3'b010, 3'b111); // SEW32 LMUL1/2
+      logic [31:0] opw, opn, opbf, opred;
+      opw = enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd2, 5'd0);
+      check("FP8 widen LMUL2 SEW16 groups dst2/src1 and legal disjoint",
+            sxrv_instr_group_ok(opw, v2_16) && sxrv_is_fp8cvt(opw) &&
+            sxrv_is_fp8cvt_widen(opw) && (sxrv_decode(opw).op == OP_VSFU) &&
+            (sxrv_instr_groups(opw, v2_16).dst_n == 4'd2) &&
+            (sxrv_instr_groups(opw, v2_16).src2_n == 4'd1));
+      check("FP8 widen LMUL2 SEW16 high-part source overlap legal, low rejected",
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd5, 5'd0), v2_16) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd4, 5'd0), v2_16));
+      check("FP8 widen LMUL2 SEW32 source EMUL<1 forbids overlap",
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd1, 5'd0), v2_32) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd5, 5'd0), v2_32));
+      check("FP8 widen LMUL4 SEW32 groups dst4/src1 and high-part overlap",
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd7, 5'd0), v4_32) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0), v4_32) &&
+            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd7, 5'd0), v4_32).dst_n == 4'd4) &&
+            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd7, 5'd0), v4_32).src2_n == 4'd1));
+      check("FP8 widen LMUL8 SEW16 groups dst8/src4 and high-part overlap",
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd12, 5'd0), v8_16) &&
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd16, 5'd0), v8_16) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd8, 5'd0), v8_16) &&
+            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd12, 5'd0), v8_16).dst_n == 4'd8) &&
+            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd12, 5'd0), v8_16).src2_n == 4'd4));
+      opn = enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd4, 5'd4, 5'd0);
+      check("FP8 narrow LMUL2 SEW16 groups dst1/src2 and low overlap only",
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd2, 5'd4, 5'd0), v2_16) &&
+            sxrv_instr_group_ok(opn, v2_16) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd5, 5'd4, 5'd0), v2_16) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd2, 5'd3, 5'd0), v2_16) &&
+            (sxrv_instr_groups(opn, v2_16).dst_n == 4'd1) &&
+            (sxrv_instr_groups(opn, v2_16).src2_n == 4'd2));
+      opn = enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0);
+      check("FP8 narrow LMUL4 SEW32 groups dst1/src4 and low overlap only",
+            sxrv_instr_group_ok(opn, v4_32) &&
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd2, 5'd4, 5'd0), v4_32) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd5, 5'd4, 5'd0), v4_32) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd2, 5'd2, 5'd0), v4_32) &&
+            (sxrv_instr_groups(opn, v4_32).dst_n == 4'd1) &&
+            (sxrv_instr_groups(opn, v4_32).src2_n == 4'd4));
+      opn = enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd8, 5'd8, 5'd0);
+      check("FP8 narrow LMUL8 SEW16 groups dst4/src8 and low overlap only",
+            sxrv_instr_group_ok(opn, v8_16) &&
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd4, 5'd8, 5'd0), v8_16) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd12, 5'd8, 5'd0), v8_16) &&
+            (sxrv_instr_groups(opn, v8_16).dst_n == 4'd4) &&
+            (sxrv_instr_groups(opn, v8_16).src2_n == 4'd8));
+      check("FP8 fractional LMUL1/2 widen forbids overlap, narrow low overlap legal",
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd2, 5'd0), vf_16) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd4, 5'd0), vf_16) &&
+            sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0), vf_32) &&
+            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd2, 5'd0), vf_16).dst_n == 4'd1) &&
+            (sxrv_instr_groups(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0), vf_32).src2_n == 4'd1));
+      opbf = enc_vop(F6_VF8CVTW_BF16, F3_OPFVV, 5'd4, 5'd2, 5'd0);
+      opred = enc_vop(F6_VF8CVTW_BF16, F3_OPFVV, 5'd4, 5'd2, 5'd5);
+      check("BF16 widen 0x31 vs1=0 is FP8 conversion; nonzero vs1 is reduction",
+            sxrv_is_fp8cvt(opbf) && sxrv_is_fp8cvt_widen(opbf) &&
+            sxrv_instr_group_ok(opbf, v2_16) &&
+            (sxrv_instr_groups(opbf, v2_16).dst_n == 4'd2) &&
+            (sxrv_instr_groups(opbf, v2_16).src2_n == 4'd1) &&
+            !sxrv_is_fp8cvt(opred) && sxrv_is_widening_red(opred));
+    end
+
     // Widening group / overlap generalization.
     begin
       logic [63:0] v2 = vt(3'b010, 3'b001);

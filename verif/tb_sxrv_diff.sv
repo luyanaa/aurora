@@ -348,6 +348,49 @@ module tb_sxrv_diff;
     return $realtobits(value);
   endfunction
 
+  // FP8 conversion group test patterns shared by the preload and expectation loops.
+  function automatic logic [7:0] cf_oldb(input int unsigned i);
+    logic [31:0] j;
+    begin
+      j = 32'(i) % 32'd2048;
+      return 8'(((j * 29) + 7) & 32'hFF);
+    end
+  endfunction
+
+  function automatic logic [7:0] cf_fp8b(input int unsigned i);
+    return 8'(((i * 7) + 19) & 32'hFF);
+  endfunction
+
+  function automatic logic [15:0] cf_f16v(input int unsigned i);
+    begin
+      case (i % 8)
+        0: return 16'h3C00;   // +1.0
+        1: return 16'hBC00;   // -1.0
+        2: return 16'h3800;   // +0.5
+        3: return 16'hB800;   // -0.5
+        4: return 16'h4000;   // +2.0
+        5: return 16'hC000;   // -2.0
+        6: return 16'h3E00;   // +1.5
+        default: return 16'hBE00; // -1.5
+      endcase
+    end
+  endfunction
+
+  function automatic logic [7:0] cf_fp8v(input int unsigned i);
+    begin
+      case (i % 8)
+        0: return 8'h00;
+        1: return 8'h38;
+        2: return 8'hB8;
+        3: return 8'h30;
+        4: return 8'hB0;
+        5: return 8'h40;
+        6: return 8'hC0;
+        default: return 8'h3C;
+      endcase
+    end
+  endfunction
+
   task automatic wr64(input logic [31:0] addr, input logic [63:0] data);
     for (int unsigned k = 0; k < 8; k++) begin
       @(negedge clk);
@@ -3237,6 +3280,318 @@ module tb_sxrv_diff;
         issue_expect_fault(enc_vop(6'h30, sxrv_pkg::F3_OPIVV, 5'd2, 5'd4, 5'd6),
                            "widening reduction with nonzero vstart");
         csr_write(sxrv_pkg::CSR_VSTART, 64'd0);
+        vset_config(64'd64, 8'hD0);
+      end
+
+      // ---- FP8 conversion groups: LMUL>1 widening/narrowing ----
+      begin : fp8cvt_group_tests
+        localparam logic [31:0] CF_SRC = 32'h8000_A000;
+        localparam logic [31:0] CF_OLD = 32'h8000_C000;
+        localparam logic [31:0] CF_OUT = 32'h8000_D000;
+        logic [63:0] cfq, unused_cf;
+        logic [31:0] cfw;
+        logic [15:0] cf16;
+        logic [9:0]  cf10;
+        logic [7:0]  cfexp;
+        bit lok_cf;
+        int unsigned k, q, b, bad_cf;
+
+        // Shared old-destination pattern: every register is preloaded from the
+        // same 2048-byte region, so the expected tail byte of any group member
+        // is cf_oldb(offset within that register).
+        for (q = 0; q < 256; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_oldb(q*8 + b);
+          wr64(CF_OLD + 8*q, cfq);
+        end
+
+        // (1) LMUL2 SEW16 vf8cvtw.f16, VL=1499 crossing the two destination
+        // passes (1024 + 475) with vta=0 old-group preservation.
+        for (q = 0; q < 256; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_fp8b(q*8 + b);
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        vset_config(64'd256, 8'hD8); // SEW64 LMUL1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd1499, 8'h09); // SEW16 LMUL2 vta=0 vma=0
+        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
+                           5'd6, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OUT + 2048), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 4096; k++) begin
+          if ((k / 2) < 1499) begin
+            cf16 = sxrv_pkg::sxrv_fp8_to_f16(cf_fp8b(k / 2), 1'b0);
+            cfexp = (k % 2) ? cf16[15:8] : cf16[7:0];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) begin
+            bad_cf++;
+            if (bad_cf <= 4) $display("  (cf LMUL2 widen f16 k=%0d got=%02h want=%02h)",
+                                      k, ram_tb_rdata, cfexp);
+          end
+        end
+        check("targeted: LMUL2 SEW16 vf8cvtw.f16 crosses passes and preserves old tail",
+              bad_cf == 0);
+
+        // (2) LMUL2 SEW16 vf8cvtw.bf16 (funct6 0x31, vs1=0) stays on the
+        // conversion route rather than the widening FP reduction, VL=1050.
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd1050, 8'h09);
+        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_BF16, sxrv_pkg::F3_OPFVV,
+                           5'd6, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OUT + 2048), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 4096; k++) begin
+          if ((k / 2) < 1050) begin
+            cf16 = sxrv_pkg::sxrv_fp8_to_bf16(cf_fp8b(k / 2), 1'b0);
+            cfexp = (k % 2) ? cf16[15:8] : cf16[7:0];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) bad_cf++;
+        end
+        check("targeted: LMUL2 SEW16 vf8cvtw.bf16 keeps conversion 0x31 semantics",
+              bad_cf == 0);
+
+        // (3) LMUL2 SEW16 vf8cvtn.f16: two wide source registers -> one narrow
+        // destination register, VL=1300 crossing the source group boundary.
+        for (q = 0; q < 512; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 4; b++) begin
+            cf16 = cf_f16v(q*4 + b);
+            cfq[b*16 +: 16] = cf16;
+          end
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd5, 5'd10), 64'(CF_SRC + 2048), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd1300, 8'h09);
+        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTN_F16, sxrv_pkg::F3_OPFVV,
+                           5'd2, 5'd4, 5'd0), 64'h3F80_0000, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 2048; k++) begin
+          if (k < 1300) begin
+            cf10 = sxrv_pkg::sxrv_f32_to_fp8(
+                       sxrv_pkg::sxrv_f16_expand_f32(cf_f16v(k)), 1'b0);
+            cfexp = cf10[7:0];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) begin
+            bad_cf++;
+            if (bad_cf <= 4) $display("  (cf LMUL2 narrow f16 k=%0d got=%02h want=%02h)",
+                                      k, ram_tb_rdata, cfexp);
+          end
+        end
+        check("targeted: LMUL2 SEW16 vf8cvtn.f16 reads two source regs and preserves tail",
+              bad_cf == 0);
+
+        // (4) LMUL4 SEW32 vf8cvtw.f32: one narrow source reg feeds four wide
+        // destination regs; VL=1199 leaves the last pass zero-active and the
+        // old fourth destination register preserved under vta=0.
+        for (q = 0; q < 150; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_fp8b(q*8 + b);
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        for (q = 0; q < 4; q++)
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(8 + q), 5'd10),
+                     64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd1199, 8'h12); // SEW32 LMUL4 vta=0 vma=0
+        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F32, sxrv_pkg::F3_OPFVV,
+                           5'd8, 5'd4, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        for (q = 0; q < 4; q++)
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'(8 + q), 5'd10),
+                     64'(CF_OUT + 2048*q), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 8192; k++) begin
+          if ((k / 4) < 1199) begin
+            cfw = sxrv_pkg::sxrv_fp8_to_f32(cf_fp8b(k / 4), 1'b0);
+            cfexp = cfw[(k % 4)*8 +: 8];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) begin
+            bad_cf++;
+            if (bad_cf <= 4) $display("  (cf LMUL4 widen f32 k=%0d got=%02h want=%02h)",
+                                      k, ram_tb_rdata, cfexp);
+          end
+        end
+        check("targeted: LMUL4 SEW32 vf8cvtw.f32 crosses four dest regs with zero-active tail",
+              bad_cf == 0);
+
+        // (5) LMUL4 SEW32 vf8cvtn.f32: four wide source registers -> one narrow
+        // destination register, VL=1399 crossing source group members.
+        for (q = 0; q < 700; q++) begin
+          cfw = sxrv_pkg::sxrv_fp8_to_f32(cf_fp8v(2*q), 1'b0);
+          cfq[31:0] = cfw;
+          cfw = sxrv_pkg::sxrv_fp8_to_f32(cf_fp8v(2*q + 1), 1'b0);
+          cfq[63:32] = cfw;
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        vset_config(64'd256, 8'hD8);
+        for (q = 0; q < 4; q++)
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(4 + q), 5'd10),
+                     64'(CF_SRC + 2048*q), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd1399, 8'h12);
+        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTN_F32, sxrv_pkg::F3_OPFVV,
+                           5'd2, 5'd4, 5'd0), 64'h3F80_0000, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 2048; k++) begin
+          if (k < 1399) begin
+            cf10 = sxrv_pkg::sxrv_f32_to_fp8(
+                       sxrv_pkg::sxrv_fp8_to_f32(cf_fp8v(k), 1'b0), 1'b0);
+            cfexp = cf10[7:0];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) bad_cf++;
+        end
+        check("targeted: LMUL4 SEW32 vf8cvtn.f32 reads four source regs and preserves tail",
+              bad_cf == 0);
+
+        // (6) Fractional LMUL=1/2 SEW32 vf8cvtw.f32, VL=99: one-register
+        // groups; vta=0 preserves the whole destination register tail.
+        for (q = 0; q < 16; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_fp8b(q*8 + b);
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd99, 8'h17); // SEW32 LMUL=1/2 vta=0 vma=0
+        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F32, sxrv_pkg::F3_OPFVV,
+                           5'd4, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 2048; k++) begin
+          if ((k / 4) < 99) begin
+            cfw = sxrv_pkg::sxrv_fp8_to_f32(cf_fp8b(k / 4), 1'b0);
+            cfexp = cfw[(k % 4)*8 +: 8];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) bad_cf++;
+        end
+        check("targeted: fractional LMUL1/2 SEW32 vf8cvtw.f32 preserves register tail",
+              bad_cf == 0);
+
+        // (7) LMUL2 SEW16 high-half overlap: source v5 is the high member of
+        // destination group v4-v5.  vta=1 makes the tail agnostic; active bytes
+        // must still be exact.
+        for (q = 0; q < 138; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_fp8b(q*8 + b);
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd5, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd1100, 8'hC9); // SEW16 LMUL2 ta,ma
+        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
+                           5'd4, 5'd5, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd5, 5'd10), 64'(CF_OUT + 2048), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 2200; k++) begin
+          if (k < 2048) begin
+            cf16 = sxrv_pkg::sxrv_fp8_to_f16(cf_fp8b(k / 2), 1'b0);
+            cfexp = (k % 2) ? cf16[15:8] : cf16[7:0];
+          end else begin
+            cf16 = sxrv_pkg::sxrv_fp8_to_f16(cf_fp8b(1024 + (k - 2048) / 2), 1'b0);
+            cfexp = ((k - 2048) % 2) ? cf16[15:8] : cf16[7:0];
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) bad_cf++;
+        end
+        check("targeted: LMUL2 SEW16 high-half source overlap computes active bytes",
+              bad_cf == 0);
+
+        // (8) LMUL8 SEW16 vf8cvtw.f16: eight destination registers (16 KiB)
+        // with a four-register source group; VL=1500 leaves passes 2..7
+        // zero-active and vta=0 must copy all of their old destination registers.
+        for (q = 0; q < 188; q++) begin
+          cfq = 64'd0;
+          for (b = 0; b < 8; b++)
+            cfq[b*8 +: 8] = cf_fp8b(q*8 + b);
+          wr64(CF_SRC + 8*q, cfq);
+        end
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
+        for (q = 0; q < 8; q++)
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(8 + q), 5'd10),
+                     64'(CF_OLD), 64'd0, unused_cf, lok_cf);
+        vset_config(64'd1500, 8'h0B); // SEW16 LMUL8 vta=0 vma=0
+        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
+                           5'd8, 5'd4, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
+        vset_config(64'd256, 8'hD8);
+        for (q = 0; q < 8; q++)
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'(8 + q), 5'd10),
+                     64'(CF_OUT + 2048*q), 64'd0, unused_cf, lok_cf);
+        bad_cf = 0;
+        for (k = 0; k < 16384; k++) begin
+          if ((k / 2) < 1500) begin
+            cf16 = sxrv_pkg::sxrv_fp8_to_f16(cf_fp8b(k / 2), 1'b0);
+            cfexp = (k % 2) ? cf16[15:8] : cf16[7:0];
+          end else begin
+            cfexp = cf_oldb(k);
+          end
+          ram_tb_addr = CF_OUT + 32'(k); #1;
+          if (ram_tb_rdata !== cfexp) begin
+            bad_cf++;
+            if (bad_cf <= 4) $display("  (cf LMUL8 widen f16 k=%0d got=%02h want=%02h)",
+                                      k, ram_tb_rdata, cfexp);
+          end
+        end
+        check("targeted: LMUL8 SEW16 vf8cvtw.f16 spans eight dest regs and zero-active passes",
+              bad_cf == 0);
+
+        // (9) Reserved conversion group encodings fault precisely.
+        vset_config(64'd64, 8'hC9); // SEW16 LMUL2
+        issue_expect_fault(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
+                                   5'd4, 5'd4, 5'd0),
+                           "LMUL2 widening conversion low-half source overlap");
+        issue_expect_fault(enc_vop(sxrv_pkg::F6_VF8CVTN_F16, sxrv_pkg::F3_OPFVV,
+                                   5'd5, 5'd4, 5'd0),
+                           "LMUL2 narrowing conversion high-half dest overlap");
+        vset_config(64'd64, 8'hD2); // SEW32 LMUL4
+        issue_expect_fault(enc_vop(sxrv_pkg::F6_VF8CVTW_F32, sxrv_pkg::F3_OPFVV,
+                                   5'd6, 5'd4, 5'd0),
+                           "LMUL4 widening conversion misaligned destination");
         vset_config(64'd64, 8'hD0);
       end
 

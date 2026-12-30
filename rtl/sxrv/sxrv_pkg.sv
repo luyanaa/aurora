@@ -1971,6 +1971,48 @@ package sxrv_pkg;
     end
   endfunction
 
+  // FP8 conversion group (SX-RV extension): OP-V / OPFVV funct6 0x30..0x36.
+  // The custom BF16 widen form shares funct6 0x31 with the widening FP sum
+  // reduction and is the conversion only for its unmasked, vs1 == 0 encoding.
+  function automatic logic sxrv_is_fp8cvt(input logic [31:0] instr);
+    logic [5:0] f6;
+    begin
+      if ((instr[6:0] != OPC_OP_V) || (instr[14:12] != F3_OPFVV)) return 1'b0;
+      f6 = instr[31:26];
+      case (f6)
+        F6_VF8CVTW_F16, F6_VF8CVTW_F32,
+        F6_VF8CVTN_F32, F6_VF8CVTN_F16, F6_VF8CVTN_BF16: return 1'b1;
+        F6_VF8CVTW_BF16:
+          return instr[25] && (instr[19:15] == 5'd0);
+        default: return 1'b0;
+      endcase
+    end
+  endfunction
+
+  function automatic logic sxrv_is_fp8cvt_widen(input logic [31:0] instr);
+    logic [5:0] f6;
+    begin
+      if (!sxrv_is_fp8cvt(instr)) return 1'b0;
+      f6 = instr[31:26];
+      return (f6 == F6_VF8CVTW_F16) || (f6 == F6_VF8CVTW_BF16) ||
+             (f6 == F6_VF8CVTW_F32);
+    end
+  endfunction
+
+  // For a widening conversion, the RVV overlap rule requires the source
+  // EMUL to be at least 1 before the narrow source group may overlap the high
+  // part of the wider destination group.  LMUL is carried in eighths, so
+  // source EMUL = LMUL*EEW/SEW = l8/SEW with EEW=8.
+  function automatic logic sxrv_fp8cvt_widen_emul_ge1(input logic [63:0] vtype);
+    logic [6:0] l8;
+    int unsigned sew;
+    begin
+      l8  = sxrv_vtype_lmul8(vtype);
+      sew = sxrv_vtype_sew_impl(vtype);
+      return (l8 != 7'd0) && (int'(l8) >= int'(sew));
+    end
+  endfunction
+
   // Narrowing register-group legality at the current LMUL.  The EMUL=2*LMUL source group
   // must be aligned and in range; the LMUL destination may overlap that wide source group
   // only when it occupies its lowest-numbered part (vd == vs2), matching the RVV narrowing
@@ -2112,6 +2154,24 @@ package sxrv_pkg;
             g.src1_n = src1_vreg ? n_lmul : 4'd0;
           end
         endcase
+      end else if (sxrv_is_fp8cvt(instr)) begin
+        // vtype describes the wide side: LMUL sizes the wide-side operand
+        // (destination for widening, source for narrowing); the FP8 side has
+        // EEW=8, so its EMUL is LMUL*8/SEW, clamped to one architectural
+        // register for fractional EMUL.  The vs1 field is reserved and
+        // aliases vs2 in the decoder, so its group mirrors src2.
+        logic [3:0] n_narrow;
+        n_narrow = sxrv_vtype_emul_regs(vtype, 8);
+        if (n_narrow == 4'd0) n_narrow = 4'd1;
+        if (sxrv_is_fp8cvt_widen(instr)) begin
+          g.dst_n  = n_lmul;
+          g.src2_n = n_narrow;
+          g.src1_n = n_narrow;
+        end else begin
+          g.dst_n  = n_narrow;
+          g.src2_n = n_lmul;
+          g.src1_n = n_lmul;
+        end
       end else if (sxrv_is_widening(instr)) begin
         g.dst_n  = n_emul2;
         g.src2_n = sxrv_widening_wide_vs2(instr) ? n_emul2 : n_lmul;
@@ -2149,6 +2209,41 @@ package sxrv_pkg;
         endcase
       end
       return g;
+    end
+  endfunction
+
+  // FP8 conversion register-group legality.  The wide side is sized by LMUL
+  // and the FP8 side by EMUL = LMUL*8/SEW; both must be aligned and inside
+  // v0..v31.  Widening conversions follow the general RVV rule that the narrow
+  // source may overlap the high-numbered part of the wide destination group
+  // only when its EMUL is at least 1; narrowing conversions may overlap only
+  // in the lowest-numbered part of the wide source group (vd == vs2).
+  function automatic logic sxrv_fp8cvt_group_ok(input logic [31:0] instr,
+                                                input logic [63:0] vtype);
+    logic [4:0] vd, vs2;
+    logic [3:0] dst_n, src_n;
+    instr_groups_t g;
+    begin
+      vd = instr[11:7];
+      vs2 = instr[24:20];
+      g = sxrv_instr_groups(instr, vtype);
+      dst_n = g.dst_n;
+      src_n = g.src2_n;
+      if ((dst_n == 4'd0) || (dst_n > 4'd8) ||
+          (src_n == 4'd0) || (src_n > 4'd8)) return 1'b0;
+      if (!sxrv_reg_group_ok(vd, int'(dst_n))) return 1'b0;
+      if (!sxrv_reg_group_ok(vs2, int'(src_n))) return 1'b0;
+      if (sxrv_is_fp8cvt_widen(instr)) begin
+        if (sxrv_group_overlap(vd, int'(dst_n), vs2, int'(src_n))) begin
+          if (!sxrv_fp8cvt_widen_emul_ge1(vtype)) return 1'b0;
+          if (int'(vs2) != (int'(vd) + int'(dst_n) - int'(src_n))) return 1'b0;
+        end
+      end else begin
+        if (sxrv_group_overlap(vd, int'(dst_n), vs2, int'(src_n)) &&
+            (vd != vs2))
+          return 1'b0;
+      end
+      return 1'b1;
     end
   endfunction
 
@@ -2237,6 +2332,7 @@ package sxrv_pkg;
           if ((g.src1_n != 4'd0) && !sxrv_reg_group_ok(vs1, int'(g.src1_n))) return 1'b0;
         end
         OP_VSFU: begin
+          if (sxrv_is_fp8cvt(instr)) return sxrv_fp8cvt_group_ok(instr, vtype);
           if (d.writes_vreg && !sxrv_reg_group_ok(vd, int'(g.dst_n))) return 1'b0;
           if (!sxrv_reg_group_ok(vs2, int'(g.src2_n))) return 1'b0;
         end

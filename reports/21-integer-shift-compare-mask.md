@@ -2146,3 +2146,114 @@ seed-`v0` `vfwredusum`/FP8 BF16 conversion encoding collision, LMUL=8
 widening/narrowing arithmetic (EMUL=16 reserved), HOLSU indexed widths below
 SEW64, SFU mask prefetch bypassing the VFU mask cache, and wider
 register-group legality/CSR integration items.
+
+## 21.33 FP8 conversion LMUL>1 groups
+
+### 21.33.1 Group descriptors and register-group legality
+
+The custom FP8 conversion group now participates in the general LMUL register
+group machinery instead of being forced to one register per operand.  The
+vtype configuration continues to describe the wide side of the conversion
+(output for `vf8cvtw`, input for `vf8cvtn`), so the wide-side operand group is
+sized by LMUL and the FP8 side has EEW=8, giving EMUL = LMUL*8/SEW clamped to
+one architectural register when the EMUL is fractional:
+
+* widening `vf8cvtw.f16/bf16` and `.f32`: destination group = LMUL registers,
+  source FP8 group = `emul_regs(SEW, EEW=8)` (1/1/2/4 registers at
+  LMUL=1/2/4/8 for SEW16, 1/1/1/2 at SEW32);
+* narrowing `vf8cvtn.f16/bf16` and `.f32`: source group = LMUL registers,
+  destination FP8 group = `emul_regs(SEW, EEW=8)` (1/1/2/4 or 1/1/1/2).
+
+New package helpers `sxrv_is_fp8cvt`, `sxrv_is_fp8cvt_widen` and
+`sxrv_fp8cvt_widen_emul_ge1` mirror the decoder classification (including the
+unmasked `vm=1`, `vs1=0` OPFVV `0x31` BF16 conversion reservation) and let
+`sxrv_instr_groups` report distinct `dst_n`/`src2_n` sizes for conversions;
+the decoded `vs1` alias mirrors `src2`.
+
+`sxrv_fp8cvt_group_ok` adds conversion-specific legality to
+`sxrv_instr_group_ok`: both groups must be aligned and inside `v0..v31`, and
+the source/destination overlap follows the general differing-EEW rules.  A
+widening conversion may overlap only in the highest-numbered part of the
+destination group and only when the source EMUL is at least 1 (so LMUL=1
+widening and SEW32/LMUL=2 widening reject same-register/low overlap, while
+LMUL=2 SEW16 or LMUL=4 SEW32 allow only the high-part overlap); a narrowing
+conversion may overlap only in the lowest-numbered part of the source group
+(`vd == vs2`).  All other overlap or misaligned group encodings remain precise
+cause-2/`tval` illegal-instruction faults.  LMUL=8 is legal for conversions as
+the largest wide-side group is 8 registers and the FP8 side is at most 4.
+
+### 21.33.2 Multi-pass conversion dispatch and engine geometry
+
+The SFU controller previously rejected conversion LMUL other than 1 and kept
+one pass (`last_pass_q = 0`).  It now accepts the full legal LMUL range, uses
+the architectural VLMAX for the conversion capacity check, computes the
+destination register count from the conversion group sizing, and steps one
+pass per destination register (`last_pass = dst_regs-1`).  It exports the full
+source group descriptor (`lane_src_g_o`) and pass index (`lane_pass_o`) through
+the backend to the VFU in addition to the existing per-pass destination and old
+destination registers.  `lane_vl_o` carries a pass-local element count:
+`epr = CVT_REG_BYTES / output_element_bytes` elements per destination register
+and the global vl is clamped into the current pass.  Zero-active passes still
+start so the destination member's groupscore lifetime completes; under
+`vta=0` they copy the entire old destination register.
+
+`sxrv_cvt` now reads the source group flat stream across passes.  Each pass
+starts at flat granule `pass * NG * win_bytes / wout_bytes` in the source
+group, maps `flat_g / NG` to the group member and `flat_g % NG` to the
+lane/element, and fetches through the per-lane SFU port.  The input fetch and
+granule-total counters are sized independently from one register (FW, up to
+eight registers) because a SEW32 narrowing pass consumes up to four source
+registers' worth of granules; the original single-register counter truncated
+the total and was caught by the engine's underrun assertion during LMUL4
+narrowing bring-up.  Each pass writes only its destination group member
+through the lane SFU write port, applies the existing 2*SEW/FP8 partial-granule
+merge and `vta` tail policy over that register's NG granules, and the SFU
+controller OR-accumulates the per-pass conversion flags.  A pass with local
+`vl == 0` and `vta == 0` now enters the tail-copy loop rather than completing
+immediately, so zero-active destination-group members receive their old
+contents instead of a freshly allocated uninitialised register.
+
+### 21.33.3 Verification and remaining boundaries
+
+* `verif/tb_sxrv_lmul.sv`: 87 → **97 checks**.  Added conversion group sizing
+  fixes for SEW16/32 at LMUL=2/4/8 and fractional LMUL, widening high-part
+  overlap acceptance and low/EMUL<1 rejection, narrowing low overlap versus
+  high-half rejection and source-alignment rejection, and BF16 `0x31`
+  conversion-versus-reduction classification.
+* `verif/tb_sxrv_diff.sv`: 137 → **148 checks** through the full core path:
+  - LMUL2 SEW16 `vf8cvtw.f16` VL=1499 crossing both destination passes with
+    `vta=0` whole-group tail preservation;
+  - LMUL2 SEW16 `vf8cvtw.bf16` VL=1050 confirming the `0x31` conversion route
+    across passes;
+  - LMUL2 SEW16 `vf8cvtn.f16` VL=1300 reading two source registers into one
+    narrow destination with old-tail preservation;
+  - LMUL4 SEW32 `vf8cvtw.f32` VL=1199 crossing four destination registers with
+    a zero-active fourth pass under `vta=0`;
+  - LMUL4 SEW32 `vf8cvtn.f32` VL=1399 reading four source registers into one
+    destination and preserving the tail;
+  - fractional LMUL1/2 SEW32 `vf8cvtw.f32` VL=99 with one-register groups and
+    register tail preservation;
+  - LMUL2 SEW16 legal high-half overlap (`vd=v4`, `vs2=v5`) computing active
+    bytes with `vta=1`;
+  - LMUL8 SEW16 `vf8cvtw.f16` VL=1500 spanning eight destination registers
+    (four-register source group) with six zero-active passes preserving their
+    old destination registers;
+  - precise cause-2/`tval` refusals for LMUL2 widening low-half overlap,
+    LMUL2 narrowing high-half overlap and (in `tb_sxrv_core` T33b) a
+    misaligned LMUL2 conversion group.
+* `verif/tb_sxrv_fp8cvt.sv`: existing **103/0** conversion checks remain
+  unchanged and green.
+* `verif/tb_sxrv_core.sv`: T33b's former LMUL!=1 conversion fault check now
+  covers a misaligned LMUL2 conversion group, keeping the 918-check core
+  baseline.
+
+Focused verification after this step: differential 148/0; `sim-lmul` 97/0;
+`sim-fp8cvt` 103/0; core 918/0; `sim-shim` 83/0; `make lint` clean;
+`make drivers` 64 modules; `make tc-encodings` 103/103; `make gen-check`
+clean.
+
+Remaining boundaries: masked FP8 conversions, the unmasked seed-`v0`
+`vfwredusum`/FP8 BF16 conversion encoding collision, LMUL=8 widening/narrowing
+arithmetic (EMUL=16 reserved), HOLSU indexed widths below SEW64, SFU mask
+prefetch bypassing the VFU mask cache, and wider register-group
+legality/CSR integration items.

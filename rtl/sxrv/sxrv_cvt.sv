@@ -51,7 +51,8 @@ module sxrv_cvt #(
     input  logic [31:0]                       scalar_i,    // inv_scale binary32
     input  logic                              altfmt_i,    // 1 = E5M2, 0 = E4M3
     input  logic                              vta_i,
-    input  logic [sxrv_pkg::PR_BITS-1:0]      src_pr_i,
+    input  sxrv_pkg::pr_group_t               src_g_i,
+    input  logic [2:0]                        pass_i,
     input  logic [sxrv_pkg::PR_BITS-1:0]      dst_pr_i,
     input  logic [sxrv_pkg::PR_BITS-1:0]      acc_pr_i,
     // Per-lane VRF read port (SFU dedicated port)
@@ -88,6 +89,11 @@ module sxrv_cvt #(
 
   localparam int unsigned NG   = N_LANES * ELEMS;
   localparam int unsigned GW   = $clog2(NG + 1);
+  // A conversion pass writes one destination register but may consume up to
+  // four source registers' worth of granules (SEW32 narrowing).  Fetch and
+  // total-input counters are sized for the whole source group window, not for
+  // a single register's granule count.
+  localparam int unsigned FW   = $clog2(8 * NG + 1);
   localparam int unsigned EW   = $clog2(ELEMS);
   localparam int unsigned RW   = $clog2(REGS);
   localparam int unsigned LW   = (N_LANES > 1) ? $clog2(N_LANES) : 1;
@@ -116,10 +122,12 @@ module sxrv_cvt #(
   logic [31:0]         inv_scale_q;
   logic                e5m2_q;
   logic                vta_q;
-  logic [sxrv_pkg::PR_BITS-1:0] src_pr_q, dst_pr_q, acc_pr_q;
+  sxrv_pkg::pr_group_t src_g_q;
+  logic [2:0]          cpass_q;
+  logic [sxrv_pkg::PR_BITS-1:0] dst_pr_q, acc_pr_q;
   logic [4:0]          flags_q;
   logic [GW-1:0]       y_q;
-  logic [GW-1:0]       fetch_g_q;
+  logic [FW-1:0]       fetch_g_q;
   logic [5:0]          in_head_q;
   logic [6:0]          in_cnt_q;
   logic [7:0]          in_buf_q [0:63];
@@ -157,12 +165,13 @@ module sxrv_cvt #(
   end
 
   // Granule counts for the whole vector (never more than NG for legal vl).
-  logic [GW-1:0] gin_c, gout_c;
+  logic [FW-1:0] gin_c;
+  logic [GW-1:0] gout_c;
   always_comb begin
     logic [63:0] gin64, gout64;
     gin64  = (vl_q * 64'(win_c) + 64'd7) >> 3;
     gout64 = (vl_q * 64'(wout_c) + 64'd7) >> 3;
-    gin_c  = GW'(gin64);
+    gin_c  = FW'(gin64);
     gout_c = GW'(gout64);
   end
 
@@ -183,12 +192,30 @@ module sxrv_cvt #(
   end
 
   // Lane / local granule of the current output granule and of the next fetch.
+  // An LMUL group concatenates its register members in flat element order, so
+  // pass p consumes the source granule slice starting at
+  // p * NG * win/wout within the source group's flat byte stream.  Granule
+  // index within the group maps member = g/NG, local g = g%NG, then lane/elem.
+  logic [15:0] pass_src_base_g;
+  always_comb begin
+    int unsigned pg;
+    pg = (int'(cpass_q) * int'(NG) * int'(win_c)) / int'(wout_c);
+    pass_src_base_g = 16'(pg);
+  end
   logic [LW-1:0] y_lane_c, fetch_lane_c;
   logic [EW-1:0] y_elem_c, fetch_elem_c;
+  logic [sxrv_pkg::PR_BITS-1:0] fetch_reg_c;
   assign y_lane_c     = LW'(int'(y_q) / ELEMS);
   assign y_elem_c     = EW'(int'(y_q) % ELEMS);
-  assign fetch_lane_c = LW'(int'(fetch_g_q) / ELEMS);
-  assign fetch_elem_c = EW'(int'(fetch_g_q) % ELEMS);
+  always_comb begin
+    int unsigned fg, local_g, member;
+    fg      = int'(pass_src_base_g) + int'(fetch_g_q);
+    member  = fg / NG;
+    local_g = fg % NG;
+    fetch_lane_c = LW'(local_g / ELEMS);
+    fetch_elem_c = EW'(local_g % ELEMS);
+    fetch_reg_c  = src_g_q.r[3'(member)];
+  end
 
   // ---------------------------------------------------------------------------
   // Input byte FIFO: expose the first 32 bytes at the head
@@ -297,7 +324,7 @@ module sxrv_cvt #(
       unique case (state_q)
         C_FETCH_REQ: begin
           rd_en_o[fetch_lane_c]   = 1'b1;
-          rd_reg_o[fetch_lane_c]  = RW'(src_pr_q);
+          rd_reg_o[fetch_lane_c]  = RW'(fetch_reg_c);
           rd_elem_o[fetch_lane_c] = fetch_elem_c;
         end
         C_ACC_REQ, C_TAIL_REQ: begin
@@ -333,7 +360,8 @@ module sxrv_cvt #(
       inv_scale_q <= '0;
       e5m2_q      <= 1'b0;
       vta_q       <= 1'b0;
-      src_pr_q    <= '0;
+      src_g_q     <= '0;
+      cpass_q     <= 3'd0;
       dst_pr_q    <= '0;
       acc_pr_q    <= '0;
       flags_q     <= '0;
@@ -362,7 +390,8 @@ module sxrv_cvt #(
             inv_scale_q <= scalar_i;
             e5m2_q      <= altfmt_i;
             vta_q       <= vta_i;
-            src_pr_q    <= src_pr_i;
+            src_g_q     <= src_g_i;
+            cpass_q     <= pass_i;
             dst_pr_q    <= dst_pr_i;
             acc_pr_q    <= acc_pr_i;
             flags_q     <= '0;
@@ -373,10 +402,19 @@ module sxrv_cvt #(
             out_gran_q  <= '0;
             acc_data_q  <= '0;
             p_q         <= '0;
-            if (vl_i == 64'd0)
-              state_q <= C_DONE;
-            else
+            if (vl_i == 64'd0) begin
+              // A pass whose local vl is zero still owns a destination
+              // register: under vta=0 it must copy the whole old destination,
+              // and under vta=1 it completes without writing.
+              if (!vta_i) begin
+                y_q     <= '0;
+                state_q <= C_TAIL_REQ;
+              end else begin
+                state_q <= C_DONE;
+              end
+            end else begin
               state_q <= C_NEED;
+            end
           end
         end
 

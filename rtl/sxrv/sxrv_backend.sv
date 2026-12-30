@@ -239,6 +239,8 @@ module sxrv_backend #(
   logic                         sfu_start;
   sxrv_sfu_pkg::sfu_op_e        sfu_op;
   logic [sxrv_pkg::PR_BITS-1:0] sfu_src2, sfu_dst, sfu_acc;
+  sxrv_pkg::pr_group_t          sfu_src_g;
+  logic [2:0]                   sfu_pass;
   logic [N_LANES-1:0][SFU_CW-1:0] sfu_elems;
   logic                         sfu_vta;
   logic                         sfu_vma;
@@ -558,6 +560,8 @@ module sxrv_backend #(
       .sfu_start_i  (sfu_start),
       .sfu_op_i     (sfu_op),
       .sfu_pr_src2_i(sfu_src2),
+      .sfu_src_g_i  (sfu_src_g),
+      .sfu_pass_i   (sfu_pass),
       .sfu_pr_dst_i (sfu_dst),
       .sfu_pr_acc_i (sfu_acc),
       .sfu_elems_i  (sfu_elems),
@@ -630,6 +634,8 @@ module sxrv_backend #(
       .lane_vstart_o(sfu_vstart),
       .lane_mask_o  (sfu_mask),
       .lane_src_o   (sfu_src2),
+      .lane_src_g_o (sfu_src_g),
+      .lane_pass_o  (sfu_pass),
       .lane_dst_o   (sfu_dst),
       .lane_acc_o   (sfu_acc),
       .lane_vl_o    (sfu_vl),
