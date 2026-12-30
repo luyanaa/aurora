@@ -565,7 +565,9 @@ module sxrv_vfu #(
   logic cross_supported;
   sxrv_pkg::cross_op_e cross_now;
   logic [63:0] vlmax_now_c;
+  logic wide_red_now;
   assign cross_now = sxrv_pkg::sxrv_cross_op(disp_req_i.instr);
+  assign wide_red_now = sxrv_pkg::sxrv_is_widening_red(disp_req_i.instr);
   assign vlmax_now_c = sxrv_pkg::sxrv_vtype_vlmax(disp_req_i.vtype,
                                                   N_LANES * ELEMS * EBITS);
   assign op_is_fp_now = sxrv_int_pkg::sxrv_lane_is_fp(
@@ -577,12 +579,17 @@ module sxrv_vfu #(
     if ((disp_req_i.op == sxrv_pkg::OP_VALU) && (cross_now != sxrv_pkg::XOP_NONE)) begin
       case (cross_now)
         sxrv_pkg::XOP_RED_INT:
-          cross_supported = (disp_req_i.vstart == 16'd0);
+          cross_supported = (disp_req_i.vstart == 16'd0) &&
+                            (!wide_red_now ||
+                             (disp_req_i.vtype[5:3] <= 3'b010));
         sxrv_pkg::XOP_RED_FP:
           cross_supported = (disp_req_i.vstart == 16'd0) &&
-                            ((disp_req_i.vtype[5:3] == 3'b010) ||
-                             (disp_req_i.vtype[5:3] == 3'b011)) &&
-                            (frm_i == 3'b000);
+                            (frm_i == 3'b000) &&
+                            (wide_red_now
+                             ? ((disp_req_i.vtype[5:3] == 3'b001) ||
+                                (disp_req_i.vtype[5:3] == 3'b010))
+                             : ((disp_req_i.vtype[5:3] == 3'b010) ||
+                                (disp_req_i.vtype[5:3] == 3'b011)));
         sxrv_pkg::XOP_VCOMPRESS:
           cross_supported = (disp_req_i.instr[25] == 1'b1) &&
                             (disp_req_i.vstart == 16'd0) &&

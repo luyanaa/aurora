@@ -192,6 +192,34 @@ module sxrv_perm #(
     end
   endfunction
 
+  function automatic logic [63:0] f32_to_f64_bits(input logic [31:0] f);
+    logic        sign;
+    logic [7:0]  exp8;
+    logic [22:0] man23;
+    logic [63:0] d, shifted;
+    int          msb;
+    begin
+      sign  = f[31];
+      exp8  = f[30:23];
+      man23 = f[22:0];
+      if (exp8 == 8'hFF) begin
+        d = {sign, 11'h7FF, man23, 29'h0};
+      end else if (exp8 == 8'h00) begin
+        if (man23 == 0) begin
+          d = {sign, 63'h0};
+        end else begin
+          msb = 0;
+          for (int i = 0; i < 23; i++) if (man23[i]) msb = i;
+          shifted = {41'h0, man23} << (52 - msb);
+          d = {sign, (11'(msb) + 11'd874), shifted[51:0]};
+        end
+      end else begin
+        d = {sign, ({3'b0, exp8} + 11'd896), man23, 29'h0};
+      end
+      return d;
+    end
+  endfunction
+
   function automatic logic [63:0] red_extend(input logic [63:0] v,
                                              input logic signed_mode,
                                              input logic [1:0] sew_shift);
@@ -287,11 +315,12 @@ module sxrv_perm #(
   // ---------------------------------------------------------------------------
   // Geometry and combinational helpers from the latched configuration
   // ---------------------------------------------------------------------------
-  logic [1:0]  sew_shift_c;
-  logic [31:0] epg_num_c, cap_elems_c, reg_elems_c, pass_start_c;
-  logic [63:0] arch_vlmax_c, sew_mask_c;
+  logic [1:0]  sew_shift_c, dst_sew_shift_c, slot_shift_c;
+  logic [31:0] epg_num_c, dst_epg_c, slot_epg_c, cap_elems_c, reg_elems_c, pass_start_c;
+  logic [63:0] arch_vlmax_c, sew_mask_c, dst_mask_c;
   logic [31:0] mask_load_cnt_c;
-  logic        masked_c, vta_c, vma_c, need_old_c;
+  logic        masked_c, vta_c, vma_c, need_old_c, altfmt_c;
+  logic        red_wide_c;
   logic [31:0] slot_gidx_c;
   logic        is_fp_red_c, red_is_fp64_c, red_signed_c;
   logic [63:0] red_feed_data_c, red_seed_ext_c;
@@ -316,6 +345,18 @@ module sxrv_perm #(
     masked_c = !instr_q[25];
     vta_c    = vtype_q[6];
     vma_c    = vtype_q[7];
+    altfmt_c = vtype_q[8];
+    red_wide_c = ((op_q == XOP_RED_INT) || (op_q == XOP_RED_FP)) &&
+                 sxrv_pkg::sxrv_is_widening_red(instr_q);
+    dst_sew_shift_c = (red_wide_c && (sew_shift_c != 2'd0)) ?
+                      (sew_shift_c - 2'd1) : sew_shift_c;
+    dst_epg_c = 32'd1 << dst_sew_shift_c;
+    case (dst_sew_shift_c)
+      2'd0: dst_mask_c = 64'hFFFF_FFFF_FFFF_FFFF;
+      2'd1: dst_mask_c = 64'h0000_0000_FFFF_FFFF;
+      2'd2: dst_mask_c = 64'h0000_0000_0000_FFFF;
+      default: dst_mask_c = 64'h0000_0000_0000_00FF;
+    endcase
     if ((op_q == XOP_RED_INT) || (op_q == XOP_RED_FP))
       need_old_c = !vta_c;
     else if ((op_q == XOP_VSLIDEUP) || (op_q == XOP_VSLIDE1UP))
@@ -323,14 +364,27 @@ module sxrv_perm #(
     else
       need_old_c = (!vta_c) || (vstart_q != 16'd0) || (masked_c && !vma_c);
 
-    slot_gidx_c = pass_start_c + 32'(dg_q) * epg_num_c + 32'(slot_q);
+    slot_shift_c = red_wide_c ? dst_sew_shift_c : sew_shift_c;
+    slot_epg_c   = red_wide_c ? dst_epg_c : epg_num_c;
+    slot_gidx_c = pass_start_c + 32'(dg_q) * slot_epg_c + 32'(slot_q);
     is_fp_red_c = (op_q == XOP_RED_FP);
-    red_is_fp64_c = is_fp_red_c && (sew_shift_c == 2'd0);
-    red_signed_c = (instr_q[31:26] == 6'h05) || (instr_q[31:26] == 6'h07);
-    red_feed_data_c = is_fp_red_c ? {32'd0, red_feed_raw_q[31:0]}
-                                  : red_extend(red_feed_raw_q, red_signed_c, sew_shift_c);
+    red_is_fp64_c = is_fp_red_c && (dst_sew_shift_c == 2'd0);
+    red_signed_c = is_fp_red_c ? 1'b0 :
+                   (red_wide_c ? (instr_q[31:26] == 6'h31) :
+                    ((instr_q[31:26] == 6'h05) || (instr_q[31:26] == 6'h07)));
+    if (is_fp_red_c) begin
+      if (red_wide_c && (sew_shift_c == 2'd2))
+        red_feed_data_c = {32'd0, altfmt_c ?
+                           sxrv_pkg::sxrv_bf16_expand_f32(red_feed_raw_q[15:0]) :
+                           sxrv_pkg::sxrv_f16_expand_f32(red_feed_raw_q[15:0])};
+      else
+        red_feed_data_c = {32'd0, red_feed_raw_q[31:0]};
+    end else begin
+      red_feed_data_c = red_extend(red_feed_raw_q, red_signed_c, sew_shift_c);
+    end
     red_seed_ext_c  = is_fp_red_c ? {32'd0, red_seed_raw_q[31:0]}
-                                  : red_extend(red_seed_raw_q, red_signed_c, sew_shift_c);
+                                  : red_extend(red_seed_raw_q, red_signed_c,
+                                               dst_sew_shift_c);
   end
 
   // ---------------------------------------------------------------------------
@@ -350,8 +404,8 @@ module sxrv_perm #(
       default: red_op_int_c = sxrv_sfu_pkg::SFU_RED_REDSUM;
     endcase
     case (instr_q[31:26])
-      6'h01: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDUSUM;
-      6'h03: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDOSUM;
+      6'h01, 6'h31: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDUSUM;
+      6'h03, 6'h33: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDOSUM;
       6'h05: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDMIN;
       6'h07: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDMAX;
       default: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDUSUM;
@@ -377,7 +431,7 @@ module sxrv_perm #(
     red_int_last  = (state_q == ST_RED_FEED) && red_feed_last_q  && !is_fp_red_c;
     red_fp_last   = (state_q == ST_RED_FEED) && red_feed_last_q  &&  is_fp_red_c;
     red_int_data  = red_feed_data_c;
-    red_fp_data   = red_feed_raw_q[31:0];
+    red_fp_data   = red_feed_data_c[31:0];
     if (reg_elems_c != 0)
       red_lane_c = RLW'((int'(red_d_q) % int'(reg_elems_c)) / int'(cap_elems_c));
     else
@@ -697,12 +751,12 @@ module sxrv_perm #(
                 red_final_val_q <= {32'd0, red_fp_result};
                 red_flags_q     <= red_fp_flags;
               end else begin
-                red_final_val_q <= red_int_result & sew_mask_c;
+                red_final_val_q <= red_int_result & dst_mask_c;
                 red_flags_q     <= 5'd0;
               end
             end else begin
               red_final_val_q <= is_fp_red_c ? {32'd0, red_seed_raw_q[31:0]}
-                                             : (red_seed_raw_q & sew_mask_c);
+                                             : (red_seed_raw_q & dst_mask_c);
               red_flags_q <= 5'd0;
             end
             red_dst_q <= 1'b1;
@@ -723,7 +777,7 @@ module sxrv_perm #(
           end else if (!masked_c ||
                        v0_mask_bit_func(mask_bits_i, red_d_q)) begin
             automatic addr_t a;
-            a = elem_addr(red_d_q, src2_g_q, 0);
+            a = elem_addr(red_d_q, src2_g_q, int'(sew_shift_c));
             req_lane_q <= a.lane;
             req_reg_q  <= a.reg_i;
             req_elem_q <= a.gran;
@@ -785,15 +839,15 @@ module sxrv_perm #(
         end
 
         ST_SLOT: begin
-          if (slot_q >= epg_num_c[3:0]) begin
+          if (slot_q >= slot_epg_c[3:0]) begin
             state_q <= ST_WRITE;
           end else if (red_dst_q) begin
             if (slot_gidx_c == 32'd0) begin
-              gran_buf_q <= put_elem(gran_buf_q, sew_shift_c, slot_q[2:0], red_final_val_q);
+              gran_buf_q <= put_elem(gran_buf_q, slot_shift_c, slot_q[2:0], red_final_val_q);
               slot_q     <= slot_q + 4'd1;
               state_q    <= ST_SLOT;
             end else if (vta_c) begin
-              gran_buf_q <= put_elem(gran_buf_q, sew_shift_c, slot_q[2:0], 64'hFFFF_FFFF_FFFF_FFFF);
+              gran_buf_q <= put_elem(gran_buf_q, slot_shift_c, slot_q[2:0], 64'hFFFF_FFFF_FFFF_FFFF);
               slot_q     <= slot_q + 4'd1;
               state_q    <= ST_SLOT;
             end else begin
@@ -1055,13 +1109,13 @@ module sxrv_perm #(
             end
             RK_RED_SEED: begin
               if (red_is_fp64_c) begin
-                red64_acc_q      <= get_elem(rd_data_q, 2'd0, 3'd0);
+                red64_acc_q      <= get_elem(rd_data_q, dst_sew_shift_c, 3'd0);
                 red64_flags_q    <= 5'd0;
                 red_d_q          <= 32'd0;
                 red_any_active_q <= 1'b0;
                 state_q          <= ST_RED64_NEXT;
               end else begin
-                red_seed_raw_q   <= get_elem(rd_data_q, sew_shift_c, 3'd0);
+                red_seed_raw_q   <= get_elem(rd_data_q, dst_sew_shift_c, 3'd0);
                 red_d_q          <= 32'd0;
                 red_any_active_q <= 1'b0;
                 state_q          <= ST_RED_START;
@@ -1070,7 +1124,10 @@ module sxrv_perm #(
             RK_RED_ELEM: begin
               if (red_is_fp64_c) begin
                 automatic logic [63:0] elem64;
-                elem64 = get_elem(rd_data_q, 2'd0, 3'd0);
+                if (red_wide_c && is_fp_red_c)
+                  elem64 = f32_to_f64_bits(get_elem(rd_data_q, sew_shift_c, req_sub_q)[31:0]);
+                else
+                  elem64 = get_elem(rd_data_q, sew_shift_c, req_sub_q);
                 red64_elem_q     <= elem64;
                 red_any_active_q <= 1'b1;
                 if ((instr_q[31:26] == 6'h05) || (instr_q[31:26] == 6'h07)) begin

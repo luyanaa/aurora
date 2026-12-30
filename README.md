@@ -273,12 +273,19 @@ pointers are tied to the single register, and `sxrv_widen` walks a
 one-register destination stream for fractional groups.  Tests cover masked
 LMUL2 `vnsrl`/`vwaddu`, fractional LMUL1/2 SEW32 masked narrow/widen and
 fractional LMUL1/4 SEW16 masked widen/narrow with lane/mask/tail checks.
-Conversion LMUL>1, masked FP8 conversions, LMUL=8 widen/narrow (EMUL=16
-reserved), widening reductions and HOLSU widths below SEW64 remain boundaries.
-Current counts: lane 166 / core 918 / differential 129; `sim-int-narrow`
+Conversion LMUL>1, masked FP8 conversions, the unmasked seed-v0
+`vfwredusum`/FP8 BF16 conversion encoding collision, LMUL=8 widen/narrow
+(EMUL=16 reserved) and HOLSU widths below SEW64 remain boundaries.  §21.32
+adds widening reductions: `vwredsumu/vwredsum.vs` and `vfwredusum/vfwredosum.vs`
+are classified as cross-lane reductions with single-register scalar dest/seed
+and LMUL source groups, destination geometry/tail at 2*SEW, FP16/BF16→FP32 and
+FP32→FP64 promotion, source-width-correct iteration, and SEW64/nonzero-vstart
+precise refusals.  Tests cover SEW8/16/32 integer widening sums, masked signed
+reduction, FP32/FP64 widening sums and fault cases.  Current counts: lane 166 /
+core 918 / differential 137; `sim-int-narrow`
 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
-`sim-int-div` 1 428/0; `sim-lmul` 80/0; `sim-perm` 33/0; `sim-mask-cache`
+`sim-int-div` 1 428/0; `sim-lmul` 87/0; `sim-perm` 33/0; `sim-mask-cache`
 21/0; sequencer 345/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
 `soc-elab` clean.

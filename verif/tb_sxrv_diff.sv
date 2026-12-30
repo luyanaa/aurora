@@ -3003,6 +3003,243 @@ module tb_sxrv_diff;
               bad == 0);
       end
 
+      // ---- widening reductions: integer and FP widening sum reductions ----
+      begin : widening_red_tests
+        localparam logic [31:0] WR_S8     = 32'h8000_0000;
+        localparam logic [31:0] WR_OLD16  = 32'h8000_1000;
+        localparam logic [31:0] WR_OUT16  = 32'h8000_1800;
+        localparam logic [31:0] WR_SEED   = 32'h8000_2000;
+        localparam logic [31:0] WR_S16    = 32'h8000_3000;
+        localparam logic [31:0] WR_OLD32  = 32'h8000_4000;
+        localparam logic [31:0] WR_OUT32  = 32'h8000_4800;
+        localparam logic [31:0] WR_MASK   = 32'h8000_5000;
+        localparam logic [31:0] WR_S32    = 32'h8000_6000;
+        localparam logic [31:0] WR_OLD64  = 32'h8000_7000;
+        localparam logic [31:0] WR_OUT64  = 32'h8000_7800;
+        localparam logic [31:0] WR_SEED64 = 32'h8000_8000;
+        logic [63:0] ru, rv, got64;
+        logic [31:0] wv, exp32, got32;
+        logic [15:0] ev;
+        logic [15:0] sw;
+        logic [31:0] acc;
+        logic [63:0] unused_k;
+        bit lok_k;
+        int unsigned b, k;
+
+        // (A) vwredsumu.vs SEW8 LMUL2, VL=2100 crossing the two source
+        // registers; destination is a 16-bit scalar in v2 and vta=0 keeps
+        // the old destination tail.
+        for (k = 0; k < 2100; k += 4) begin
+          wv = 32'd0;
+          for (b = 0; b < 4; b++)
+            if ((k + b) < 2100)
+              wv[b*8 +: 8] = 8'((((k + b) * 7) + 1) & 8'hFF);
+          wr32(WR_S8 + k, wv);
+        end
+        for (k = 0; k < 512; k++) begin
+          sw = 16'h8000 + 16'(2*k);
+          ev = 16'h8000 + 16'(2*k + 1);
+          wr32(WR_OLD16 + 4*k, {ev, sw});
+        end
+        wr32(WR_SEED, 32'h0000_1234);
+        vset_config(64'd2100, 8'hC1); // SEW8 LMUL2 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd4, 5'd10), 64'(WR_S8), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1024, 8'hC8); // SEW16 LMUL1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd2, 5'd10), 64'(WR_OLD16), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1, 8'hC8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd6, 5'd10), 64'(WR_SEED), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd2100, 8'h01); // SEW8 LMUL2 vta=0 vma=0
+        issue_word(enc_vop(6'h30, sxrv_pkg::F3_OPIVV, 5'd2, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd1024, 8'hC8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_16, 5'd2, 5'd10), 64'(WR_OUT16), 64'd0,
+                   unused_k, lok_k);
+        acc = 32'h1234;
+        for (k = 0; k < 2100; k++)
+          acc = acc + 32'((((k * 7) + 1) & 255));
+        acc = acc & 32'hFFFF;
+        bad = 0;
+        for (k = 0; k < 512; k++) begin
+          rd32(WR_OUT16 + 4*k, got32);
+          if (k == 0) wv = {16'h8000 + 16'd1, acc[15:0]};
+          else        wv = {16'h8000 + 16'(2*k + 1), 16'h8000 + 16'(2*k)};
+          if (got32 !== wv) bad++;
+        end
+        check("targeted: vwredsumu SEW8 LMUL2 crosses source group and preserves 16-bit tail",
+              bad == 0);
+
+        // (B) vwredsum.vs SEW16 LMUL2, masked VL=1200 crossing the source
+        // group; 32-bit result in v2, vta=1 writes ones for the scalar tail.
+        for (k = 0; k < 600; k++) begin
+          sw = 16'(((k * 2) * 131 + 17) & 16'hFFFF);
+          ev = 16'(((k * 2 + 1) * 131 + 17) & 16'hFFFF);
+          wr32(WR_S16 + 4*k, {ev, sw});
+        end
+        for (k = 0; k < 38; k++) begin
+          wv = 32'd0;
+          for (b = 0; b < 32; b++) begin
+            automatic int unsigned gg = k * 32 + b;
+            if ((gg < 1200) && ((gg % 3) != 0)) wv[b] = 1'b1;
+          end
+          wr32(WR_MASK + 4*k, wv);
+        end
+        wr32(WR_SEED, 32'h1234_5678);
+        vset_config(64'd1200, 8'hC9); // SEW16 LMUL2 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd4, 5'd10), 64'(WR_S16), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1, 8'hD0); // SEW32 LMUL1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd6, 5'd10), 64'(WR_SEED), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd152, 8'hC0); // SEW8 LMUL1 ta,ma, 152 bytes = 1216 bits
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(WR_MASK), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1200, 8'hC9); // SEW16 LMUL2 ta,ma
+        issue_word(enc_vop_vm(6'h31, 1'b0, sxrv_pkg::F3_OPIVV, 5'd2, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WR_OUT32), 64'd0,
+                   unused_k, lok_k);
+        acc = 32'h1234_5678;
+        for (k = 0; k < 1200; k++) begin
+          if ((k % 3) != 0) begin
+            sw = 16'((k * 131 + 17) & 16'hFFFF);
+            acc = acc + (sw[15] ? 32'(32'hFFFF_0000 | 32'(sw)) : 32'(sw));
+          end
+        end
+        bad = 0;
+        for (k = 0; k < 512; k++) begin
+          rd32(WR_OUT32 + 4*k, got32);
+          wv = (k == 0) ? acc : 32'hFFFF_FFFF;
+          if (got32 !== wv) bad++;
+        end
+        check("targeted: masked vwredsum SEW16 LMUL2 uses signed extension and ta tail",
+              bad == 0);
+
+        // (C) vwredsumu.vs SEW32 LMUL2, VL=600 crossing the source group;
+        // 64-bit result with 64-bit seed and vta=0 old-tail preservation.
+        for (k = 0; k < 600; k++)
+          wr32(WR_S32 + 4*k, 32'hF000_0000 + 32'(k * 17));
+        for (k = 0; k < 256; k++)
+          wr64(WR_OLD64 + 8*k, 64'hC000_0000_0000_0000 + 64'(k));
+        wr64(WR_SEED64, 64'h0000_0001_0000_0005);
+        vset_config(64'd600, 8'hD1); // SEW32 LMUL2 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(WR_S32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd256, 8'hD8); // SEW64 LMUL1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(WR_OLD64), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(WR_SEED64), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd600, 8'h11); // SEW32 LMUL2 vta=0 vma=0
+        issue_word(enc_vop(6'h30, sxrv_pkg::F3_OPIVV, 5'd2, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(WR_OUT64), 64'd0,
+                   unused_k, lok_k);
+        ru = 64'h0000_0001_0000_0005;
+        for (k = 0; k < 600; k++)
+          ru = ru + 64'h0000_0000_F000_0000 + 64'(k * 17);
+        bad = 0;
+        for (k = 0; k < 256; k++) begin
+          rd64(WR_OUT64 + 8*k, got64);
+          rv = (k == 0) ? ru : (64'hC000_0000_0000_0000 + 64'(k));
+          if (got64 !== rv) bad++;
+        end
+        check("targeted: vwredsumu SEW32 LMUL2 produces 64-bit scalar and preserves tail",
+              bad == 0);
+
+        // (D) vfwredusum.vs SEW16->FP32 LMUL2, VL=1100 crossing the source
+        // register; seed is FP32 2.5, 32-bit tail preserved under vta=0.
+        for (k = 0; k < 1100; k += 2) begin
+          sw = (k[0] == 1'b0) ? 16'h3C00 : 16'h3800; // 1.0
+          ev = ((k + 1) & 1) ? 16'h3800 : 16'h3C00;  // 0.5 for odd
+          if (k[0] == 1'b0) begin
+            sw = 16'h3C00; // even k -> 1.0
+            ev = 16'h3800; // odd k+1 -> 0.5
+          end else begin
+            sw = 16'h3800; // odd k -> 0.5
+            ev = 16'h3C00; // even k+1 -> 1.0
+          end
+          wr32(WR_S16 + 2*k, {ev, sw});
+        end
+        wr32(WR_SEED, 32'h4020_0000); // 2.5f
+        for (k = 0; k < 512; k++)
+          wr32(WR_OLD32 + 4*k, 32'hA500_0000 + 32'(k));
+        vset_config(64'd1100, 8'hC9); // SEW16 LMUL2 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd4, 5'd10), 64'(WR_S16), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd6, 5'd10), 64'(WR_SEED), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WR_OLD32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1100, 8'h09); // SEW16 LMUL2 vta=0 vma=0
+        issue_word(enc_vop(6'h31, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WR_OUT32), 64'd0,
+                   unused_k, lok_k);
+        bad = 0;
+        exp32 = sxrv_pkg::sxrv_real_to_f32(827.5);
+        for (k = 0; k < 512; k++) begin
+          rd32(WR_OUT32 + 4*k, got32);
+          wv = (k == 0) ? exp32 : (32'hA500_0000 + 32'(k));
+          if (got32 !== wv) bad++;
+        end
+        check("targeted: vfwredusum SEW16 LMUL2 promotes to FP32 and preserves tail",
+              bad == 0);
+
+        // (E) vfwredosum.vs SEW32->FP64 LMUL2, VL=600 crossing the source
+        // register; ordered FP64 scalar result and 64-bit old-tail preservation.
+        for (k = 0; k < 600; k++)
+          wr32(WR_S32 + 4*k, (k[0] == 1'b0) ? 32'h3F80_0000 : 32'h3F00_0000);
+        for (k = 0; k < 256; k++)
+          wr64(WR_OLD64 + 8*k, 64'hD000_0000_0000_0000 + 64'(k));
+        wr64(WR_SEED64, dbl(1.25));
+        vset_config(64'd600, 8'hD1);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(WR_S32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(WR_OLD64), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(WR_SEED64), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd600, 8'h11);
+        issue_word(enc_vop(6'h33, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(WR_OUT64), 64'd0,
+                   unused_k, lok_k);
+        bad = 0;
+        for (k = 0; k < 256; k++) begin
+          rd64(WR_OUT64 + 8*k, got64);
+          rv = (k == 0) ? dbl(451.25) : (64'hD000_0000_0000_0000 + 64'(k));
+          if (got64 !== rv) bad++;
+        end
+        check("targeted: vfwredosum SEW32 LMUL2 promotes to FP64 and preserves tail",
+              bad == 0);
+
+        // (F) Precise refusals: SEW64 widening integer reduction, invalid
+        // widening FP SEW, and nonzero vstart on a widening reduction.
+        vset_config(64'd4, 8'h19); // SEW64 LMUL2
+        issue_expect_fault(enc_vop(6'h30, sxrv_pkg::F3_OPIVV, 5'd2, 5'd4, 5'd6),
+                           "SEW64 integer widening reduction");
+        issue_expect_fault(enc_vop(6'h33, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
+                           "SEW64 FP widening reduction");
+        vset_config(64'd600, 8'h11);
+        csr_write(sxrv_pkg::CSR_VSTART, 64'd1);
+        issue_expect_fault(enc_vop(6'h30, sxrv_pkg::F3_OPIVV, 5'd2, 5'd4, 5'd6),
+                           "widening reduction with nonzero vstart");
+        csr_write(sxrv_pkg::CSR_VSTART, 64'd0);
+        vset_config(64'd64, 8'hD0);
+      end
+
     end
 
     $display("---------------------------------------------");

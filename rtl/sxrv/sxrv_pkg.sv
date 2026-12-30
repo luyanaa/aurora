@@ -960,6 +960,27 @@ package sxrv_pkg;
     XOP_VID           = 4'd12
   } cross_op_e;
 
+  // Widening integer reductions: OPIVV funct6 0x30 (unsigned) / 0x31 (signed).
+  // Widening floating-point sum reductions: OPFVV 0x31 (unordered) / 0x33
+  // (ordered).  The custom FP8 BF16 conversion group occupies OPFVV 0x31 for
+  // its unmasked, vs1==0 encoding, so that exact encoding stays the conversion
+  // and all other 0x31 forms (masked or nonzero seed) are classified here.
+  function automatic logic sxrv_is_widening_red(input logic [31:0] instr);
+    logic [2:0] f3;
+    logic [5:0] f6;
+    begin
+      if (instr[6:0] != OPC_OP_V) return 1'b0;
+      f3 = instr[14:12];
+      f6 = instr[31:26];
+      if ((f3 == F3_OPIVV) && ((f6 == 6'h30) || (f6 == 6'h31))) return 1'b1;
+      if (f3 == F3_OPFVV) begin
+        if (f6 == 6'h33) return 1'b1;
+        if ((f6 == 6'h31) && !(instr[25] && (instr[19:15] == 5'd0))) return 1'b1;
+      end
+      return 1'b0;
+    end
+  endfunction
+
   function automatic cross_op_e sxrv_cross_op(input logic [31:0] instr);
     logic [2:0] f3;
     logic [5:0] f6;
@@ -970,12 +991,19 @@ package sxrv_pkg;
       f3  = instr[14:12];
       f6  = instr[31:26];
       sub = instr[19:15];
-      // Single-width integer reductions: OPMVV, funct6 0..7.  Widening integer reductions
-      // live in OPIVV (funct6 0x30/0x31) and are not part of this first implementation.
+      // Single-width integer reductions: OPMVV, funct6 0..7.
       if ((f3 == F3_OPMVV) && (f6 <= 6'h07)) return XOP_RED_INT;
+      // Widening integer reductions live in OPIVV (funct6 0x30/0x31).
+      if ((f3 == F3_OPIVV) && ((f6 == 6'h30) || (f6 == 6'h31))) return XOP_RED_INT;
       // Single-width floating-point reductions: OPFVV with ordered/unordered/max/min.
       if ((f3 == F3_OPFVV) && ((f6 == 6'h01) || (f6 == 6'h03) ||
                                (f6 == 6'h05) || (f6 == 6'h07)))
+        return XOP_RED_FP;
+      // Widening floating-point sum reductions, excluding the custom BF16
+      // conversion's unmasked vs1==0 encoding.
+      if ((f3 == F3_OPFVV) &&
+          ((f6 == 6'h33) ||
+           ((f6 == 6'h31) && !(instr[25] && (sub == 5'd0)))))
         return XOP_RED_FP;
       if ((f3 == F3_OPIVV) && (f6 == 6'h0c)) return XOP_VRGATHER_VV;
       if (((f3 == F3_OPIVX) || (f3 == F3_OPIVI)) && (f6 == 6'h0c))
@@ -1152,7 +1180,9 @@ package sxrv_pkg;
             // vector register is renamed; wb = 1 means the *scalar* rd is written with vl
             // when the instruction retires.
           end else if ((f3 == F3_OPFVV) &&
-                       ((f6 == F6_VF8CVTW_F16) || (f6 == F6_VF8CVTW_BF16) ||
+                       ((f6 == F6_VF8CVTW_F16) ||
+                        ((f6 == F6_VF8CVTW_BF16) &&
+                         instr[25] && (instr[19:15] == 5'd0)) ||
                         (f6 == F6_VF8CVTW_F32) || (f6 == F6_VF8CVTN_F32) ||
                         (f6 == F6_VF8CVTN_F16) || (f6 == F6_VF8CVTN_BF16))) begin
             // FP8 conversion group: OP-V/OPFVV, routed to the SFU controller

@@ -2050,3 +2050,99 @@ Remaining boundaries: conversion LMUL>1, masked FP8 conversions, LMUL=8
 widening/narrowing (EMUL=16 reserved), widening reductions, HOLSU indexed
 widths below SEW64, SFU mask prefetch bypassing the VFU mask cache, and the
 wider register-group legality/CSR integration items tracked in the roadmap.
+
+## 21.32 Widening reductions (integer and FP)
+
+### 21.32.1 Encoding classification and group semantics
+
+Widening reductions are now classified as cross-lane reductions:
+
+* `vwredsumu.vs` / `vwredsum.vs`: OPIVV (`funct3 = 000`), funct6 `0x30` / `0x31`.
+* `vfwredusum.vs` / `vfwredosum.vs`: OPFVV (`funct3 = 001`), funct6 `0x31` /
+  `0x33`.
+
+`vwredsumu.vs` zero-extends source SEW elements and `vwredsum.vs` sign-extends
+them before adding the 2*SEW-wide scalar seed; both wrap modulo 2^(2*SEW).
+The FP forms promote SEW16 elements to binary32 and SEW32 elements to binary64
+before accumulating into the double-width scalar.
+
+Group semantics follow the reduction operand rules: the destination scalar `vd`
+and seed scalar `vs1` are single registers with EEW=2*SEW (EMUL=1, any register
+number, no alignment requirement), while the source `vs2` is an LMUL group with
+the usual alignment/range checks (`sxrv_instr_groups` already models reductions
+as dst 1 / src2 LMUL / src1 1).  Destination and seed may overlap sources or the
+mask register as for other reductions.  This supports LMUL=1, 2, 4, 8 source
+groups (including LMUL=8, where only the source is a group) and fractional LMUL
+single-register groups.
+
+The VFU support gate now accepts only valid widening configurations:
+integer widening reductions require SEW 8/16/32 (`vtype[5:3] <= 010`, so SEW64
+would need a 128-bit result and faults precisely), and FP widening reductions
+require SEW16 (FP16/BF16 to FP32) or SEW32 (FP32 to FP64) with RNE `frm`.
+Nonzero `vstart` remains a precise illegal-instruction fault for all reductions.
+
+The custom FP8 BF16 conversion extension occupies OPFVV funct6 `0x31` with
+`vm=1` and `vs1=0`.  That exact word retains conversion behavior; all other
+`0x31` forms (masked or nonzero seed register) are classified as
+`vfwredusum.vs`, and `0x33` (`vfwredosum.vs`) has no collision.  The unmasked
+seed-`v0` `vfwredusum.vs` encoding therefore remains shadowed by the existing
+FP8 extension.
+
+### 21.32.2 Engine changes (`sxrv_perm`)
+
+The reduction engine previously assumed destination and source element width
+were both SEW, so its destination slot geometry, scalar seed extraction,
+result masking and tail policy all used `sew_shift_c`.  It now derives
+`red_wide_c` from the instruction and uses:
+
+* source address/read at source SEW (`sew_shift_c`) for the vector loop;
+* destination element shift `dst_sew_shift_c = sew_shift_c - 1` (2*SEW),
+  `dst_epg_c`, slot indexing and `put_elem` placement for the destination scalar
+  and its tail;
+* seed read at the destination element width (`get_elem(..., dst_sew_shift_c,
+  0)`), result masking with `dst_mask_c`, and tail fill at 2*SEW element
+  granularity (`vta=0` preserves old destination bits, `vta=1` writes ones);
+* integer widening still uses the existing 64-bit modular accumulator with
+  source sign/zero extension and a 2*SEW result mask;
+* FP widening SEW16→FP32 reads 16-bit source elements and promotes them with
+  `sxrv_f16_expand_f32`/`sxrv_bf16_expand_f32` (selected by `altfmt`) before
+  feeding the existing FP32 reduction helper, mapping `0x31/0x33` to
+  unordered/ordered sum;
+* FP widening SEW32→FP64 reads 32-bit source elements, promotes them exactly
+  with a new bit-level `f32_to_f64_bits` helper, and reuses the existing FP64
+  macro accumulator and flag fold;
+* the source loop addresses now use `sew_shift_c` for the FP64 path as well,
+  so the 2*SEW destination does not read the wrong source width.
+
+### 21.32.3 Verification and remaining boundaries
+
+* `verif/tb_sxrv_lmul.sv`: 80 → **87 checks**.  Added widening reduction group
+  checks: dst1/src2=LMUL/src1=1 sizes, source alignment rejection, LMUL=8
+  source group legal, fractional source single-register group legal, FP
+  widening classification, and the OPFVV `0x31` conversion/reduction split.
+* `verif/tb_sxrv_diff.sv`: 129 → **137 checks** through the full core path:
+  - `vwredsumu.vs` SEW8 LMUL2 VL=2100 crossing both source registers, 16-bit
+    scalar result and vta=0 old 16-bit tail;
+  - masked `vwredsum.vs` SEW16 LMUL2 VL=1200 crossing source registers, signed
+    source extension, 32-bit result and vta=1 all-ones tail;
+  - `vwredsumu.vs` SEW32 LMUL2 VL=600 crossing source registers with 64-bit
+    seed/result and old 64-bit tail;
+  - `vfwredusum.vs` SEW16 LMUL2 VL=1100 promoting FP16 to FP32 and preserving
+    the 32-bit tail;
+  - `vfwredosum.vs` SEW32 LMUL2 VL=600 promoting FP32 to FP64 and preserving
+    the 64-bit tail;
+  - precise cause-2/`tval` refusals for SEW64 integer widening reduction,
+    invalid-SEW FP widening reduction and nonzero `vstart`.
+* `verif/tb_sxrv_fp8cvt.sv`: existing **103/0** FP8 conversion checks remain
+  green after the OPFVV 0x31 disambiguation.
+
+Focused verification after this step: differential 137/0; `sim-lmul` 87/0;
+`sim-fp8cvt` 103/0; `sim-perm` 33/0; `sim-shim` 83/0; core 918/0;
+`make lint` clean; `make drivers` 64 modules; `make tc-encodings` 103/103;
+`make gen-check` clean.
+
+Remaining boundaries: conversion LMUL>1, masked FP8 conversions, the unmasked
+seed-`v0` `vfwredusum`/FP8 BF16 conversion encoding collision, LMUL=8
+widening/narrowing arithmetic (EMUL=16 reserved), HOLSU indexed widths below
+SEW64, SFU mask prefetch bypassing the VFU mask cache, and wider
+register-group legality/CSR integration items.

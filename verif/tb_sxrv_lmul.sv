@@ -274,6 +274,46 @@ module tb_sxrv_lmul;
             !sxrv_instr_group_ok(enc_vop(F6_VWADDU_W, F3_OPMVV, 5'd8, 5'd8, 5'd24), v8));
     end
 
+    // Widening reduction groups: scalar destination and seed are single
+    // registers (no alignment restriction), source vs2 is an LMUL group.
+    begin
+      logic [63:0] v2 = vt(3'b010, 3'b001);
+      logic [63:0] v8 = vt(3'b010, 3'b011);
+      logic [63:0] vf = vt(3'b010, 3'b111);
+      logic [31:0] opi, opf, conv31, wide31;
+      opi   = enc_vop(6'h30, F3_OPIVV, 5'd5, 5'd2, 5'd7);
+      opf   = enc_vop(6'h33, F3_OPFVV, 5'd5, 5'd2, 5'd7);
+      check("widening int reduction groups are dest1/src2=2/src1=1",
+            sxrv_instr_group_ok(opi, v2) &&
+            (sxrv_instr_groups(opi, v2).dst_n == 4'd1) &&
+            (sxrv_instr_groups(opi, v2).src2_n == 4'd2) &&
+            (sxrv_instr_groups(opi, v2).src1_n == 4'd1) &&
+            sxrv_cross_op(opi) == XOP_RED_INT && sxrv_is_widening_red(opi));
+      check("widening reduction source misaligned rejected",
+            !sxrv_instr_group_ok(enc_vop(6'h30, F3_OPIVV, 5'd5, 5'd3, 5'd7), v2));
+      check("LMUL8 widening reduction source group legal",
+            sxrv_instr_group_ok(enc_vop(6'h30, F3_OPIVV, 5'd5, 5'd8, 5'd7), v8) &&
+            (sxrv_instr_groups(enc_vop(6'h30, F3_OPIVV, 5'd5, 5'd8, 5'd7), v8).src2_n == 4'd8));
+      check("fractional widening reduction source is one register",
+            sxrv_instr_group_ok(enc_vop(6'h30, F3_OPIVV, 5'd5, 5'd3, 5'd7), vf) &&
+            (sxrv_instr_groups(enc_vop(6'h30, F3_OPIVV, 5'd5, 5'd3, 5'd7), vf).src2_n == 4'd1));
+      check("widening FP reduction groups and cross_op classification",
+            sxrv_instr_group_ok(opf, v2) &&
+            (sxrv_instr_groups(opf, v2).dst_n == 4'd1) &&
+            (sxrv_instr_groups(opf, v2).src2_n == 4'd2) &&
+            (sxrv_instr_groups(opf, v2).src1_n == 4'd1) &&
+            sxrv_cross_op(opf) == XOP_RED_FP && sxrv_is_widening_red(opf));
+      // The custom FP8 BF16 conversion keeps OPFVV funct6 0x31 with vm=1 and
+      // vs1=0; masked or nonzero-seed forms are the standard widening FP sum.
+      conv31 = enc_vop(6'h31, F3_OPFVV, 5'd2, 5'd1, 5'd0);
+      wide31 = enc_vop(6'h31, F3_OPFVV, 5'd2, 5'd1, 5'd5);
+      check("OPFVV 0x31 vm=1 vs1=0 stays as FP8 conversion route",
+            sxrv_decode(conv31).op == OP_VSFU && sxrv_cross_op(conv31) == XOP_NONE);
+      check("OPFVV 0x31 nonzero seed routes to widening FP reduction",
+            sxrv_decode(wide31).op == OP_VALU &&
+            sxrv_cross_op(wide31) == XOP_RED_FP && sxrv_is_widening_red(wide31));
+    end
+
     // Widening group / overlap generalization.
     begin
       logic [63:0] v2 = vt(3'b010, 3'b001);
