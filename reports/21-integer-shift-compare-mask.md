@@ -2837,3 +2837,146 @@ default segmented multiplier) cannot be run here.  The sky130 host numbers
 above are mapping evidence and a relative area cost, not target-stack STA.
 The RAT serial allocator and stored group-bitmap VIQ ready scan likewise
 remain target-node timing items.
+
+## 21.44 Parallel RAT allocation and VIQ dependency bitmaps
+
+Section 21.38 named two structural paths as the generic-depth outliers: the
+RAT's serial first-free allocator (1 938-1 975 levels) and the VIQ's
+quadratic group-overlap scan (808 levels at `DEPTH=16`).  Both are now
+rebuilt.  The rule followed here is that a generic level count locates a
+structural problem and is never a frequency number: the repository still has
+no target-process Liberty/SDC, so the numbers below are host-mapping evidence
+for *shape*, not timing.
+
+### 21.44.1 The RAT allocates every member at once
+
+`rtl/sxrv/sxrv_rat.sv` no longer walks the free list.  The old allocator was a
+single serial priority scan over all `PHYS` bits, repeated for each requested
+member, so an LMUL=8 group cost 8 x 192 chained compare/select steps.  The
+replacement computes the *global rank* of every free bit in parallel and
+selects by rank:
+
+1. the free bitmap is padded to a multiple of 8 and split into 8-bit blocks;
+2. each block's popcount and each bit's *local* rank (popcount of the bits
+   below it inside the block) come from three-level 8-bit adder trees;
+3. a Kogge-Stone inclusive prefix sum over the block counts gives each block's
+   base offset;
+4. `rank[p] = block_base[p/8] + local_rank[p/8][p%8]` is the position of bit
+   `p` in the ascending order of free bits;
+5. ranks 0..7 are each matched to a one-hot mask and OR-encoded into the
+   physical-id field, so the eight members come out of one allocation.
+
+The result is bit-identical to consuming the first *N* free positions in
+ascending order, which is what the architecture requires (a group's members
+must be ascending and contiguous in the free order), but the depth is now
+logarithmic in `PHYS` instead of linear.  `free_count_o` reuses the same
+popcount and prefix tree, so the PMU counter can no longer disagree with the
+allocator.
+
+The equivalence is not asserted by inspection: `verif/tb_sxrv_rat_alloc.sv`
+(`make sim-rat`) drives the allocator directly against a reference model of the
+free list and checks, for every allocation, the exact physical id of every
+member, `alloc_ok_o` against the model's free count, `free_count_o` and
+`arch_bm_o` against the model, the exhaustion case, a single high-index hole,
+group frees, flush recovery and the remap/commit interaction.  **36 checks,
+0 errors.**
+
+### 21.44.2 The VIQ tracks dependencies in bitmaps
+
+`rtl/sxrv/sxrv_viq.sv` no longer compares groups pairwise to decide whether a
+consumer must wait.  Every entry now carries two `PHYS`-bit bitmaps:
+
+* `dst_bm_q` - the physical registers that entry will produce;
+* `wait_bm_q` - the physical registers that entry is still waiting for.
+
+At push time the consumer's wait bitmap is captured once: the intersection of
+its source bitmap with the destination bitmap of every older live producer,
+plus the conservative architectural-v0 dependency of a masked operation whose
+mask producer writes `v0`.  The release rules are then bitmap operations
+rather than scans:
+
+* a producer's completion contributes its `dst_bm_q` to a per-cycle
+  `completed_bm_c`, which clears the matching bits of every consumer's
+  `wait_bm_q`;
+* a producer that has dispatched but has not completed can still *chain* to a
+  consumer (same `vl` key, no mask, no widening, not the indexed unit), and the
+  chain contributes the producer's `dst_bm_q` to that consumer's wake bitmap;
+* a consumer is dispatchable when its `wait_bm_q` is empty.
+
+The completion bitmap is forwarded in the cycle the completion arrives
+(`done_valid_i` -> `completed_now_c`).  Without that forward the registered
+wait bitmap would add a full cycle to *every* RAW release relative to the
+dynamic scan it replaces: a completion at *t* would make the consumer eligible
+at *t+2* instead of *t+1*.
+
+`PHYS` is a parameter, defaulting to `sxrv_pkg::VRF_PHYS_SIM` (64, the Phase-1
+rename width); `rtl/sxrv/sxrv_sequencer.sv` passes its own `PHYS` down, so the
+die parameters raise the bitmap width with the RAT rather than silently
+truncating it.  A physical id outside `PHYS` is dropped by the bitmap
+conversion, which is safe only because the queue asserts that no two live
+vector-producing entries share a physical destination bit; that assertion is
+now part of the RTL.
+
+The remaining serial scans in the queue (the age-min and fence searches) were
+also structural outliers, and they are rewritten rather than left as
+`DEPTH`-deep mux chains:
+
+* `rot_mask` rotates the live window into age order and `first1` selects its
+  first set bit.  `first1` uses a doubling prefix-OR (log2 depth) rather than a
+  running `seen` accumulator (`DEPTH` depth);
+* `enc1hot` is a bitwise-OR one-hot encoder instead of a priority chain;
+* `age` is a barrel-rotated shift register instead of a comparator chain.
+
+One real bug was found by this rewrite: the doubling prefix-OR's window
+condition must be `k >= 2^s`, not `k >= 2^(s+1)`.  The wrong condition left
+the middle of the window without a prefix and made the queue report that a
+fence in slot 4 was not covered by the barrier.
+
+### 21.44.3 Measured generic mapping
+
+`ppa/flows/rename_group_generic.py` (host Yosys read_slang + `techmap` + LTP)
+reproduces the same six slices as section 21.38:
+
+| slice | cells | FFs | logic levels | before |
+| --- | ---: | ---: | ---: | ---: |
+| `sxrv_rat` full | 95 494 | 704 | **110** | 111 802 / 704 / 1 975 |
+| `rat_lookup_alloc_wrap` | 37 902 | 448 | **73** | 51 020 / 448 / 1 938 |
+| `rat_free_flush_wrap` | 72 215 | 448 | **110** | 88 523 / 448 / 1 975 |
+| `group_overlap_wrap` | 1 269 | 0 | 14 | 3 511 / 0 / 967 (pre-fix) |
+| `viq_ready_wrap_d4` | 40 649 | 3 221 | **102** | 66 789 / 2 713 / 179 |
+| `viq_ready_wrap_d16` | 173 122 | 12 825 | **174** | 990 196 / 10 793 / 808 |
+| `viq_ready_wrap_d16_p192` (die-scale `PHYS` = 192) | 306 914 | 16 921 | 174 | — |
+
+The RAT depth falls by a factor of 18 (1 975 -> 110 levels) and the D16 queue
+slice by a factor of 4.6 (808 -> 174), with the D16 area falling from 990 k to
+173 k cells.  The queue's flip-flop count *rises* (10 793 -> 12 825): the
+bitmaps are state, and at `D16` the two 64-bit-per-entry bitmaps cost more
+registers than the priority mux they replace.  That is the honest trade: the
+rewrite buys depth with area and state.
+
+**The die-scale row.**  The queue's bitmaps are as wide as the rename file, so
+the shipped `PHYS` is 192 and the default 64 is the Phase-1 width.  The last
+row measures the wrapper with `PHYS = 192`: 306 914 cells, 16 921 FFs and
+**the same 174 levels** as the 64-bit row.  The width therefore costs area and
+registers (1.8x cells, 1.3x FFs over the 64-bit row) but no depth, which is
+the point of making the dependency state a bitmap rather than a scan: the
+scan's depth grew with the rename width, the bitmap's does not.
+
+### 21.44.4 Verification
+
+Focused benches: `make sim-rat` 36/0 (allocator against the reference free
+list), `make sim-viq` 27/0 (RAW release latency, chaining, mask dependency,
+memory issue order, matrix accumulator order, flush, store-at-head, no shared
+physical destination), `make sim-lmul` 104/0 (grouping and rollback through the
+sequencer-facing model) and `tb_sxrv_sequencer` 349/0 (the queue inside the
+front end).  Full-core regressions: `make sim-int-core` (lane 166/0, core
+921/0, differential 189/0) and `make sim-fp8cvt` 103/0.
+
+**Remaining boundaries.**  The target-node timing question is open for the
+same reason as everywhere else in this chapter: no target Liberty/SDC exists
+here, so the level counts above are structure evidence only.  The `D16` row
+uses the Phase-1 64-bit `PHYS` and the `D16_p192` row the die-scale 192-bit
+one; neither is a target-stack timing number.  The VIQ's dependency bitmap
+assumes one live producer per physical register, which the RTL now asserts;
+a design that allowed two live producers of one register would need a
+multi-writer bitmap and is out of scope here.

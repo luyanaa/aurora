@@ -84,24 +84,115 @@ module sxrv_rat #(
   logic [PHYS_N-1:0]  free_after_alloc;
 
   // ---------------------------------------------------------------------------
-  // First-free search: one priority pass returns the first N (1..8) free physical
-  // registers. Each allocation consumes exactly the bits it was promised.
+  // Parallel multi-allocator
   // ---------------------------------------------------------------------------
-  always_comb begin
-    logic [3:0] cnt;
-    alloc_g_o     = '0;
-    alloc_g_o.n   = alloc_nregs_i;
-    cnt           = 4'd0;
-    for (int unsigned p = 0; p < PHYS_N; p++) begin
-      if (free_bm[p] && (cnt < alloc_nregs_i) && (cnt < 4'd8)) begin
-        alloc_g_o.r[cnt] = PR_BITS'(p);
-        cnt = cnt + 4'd1;
-      end
+  // The original first-free search was a single serial priority scan over all PHYS
+  // bits, repeated for each requested member: 192 serial compare/select steps became
+  // the 1 975-level path in reports/21 section 21.38.  This version computes each
+  // free bit's global rank in parallel using 8-bit blocks:
+  //   1. per-block popcount and local prefix rank (three-level 8-bit trees);
+  //   2. a Kogge-Stone prefix sum over the NBLK block counts;
+  //   3. global rank[p] = block_prefix[blk] + local_rank[blk][lane];
+  //   4. each rank 0..7 is matched to a one-hot mask and OR-encoded into alloc_g_o.
+  // The result is bit-identical to consuming the first N free positions in ascending
+  // order, while the depth is logarithmic in PHYS instead of linear.
+  localparam int unsigned BLK   = 8;
+  localparam int unsigned NBLK  = (PHYS_N + BLK - 1) / BLK;
+  localparam int unsigned LW    = $clog2(BLK + 1);
+  localparam int unsigned BW    = $clog2(PHYS_N + 1);
+  localparam int unsigned PADW  = NBLK * BLK;
+
+  function automatic logic [LW-1:0] popcount8(input logic [BLK-1:0] x);
+    logic [1:0] p0, p1, p2, p3;
+    logic [2:0] q0, q1;
+    begin
+      p0 = {1'b0, x[0]} + {1'b0, x[1]};
+      p1 = {1'b0, x[2]} + {1'b0, x[3]};
+      p2 = {1'b0, x[4]} + {1'b0, x[5]};
+      p3 = {1'b0, x[6]} + {1'b0, x[7]};
+      q0 = {1'b0, p0} + {1'b0, p1};
+      q1 = {1'b0, p2} + {1'b0, p3};
+      popcount8 = LW'({1'b0, q0} + {1'b0, q1});
     end
-    alloc_ok = (alloc_nregs_i >= 4'd1) && (alloc_nregs_i <= 4'd8) &&
-               (cnt == alloc_nregs_i);
+  endfunction
+
+  logic [PADW-1:0]                 free_pad;
+  logic [NBLK-1:0][BLK-1:0]        blk_bits;
+  logic [NBLK-1:0][LW-1:0]         blk_count;
+  logic [NBLK-1:0][BLK-1:0][LW-1:0] local_rank;
+  logic [NBLK-1:0][BW-1:0]         blk_prefix;
+  logic [BW-1:0]                   total_free;
+  logic [PHYS_N-1:0][BW-1:0]       pr_rank;
+
+  always_comb begin
+    free_pad = '0;
+    free_pad[PHYS_N-1:0] = free_bm;
+    for (int unsigned g = 0; g < NBLK; g++) begin
+      blk_bits[g] = free_pad[g*BLK +: BLK];
+      blk_count[g] = popcount8(blk_bits[g]);
+      for (int unsigned k = 0; k < BLK; k++)
+        local_rank[g][k] = popcount8(blk_bits[g] & ((BLK'(1) << k) - BLK'(1)));
+    end
   end
 
+  // Kogge-Stone inclusive prefix sum over the block counts.
+  logic [NBLK-1:0][BW-1:0] pref_s0, pref_s1, pref_s2, pref_s4, pref_s8, pref_s16;
+  always_comb begin
+    for (int unsigned g = 0; g < NBLK; g++)
+      pref_s0[g] = BW'(blk_count[g]);
+    for (int unsigned g = 0; g < NBLK; g++)
+      pref_s1[g] = (g >= 1)  ? pref_s0[g] + pref_s0[g - 1]  : pref_s0[g];
+    for (int unsigned g = 0; g < NBLK; g++)
+      pref_s2[g] = (g >= 2)  ? pref_s1[g] + pref_s1[g - 2]  : pref_s1[g];
+    for (int unsigned g = 0; g < NBLK; g++)
+      pref_s4[g] = (g >= 4)  ? pref_s2[g] + pref_s2[g - 4]  : pref_s2[g];
+    for (int unsigned g = 0; g < NBLK; g++)
+      pref_s8[g] = (g >= 8)  ? pref_s4[g] + pref_s4[g - 8]  : pref_s4[g];
+    for (int unsigned g = 0; g < NBLK; g++)
+      pref_s16[g] = (g >= 16) ? pref_s8[g] + pref_s8[g - 16] : pref_s8[g];
+    for (int unsigned g = 0; g < NBLK; g++)
+      blk_prefix[g] = (g == 0) ? '0 : pref_s16[g - 1];
+    total_free = pref_s16[NBLK - 1];
+    for (int unsigned p = 0; p < PHYS_N; p++)
+      pr_rank[p] = blk_prefix[p / BLK] + BW'(local_rank[p / BLK][p % BLK]);
+  end
+
+  logic [7:0][PHYS_N-1:0] rank_mask;
+  always_comb begin
+    for (int unsigned i = 0; i < 8; i++) begin
+      rank_mask[i] = '0;
+      for (int unsigned p = 0; p < PHYS_N; p++)
+        rank_mask[i][p] = free_bm[p] && (pr_rank[p] == BW'(i));
+    end
+  end
+
+  logic [PR_BITS-1:0]            pr_bit_mask [PHYS_N];
+  logic [7:0][PR_BITS-1:0]       alloc_code;
+  always_comb begin
+    for (int unsigned p = 0; p < PHYS_N; p++)
+      pr_bit_mask[p] = PR_BITS'(p);
+    for (int unsigned i = 0; i < 8; i++) begin
+      alloc_code[i] = '0;
+      for (int unsigned b = 0; b < PR_BITS; b++) begin
+        logic [PHYS_N-1:0] bmask;
+        for (int unsigned p = 0; p < PHYS_N; p++)
+          bmask[p] = rank_mask[i][p] && pr_bit_mask[p][b];
+        alloc_code[i][b] = |bmask;
+      end
+    end
+  end
+
+  always_comb begin
+    alloc_g_o     = '0;
+    alloc_g_o.n   = alloc_nregs_i;
+    if ((alloc_nregs_i >= 4'd1) && (alloc_nregs_i <= 4'd8))
+      for (int unsigned i = 0; i < 8; i++)
+        if (i < int'(alloc_nregs_i))
+          alloc_g_o.r[i] = alloc_code[i];
+  end
+
+  assign alloc_ok = (alloc_nregs_i >= 4'd1) && (alloc_nregs_i <= 4'd8) &&
+                    (total_free >= BW'(alloc_nregs_i));
   assign alloc_ok_o = alloc_ok;
 
   always_comb begin
@@ -185,12 +276,9 @@ module sxrv_rat #(
   end
 
   // ---------------------------------------------------------------------------
-  // Free count (PMU / assertions)
+  // Free count (PMU / assertions): the same parallel popcount/prefix tree
   // ---------------------------------------------------------------------------
-  always_comb begin
-    free_count_o = '0;
-    for (int unsigned p = 0; p < PHYS_N; p++) free_count_o += 8'(free_bm[p]);
-  end
+  assign free_count_o = 8'(total_free);
 
 endmodule
 

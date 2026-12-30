@@ -593,7 +593,8 @@ module sxrv_sequencer #(
   // ---------------------------------------------------------------------------
   sxrv_viq #(
       .DEPTH (sxrv_pkg::VIQ_DEPTH),
-      .PORTS (DISP_PORTS)
+      .PORTS (DISP_PORTS),
+      .PHYS  (PHYS)
   ) i_viq (
       .clk_i          (clk_i),
       .rst_ni         (rst_ni),

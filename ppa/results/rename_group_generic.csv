@@ -1,7 +1,8 @@
 block,cell_count,ff_count,logic_levels
-sxrv_rat,111802,704,1975
-rat_lookup_alloc_wrap,51020,448,1938
-rat_free_flush_wrap,88523,448,1975
+sxrv_rat,95494,704,110
+rat_lookup_alloc_wrap,37902,448,73
+rat_free_flush_wrap,72215,448,110
 group_overlap_wrap,1269,0,14
-viq_ready_wrap_d4,66789,2713,179
-viq_ready_wrap_d16,990196,10793,808
+viq_ready_wrap_d4,40649,3221,102
+viq_ready_wrap_d16,173122,12825,174
+viq_ready_wrap_d16_p192,306914,16921,174

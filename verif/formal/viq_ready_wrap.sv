@@ -5,7 +5,11 @@
 // of this measurement while the 8x8 group overlap comparisons and the two-port
 // oldest-ready selection remain in the cone.
 module viq_ready_wrap #(
-    parameter int unsigned DEPTH = sxrv_pkg::VIQ_DEPTH
+    parameter int unsigned DEPTH = sxrv_pkg::VIQ_DEPTH,
+    // The dependency bitmaps are PHYS bits wide.  The default is the Phase-1
+    // rename width; the die-scale width (SXRV_CFG_PHYS_VREGS = 192) is
+    // measured as its own row so the baseline stays comparable.
+    parameter int unsigned PHYS = sxrv_pkg::VRF_PHYS_SIM
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -29,7 +33,8 @@ module viq_ready_wrap #(
 );
   sxrv_viq #(
       .DEPTH(DEPTH),
-      .PORTS(sxrv_pkg::DISP_PORTS)
+      .PORTS(sxrv_pkg::DISP_PORTS),
+      .PHYS(PHYS)
   ) i_viq (
       .clk_i,
       .rst_ni,

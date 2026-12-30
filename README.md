@@ -342,12 +342,29 @@ SFU and VFU cross-lane engines with round-robin ownership and a one-entry groups
 SFU slot: T58 narrow/SFU and engine/SFU contention falls 3844 -> 382 cycles (-90.1%),
 with concurrent narrow/SFU and widen/SFU results checked; groupscore maps to 34.1 kGE/lane
 on sky130 host (26.8 -> 34.1 kGE, +14 FF) and target-node STA remains unavailable.
-Existing SoC tests stay green with the commit gate: smoke 25/0, `soc-vs` 12/0, stream
+§21.44 rebuilds the two generic-depth outliers named in §21.38.  The RAT allocates
+every group member at once: 8-bit block popcounts and local ranks, a Kogge-Stone
+block prefix, and rank-to-one-hot encoding give a bit-identical first-N-free
+allocation with a logarithmic instead of linear depth (RAT 111 802 cells/1 975
+levels -> 95 494/110; allocator slice 1 938 -> 73).  The VIQ stops comparing
+groups pairwise: each entry carries a physical-register destination bitmap and a
+wait bitmap captured at push, with completion and chain wakeups clearing it in
+the cycle the completion arrives; the age/fence scans become a doubling
+prefix-OR `first1`, an OR-encoded `enc1hot` and a barrel-rotated age (D16 ready
+slice 990.2k cells/808 levels -> 173.1k/174, D4 179 -> 102), and an RTL
+assertion now requires one live producer per physical register.  A die-scale
+`PHYS=192` row measures the same 174 levels for 1.8x the cells, so the bitmap
+width costs area and registers but no depth.  New benches:
+`sim-rat` 36/0 (allocator against a reference free list) and `sim-viq` 27/0 (RAW
+release latency, chaining, mask dependency, memory issue order, matrix
+accumulator order, flush, store-at-head, no shared physical destination);
+`sim-lmul` 104/0, sequencer 349/0, core 921/0, differential 189/0 and
+`sim-fp8cvt` 103/0 preserved.  Existing SoC tests stay green with the commit gate: smoke 25/0, `soc-vs` 12/0, stream
 11/0, gather 11/0, `soc-trap` 21/0.
 Current counts: lane 166 / core 921 / differential 189; HOLSU 107/0;
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
-`sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-perm` 33/0; `sim-mask-cache`
+`sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-rat` 36/0; `sim-viq` 27/0; `sim-perm` 33/0; `sim-mask-cache`
 21/0; sequencer 349/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
 `soc-elab` clean; `soc-vs` 12/0; `soc-trap` 21/0; `soc-irq` 41/0.

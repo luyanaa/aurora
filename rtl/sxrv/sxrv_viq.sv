@@ -26,7 +26,10 @@
 
 module sxrv_viq #(
     parameter int unsigned DEPTH = sxrv_pkg::VIQ_DEPTH,
-    parameter int unsigned PORTS = sxrv_pkg::DISP_PORTS
+    parameter int unsigned PORTS = sxrv_pkg::DISP_PORTS,
+    // Physical registers tracked by the dependency bitmaps. 64 is the Phase-1
+    // rename width (sxrv_pkg::VRF_PHYS_SIM); the die parameters raise it with the RAT.
+    parameter int unsigned PHYS  = sxrv_pkg::VRF_PHYS_SIM
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -120,27 +123,87 @@ module sxrv_viq #(
   logic                 barrier_valid;
 
   logic [IDX_W-1:0]     push_idx;
-  // Do two physical-register groups share a member?  Used by the RAW scan so every
-  // member of an LMUL/EMUL group sees the producer of any matching member.  The
-  // 8x8 comparisons are formed in parallel and reduced with one reduction OR: the
-  // original early-return loop became a 64-deep priority mux chain in synthesis.
-  function automatic logic prg_overlaps(input sxrv_pkg::pr_group_t a,
-                                        input sxrv_pkg::pr_group_t b);
-    logic [63:0] hits;
+  localparam int unsigned PW_BM = (PHYS > 1) ? $clog2(PHYS) : 1;
+  // Physical-register dependency bitmaps (reports/21 milestone-4 PPA work).
+  // A group's up-to-eight members become one PHYS-bit bitmap; a consumer's
+  // pending dependency is captured once at push as wait_bm_q from the older live
+  // producers, then cleared when its producer completes or when a dispatchable
+  // chainable producer hands ownership to the per-element groupscore frontier.
+  // This replaces the O(DEPTH^2) 64-comparison group scan with a single bitmap
+  // test per consumer and per-cycle wake bitmaps.
+  function automatic logic [PHYS-1:0] grp_bm(input sxrv_pkg::pr_group_t g);
+    logic [PHYS-1:0] bm;
     begin
+      bm = '0;
       for (int unsigned i = 0; i < 8; i++)
-        for (int unsigned j = 0; j < 8; j++)
-          hits[i*8 + j] = (i < int'(a.n)) && (j < int'(b.n)) &&
-                          (a.r[i] == b.r[j]);
-      return |hits;
+        if ((i < int'(g.n)) && (int'(g.r[i]) < int'(PHYS)))
+          bm[PW_BM'(g.r[i])] = 1'b1;
+      return bm;
     end
   endfunction
+
+  // Rotate the live queue-window mask into age order and select its first set
+  // bit.  Ages are unique inside [head, head+count), so this fixed-priority
+  // encode is bit-identical to the former serial `if (age[i] < best)` scans,
+  // while synthesis sees a log-depth priority encoder rather than DEPTH chained
+  // compare/select stages.
+  function automatic logic [DEPTH-1:0] rot_mask(input logic [DEPTH-1:0] m,
+                                                input logic [IDX_W-1:0] h);
+    logic [DEPTH-1:0] r;
+    begin
+      for (int unsigned k = 0; k < DEPTH; k++)
+        r[k] = m[(int'(h) + k) % DEPTH];
+      return r;
+    end
+  endfunction
+  // First set bit of a mask, one-hot.  The prefix "is any earlier bit set" is a
+  // doubling OR chain rather than a running `seen` accumulator: the accumulator
+  // form is DEPTH dependent levels, the doubling form is log2(DEPTH).
+  function automatic logic [DEPTH-1:0] first1(input logic [DEPTH-1:0] m);
+    logic [DEPTH-1:0] st [$clog2(DEPTH)+1];
+    logic [DEPTH-1:0] pre;
+    begin
+      st[0] = m;
+      for (int unsigned s = 0; s < $clog2(DEPTH); s++) begin
+        st[s+1] = st[s];
+        for (int unsigned k = 0; k < DEPTH; k++)
+          if (k >= (1 << s))
+            st[s+1][k] = st[s][k] | st[s][k - (1 << s)];
+      end
+      pre = '0;
+      for (int unsigned k = 1; k < DEPTH; k++)
+        pre[k] = st[$clog2(DEPTH)][k-1];
+      first1 = m & ~pre;
+    end
+  endfunction
+  // Encode a one-hot DEPTH mask as an index.  Written as bitwise OR-reductions
+  // rather than a procedural conditional loop so synthesis does not serialize
+  // the encoder into DEPTH dependent muxes.
+  function automatic logic [IDX_W-1:0] enc1hot(input logic [DEPTH-1:0] m);
+    logic [IDX_W-1:0] r;
+    begin
+      r = '0;
+      for (int unsigned b = 0; b < IDX_W; b++) begin
+        logic [DEPTH-1:0] bits;
+        for (int unsigned k = 0; k < DEPTH; k++)
+          bits[k] = m[k] && (((k >> b) & 1) != 0);
+        r[b] = |bits;
+      end
+      return r;
+    end
+  endfunction
+  logic [DEPTH-1:0][PHYS-1:0] dst_bm_q;
+  logic [DEPTH-1:0][PHYS-1:0] wait_bm_q;
+  logic [DEPTH-1:0]            slot_disp_now;
+  logic [DEPTH-1:0]            entry_widen_c;
+  logic [DEPTH-1:0][DEPTH-1:0] pair_chain_c;
+  logic [DEPTH-1:0]            completed_now_c;
+  logic [PHYS-1:0]             completed_bm_c;
+  logic [DEPTH-1:0][PHYS-1:0]  wake_chain_c;
+  logic [PHYS-1:0]             push_src_bm, push_dst_bm, push_wait_bm;
   logic [CNT_W-1:0]     age [DEPTH];
   logic                 cand [DEPTH];
   logic                 cand1 [DEPTH];
-  // Per older entry, for the consumer being considered: this consumer may follow that producer
-  // element by element instead of waiting for it to complete.
-  logic                 chainable [DEPTH];
   logic                 is_mx_start [DEPTH];
   logic                 is_mx_vmmacc [DEPTH];
   logic                 is_mx_wait [DEPTH];
@@ -192,9 +255,105 @@ module sxrv_viq #(
   // ---------------------------------------------------------------------------
   // Age of every slot relative to the retire head
   // ---------------------------------------------------------------------------
+  // age[i] is the slot's distance from the head: (i - head) mod DEPTH.  Written
+  // as a barrel rotation of a constant index vector rather than a per-slot
+  // subtraction, because the subtractors were the first DEPTH levels of every
+  // path out of `head`.
+  logic [DEPTH*CNT_W-1:0] age_vec;
+  always_comb begin
+    for (int unsigned i = 0; i < DEPTH; i++)
+      age_vec[i*CNT_W +: CNT_W] = CNT_W'(i);
+    age_vec = (age_vec << (head * CNT_W)) |
+              (age_vec >> ((DEPTH - int'(head)) * CNT_W));
+    for (int unsigned i = 0; i < DEPTH; i++)
+      age[i] = age_vec[i*CNT_W +: CNT_W];
+  end
+
+  // ---------------------------------------------------------------------------
+  // Dependency bitmaps and dispatch wakeup
+  // ---------------------------------------------------------------------------
+  // A producer's destination bitmap is captured with its entry; the consumer's
+  // wait bitmap is the subset of its source physical registers that belong to
+  // older, not-yet-complete producers, plus the conservative architectural-v0
+  // dependency of masked operations.  A producer that has dispatched may hand a
+  // consumer to the per-element groupscore frontier when the pair satisfies the
+  // existing same-vl/no-mask/no-widening chainability contract.
   always_comb begin
     for (int unsigned i = 0; i < DEPTH; i++) begin
-      age[i] = CNT_W'((i >= int'(head)) ? (i - int'(head)) : (DEPTH + i - int'(head)));
+      entry_widen_c[i] = sxrv_pkg::sxrv_is_widening(ent[i].instr);
+      slot_disp_now[i] = dispatched[i];
+      completed_now_c[i] = completed[i];
+    end
+    // Completion is visible to the wakeup bitmap in the cycle it arrives.  Without
+    // this forward the registered wait bitmap added one full cycle to every RAW
+    // release compared with the dynamic scan it replaces: completion at t would
+    // only make the consumer eligible at t+2 instead of t+1.
+    for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
+      if (done_valid_i[f] && ent[done_i[f].idx].valid &&
+          (ent[done_i[f].idx].xid == done_i[f].xid))
+        completed_now_c[done_i[f].idx] = 1'b1;
+    end
+    for (int unsigned p = 0; p < PORTS; p++)
+      if (disp_fire_o[p]) slot_disp_now[sel_idx[p]] = 1'b1;
+
+    for (int unsigned i = 0; i < DEPTH; i++) begin
+      for (int unsigned j = 0; j < DEPTH; j++) begin
+        pair_chain_c[i][j] = (i != j) && ent[i].valid && ent[j].valid &&
+                             !completed_now_c[j] && (age[j] < age[i]) &&
+                             slot_disp_now[j] &&
+                             (ent[j].vl_key == ent[i].vl_key) &&
+                             !ent[j].uses_mask && !ent[i].uses_mask &&
+                             !ent[j].fault_imm &&
+                             (ent[i].fu != sxrv_pkg::FU_HOLSU) &&
+                             !entry_widen_c[i] && !entry_widen_c[j];
+      end
+    end
+
+    completed_bm_c = '0;
+    for (int unsigned j = 0; j < DEPTH; j++)
+      if (ent[j].valid && completed_now_c[j])
+        completed_bm_c = completed_bm_c | dst_bm_q[j];
+
+    for (int unsigned i = 0; i < DEPTH; i++) begin
+      wake_chain_c[i] = '0;
+      for (int unsigned j = 0; j < DEPTH; j++)
+        if (pair_chain_c[i][j])
+          wake_chain_c[i] = wake_chain_c[i] | dst_bm_q[j];
+    end
+  end
+
+  // Capture for the entry being pushed.  Only producers already in the queue
+  // (all older than the new entry) can create a wait; completed or retiring
+  // entries are excluded because their values are already available/architectural.
+  always_comb begin
+    logic [PHYS-1:0] src_bm;
+    src_bm = '0;
+    if (sxrv_pkg::sxrv_uses_vrf_sources(push_entry_i.op)) begin
+      src_bm = grp_bm(push_entry_i.pr_src2_g);
+      if (sxrv_int_pkg::sxrv_src1_is_vreg(push_entry_i.instr))
+        src_bm = src_bm | grp_bm(push_entry_i.pr_src1_g);
+    end
+    if (push_entry_i.reads_vd)
+      src_bm = src_bm | grp_bm(push_entry_i.pr_old_g);
+    push_src_bm  = src_bm;
+    push_dst_bm  = push_entry_i.writes_vreg ? grp_bm(push_entry_i.pr_dst_g) : '0;
+    push_wait_bm = '0;
+    for (int unsigned j = 0; j < DEPTH; j++) begin
+      logic retiring_now, chain_push, mask_block, raw_hit;
+      retiring_now = retire_valid_o && retire_ack_i && (IDX_W'(j) == head);
+      chain_push = slot_disp_now[j] &&
+                   (ent[j].vl_key == sxrv_pkg::sxrv_vl_key(push_entry_i.vl)) &&
+                   !ent[j].uses_mask && !push_entry_i.uses_mask &&
+                   !ent[j].fault_imm &&
+                   (push_entry_i.fu != sxrv_pkg::FU_HOLSU) &&
+                   !sxrv_pkg::sxrv_is_widening(push_entry_i.instr) &&
+                   !entry_widen_c[j];
+      raw_hit  = ((dst_bm_q[j] & src_bm) != '0);
+      mask_block = push_entry_i.uses_mask && ent[j].writes_vreg &&
+                   (ent[j].vd_arch == '0);
+      if (ent[j].valid && !completed_now_c[j] && ent[j].writes_vreg &&
+          !retiring_now && !chain_push && (raw_hit || mask_block))
+        push_wait_bm = push_wait_bm | dst_bm_q[j];
     end
   end
 
@@ -215,17 +374,17 @@ module sxrv_viq #(
   // already completed. Excluding the completed-but-not-retired head would open a one-cycle
   // window in which the entries directly behind it dispatch before the fence leaves, and
   // "younger work waits until the fence retires" is the contract the fence was added for.
+  logic [DEPTH-1:0] fence_mask, fence_rot, fence_first;
+  logic [IDX_W-1:0] fence_rot_idx;
   always_comb begin
-    barrier_valid = 1'b0;
-    barrier_idx   = '0;
-    barrier_age   = '1;
-    for (int unsigned i = 0; i < DEPTH; i++) begin
-      if (ent[i].valid && ent[i].is_fence && (age[i] < count) && (age[i] < barrier_age)) begin
-        barrier_valid = 1'b1;
-        barrier_idx   = IDX_W'(i);
-        barrier_age   = age[i];
-      end
-    end
+    for (int unsigned i = 0; i < DEPTH; i++)
+      fence_mask[i] = ent[i].valid && ent[i].is_fence && (age[i] < count);
+    fence_rot   = rot_mask(fence_mask, head);
+    fence_first = first1(fence_rot);
+    fence_rot_idx = enc1hot(fence_first);
+    barrier_valid = |fence_first;
+    barrier_idx   = IDX_W'((int'(head) + int'(fence_rot_idx)) % DEPTH);
+    barrier_age   = CNT_W'(fence_rot_idx);
   end
 
   // ---------------------------------------------------------------------------
@@ -362,74 +521,35 @@ module sxrv_viq #(
       // not another dispatch rule.
       if (cand[i] && (sxrv_pkg::sxrv_is_store(ent[i].op) ||
                       sxrv_pkg::sxrv_launches_dma(ent[i].op)) && (age[i] != '0)) cand[i] = 1'b0;
-      // RAW against producers, by physical register, and in-order memory issue.
-      //
-      // Two changes from the first version, and together they are what chaining is. It compares
-      // physical registers - j's destination against i's source - instead of architectural indices,
-      // because renaming has already said which write this read is about; and it stops blocking once
-      // the producer has been *dispatched* rather than waiting for it to complete. The consumer then
-      // starts, reads the elements its producer has already written, and stalls on the ones it has
-      // not (sxrv_groupscore in each lane, gating the register-file read enables).
-      //
-      // The exceptions are the cases where per-element readiness cannot answer the question:
-      //   * different vl: the consumer would walk past the producer's last element and wait forever;
-      //   * a mask on either side: a masked fill leaves holes, and the frontier refuses to cross
-      //     one, which is right but not quick - the mask path keeps the completion rule;
-      //   * an immediate fault: the producer will never write anything.
-      for (int unsigned j = 0; j < DEPTH; j++) begin
-        // Assigned on every path: a variable of a combinational block that is only written inside a
-        // condition infers a latch, and Verilator says so.
-        chainable[j] = 1'b0;
-        if ((i != j) && ent[j].valid && !completed[j] && (age[j] < age[i]) && (age[i] < count)) begin
-          // A producer may be chained past only when the consumer can follow it element by
-          // element: same vl, no mask on either side, and a producer that will actually write
-          // something. See the block comment above for why each of the three is required; the
-          // fourth term is the indexed-access exception, whose index register is read through the
-          // lane's drain port, which the group scoreboard does not gate on the HOLSU side yet.
-          // Compared through the narrowed key, not the 64-bit vl: see sxrv_pkg::sxrv_vl_key and
-          // section 15.48, where the full-width comparison turned out to be most of the queue.
-          chainable[j] = dispatched[j] && (ent[j].vl_key == ent[i].vl_key) &&
-                         !ent[j].uses_mask && !ent[i].uses_mask && !ent[j].fault_imm &&
-                         (ent[i].fu != sxrv_pkg::FU_HOLSU);
-          // Widening uses a cross-lane EMUL=2 destination engine whose source/old group
-          // reads are not gated per element; let those operations start only after every
-          // older producer has completed, and likewise hold younger consumers of a
-          // widening producer until it completes.
-          if (chainable[j] && (sxrv_pkg::sxrv_is_widening(ent[i].instr) ||
-                               sxrv_pkg::sxrv_is_widening(ent[j].instr)))
-            chainable[j] = 1'b0;
-          // The vs1 field of a .vx or .vi instruction is a scalar register number or an
-          // immediate, not a vector register, so it is not a source of this operation and
-          // must not create a dependency on whichever vector register the number happens to
-          // name. That would make a .vx add wait for an unrelated producer - and the wait
-          // would be a false one, because the lane never reads that register.
-          if (ent[j].writes_vreg && !chainable[j] &&
-              sxrv_pkg::sxrv_uses_vrf_sources(ent[i].op) &&
-              (prg_overlaps(ent[j].pr_dst_g, ent[i].pr_src2_g) ||
-               (sxrv_int_pkg::sxrv_src1_is_vreg(ent[i].instr) &&
-                prg_overlaps(ent[j].pr_dst_g, ent[i].pr_src1_g))))
-            cand[i] = 1'b0;
-          // A read-modify-write operation also consumes the register vd names, so it
-          // depends on the producer of the *old* mapping. Renaming removed the WAR hazard
-          // on vd; it did not remove this RAW, and leaving it out lets an FMA dispatch
-          // while the load that fills its accumulator is still in flight.
-          if (ent[j].writes_vreg && ent[i].reads_vd && !chainable[j] &&
-              prg_overlaps(ent[j].pr_dst_g, ent[i].pr_old_g))
-            cand[i] = 1'b0;
-          // A masked operation reads v0, which is architectural register 0 - so the dependency is
-          // against any older writer of v0, whatever the operation's own registers are.
-          if (ent[i].uses_mask && ent[j].writes_vreg && (ent[j].vd_arch == '0))
-            cand[i] = 1'b0;
-          if (sxrv_pkg::sxrv_is_mem(ent[i].op) && sxrv_pkg::sxrv_is_mem(ent[j].op) &&
-              !dispatched[j])
-            cand[i] = 1'b0;
+      // RAW dependencies are held in the captured physical-register wait bitmap.
+      // A producer that is chainable with this consumer hands the dependency to
+      // the per-element groupscore frontier and clears its bits from this bitmap;
+      // a completed producer clears them as well.  The structural ordering rules
+      // that per-element readiness cannot express remain dynamic below:
+      //   * memory operations issue in order among themselves until the older one
+      //     has dispatched;
+      //   * matrix accumulator operations share one execution context/pool and wait
+      //     for every older matrix operation to complete.
+      if (cand[i] && (|wait_bm_q[i])) cand[i] = 1'b0;
+      begin : order_blocks
+        logic mem_block, acc_block;
+        mem_block = 1'b0;
+        acc_block = 1'b0;
+        for (int unsigned j = 0; j < DEPTH; j++) begin
+          logic older_live;
+          older_live = (i != j) && ent[j].valid && !completed[j] &&
+                       (age[j] < age[i]) && (age[i] < count);
+          mem_block = mem_block ||
+                      (older_live && sxrv_pkg::sxrv_is_mem(ent[i].op) &&
+                       sxrv_pkg::sxrv_is_mem(ent[j].op) && !dispatched[j]);
           // Matrix accumulator operations share one execution context and one architectural
           // accumulator pool. Keep a younger one behind every older matrix operation until that
           // operation has completed, independent of which units the two use.
-          if (sxrv_pkg::sxrv_is_acc(ent[i].op) && sxrv_pkg::sxrv_is_acc(ent[j].op) &&
-              !completed[j])
-            cand[i] = 1'b0;
+          acc_block = acc_block ||
+                      (older_live && sxrv_pkg::sxrv_is_acc(ent[i].op) &&
+                       sxrv_pkg::sxrv_is_acc(ent[j].op) && !completed[j]);
         end
+        if (mem_block || acc_block) cand[i] = 1'b0;
       end
     end
   end
@@ -437,45 +557,45 @@ module sxrv_viq #(
   // ---------------------------------------------------------------------------
   // Two-port selection: oldest eligible, then oldest eligible in a different unit
   // ---------------------------------------------------------------------------
+  logic [DEPTH-1:0] cand_mask, cand_rot, cand_first;
+  logic [DEPTH-1:0] cand1_mask, cand1_rot, cand1_first;
+  logic [IDX_W-1:0] sel_rot_idx [PORTS];
   always_comb begin
-    sel_valid[0] = 1'b0;
-    sel_idx[0]   = '0;
-    sel_age[0]   = '1;
-    for (int unsigned i = 0; i < DEPTH; i++) begin
-      if (cand[i] && (age[i] < sel_age[0])) begin
-        sel_valid[0] = 1'b1;
-        sel_idx[0]   = IDX_W'(i);
-        sel_age[0]   = age[i];
-      end
-    end
+    for (int unsigned i = 0; i < DEPTH; i++) cand_mask[i] = cand[i];
+    cand_rot   = rot_mask(cand_mask, head);
+    cand_first = first1(cand_rot);
+    sel_rot_idx[0] = enc1hot(cand_first);
+    sel_valid[0] = |cand_first;
+    sel_idx[0]   = IDX_W'((int'(head) + int'(sel_rot_idx[0])) % DEPTH);
+    sel_age[0]   = CNT_W'(sel_rot_idx[0]);
 
     for (int unsigned i = 0; i < DEPTH; i++) begin
-      cand1[i] = cand[i];
-      if (sel_valid[0] && (i == int'(sel_idx[0]))) cand1[i] = 1'b0;
-      if (sel_valid[0] && (ent[i].fu == ent[sel_idx[0]].fu)) cand1[i] = 1'b0;
+      logic war_block;
+      war_block = 1'b0;
       // A writeback instruction must not be dispatched on the same cycle as an older
       // instruction that reads the same architectural register (WAR is free via
       // renaming, but the operand read must have taken place; the queue keeps that
       // safe by requiring completion of the older consumer).
-      if (sel_valid[0] && cand1[i]) begin
-        for (int unsigned j = 0; j < DEPTH; j++) begin
-          if (ent[j].valid && !completed[j] && (age[j] < age[i]) &&
-              (ent[j].vd_arch == ent[i].vd_arch) && sxrv_pkg::sxrv_is_mem(ent[j].op))
-            cand1[i] = 1'b0;
-        end
+      for (int unsigned j = 0; j < DEPTH; j++) begin
+        logic war_term;
+        war_term = ent[j].valid && !completed[j] && (age[j] < age[i]) &&
+                   (ent[j].vd_arch == ent[i].vd_arch) && sxrv_pkg::sxrv_is_mem(ent[j].op);
+        war_block = war_block || war_term;
       end
+      war_block = war_block && sel_valid[0];
+      cand1[i] = cand[i] &&
+                 !(sel_valid[0] && (i == int'(sel_idx[0]))) &&
+                 !(sel_valid[0] && (ent[i].fu == ent[sel_idx[0]].fu)) &&
+                 !war_block;
+      cand1_mask[i] = cand1[i];
     end
 
-    sel_valid[1] = 1'b0;
-    sel_idx[1]   = '0;
-    sel_age[1]   = '1;
-    for (int unsigned i = 0; i < DEPTH; i++) begin
-      if (cand1[i] && (age[i] < sel_age[1])) begin
-        sel_valid[1] = 1'b1;
-        sel_idx[1]   = IDX_W'(i);
-        sel_age[1]   = age[i];
-      end
-    end
+    cand1_rot   = rot_mask(cand1_mask, head);
+    cand1_first = first1(cand1_rot);
+    sel_rot_idx[1] = enc1hot(cand1_first);
+    sel_valid[1] = |cand1_first;
+    sel_idx[1]   = IDX_W'((int'(head) + int'(sel_rot_idx[1])) % DEPTH);
+    sel_age[1]   = CNT_W'(sel_rot_idx[1]);
   end
 
   // ---------------------------------------------------------------------------
@@ -582,6 +702,8 @@ module sxrv_viq #(
         ent[i].valid   <= 1'b0;
         dispatched[i]  <= 1'b0;
         completed[i]   <= 1'b0;
+        dst_bm_q[i]    <= '0;
+        wait_bm_q[i]   <= '0;
         result_data[i]  <= '0;
         result_flags[i] <= '0;
         result_vxsat[i] <= 1'b0;
@@ -604,8 +726,18 @@ module sxrv_viq #(
         ent[i].valid  <= 1'b0;
         dispatched[i] <= 1'b0;
         completed[i]  <= 1'b0;
+        dst_bm_q[i]   <= '0;
+        wait_bm_q[i]  <= '0;
       end
     end else begin
+      // Dependency-bitmap wakeup: completed producers (or producers whose
+      // destination bits are cleared) release every consumer waiting on them;
+      // a dispatched chainable producer releases only consumers that satisfy the
+      // per-element chaining contract.
+      for (int unsigned i = 0; i < DEPTH; i++) begin
+        if (ent[i].valid)
+          wait_bm_q[i] <= wait_bm_q[i] & ~(completed_bm_c | wake_chain_c[i]);
+      end
       // Completion
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         // A stale completion (flushed instruction, slot reused) is dropped by matching
@@ -633,6 +765,8 @@ module sxrv_viq #(
         ent[head].valid <= 1'b0;
         dispatched[head] <= 1'b0;
         completed[head]  <= 1'b0;
+        dst_bm_q[head]   <= '0;
+        wait_bm_q[head]  <= '0;
         head  <= IDX_W'(head + 1'b1);
         // count is updated once, from one expression, at the bottom of this block: a
         // retire and a push in the same cycle used to write it twice, and the second
@@ -708,6 +842,8 @@ module sxrv_viq #(
         ent[push_idx]       <= push_entry_i;
         ent[push_idx].xid   <= xid_ctr;
         ent[push_idx].vl_key<= sxrv_pkg::sxrv_vl_key(push_entry_i.vl);
+        dst_bm_q[push_idx]  <= push_dst_bm;
+        wait_bm_q[push_idx] <= push_wait_bm;
         // The per-slot result registers outlive the entry; clear every one of them when the
         // slot is reused so an instruction that never overwrites a field (fence, vsetvl, a
         // dtype wait with no flags/vstart) cannot inherit a previous occupant's values.
@@ -838,6 +974,23 @@ module sxrv_viq #(
           assert (age[sel_idx[p]] == '0)
             else $error("sxrv_viq: irreversible slot %0d dispatched at age %0d, not at the head",
                         sel_idx[p], age[sel_idx[p]]);
+      end
+      // The dependency bitmap is a physical-register ownership model: at most one
+      // live producer may own each physical destination bit. Renaming is supposed
+      // to make that true by construction; if it ever is not, a completion or a
+      // chain wakeup can release a consumer of the *other* producer, which the
+      // bitmap cannot represent. Keep the check in simulation rather than weakening
+      // the hardware contract silently.
+      begin : phys_dst_unique
+        for (int unsigned a = 0; a < DEPTH; a++) begin
+          for (int unsigned b = 0; b < DEPTH; b++) begin
+            if ((a != b) && ent[a].valid && ent[b].valid &&
+                ent[a].writes_vreg && ent[b].writes_vreg)
+              assert ((dst_bm_q[a] & dst_bm_q[b]) == '0)
+                else $error("sxrv_viq: slots %0d and %0d share a physical destination bitmap bit",
+                            a, b);
+          end
+        end
       end
     end
   end

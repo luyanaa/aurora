@@ -300,6 +300,27 @@ sim-lmul:
 	  -o sim_lmul $(PKG) rtl/sxrv/sxrv_rat.sv verif/tb_sxrv_lmul.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_lmul/sim_lmul
 
+# The parallel allocator on its own. `sim-lmul` exercises grouping/rollback through the
+# sequencer-facing model; this bench compares every allocation and bitmap status against a
+# simple reference model, including exact first-free order, exhaustion, flush recovery and
+# commit/remap interactions.
+sim-rat:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_rat_alloc --Mdir $(BUILD)/obj_rat_alloc \
+	  -o sim_rat_alloc $(PKG) rtl/sxrv/sxrv_rat.sv verif/tb_sxrv_rat_alloc.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_rat_alloc/sim_rat_alloc
+
+# The issue queue's dependency bitmaps on their own.  The sequencer bench
+# exercises the queue through the front end; this one drives it directly and
+# checks the release rules - RAW on completion, chaining, the mask register,
+# memory issue order, matrix accumulator order, flush - with the cycle budget
+# each release is allowed.
+sim-viq:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_viq --Mdir $(BUILD)/obj_viq \
+	  -o sim_viq $(PKG) rtl/sxrv/sxrv_viq.sv verif/tb_sxrv_viq.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_viq/sim_viq
+
 sim-perm:
 	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_perm --Mdir $(BUILD)/obj_perm \

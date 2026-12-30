@@ -38,6 +38,11 @@ BLOCKS = {
                            "verif/formal/viq_ready_wrap.sv"], ["-G", "DEPTH=4"]),
     "viq_ready_wrap_d16": (["rtl/sxrv/sxrv_viq.sv",
                             "verif/formal/viq_ready_wrap.sv"], []),
+    # The die-scale rename width: the dependency bitmaps are 192 bits per entry
+    # instead of the Phase-1 64.  Measured as its own row so the 64-bit rows
+    # stay comparable with their own baseline.
+    "viq_ready_wrap_d16_p192": (["rtl/sxrv/sxrv_viq.sv",
+                                 "verif/formal/viq_ready_wrap.sv"], ["-G", "PHYS=192"]),
 }
 
 CELL_LINE = re.compile(r"^\s+(\d+)\s+cells$", re.M)
