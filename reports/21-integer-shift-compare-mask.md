@@ -1876,3 +1876,106 @@ Remaining boundaries: conversion LMUL>1, masked SFU, masked/fractional LMUL
 widening/narrowing, LMUL=8 widening/narrowing (EMUL=16 reserved), widening
 reductions, HOLSU indexed widths below SEW64, and the wider register-group
 legality/CSR integration items.
+
+## 21.30 Masked SFU execution and prestart/tail policy
+
+### 21.30.1 Decode, mask prefetch and dispatch arbitration
+
+Masked SFU primitives have `vm = 0` in bit 25 of the custom-0 encoding.  The
+decode now marks those arithmetic primitives (`funct6` 0..11) with
+`uses_mask`, so the VIQ orders them against an older writer of architectural
+`v0` and refuses chaining across the mask.  The FP8 conversion encodings and
+the table-directory operations (`funct6` 12/13) keep the unmasked-only gate:
+a masked conversion or table access still completes with a precise cause-2 /
+`tval = instr` fault.  A masked SFU destination that overlaps the mask register
+(`vd == v0`) is likewise refused precisely rather than writing v0 while reading
+it.  `sxrv_reads_vd` also treats a masked SFU primitive with
+`vma = 0` as a reader of the old destination, because mask-undisturbed
+inactive elements are copied out of the old mapping.
+
+The SFU controller (which is a separate dispatch unit from the VFU) gained
+its own mask prefetch engine over the shared lane drain window port.  On
+acceptance of a legal masked primitive it captures the physical `v0` mapping,
+`lmul_regs`, `vstart`, `vta` and `vma`; before pass 0 it reads the packed v0
+bit vector for the whole LMUL group a window at a time (word `w` maps to
+physical lane `w/ELEMS`, granule `w%ELEMS`), then starts the lanes on the cycle
+the last window is complete.  The mask storage is sized for the widest SFU
+group (`8 * N_LANES * 2 * ELEMS` bits, SEW32 × LMUL=8) and persists across
+all destination passes, so pass `p` selects bits
+`p*N_LANES*2*ELEMS .. (p+1)*...-1` and a multi-pass masked operation fetches
+once.  `sxrv_sfu` converts the pass slice to per-lane element predicates with
+`sxrv_mask_unit` (`epg_shift = 1`), and drives `lane_mask_o`, `lane_vma_o`,
+`lane_vstart_o` and `lane_elems_o` into the distributed lane SFU engines.
+The SFU mask prefetch bypasses the VFU one-entry mask cache; the cache remains
+VFU-only in this pass.
+
+The backend drain arbitration now serialises an SFU mask prefetch against
+VFU mask prefetch, memory units and the VMRB bridge: `sfu_mask_offer` and
+`sfu_mk_busy` hold off HBLSU/HOLSU/bridge dispatch, a masked SFU dispatch
+waits for the drain owners to be idle, and a masked VFU arbitration keeps
+priority over a simultaneously offered masked SFU.  `sel_sfu_drain` takes the
+lane drain mux only when no VFU/memory/bridge owner is active and the target
+lane window is ready, with the same kill gate as every other drain owner.
+
+### 21.30.2 Lane element policy and PWL/micro engines
+
+Both `sxrv_sfu_lane_pwl` and `sxrv_sfu_lane_micro` now take per-lane mask
+bits (2*ELEMS bits at SEW 32), a lane-local prestart count and `vma`.  For
+each element `e` in a lane slice, `gran_mode` computes two independent
+per-half decisions:
+
+* body element (`vstart <= e < vl`) with mask bit 1: compute the SFU result;
+* prestart element (`e < vstart`), masked-off body element under `vma = 0`, or
+  tail element under `vta = 0`: preserve the old destination;
+* otherwise (masked-off under `vma = 1`, or tail under `vta = 1`): agnostic,
+  written as all ones (`32'hFFFF_FFFF`) per element.
+
+A granule can therefore need source only, old only, both (partial granule pair
+read), or neither (a fully agnostic granule is written as ones without reading
+either VRF source).  The PWL look-ahead and micro-sequenced FSM both handle
+the no-read granule path, and flags are gated to the computed halves only so
+masked-off/prestart/tail slots cannot raise arithmetic exception flags.  This
+also changes the pre-existing tail-agnostic high half of an odd SFU granule
+from zero to all-ones and makes SFU agnostic slots agree with the integer lane
+policy.  Non-zero `vstart` is now honoured by the SFU lane engines (prestart
+preservation), whereas it was previously ignored.
+
+### 21.30.3 Verification and remaining boundaries
+
+* `verif/tb_sxrv_sfu_lane.sv`: 10 → **12 checks**.  Added a masked LMUL1
+  RCP test with `vstart = 2`, `vma = 0`, `vta = 0`, mixed mask bits and
+  prestart/hole/tail preservation, and a masked `vma = 1`/`vta = 1` test
+  checking agnostic all-ones slots and untouched trailing granules.  Existing
+  `vta = 1` partial-granule checks were updated from zero to all-ones.
+* `verif/tb_sxrv_sfu_micro.sv`: 17 → **19 checks** with the same two policy
+  cases on the micro-sequenced engine, and the same all-ones update.
+* `verif/tb_sxrv_diff.sv`: 118 → **123 checks** through the full core/VFU/SFU
+  path:
+  - masked LMUL1 `vsfu.rcp` with `vstart = 5`, `vma = 0`/`vta = 0`, v0 loaded
+    from memory and mixed mask bits, checking prestart, body and tail slots;
+  - masked LMUL2 `vsfu.rcp` over VL=700 across both destination passes, with
+    masks in both halves and old-destination preservation;
+  - masked `vsfu.rcp` under `vma = 1`/`vta = 1`, checking agnostic all-ones
+    slots in computed granules;
+  - masked FP8 conversion (`vm = 0`) remains a precise cause-2 fault with
+    `tval = instr`;
+  - masked SFU with destination `vd = v0` is refused with the same precise
+    cause-2 / `tval = instr` fault.
+* `verif/tb_sxrv_sequencer.sv`: 340 → **345 checks** for masked SFU decode
+  (`uses_mask`, unmasked conversion/table decoding) and `sxrv_reads_vd`
+  (`vma = 0` reads vd, `vma = 1` does not).
+* `verif/tb_sxrv_core.sv`: T33b's former "masked vsfu faults" check now tests
+  masked FP8 conversion precisely, since masked non-conversion SFU primitives
+  are legal.
+
+Focused verification after this step: `sim-sfu` math 3/0, lane 12/0,
+micro 19/0, reduce 23/0; differential 123/0; sequencer 345/0; lane 166/0;
+`sim-lmul` 76/0; `sim-mask-cache` 21/0; `sim-fp8cvt` 103/0; `sim-shim` 83/0;
+`make lint` clean; `make drivers` 64 modules; `make tc-encodings` 103/103;
+`make gen-check` clean; core 918/0.
+
+Remaining boundaries: conversion LMUL>1, masked FP8 conversions,
+masked/fractional LMUL widening/narrowing, LMUL=8 widening/narrowing
+(EMUL=16 reserved), widening reductions, HOLSU indexed widths below SEW64,
+SFU mask prefetch bypassing the VFU mask cache, and the wider register-group
+legality/CSR integration items tracked in the roadmap.

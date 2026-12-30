@@ -258,13 +258,21 @@ across passes/group members), the VFU removes the masked cross-op refusal and
 passes full mask storage, and `viota.m`/`vcompress.vm` source-mask loading spans
 the full VLEN across lane slices (with the VIOTA/VCOMPRESS VLMAX gate widened
 accordingly).  Tests cover masked LMUL2 vrgather/reduction and LMUL8 SEW8
-cross-lane iota.  Conversion LMUL>1, masked SFU, masked/fractional LMUL
+cross-lane iota.  §21.30 implements masked SFU primitives: the SFU controller
+prefetches the full LMUL-group packed v0 vector through the shared lane drain
+port before pass 0, passes per-lane mask/prestart/vma policy into the PWL and
+micro lane engines, and the lane policy computes active body elements,
+preserves prestart/mask-undisturbed/tail-undisturbed elements from the old
+destination, and writes all-ones agnostic slots.  Masked conversions and table
+operations remain precise faults; the SFU prefetch bypasses the VFU mask cache.
+Tests cover masked LMUL1/LMUL2 rcp, vstart, vma/vta policy and conversion
+faults.  Conversion LMUL>1, masked FP8 conversions, masked/fractional LMUL
 widen/narrow, LMUL=8 widen/narrow, widening reductions and HOLSU widths below
 SEW64 remain boundaries. Current counts: lane 166 / core 918 / differential
-118; `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
+123; `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
 `sim-int-div` 1 428/0; `sim-lmul` 76/0; `sim-perm` 33/0; `sim-mask-cache`
-21/0; sequencer 340/0; `tc-encodings` 103/103; `drivers` 64 modules;
+21/0; sequencer 345/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
 `soc-elab` clean.
 

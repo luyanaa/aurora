@@ -241,6 +241,9 @@ module sxrv_backend #(
   logic [sxrv_pkg::PR_BITS-1:0] sfu_src2, sfu_dst, sfu_acc;
   logic [N_LANES-1:0][SFU_CW-1:0] sfu_elems;
   logic                         sfu_vta;
+  logic                         sfu_vma;
+  logic [N_LANES-1:0][SFU_CW-1:0] sfu_vstart;
+  logic [N_LANES-1:0][2*ELEMS-1:0] sfu_mask;
   logic [63:0]                  sfu_vl;
   logic                         sfu_altfmt;
   logic [31:0]                  sfu_scalar;
@@ -256,6 +259,12 @@ module sxrv_backend #(
   logic [63:0]                  sfu_desc_rdata;
   logic [1:0]                   sfu_desc_rresp;
   logic                         sfu_tbl_offer;
+  logic                         sfu_mk_busy;
+  logic [N_LANES-1:0]           sfu_mk_drain_en;
+  logic [N_LANES-1:0][REG_W-1:0]  sfu_mk_drain_reg;
+  logic [N_LANES-1:0][ELEM_W-1:0] sfu_mk_drain_elem;
+  logic                         sfu_mk_drain_gnt;
+  logic                         sfu_mask_offer;
 
   // The kill is the single gate: a fill or drain asserted in the kill cycle was computed from
   // state that is being discarded on the same edge, and the register file would have already
@@ -286,6 +295,7 @@ module sxrv_backend #(
   logic [N_LANES-1:0][REG_W-1:0]     vfu_mk_drain_reg;
   logic [N_LANES-1:0][ELEM_W-1:0]    vfu_mk_drain_elem;
   logic                              sel_vfu_drain;
+  logic                              sel_sfu_drain;
   logic                              vfu_mask_offer;
   logic                              vfu_mk_drain_gnt;
   logic                              vfu_narrow_busy;
@@ -338,6 +348,7 @@ module sxrv_backend #(
     // start together and then contend for the port (the VFU's own gate holds it out while a
     // memory unit is busy).
     vfu_mask_offer = 1'b0;
+    sfu_mask_offer = 1'b0;
     vfu_narrow_offer = 1'b0;
     vfu_widen_offer = 1'b0;
     vfu_perm_offer = 1'b0;
@@ -345,6 +356,9 @@ module sxrv_backend #(
       if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
           disp_req_i[p].uses_mask)
         vfu_mask_offer = 1'b1;
+      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_SFU) &&
+          disp_req_i[p].uses_mask)
+        sfu_mask_offer = 1'b1;
       if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_VFU) &&
           (disp_req_i[p].op == sxrv_pkg::OP_VALU) &&
           sxrv_pkg::sxrv_is_narrowing(disp_req_i[p].instr))
@@ -391,14 +405,17 @@ module sxrv_backend #(
       if (f == int'(sxrv_pkg::FU_HBLSU))
         unit_gate[f] = holsu_ready && !mxu_bridge_busy &&
                        !sfu_tbl_busy && !sfu_tbl_offer &&
-                       !vfu_mk_busy && !vfu_mask_offer;
+                       !vfu_mk_busy && !vfu_mask_offer &&
+                       !sfu_mk_busy && !sfu_mask_offer;
       else if (f == int'(sxrv_pkg::FU_HOLSU))
         unit_gate[f] = hblsu_ready && !mxu_bridge_busy &&
                        !sfu_tbl_busy && !sfu_tbl_offer &&
-                       !vfu_mk_busy && !vfu_mask_offer;
+                       !vfu_mk_busy && !vfu_mask_offer &&
+                       !sfu_mk_busy && !sfu_mask_offer;
       else if (f == int'(sxrv_pkg::FU_MXU))
         unit_gate[f] = !(sxrv_pkg::sxrv_is_bridge(unit_req[f].op) &&
-                         (hblsu_busy || holsu_busy || vfu_mk_busy || vfu_mask_offer));
+                         (hblsu_busy || holsu_busy || vfu_mk_busy || vfu_mask_offer ||
+                          sfu_mk_busy || sfu_mask_offer));
       else if ((f == int'(sxrv_pkg::FU_SFU)) &&
                (unit_req[f].op == sxrv_pkg::OP_VSFU) &&
                (unit_req[f].instr[31:26] == 6'd13))
@@ -419,7 +436,7 @@ module sxrv_backend #(
                          !(sfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU));
         if (unit_req[f].uses_mask)
           unit_gate[f] = unit_gate[f] && !hblsu_busy && !holsu_busy &&
-                         !mxu_bridge_busy && !vfu_mk_busy;
+                         !mxu_bridge_busy && !vfu_mk_busy && !sfu_mk_busy;
         if ((unit_req[f].op == sxrv_pkg::OP_VALU) &&
             (sxrv_pkg::sxrv_is_narrowing(unit_req[f].instr) ||
              sxrv_pkg::sxrv_is_widening(unit_req[f].instr) ||
@@ -432,6 +449,10 @@ module sxrv_backend #(
         if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
           unit_gate[f] = unit_gate[f] && !vfu_busy &&
                          !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
+        if (unit_req[f].uses_mask)
+          unit_gate[f] = unit_gate[f] && !hblsu_busy && !holsu_busy &&
+                         !mxu_bridge_busy && !vfu_mk_busy && !vfu_mask_offer &&
+                         !sfu_mk_busy;
       end
       else
         unit_gate[f] = 1'b1;
@@ -541,6 +562,9 @@ module sxrv_backend #(
       .sfu_pr_acc_i (sfu_acc),
       .sfu_elems_i  (sfu_elems),
       .sfu_vta_i    (sfu_vta),
+      .sfu_vma_i    (sfu_vma),
+      .sfu_vstart_i (sfu_vstart),
+      .sfu_mask_i   (sfu_mask),
       .sfu_vl_i     (sfu_vl),
       .sfu_altfmt_i (sfu_altfmt),
       .sfu_scalar_i (sfu_scalar),
@@ -602,6 +626,9 @@ module sxrv_backend #(
       .lane_op_o    (sfu_op),
       .lane_elems_o (sfu_elems),
       .lane_vta_o   (sfu_vta),
+      .lane_vma_o   (sfu_vma),
+      .lane_vstart_o(sfu_vstart),
+      .lane_mask_o  (sfu_mask),
       .lane_src_o   (sfu_src2),
       .lane_dst_o   (sfu_dst),
       .lane_acc_o   (sfu_acc),
@@ -613,6 +640,13 @@ module sxrv_backend #(
       .lane_flags_i (sfu_lane_flags),
       .cvt_flags_i  (sfu_cvt_flags),
       .perf_done_o  (sfu_perf_done),
+      .mk_busy_o    (sfu_mk_busy),
+      .mk_drain_en_o (sfu_mk_drain_en),
+      .mk_drain_reg_o(sfu_mk_drain_reg),
+      .mk_drain_elem_o(sfu_mk_drain_elem),
+      .mk_drain_gnt_i(sfu_mk_drain_gnt),
+      .drain_valid_i(lane_drain_valid),
+      .drain_data_i (lane_drain_data),
       .tbl_busy_o   (sfu_tbl_busy),
       .desc_arvalid_o(sfu_desc_arvalid),
       .desc_arready_i(sfu_desc_arready),
@@ -720,11 +754,14 @@ module sxrv_backend #(
   assign sel_hblsu_drain  = !holsu_busy && hblsu_busy;
   assign sel_bridge_drain = !holsu_busy && !hblsu_busy && mxu_bridge_busy;
   assign sel_vfu_drain    = !holsu_busy && !hblsu_busy && !mxu_bridge_busy && vfu_mk_busy;
+  assign sel_sfu_drain    = !holsu_busy && !hblsu_busy && !mxu_bridge_busy &&
+                            !vfu_mk_busy && sfu_mk_busy;
   // The VFU prefetch advances only on a request the target lane actually accepted.  The lane
   // accepts when its window is ready, so the grant requires the selected lane's readiness;
   // `sel_vfu_drain` says no memory owner has the port and the kill closes it like every other
-  // drain request.
+  // drain request.  The SFU mask prefetch uses the same port after VFU has priority.
   assign vfu_mk_drain_gnt = sel_vfu_drain && (|(vfu_mk_drain_en & lane_drain_win_ready)) && !kill;
+  assign sfu_mk_drain_gnt = sel_sfu_drain && (|(sfu_mk_drain_en & lane_drain_win_ready)) && !kill;
   // The fill port is shared by the loader, gather, and the VMRB bridge. The bridge's fill windows
   // are already 512-bit per lane; the gather's single granule goes at its window offset.
   always_comb begin
@@ -765,6 +802,10 @@ module sxrv_backend #(
         lane_drain_en[l]   = vfu_mk_drain_en[l];
         lane_drain_reg[l]  = vfu_mk_drain_reg[l];
         lane_drain_elem[l] = vfu_mk_drain_elem[l];
+      end else if (sel_sfu_drain) begin
+        lane_drain_en[l]   = sfu_mk_drain_en[l];
+        lane_drain_reg[l]  = sfu_mk_drain_reg[l];
+        lane_drain_elem[l] = sfu_mk_drain_elem[l];
       end else if (sel_holsu_drain) begin
         lane_drain_en[l]   = ho_drain_en[l];
         lane_drain_reg[l]  = ho_drain_reg[l];

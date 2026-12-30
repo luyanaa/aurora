@@ -418,6 +418,14 @@ module tb_sxrv_diff;
             sxrv_pkg::OPC_CUSTOM0};
   endfunction
 
+  function automatic logic [31:0] enc_vsfu_vm(input logic [5:0] subop,
+                                              input logic vm,
+                                              input logic [4:0] vd,
+                                              input logic [4:0] vs2);
+    return {subop, vm, vs2, 5'b0, sxrv_pkg::C0_VSFU, vd,
+            sxrv_pkg::OPC_CUSTOM0};
+  endfunction
+
   function automatic logic [31:0] enc_vldw(input logic [2:0] width,
                                            input logic [4:0] vd,
                                            input logic [4:0] rs1);
@@ -1679,6 +1687,141 @@ module tb_sxrv_diff;
             if (got32 !== expv) bad++;
           end
           check("targeted: fractional LMUL1/2 vsfu.rcp matches exact reference", bad == 0);
+
+          // ---- masked SFU primitives: v0 prefetch, vstart and vma/vta policy ----
+          begin : sfu_mask_lmul1
+            localparam logic [31:0] SMASK = 32'h8000_A000;
+            logic [31:0] mw, expm, gotm;
+            int unsigned mk, mb, mi;
+            vset_config(64'd512, 8'hD0);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(SMA), 64'd0,
+                       unused64, lok);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOLD), 64'd0,
+                       unused64, lok);
+            for (mk = 0; mk < 32; mk++) begin
+              mw = 32'd0;
+              for (mb = 0; mb < 32; mb++) begin
+                mi = mk * 32 + mb;
+                if ((mi < 96) && ((mi % 3) != 0)) mw[mb] = 1'b1;
+              end
+              wr32(SMASK + 4*mk, mw);
+            end
+            vset_config(64'd128, 8'hC0);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(SMASK), 64'd0,
+                       unused64, lok);
+            vset_config(64'd96, 8'h10); // SEW32 LMUL1 vta=0 vma=0
+            csr_write(sxrv_pkg::CSR_VSTART, 64'd5);
+            issue_word(enc_vsfu_vm(6'd3, 1'b0, 5'd4, 5'd8), 64'd0, 64'd0,
+                       unused64, lok);
+            vset_config(64'd512, 8'hD0);
+            issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOUT), 64'd0,
+                       unused64, lok);
+            bad = 0;
+            for (sk = 0; sk < 512; sk++) begin
+              rd32(SOUT + 4*sk, gotm);
+              if ((sk < 96) && (sk >= 5) && ((sk % 3) != 0))
+                expm = {1'b0, 8'(254 - (120 + (sk % 15))), 23'h0};
+              else
+                expm = 32'hD000_0000 + 32'(sk);
+              if (gotm !== expm) bad++;
+            end
+            check("targeted: masked LMUL1 vsfu.rcp applies v0, vstart and vma0/vta0",
+                  bad == 0);
+          end
+
+          begin : sfu_mask_lmul2
+            localparam logic [31:0] SMASK2 = 32'h8000_A000;
+            logic [31:0] mw, expm, gotm;
+            int unsigned mk, mb, mi;
+            vset_config(64'd1024, 8'hD1);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(SMA), 64'd0,
+                       unused64, lok);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOLD), 64'd0,
+                       unused64, lok);
+            for (mk = 0; mk < 32; mk++) begin
+              mw = 32'd0;
+              for (mb = 0; mb < 32; mb++) begin
+                mi = mk * 32 + mb;
+                if ((mi < 700) && ((mi % 5) != 0)) mw[mb] = 1'b1;
+              end
+              wr32(SMASK2 + 4*mk, mw);
+            end
+            vset_config(64'd128, 8'hC0);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(SMASK2), 64'd0,
+                       unused64, lok);
+            vset_config(64'd700, 8'h11); // SEW32 LMUL2 vta=0 vma=0
+            issue_word(enc_vsfu_vm(6'd3, 1'b0, 5'd4, 5'd8), 64'd0, 64'd0,
+                       unused64, lok);
+            vset_config(64'd512, 8'hD0);
+            issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOUT), 64'd0,
+                       unused64, lok);
+            issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd5, 5'd10), 64'(SOUT + 2048), 64'd0,
+                       unused64, lok);
+            bad = 0;
+            for (sk = 0; sk < 1024; sk++) begin
+              rd32(SOUT + 4*sk, gotm);
+              if ((sk < 700) && ((sk % 5) != 0))
+                expm = {1'b0, 8'(254 - (120 + (sk % 15))), 23'h0};
+              else
+                expm = 32'hD000_0000 + 32'(sk);
+              if (gotm !== expm) bad++;
+            end
+            check("targeted: masked LMUL2 vsfu.rcp spans both passes from packed v0",
+                  bad == 0);
+          end
+
+          begin : sfu_mask_agnostic
+            localparam logic [31:0] SMASK3 = 32'h8000_A000;
+            logic [31:0] mw, expm, gotm;
+            vset_config(64'd512, 8'hD0);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(SMA), 64'd0,
+                       unused64, lok);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOLD), 64'd0,
+                       unused64, lok);
+            for (int unsigned mk = 0; mk < 16; mk++) begin
+              mw = 32'd0;
+              for (int unsigned mb = 0; mb < 32; mb++) begin
+                if ((mk * 32 + mb) < 37 && (((mk * 32 + mb) % 2) == 0)) mw[mb] = 1'b1;
+              end
+              wr32(SMASK3 + 4*mk, mw);
+            end
+            vset_config(64'd64, 8'hC0);
+            issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(SMASK3), 64'd0,
+                       unused64, lok);
+            vset_config(64'd37, 8'hD0); // SEW32 LMUL1 vta=1 vma=1
+            issue_word(enc_vsfu_vm(6'd3, 1'b0, 5'd4, 5'd8), 64'd0, 64'd0,
+                       unused64, lok);
+            vset_config(64'd512, 8'hD0);
+            issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(SOUT), 64'd0,
+                       unused64, lok);
+            bad = 0;
+            for (sk = 0; sk < 37; sk++) begin
+              rd32(SOUT + 4*sk, gotm);
+              if ((sk % 2) == 0)
+                expm = {1'b0, 8'(254 - (120 + (sk % 15))), 23'h0};
+              else
+                expm = 32'hFFFF_FFFF;
+              if (gotm !== expm) bad++;
+            end
+            check("targeted: masked vsfu vma=1 fills agnostic slots with ones", bad == 0);
+          end
+
+          // Masked FP8 conversion remains an unsupported encoding.
+          begin
+            logic [31:0] bad_cvt;
+            vset_config(64'd64, 8'h10);
+            bad_cvt = {sxrv_pkg::F6_VF8CVTW_F32, 1'b0, 5'd2, 5'd0,
+                       sxrv_pkg::F3_OPFVV, 5'd4, sxrv_pkg::OPC_OP_V};
+            issue_expect_fault(bad_cvt, "masked FP8 conversion");
+          end
+
+          // A masked SFU primitive may not write the mask register v0.
+          begin
+            logic [31:0] bad_vd0;
+            vset_config(64'd64, 8'h10);
+            bad_vd0 = enc_vsfu_vm(6'd3, 1'b0, 5'd0, 5'd8);
+            issue_expect_fault(bad_vd0, "masked vsfu destination v0");
+          end
         end
 
         // ---- multi-pass unit-stride memory: LMUL=2/4/8 loads and stores ----

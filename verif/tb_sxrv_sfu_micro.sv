@@ -17,6 +17,9 @@ module tb_sxrv_sfu_micro;
   logic [sxrv_pkg::PR_BITS-1:0] pr_src2 = '0, pr_dst = '0, pr_acc = '0;
   logic [$clog2(2*ELEMS+1)-1:0] elems = '0;
   logic vta = 1'b0;
+  logic vma = 1'b0;
+  logic [$clog2(2*ELEMS+1)-1:0] vstart = '0;
+  logic [2*ELEMS-1:0] mask = '1;
   logic rd_en, rd_accept, rd_valid;
   logic [$clog2(REGS)-1:0] rd_reg;
   logic [$clog2(ELEMS)-1:0] rd_elem;
@@ -68,6 +71,7 @@ module tb_sxrv_sfu_micro;
       .clk_i(clk), .rst_ni(rst_n), .flush_i(1'b0),
       .start_i(start), .op_i(op), .pr_src2_i(pr_src2), .pr_dst_i(pr_dst),
       .pr_acc_i(pr_acc), .elems_i(elems), .vta_i(vta),
+      .vma_i(vma), .vstart_i(vstart), .mask_i(mask),
       .rd_en_o(rd_en), .rd_reg_o(rd_reg), .rd_elem_o(rd_elem),
       .rd_accept_i(rd_accept), .rd_valid_i(rd_valid), .rd_data_i(rd_data),
       .wr_en_o(wr_en), .wr_elem_o(wr_elem), .wr_data_o(wr_data), .wr_be_o(wr_be),
@@ -100,6 +104,7 @@ module tb_sxrv_sfu_micro;
     begin
       @(negedge clk);
       op = o; pr_src2 = 1; pr_dst = 3; pr_acc = 2; elems = el; vta = vt;
+      vma = 1'b0; vstart = '0; mask = '1;
       start = 1'b1; t0 = cyc;
       @(negedge clk);
       start = 1'b0;
@@ -114,11 +119,36 @@ module tb_sxrv_sfu_micro;
     end
   endtask
 
+  task automatic launch_policy_wait(input sfu_op_e o,
+                                    input logic [$clog2(2*ELEMS+1)-1:0] el,
+                                    input logic vt, input logic vm,
+                                    input logic [$clog2(2*ELEMS+1)-1:0] vs,
+                                    input logic [2*ELEMS-1:0] mb);
+    int unsigned n, t0;
+    begin
+      @(negedge clk);
+      op = o; pr_src2 = 1; pr_dst = 3; pr_acc = 2;
+      elems = el; vta = vt; vma = vm; vstart = vs; mask = mb;
+      start = 1'b1; t0 = cyc;
+      @(negedge clk);
+      start = 1'b0;
+      n = 0;
+      while (!done && n < 5000) begin @(negedge clk); n++; end
+      last_cycles = cyc - t0;
+      if (n >= 5000) begin
+        errors++; $display("FAIL policy launch timeout op=%0d el=%0d vt=%0b vm=%0b vs=%0d state=%0d",
+                           o, el, vt, vm, vs, dut.gen_micro.u_impl.state_q);
+      end
+      @(negedge clk);
+    end
+  endtask
+
   task automatic run_one(input logic [3:0] o, output logic [63:0] got, output logic [4:0] fl);
     int unsigned guard, t0;
     begin
       @(negedge clk);
       pr_src2 = 1; pr_dst = 3; pr_acc = 2; elems = 2; vta = 1'b1;
+      vma = 1'b0; vstart = '0; mask = '1;
       op = sfu_op_e'(o); start = 1'b1; t0 = cyc;
       @(negedge clk);
       start = 1'b0;
@@ -226,7 +256,7 @@ module tb_sxrv_sfu_micro;
       check("SFU micro: vta=0 partial granule + tail copy exact", ok);
     end
 
-    // Directed vta=1 partial granule: high half zero, later granules untouched.
+    // Directed vta=1 partial granule: high half agnostic ones, later granules untouched.
     begin
       logic ok;
       ok = 1'b1;
@@ -241,10 +271,10 @@ module tb_sxrv_sfu_micro;
       launch_wait(SFU_EXP2, 5, 1'b1);
       if (mem[3][0] !== {32'h4000_0000, 32'h3F80_0000}) ok = 1'b0;
       if (mem[3][1] !== {32'h4100_0000, 32'h4080_0000}) ok = 1'b0;
-      if (mem[3][2] !== {32'h0000_0000, 32'h4180_0000}) ok = 1'b0;
+      if (mem[3][2] !== {32'hFFFF_FFFF, 32'h4180_0000}) ok = 1'b0;
       for (int g = 3; g < ELEMS; g++)
         if (mem[3][g] !== 64'hCAFE_BABE_1234_5678) ok = 1'b0;
-      check("SFU micro: vta=1 partial granule writes computed half only", ok);
+      check("SFU micro: vta=1 partial granule writes computed half + agnostic ones", ok);
     end
 
     // elems=0: vta=1 no writes; vta=0 copies the whole old vd.
@@ -318,7 +348,7 @@ module tb_sxrv_sfu_micro;
             (got[31:0] === 32'h3F80_0000) && (got[63:32] === 32'h7FC0_0000) &&
             ((flags & 5'b10000) != 5'd0));
       // Inactive high half with hostile max-finite bits must not leak OF/NX or
-      // be computed: elems=1, vta=1 leaves high zero and flags only from low.
+      // be computed: elems=1, vta=1 leaves high agnostic ones and flags only from low.
       begin
         logic ok2;
         ok2 = 1'b1;
@@ -329,10 +359,81 @@ module tb_sxrv_sfu_micro;
         end
         mem[1][0] = {32'h7F7F_FFFF, 32'h3F80_0000}; // hostile high, low 1.0
         launch_wait(SFU_EXP2, 1, 1'b1);
-        if (mem[3][0] !== {32'd0, 32'h4000_0000}) ok2 = 1'b0;
+        if (mem[3][0] !== {32'hFFFF_FFFF, 32'h4000_0000}) ok2 = 1'b0;
         if (flags !== 5'b00001) ok2 = 1'b0;
-        check("SFU micro packed: inactive high half masked, no OF leak", ok2);
+        check("SFU micro packed: inactive high half agnostic ones, no OF leak", ok2);
       end
+    end
+
+    // Masked vma=0/vta=0 with prestart: same policy as path B.
+    begin
+      logic ok;
+      logic [2*ELEMS-1:0] mb;
+      int unsigned e, g;
+      logic [31:0] want;
+      ok = 1'b1;
+      mb = '0;
+      for (e = 0; e < 2*ELEMS; e++)
+        mb[e] = (e == 0) || (e == 1) || (e == 2) || (e == 3) ||
+                (e == 5) || (e == 7) || (e >= 8);
+      for (g = 0; g < ELEMS; g++) begin
+        mem[1][g] = {fp32_pow2(1'b0, (g % 8) - 3), fp32_pow2(1'b0, (g % 8) - 4)};
+        mem[2][g] = {32'hA100_0000 + 32'(g), 32'hA000_0000 + 32'(g)};
+        mem[3][g] = 64'hCAFE_BABE_1234_5678;
+      end
+      launch_policy_wait(SFU_RCP, 8, 1'b0, 1'b0, 2, mb);
+      for (g = 0; g < ELEMS; g++) begin
+        for (int h = 0; h < 2; h++) begin
+          e = 2*g + h;
+          if ((e >= 2) && (e < 8) && mb[e])
+            want = fp32_pow2(1'b0, -(((g % 8) - 4) + h));
+          else
+            want = mem[2][g][32*h +: 32];
+          if (mem[3][g][32*h +: 32] !== want) begin
+            ok = 1'b0;
+            if (errors < 8)
+              $display("  micro masked-vma0 elem %0d got %08h want %08h", e,
+                       mem[3][g][32*h +: 32], want);
+          end
+        end
+      end
+      check("SFU micro: masked vma=0/vta=0 preserves prestart, holes and tail", ok);
+    end
+
+    // Masked vma=1/vta=1: inactive body and tail slots agnostic ones.
+    begin
+      logic ok;
+      logic [2*ELEMS-1:0] mb;
+      int unsigned e, g;
+      logic [31:0] want;
+      ok = 1'b1;
+      mb = '0;
+      mb[0] = 1'b1;
+      mb[2] = 1'b1;
+      for (g = 0; g < ELEMS; g++) begin
+        mem[1][g] = {fp32_pow2(1'b0, (g % 8) - 3), fp32_pow2(1'b0, (g % 8) - 4)};
+        mem[2][g] = {32'hB100_0000 + 32'(g), 32'hB000_0000 + 32'(g)};
+        mem[3][g] = 64'hCAFE_BABE_1234_5678;
+      end
+      launch_policy_wait(SFU_RCP, 5, 1'b1, 1'b1, 0, mb);
+      for (g = 0; g < 3; g++) begin
+        for (int h = 0; h < 2; h++) begin
+          e = 2*g + h;
+          if ((e < 5) && mb[e])
+            want = fp32_pow2(1'b0, -(((g % 8) - 4) + h));
+          else
+            want = 32'hFFFF_FFFF;
+          if (mem[3][g][32*h +: 32] !== want) begin
+            ok = 1'b0;
+            if (errors < 8)
+              $display("  micro masked-vma1 elem %0d got %08h want %08h", e,
+                       mem[3][g][32*h +: 32], want);
+          end
+        end
+      end
+      for (g = 3; g < ELEMS; g++)
+        if (mem[3][g] !== 64'hCAFE_BABE_1234_5678) ok = 1'b0;
+      check("SFU micro: masked vma=1/vta=1 writes agnostic ones and skips tail granules", ok);
     end
 
     $display("SFU micro: vectors=%0d checks=%0d errors=%0d (bound=%0d exact=%0d flags=%0d)",

@@ -41,6 +41,9 @@ module sxrv_sfu #(
     output sxrv_sfu_pkg::sfu_op_e   lane_op_o,
     output logic [N_LANES-1:0][$clog2(2*ELEMS+1)-1:0] lane_elems_o,
     output logic                    lane_vta_o,
+    output logic                    lane_vma_o,
+    output logic [N_LANES-1:0][$clog2(2*ELEMS+1)-1:0] lane_vstart_o,
+    output logic [N_LANES-1:0][2*ELEMS-1:0] lane_mask_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_src_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_dst_o,
     output logic [sxrv_pkg::PR_BITS-1:0] lane_acc_o,
@@ -52,6 +55,14 @@ module sxrv_sfu #(
     input  logic [N_LANES-1:0][4:0] lane_flags_i,
     input  logic [4:0]              cvt_flags_i,
     output logic [31:0]             perf_done_o,
+    // Mask prefetch through the shared lane drain window port.
+    output logic                    mk_busy_o,
+    output logic [N_LANES-1:0]      mk_drain_en_o,
+    output logic [N_LANES-1:0][$clog2(sxrv_pkg::VRF_REGS)-1:0] mk_drain_reg_o,
+    output logic [N_LANES-1:0][$clog2(ELEMS)-1:0] mk_drain_elem_o,
+    input  logic                    mk_drain_gnt_i,
+    input  logic [N_LANES-1:0]      drain_valid_i,
+    input  logic [N_LANES-1:0][sxrv_pkg::VRF_FILL_GRANS*sxrv_pkg::ELEN_BITS-1:0] drain_data_i,
     // External table-load descriptor fetch (single AXI read beat; the low 64
     // bits of the 64-byte beat carry the descriptor word).  The backend muxes
     // this onto its shared AXI4 read master while tbl_busy_o is high.
@@ -69,6 +80,15 @@ module sxrv_sfu #(
   import sxrv_sfu_pkg::*;
 
   localparam int unsigned CW = $clog2(2*ELEMS + 1);
+  localparam int unsigned REG_W_L  = $clog2(sxrv_pkg::VRF_REGS);
+  localparam int unsigned ELEM_W_L = $clog2(ELEMS);
+  localparam int unsigned LANE_W_L = (N_LANES > 1) ? $clog2(N_LANES) : 1;
+  localparam int unsigned PASS_MASK_BITS  = N_LANES * 2 * ELEMS;
+  localparam int unsigned SFU_MASK_BITS   = 8 * PASS_MASK_BITS;
+  localparam int unsigned SFU_MASK_WORDS  = (SFU_MASK_BITS + 63) / 64;
+  localparam int unsigned SFU_MASK_PAD    = SFU_MASK_WORDS * 64;
+  localparam int unsigned MK_W            = $clog2(SFU_MASK_WORDS + 1);
+  localparam int unsigned MK_EPB          = sxrv_pkg::VRF_FILL_GRANS;
 
   logic             busy_q;
   logic             noop_q;
@@ -90,7 +110,27 @@ module sxrv_sfu #(
   logic [4:0] acc_flags_q;
   logic       lmul_valid_f;
   logic [3:0] lmul_regs_f;
+  logic [3:0] lmul_regs_q;
+  logic [15:0] vstart_q;
+  logic       vma_q;
+  logic       mask_en_q;
   logic       sfu_start_next;
+  // Mask prefetch state (flat packed v0 bit vector, one bit per global element).
+  logic [SFU_MASK_PAD-1:0] mask_bits_q;
+  logic [REG_W_L-1:0]      mask_reg_q;
+  logic                    mask_fetch_q;
+  logic [MK_W-1:0]         mk_cnt_q, mk_word_q, mk_words_c;
+  logic                    mk_cap_q;
+  logic [LANE_W_L-1:0]     mk_cap_lane_q;
+  logic                    mk_done;
+  logic                    accept_masked_start, masked_start_now;
+  logic                    mask_en_now_c;
+  logic [PASS_MASK_BITS-1:0] pass_mask_c;
+  logic [N_LANES-1:0][2*ELEMS-1:0] lane_mask_c;
+  logic [N_LANES-1:0][2*ELEMS-1:0] lane_mask_all;
+  logic [N_LANES-1:0][ELEMS-1:0]   lane_mask_gran;
+  logic [N_LANES-1:0][2*ELEMS-1:0] lane_mask_o_int;
+  logic unused_sfu_mask;
 
   // Resident-table directory (Path B only).  Slots 0..15 hold one of the 12
   // built-in coefficient tables.  tbl_load fetches an external descriptor word
@@ -126,7 +166,8 @@ module sxrv_sfu #(
 
   // Ready only when no operation and no lane is in flight; this also keeps a
   // faulting encoding from racing the previous operation's lane drain.
-  assign disp_ready_o = !flush_i && !busy_q && (tbl_state_q == TBL_IDLE) && !(|lane_busy_i);
+  assign disp_ready_o = !flush_i && !busy_q && (tbl_state_q == TBL_IDLE) &&
+                        !(|lane_busy_i) && !mask_fetch_q;
   assign accept       = disp_valid_i && disp_ready_o;
 
   assign op_f      = sfu_op_from_instr(disp_req_i.instr);
@@ -153,7 +194,9 @@ module sxrv_sfu #(
   // Non-conversion primitives support the full legal LMUL range (one pass per
   // architectural register); FP8 conversions still use the single-register engine.
   assign lmul_ok   = is_cvt_f ? (disp_req_i.vtype[2:0] == 3'b000) : lmul_valid_f;
-  assign vm_ok     = disp_req_i.instr[25];              // unmasked only
+  // Non-conversion arithmetic primitives accept masked and unmasked forms; the
+  // FP8 conversions and the table-directory operations keep the unmasked-only gate.
+  assign vm_ok     = (is_cvt_f || is_tbl_admin_f) ? disp_req_i.instr[25] : 1'b1;
   assign cvt_vs1_ok = (disp_req_i.instr[19:15] == 5'd0);
   // Capacity of the register at the wide side: 2 (32-bit) or 4 (16-bit) wide
   // elements per 64-bit granule.  Widening is capped by the destination at the
@@ -189,7 +232,9 @@ module sxrv_sfu #(
   end
   assign legal_f   = (disp_req_i.op == sxrv_pkg::OP_VSFU) && sew_ok && lmul_ok &&
                      vm_ok && op_ok && mode_ok && tbl_desc_ok && !disp_req_i.vtype[63] &&
-                     (!is_cvt_f || (cvt_vs1_ok && cvt_cap_ok));
+                     (!is_cvt_f || (cvt_vs1_ok && cvt_cap_ok)) &&
+                     // A masked vector destination may not overlap the mask register v0.
+                     !(disp_req_i.uses_mask && (disp_req_i.instr[11:7] == 5'd0));
 
   // Per-lane element counts: lane L owns elements [L*2*ELEMS, (L+1)*2*ELEMS)
   // at SEW 32 within the current architectural-register pass, clamped by vl.
@@ -201,10 +246,13 @@ module sxrv_sfu #(
     int unsigned pass_base;
     int unsigned base;
     int unsigned left;
+    int unsigned vleft;
     logic [63:0] vl_cur;
+    logic [15:0] vstart_cur;
     cap = 2 * ELEMS;
     pass_sel_c = accept ? 4'd0 : 4'(pass_q);
     vl_cur = accept ? disp_req_i.vl : vl_q;
+    vstart_cur = accept ? disp_req_i.vstart : vstart_q;
     pass_base = int'(pass_sel_c) * N_LANES * cap;
     for (int unsigned l = 0; l < N_LANES; l++) begin
       base = pass_base + l * cap;
@@ -214,6 +262,12 @@ module sxrv_sfu #(
         left = 0;
       end
       lane_elems_o[l] = (left > cap) ? CW'(cap) : CW'(left);
+      if (int'(vstart_cur) > base) begin
+        vleft = int'(vstart_cur) - base;
+      end else begin
+        vleft = 0;
+      end
+      lane_vstart_o[l] = (vleft > cap) ? CW'(cap) : CW'(vleft);
     end
   end
 
@@ -222,8 +276,10 @@ module sxrv_sfu #(
   // start, so this is mostly a matter of keeping the wires well-defined while
   // the backend offers the next operation on the dispatch port.
   assign sfu_start_next = busy_q && !fault_q && restart_q && !(|lane_busy_i) &&
-                          (tbl_state_q == TBL_IDLE) && !flush_i;
-  assign lane_start_o = (accept && legal_f && disp_req_i.writes_vreg) || sfu_start_next;
+                          (tbl_state_q == TBL_IDLE) && !flush_i && !mask_fetch_q;
+  assign lane_start_o = (accept && legal_f && disp_req_i.writes_vreg &&
+                         !(disp_req_i.uses_mask && !is_cvt_f)) ||
+                        masked_start_now || sfu_start_next;
   assign lane_op_o    = accept ? op_f : op_q;
   assign lane_vta_o   = accept ? disp_req_i.vtype[6] : vta_q;
   assign lane_src_o   = accept ? disp_req_i.pr_src2_g.r[0] : grp_src_q.r[pass_sel_c];
@@ -232,12 +288,72 @@ module sxrv_sfu #(
   assign lane_vl_o     = accept ? disp_req_i.vl : vl_q;
   assign lane_altfmt_o = accept ? disp_req_i.vtype[8] : altfmt_q;
   assign lane_scalar_o = accept ? disp_req_i.rs1[31:0] : scalar_q;
+  assign lane_vma_o    = accept ? disp_req_i.vtype[7] : vma_q;
+
+  // Mask prefetch: full packed v0 bit vector for the LMUL group, fetched a
+  // window at a time through the shared lane drain port before pass 0 starts.
+  always_comb begin
+    int unsigned bits;
+    bits = int'(lmul_regs_q) * PASS_MASK_BITS;
+    mk_words_c = MK_W'((bits + 63) / 64);
+    if (mk_words_c == '0) mk_words_c = MK_W'(1);
+  end
+  always_comb begin
+    logic [LANE_W_L-1:0] req_lane;
+    logic [ELEM_W_L-1:0] req_elem;
+    req_lane = LANE_W_L'(int'(mk_cnt_q) / ELEMS);
+    req_elem = ELEM_W_L'(int'(mk_cnt_q) % ELEMS);
+    mk_drain_en_o   = '0;
+    mk_drain_reg_o  = '0;
+    mk_drain_elem_o = '0;
+    if (mask_fetch_q && (mk_cnt_q < mk_words_c) &&
+        (int'(req_lane) < int'(N_LANES))) begin
+      mk_drain_en_o[req_lane]   = 1'b1;
+      mk_drain_reg_o[req_lane]  = mask_reg_q;
+      mk_drain_elem_o[req_lane] = req_elem;
+    end
+  end
+  assign mk_busy_o = mask_fetch_q;
+  assign mk_done   = mask_fetch_q && (mk_cnt_q >= mk_words_c) && !mk_cap_q;
+  assign accept_masked_start = accept && legal_f && disp_req_i.writes_vreg &&
+                               disp_req_i.uses_mask && !is_cvt_f;
+  assign masked_start_now = mask_fetch_q && mk_done && !fault_q && !flush_i;
+  assign mask_en_now_c = accept ? (disp_req_i.uses_mask && !is_cvt_f) : mask_en_q;
+
+  always_comb begin
+    pass_mask_c = '0;
+    for (int unsigned b = 0; b < PASS_MASK_BITS; b++) begin
+      automatic int unsigned idx = int'(pass_sel_c) * PASS_MASK_BITS + b;
+      if (idx < SFU_MASK_BITS) pass_mask_c[b] = mask_bits_q[idx];
+    end
+  end
+  sxrv_mask_unit #(
+      .LANES    (N_LANES),
+      .ELEMS    (ELEMS),
+      .ELEM_BITS(sxrv_pkg::ELEN_BITS),
+      .MAX_EPG  (2),
+      .MASK_BITS(PASS_MASK_BITS),
+      .MASK_WORDS((PASS_MASK_BITS + 63) / 64)
+  ) i_sfu_mask (
+      .packed_i    (pass_mask_c),
+      .epg_shift_i (2'd1),
+      .sew32_i     (1'b0),
+      .elem_o      (lane_mask_c),
+      .elem_all_o  (lane_mask_all),
+      .gran_o      (lane_mask_gran)
+  );
+  assign unused_sfu_mask = ^{lane_mask_all, lane_mask_gran};
+  always_comb begin
+    for (int unsigned l = 0; l < N_LANES; l++)
+      lane_mask_o_int[l] = mask_en_now_c ? lane_mask_c[l] : {2*ELEMS{1'b1}};
+  end
+  assign lane_mask_o = lane_mask_o_int;
 
   always_comb begin
     done_now_vec = lane_pending_q & ~lane_done_i;
     fault_now    = busy_q && fault_q;
-    all_done_now = busy_q && !fault_q && !restart_q && (done_now_vec == '0) &&
-                   (tbl_state_q == TBL_IDLE);
+    all_done_now = busy_q && !fault_q && !restart_q && !mask_fetch_q &&
+                   (done_now_vec == '0) && (tbl_state_q == TBL_IDLE);
     flags_all    = '0;
     if (sfu_op_is_cvt(op_q)) begin
       // The conversion engine reports the element flags directly; the lane
@@ -249,7 +365,7 @@ module sxrv_sfu #(
     end
   end
 
-  assign busy_o = busy_q || (|lane_busy_i) || (tbl_state_q != TBL_IDLE);
+  assign busy_o = busy_q || (|lane_busy_i) || (tbl_state_q != TBL_IDLE) || mask_fetch_q;
 
   // External descriptor fetch port: a single 64-byte AXI beat at desc_addr_q;
   // the descriptor word is in the low 64 bits of the returned beat.
@@ -292,6 +408,17 @@ module sxrv_sfu #(
       tbl_state_q    <= TBL_IDLE;
       desc_addr_q    <= '0;
       fault_cause_q  <= 4'd0;
+      lmul_regs_q    <= 4'd1;
+      vstart_q       <= '0;
+      vma_q          <= 1'b0;
+      mask_en_q      <= 1'b0;
+      mask_bits_q    <= '0;
+      mask_reg_q     <= '0;
+      mask_fetch_q   <= 1'b0;
+      mk_cnt_q       <= '0;
+      mk_word_q      <= '0;
+      mk_cap_q       <= 1'b0;
+      mk_cap_lane_q  <= '0;
     end else begin
       done_valid_o <= 1'b0;
       done_o       <= '0;
@@ -304,6 +431,11 @@ module sxrv_sfu #(
         pass_q         <= 3'd0;
         acc_flags_q    <= '0;
         tbl_state_q    <= TBL_IDLE;
+        mask_fetch_q   <= 1'b0;
+        mk_cnt_q       <= '0;
+        mk_word_q      <= '0;
+        mk_cap_q       <= 1'b0;
+        mask_en_q      <= 1'b0;
       end else begin
         // Descriptor read handshake runs independently of the completion FSM;
         // a response validates the descriptor and either binds the slot or
@@ -333,12 +465,24 @@ module sxrv_sfu #(
           fault_cause_q  <= 4'd2;
           noop_q         <= legal_f && !disp_req_i.writes_vreg &&
                             (op_f != SFU_TBL_LOAD);
-          lane_pending_q <= (legal_f && disp_req_i.writes_vreg) ? {N_LANES{1'b1}} : '0;
+          lane_pending_q <= (legal_f && disp_req_i.writes_vreg &&
+                             !accept_masked_start) ? {N_LANES{1'b1}} : '0;
           op_q           <= op_f;
           vl_q           <= disp_req_i.vl;
           vta_q          <= disp_req_i.vtype[6];
+          vma_q          <= disp_req_i.vtype[7];
           altfmt_q       <= disp_req_i.vtype[8];
           scalar_q       <= disp_req_i.rs1[31:0];
+          lmul_regs_q    <= lmul_regs_f;
+          vstart_q       <= disp_req_i.vstart;
+          mask_en_q      <= disp_req_i.uses_mask && !is_cvt_f;
+          mask_reg_q     <= REG_W_L'(disp_req_i.pr_mask);
+          mask_bits_q    <= '0;
+          mask_fetch_q   <= accept_masked_start;
+          mk_cnt_q       <= '0;
+          mk_word_q      <= '0;
+          mk_cap_q       <= 1'b0;
+          mk_cap_lane_q  <= '0;
           src_q          <= disp_req_i.pr_src2_g.r[0];
           dst_q          <= disp_req_i.pr_dst_g.r[0];
           acc_q          <= disp_req_i.pr_old_g.r[0];
@@ -373,6 +517,26 @@ module sxrv_sfu #(
             restart_q    <= 1'b0;
             pass_q       <= 3'd0;
             acc_flags_q  <= '0;
+          end else if (mask_fetch_q) begin
+            if (mk_cap_q && drain_valid_i[mk_cap_lane_q])
+              for (int unsigned w = 0; w < MK_EPB; w++)
+                if ((int'(mk_word_q) + int'(w)) < int'(mk_words_c))
+                  mask_bits_q[(int'(mk_word_q) + int'(w)) * 64 +: 64] <=
+                      drain_data_i[mk_cap_lane_q][w * 64 +: 64];
+            if ((|mk_drain_en_o) && mk_drain_gnt_i) begin
+              if ((int'(mk_cnt_q) + MK_EPB) >= int'(mk_words_c))
+                mk_cnt_q <= mk_words_c;
+              else
+                mk_cnt_q <= MK_W'(int'(mk_cnt_q) + MK_EPB);
+              mk_word_q <= mk_cnt_q;
+              mk_cap_lane_q <= LANE_W_L'(int'(mk_cnt_q) / ELEMS);
+            end
+            mk_cap_q <= (|mk_drain_en_o) && mk_drain_gnt_i;
+            if (mk_done) begin
+              mask_fetch_q   <= 1'b0;
+              mk_cap_q       <= 1'b0;
+              lane_pending_q <= {N_LANES{1'b1}};
+            end
           end else if (sfu_start_next) begin
             lane_pending_q <= {N_LANES{1'b1}};
             restart_q      <= 1'b0;

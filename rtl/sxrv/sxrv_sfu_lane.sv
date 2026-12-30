@@ -39,6 +39,9 @@ module sxrv_sfu_lane #(
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_acc_i,
     input  logic [$clog2(2*ELEMS+1)-1:0] elems_i,
     input  logic                         vta_i,
+    input  logic                         vma_i,
+    input  logic [$clog2(2*ELEMS+1)-1:0] vstart_i,
+    input  logic [2*ELEMS-1:0]           mask_i,
     // Dedicated VRF read port (granule-addressed; data returns next cycle)
     output logic                         rd_en_o,
     output logic [$clog2(REGS)-1:0]      rd_reg_o,
@@ -110,6 +113,9 @@ module sxrv_sfu_lane_pwl #(
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_acc_i,
     input  logic [$clog2(2*ELEMS+1)-1:0] elems_i,
     input  logic                         vta_i,
+    input  logic                         vma_i,
+    input  logic [$clog2(2*ELEMS+1)-1:0] vstart_i,
+    input  logic [2*ELEMS-1:0]           mask_i,
     // Dedicated VRF read port (granule-addressed; data returns next cycle)
     output logic                         rd_en_o,
     output logic [$clog2(REGS)-1:0]      rd_reg_o,
@@ -151,18 +157,40 @@ module sxrv_sfu_lane_pwl #(
   localparam int unsigned RW = $clog2(REGS);
   localparam int unsigned GCW = EW + 1;
 
+  // Per-element policy: active body elements (vstart <= e < vl) whose
+  // predicate bit is set compute; prestart elements, mask-undisturbed inactive
+  // elements and tail-undisturbed elements preserve the old destination;
+  // everything else is agnostic (the SFU writes all-ones for an agnostic slot).
+  function automatic logic [1:0] elem_mode(
+      input int unsigned ee, input int unsigned elems,
+      input int unsigned vstart, input logic mm,
+      input logic vma, input logic vta);
+    logic comp, keep;
+    begin
+      comp = (ee >= vstart) && (ee < elems) && mm;
+      keep = 1'b0;
+      if (!comp) begin
+        if (ee < vstart)       keep = 1'b1;
+        else if (ee < elems)   keep = !vma;
+        else                   keep = !vta;
+      end
+      elem_mode = {keep, comp};
+    end
+  endfunction
+
+  // Granule mode: {high_keep, low_keep, high_c, low_c}.
   function automatic logic [3:0] gran_mode(
-      input logic [EW-1:0] gg, input logic [CW-1:0] elems, input logic vta);
-    logic low_c, high_c, need_src, need_old;
+      input logic [EW-1:0] gg, input logic [CW-1:0] elems,
+      input logic [CW-1:0] vstart, input logic [2*ELEMS-1:0] mask,
+      input logic vma, input logic vta);
+    logic [1:0] lm, hm;
     int unsigned li, hi;
     begin
       li = 2 * int'(gg);
       hi = li + 1;
-      low_c    = (li < int'(elems));
-      high_c   = (hi < int'(elems));
-      need_src = low_c || high_c;
-      need_old = !vta && (!low_c || !high_c);
-      gran_mode = {need_old, need_src, high_c, low_c};
+      lm = elem_mode(li, int'(elems), int'(vstart), mask[li], vma, vta);
+      hm = elem_mode(hi, int'(elems), int'(vstart), mask[hi], vma, vta);
+      gran_mode = {hm[1], lm[1], hm[0], lm[0]};
     end
   endfunction
 
@@ -190,6 +218,9 @@ module sxrv_sfu_lane_pwl #(
       logic [sxrv_pkg::PR_BITS-1:0] src_pr_q, dst_pr_q, acc_pr_q;
       logic [CW-1:0]       elems_q;
       logic                vta_q;
+      logic                vma_q;
+      logic [CW-1:0]       vstart_q;
+      logic [2*ELEMS-1:0]  mask_q;
       logic [EW-1:0]       g_q;
       logic [ELEM_BITS-1:0] src_q;
       logic [ELEM_BITS-1:0] res_q;
@@ -206,10 +237,21 @@ module sxrv_sfu_lane_pwl #(
       assign active_q = active_granules(elems_q, vta_q);
       assign last_g_w = active_q - 1'b1;
       assign last_g   = last_g_w[EW-1:0];
-      assign cur_m    = gran_mode(g_q, elems_q, vta_q);
+      assign cur_m    = gran_mode(g_q, elems_q, vstart_q, mask_q, vma_q, vta_q);
       assign has_next = (g_q < last_g);
       assign nxt_g    = g_q + 1'b1;
-      assign nxt_m    = gran_mode(nxt_g, elems_q, vta_q);
+      assign nxt_m    = gran_mode(nxt_g, elems_q, vstart_q, mask_q, vma_q, vta_q);
+
+      logic cur_low_c, cur_high_c, cur_low_keep, cur_high_keep;
+      logic cur_need_src, cur_need_old, cur_partial;
+      logic nxt_need_src, nxt_need_old, nxt_needs_read;
+      assign {cur_high_keep, cur_low_keep, cur_high_c, cur_low_c} = cur_m;
+      assign cur_need_src = cur_low_c || cur_high_c;
+      assign cur_need_old = cur_low_keep || cur_high_keep;
+      assign cur_partial  = cur_need_src && cur_need_old;
+      assign nxt_need_src = nxt_m[0] || nxt_m[1];
+      assign nxt_need_old = nxt_m[2] || nxt_m[3];
+      assign nxt_needs_read = nxt_need_src || nxt_need_old;
 
       // PWL execution pair: source data arriving or the latched source for a
       // partial granule whose old-vd read is arriving now.
@@ -254,29 +296,27 @@ module sxrv_sfu_lane_pwl #(
           .range_flags_i(range_flags1), .coeff_i(coeff_data_i[1]), .residual_i(residual1),
           .exp_adj_i(exp_adj1), .sign_i(sign1), .result_o(pwl_res1), .flags_o(pwl_flags1));
 
-      logic cur_partial;
-      assign cur_partial = cur_m[2] && cur_m[3]; // need_src && need_old
-
       // Combinational output formation for the granule being completed.
       logic [31:0] low_out, high_out;
       logic [4:0]  gran_flags;
       always_comb begin
-        low_out  = 32'd0;
-        high_out = 32'd0;
-        if ((state_q == S_DATA_FIRST) && !cur_partial) begin
-          if (cur_m[2]) begin // source path
-            low_out  = cur_m[0] ? pwl_res0 : 32'd0;
-            high_out = cur_m[1] ? pwl_res1 : 32'd0;
-          end else begin      // old-vd copy path
-            low_out  = rd_data_i[31:0];
-            high_out = rd_data_i[63:32];
+        low_out  = 32'hFFFF_FFFF;
+        high_out = 32'hFFFF_FFFF;
+        if (state_q == S_DATA_FIRST) begin
+          if (!cur_partial) begin
+            if (cur_low_c)         low_out  = pwl_res0;
+            else if (cur_low_keep) low_out  = rd_data_i[31:0];
+            if (cur_high_c)         high_out = pwl_res1;
+            else if (cur_high_keep) high_out = rd_data_i[63:32];
           end
         end else if (state_q == S_DATA_OLD) begin
-          low_out  = cur_m[0] ? pwl_res0 : rd_data_i[31:0];
-          high_out = cur_m[1] ? pwl_res1 : rd_data_i[63:32];
+          if (cur_low_c)         low_out  = pwl_res0;
+          else if (cur_low_keep) low_out  = rd_data_i[31:0];
+          if (cur_high_c)         high_out = pwl_res1;
+          else if (cur_high_keep) high_out = rd_data_i[63:32];
         end
-        gran_flags = (cur_m[0] ? pwl_flags0 : 5'd0) |
-                     (cur_m[1] ? pwl_flags1 : 5'd0);
+        gran_flags = (cur_low_c ? pwl_flags0 : 5'd0) |
+                     (cur_high_c ? pwl_flags1 : 5'd0);
       end
 
       // Write request: data granule or held result.
@@ -306,9 +346,11 @@ module sxrv_sfu_lane_pwl #(
         rd_elem_o = g_q;
         if (!flush_i) begin
           if (state_q == S_FETCH) begin
-            rd_en_o   = 1'b1;
-            rd_reg_o  = cur_m[2] ? RW'(src_pr_q) : RW'(acc_pr_q);
-            rd_elem_o = g_q;
+            if (cur_need_src || cur_need_old) begin
+              rd_en_o   = 1'b1;
+              rd_reg_o  = cur_need_src ? RW'(src_pr_q) : RW'(acc_pr_q);
+              rd_elem_o = g_q;
+            end
           end else if (state_q == S_FETCH_OLD) begin
             rd_en_o   = 1'b1;
             rd_reg_o  = RW'(acc_pr_q);
@@ -320,9 +362,9 @@ module sxrv_sfu_lane_pwl #(
           end else if (((state_q == S_DATA_FIRST) && !cur_partial && wr_accept_i) ||
                        ((state_q == S_DATA_OLD) && wr_accept_i) ||
                        ((state_q == S_WRITE) && wr_accept_i)) begin
-            if (has_next) begin
+            if (has_next && nxt_needs_read) begin
               rd_en_o   = 1'b1;
-              rd_reg_o  = nxt_m[2] ? RW'(src_pr_q) : RW'(acc_pr_q);
+              rd_reg_o  = nxt_need_src ? RW'(src_pr_q) : RW'(acc_pr_q);
               rd_elem_o = nxt_g;
             end
           end
@@ -340,6 +382,9 @@ module sxrv_sfu_lane_pwl #(
           acc_pr_q <= '0;
           elems_q <= '0;
           vta_q   <= 1'b0;
+          vma_q   <= 1'b0;
+          vstart_q <= '0;
+          mask_q  <= '1;
           g_q     <= '0;
           src_q   <= '0;
           res_q   <= '0;
@@ -357,6 +402,9 @@ module sxrv_sfu_lane_pwl #(
                 acc_pr_q <= pr_acc_i;
                 elems_q  <= elems_i;
                 vta_q    <= vta_i;
+                vma_q    <= vma_i;
+                vstart_q <= vstart_i;
+                mask_q   <= mask_i;
                 g_q      <= '0;
                 flags_q  <= '0;
                 if ((vta_i && (elems_i == '0)))
@@ -366,7 +414,10 @@ module sxrv_sfu_lane_pwl #(
               end
             end
             S_FETCH: begin
-              if (rd_accept_i) state_q <= S_DATA_FIRST;
+              if (!(cur_need_src || cur_need_old))
+                state_q <= S_DATA_FIRST;
+              else if (rd_accept_i)
+                state_q <= S_DATA_FIRST;
             end
             S_FETCH_OLD: begin
               if (rd_accept_i) state_q <= S_DATA_OLD;
@@ -385,7 +436,8 @@ module sxrv_sfu_lane_pwl #(
                   state_q <= S_DONE;
                 end else begin
                   g_q <= nxt_g;
-                  state_q <= next_rd_fire ? S_DATA_FIRST : S_FETCH;
+                  state_q <= !nxt_needs_read ? S_DATA_FIRST :
+                             (next_rd_fire ? S_DATA_FIRST : S_FETCH);
                 end
               end
             end
@@ -398,7 +450,8 @@ module sxrv_sfu_lane_pwl #(
                 state_q <= S_DONE;
               end else begin
                 g_q <= nxt_g;
-                state_q <= next_rd_fire ? S_DATA_FIRST : S_FETCH;
+                state_q <= !nxt_needs_read ? S_DATA_FIRST :
+                             (next_rd_fire ? S_DATA_FIRST : S_FETCH);
               end
             end
             S_WRITE: begin
@@ -407,7 +460,8 @@ module sxrv_sfu_lane_pwl #(
                   state_q <= S_DONE;
                 end else begin
                   g_q <= nxt_g;
-                  state_q <= next_rd_fire ? S_DATA_FIRST : S_FETCH;
+                  state_q <= !nxt_needs_read ? S_DATA_FIRST :
+                             (next_rd_fire ? S_DATA_FIRST : S_FETCH);
                 end
               end
             end
@@ -449,6 +503,9 @@ module sxrv_sfu_lane_micro #(
     input  logic [sxrv_pkg::PR_BITS-1:0] pr_acc_i,
     input  logic [$clog2(2*ELEMS+1)-1:0] elems_i,
     input  logic                         vta_i,
+    input  logic                         vma_i,
+    input  logic [$clog2(2*ELEMS+1)-1:0] vstart_i,
+    input  logic [2*ELEMS-1:0]           mask_i,
     // Dedicated VRF read port (granule-addressed; data returns next cycle)
     output logic                         rd_en_o,
     output logic [$clog2(REGS)-1:0]      rd_reg_o,
@@ -490,18 +547,40 @@ module sxrv_sfu_lane_micro #(
   localparam int unsigned RW = $clog2(REGS);
   localparam int unsigned GCW = EW + 1;
 
+  // Per-element policy: active body elements (vstart <= e < vl) whose
+  // predicate bit is set compute; prestart elements, mask-undisturbed inactive
+  // elements and tail-undisturbed elements preserve the old destination;
+  // everything else is agnostic (the SFU writes all-ones for an agnostic slot).
+  function automatic logic [1:0] elem_mode(
+      input int unsigned ee, input int unsigned elems,
+      input int unsigned vstart, input logic mm,
+      input logic vma, input logic vta);
+    logic comp, keep;
+    begin
+      comp = (ee >= vstart) && (ee < elems) && mm;
+      keep = 1'b0;
+      if (!comp) begin
+        if (ee < vstart)       keep = 1'b1;
+        else if (ee < elems)   keep = !vma;
+        else                   keep = !vta;
+      end
+      elem_mode = {keep, comp};
+    end
+  endfunction
+
+  // Granule mode: {high_keep, low_keep, high_c, low_c}.
   function automatic logic [3:0] gran_mode(
-      input logic [EW-1:0] gg, input logic [CW-1:0] elems, input logic vta);
-    logic low_c, high_c, need_src, need_old;
+      input logic [EW-1:0] gg, input logic [CW-1:0] elems,
+      input logic [CW-1:0] vstart, input logic [2*ELEMS-1:0] mask,
+      input logic vma, input logic vta);
+    logic [1:0] lm, hm;
     int unsigned li, hi;
     begin
       li = 2 * int'(gg);
       hi = li + 1;
-      low_c    = (li < int'(elems));
-      high_c   = (hi < int'(elems));
-      need_src = low_c || high_c;
-      need_old = !vta && (!low_c || !high_c);
-      gran_mode = {need_old, need_src, high_c, low_c};
+      lm = elem_mode(li, int'(elems), int'(vstart), mask[li], vma, vta);
+      hm = elem_mode(hi, int'(elems), int'(vstart), mask[hi], vma, vta);
+      gran_mode = {hm[1], lm[1], hm[0], lm[0]};
     end
   endfunction
 
@@ -514,8 +593,9 @@ module sxrv_sfu_lane_micro #(
   endfunction
 
   // One element's reconstruction from its packed FMA result and the range
-  // metadata of its half.  Inactive elements become the old vd tail (vta=0)
-  // or zero (vta=1); special elements bypass the FMA and use the range value.
+  // metadata of its half.  Inactive elements keep the old vd value when the
+  // policy says undisturbed and write all-ones when agnostic; special elements
+  // bypass the FMA and use the range value.
   function automatic logic [36:0] micro_recon_half(
       input sfu_op_e op,
       input logic [31:0] fr,
@@ -524,8 +604,8 @@ module sxrv_sfu_lane_micro #(
       input logic special,
       input logic [31:0] spval,
       input logic active,
-      input logic [31:0] oldh,
-      input logic vta);
+      input logic keep_old,
+      input logic [31:0] oldh);
     logic [31:0] r, pin;
     logic [4:0]  fl;
     logic [36:0] rr;
@@ -535,7 +615,7 @@ module sxrv_sfu_lane_micro #(
       rr = '0;
       pin = fr;
       if (!active) begin
-        r = vta ? 32'h0 : oldh;
+        r = keep_old ? oldh : 32'hFFFF_FFFF;
       end else if (special) begin
         r = spval;
       end else begin
@@ -600,6 +680,9 @@ module sxrv_sfu_lane_micro #(
       logic [sxrv_pkg::PR_BITS-1:0] src_pr_q, dst_pr_q, acc_pr_q;
       logic [CW-1:0]       elems_q;
       logic                vta_q;
+      logic                vma_q;
+      logic [CW-1:0]       vstart_q;
+      logic [2*ELEMS-1:0]  mask_q;
       logic [EW-1:0]       g_q;
       logic [ELEM_BITS-1:0] src_q, old_q;
       logic [31:0]         low_res_q, high_res_q;
@@ -616,9 +699,15 @@ module sxrv_sfu_lane_micro #(
       assign active_q = active_granules(elems_q, vta_q);
       assign last_g_w = active_q - 1'b1;
       assign last_g   = last_g_w[EW-1:0];
-      assign cur_m    = gran_mode(g_q, elems_q, vta_q);
+      assign cur_m    = gran_mode(g_q, elems_q, vstart_q, mask_q, vma_q, vta_q);
       assign has_next = (g_q < last_g);
       assign nxt_g    = g_q + 1'b1;
+
+      logic cur_low_c, cur_high_c, cur_low_keep, cur_high_keep;
+      logic cur_need_src, cur_need_old;
+      assign {cur_high_keep, cur_low_keep, cur_high_c, cur_low_c} = cur_m;
+      assign cur_need_src = cur_low_c || cur_high_c;
+      assign cur_need_old = cur_low_keep || cur_high_keep;
 
       // Both SEW-32 elements of the granule are reduced in parallel.  The
       // packed FMA cell computes both halves in one operation; active halves
@@ -654,8 +743,8 @@ module sxrv_sfu_lane_micro #(
       assign coeff_seg_o[1] = seg_hi;
 
       logic calc_lo, calc_hi, any_calc;
-      assign calc_lo  = cur_m[0] && !special_lo;
-      assign calc_hi  = cur_m[1] && !special_hi;
+      assign calc_lo  = cur_low_c && !special_lo;
+      assign calc_hi  = cur_high_c && !special_hi;
       assign any_calc = calc_lo || calc_hi;
 
       // Micro-sequenced packed FMA/ADD requests through the lane's FP macro.
@@ -701,9 +790,11 @@ module sxrv_sfu_lane_micro #(
         rd_elem_o = g_q;
         if (!flush_i) begin
           if (state_q == M_FETCH) begin
-            rd_en_o   = 1'b1;
-            rd_reg_o  = cur_m[2] ? RW'(src_pr_q) : RW'(acc_pr_q);
-            rd_elem_o = g_q;
+            if (cur_need_src || cur_need_old) begin
+              rd_en_o   = 1'b1;
+              rd_reg_o  = cur_need_src ? RW'(src_pr_q) : RW'(acc_pr_q);
+              rd_elem_o = g_q;
+            end
           end else if (state_q == M_FETCH_OLD) begin
             rd_en_o   = 1'b1;
             rd_reg_o  = RW'(acc_pr_q);
@@ -725,11 +816,11 @@ module sxrv_sfu_lane_micro #(
       logic [36:0] recon_lo, recon_hi;
       always_comb begin
         recon_lo = micro_recon_half(op_q, fp_res_q[31:0], exp_adj_lo, sign_lo,
-                                    special_lo, special_val_lo, cur_m[0],
-                                    old_q[31:0], vta_q);
+                                    special_lo, special_val_lo, cur_low_c,
+                                    cur_low_keep, old_q[31:0]);
         recon_hi = micro_recon_half(op_q, fp_res_q[63:32], exp_adj_hi, sign_hi,
-                                    special_hi, special_val_hi, cur_m[1],
-                                    old_q[63:32], vta_q);
+                                    special_hi, special_val_hi, cur_high_c,
+                                    cur_high_keep, old_q[63:32]);
       end
 
       always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -741,6 +832,9 @@ module sxrv_sfu_lane_micro #(
           acc_pr_q <= '0;
           elems_q <= '0;
           vta_q   <= 1'b0;
+          vma_q   <= 1'b0;
+          vstart_q <= '0;
+          mask_q  <= '1;
           g_q     <= '0;
           src_q   <= '0;
           old_q   <= '0;
@@ -762,6 +856,9 @@ module sxrv_sfu_lane_micro #(
                 acc_pr_q <= pr_acc_i;
                 elems_q  <= elems_i;
                 vta_q    <= vta_i;
+                vma_q    <= vma_i;
+                vstart_q <= vstart_i;
+                mask_q   <= mask_i;
                 g_q      <= '0;
                 flags_q  <= '0;
                 fp_stat_q <= '0;
@@ -774,14 +871,17 @@ module sxrv_sfu_lane_micro #(
               end
             end
             M_FETCH: begin
-              if (rd_accept_i) state_q <= M_WAIT_FIRST;
+              if (!(cur_need_src || cur_need_old))
+                state_q <= M_EXEC;
+              else if (rd_accept_i)
+                state_q <= M_WAIT_FIRST;
             end
             M_WAIT_FIRST: begin
               if (rd_valid_i) begin
-                if (cur_m[2]) begin
+                if (cur_need_src) begin
                   src_q <= rd_data_i;
-                  if (cur_m[3]) state_q <= M_FETCH_OLD;
-                  else          state_q <= M_EXEC;
+                  if (cur_need_old) state_q <= M_FETCH_OLD;
+                  else              state_q <= M_EXEC;
                 end else begin
                   old_q <= rd_data_i;
                   state_q <= M_EXEC;
@@ -822,8 +922,8 @@ module sxrv_sfu_lane_micro #(
               low_res_q  <= recon_lo[31:0];
               high_res_q <= recon_hi[31:0];
               flags_q <= flags_q |
-                         (cur_m[0] ? range_flags_lo : 5'd0) |
-                         (cur_m[1] ? range_flags_hi : 5'd0) |
+                         (cur_low_c ? range_flags_lo : 5'd0) |
+                         (cur_high_c ? range_flags_hi : 5'd0) |
                          recon_lo[36:32] | recon_hi[36:32] | fp_stat_q;
               state_q <= M_WRITE;
             end

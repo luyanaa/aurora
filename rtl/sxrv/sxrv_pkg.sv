@@ -1241,6 +1241,10 @@ package sxrv_pkg;
               d.op          = OP_VSFU;
               d.fu          = FU_SFU;
               d.writes_vreg = !((f6 == 6'd12) || (f6 == 6'd13));
+              // vm = 0 selects v0 as the per-element predicate for the arithmetic
+              // primitives (funct6 0..11).  The table-directory operations (12/13)
+              // still require vm = 1 and the SFU rejects a masked table access.
+              d.uses_mask   = !instr[25] && d.writes_vreg;
               d.vs1         = instr[24:20];
             end
             C0_VLD_ACC: begin
@@ -2268,6 +2272,9 @@ package sxrv_pkg;
       // mask clears keeps the old destination, so the old mapping is a real source.  The
       // compare group has already returned above: its destination is the mask itself.
       if ((d.op == OP_VALU) && d.uses_mask && !vma) return 1'b1;
+      // 2a'. the same rule for a masked SFU primitive: under vma = 0 an inactive
+      // element keeps the old destination, so the old vd mapping is a real source.
+      if ((d.op == OP_VSFU) && d.uses_mask && !vma) return 1'b1;
       // 2a''. a nonzero vstart leaves the prestart elements undisturbed, so a renaming
       // implementation copies them from the old destination even when vta/vma are agnostic.
       if (d.writes_vreg && vstart_nz) return 1'b1;
