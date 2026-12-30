@@ -139,6 +139,8 @@ module sxrv_widen #(
   logic [3:0] epg_c;
   logic [31:0] cap_dst_c, vlmax_dst_c;
   logic [KW-1:0] k_eff_c;
+  logic [KW-1:0] last_k_c;
+  logic          one_dst_reg_c;
   logic          reg_hi_c;
   logic [LW-1:0] dl_c;
   logic [EW-1:0] dg_c;
@@ -160,8 +162,13 @@ module sxrv_widen #(
   end
 
   always_comb begin
-    k_eff_c  = (k_q < KW'(2 * NG)) ? k_q : '0;
-    reg_hi_c = (int'(k_eff_c) >= NG);
+    // Fractional LMUL has a single-register destination group (EMUL rounds up
+    // to one register); its flat destination stream is one register, not the
+    // two-register pair of an LMUL>=1 widening operation.
+    one_dst_reg_c = sxrv_pkg::sxrv_vtype_lmul_fractional(vtype_q);
+    last_k_c      = one_dst_reg_c ? KW'(NG) : KW'(2 * NG);
+    k_eff_c  = (k_q < last_k_c) ? k_q : '0;
+    reg_hi_c = one_dst_reg_c ? 1'b0 : (int'(k_eff_c) >= NG);
     dl_c     = LW'((int'(k_eff_c) % int'(NG)) / int'(ELEMS));
     dg_c     = EW'((int'(k_eff_c) % int'(NG)) % int'(ELEMS));
     j_nar_c  = KW'(int'(k_eff_c) / 2);
@@ -373,11 +380,11 @@ module sxrv_widen #(
           end
         end
         W_NEXT: begin
-          if (int'(k_q) >= 2 * NG) begin
+          if (int'(k_q) >= int'(last_k_c)) begin
             state_q <= W_DONE;
           end else if (!write_any_c) begin
-            if (int'(k_q) + 1 >= 2 * NG) state_q <= W_DONE;
-            else                         k_q     <= k_q + 1'b1;
+            if (int'(k_q) + 1 >= int'(last_k_c)) state_q <= W_DONE;
+            else                                 k_q     <= k_q + 1'b1;
           end else if (need_s2_c) begin
             state_q <= W_SRC2_REQ;
           end else if (need_s1_c) begin
@@ -421,7 +428,7 @@ module sxrv_widen #(
         end
         W_WRITE: begin
           if (wr_accept_i[dl_c]) begin
-            if (int'(k_q) + 1 >= 2 * NG) begin
+            if (int'(k_q) + 1 >= int'(last_k_c)) begin
               state_q <= W_DONE;
             end else begin
               k_q     <= k_q + 1'b1;

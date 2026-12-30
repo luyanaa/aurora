@@ -404,6 +404,13 @@ module tb_sxrv_diff;
     return {f6, 1'b1, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
   endfunction
 
+  function automatic logic [31:0] enc_vop_vm(input logic [5:0] f6, input logic vm,
+                                            input logic [2:0] f3,
+                                            input logic [4:0] vd, input logic [4:0] vs2,
+                                            input logic [4:0] vs1);
+    return {f6, vm, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
   function automatic logic [31:0] enc_vnclip_wi(input logic [4:0] vd,
                                                input logic [4:0] vs2,
                                                input logic [4:0] imm);
@@ -2695,6 +2702,307 @@ module tb_sxrv_diff;
               (free_pr == 8'(sxrv_pkg::VRF_PHYS_SIM - sxrv_pkg::ARCH_VREGS)));
       end
 
+      // ---- masked multi-pass widening/narrowing and fractional LMUL ----
+      begin : cross_group_masked_fractional
+        localparam logic [31:0] WK_SRC64 = 32'h8002_4000;
+        localparam logic [31:0] WK_OLD64 = 32'h8002_6000;
+        localparam logic [31:0] WK_OUT64 = 32'h8002_8000;
+        localparam logic [31:0] WK_A32   = 32'h8002_A000;
+        localparam logic [31:0] WK_B32   = 32'h8002_B000;
+        localparam logic [31:0] WK_OLD32 = 32'h8002_C000;
+        localparam logic [31:0] WK_OUT32 = 32'h8002_D000;
+        localparam logic [31:0] WK_MASK  = 32'h8002_E000;
+        logic [31:0] mv, gotm;
+        logic [63:0] unused_k;
+        bit lok_k;
+        logic [63:0] mv64, gotm64;
+        bit mbit;
+        int unsigned k;
+        logic [15:0] a0, a1, b0, b1;
+        logic [31:0] ow, gotw;
+        logic [15:0] e0, e1;
+
+        // (A) Masked LMUL2 narrowing at SEW32: EMUL=4 source group -> LMUL2 dest
+        // group, VL=700 crossing both destination passes; vma=0/vta=0.
+        for (k = 0; k < 1024; k++)
+          wr64(WK_SRC64 + 8*k, 64'h0000_0001_0000_0000 + 64'(k * 3));
+        for (k = 0; k < 1024; k++)
+          wr32(WK_OLD32 + 4*k, 32'hA000_0000 + 32'(k));
+        for (k = 0; k < 32; k++) begin
+          mv = 32'd0;
+          for (int unsigned b = 0; b < 32; b++) begin
+            automatic int unsigned gg = k * 32 + b;
+            if ((gg < 700) && ((gg % 4) != 0)) mv[b] = 1'b1;
+          end
+          wr32(WK_MASK + 4*k, mv);
+        end
+        vset_config(64'd1024, 8'hDA); // SEW64 LMUL4 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(WK_SRC64), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1024, 8'hD1); // SEW32 LMUL2 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WK_OLD32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd128, 8'hC0); // SEW8 LMUL1 ta,ma, 128 bytes = 1024 bits
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(WK_MASK), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd700, 8'h11); // SEW32 LMUL2, vta=0 vma=0
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VNSRL, 1'b0, sxrv_pkg::F3_OPIVI,
+                              5'd2, 5'd4, 5'd1),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WK_OUT32), 64'd0,
+                   unused_k, lok_k);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(WK_OUT32 + 2048), 64'd0,
+                   unused_k, lok_k);
+        bad = 0;
+        for (k = 0; k < 1024; k++) begin
+          rd32(WK_OUT32 + 4*k, gotm);
+          mbit = (k < 700) && ((k % 4) != 0);
+          if (mbit) mv = 32'((64'h0000_0001_0000_0000 + 64'(k * 3)) >> 1);
+          else      mv = 32'hA000_0000 + 32'(k);
+          if (gotm !== mv) bad++;
+        end
+        check("targeted: masked LMUL2 vnsrl uses per-pass v0 mask and preserves holes",
+              bad == 0);
+
+        // (B) Masked LMUL2 widening at SEW32: LMUL2 sources -> EMUL=4 dest
+        // group, VL=700 across both passes; vma=0/vta=0 old-group preservation.
+        for (k = 0; k < 1024; k++) begin
+          wr32(WK_A32 + 4*k, 32'hF000_0000 + 32'(k * 13));
+          wr32(WK_B32 + 4*k, 32'h2000_0000 + 32'(k * 17));
+          wr64(WK_OLD64 + 8*k, 64'hC000_0000_0000_0000 + 64'(k));
+        end
+        for (k = 0; k < 32; k++) begin
+          mv = 32'd0;
+          for (int unsigned b = 0; b < 32; b++) begin
+            automatic int unsigned gg = k * 32 + b;
+            if ((gg < 700) && ((gg % 5) != 0)) mv[b] = 1'b1;
+          end
+          wr32(WK_MASK + 4*k, mv);
+        end
+        vset_config(64'd1024, 8'hD1);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd12, 5'd10), 64'(WK_A32), 64'd0,
+                   unused_k, lok_k);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd14, 5'd10), 64'(WK_B32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1024, 8'hDA);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd8, 5'd10), 64'(WK_OLD64), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd128, 8'hC0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(WK_MASK), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd700, 8'h11);
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VWADDU, 1'b0, sxrv_pkg::F3_OPMVV,
+                              5'd8, 5'd12, 5'd14),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd256, 8'hD8);
+        for (int unsigned r = 0; r < 4; r++)
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'(8 + r), 5'd10),
+                     64'(WK_OUT64 + 2048*r), 64'd0, unused_k, lok_k);
+        bad = 0;
+        for (k = 0; k < 1024; k++) begin
+          rd64(WK_OUT64 + 8*k, gotm64);
+          mbit = (k < 700) && ((k % 5) != 0);
+          if (mbit)
+            mv64 = 64'(32'hF000_0000 + 32'(k * 13)) +
+                   64'(32'h2000_0000 + 32'(k * 17));
+          else
+            mv64 = 64'hC000_0000_0000_0000 + 64'(k);
+          if (gotm64 !== mv64) bad++;
+        end
+        check("targeted: masked LMUL2 vwaddu uses per-pass v0 mask and preserves old dest",
+              bad == 0);
+
+        // (C) Fractional LMUL=1/2 masked narrowing at SEW32, VL=200 (VLMAX=256).
+        // One source register holds all 256 source elements; the single destination
+        // register has 512-element physical capacity and vta=0 preserves the tail.
+        for (k = 0; k < 256; k++)
+          wr64(WK_SRC64 + 8*k, 64'h0000_0001_0000_0000 + 64'(k * 3));
+        for (k = 0; k < 512; k++)
+          wr32(WK_OLD32 + 4*k, 32'hA000_0000 + 32'(k));
+        for (k = 0; k < 16; k++) begin
+          mv = 32'd0;
+          for (int unsigned b = 0; b < 32; b++) begin
+            automatic int unsigned gg = k * 32 + b;
+            if ((gg < 200) && ((gg % 3) != 0)) mv[b] = 1'b1;
+          end
+          wr32(WK_MASK + 4*k, mv);
+        end
+        vset_config(64'd256, 8'hD8); // SEW64 LMUL1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(WK_SRC64), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd512, 8'hD0); // SEW32 LMUL1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WK_OLD32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd64, 8'hC0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(WK_MASK), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd200, 8'h17); // SEW32 LMUL=1/2 vta=0 vma=0
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VNSRL, 1'b0, sxrv_pkg::F3_OPIVI,
+                              5'd2, 5'd4, 5'd1),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WK_OUT32), 64'd0,
+                   unused_k, lok_k);
+        bad = 0;
+        for (k = 0; k < 512; k++) begin
+          rd32(WK_OUT32 + 4*k, gotm);
+          mbit = (k < 200) && ((k % 3) != 0);
+          if (mbit) mv = 32'((64'h0000_0001_0000_0000 + 64'(k * 3)) >> 1);
+          else      mv = 32'hA000_0000 + 32'(k);
+          if (gotm !== mv) bad++;
+        end
+        check("targeted: fractional LMUL1/2 masked vnsrl uses one source group and preserves tail",
+              bad == 0);
+
+        // (D) Fractional LMUL=1/2 masked widening at SEW32, VL=200.
+        for (k = 0; k < 256; k++) begin
+          wr32(WK_A32 + 4*k, 32'h1000_0000 + 32'(k * 3));
+          wr32(WK_B32 + 4*k, 32'h0200_0000 + 32'(k * 5));
+          wr64(WK_OLD64 + 8*k, 64'hC000_0000_0000_0000 + 64'(k));
+        end
+        for (k = 0; k < 16; k++) begin
+          mv = 32'd0;
+          for (int unsigned b = 0; b < 32; b++) begin
+            automatic int unsigned gg = k * 32 + b;
+            if ((gg < 200) && ((gg % 3) != 0)) mv[b] = 1'b1;
+          end
+          wr32(WK_MASK + 4*k, mv);
+        end
+        vset_config(64'd256, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(WK_A32), 64'd0,
+                   unused_k, lok_k);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd6, 5'd10), 64'(WK_B32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(WK_OLD64), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd64, 8'hC0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(WK_MASK), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd200, 8'h17);
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VWADDU, 1'b0, sxrv_pkg::F3_OPMVV,
+                              5'd2, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd256, 8'hD8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(WK_OUT64), 64'd0,
+                   unused_k, lok_k);
+        bad = 0;
+        for (k = 0; k < 256; k++) begin
+          rd64(WK_OUT64 + 8*k, gotm64);
+          mbit = (k < 200) && ((k % 3) != 0);
+          if (mbit)
+            mv64 = 64'(32'h1000_0000 + 32'(k * 3)) +
+                   64'(32'h0200_0000 + 32'(k * 5));
+          else
+            mv64 = 64'hC000_0000_0000_0000 + 64'(k);
+          if (gotm64 !== mv64) bad++;
+        end
+        check("targeted: fractional LMUL1/2 masked vwaddu uses one dest group and preserves tail",
+              bad == 0);
+
+        // (E) Fractional LMUL=1/4 masked widening at SEW16, VL=200: source
+        // elements span a 16-bit register while the widened destination spans
+        // two 32-bit lanes; tail preservation covers the rest of the physical
+        // destination register.
+        for (k = 0; k < 256; k += 2) begin
+          a0 = 16'(k); a1 = 16'(k + 1);
+          b0 = 16'h0400 + 16'(k); b1 = 16'h0400 + 16'(k + 1);
+          wr32(WK_A32 + 2*k, {a1, a0});
+          wr32(WK_B32 + 2*k, {b1, b0});
+        end
+        for (k = 0; k < 512; k++)
+          wr32(WK_OLD32 + 4*k, 32'hB000_0000 + 32'(k));
+        for (k = 0; k < 8; k++) begin
+          mv = 32'd0;
+          for (int unsigned b = 0; b < 32; b++) begin
+            automatic int unsigned gg = k * 32 + b;
+            if ((gg < 200) && ((gg % 3) != 0)) mv[b] = 1'b1;
+          end
+          wr32(WK_MASK + 4*k, mv);
+        end
+        vset_config(64'd256, 8'h0E); // SEW16 LMUL=1/4 vta=0 vma=0
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd4, 5'd10), 64'(WK_A32), 64'd0,
+                   unused_k, lok_k);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd6, 5'd10), 64'(WK_B32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WK_OLD32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd32, 8'hC0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(WK_MASK), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd200, 8'h0E);
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VWADDU, 1'b0, sxrv_pkg::F3_OPMVV,
+                              5'd2, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WK_OUT32), 64'd0,
+                   unused_k, lok_k);
+        bad = 0;
+        for (k = 0; k < 512; k++) begin
+          rd32(WK_OUT32 + 4*k, gotm);
+          mbit = (k < 200) && ((k % 3) != 0);
+          if (mbit)
+            mv = 32'(16'(k)) + 32'(16'h0400 + 16'(k));
+          else
+            mv = 32'hB000_0000 + 32'(k);
+          if (gotm !== mv) bad++;
+        end
+        check("targeted: fractional LMUL1/4 masked vwaddu SEW16 maps lanes and preserves tail",
+              bad == 0);
+
+        // (F) Fractional LMUL=1/4 masked narrowing at SEW16, VL=200: the
+        // destination register capacity is 1024 halfwords; active elements span
+        // one halfword granule view and the tail/low lanes keep old values.
+        for (k = 0; k < 200; k++)
+          wr32(WK_A32 + 4*k, 32'h0001_0000 + 32'(k * 5));
+        for (k = 0; k < 512; k++) begin
+          e0 = 16'hB000 + 16'(2*k);
+          e1 = 16'hB000 + 16'(2*k + 1);
+          wr32(WK_OLD32 + 4*k, {e1, e0});
+        end
+        for (k = 0; k < 8; k++) begin
+          mv = 32'd0;
+          for (int unsigned b = 0; b < 32; b++) begin
+            automatic int unsigned gg = k * 32 + b;
+            if ((gg < 200) && ((gg % 3) != 0)) mv[b] = 1'b1;
+          end
+          wr32(WK_MASK + 4*k, mv);
+        end
+        vset_config(64'd200, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(WK_A32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd1024, 8'hC8); // SEW16 LMUL1 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd2, 5'd10), 64'(WK_OLD32), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd32, 8'hC0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(WK_MASK), 64'd0,
+                   unused_k, lok_k);
+        vset_config(64'd200, 8'h0E);
+        issue_word(enc_vop_vm(sxrv_pkg::F6_VNSRL, 1'b0, sxrv_pkg::F3_OPIVI,
+                              5'd2, 5'd4, 5'd1),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd1024, 8'hC8);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_16, 5'd2, 5'd10), 64'(WK_OUT32), 64'd0,
+                   unused_k, lok_k);
+        bad = 0;
+        for (k = 0; k < 512; k++) begin
+          rd32(WK_OUT32 + 4*k, gotw);
+          for (int unsigned h = 0; h < 2; h++) begin
+            automatic int unsigned ee = 2*k + h;
+            mbit = (ee < 200) && ((ee % 3) != 0);
+            if (mbit)
+              e0 = 16'((32'h0001_0000 + 32'(ee * 5)) >> 1);
+            else
+              e0 = 16'hB000 + 16'(ee);
+            if (gotw[16*h +: 16] !== e0) bad++;
+          end
+        end
+        check("targeted: fractional LMUL1/4 masked vnsrl SEW16 maps lanes and preserves tail",
+              bad == 0);
+      end
+
     end
 
     $display("---------------------------------------------");
@@ -2705,7 +3013,7 @@ module tb_sxrv_diff;
   end
 
   initial begin
-    #4000000;
+    #10000000;
     $display("FAIL tb_sxrv_diff: timeout");
     $finish;
   end

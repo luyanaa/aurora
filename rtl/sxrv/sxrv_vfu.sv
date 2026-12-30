@@ -612,16 +612,12 @@ module sxrv_vfu #(
                         (lmul8_now != 7'd0) &&
                         !(disp_req_i.uses_mask && op_is_fp_now) &&
                         !(narrow_now && (disp_req_i.vtype[5:3] > 3'b010)) &&
-                        !(widen_now && (disp_req_i.vtype[5:3] > 3'b010)) &&
-                        // The cross-lane narrowing/widening engines run one base-LMUL
-                        // pass at a time.  LMUL=1 uses one pass (and supports masks);
-                        // unmasked LMUL=2/4 run multiple passes.  Fractional LMUL has an
-                        // EMUL below one register and LMUL=8 would need EMUL=16, so both
-                        // remain precise faults.
-                        !((narrow_now || widen_now) &&
-                          !((lmul8_now == 7'd8) ||
-                            (!disp_req_i.uses_mask && (lmul_regs_now > 4'd1) &&
-                             (lmul_regs_now <= 4'd4))));
+                        !(widen_now && (disp_req_i.vtype[5:3] > 3'b010));
+  // The cross-lane narrowing/widening engines run one base-LMUL pass at a
+  // time and consume the per-pass mask slice: LMUL=1/2/4 run one/two/four
+  // passes (masked or unmasked), fractional LMUL runs one pass over its
+  // single-register groups, and LMUL=8 (EMUL=16) is already refused by the
+  // group legality check in sxrv_lane_supported.
   // Masked cross-lane operations fetch the full packed v0 mask before the first pass,
   // and sxrv_perm indexes it by the global element index across both passes and group
   // members.  Masked LMUL>1 reductions/permutations therefore execute on the same path.
@@ -807,6 +803,14 @@ module sxrv_vfu #(
       acc_lane    = grp_old_q.r[lane_pass];
       dst_hi_lane = grp_dst_q.r[1];
       acc_hi_lane = grp_old_q.r[1];
+    end
+    // A fractional LMUL widening/narrowing group occupies one architectural
+    // register, not a pair.  Tie the high members to the low one so the lane
+    // readiness table and the expansion engines never see an unallocated r[1].
+    if (sxrv_pkg::sxrv_vtype_lmul_fractional(op_vtype)) begin
+      src2_hi_lane = src2_lane;
+      dst_hi_lane  = dst_lane;
+      acc_hi_lane  = acc_lane;
     end
   end
 

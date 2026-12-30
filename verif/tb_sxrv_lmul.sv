@@ -241,6 +241,39 @@ module tb_sxrv_lmul;
             (sxrv_instr_groups(opw, vf).src2_n == 4'd1));
     end
 
+    // Fractional SEW16/8 widening and narrowing groups, masked LMUL=2 groups,
+    // and the reserved EMUL=16 LMUL=8 widening boundary.
+    begin
+      logic [63:0] vf16 = vt(3'b001, 3'b110); // SEW16 LMUL1/4
+      logic [63:0] vf8  = vt(3'b000, 3'b101); // SEW8 LMUL1/8
+      logic [63:0] v2   = vt(3'b010, 3'b001); // SEW32 LMUL2
+      logic [63:0] v8   = vt(3'b010, 3'b011); // SEW32 LMUL8
+      logic [31:0] opn, opw, mopn, mopw;
+      opn  = enc_vop(F6_VNSRL, F3_OPIVV, 5'd2, 5'd4, 5'd6);
+      opw  = enc_vop(F6_VWADDU, F3_OPMVV, 5'd2, 5'd4, 5'd6);
+      mopn = {F6_VNSRL, 1'b0, 5'd4, 5'd1, F3_OPIVI, 5'd2, OPC_OP_V};
+      mopw = {F6_VWADDU, 1'b0, 5'd12, 5'd14, F3_OPMVV, 5'd8, OPC_OP_V};
+      check("fractional SEW16 narrow/widen groups are one register at LMUL1/4",
+            sxrv_instr_group_ok(opn, vf16) && sxrv_instr_group_ok(opw, vf16) &&
+            (sxrv_instr_groups(opn, vf16).dst_n == 4'd1) &&
+            (sxrv_instr_groups(opn, vf16).src2_n == 4'd1) &&
+            (sxrv_instr_groups(opw, vf16).dst_n == 4'd1) &&
+            (sxrv_instr_groups(opw, vf16).src2_n == 4'd1));
+      check("fractional SEW8 narrow/widen groups are one register at LMUL1/8",
+            sxrv_instr_group_ok(opn, vf8) && sxrv_instr_group_ok(opw, vf8) &&
+            (sxrv_instr_groups(opn, vf8).dst_n == 4'd1) &&
+            (sxrv_instr_groups(opw, vf8).dst_n == 4'd1));
+      check("masked LMUL2 narrow/widen groups remain legal",
+            sxrv_instr_group_ok(mopn, v2) && sxrv_instr_group_ok(mopw, v2) &&
+            (sxrv_instr_groups(mopn, v2).dst_n == 4'd2) &&
+            (sxrv_instr_groups(mopn, v2).src2_n == 4'd4) &&
+            (sxrv_instr_groups(mopw, v2).dst_n == 4'd4) &&
+            (sxrv_instr_groups(mopw, v2).src2_n == 4'd2));
+      check("LMUL8 widening EMUL=16 destination group is reserved",
+            !sxrv_instr_group_ok(enc_vop(F6_VWADDU, F3_OPMVV, 5'd8, 5'd16, 5'd24), v8) &&
+            !sxrv_instr_group_ok(enc_vop(F6_VWADDU_W, F3_OPMVV, 5'd8, 5'd8, 5'd24), v8));
+    end
+
     // Widening group / overlap generalization.
     begin
       logic [63:0] v2 = vt(3'b010, 3'b001);

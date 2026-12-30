@@ -266,12 +266,19 @@ preserves prestart/mask-undisturbed/tail-undisturbed elements from the old
 destination, and writes all-ones agnostic slots.  Masked conversions and table
 operations remain precise faults; the SFU prefetch bypasses the VFU mask cache.
 Tests cover masked LMUL1/LMUL2 rcp, vstart, vma/vta policy and conversion
-faults.  Conversion LMUL>1, masked FP8 conversions, masked/fractional LMUL
-widen/narrow, LMUL=8 widen/narrow, widening reductions and HOLSU widths below
-SEW64 remain boundaries. Current counts: lane 166 / core 918 / differential
-123; `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
+faults.  §21.31 enables masked LMUL=2/4 and fractional LMUL widening/narrowing:
+the VFU removes the extra dispatch restriction, per-pass packed mask slices and
+`vl`/`vstart` clamping feed the existing engines, fractional high group
+pointers are tied to the single register, and `sxrv_widen` walks a
+one-register destination stream for fractional groups.  Tests cover masked
+LMUL2 `vnsrl`/`vwaddu`, fractional LMUL1/2 SEW32 masked narrow/widen and
+fractional LMUL1/4 SEW16 masked widen/narrow with lane/mask/tail checks.
+Conversion LMUL>1, masked FP8 conversions, LMUL=8 widen/narrow (EMUL=16
+reserved), widening reductions and HOLSU widths below SEW64 remain boundaries.
+Current counts: lane 166 / core 918 / differential 129; `sim-int-narrow`
+7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
-`sim-int-div` 1 428/0; `sim-lmul` 76/0; `sim-perm` 33/0; `sim-mask-cache`
+`sim-int-div` 1 428/0; `sim-lmul` 80/0; `sim-perm` 33/0; `sim-mask-cache`
 21/0; sequencer 345/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
 `soc-elab` clean.

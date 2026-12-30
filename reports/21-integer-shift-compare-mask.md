@@ -1979,3 +1979,74 @@ masked/fractional LMUL widening/narrowing, LMUL=8 widening/narrowing
 (EMUL=16 reserved), widening reductions, HOLSU indexed widths below SEW64,
 SFU mask prefetch bypassing the VFU mask cache, and the wider register-group
 legality/CSR integration items tracked in the roadmap.
+
+## 21.31 Masked multi-pass and fractional LMUL widening/narrowing
+
+### 21.31.1 VFU dispatch and per-pass mask alignment
+
+The widening and narrowing engines already had an element policy and per-engine
+mask inputs, but the VFU refused every cross-lane widen/narrow form except
+LMUL=1 and unmasked LMUL=2/4.  The extra dispatch restriction is removed:
+LMUL=1/2/4 now run one/two/four base-LMUL passes for both masked and unmasked
+forms, each pass consumes the corresponding slice of the full packed v0 mask
+fetched once by the VFU (`pass_packed_c`), and the per-pass `vl`/`vstart`
+clamping already present in the VFU is reused.  LMUL=8 remains refused by the
+register-group legality check because its EMUL=16 destination/source group is
+reserved.
+
+Fractional LMUL widening/narrowing groups occupy one architectural register
+(EMUL rounds up to one).  The VFU pointer selection now ties the high group
+members (`src2_hi`, `dst_hi`, `acc_hi`) to the low member for fractional LMUL,
+so the lane readiness table never starts an unallocated `r[1]` and the engines
+always see a defined single-register group.  The narrow engine's existing
+per-pass mask and element-policy paths work unchanged for a one-register
+source/destination group because the active destination granules all fall in
+the low-source half; tail granules only need the old destination or agnostic
+write.
+
+### 21.31.2 Fractional destination limit in the widen engine
+
+The widen engine modeled every operation as a two-register entity
+(`2*NG` destination granules) because LMUL>=1 widening has an EMUL=2*LMUL
+destination.  For fractional LMUL the destination is one register, so the
+engine now derives `one_dst_reg` from `vtype_q`: it walks only `NG` destination
+granules, never asserts the high-register write select, and uses the low
+destination/accumulator pointers for every pass.  The mask mapping is
+unchanged and correct in this mode because `reg_hi` is forced to zero; the
+per-element policy covers the full physical register capacity so `vta=0`
+preserves tail lanes and `vta=1` leaves them unwritten as before.
+
+### 21.31.3 Verification and remaining boundaries
+
+* `verif/tb_sxrv_lmul.sv`: 76 → **80 checks**.  Added group-legality checks
+  for fractional SEW16 LMUL=1/4 and SEW8 LMUL=1/8 narrow/widen one-register
+  groups, masked LMUL=2 narrow/widen group sizes, and reserved LMUL=8
+  widening (EMUL=16).
+* `verif/tb_sxrv_diff.sv`: 123 → **129 checks** through the full core path:
+  - masked LMUL2 SEW32 `vnsrl.wi` VL=700 with mask bits spanning both
+    destination passes and `vma=0`/`vta=0` hole/tail preservation;
+  - masked LMUL2 SEW32 `vwaddu.vv` VL=700 with per-pass v0 mask and old
+    destination preservation;
+  - fractional LMUL=1/2 SEW32 masked `vnsrl.wi` and `vwaddu.vv` VL=200,
+    including 512-element physical destination tail preservation;
+  - fractional LMUL=1/4 SEW16 masked `vwaddu.vv` VL=200 (source spans one
+    16-bit register, destination spans two 32-bit lanes) and masked
+    `vnsrl.wi` VL=200 (destination spans 1024 halfwords) with exact lane,
+    mask and tail checks.
+  The differential bench's timeout is raised from 4 ms to 10 ms because the
+  added directed cases push the existing 4 ms guard; no simulation failure
+  was involved in the change.
+* `rtl/sxrv/sxrv_vfu.sv`: dispatch gate accept masked LMUL=2/4 and fractional
+  LMUL widen/narrow; fractional high pointers tied low.
+* `rtl/sxrv/sxrv_widen.sv`: fractional one-register destination walk limit.
+
+Focused verification after this step: differential 129/0; `sim-lmul` 80/0;
+`sim-sfu` math 3/0, lane 12/0, micro 19/0, reduce 23/0; sequencer 345/0;
+lane 166/0; core 918/0; `sim-perm` 33/0; `sim-mask-cache` 21/0;
+`sim-fp8cvt` 103/0; `sim-shim` 83/0; `make lint` clean; `make drivers`
+64 modules; `make tc-encodings` 103/103; `make gen-check` clean.
+
+Remaining boundaries: conversion LMUL>1, masked FP8 conversions, LMUL=8
+widening/narrowing (EMUL=16 reserved), widening reductions, HOLSU indexed
+widths below SEW64, SFU mask prefetch bypassing the VFU mask cache, and the
+wider register-group legality/CSR integration items tracked in the roadmap.
