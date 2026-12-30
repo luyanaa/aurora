@@ -263,6 +263,8 @@ module sxrv_core #(
   // ---------------------------------------------------------------------------
   /* verilator lint_off UNUSEDSIGNAL */
   logic [1:0] seq_vxrm_csr;
+  logic       seq_retire_done_valid;
+  logic [sxrv_pkg::ID_W-1:0] seq_retire_done_id;
   /* verilator lint_on UNUSEDSIGNAL */
   sxrv_sequencer #(
       .DISP_PORTS (DISP_PORTS),
@@ -302,6 +304,8 @@ module sxrv_core #(
       .fault_tval_o   (fault_tval_o),
       .fault_cause_o  (fault_cause_o),
       .fault_vstart_o (fault_vstart_o),
+      .retire_done_valid_o(seq_retire_done_valid),
+      .retire_done_id_o   (seq_retire_done_id),
       .flush_o        (seq_kill),
       .arch_bm_o      (seq_arch_bm),
       .st_commit_valid_o(st_commit_valid),

@@ -87,6 +87,10 @@ module sxrv_cvxif_shim #(
     // belongs with - otherwise the SoC would know that something faulted and not why.
     output logic [3:0]                fault_cause_o,
     output logic [15:0]               fault_vstart_o,
+    // Successful architectural retirement, paired with the fault channel. The commit-stage
+    // gate holds a CVXIF instruction until this pulse names its transaction id.
+    output logic                      retire_done_valid_o,
+    output logic [sxrv_pkg::ID_W-1:0] retire_done_id_o,
 
     // ------------------------------------------------------------------ status
     output logic                      busy_o,
@@ -254,6 +258,8 @@ module sxrv_cvxif_shim #(
       .fault_tval_o      (fault_tval_o),
       .fault_cause_o     (fault_cause_o),
       .fault_vstart_o    (fault_vstart_o),
+      .retire_done_valid_o(retire_done_valid_o),
+      .retire_done_id_o  (retire_done_id_o),
       .disp_valid_o      (disp_valid_o),
       .disp_ready_i      (disp_ready_i),
       .disp_req_o        (disp_req_o),

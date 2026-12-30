@@ -7,7 +7,7 @@ directory holds the piece that attaches SX-RV to it.
 | --- | --- | --- |
 | `sxrv_cvxif_shim.sv` | The only module that knows both CVA6's packed CV-X-IF types and the sequencer's flat ports. Unpacks issue/register/commit, packs result, exports the fault channel. | Inside the CVA6 build only — it takes `x_issue_req_t` and friends as `parameter type`. |
 | `anchors.json` | The six attachment points: file, exact anchor line, required change, area. Checked by `scripts/check_anchors.py`. | — |
-| `patches/` | The seven overlay changes as unified diffs (id-stage, commit-stage, shim instantiation, translation authority, vector CSR passthrough and vector-VS state). Applied to a **copy** of the pinned commit. | `git apply -p1`, from the root of that copy. |
+| `patches/` | The eight overlay changes as unified diffs (id-stage, commit-stage, shim instantiation, translation authority, vector CSR passthrough, vector-VS state and the precise vector-fault commit gate). Applied to a **copy** of the pinned commit. | `git apply -p1`, from the root of that copy. |
 | `../scripts/apply_overlay.py` | Extracts the pinned commit with `git archive` into `build/cva6-overlay` and applies `patches/` in order. `--check` is the dry run. | — |
 
 ## Why an anchor map instead of a patch
@@ -28,7 +28,7 @@ The map says *where*; the patches say *what*, in the only form a compiler can an
 `apply_overlay.py --check` is the third check, next to `make anchors`: the map can still be
 accurate while the diff has drifted, and only an apply catches that.
 
-## The seven patches
+## The eight patches
 
 Applied in order from the root of a tree at the pinned commit. Every added line of the
 scalar-side patches sits inside `` `ifdef SXRV_CVXIF ``, which is off by default.
@@ -42,6 +42,7 @@ scalar-side patches sits inside `` `ifdef SXRV_CVXIF ``, which is off by default
 | `0005-sxrv-translation-authority.patch` | `core/csr_regfile.sv`, `core/cva6_pipeline.sv`, `core/cva6.sv` | +56 | Carries the scalar core's privilege state out to the vector memory path: `priv`, the *effective* data privilege after `MPRV`/`MPP`, the already-M-mode-aware `en_ld_st_translation`, `satp.PPN`, `ASID`, `SUM`, `MXR`, the raw `MPRV`/`MPP` bits and the `sfence.vma` pulse, as ten `sxrv_*` ports of `cva6`. No state and no logic: each line is an assign from a net that already existed, which is the point - `satp`, `MPRV`, `ASID` and `sfence.vma` stay implemented once, in the scalar core, and the vector side reads them instead of deriving a second copy that would have to agree forever. The `sfence` pulse is a whole-cache flush because `commit_stage` does not retain the fence's rs1/rs2. |
 | `0006-vector-csr-passthrough.patch` | `core/id_stage.sv`, `core/cva6.sv` | +20 | Claims SYSTEM CSR instructions naming the RVV vector CSR group (`vstart/vxsat/vxrm/vcsr/vl/vtype/vlenb`) in the ID stage and forwards them through CV-X-IF to the sequencer, which owns the vector CSR file in `CSR_INTERNAL` mode and serialises each access with the vector queue. Also exports `sxrv_vxrm_o`/`sxrv_vxsat_o` so the backend's fixed-point rounding mode and sticky saturation flag are software-visible. |
 | `0007-vector-vs-state.patch` | `core/id_stage.sv`, `core/commit_stage.sv`, `core/csr_regfile.sv`, `core/cva6_pipeline.sv` | +79 | Makes `mstatus.VS`/`sstatus.VS` and `SD` OS-visible: csr_regfile exports `vs_o`, consumes `dirty_vs_state_i`, marks VS Dirty and folds it into SD; commit_stage marks a non-faulting CVXIF vector commit dirty; id_stage takes `vs_i` and raises a precise illegal-instruction exception for any vector instruction or vector CSR access while VS=Off. The SoC target sets `RVV=1` in `rtl_cfg_pkg.sv` so the field is writable while the datapath remains behind CV-X-IF (`XFVec=0`). |
+| `0008-vector-fault-gate.patch` | `core/cva6.sv`, `core/cva6_pipeline.sv`, `core/commit_stage.sv` | +165 -9 | Wires the sequencer's precise-fault channel (`fault_valid`/`fault_id`/`fault_tval`/`fault_cause`) and the matching successful-retire pulse into the commit stage. A CVXIF instruction is held at the commit head until the sequencer retires it; per-transaction-id fault/done state means a younger vector fault that arrives while an older scalar instruction is committing stays pending until its own head, where the gate suppresses `commit_ack` and raises `exception_o` with the entry's own PC and the sequencer's cause/tval. The sequencer still records `vstart` in its architectural CSR on the fault. A registered `flush_ctrl_ex` kills the vector queue one cycle after a full redirect, avoiding a combinational loop through the retire gate; commit_stage clears its per-id tables on the same flush. |
 
 Why each hunk is this small:
 
@@ -85,12 +86,12 @@ Both belong in a proper sideband type at P1, at which point this table and the t
 - The gate's occupancy input is one bit (`no_st_pending_i`), not a count, so it sees empty
   or not-empty rather than "≤ 8 entries". The drain loop releases on empty or after eight
   cycles either way.
-- The fault channel the shim exports (`fault_valid` / `fault_id` / `fault_tval`) has no port
-  into `commit_stage`, so the *precise-fault* half of B3 is not in these patches. Before
-  the define is enabled in a simulator, the scoreboard assertion from
-  `reports/09-cva6-1i2p-integration.md` §12.2 is also still owed: a released slot must not
-  be reused before its id is retired, otherwise a late result can land on a younger
-  instruction.
+- The fault channel is wired to `commit_stage` by patch 0008, so the precise-fault half of
+  B3 is present. The scoreboard assertion from `reports/09-cva6-1i2p-integration.md` §12.2
+  is still owed separately: a released slot must not be reused before its id is retired,
+  otherwise a late result can land on a younger instruction. The CV-X-IF id width remains
+  three bits on the eight-entry SoC target against the sequencer's eight-bit id; the
+  low-bit match is safe because the commit gate holds every CVXIF entry until retirement.
 - `dma.2d` lives in `CUSTOM0` and is not claimed by 0001; it still reaches the sequencer
   through the generic illegal-to-`OFFLOAD` path.
 
@@ -123,7 +124,7 @@ the correction.
 | B1 | `core/cva6.sv` | No edit: `cvxif_req_o`/`cvxif_resp_i` already carry one issue per cycle to the shim. |
 | B2a | `core/frontend/frontend.sv` | `sxrv_macrofusion` between the instruction queue output and the entry handed to `id_stage`. |
 | B2b | `core/id_stage.sv` | No new architectural state: `vsetvli` is decoded on the SX-RV side, the 4-entry shadow lives beside the sequencer. Patch 0002 puts a speculative copy of it in `id_stage`. |
-| B3 | `core/commit_stage.sv` | Fault admission for vector memory operations; early release of a non-writing coprocessor slot. Patch 0003 implements the second half. |
+| B3 | `core/commit_stage.sv` | Precise vector-fault admission (patch 0008) and the Phase 1 early-release/store-gate pieces (patch 0003); a CVXIF entry commits only when the sequencer retires it successfully, or traps on its own PC with the sequencer's cause/tval. |
 | B4a | `core/load_store_unit.sv` | `sxrv_store_gate` in front of the vector port: drain ≤ 8 entries, no per-element CAM. |
 | B4b | `core/cva6_mmu/cva6_mmu.sv` | `sxrv_l2tlb` between the shared-TLB/PTW request path and `cva6_ptw`; the existing PTW is reused. |
 
@@ -131,7 +132,7 @@ the correction.
 
 ```
 python3 scripts/apply_overlay.py --check        # every patch still applies, deps/cva6 untouched
-python3 scripts/apply_overlay.py                # build/cva6-overlay: pinned commit + seven patches
+python3 scripts/apply_overlay.py                # build/cva6-overlay: pinned commit + eight patches
 python3 scripts/apply_overlay.py --dest /tmp/x  # somewhere else
 ```
 
@@ -142,8 +143,8 @@ copy needs them copied in, plus `rtl/sxrv/*.sv` on the file list for the two ins
 
 ## Status
 
-All six patches apply and elaborate; the CVA6 + shim + backend SoC image builds and
-runs end to end (`make soc-sim`, including the vector CSR smoke program), and the shim
-is compiled against CVA6's own packed CV-X-IF typedefs by `make sim-shim`. The
-area figures for these boundaries are pre-layout estimates recorded in
-`rtl/area/area_budget.csv`.
+All eight patches apply and elaborate; the CVA6 + shim + backend SoC image builds and
+runs end to end (`make soc-sim`, `make soc-vs`, and `make soc-trap` for the precise
+vector-fault/nonzero-vstart trap path), and the shim is compiled against CVA6's own
+packed CV-X-IF typedefs by `make sim-shim`. The area figures for these boundaries are
+pre-layout estimates recorded in `rtl/area/area_budget.csv`.

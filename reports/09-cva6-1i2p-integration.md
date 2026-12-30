@@ -145,7 +145,10 @@ the test.
   retires — one pulse, concurrent with `commit_valid`, which is what the RTL does and what
   `tb_sxrv_core` checks — and the commit-stage gate (B3) raises the exception and kills the
   transaction in that cycle. A vector load is admitted only after the head/tail check returned
-  `no_fault`, which is why the check has to happen at issue and not at completion.
+  `no_fault`, which is why the check has to happen at issue and not at completion. The gate
+  is now implemented by overlay patch 0008 (`reports/21` §21.39): it also carries
+  `fault_cause`/`retire_done` and holds a CVXIF entry at commit until retirement, so a
+  younger scalar exception cannot overtake an older vector fault and vice versa.
 - **Kill** is a conservative full flush: ids are allocated in issue order, so killing id
   `k` implies dropping `k` and everything younger. The price is paid only on traps and
   mispredicts; the alternative (per-entry id matching) buys little and complicates the

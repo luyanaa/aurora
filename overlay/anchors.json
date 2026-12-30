@@ -45,12 +45,12 @@
       "name": "commit path: issue-as-commit early release (Phase 1) and HBLSU fault admission (Phase 2)",
       "file": "core/commit_stage.sv",
       "anchor": "  assign pc_o = commit_instr_i[0].pc;",
-      "change": "Three changes live here: patch 0007 exports dirty_vs_state_o for retiring CVXIF vector operations; patch 0003 adds the Phase 1 early-release and store-gate pieces. (a) Early release, patch 0003: a coprocessor operation that writes no scalar register (fu == CVXIF, rd == 0) opens the commit slot without waiting for completion, so a 110-cycle vector access cannot block the scalar ROB; it needs no new port, which is what keeps the patch inside commit_stage.sv. (b) Fault admission, Phase 2: a vector memory operation must not commit before the HBLSU head/tail lookup returns no_fault. corrected: (b) needs fault_valid/fault_id/fault_tval as new commit_stage inputs, so it does not fit the no-new-port shape of (a) and is deliberately absent; the 10 kGE in the ledger covers both, and the split is recorded here so that the remaining 4 kGE of port and routing cost is not mistaken for headroom.",
+      "change": "Four changes live here: patch 0007 exports dirty_vs_state_o for retiring CVXIF vector operations; patch 0003 adds the Phase 1 early-release and store-gate pieces; patch 0008 adds the precise vector-fault gate. (a) Early release, patch 0003: a coprocessor operation that writes no scalar register (fu == CVXIF, rd == 0) opens the commit slot without waiting for completion; the shim acknowledges it with a synthetic we=0 result. corrected: patch 0008 now holds every CVXIF instruction at commit until the sequencer retires it (retire_done) or faults, because committing a non-writing vector op immediately cannot preserve precise faults with its PC/tval and all younger scalar instructions. (b) Fault admission/precision, patch 0008: fault_valid/fault_id/fault_tval/fault_cause and retire_done_valid/retire_done_id are new commit_stage inputs; per-transaction done/fault tables latch a fault that arrives while an older scalar is at the head, suppress commit_ack when the faulting entry reaches the head, and raise exception_o on that entry's PC. The sequencer still commits vstart in its CSR on the fault. A registered flush_ctrl_ex kills the vector queue one cycle after a full redirect, avoiding a combinational loop through the retire gate.",
       "sxrv_side": [
         "sxrv_sequencer"
       ],
-      "patch": "overlay/patches/0003-commit-stage-issue-as-commit.patch",
-      "area_kge": 6
+      "patch": "overlay/patches/0003-commit-stage-issue-as-commit.patch, overlay/patches/0008-vector-fault-gate.patch",
+      "area_kge": 10
     },
     {
       "id": "B4a",

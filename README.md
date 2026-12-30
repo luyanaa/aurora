@@ -318,13 +318,23 @@ adds generic RAT/VIQ group-slice synthesis (`rename_group_generic.py`):
 RAT 111.8k cells/704 FF/1 975 levels, 16-entry VIQ ready slice 990.2k cells/
 10.8k FF/808 levels, and replaces `prg_overlaps` early-return chain with a
 parallel 64-comparison reduction (leaf 3 511 cells/967 levels -> 1 269/14).
-Current counts: lane 166 / core 918 / differential 177; HOLSU 107/0;
+§21.39 wires the precise vector-fault channel into CVA6's commit-stage fault gate
+(overlay patch 0008), adds HBLSU load prestart and AXI read-error conversion to a
+cause-5 load access fault, and accepts `soc-trap` (21/0, 1153 cycles): two vector
+load faults with `vstart=128` and `tval=0x8100_0000`, handler re-execution preserving
+prestart elements 0..127 and loading 128..255 from a new base, and trap ordering
+`5,2,2,5` against older/younger illegal scalar instructions.  §21.40 completes
+GEMM+Softmax milestone 2: `vmwrite`-seeded accumulator -> `vmread` (no AXI traffic)
+-> VRF Softmax on eight elements, max error 5.662e-07 and mass 1.0000022
+(differential 180).  Existing SoC tests stay green with the commit gate:
+smoke 25/0, `soc-vs` 12/0, stream 11/0, gather 11/0.
+Current counts: lane 166 / core 918 / differential 180; HOLSU 107/0;
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
 `sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-perm` 33/0; `sim-mask-cache`
 21/0; sequencer 349/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
-`soc-elab` clean; `soc-vs` 12/0.
+`soc-elab` clean; `soc-vs` 12/0; `soc-trap` 21/0.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

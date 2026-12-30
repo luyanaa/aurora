@@ -2527,3 +2527,72 @@ generic-depth item (1 938-1 975 levels) and a stored group-bitmap VIQ ready
 scan is deferred until target-node STA; GEMM+Softmax milestones 2 and 3
 (matrix accumulator directly into RVV Softmax, then online Softmax with
 double-buffered matrix stream) remain follow-on integration.
+
+## 21.39 Precise vector-fault commit gate, nonzero-vstart loading and SoC trap acceptance
+
+The precise-fault half of the CVA6 commit boundary is now wired.  The sequencer exports
+`retire_done_valid_o`/`retire_done_id_o` beside the fault channel, and overlay patch
+`0008-vector-fault-gate.patch` carries the fault and done channels through the shim and
+`cva6_pipeline` into `commit_stage`.  A CVXIF instruction is held at the commit head
+until the sequencer retires it or reports a fault; per-transaction done/fault tables
+keep a younger vector fault pending while an older scalar instruction commits, and when
+the faulting entry reaches the head the gate suppresses `commit_ack_o` and raises
+`exception_o` with the entry's own PC and the sequencer's `cause`/`tval`.  The sequencer
+still commits the reported `vstart` in its architectural CSR, so a trap handler can read
+it with `csrr vstart` and resume the instruction.  A full pipeline redirect
+(`flush_ctrl_ex`) is exported and registered before killing the shim queue, avoiding a
+combinational loop through the retire gate; `commit_stage` clears its per-id tables on
+the same flush.
+
+On the memory side, HBLSU now honours load `vstart`: per-pass/per-lane prestart
+boundaries keep prestart elements out of the transfer, leave their fill strobes off and
+force the completion engine to copy them from the old destination mapping regardless of
+`vma`/`vta`; translation ranges and fault `vstart` include the pass and active-element
+offset.  A read `RRESP` error (SLVERR/DECERR) is no longer a simulation assertion: the
+unit latches the first failing beat's virtual address and restart element, quiesces all
+outstanding bursts, and completes with a precise cause-5 load access fault.  Write-side
+prestart and store bus-error conversion remain boundaries.
+
+`verif/toolchain/soc/soc_trap.S` (`make soc-trap`) exercises the full path on the
+patched CVA6 + Aurora SoC.  It runs a 256-element `vle64` from a base whose lanes 0/1
+are inside the 16 MiB memory model and whose lane 2 starts at `0x8100_0000`; the read
+error traps with cause 5, `tval = 0x8100_0000`, `vstart = 128`.  The handler changes the
+base to make lanes 2/3 address valid NEW data, keeps `vstart` for the retry, and the
+re-executed load preserves elements 0..127 from OLD while loading 128..255 from NEW.
+The same program checks ordering in both directions: a younger illegal scalar behind
+the vector load traps second (`cause` log `5,2`), and an older illegal scalar before a
+second vector load traps first (`2,5`).  The testbench verifies the four-entry trap log,
+the two vector-fault pulses, the final 256-element array through the memory back door
+and no failure code: **21 checks, 0 errors, 1153 cycles** (`faults=2`).  Existing SoC
+regressions remain green: `soc-sim` 25/0 (699 cycles), `soc-vs` 12/0 (1 321 cycles),
+`soc-stream` 11/0 (1 366 cycles) and `soc-gather` 11/0 (5 263 cycles).  Holding scalar
+commit behind CVXIF retirement costs these kernels some latency (the gate is the
+correctness boundary; decoupled speculative scalar commit is a later optimisation).
+
+## 21.40 GEMM+Softmax milestone 2: matrix accumulator through vmread into VRF Softmax
+
+Added a full-core differential (`verif/tb_sxrv_diff.sv`, 177 -> **180 checks**) that
+seeds matrix accumulator 3 half 0 from 32 FP32 words with `vmwrite.v`, reads the
+committed accumulator back into VRF with `vmread.v` (verified to emit no AXI traffic),
+and runs the single-row Softmax chain on the first eight elements of the destination
+register entirely in the VRF.  No intermediate matrix writeback to memory occurs; only
+the final normalized row is stored.  Against the eight-element FP32 reference the
+measured maximum absolute error is **5.662e-07** and the total mass **1.000002194**
+(checks require both within 1e-4).  This is milestone 2 of the GEMM+Softmax plan;
+milestone 3 (online Softmax with a double-buffered matrix stream) remains follow-on
+integration.
+
+Focused verification after this step: differential 180/0; core 918/0, lane 166/0,
+HBLSU 389/0 at three ST_FIFO depths, HOLSU 107/0, sequencer 349/0, peripherals 66/0,
+PTW 46/0, xlate 35/0, mask unit 27/0, HBLSU AR 40/0; `sim-lmul` 104/0; `sim-fp8cvt`
+103/0; `sim-shim` 83/0; `soc-trap` 21/0; `soc-vs` 12/0; `soc-sim` 25/0, `soc-stream`
+11/0, `soc-gather` 11/0; `make overlay` verifies all 8 patches; `make anchors` passes
+all 6 anchors; `make lint` clean; `make drivers` 64 modules; `make tc-encodings`
+103/103; `make gen-check` clean; `make ppa-check` clean; `make area` passes.
+
+Remaining boundaries after this step: precise ordering against asynchronous interrupts
+(and branch-mispredict killing of speculative vector entries) still needs interrupt
+integration beyond the scalar-exception ordering proven here; HBLSU store prestart and
+write bus-error faults are not yet converted; the RAT serial allocator and a stored
+group-bitmap VIQ ready scan remain the documented PPA timing targets; Softmax milestone
+3 (online Softmax with double-buffered matrix stream) remains follow-on work.

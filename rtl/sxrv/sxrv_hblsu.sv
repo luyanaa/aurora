@@ -56,8 +56,13 @@
 //   * a base address that is not bus-width aligned - not supported at all. The burst address is
 //     required to be 64-byte aligned, which is stricter than RVV's element alignment, and an
 //     unaligned base trips a check rather than being handled;
-//   * AXI SLVERR/DECERR - not converted to an architectural fault, and `vstart` restart is not
-//     implemented either.
+//   * AXI SLVERR/DECERR on a load R beat is converted to a precise load access fault
+//     (cause 5) with `tval` = the beat's address and `vstart` at the first active
+//     element of that beat; the unit quiesces the other outstanding bursts before
+//     completing.  Write-side bus errors remain a simulation check.
+//   * `vstart` prestart is honoured for loads: elements below vstart are not fetched
+//     and keep the old destination mapping, and the remaining elements resume normally.
+//     Store prestart (skipping elements below vstart) is still a boundary.
 //
 // The strict path that serves those cases is a second engine, sharing address generation and access
 // checks with the HOLSU rather than becoming a third LSU. Until it exists, a caller that needs
@@ -404,7 +409,9 @@ module sxrv_hblsu #(
   assign lmul_ok     = (lmul8 != 7'd0) && (lmul_regs_f >= 4'd1) && (lmul_regs_f <= 4'd8);
   assign width_ok    = (req_i.instr[14:12] == width_f3) && lmul_ok;
   // vstart >= vl means the instruction updates nothing; treat it as zero length so
-  // no burst, translation or fill is issued for the operation.
+  // no burst, translation or fill is issued for the operation.  Otherwise the
+  // per-pass prestart boundary below removes the elements below vstart from the
+  // transfer and routes them through the old-destination completion path.
   logic [63:0] eff_vl;
   assign eff_vl = (64'(req_i.vstart) >= req_i.vl) ? 64'd0 : req_i.vl;
 
@@ -433,6 +440,53 @@ module sxrv_hblsu #(
   assign pass_next_c     = pass_q + 3'd1;
   assign next_pass_base_c = base_orig_q + 64'(pass_next_c) * 64'(REG_BYTES);
   assign next_pass_vl_c  = pass_vl_of(vl_total_q, pass_next_c, elem_per_reg_c);
+
+  // Prestart state.  RVV leaves every element below the architectural vstart
+  // undisturbed: a memory access must not touch those elements, and a load
+  // destination must receive the old architectural value in them even when
+  // vta/vma are agnostic.  vstart is global across a multi-pass group, so the
+  // pass-local boundary is derived from the pass base; pre_q is the per-lane
+  // element boundary within the current pass and op_e_q is the per-lane
+  // element count up to the pass-local vl (the granule counters op_n_q stay
+  // for the beat geometry).
+  logic [15:0]       vstart_q;
+  logic [LANES-1:0][NW-1:0] pre_q;
+  logic [LANES-1:0][NW-1:0] op_e_q;
+
+  function automatic logic [63:0] pass_prestart(input logic [15:0] vs,
+                                                input logic [2:0] p,
+                                                input logic [1:0] shift);
+    automatic logic [63:0] epr, base, rem;
+    begin
+      epr  = 64'(LANES) * (64'(ELEMS) << int'(shift));
+      base = 64'(p) * epr;
+      rem  = (64'(vs) > base) ? (64'(vs) - base) : 64'd0;
+      return (rem > epr) ? epr : rem;
+    end
+  endfunction
+
+  function automatic logic [NW-1:0] lane_prestart(input logic [63:0] pass_pre,
+                                                  input int unsigned lane,
+                                                  input logic [1:0] shift);
+    automatic int unsigned cap;
+    automatic logic [63:0] first, off;
+    begin
+      cap   = ELEMS << int'(shift);
+      first = 64'(lane) * 64'(cap);
+      off   = (pass_pre > first) ? (pass_pre - first) : 64'd0;
+      return (off > 64'(cap)) ? NW'(cap) : NW'(off);
+    end
+  endfunction
+
+  // A beat/read error is converted to a precise load access fault rather than
+  // asserted: the bus model answers DECERR outside its array, and a vector load
+  // that reaches that address has to trap at the element it was about to fetch.
+  logic              err_q;
+  logic [63:0]       err_tval_q;
+  logic [15:0]       err_vstart_q;
+  logic              err_now;
+  logic [63:0]       pass_floor_global_c;
+  logic [63:0]       pass0_pre_c, next_pass_pre_c, cur_pass_pre_c;
 
   // A masked load under vma = 0 leaves the masked-off elements holding their previous architectural
   // value. The completion engine already copies granules out of the old mapping for an undisturbed
@@ -504,21 +558,33 @@ module sxrv_hblsu #(
   // Which element a fault belongs to: the first element of the burst that could not be issued.
   // Block interleaving puts lane l's elements at l*(ELEMS<<shift) + [0, ELEMS<<shift), and each
   // beat carries EPB granules of (1<<shift) elements. A restart from the start of the offending
-  // burst re-does nothing the operation had not already finished.
+  // burst re-does nothing the operation had not already finished.  `pass` adds the
+  // multi-register pass offset so vstart is the architectural element index.
   function automatic logic [15:0] burst_elem(input logic [LANE_W-1:0] lane, input int unsigned beat,
-                                             input logic [1:0] shift);
+                                             input logic [1:0] shift,
+                                             input logic [2:0] pass = 3'd0);
     automatic int unsigned base_first = ELEMS << int'(shift);
     automatic int unsigned per_beat  = EPB << int'(shift);
-    return 16'(int'(lane) * base_first + beat * per_beat);
+    return 16'(int'(pass) * LANES * base_first +
+               int'(lane) * base_first + beat * per_beat);
   endfunction
+
+  // The first global element of the current pass that is not prestart.
+  assign pass_floor_global_c = 64'(pass_q) * elem_per_reg_c + cur_pass_pre_c;
 
   // An accepted operation has to ask for a mapping: it moves elements, translation is on, and
   // `vl` is not zero. Everything else - `vl = 0`, a width mismatch, an operation this unit does not
   // perform - moves nothing, so it has nothing to translate and must not fault on a page it will
   // never touch.
+  // Pass-local prestart: global vstart clamped into the pass's element window.
+  assign pass0_pre_c     = pass_prestart(req_i.vstart, 3'd0, req_shift);
+  assign next_pass_pre_c = pass_prestart(vstart_q, pass_next_c, epg_shift_q);
+  assign cur_pass_pre_c  = pass_prestart(vstart_q, pass_q, epg_shift_q);
+
   logic xlat_go;
-  assign xlat_go = xlat_en_i && width_ok && (op_is_ld || op_is_st) && (eff_vl != 64'd0);
-  assign pass_xl_go_c = xlat_en_i && op_mem_q && (next_pass_vl_c != 64'd0);
+  assign xlat_go = xlat_en_i && width_ok && (op_is_ld || op_is_st) &&
+                   (pass0_vl_c > pass0_pre_c);
+  assign pass_xl_go_c = xlat_en_i && op_mem_q && (next_pass_vl_c > next_pass_pre_c);
 
   // The mapping is not in yet. The two datapaths are gated on this being low, and the mask phase
   // hands over to them only once it is.
@@ -572,12 +638,22 @@ module sxrv_hblsu #(
     beat_sel = '0;
     for (int unsigned l = 0; l < LANES; l++)
       for (int unsigned b = 0; b < BEATS; b++) begin
-        if (!masked_q) begin
-          beat_sel[l][b] = ((ELEM_W + 1)'(b) * (ELEM_W + 1)'(EPB)) < op_n_q[l];
-        end else begin
-          for (int unsigned k = 0; k < EPB; k++)
-            if ((((ELEM_W + 1)'(b) * (ELEM_W + 1)'(EPB)) + (ELEM_W + 1)'(k)) < op_n_q[l])
-              beat_sel[l][b] = beat_sel[l][b] | mask_gr[l][b*EPB + k];
+        // A beat is fetched only when at least one active element >= prestart
+        // and < vl in it is selected.  Keeping this per-slot makes a partial
+        // beat whose first elements are prestart behave exactly like a masked
+        // one: the beat is fetched for the live slots, and the fill path keeps
+        // its strobes off the prestart slots.
+        for (int unsigned k = 0; k < EPB; k++) begin
+          if ((int'(b) * EPB + int'(k)) < int'(op_n_q[l])) begin
+            for (int unsigned s = 0; s < MAX_EPG; s++) begin
+              if ((s < int'(epg)) &&
+                  (((int'(b) * EPB + int'(k)) * int'(epg) + int'(s)) >= int'(pre_q[l])) &&
+                  (((int'(b) * EPB + int'(k)) * int'(epg) + int'(s)) < int'(op_e_q[l])) &&
+                  (!masked_q ||
+                   mask_el[l][(int'(b) * EPB + int'(k)) * int'(epg) + int'(s)]))
+                beat_sel[l][b] = 1'b1;
+            end
+          end
         end
       end
   end
@@ -690,7 +766,13 @@ module sxrv_hblsu #(
   // locked, nothing is outstanding and no beat is arriving.
   logic ar_stop;
 
-  assign ar_stop      = flush_i || kill_q;
+  // A read error quiesces the load the same way a kill does: stop
+  // announcing addresses and stop filling, while accepting the beats of the
+  // bursts already on the wire.  The architectural fault is reported only
+  // after the last outstanding burst closes, so the unit cannot accept a new
+  // operation while a late R beat still belongs to the old one.
+  assign ar_stop      = flush_i || kill_q || err_q || err_now;
+  assign err_now      = r_fire && ld_active_q && op_ld_q && (axi_rresp_i != 2'b00);
   // The quiesce is a *load* path: it waits for the bursts already on the wire to close. A store is not
   // quiesced but finished - its W beats continue because the commit's permission survives the kill (see
   // st_go_q) - so a store that reached this path would report a second completion for one operation. The
@@ -784,7 +866,13 @@ module sxrv_hblsu #(
   // element it would have started at becomes the restart point. `!ar_lock_q` because a locked
   // payload was checked when it was offered.
   assign ld_unmapped   = ld_active_q && xl_map_on && ld_ar_any && !ar_lock_q && !xl_mapped;
-  assign ld_fault_elem = burst_elem(ld_ar_gnt, int'(run_b0[ld_ar_gnt]), epg_shift_q);
+  // The first active element of a burst: its start, clamped up to the
+  // pass's prestart boundary when the partial beat holds prestart elements.
+  logic [63:0] ld_fault_elem_c;
+  assign ld_fault_elem_c = 64'(burst_elem(ld_ar_gnt, int'(run_b0[ld_ar_gnt]),
+                                          epg_shift_q, pass_q));
+  assign ld_fault_elem = (ld_fault_elem_c < pass_floor_global_c)
+                         ? 16'(pass_floor_global_c) : 16'(ld_fault_elem_c);
   // Read credit guard: the outstanding counter is what makes OUTSTANDING a real limit rather than a
   // comment, so raising the parameter later does not need a new arbiter. A locked address is past the
   // gate already - it was offered when the credit was available.
@@ -809,6 +897,19 @@ module sxrv_hblsu #(
                         (ld_rx_num[rx_lane] < ld_run_nb[rx_lane]);
 
   assign r_fire = axi_rvalid_i && axi_rready_o;
+
+  // Address and architectural element a failing R beat represents. The bus
+  // error is attributed to the first element of that beat (clamped up to the
+  // pass's prestart boundary when the beat begins before it).
+  logic [63:0] err_beat_elem_c, err_tval_c;
+  logic [15:0] err_vstart_c;
+  always_comb begin
+    err_beat_elem_c = 64'(burst_elem(rx_lane, rx_slot, epg_shift_q, pass_q));
+    err_tval_c      = base_q + 64'(rx_lane) * 64'(LANE_BYTES) +
+                      64'(rx_slot) * 64'(BUS_BYTES);
+    err_vstart_c    = (err_beat_elem_c < pass_floor_global_c)
+                      ? 16'(pass_floor_global_c) : 16'(err_beat_elem_c);
+  end
 
   // ---------------------------------------------------------------------------
   // Fill path: one whole beat per lane per cycle straight out of the beat buffer
@@ -883,15 +984,19 @@ module sxrv_hblsu #(
         for (int unsigned b = 0; b < G_BE; b++) begin
           automatic int unsigned s   = int'(b) >> (3 - int'(epg_shift_q));
           automatic int unsigned idx = gg * int'(epg) + s;
-          automatic logic        in_op, sel, w;
+          automatic logic        pre_slot, in_op, sel, w;
           automatic logic [7:0]  db;
-          // A slot at or past the operation's element count is tail, including the slots of the
-          // operation's final granule beyond its valid count; everything below that is masked-off
-          // or transferred. Tail uses the tail policy, masked-off uses the mask policy.
-          in_op = (gg < int'(op_n_q[l])) &&
-                  (!((gg + 1) == int'(op_n_q[l])) || (s < int'(op_slots[l])));
+          // Prestart slots are never written by the transfer: the destination
+          // keeps the architectural value through the completion engine.
+          // A slot at or past the operation's element count is tail, including
+          // the slots of the operation's final granule beyond its valid count.
+          pre_slot = (idx < int'(pre_q[l]));
+          in_op = (idx < int'(op_e_q[l]));
           sel = masked_q ? mask_el[l][idx] : 1'b1;
-          if (!in_op) begin
+          if (pre_slot) begin
+            w  = 1'b0;
+            db = 8'h00;
+          end else if (!in_op) begin
             w  = ta_q;
             db = 8'hFF;
           end else begin
@@ -1007,13 +1112,16 @@ module sxrv_hblsu #(
       for (int unsigned k = 0; k < EPB; k++) begin
         automatic int unsigned g = int'(cp_win[l]) + k;
         for (int unsigned s = 0; s < MAX_EPG; s++) begin
-          automatic logic valid_s, miss_s, below_s, need_old;
+          automatic logic valid_s, miss_s, pre_s, below_s, need_old;
+          automatic int unsigned idx = g * int'(epg) + s;
           valid_s = (s < int'(epg)) && (g < ELEMS);
           miss_s  = valid_s && !wr_half[l][g * MAX_EPG + s];
-          below_s = valid_s && ((ELEM_W + 1)'(g) < op_n_q[l]) &&
-                    (!(((ELEM_W + 1)'(g) + (ELEM_W + 1)'(1)) == op_n_q[l]) ||
-                     (s < int'(op_slots[l])));
-          need_old = miss_s && (below_s ? !vma_q : tu_q);
+          // Prestart elements are always undisturbed, regardless of vta/vma.
+          // Within the operation the mask policy decides (vma), past it the
+          // tail policy (tu_q) does; the prestart boundary wins over both.
+          pre_s   = valid_s && (idx < int'(pre_q[l]));
+          below_s = valid_s && (idx < int'(op_e_q[l]));
+          need_old = miss_s && (pre_s || (below_s ? !vma_q : tu_q));
           cp_gr_miss[l][k] = cp_gr_miss[l][k] || miss_s;
           cp_slot_old[l][k * MAX_EPG + s] = need_old;
           cp_read[l] = cp_read[l] || need_old;
@@ -1250,7 +1358,11 @@ module sxrv_hblsu #(
   // store that no longer exists and fault the *next* load with a store's address. That is exactly
   // how this line was found - by a load that faulted at an address it never computed.
   assign st_unmapped   = st_active_q && (w_state == W_AW) && xl_map_on && !xl_mapped;
-  assign st_fault_elem = burst_elem(w_lane, int'(st_aw_beats[w_lane]), epg_shift_q);
+  logic [63:0] st_fault_elem_c;
+  assign st_fault_elem_c = 64'(burst_elem(w_lane, int'(st_aw_beats[w_lane]),
+                                          epg_shift_q, pass_q));
+  assign st_fault_elem = (st_fault_elem_c < pass_floor_global_c)
+                         ? 16'(pass_floor_global_c) : 16'(st_fault_elem_c);
   // The grant is locked in w_lane for the whole burst, so the AW of the next lane
   // cannot appear until this lane's WLAST: W beats of one burst never interleave.
   assign axi_awvalid_o = (w_state == W_AW) && !st_unmapped;
@@ -1406,6 +1518,12 @@ module sxrv_hblsu #(
       epg_shift_q  <= 2'd0;
       op_n_q       <= '0;
       op_slots     <= '0;
+      op_e_q       <= '0;
+      pre_q        <= '0;
+      vstart_q     <= 16'd0;
+      err_q        <= 1'b0;
+      err_tval_q   <= 64'd0;
+      err_vstart_q <= 16'd0;
       mk_active_q  <= 1'b0;
       masked_q     <= 1'b0;
       op_ld_q      <= 1'b0;
@@ -1473,6 +1591,8 @@ module sxrv_hblsu #(
         base_orig_q <= req_i.rs1;
         vl_total_q  <= eff_vl;
         lmul_regs_q <= lmul_regs_f;
+        vstart_q    <= req_i.vstart;
+        err_q       <= 1'b0;
         pass_q      <= 3'd0;
         last_pass_q <= ((eff_vl != 64'd0) && (op_is_ld || op_is_st) &&
                         (lmul_regs_f > 4'd1)) ? 3'(lmul_regs_f - 4'd1) : 3'd0;
@@ -1514,6 +1634,8 @@ module sxrv_hblsu #(
           cap   = ELEMS << int'(shift);
           op_n_q[l]   <= lane_granules(pass0_vl_c, 64'(l) * 64'(cap), shift);
           op_slots[l] <= lane_slots(pass0_vl_c, 64'(l) * 64'(cap), shift);
+          op_e_q[l]   <= vl_lane_elems(pass0_vl_c, 64'(l) * 64'(cap), cap);
+          pre_q[l]    <= lane_prestart(pass0_pre_c, l, shift);
         end
         // A masked operation reads v0 first, and only then starts its transfer: the mask phase
         // owns the drain port for as long as it runs.
@@ -1546,6 +1668,31 @@ module sxrv_hblsu #(
           done_valid_o <= 1'b1;
           done_o.idx   <= req_i.idx;
           done_o.xid   <= req_i.xid;
+        end
+      end else if (err_q || err_now) begin
+        // A read beat returned a bus error. Latch the offending element/address on the first
+        // error, then quiesce: accept and discard the remaining beats of every accepted burst
+        // (the load state releases each run on its last beat while ar_stop blocks new ARs and
+        // fills) and complete with a precise load access fault once the bus is quiet.
+        if (!err_q) begin
+          err_q        <= 1'b1;
+          err_tval_q   <= err_tval_c;
+          err_vstart_q <= err_vstart_c;
+        end else if ((rd_out == '0) && !ar_lock_q && !axi_rvalid_i) begin
+          err_q        <= 1'b0;
+          busy_q       <= 1'b0;
+          ld_active_q  <= 1'b0;
+          st_active_q  <= 1'b0;
+          mk_active_q  <= 1'b0;
+          xlat_needed_q <= 1'b0;
+          xl_map_q     <= 1'b0;
+          done_valid_o <= 1'b1;
+          done_o.idx   <= idx_q;
+          done_o.xid   <= xid_q;
+          done_o.fault <= 1'b1;
+          done_o.cause <= 4'd5;
+          done_o.tval  <= err_tval_q;
+          done_o.vstart <= err_vstart_q;
         end
       end else if (xl_fail_now) begin
         // The translator answered and the operation cannot start: its own first page is not
@@ -1649,6 +1796,7 @@ module sxrv_hblsu #(
         base_q      <= next_pass_base_c;
         reg_q       <= REG_W'(op_ld_q ? dst_g_q.r[pass_next_c] : old_g_q.r[pass_next_c]);
         acc_q       <= REG_W'(old_g_q.r[pass_next_c]);
+        err_q       <= 1'b0;
         for (int unsigned l = 0; l < LANES; l++) begin
           automatic logic [1:0]    shift;
           automatic int unsigned   cap;
@@ -1656,6 +1804,8 @@ module sxrv_hblsu #(
           cap   = ELEMS << int'(shift);
           op_n_q[l]   <= lane_granules(next_pass_vl_c, 64'(l) * 64'(cap), shift);
           op_slots[l] <= lane_slots(next_pass_vl_c, 64'(l) * 64'(cap), shift);
+          op_e_q[l]   <= vl_lane_elems(next_pass_vl_c, 64'(l) * 64'(cap), cap);
+          pre_q[l]    <= lane_prestart(next_pass_pre_c, l, shift);
         end
         if (pass_xl_go_c) begin
           xlat_needed_q <= 1'b1;
@@ -1816,6 +1966,11 @@ module sxrv_hblsu #(
         for (int unsigned k = 0; k < EPB; k++)
           ld_buf[rx_lane][rx_slot][k] <= axi_rdata_i[k*ELEM_BITS +: ELEM_BITS];
         ld_rx_num[rx_lane] <= ld_rx_num[rx_lane] + CNT_W'(1);
+        // On a quiesced error the fill path is off, so the run has no
+        // consumer to release it when its last beat arrives; release it here.
+        if ((err_q || err_now) &&
+            ((ld_rx_num[rx_lane] + CNT_W'(1)) == ld_run_nb[rx_lane]))
+          ld_run_vld[rx_lane] <= 1'b0;
       end
       // Fill: advance only on the VRF grant, so a stalled lane repeats the word instead of dropping
       // it. A granule the mask clears is written too - with ones, or left alone and completed later -
@@ -1992,18 +2147,22 @@ module sxrv_hblsu #(
   always_comb begin
     automatic int unsigned shift = accept ? int'(req_shift) : int'(epg_shift_q);
     automatic int unsigned bpe   = G_BE >> shift;
-    automatic logic [63:0] b_v, vl_v;
+    automatic logic [63:0] b_v, vl_v, start_v;
     if (pass_xl_start) begin
-      b_v  = next_pass_base_c;
-      vl_v = next_pass_vl_c;
+      b_v     = next_pass_base_c;
+      vl_v    = next_pass_vl_c;
+      start_v = next_pass_pre_c;
     end else begin
-      b_v  = req_i.rs1;
-      vl_v = pass0_vl_c;
+      b_v     = req_i.rs1;
+      vl_v    = pass0_vl_c;
+      start_v = pass0_pre_c;
     end
-    xl_base_c       = b_v;
-    xl_last_c       = (vl_v != 64'd0) ? (b_v + vl_v * 64'(bpe) - 64'd1) : b_v;
+    // A prestart page is not touched, so it must not fault: translate only
+    // [first active element, last element of the pass].
+    xl_base_c       = b_v + start_v * 64'(bpe);
+    xl_last_c       = (vl_v > start_v) ? (b_v + vl_v * 64'(bpe) - 64'd1) : b_v;
     xl_is_store_c   = accept ? op_is_st : !op_ld_q;
-    xl_has_access_c = accept ? (pass0_vl_c != 64'd0) : (next_pass_vl_c != 64'd0);
+    xl_has_access_c = (vl_v > start_v);
   end
 
   sxrv_xlate #(
@@ -2197,7 +2356,10 @@ module sxrv_hblsu #(
         $fatal(1, "sxrv_hblsu: R beat accepted without a matching AR");
       if (axi_rlast_i !== (ld_rx_num[rx_lane] == (ld_run_nb[rx_lane] - CNT_W'(1))))
         $fatal(1, "sxrv_hblsu: RLAST does not fall on the last beat of the burst");
-      if (axi_rresp_i !== 2'b00) $fatal(1, "sxrv_hblsu: read error response");
+      // A non-OKAY RRESP is an architectural load access fault in load_active
+      // (err_now), not a simulation assertion: the SoC memory model answers
+      // DECERR for an address outside its array and the trap path is what
+      // reports it.
     end
     if (w_fire) begin
       // A beat is legal while the lane's *chunk* is open, which is a stricter condition than the

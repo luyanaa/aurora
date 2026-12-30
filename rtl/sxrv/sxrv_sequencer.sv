@@ -87,6 +87,11 @@ module sxrv_sequencer #(
     // vstart: the element a restart must resume at. Zero for a fault raised before the operation
     // moved anything, which is every fault except a memory unit's late one.
     output logic [15:0]                 fault_vstart_o,
+    // Successful retirement, paired with the fault channel. The CVA6 commit gate holds a
+    // coprocessor instruction until this or fault_valid names its transaction id, so the
+    // scalar commit point and the sequencer's architectural retirement coincide.
+    output logic                        retire_done_valid_o,
+    output logic [sxrv_pkg::ID_W-1:0]   retire_done_id_o,
     // ---------------------------------------------------------------- dispatch
     output logic [DISP_PORTS-1:0]       disp_valid_o,
     input  logic [DISP_PORTS-1:0]       disp_ready_i,
@@ -721,6 +726,8 @@ module sxrv_sequencer #(
   // alike. Gating it on !wb lost the trap for a faulting dma.wait with a destination register.
   assign fault_valid_o  = retire_fire && retire_fault;
   assign fault_id_o     = retire_entry.id;
+  assign retire_done_valid_o = retire_fire && !retire_fault;
+  assign retire_done_id_o    = retire_entry.id;
   // An immediate fault has no unit to report a tval, so the instruction word is the tval - the same
   // value a unit fault carries, which is what makes the two indistinguishable to software.
   assign fault_tval_o   = (retire_entry.fault_imm || csr_illegal)

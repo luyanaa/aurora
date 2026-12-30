@@ -96,6 +96,11 @@ module tb_sxrv_soc;
   localparam logic [63:0] VS_OUT3   = 64'h0000_0000_8000_3480;
   localparam logic [63:0] VS_OUTP   = 64'h0000_0000_8000_34C0;
   localparam logic [63:0] VS_PASS   = 64'h0000_0056_535F_4F4B;
+  // The precise vector-fault / nonzero-vstart re-execution kernel.
+  localparam logic [63:0] TRAP_TSTAT = 64'h0000_0000_8000_1010;
+  localparam logic [63:0] TRAP_TLOG  = 64'h0000_0000_8000_1040;
+  localparam logic [63:0] TRAP_OUT   = 64'h0000_0000_8000_4000;
+  localparam logic [63:0] TRAP_PASS  = 64'h0054_5241_505F_4F4B;
   // The two result arrays the vector unit stores: A + B = 3 at DATA_ADDR + 0x800 and
   // A + 2B = 5 at DATA_ADDR + 0x200, eight elements each, written by vse64 and therefore in
   // memory with no cache in the way. These are what this testbench checks. A scalar copy of the
@@ -1971,6 +1976,70 @@ module tb_sxrv_soc;
     chk("the vs kernel reported no failure code", peek_data == 64'd0);
   endtask
 
+  // Precise vector-fault trap, nonzero-vstart re-execution and ordering against
+  // scalar exceptions: the program records the four traps in its log, and the
+  // testbench verifies the log order, the fault metadata and the final v1 array
+  // (prestart elements 0..127 old, body 128..255 from the new base).
+  task automatic run_trap_kernel();
+    int unsigned i, bad;
+    logic [63:0] exp;
+    for (i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+    chk("the trap kernel reached its trap loop", same_pc_count > 50);
+    for (i = 0; i < 1000000; i++) begin
+      @(negedge clk);
+      if (vec_empty && (vec_count == 5'd0)) break;
+    end
+    chk("the vector queue drained after the trap kernel", vec_empty && (vec_count == 5'd0));
+    peek_addr = TRAP_TSTAT;
+    #1;
+    chk("the trap kernel completed its self-checks", peek_data == TRAP_PASS);
+    peek_addr = FAIL_ADDR;
+    #1;
+    chk("the trap kernel reported no failure code", peek_data == 64'd0);
+    chk("the trap kernel took two precise vector faults", faults_seen == 2);
+    peek_addr = TRAP_TLOG;
+    #1;
+    chk("trap log entry 0 is cause 5 (vector load access fault)", peek_data == 64'd5);
+    peek_addr = TRAP_TLOG + 64'd24;
+    #1;
+    chk("trap log entry 0 recorded vstart = 128", peek_data == 64'd128);
+    peek_addr = TRAP_TLOG + 64'd32;
+    #1;
+    chk("trap log entry 1 is cause 2 (younger scalar illegal)", peek_data == 64'd2);
+    peek_addr = TRAP_TLOG + 64'd64;
+    #1;
+    chk("trap log entry 2 is cause 2 (older scalar illegal)", peek_data == 64'd2);
+    peek_addr = TRAP_TLOG + 64'd96;
+    #1;
+    chk("trap log entry 3 is cause 5 (second vector load fault)", peek_data == 64'd5);
+    peek_addr = TRAP_TLOG + 64'd104;
+    #1;
+    chk("trap log entry 3 fault PC is in the program text",
+        (peek_data >= PROG_BASE) && (peek_data < (PROG_BASE + 64'h1000)));
+    peek_addr = TRAP_TLOG + 64'd112;
+    #1;
+    chk("trap log entry 3 tval is the out-of-range beat address",
+        peek_data == 64'h0000_0000_8100_0000);
+    peek_addr = TRAP_TLOG + 64'd120;
+    #1;
+    chk("trap log entry 3 recorded vstart = 128", peek_data == 64'd128);
+    bad = 0;
+    for (int unsigned e = 0; e < 256; e++) begin
+      exp = (e < 128) ? (64'h1000 + 64'(e)) : (64'h2000 + 64'(e - 128));
+      peek_addr = TRAP_OUT + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) begin
+        if (bad == 0)
+          $display("  trap OUT[%0d] = %016h, expected %016h", e, peek_data, exp);
+        bad++;
+      end
+    end
+    chk("the re-executed vector load preserved prestart and loaded the new body", bad == 0);
+  endtask
+
   task automatic run_stream_kernel(input bit dual, input bit gather);
     int unsigned   bad, first_bad;
     logic [63:0]   exp;
@@ -2144,9 +2213,9 @@ module tb_sxrv_soc;
         (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather") &&
         (kernel_name != "chain") && (kernel_name != "indep") &&
         (kernel_name != "indep16") && (kernel_name != "smode") &&
-        (kernel_name != "vs")) begin
+        (kernel_name != "vs") && (kernel_name != "trap")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs)",
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs, trap)",
                kernel_name);
     end
 
@@ -2171,6 +2240,8 @@ module tb_sxrv_soc;
       run_stream_kernel(1'b0, 1'b1);
     end else if (kernel_name == "vs") begin
       run_vs_kernel();
+    end else if (kernel_name == "trap") begin
+      run_trap_kernel();
     end else if (kernel_name == "chain") begin
       // The dependent chain: K in-order adds that each read the register the previous one writes.
       chain_kernel = 1'b1;

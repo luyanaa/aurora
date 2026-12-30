@@ -614,6 +614,11 @@ module sxrv_soc_mem #(
   // window + n in both directions.
   function automatic logic [63:0] word_at(input logic [ADDR_W-1:0] byte_addr);
     automatic logic [63:0] off = byte_addr - BASE;
+    // An out-of-range address gets a defined response (DECERR) rather than an
+    // out-of-bounds array read: the vector fault test drives a load past the
+    // end of this model on purpose.
+    if ((byte_addr < BASE) || (byte_addr >= BASE + ADDR_W'(WORDS * 8)))
+      return 64'h0;
     return words[int'(off >> 3)];
   endfunction
 

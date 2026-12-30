@@ -562,6 +562,15 @@ module tb_sxrv_diff;
             width, vs3, sxrv_pkg::OPC_STORE_FP};
   endfunction
 
+  // VMRB bridge instruction: custom-1, funct3 selects the operation, vreg in [11:7],
+  // accumulator id in [17:15], half-tile select in bit 20, reserved bits 0.
+  function automatic logic [31:0] enc_bridge(input logic [2:0] f3,
+                                             input logic [4:0] vreg,
+                                             input logic [2:0] acc,
+                                             input logic half);
+    return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, f3, vreg, 7'h2B};
+  endfunction
+
   function automatic logic [31:0] enc_csr(input logic [11:0] csr,
                                           input logic [2:0] f3,
                                           input logic [4:0] rd,
@@ -4229,6 +4238,96 @@ module tb_sxrv_diff;
               max_err < 1.0e-4);
         check("targeted: single-row Softmax in VRF totals to one within 1e-4",
               ((sum_out - 1.0) < 1.0e-4) && ((1.0 - sum_out) < 1.0e-4));
+      end
+
+      // ---- GEMM+Softmax milestone 2: matrix accumulator -> vmread -> VRF Softmax ----
+      // Seed matrix accumulator 3 half 0 from 32 FP32 words in memory (the first 8
+      // are the Softmax row), then read the committed accumulator back with vmread
+      // and run the same Softmax chain on its first eight elements.  The accumulator
+      // is never written to memory; only the final normalized row is stored.
+      begin : softmax_vmread_test
+        localparam logic [31:0] SM2_IN  = 32'h8003_F000; // 32 words = half-tile
+        localparam logic [31:0] SM2_SD  = 32'h8003_F080; // -inf seed (64B aligned)
+        localparam logic [31:0] SM2_Z   = 32'h8003_F100; // zero index
+        localparam logic [31:0] SM2_SM  = 32'h8003_F180; // zero sum seed
+        localparam logic [31:0] SM2_OUT = 32'h8003_F200; // 8 output words
+        logic [31:0] sm2_x [0:7];
+        logic [31:0] sm2_ref [0:7];
+        logic [31:0] sm2_got;
+        logic [63:0] unused_sm2;
+        real max_err2, sum_out2, err2, yv2;
+        bit lok_sm2;
+        int unsigned si2, aw0, ar0;
+        sm2_x[0] = 32'hc0000000; sm2_x[1] = 32'hbfe00000;
+        sm2_x[2] = 32'hbfc00000; sm2_x[3] = 32'hbfa00000;
+        sm2_x[4] = 32'hbf800000; sm2_x[5] = 32'hbf400000;
+        sm2_x[6] = 32'hbf000000; sm2_x[7] = 32'hbe800000;
+        // Eight-element softmax of the same row: x_i = -2 + 0.25 i.
+        sm2_ref[0] = 32'h3d36166f; sm2_ref[1] = 32'h3d69ce1e;
+        sm2_ref[2] = 32'h3d961b1b; sm2_ref[3] = 32'h3dc0bd61;
+        sm2_ref[4] = 32'h3df77b96; sm2_ref[5] = 32'h3e1ee317;
+        sm2_ref[6] = 32'h3e4c03da; sm2_ref[7] = 32'h3e82faf2;
+        for (si2 = 0; si2 < 32; si2++) begin
+          wr32(SM2_IN + 4*si2, (si2 < 8) ? sm2_x[si2] : 32'h3f800000);
+        end
+        for (si2 = 0; si2 < 8; si2++) begin
+          wr32(SM2_SD + 4*si2, (si2 == 0) ? 32'hff800000 : 32'h0);
+          wr32(SM2_Z + 4*si2, 32'h0);
+          wr32(SM2_SM + 4*si2, 32'h0);
+          wr32(SM2_OUT + 4*si2, 32'h0);
+        end
+        // Load the half-tile into v1 and commit it through vmwrite into acc 3 half 0.
+        vset_config(64'd32, 8'hD0); // SEW32 LMUL1 ta/ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd1, 5'd10), 64'(SM2_IN), 64'd0,
+                   unused_sm2, lok_sm2);
+        issue_word(enc_bridge(sxrv_pkg::C1_VMWRITE, 5'd1, 3'd3, 1'b0),
+                   64'd0, 64'd0, unused_sm2, lok_sm2);
+        // vmread generates no AXI traffic: it reads the committed accumulator into v2.
+        vset_config(64'd8, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd3, 5'd10), 64'(SM2_SD), 64'd0,
+                   unused_sm2, lok_sm2);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd6, 5'd10), 64'(SM2_Z), 64'd0,
+                   unused_sm2, lok_sm2);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd10, 5'd10), 64'(SM2_SM), 64'd0,
+                   unused_sm2, lok_sm2);
+        aw0 = aw_n;
+        ar0 = ar_n;
+        issue_word(enc_bridge(sxrv_pkg::C1_VMREAD, 5'd2, 3'd3, 1'b0),
+                   64'd0, 64'd0, unused_sm2, lok_sm2);
+        check("targeted: vmread into VRF emits no AXI traffic",
+              (aw_n == aw0) && (ar_n == ar0));
+        // Softmax on v2's first 8 elements (row 0 of the accumulator half).
+        issue_word(enc_vop(6'h07, sxrv_pkg::F3_OPFVV, 5'd4, 5'd2, 5'd3),
+                   64'd0, 64'd0, unused_sm2, lok_sm2);
+        issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVV, 5'd5, 5'd4, 5'd6),
+                   64'd0, 64'd0, unused_sm2, lok_sm2);
+        issue_word(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, 5'd7, 5'd2, 5'd5),
+                   64'd0, 64'd0, unused_sm2, lok_sm2);
+        issue_word(enc_vsfu(6'd0, 5'd8, 5'd7), 64'd0, 64'd0, unused_sm2, lok_sm2);
+        issue_word(enc_vop(6'h03, sxrv_pkg::F3_OPFVV, 5'd11, 5'd8, 5'd10),
+                   64'd0, 64'd0, unused_sm2, lok_sm2);
+        issue_word(enc_vop(6'h0c, sxrv_pkg::F3_OPIVV, 5'd12, 5'd11, 5'd6),
+                   64'd0, 64'd0, unused_sm2, lok_sm2);
+        issue_word(enc_vsfu(6'd3, 5'd13, 5'd12), 64'd0, 64'd0, unused_sm2, lok_sm2);
+        issue_word(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, 5'd14, 5'd8, 5'd13),
+                   64'd0, 64'd0, unused_sm2, lok_sm2);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd14, 5'd10), 64'(SM2_OUT), 64'd0,
+                   unused_sm2, lok_sm2);
+        max_err2 = 0.0;
+        sum_out2 = 0.0;
+        for (si2 = 0; si2 < 8; si2++) begin
+          rd32(SM2_OUT + 4*si2, sm2_got);
+          yv2 = sxrv_pkg::sxrv_f32_to_real(sm2_got);
+          err2 = yv2 - sxrv_pkg::sxrv_f32_to_real(sm2_ref[si2]);
+          if (err2 < 0.0) err2 = -err2;
+          if (err2 > max_err2) max_err2 = err2;
+          sum_out2 = sum_out2 + yv2;
+        end
+        $display("  softmax vmread: max_abs_err=%0.3e mass=%0.9f", max_err2, sum_out2);
+        check("targeted: matrix accumulator via vmread -> VRF Softmax matches reference",
+              max_err2 < 1.0e-4);
+        check("targeted: matrix accumulator via vmread -> VRF Softmax totals to one",
+              ((sum_out2 - 1.0) < 1.0e-4) && ((1.0 - sum_out2) < 1.0e-4));
       end
 
     end

@@ -1,0 +1,281 @@
+# 0008 -- vector precise-fault gate, vstart/PC-ordering and queue flush
+#
+# The sequencer's fault channel now reaches the scalar commit stage instead of ending at
+# cva6's boundary ports.  A CVXIF instruction remains valid in the scoreboard after the
+# shim's issue acknowledgement, so the gate holds it at the commit head until the
+# sequencer names its transaction id on the new retire_done channel (successful
+# architectural retirement) or on fault_valid/fault_tval/fault_cause.  Faults are kept
+# per transaction id, because a younger vector fault can arrive while an older scalar
+# instruction is still at commit; when the faulting entry reaches the head the gate
+# suppresses its commit_ack and raises exception_o with the entry's own PC and the
+# sequencer's cause/tval.  The sequencer already records fault_vstart in the
+# architectural vstart CSR, so the trap handler can read and resume from it.
+#
+# A full pipeline redirect (flush_ctrl_ex: trap, eret, fence, CSR side effect) is
+# exported as sxrv_flush_o.  cva6 registers it before ORing it into the shim's flush,
+# so the fault pulse that causes a trap cannot form a combinational loop through the
+# sequencer's retire gate; the one-cycle delay still precedes any handler vector
+# instruction.  commit_stage clears its per-id tables on the same full flush.
+#
+# Everything is inside `ifdef SXRV_CVXIF; with the define undefined cva6, the pipeline
+# and commit_stage preprocess to the upstream files.  Apply after 0001-0007.
+
+--- a/core/cva6.sv
++++ b/core/cva6.sv
+@@ -407,6 +407,32 @@
+   // this module, so the pipeline reads this instead of the cvxif_resp_i port.
+   cvxif_resp_t sxrv_cvxif_resp;
+ 
++  // Precise-fault gate and full-flush plumbing (0008-vector-fault-gate.patch).  The
++  // shim's fault/retirement channel feeds the commit stage inside the pipeline; the
++  // pipeline's full redirect is registered before it reaches the shim so a fault
++  // pulse that raises the exception cannot loop combinationally back into the
++  // sequencer's retire gate.
++  logic                        sxrv_fault_valid;
++  logic [sxrv_pkg::ID_W-1:0]   sxrv_fault_id;
++  logic [63:0]                 sxrv_fault_tval;
++  logic [3:0]                  sxrv_fault_cause;
++  logic [15:0]                 sxrv_fault_vstart;
++  logic                        sxrv_done_valid;
++  logic [sxrv_pkg::ID_W-1:0]   sxrv_done_id;
++  logic                        sxrv_pipe_flush;
++  logic                        sxrv_flush_pending_q;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) sxrv_flush_pending_q <= 1'b0;
++    else         sxrv_flush_pending_q <= sxrv_pipe_flush;
++  end
++
++  assign sxrv_fault_valid_o  = sxrv_fault_valid;
++  assign sxrv_fault_id_o     = sxrv_fault_id;
++  assign sxrv_fault_tval_o   = sxrv_fault_tval;
++  assign sxrv_fault_cause_o  = sxrv_fault_cause;
++  assign sxrv_fault_vstart_o = sxrv_fault_vstart;
++
+   sxrv_cvxif_shim #(
+       // CVA6's own packed types - the reason the instance lives in this scope
+       .x_issue_req_t (x_issue_req_t),
+@@ -427,7 +453,7 @@
+       .vl_i           (sxrv_vl_i),
+       .vtype_i        (sxrv_vtype_i),
+       .vl_valid_i     (sxrv_vl_valid_i),
+-      .flush_i        (sxrv_flush_i),
++      .flush_i        (sxrv_flush_i | sxrv_flush_pending_q),
+       // two dispatch ports, eight completion channels, one DMA bitmap
+       .disp_valid_o   (sxrv_disp_valid_o),
+       .disp_ready_i   (sxrv_disp_ready_i),
+@@ -443,12 +469,14 @@
+       .ret_commit_valid_o(sxrv_ret_commit_valid_o),
+       .ret_commit_idx_o(sxrv_ret_commit_idx_o),
+       .ret_commit_xid_o(sxrv_ret_commit_xid_o),
+-      // precise fault, for the B3 commit gate (Phase 2)
+-      .fault_valid_o  (sxrv_fault_valid_o),
+-      .fault_id_o     (sxrv_fault_id_o),
+-      .fault_tval_o   (sxrv_fault_tval_o),
+-      .fault_cause_o  (sxrv_fault_cause_o),
+-      .fault_vstart_o (sxrv_fault_vstart_o),
++      // precise fault, consumed by the commit-stage gate below
++      .fault_valid_o  (sxrv_fault_valid),
++      .fault_id_o     (sxrv_fault_id),
++      .fault_tval_o   (sxrv_fault_tval),
++      .fault_cause_o  (sxrv_fault_cause),
++      .fault_vstart_o (sxrv_fault_vstart),
++      .retire_done_valid_o(sxrv_done_valid),
++      .retire_done_id_o   (sxrv_done_id),
+       // status and counters
+       .busy_o         (),  // complement of empty_o, not exported; see the port list
+       .empty_o        (sxrv_empty_o),
+@@ -576,7 +604,14 @@
+       .sxrv_mxr_o      (sxrv_mxr_o),
+       .sxrv_mprv_o     (sxrv_mprv_o),
+       .sxrv_mpp_o      (sxrv_mpp_o),
+-      .sxrv_sfence_o   (sxrv_sfence_o)
++      .sxrv_sfence_o   (sxrv_sfence_o),
++      .sxrv_fault_valid_i(sxrv_fault_valid),
++      .sxrv_fault_id_i   (sxrv_fault_id),
++      .sxrv_fault_tval_i (sxrv_fault_tval),
++      .sxrv_fault_cause_i(sxrv_fault_cause),
++      .sxrv_done_valid_i (sxrv_done_valid),
++      .sxrv_done_id_i    (sxrv_done_id),
++      .sxrv_flush_o      (sxrv_pipe_flush)
+ `endif
+   );
+ 
+
+--- a/core/cva6_pipeline.sv
++++ b/core/cva6_pipeline.sv
+@@ -184,7 +184,17 @@
+     // The fence pulse. The cache it drives is small and fully associative, and commit_stage
+     // does not retain the fence's rs1/rs2, so the vector side takes every sfence.vma as a
+     // whole-cache flush: coarser than the architecture requires, never wrong.
+-    output logic sxrv_sfence_o
++    output logic sxrv_sfence_o,
++    // Precise-fault gate inputs (overlay/patches/0008-vector-fault-gate.patch).
++    input  logic                        sxrv_fault_valid_i,
++    input  logic [sxrv_pkg::ID_W-1:0]   sxrv_fault_id_i,
++    input  logic [63:0]                 sxrv_fault_tval_i,
++    input  logic [3:0]                  sxrv_fault_cause_i,
++    input  logic                        sxrv_done_valid_i,
++    input  logic [sxrv_pkg::ID_W-1:0]   sxrv_done_id_i,
++    // A full pipeline redirect (trap/eret/fence/csr side effect) is exported so
++    // the shim can kill its queue and no stale vector transaction survives.
++    output logic                        sxrv_flush_o
+ `endif
+ );
+ 
+@@ -1102,6 +1112,13 @@
+       .dirty_fp_state_o(dirty_fp_state),
+ `ifdef SXRV_CVXIF
+       .dirty_vs_state_o(dirty_vs_state),
++      .sxrv_fault_valid_i(sxrv_fault_valid_i),
++      .sxrv_fault_id_i   (sxrv_fault_id_i),
++      .sxrv_fault_tval_i (sxrv_fault_tval_i),
++      .sxrv_fault_cause_i(sxrv_fault_cause_i),
++      .sxrv_done_valid_i (sxrv_done_valid_i),
++      .sxrv_done_id_i    (sxrv_done_id_i),
++      .sxrv_flush_i      (flush_ctrl_ex),
+ `endif
+       .single_step_i(single_step_csr_commit),
+       .commit_instr_i(commit_instr_id_commit),
+@@ -1617,6 +1634,11 @@
+   assign sxrv_mprv_o      = mprv_csr_ex;
+   assign sxrv_mpp_o       = mpp_csr_ex;
+   assign sxrv_sfence_o    = sfence_vma_commit_controller;
++  // Full pipeline flush/redirect for the coprocessor queue.  Deliberately
++  // exported combinationally only for observation/registration upstream;
++  // the shim consumes a registered copy so the fault pulse and the exception
++  // it raises cannot form a combinational loop through the sequencer.
++  assign sxrv_flush_o     = flush_ctrl_ex;
+ `endif
+ 
+ endmodule  // ariane
+
+--- a/core/commit_stage.sv
++++ b/core/commit_stage.sv
+@@ -38,6 +38,17 @@
+ `ifdef SXRV_CVXIF
+     // Mark the V state as dirty - CSR_REGFILE
+     output logic dirty_vs_state_o,
++    // Precise vector-fault gate.  The sequencer's fault and retirement pulses are
++    // keyed by CV-X-IF transaction id; the gate holds a CVXIF instruction at the
++    // commit head until the matching retirement arrives, then either commits it
++    // or raises the recorded fault on its PC.
++    input logic                      sxrv_fault_valid_i,
++    input logic [sxrv_pkg::ID_W-1:0] sxrv_fault_id_i,
++    input logic [63:0]               sxrv_fault_tval_i,
++    input logic [3:0]                sxrv_fault_cause_i,
++    input logic                      sxrv_done_valid_i,
++    input logic [sxrv_pkg::ID_W-1:0] sxrv_done_id_i,
++    input logic                      sxrv_flush_i,
+ `endif
+     // TO_BE_COMPLETED - CSR_REGFILE
+     input logic single_step_i,
+@@ -188,6 +199,70 @@
+                           !commit_instr_i[i].ex.valid;
+     end
+   end
++
++  // ---------------------------------------------------------------------------
++  // Vector-fault commit gate
++  // ---------------------------------------------------------------------------
++  // A CVXIF instruction becomes valid in the scoreboard as soon as the shim's
++  // one-cycle acknowledgement arrives, long before the vector queue retires it.
++  // The gate therefore treats scoreboard validity as "issued" and holds the
++  // head until the sequencer names it on retire_done or fault.  A fault pulse
++  // may arrive while an older scalar instruction is still at the head; the
++  // per-transaction table keeps it until that entry reaches commit, where it
++  // becomes a precise exception with the instruction's own PC and tval.
++  localparam int unsigned SX_ID_N = 1 << CVA6Cfg.TRANS_ID_BITS;
++  logic [SX_ID_N-1:0]                 sxrv_done_q;
++  logic [SX_ID_N-1:0]                 sxrv_fault_q;
++  logic [3:0]                         sxrv_fault_cause_q [SX_ID_N];
++  logic [63:0]                        sxrv_fault_tval_q  [SX_ID_N];
++  logic [CVA6Cfg.TRANS_ID_BITS-1:0]   sxrv_id;
++  logic                               sxrv_head_cvxif;
++  logic                               sxrv_head_fault_hit;
++  logic                               sxrv_head_done_hit;
++  logic                               sxrv_head_fault;
++  logic                               sxrv_head_done;
++  logic                               sxrv_done_id_ok;
++  logic                               sxrv_fault_id_ok;
++
++  assign sxrv_id           = commit_instr_i[0].trans_id;
++  assign sxrv_head_cvxif   = (commit_instr_i[0].fu == CVXIF);
++  assign sxrv_done_id_ok   = (|sxrv_done_id_i[sxrv_pkg::ID_W-1:CVA6Cfg.TRANS_ID_BITS]) == 1'b0;
++  assign sxrv_fault_id_ok  = (|sxrv_fault_id_i[sxrv_pkg::ID_W-1:CVA6Cfg.TRANS_ID_BITS]) == 1'b0;
++  assign sxrv_head_done_hit = sxrv_done_valid_i && sxrv_done_id_ok &&
++                              (sxrv_done_id_i[CVA6Cfg.TRANS_ID_BITS-1:0] == sxrv_id);
++  assign sxrv_head_fault_hit = sxrv_fault_valid_i && sxrv_fault_id_ok &&
++                               (sxrv_fault_id_i[CVA6Cfg.TRANS_ID_BITS-1:0] == sxrv_id);
++  assign sxrv_head_fault   = sxrv_head_cvxif && commit_instr_i[0].valid &&
++                             !commit_instr_i[0].ex.valid &&
++                             (sxrv_fault_q[sxrv_id] || sxrv_head_fault_hit);
++  assign sxrv_head_done    = sxrv_done_q[sxrv_id] || sxrv_head_done_hit;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      sxrv_done_q  <= '0;
++      sxrv_fault_q <= '0;
++      for (int i = 0; i < int'(SX_ID_N); i++) begin
++        sxrv_fault_cause_q[i] <= '0;
++        sxrv_fault_tval_q[i]  <= '0;
++      end
++    end else if (sxrv_flush_i) begin
++      sxrv_done_q  <= '0;
++      sxrv_fault_q <= '0;
++    end else begin
++      if (sxrv_done_valid_i && sxrv_done_id_ok)
++        sxrv_done_q[sxrv_done_id_i[CVA6Cfg.TRANS_ID_BITS-1:0]] <= 1'b1;
++      if (sxrv_fault_valid_i && sxrv_fault_id_ok) begin
++        sxrv_fault_q[sxrv_fault_id_i[CVA6Cfg.TRANS_ID_BITS-1:0]]       <= 1'b1;
++        sxrv_done_q[sxrv_fault_id_i[CVA6Cfg.TRANS_ID_BITS-1:0]]        <= 1'b0;
++        sxrv_fault_cause_q[sxrv_fault_id_i[CVA6Cfg.TRANS_ID_BITS-1:0]] <= sxrv_fault_cause_i;
++        sxrv_fault_tval_q[sxrv_fault_id_i[CVA6Cfg.TRANS_ID_BITS-1:0]]  <= sxrv_fault_tval_i;
++      end
++      if (commit_ack_o[0] && sxrv_head_cvxif) begin
++        sxrv_done_q[sxrv_id]  <= 1'b0;
++        sxrv_fault_q[sxrv_id] <= 1'b0;
++      end
++    end
++  end
+ `endif
+ 
+   assign commit_tran_id_o = commit_instr_i[0].trans_id;
+@@ -282,6 +357,13 @@
+           commit_ack_o[0] = 1'b0;
+           we_gpr_o[0]     = 1'b0;
+         end
++        // Precise-fault gate: hold a CVXIF instruction until the sequencer
++        // retires it or reports its fault, and never commit a faulting entry.
++        if (sxrv_head_cvxif && (sxrv_head_fault || !sxrv_head_done)) begin
++          commit_ack_o[0] = 1'b0;
++          we_gpr_o[0]     = 1'b0;
++          we_fpr_o[0]     = 1'b0;
++        end
+ `endif
+         // ---------
+         // FPU Flags
+@@ -511,6 +593,23 @@
+       if (commit_instr_i[0].ex.valid) begin
+         exception_o = commit_instr_i[0].ex;
+       end
++`ifdef SXRV_CVXIF
++      // A vector instruction's fault is raised on its own PC (pc_o is taken
++      // from commit_instr_i[0].pc) with the tval/cause carried by the
++      // sequencer's fault channel; it overrides only the no-exception case,
++      // because a faulting CVXIF entry has ex.valid clear.
++      if (sxrv_head_fault) begin
++        exception_o.valid = 1'b1;
++        exception_o.cause = sxrv_head_fault_hit ? sxrv_fault_cause_i
++                                                 : sxrv_fault_cause_q[sxrv_id];
++        exception_o.tval  = sxrv_head_fault_hit ? sxrv_fault_tval_i
++                                                 : sxrv_fault_tval_q[sxrv_id];
++        exception_o.tval2 = '0;
++        exception_o.tinst = '0;
++        exception_o.gva   = 1'b0;
++        exception_o.timing = 1'b0;
++      end
++`endif
+     end
+     // Don't take any exceptions iff:
+     // - If we halted the processor
