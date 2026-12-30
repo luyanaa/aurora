@@ -410,6 +410,44 @@ module tb_sxrv_diff;
     end
   endtask
 
+  task automatic wr8(input logic [31:0] addr, input logic [7:0] data);
+    begin
+      @(negedge clk);
+      ram_tb_we    = 1'b1;
+      ram_tb_addr  = addr;
+      ram_tb_wdata = data;
+      @(negedge clk);
+      ram_tb_we    = 1'b0;
+    end
+  endtask
+
+  task automatic rd8(input logic [31:0] addr, output logic [7:0] data);
+    begin
+      ram_tb_addr = addr;
+      #1;
+      data = ram_tb_rdata;
+    end
+  endtask
+
+  function automatic logic [7:0] hm_src_byte(input int unsigned k);
+    return 8'(((k * 29) + 7) & 8'hFF);
+  endfunction
+
+  function automatic logic [7:0] hm_old_byte(input int unsigned k);
+    return 8'(((k * 13) + 5) & 8'hFF);
+  endfunction
+
+  task automatic preload_hm(input logic [31:0] base, input int unsigned nbytes,
+                            input bit old_pat);
+    logic [63:0] q;
+    for (int unsigned i = 0; i < (nbytes / 8); i++) begin
+      q = 64'd0;
+      for (int unsigned b = 0; b < 8; b++)
+        q[b*8 +: 8] = old_pat ? hm_old_byte(8*i + b) : hm_src_byte(8*i + b);
+      wr64(base + 32'(8*i), q);
+    end
+  endtask
+
   task automatic wr32(input logic [31:0] addr, input logic [31:0] data);
     for (int unsigned k = 0; k < 4; k++) begin
       @(negedge clk);
@@ -504,6 +542,24 @@ module tb_sxrv_diff;
                                                    input logic vm);
     return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, vm, vs2, rs1,
             sxrv_pkg::WIDTH_64, vs3, sxrv_pkg::OPC_STORE_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vgather_w(input logic [4:0] vd,
+                                                input logic [4:0] vs2,
+                                                input logic [4:0] rs1,
+                                                input logic [2:0] width,
+                                                input logic vm);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, vm, vs2, rs1,
+            width, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vscatter_w(input logic [4:0] vs3,
+                                                 input logic [4:0] vs2,
+                                                 input logic [4:0] rs1,
+                                                 input logic [2:0] width,
+                                                 input logic vm);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, vm, vs2, rs1,
+            width, vs3, sxrv_pkg::OPC_STORE_FP};
   endfunction
 
   function automatic logic [31:0] enc_csr(input logic [11:0] csr,
@@ -2267,6 +2323,310 @@ module tb_sxrv_diff;
           end
           check("targeted: LMUL2 masked indexed scatter writes selected elements only",
                 bad == 0);
+        end
+
+        // ---- indexed gather/scatter across data/index EEW widths (SEW 8/16/32) ----
+        // Covers the indexed EEW geometry in the full decode/rename/sequencer path:
+        //   * matching widths 32/32, 16/16, 8/8 with VL crossing physical lanes
+        //   * mismatched SEW16 data with 64-bit offsets (index EMUL=4, cross-lane reads)
+        //   * masked SEW8 gather whose mask/tail spans lane 0/1 and preserves old dest
+        //   * reserved index EMUL and misaligned index-group refusals (cause 2 + tval)
+        begin : indexed_width_sweep_test
+          localparam logic [31:0] IW_DATA = 32'h8000_0000;
+          localparam logic [31:0] IW_SCAT = 32'h8000_1000;
+          localparam logic [31:0] IW_IDX  = 32'h8000_2000;
+          localparam logic [31:0] IW_OUT  = 32'h8000_3000;
+          localparam logic [31:0] IW_OLD  = 32'h8000_5000;
+          localparam logic [31:0] IW_MASK = 32'h8000_6000;
+          logic [63:0] unused_iw, iwq;
+          logic [7:0]  iw_exp [0:255];
+          logic [31:0] off32, got32;
+          logic [15:0] off16;
+          logic [7:0]  off8, gotb;
+          int unsigned g, b, k, ar0, aw0, bad, sel_n;
+          bit lok;
+
+          preload_hm(IW_DATA, 1024, 1'b0);
+          preload_hm(IW_SCAT, 1024, 1'b1);
+          preload_hm(IW_OLD, 2048, 1'b1);
+
+          // 1) SEW32 data, 32-bit offsets, VL=150 (crosses lane0/lane1 at 128).
+          for (g = 0; g < 150; g++)
+            wr32(IW_IDX + 4*g, 32'(((g * 37 + 5) % 150) * 4));
+          vset_config(64'd150, 8'hD0); // SEW32 LMUL1 ta/ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd4, 5'd10), 64'(IW_IDX), 64'd0,
+                     unused_iw, lok);
+          ar0 = ar_n;
+          issue_word(enc_vgather_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_32, 1'b1),
+                     64'(IW_DATA), 64'd0, unused_iw, lok);
+          check("targeted: SEW32 gather with 32-bit offsets issues VL transactions",
+                (ar_n - ar0) == 150);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd8, 5'd10), 64'(IW_OUT), 64'd0,
+                     unused_iw, lok);
+          bad = 0;
+          for (g = 0; g < 150; g++) begin
+            off32 = 32'(((g * 37 + 5) % 150) * 4);
+            for (b = 0; b < 4; b++) begin
+              rd8(IW_OUT + 4*g + b, gotb);
+              if (gotb !== hm_src_byte(int'(off32) + int'(b))) bad++;
+            end
+          end
+          check("targeted: SEW32 gather with 32-bit offsets reads cross-lane elements byte-exact",
+                bad == 0);
+          preload_hm(IW_SCAT, 1024, 1'b1);
+          aw0 = aw_n;
+          issue_word(enc_vscatter_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_32, 1'b1),
+                     64'(IW_SCAT), 64'd0, unused_iw, lok);
+          check("targeted: SEW32 scatter with 32-bit offsets issues VL writes",
+                (aw_n - aw0) == 150);
+          bad = 0;
+          for (k = 0; k < 600; k++) begin
+            rd8(IW_SCAT + k, gotb);
+            if (gotb !== hm_src_byte(k)) bad++;
+          end
+          rd8(IW_SCAT + 600, gotb);
+          if (gotb !== hm_old_byte(600)) bad++;
+          check("targeted: SEW32 scatter with 32-bit offsets writes bytes exactly", bad == 0);
+
+          // 2) SEW16 data, 16-bit offsets, VL=300 (crosses lane0/lane1 at 256).
+          for (g = 0; g < 300; g++)
+            wr32(IW_IDX + 2*g, {16'd0, 16'(((g * 37 + 9) % 300) * 2)});
+          vset_config(64'd300, 8'hC8); // SEW16 LMUL1 ta/ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd4, 5'd10), 64'(IW_IDX), 64'd0,
+                     unused_iw, lok);
+          ar0 = ar_n;
+          issue_word(enc_vgather_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_16, 1'b1),
+                     64'(IW_DATA), 64'd0, unused_iw, lok);
+          check("targeted: SEW16 gather with 16-bit offsets issues VL transactions",
+                (ar_n - ar0) == 300);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_16, 5'd8, 5'd10), 64'(IW_OUT), 64'd0,
+                     unused_iw, lok);
+          bad = 0;
+          for (g = 0; g < 300; g++) begin
+            off16 = 16'(((g * 37 + 9) % 300) * 2);
+            for (b = 0; b < 2; b++) begin
+              rd8(IW_OUT + 2*g + b, gotb);
+              if (gotb !== hm_src_byte(int'(off16) + int'(b))) bad++;
+            end
+          end
+          check("targeted: SEW16 gather with 16-bit offsets reads cross-lane elements byte-exact",
+                bad == 0);
+          preload_hm(IW_SCAT, 1024, 1'b1);
+          aw0 = aw_n;
+          issue_word(enc_vscatter_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_16, 1'b1),
+                     64'(IW_SCAT), 64'd0, unused_iw, lok);
+          check("targeted: SEW16 scatter with 16-bit offsets issues VL writes",
+                (aw_n - aw0) == 300);
+          bad = 0;
+          for (k = 0; k < 600; k++) begin
+            rd8(IW_SCAT + k, gotb);
+            if (gotb !== hm_src_byte(k)) bad++;
+          end
+          rd8(IW_SCAT + 600, gotb);
+          if (gotb !== hm_old_byte(600)) bad++;
+          check("targeted: SEW16 scatter with 16-bit offsets writes bytes exactly", bad == 0);
+
+          // 3) SEW8 data, 8-bit offsets, VL=600 (crosses lane0/lane1 at 512).
+          for (k = 0; k < 75; k++) begin
+            iwq = 64'd0;
+            for (b = 0; b < 8; b++)
+              iwq[b*8 +: 8] = 8'((((k * 8 + b) * 37 + 7) % 600));
+            wr64(IW_IDX + 8*k, iwq);
+          end
+          vset_config(64'd600, 8'hC0); // SEW8 LMUL1 ta/ma
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd4, 5'd10), 64'(IW_IDX), 64'd0,
+                     unused_iw, lok);
+          ar0 = ar_n;
+          issue_word(enc_vgather_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_8, 1'b1),
+                     64'(IW_DATA), 64'd0, unused_iw, lok);
+          check("targeted: SEW8 gather with 8-bit offsets issues VL transactions",
+                (ar_n - ar0) == 600);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_8, 5'd8, 5'd10), 64'(IW_OUT), 64'd0,
+                     unused_iw, lok);
+          bad = 0;
+          for (g = 0; g < 600; g++) begin
+            off8 = 8'(((g * 37 + 7) % 600));
+            rd8(IW_OUT + g, gotb);
+            if (gotb !== hm_src_byte(int'(off8))) bad++;
+          end
+          check("targeted: SEW8 gather with 8-bit offsets reads cross-lane elements byte-exact",
+                bad == 0);
+          preload_hm(IW_SCAT, 1024, 1'b1);
+          aw0 = aw_n;
+          issue_word(enc_vscatter_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_8, 1'b1),
+                     64'(IW_SCAT), 64'd0, unused_iw, lok);
+          check("targeted: SEW8 scatter with 8-bit offsets issues VL writes",
+                (aw_n - aw0) == 600);
+          // 8-bit offsets can only reach the low 256 bytes, so the 600 elements alias
+          // there (all carrying the same gathered byte); bytes above 255 must stay old.
+          bad = 0;
+          for (k = 0; k < 256; k++) begin
+            rd8(IW_SCAT + k, gotb);
+            if (gotb !== hm_src_byte(k)) bad++;
+          end
+          for (k = 256; k < 600; k++) begin
+            rd8(IW_SCAT + k, gotb);
+            if (gotb !== hm_old_byte(k)) bad++;
+          end
+          check("targeted: SEW8 scatter with 8-bit offsets writes bytes exactly", bad == 0);
+
+          // 4) Mismatched widths: SEW16 data, 64-bit offsets (index EMUL=4, group v8..v11).
+          for (g = 0; g < 100; g++)
+            wr64(IW_IDX + 8*g, 64'(((g * 37 + 5) % 100) * 2));
+          vset_config(64'd100, 8'hDA); // SEW64 LMUL4 ta/ma for the index group
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd8, 5'd10), 64'(IW_IDX), 64'd0,
+                     unused_iw, lok);
+          vset_config(64'd100, 8'hC8); // SEW16 LMUL1 data
+          ar0 = ar_n;
+          issue_word(enc_vgather_w(5'd16, 5'd8, 5'd10, sxrv_pkg::WIDTH_64, 1'b1),
+                     64'(IW_DATA), 64'd0, unused_iw, lok);
+          check("targeted: SEW16 gather with 64-bit offsets issues VL transactions",
+                (ar_n - ar0) == 100);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_16, 5'd16, 5'd10), 64'(IW_OUT), 64'd0,
+                     unused_iw, lok);
+          bad = 0;
+          for (g = 0; g < 100; g++) begin
+            off16 = 16'(((g * 37 + 5) % 100) * 2);
+            for (b = 0; b < 2; b++) begin
+              rd8(IW_OUT + 2*g + b, gotb);
+              if (gotb !== hm_src_byte(int'(off16) + int'(b))) bad++;
+            end
+          end
+          check("targeted: SEW16 gather reads cross-lane 64-bit offset group byte-exact",
+                bad == 0);
+          preload_hm(IW_SCAT, 1024, 1'b1);
+          aw0 = aw_n;
+          issue_word(enc_vscatter_w(5'd16, 5'd8, 5'd10, sxrv_pkg::WIDTH_64, 1'b1),
+                     64'(IW_SCAT), 64'd0, unused_iw, lok);
+          check("targeted: SEW16 scatter with 64-bit offsets issues VL writes",
+                (aw_n - aw0) == 100);
+          bad = 0;
+          for (k = 0; k < 200; k++) begin
+            rd8(IW_SCAT + k, gotb);
+            if (gotb !== hm_src_byte(k)) begin
+              bad++;
+              if (bad <= 8) $display("  (mixed scatter16 k=%0d got=%02h want=%02h)",
+                                     k, gotb, hm_src_byte(k));
+            end
+          end
+          rd8(IW_SCAT + 200, gotb);
+          if (gotb !== hm_old_byte(200)) bad++;
+          check("targeted: SEW16 scatter reads cross-lane 64-bit offset group byte-exact",
+                bad == 0);
+
+          // 5) Masked SEW8 gather, VL=600, vma=0/vta=0: mask bit 512 is masked off in
+          //    data lane 1, tail preserves the old destination, and only selected elements
+          //    issue transactions.
+          // Restore the SEW8 index vector (the mixed-width test above rewrote IW_IDX).
+          for (k = 0; k < 75; k++) begin
+            iwq = 64'd0;
+            for (b = 0; b < 8; b++)
+              iwq[b*8 +: 8] = 8'((((k * 8 + b) * 37 + 7) % 600));
+            wr64(IW_IDX + 8*k, iwq);
+          end
+          for (k = 0; k < 75; k++) begin
+            automatic logic [7:0] mb = 8'd0;
+            for (b = 0; b < 8; b++) begin
+              automatic int unsigned gg = k * 8 + b;
+              if ((gg < 600) && ((gg % 5) != 2)) mb[b] = 1'b1;
+            end
+            wr8(IW_MASK + k, mb);
+          end
+          vset_config(64'd2048, 8'hC0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd8, 5'd10), 64'(IW_OLD), 64'd0,
+                     unused_iw, lok);
+          vset_config(64'd600, 8'hC0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd4, 5'd10), 64'(IW_IDX), 64'd0,
+                     unused_iw, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(IW_MASK), 64'd0,
+                     unused_iw, lok);
+          vset_config(64'd600, 8'h00); // SEW8 LMUL1 vta=0 vma=0
+          ar0 = ar_n;
+          issue_word(enc_vgather_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_8, 1'b0),
+                     64'(IW_DATA), 64'd0, unused_iw, lok);
+          sel_n = 600 - 120;
+          if ((ar_n - ar0) != sel_n)
+            $display("  (masked SEW8 ar delta=%0d want=%0d)", ar_n - ar0, sel_n);
+          check("targeted: masked SEW8 gather issues only mask-selected transactions",
+                (ar_n - ar0) == sel_n);
+          vset_config(64'd2048, 8'hC0);
+          issue_word(enc_vstw(sxrv_pkg::WIDTH_8, 5'd8, 5'd10), 64'(IW_OUT), 64'd0,
+                     unused_iw, lok);
+          bad = 0;
+          for (g = 0; g < 2048; g++) begin
+            automatic logic sel = (g < 600) && ((g % 5) != 2);
+            automatic logic [7:0] want = sel ? hm_src_byte(int'((g * 37 + 7) % 600))
+                                             : hm_old_byte(g);
+            rd8(IW_OUT + g, gotb);
+            if (gotb !== want) begin
+              bad++;
+              if (bad <= 12) $display("  (masked SEW8 g=%0d sel=%0d got=%02h want=%02h)",
+                                      g, sel, gotb, want);
+            end
+          end
+          check("targeted: masked SEW8 gather spans lanes and preserves masked/tail bytes",
+                bad == 0);
+
+          // 5b) Masked SEW8 scatter with selected elements in both lanes and disjoint
+          //     offsets (lane0 covers g 0..127, lane1 covers g 640..767), so lane1's
+          //     data and index reads are individually observable in the 256-byte target.
+          for (k = 0; k < 96; k++) begin
+            iwq = 64'd0;
+            for (b = 0; b < 8; b++) begin
+              automatic int unsigned gg = k * 8 + b;
+              iwq[b*8 +: 8] = 8'((gg * 37 + 7) & 255);
+            end
+            wr64(IW_IDX + 8*k, iwq);
+          end
+          for (k = 0; k < 96; k++) begin
+            automatic logic [7:0] mb = 8'd0;
+            for (b = 0; b < 8; b++) begin
+              automatic int unsigned gg = k * 8 + b;
+              if ((gg < 128) || ((gg >= 640) && (gg < 768))) mb[b] = 1'b1;
+            end
+            wr8(IW_MASK + k, mb);
+          end
+          for (k = 0; k < 256; k++) iw_exp[k] = 8'd0;
+          for (g = 0; g < 768; g++) begin
+            if ((g < 128) || ((g >= 640) && (g < 768))) begin
+              off8 = 8'((g * 37 + 7) & 255);
+              iw_exp[int'(off8)] = hm_src_byte(g);
+            end
+          end
+          preload_hm(IW_SCAT, 1024, 1'b1);
+          vset_config(64'd768, 8'hC0);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd16, 5'd10), 64'(IW_DATA), 64'd0,
+                     unused_iw, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd4, 5'd10), 64'(IW_IDX), 64'd0,
+                     unused_iw, lok);
+          issue_word(enc_vldw(sxrv_pkg::WIDTH_8, 5'd0, 5'd10), 64'(IW_MASK), 64'd0,
+                     unused_iw, lok);
+          aw0 = aw_n;
+          issue_word(enc_vscatter_w(5'd16, 5'd4, 5'd10, sxrv_pkg::WIDTH_8, 1'b0),
+                     64'(IW_SCAT), 64'd0, unused_iw, lok);
+          check("targeted: masked SEW8 scatter spans lanes and writes only selected bytes",
+                (aw_n - aw0) == 256);
+          bad = 0;
+          for (k = 0; k < 256; k++) begin
+            rd8(IW_SCAT + k, gotb);
+            if (gotb !== iw_exp[k]) bad++;
+          end
+          rd8(IW_SCAT + 256, gotb);
+          if (gotb !== hm_old_byte(256)) bad++;
+          check("targeted: masked SEW8 lane1 scatter data reaches disjoint target bytes",
+                bad == 0);
+
+          // 6) Reserved index EMUL and misaligned index group encodings fault precisely.
+          vset_config(64'd64, 8'hC3); // SEW8 LMUL8: 64-bit index gives EMUL=64 > 8
+          issue_expect_fault(enc_vgather_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_64, 1'b1),
+                             "indexed gather SEW8 LMUL8 with 64-bit index EMUL>8");
+          vset_config(64'd64, 8'h15); // SEW32 LMUL1/8: 8-bit index gives EMUL=1/32 < 1/8
+          issue_expect_fault(enc_vgather_w(5'd8, 5'd4, 5'd10, sxrv_pkg::WIDTH_8, 1'b1),
+                             "indexed gather SEW32 LMUL1/8 with 8-bit index EMUL<1/8");
+          vset_config(64'd64, 8'hD0); // SEW32 LMUL1: 64-bit index gives EMUL=2 (requires even vs2)
+          issue_expect_fault(enc_vgather_w(5'd8, 5'd5, 5'd10, sxrv_pkg::WIDTH_64, 1'b1),
+                             "indexed gather EMUL2 misaligned index group v5");
+          vset_config(64'd64, 8'hD0);
         end
 
         // ---- masked LMUL>1 cross-lane permutations and reductions ----

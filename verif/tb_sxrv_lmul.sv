@@ -386,6 +386,53 @@ module tb_sxrv_lmul;
             !sxrv_is_fp8cvt(opred) && sxrv_is_widening_red(opred));
     end
 
+    // Indexed load/store group sizing: data group LMUL, offset group EMUL =
+    // (index EEW / SEW) * LMUL bounded to 1/8..8 registers.
+    begin
+      logic [63:0] v8  = vt(3'b000, 3'b011); // SEW8 LMUL8
+      logic [63:0] v2s8 = vt(3'b000, 3'b001); // SEW8 LMUL2
+      logic [63:0] v1s64 = vt(3'b011, 3'b000); // SEW64 LMUL1
+      logic [63:0] v1_8 = vt(3'b011, 3'b101); // SEW64 LMUL1/8
+      logic [31:0] opg, ops;
+      opg = enc_vop(6'h0c, F3_OPIVV, 5'd4, 5'd2, 5'd0);
+      // encode standard indexed load: {nf,mew,mop=01,vm=1,vs2,vs1,width,vd,opcode}
+      ops = {3'b000, 1'b0, MOP_INDEXED, 1'b1, 5'd2, 5'd0, WIDTH_64, 5'd4, OPC_LOAD_FP};
+      check("indexed SEW32 LMUL1 with 64-bit offsets sizes src2=2",
+            sxrv_instr_group_ok(ops, vt(3'b010, 3'b000)) &&
+            (sxrv_instr_groups(ops, vt(3'b010, 3'b000)).dst_n == 4'd1) &&
+            (sxrv_instr_groups(ops, vt(3'b010, 3'b000)).src2_n == 4'd2));
+      check("indexed misaligned 64-bit offset group rejected",
+            !sxrv_instr_group_ok({3'b000, 1'b0, MOP_INDEXED, 1'b1, 5'd3, 5'd0,
+                                  WIDTH_64, 5'd4, OPC_LOAD_FP}, vt(3'b010, 3'b000)));
+      begin
+        logic [31:0] op32;
+        op32 = {3'b000, 1'b0, MOP_INDEXED, 1'b1, 5'd8, 5'd0, WIDTH_32, 5'd4, OPC_LOAD_FP};
+        check("indexed SEW8 LMUL2 with 32-bit offsets sizes src2=8",
+              sxrv_instr_group_ok(op32, v2s8) &&
+              (sxrv_instr_groups(op32, v2s8).dst_n == 4'd2) &&
+              (sxrv_instr_groups(op32, v2s8).src2_n == 4'd8));
+      end
+      begin
+        logic [31:0] op64bad;
+        op64bad = {3'b000, 1'b0, MOP_INDEXED, 1'b1, 5'd8, 5'd0, WIDTH_64, 5'd8, OPC_LOAD_FP};
+        check("indexed SEW8 LMUL8 with 64-bit offsets (EMUL=64) refused",
+              !sxrv_instr_group_ok(op64bad, v8));
+      end
+      begin
+        logic [31:0] op8, op8min;
+        op8 = {3'b000, 1'b0, MOP_INDEXED, 1'b1, 5'd2, 5'd0, WIDTH_8, 5'd4, OPC_LOAD_FP};
+        op8min = {3'b000, 1'b0, MOP_INDEXED, 1'b1, 5'd2, 5'd0, WIDTH_8, 5'd4, OPC_STORE_FP};
+        check("indexed SEW64 LMUL1 with 8-bit offsets (EMUL=1/8) legal",
+              sxrv_instr_group_ok(op8, v1s64) &&
+              (sxrv_instr_groups(op8, v1s64).src2_n == 4'd1));
+        check("indexed SEW64 LMUL1/8 with 8-bit offsets (below 1/8) refused",
+              !sxrv_instr_group_ok(op8min, v1_8));
+      end
+      check("indexed scatter data group is LMUL and index group is EMUL",
+            sxrv_instr_group_ok({3'b000, 1'b0, MOP_INDEXED, 1'b1, 5'd2, 5'd0,
+                                 WIDTH_64, 5'd4, OPC_STORE_FP}, vt(3'b010, 3'b000)));
+    end
+
     // Widening group / overlap generalization.
     begin
       logic [63:0] v2 = vt(3'b010, 3'b001);

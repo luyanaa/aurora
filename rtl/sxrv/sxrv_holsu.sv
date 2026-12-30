@@ -15,24 +15,21 @@
 //
 // One element is one transaction. Element i of lane l is vector element l*ELEMS + i, the
 // same block interleaving the HBLSU uses, so gather, compute and scatter compose without a
-// permutation. Each element is one AXI4 transaction: ARLEN = 0, AXSIZE = log2(8) = 3, INCR.
+// permutation. The data element width is vtype SEW (8/16/32/64); each element is one AXI4
+// transaction with ARLEN = 0, AXSIZE/AWSIZE = log2(SEW/8), INCR.
 //
-// The narrow-transfer rule. An eight-byte transfer at address A occupies the eight bus byte
+// The narrow-transfer rule. An element-sized transfer at address A occupies the bus byte
 // lanes that start at A modulo the bus width, because a bus lane is a fixed address offset
-// inside the aligned bus-width window and not a position relative to A. At 512 bits that is
-// byte lane 8*(A[5:3]), so the master drives WSTRB = 8'hFF << (8*A[5:3]) with the payload on
-// those lanes and no other, and the slave returns a read on the same lanes, which the unit
-// extracts. elem_lane() is the entire rule - (A / ELEM_BYTES) mod the number of element
-// lanes in the bus - so it is one expression of the address and stays correct for any
-// AXI_DATA_W that is a power-of-two multiple of the element. A scatter's W beat takes its
-// lane from the address already in the write queue, so the strobes and the payload cannot
-// disagree with the AW that opened the entry. A gather's beat arrives long after its AR, so
-// each lane keeps the bus offset of its outstanding transactions in rl_off[]: one entry per
-// credit in ld_out, pushed by the AR handshake and retired by the beat. What is deliberately
-// not modelled is a transfer that straddles two lanes: the unit $fatals on any address that
-// is not an eight-byte multiple, so its transfers are always aligned and always fit inside
-// one lane, and the "split the first beat of an unaligned burst" half of the rule has no
-// case to describe here.
+// inside the aligned bus-width window and not a position relative to A. The helpers
+// xfer_wstrb/xfer_wdata/xfer_rdata implement one expression of the address for any
+// AXI_DATA_W that is a power-of-two multiple of the element, so it stays correct as SEW
+// moves between 8 and 64. A scatter's W beat takes its lane from the address already in
+// the write queue, so the strobes and the payload cannot disagree with the AW that opened
+// the entry. A gather's beat arrives long after its AR, so each lane keeps the bus offset
+// of its outstanding transactions in rl_off[]: one entry per credit in ld_out, pushed by the
+// AR handshake and retired by the beat. What is deliberately not modelled is a transfer that
+// straddles two bus lanes: the unit $fatals on any address that is not a multiple of the
+// element width, so its transfers are always aligned and always fit inside one bus lane.
 //
 // The outstanding bound. OUTSTANDING = 4 elements per lane, so LANES*OUTSTANDING = 16 per
 // unit at four lanes, and the per-lane credit is the only thing that has to hold: one
@@ -97,23 +94,25 @@
 // time has to own that arbitration, which is why the ports are passed out unchanged.
 //
 // Address semantics. An indexed element address is X[rs1] + offset[i] - the scalar base
-// plus the offset element, both 64 bits, no scaling (the offsets are byte offsets, and
-// with SEW = 64 the index element is already the widest the ISA defines). The base is
-// latched from the dispatch packet, the offset comes from the vector register on the drain
-// port, and va_q freezes the *offset* so that a parked lane re-adds the same base instead
-// of adding it twice. While the encoding was private this unit read the offsets as
-// addresses, which is right only for a zero base register; that is now a bug fix and not
-// a Phase 2 feature.
+// plus the zero-extended offset element, both 64 bits, no scaling (the offsets are byte
+// offsets). The instruction width field selects the index EEW (8/16/32/64) while vtype
+// SEW/LMUL selects the data element width and group; with index EEW differing from SEW the
+// offset group has EMUL = (EEW/SEW)*LMUL and an offset may live in another physical lane
+// than the data element it addresses, so L_A requests the owning port and L_I captures it
+// into va_q. va_q freezes the *offset* so that a parked lane re-adds the same base instead
+// of adding it twice.
 //
-// vl, LMUL and masks are obeyed. Block interleaving gives lane l the element window
-// [l*ELEMS, (l+1)*ELEMS) inside an architectural-register pass; LMUL=2/4/8 execute one pass
-// per register-group member, with base constant and offsets/data/destination coming from
-// the matching descriptor member. The pass-local vl cuts each window, and an unmasked
-// element is fetched only when it is >= vstart, < vl and (for vm=0) selected by the packed
-// mask prefetched from lane 0. A gather's destination is a renamed register, so a
-// completion pass fills unselected elements: old-destination values for prestart, masked
-// undisturbed (vma=0) and tail-undisturbed (vta=0), or agnostic ones for masked/tail
-// agnostic cases. That keeps the readiness frontier complete across every group member.
+// vl, LMUL and masks are obeyed. Block interleaving gives lane l the element
+// window [l*ELEMS*EPG, (l+1)*ELEMS*EPG) inside an architectural-register pass, where EPG
+// is the elements per 64-bit granule at the current SEW; LMUL=2/4/8 execute one pass per
+// register-group member, with base constant and offsets/data/destination coming from the
+// matching descriptor member. The pass-local vl cuts each window, and an unmasked element
+// is fetched only when it is >= vstart, < vl and (for vm=0) selected by the packed mask
+// prefetched across the lanes that hold the group mask. A gather's destination is a renamed
+// register, so a completion pass fills unselected elements: old-destination values for
+// prestart, masked undisturbed (vma=0) and tail-undisturbed (vta=0), or agnostic ones for
+// masked/tail agnostic cases, for every lane of the pass including zero-active lanes. That
+// keeps the readiness frontier complete across every group member.
 
 `ifndef SXRV_HOLSU_SV
 `define SXRV_HOLSU_SV
@@ -154,8 +153,8 @@ module sxrv_holsu #(
     output logic [LANES-1:0][$clog2(VRF_REGS)-1:0] fill_reg_o,
     output logic [LANES-1:0][$clog2(ELEMS)-1:0]    fill_elem_o,
     output logic [LANES-1:0][ELEM_BITS-1:0]        fill_data_o,
-    // Whole granules: this unit refuses SEW 32 until the gather address arithmetic carries the
-    // element width, so a fill is always both halves of a granule.
+    // Byte write-enables for the element inside its 64-bit granule (all or a subset of
+    // the eight bytes, selected by SEW and the element's slot).
     output logic [LANES-1:0][ELEM_BITS/8-1:0]      fill_be_o,
     input  logic [LANES-1:0]                       fill_ready_i,
     // drain path out of the per-lane VRF (address elements, and store data)
@@ -176,7 +175,7 @@ module sxrv_holsu #(
     input  logic                  ptw_rsp_valid_i,
     input  logic [PPN_W-1:0]      ptw_rsp_ppn_i,
     input  logic                  ptw_rsp_fault_i,
-    // AXI4 master, one 8-byte transaction per element
+    // AXI4 master, one SEW-sized transaction per element
     output logic [AXI_ID_W-1:0]     axi_arid_o,
     output logic [31:0]             axi_araddr_o,
     output logic [7:0]              axi_arlen_o,
@@ -216,79 +215,142 @@ module sxrv_holsu #(
   localparam int unsigned ELEM_W     = $clog2(ELEMS);
   localparam int unsigned LANE_W     = $clog2(LANES);
   localparam int unsigned CNT_W      = $clog2(OUTSTANDING + 1);   // 0 .. OUTSTANDING
-  localparam int unsigned ECNT_W     = $clog2(ELEMS + 1);         // 0 .. ELEMS
+  localparam int unsigned MAX_EPG    = ELEM_BITS / 8;             // 8 at ELEN 64
+  localparam int unsigned MAX_LANE_ELEMS = ELEMS * MAX_EPG;
+  localparam int unsigned ECNT_W     = $clog2(MAX_LANE_ELEMS + 1); // elements per lane
+  localparam int unsigned LEL_W      = $clog2(MAX_LANE_ELEMS);
   localparam int unsigned PTR_W      = (OUTSTANDING > 1) ? $clog2(OUTSTANDING) : 1;
   localparam int unsigned TLB_IDX_W  = (TLB_ENTRIES > 1) ? $clog2(TLB_ENTRIES) : 1;
-  localparam int unsigned SIZE_LOG   = $clog2(ELEM_BITS / 8);     // AXSIZE of one element
-  localparam int unsigned ELEM_BYTES = ELEM_BITS / 8;             // 8
   localparam int unsigned BUS_IDX_W  = $clog2(BUS_BYTES);         // byte offset width
   localparam int unsigned BIT_IDX_W  = $clog2(AXI_DATA_W);        // bit offset width
-  localparam int unsigned NARROW_W   = BUS_IDX_W - SIZE_LOG;      // element lanes in the bus
   localparam int unsigned WAS_W      = AXI_DATA_W / 8;            // WSTRB width
-  localparam int unsigned OP_ELEMS   = LANES * ELEMS;
-  // Packed mask storage for an LMUL=8 SEW=64 operation: mask bit i is the predicate of
-  // vector element i, so the whole group mask is 8*OP_ELEMS bits (<= one lane slice at
-  // the baseline geometries).  Mask prefetch reads the packed granules from lane 0.
-  localparam int unsigned MASK_MAX_BITS = 8 * OP_ELEMS;
+  localparam int unsigned OP_ELEMS   = LANES * ELEMS;             // 64-bit granules per register
+  // Packed mask storage reaches one whole architectural register: at LMUL=8/SEW=8
+  // the group has 8*VLEN/8 = VLEN predicate bits = OP_ELEMS*ELEM_BITS.
+  localparam int unsigned MASK_MAX_BITS = OP_ELEMS * ELEM_BITS;
   localparam int unsigned MASK_MAX_WORDS = (MASK_MAX_BITS + 63) / 64;
   localparam int unsigned MK_W = $clog2(MASK_MAX_WORDS + 1);
   localparam logic [2:0]  PERM_R     = 3'b001;
   localparam logic [2:0]  PERM_W     = 3'b010;
 
   // ---------------------------------------------------------------------------
-  // AXI4 narrow-transfer lane selection
-  //
-  // A bus byte lane is a fixed address offset inside the aligned bus-width window, not a
-  // position measured from the transaction's address, so an element at address a occupies
-  // the lanes that start at (a mod BUS_BYTES). The address is aligned to the element size
-  // (the AXI4 alignment rule, and an assertion below), which makes that offset a whole
-  // number of element lanes and keeps the payload inside one lane. At 512 bits this is
-  // byte lane 8*(a[5:3]); written against the parameters so a different AXI_DATA_W needs
-  // no edit here.
+  // Element width helpers and AXI4 narrow-transfer selection
   // ---------------------------------------------------------------------------
-  // The byte lane index, 0 .. (BUS_BYTES / ELEM_BYTES) - 1: which element lane of the bus.
-  function automatic logic [NARROW_W-1:0] elem_lane(input logic [31:0] addr);
-    return addr[SIZE_LOG +: NARROW_W];
+  function automatic logic [6:0] f3_eew_bits(input logic [2:0] f3);
+    begin
+      case (f3)
+        sxrv_pkg::WIDTH_8:  return 7'd8;
+        sxrv_pkg::WIDTH_16: return 7'd16;
+        sxrv_pkg::WIDTH_32: return 7'd32;
+        sxrv_pkg::WIDTH_64: return 7'd64;
+        default:            return 7'd0;
+      endcase
+    end
   endfunction
 
-  // The byte offset of that lane inside the bus, which is where its WSTRB bits are: 0, 8,
-  // ... 56 at 512 bits. A strobe vector has one bit per byte lane, so this is also the bit
-  // index into WSTRB - and it is *not* the bit index into the data bus.
-  function automatic logic [BUS_IDX_W-1:0] elem_lane_byte(input logic [31:0] addr);
-    return BUS_IDX_W'(elem_lane(addr)) * BUS_IDX_W'(ELEM_BYTES);
+  function automatic logic [1:0] bits_epg_shift(input logic [6:0] bits);
+    begin
+      case (bits)
+        7'd64: return 2'd0;
+        7'd32: return 2'd1;
+        7'd16: return 2'd2;
+        7'd8:  return 2'd3;
+        default: return 2'd0;
+      endcase
+    end
   endfunction
 
-  // ... and the bit offset of the same lane in the data bus, which is eight times that and
-  // therefore needs a wider index than a byte offset: 448 does not fit in the six bits a
-  // 64-byte bus needs for a byte. The two are separate functions because confusing them
-  // shifts a payload by a factor of eight, and a narrow return type here silently turns
-  // every lane above lane 0 into lane 0.
-  function automatic logic [BIT_IDX_W-1:0] elem_lane_bit(input logic [31:0] addr);
-    return BIT_IDX_W'(elem_lane_byte(addr)) << SIZE_LOG;
+  function automatic logic [2:0] bits_size_log(input logic [6:0] bits);
+    begin
+      case (bits)
+        7'd64: return 3'd3;
+        7'd32: return 3'd2;
+        7'd16: return 3'd1;
+        default: return 3'd0;
+      endcase
+    end
   endfunction
 
-  // The write strobes of that transfer: the eight element lanes it covers and no others.
-  function automatic logic [WAS_W-1:0] elem_wstrb(input logic [31:0] addr);
-    logic [WAS_W-1:0] strb;
-    strb = '0;
-    strb[elem_lane_byte(addr) +: ELEM_BYTES] = '1;
-    return strb;
+  function automatic logic [63:0] elem_mask_bits(input logic [6:0] bits);
+    return (bits >= 7'd64) ? ~64'd0 : ((64'd1 << int'(bits)) - 64'd1);
   endfunction
 
-  // The same selection on the write data bus: the payload on the lane of its address, and
-  // zero on the lanes the strobes do not cover.
-  function automatic logic [AXI_DATA_W-1:0] elem_wdata(input logic [ELEM_BITS-1:0] data,
-                                                       input logic [31:0] addr);
-    return AXI_DATA_W'(data) << elem_lane_bit(addr);
+  function automatic logic [63:0] get_elem(input logic [63:0] gran,
+                                           input logic [2:0] slot,
+                                           input logic [6:0] bits);
+    return (gran >> (int'(slot) * int'(bits))) & elem_mask_bits(bits);
   endfunction
 
-  // ... and on the read data bus: the payload taken from the lane its address selected,
-  // which is the whole of what the master is allowed to read back from a narrow beat.
-  function automatic logic [ELEM_BITS-1:0] elem_rdata(input logic [AXI_DATA_W-1:0] bus,
-                                                      input logic [BIT_IDX_W-1:0] off);
+  function automatic logic [63:0] place_elem(input logic [63:0] data,
+                                             input logic [2:0] slot,
+                                             input logic [6:0] bits);
+    return (data & elem_mask_bits(bits)) << (int'(slot) * int'(bits));
+  endfunction
+
+  function automatic logic [7:0] elem_be_mask(input logic [2:0] slot,
+                                              input logic [6:0] bits);
+    logic [7:0] m;
+    int unsigned nb, base;
+    begin
+      nb   = int'(bits) / 8;
+      base = int'(slot) * nb;
+      m    = '0;
+      for (int unsigned b = 0; b < 8; b++)
+        if ((b >= base) && (b < base + nb)) m[b] = 1'b1;
+      return m;
+    end
+  endfunction
+
+  function automatic logic [ELEM_W-1:0] elem_gran_of(input logic [ECNT_W-1:0] e,
+                                                     input logic [1:0] eshift);
+    return ELEM_W'(int'(e) >> int'(eshift));
+  endfunction
+
+  function automatic logic [2:0] elem_slot_of(input logic [ECNT_W-1:0] e,
+                                              input logic [1:0] eshift);
+    return 3'(int'(e) & ((1 << int'(eshift)) - 1));
+  endfunction
+
+  function automatic logic [BUS_IDX_W-1:0] xfer_byte_off(input logic [31:0] addr);
+    return addr[BUS_IDX_W-1:0];
+  endfunction
+
+  function automatic logic [BIT_IDX_W-1:0] xfer_bit_off(input logic [31:0] addr);
+    return BIT_IDX_W'(int'(addr[BUS_IDX_W-1:0]) * 8);
+  endfunction
+
+  function automatic logic [WAS_W-1:0] xfer_wstrb(input logic [31:0] addr,
+                                                  input logic [6:0] bits);
+    logic [WAS_W-1:0] s;
+    int unsigned off, nb;
+    begin
+      off = int'(addr[BUS_IDX_W-1:0]);
+      nb  = int'(bits) / 8;
+      s   = '0;
+      for (int unsigned b = 0; b < WAS_W; b++)
+        if ((b >= off) && (b < off + nb)) s[b] = 1'b1;
+      return s;
+    end
+  endfunction
+
+  function automatic logic [AXI_DATA_W-1:0] xfer_wdata(input logic [63:0] data,
+                                                       input logic [31:0] addr,
+                                                       input logic [6:0] bits);
+    logic [AXI_DATA_W-1:0] d;
+    begin
+      d = AXI_DATA_W'(data & elem_mask_bits(bits));
+      return d << xfer_bit_off(addr);
+    end
+  endfunction
+
+  function automatic logic [63:0] xfer_rdata(input logic [AXI_DATA_W-1:0] bus,
+                                             input logic [BIT_IDX_W-1:0] off,
+                                             input logic [6:0] bits);
     logic [AXI_DATA_W-1:0] lane;
-    lane = bus >> off;
-    return lane[ELEM_BITS-1:0];
+    begin
+      lane = bus >> int'(off);
+      return lane[63:0] & elem_mask_bits(bits);
+    end
   endfunction
 
   // ---------------------------------------------------------------------------
@@ -309,10 +371,15 @@ module sxrv_holsu #(
   // mapping old_g[p], while a scatter reads its data from old_g[p] (vs3 arrives there).
   sxrv_pkg::pr_group_t areg_g_q, dreg_g_q, old_g_q;
   logic [3:0]      lmul_regs_q;
+  logic [6:0]      sew_bits_q, idx_bits_q;
   logic [2:0]      pass_q, last_pass_q;
   logic [63:0]     vl_total_q;     // global operation vl
-  logic [63:0]     vl_q;           // current pass's local vl (clamped to OP_ELEMS)
+  logic [63:0]     vl_q;           // current pass's local vl (clamped to pass elements)
   logic [15:0]     vstart_q;
+  logic [1:0]      epg_shift_q, idx_epg_shift_q;
+  logic [2:0]      data_size_log_q, idx_size_log_q;
+  logic [15:0]     pass_elems_q;
+  logic [12:0]     lane_elems_q;
   logic            vta_q, vma_q, uses_mask_q, writes_vreg_q;
   logic [REG_W-1:0] mask_reg_q;    // physical register that holds v0's packed mask
   logic [MASK_MAX_BITS-1:0] mask_q;
@@ -329,75 +396,79 @@ module sxrv_holsu #(
   assign accept       = disp_valid_i && disp_ready_o;
 
   // Direction from the major opcode, operation from funct6 - the convention sxrv_pkg uses
-  // for F6_VLD/F6_VST. The OP-V form is accepted because that is what sxrv_decode turns
-  // into OP_VGATHER today, and OPC_LOAD_FP because RVV will encode indexed loads there.
+  // for F6_VLD/F6_VST. The indexed width field encodes the offset EEW (8/16/32/64)
+  // while vtype SEW/LMUL gives the data group.
   logic [6:0] instr_opc;
   logic       instr_indexed;
   logic       instr_store;
   logic       disp_ok;
-
-  assign instr_opc     = disp_req_i.instr[6:0];
-  assign instr_indexed = (disp_req_i.instr[14:12] == sxrv_pkg::F3_VECTOR) &&
-                         (disp_req_i.instr[31:26] == sxrv_pkg::F6_VGATHER);
-  assign instr_store   = (instr_opc == sxrv_pkg::OPC_STORE_FP);
-  // The unit moves 8-byte elements, so a 32-bit element vtype is a transfer it would get exactly
-  // wrong. It is classified as unsupported here and faults precisely on the instruction word,
-  // the same path an unclassified form takes, rather than moving eight bytes per four-byte
-  // element. The gate comes off when the element width reaches the address arithmetic.
-  //
-  // The width asked about is the *implemented* one, not the architectural one: the narrow
-  // widths are not accepted by the resolver, so they never reach the unit through the machine,
-  // and an unset vtype field reads as zero - which is SEW 8 architecturally and 64 by the
-  // machine's own set of widths.
-  logic       sew_ok;
-  assign sew_ok        = (sxrv_pkg::sxrv_vtype_sew_impl(disp_req_i.vtype) == sxrv_pkg::ELEN_MAX);
-  logic lmul_ok;
+  logic [6:0] sew_bits_c, idx_bits_c;
+  logic [1:0] epg_shift_c;
+  logic       sew_ok, index_ok;
+  logic       lmul_ok;
   logic [6:0] lmul8;
   logic [3:0] lmul_regs_now;
   logic [2:0] last_pass_now;
+
+  assign instr_opc     = disp_req_i.instr[6:0];
+  assign instr_indexed = ((disp_req_i.instr[14:12] == sxrv_pkg::WIDTH_8) ||
+                          (disp_req_i.instr[14:12] == sxrv_pkg::WIDTH_16) ||
+                          (disp_req_i.instr[14:12] == sxrv_pkg::WIDTH_32) ||
+                          (disp_req_i.instr[14:12] == sxrv_pkg::WIDTH_64)) &&
+                         (disp_req_i.instr[31:26] == sxrv_pkg::F6_VGATHER);
+  assign instr_store   = (instr_opc == sxrv_pkg::OPC_STORE_FP);
+  assign sew_bits_c    = 7'(sxrv_pkg::sxrv_vtype_sew_impl(disp_req_i.vtype));
+  assign idx_bits_c    = f3_eew_bits(disp_req_i.instr[14:12]);
+  assign epg_shift_c   = bits_epg_shift(sew_bits_c);
+  assign sew_ok        = (sew_bits_c == 7'd8) || (sew_bits_c == 7'd16) ||
+                         (sew_bits_c == 7'd32) || (sew_bits_c == 7'd64);
   assign lmul8         = sxrv_pkg::sxrv_vtype_lmul8(disp_req_i.vtype);
   assign lmul_regs_now = sxrv_pkg::sxrv_vtype_lmul_regs(disp_req_i.vtype);
   assign last_pass_now = (lmul_regs_now > 4'd1) ? 3'(lmul_regs_now - 4'd1) : 3'd0;
-  // Fractional LMUL uses the single-register path; integer LMUL 2/4/8 run one pass
-  // per architectural register member.  The sequencer already enforces the SEW/LMUL
-  // legality rules and the register-group range/alignment checks.
-  assign lmul_ok = (lmul8 != 7'd0);
-  assign disp_ok       = instr_indexed && sew_ok && lmul_ok &&
+  assign lmul_ok       = (lmul8 != 7'd0);
+  assign index_ok      = sxrv_pkg::sxrv_is_indexed_mem(disp_req_i.instr) &&
+                         sxrv_pkg::sxrv_index_emul_ok(disp_req_i.instr, disp_req_i.vtype);
+  assign disp_ok       = instr_indexed && sew_ok && lmul_ok && index_ok &&
                          ((instr_opc == sxrv_pkg::OPC_LOAD_FP) ||
-                          (instr_opc == sxrv_pkg::OPC_STORE_FP) ||
-                          (instr_opc == sxrv_pkg::OPC_OP_V));
+                          (instr_opc == sxrv_pkg::OPC_STORE_FP));
+
+  assign epg_shift_q      = bits_epg_shift(sew_bits_q);
+  assign idx_epg_shift_q  = bits_epg_shift(idx_bits_q);
+  assign data_size_log_q  = bits_size_log(sew_bits_q);
+  assign idx_size_log_q   = bits_size_log(idx_bits_q);
+  assign pass_elems_q     = 16'(OP_ELEMS << int'(epg_shift_q));
+  assign lane_elems_q     = 13'(ELEMS << int'(epg_shift_q));
 
   // ---------------------------------------------------------------------------
   // Per-lane element sequencing
   //
-  //   L_A     present the address element to the VRF read port
-  //   L_T     the address is on the port: translate it and try to issue
+  //   L_A     request the offset element on the physical lane that owns it
+  //   L_I     offset returned: extract the index element into va_q
+  //   L_T     translate the address and try to issue
   //   L_W     parked: the address is held in va_q and retried every cycle
   //   L_D     present the data element to the VRF read port (scatter only)
   //   L_P     the data is on the port: push {physical address, data} into the queue
   //   L_N     the element stream for this lane is finished
-  //
-  // L_T and L_W are one state split in two so that the address can be used in the cycle
-  // the read port returns it: in L_T the value is still on drain_data_i, from L_W on it is
-  // in va_q. That split is a whole cycle per element and costs one 64-bit register.
   // ---------------------------------------------------------------------------
-  typedef enum logic [2:0] {L_A, L_T, L_W, L_D, L_P, L_N} lane_state_e;
+  typedef enum logic [2:0] {L_A, L_I, L_T, L_W, L_D, L_P, L_N} lane_state_e;
 
   lane_state_e          lstate [LANES];
   lane_state_e          lstate_n [LANES];
   logic [LANES-1:0]     lane_run;
   logic [LANES-1:0]     drain_vld_q;
-  logic [LANES-1:0][63:0]    va_q;          // the element address being translated
+  logic [LANES-1:0][63:0]    va_q;          // the offset element being translated
   logic [LANES-1:0][31:0]    paddr_q;       // its physical address, once translated
   logic [LANES-1:0][ECNT_W-1:0] elem_q;     // the element this lane is on
+  logic [LANES-1:0][LANE_W-1:0] idx_port_q; // physical lane serving this lane's index read
+  logic [LANES-1:0][2:0]       idx_slot_q;  // index element slot inside its granule
 
   // Gather bookkeeping, per lane: transactions issued and not yet closed, the actual
   // element index of every outstanding transaction, and the one-element beat buffer.
   logic [LANES-1:0][CNT_W-1:0]  ld_out;
   logic [LANES-1:0]             g_buf_vld;
-  logic [LANES-1:0][ELEM_W-1:0] g_buf_elem;
+  logic [LANES-1:0][ECNT_W-1:0] g_buf_elem;
   logic [LANES-1:0][63:0]       g_buf_data;
-  logic [LANES-1:0][OUTSTANDING-1:0][ELEM_W-1:0] rl_elem;
+  logic [LANES-1:0][OUTSTANDING-1:0][ECNT_W-1:0] rl_elem;
 
   // Scatter bookkeeping, per lane: a queue of {physical address, data} waiting to be
   // issued, a count of it, and the responses still owed by the slave.
@@ -423,7 +494,7 @@ module sxrv_holsu #(
 
   typedef enum logic [1:0] {CF_IDLE, CF_WALK, CF_CAPTURE, CF_FILL} cf_state_e;
   cf_state_e        cf_state_q;
-  logic [ELEM_W-1:0] cf_elem_q;
+  logic [ECNT_W-1:0] cf_elem_q;
   logic [LANES-1:0] cf_pend_q;
   logic [LANES-1:0][63:0] cf_data_q;
   logic             cf_done_q;
@@ -431,28 +502,39 @@ module sxrv_holsu #(
   logic [LANES-1:0] sel_cur, elem_skip;
   logic [LANES-1:0] cf_sel_c, cf_pres_c, cf_copy_c, cf_ones_c, cf_action_c;
 
-  assign mk_words_c = MK_W'((int'(lmul_regs_q) * int'(OP_ELEMS) + 63) / 64);
+  logic [LANE_W-1:0] mk_lane_c;
+  logic [ELEM_W-1:0] mk_elem_c;
+  assign mk_lane_c = LANE_W'(int'(mk_cnt_q) / ELEMS);
+  assign mk_elem_c = ELEM_W'(int'(mk_cnt_q) % ELEMS);
+  assign mk_words_c = MK_W'((int'(lmul_regs_q) * int'(pass_elems_q) + 63) / 64);
   assign mk_busy    = (mk_state_q != MK_IDLE);
-  assign mk_finish  = (mk_state_q == MK_CAP) && drain_valid_o[0] &&
+  assign mk_finish  = (mk_state_q == MK_CAP) && drain_valid_o[mk_lane_c] &&
                       ((int'(mk_cnt_q) + 1) >= int'(mk_words_c));
   assign cf_active  = (cf_state_q != CF_IDLE);
 
   function automatic logic [63:0] pass_vl_of(input logic [63:0] total,
-                                             input logic [2:0] p);
-    logic [63:0] base;
-    base = 64'(p) * 64'(OP_ELEMS);
-    if (total <= base) return 64'd0;
-    if ((total - base) > 64'(OP_ELEMS)) return 64'(OP_ELEMS);
-    return total - base;
+                                             input logic [2:0] p,
+                                             input logic [1:0] eshift);
+    logic [63:0] base, pe;
+    begin
+      pe   = 64'(OP_ELEMS << int'(eshift));
+      base = 64'(p) * pe;
+      if (total <= base) return 64'd0;
+      if ((total - base) > pe) return pe;
+      return total - base;
+    end
   endfunction
 
   function automatic logic [ECNT_W-1:0] lane_ecnt_for(input logic [63:0] total,
-                                                      input int unsigned l);
+                                                      input int unsigned l,
+                                                      input logic [1:0] eshift);
     logic [63:0] lo, hi;
+    logic [63:0] le;
     begin
-      lo = 64'(l) * 64'(ELEMS);
-      hi = lo + 64'(ELEMS);
-      if (total >= hi)      return ECNT_W'(ELEMS);
+      le = 64'(ELEMS << int'(eshift));
+      lo = 64'(l) * le;
+      hi = lo + le;
+      if (total >= hi)      return ECNT_W'(le);
       else if (total <= lo) return '0;
       else                  return ECNT_W'(total - lo);
     end
@@ -483,7 +565,8 @@ module sxrv_holsu #(
   // skipped elements are filled by the completion pass below (old destination or ones).
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      automatic int unsigned g = int'(pass_q) * OP_ELEMS + l * ELEMS + int'(elem_q[l]);
+      automatic int unsigned g = int'(pass_q) * int'(pass_elems_q) +
+                                 l * int'(lane_elems_q) + int'(elem_q[l]);
       sel_cur[l] = elem_selected(g);
     end
   end
@@ -494,7 +577,8 @@ module sxrv_holsu #(
   // must be written unless the old and new mappings are the same register.
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      automatic int unsigned g = int'(pass_q) * OP_ELEMS + l * ELEMS + int'(cf_elem_q);
+      automatic int unsigned g = int'(pass_q) * int'(pass_elems_q) +
+                                 l * int'(lane_elems_q) + int'(cf_elem_q);
       cf_sel_c[l]   = elem_selected(g);
       cf_pres_c[l]  = elem_preserve(g);
       cf_copy_c[l]  = !op_store_q && writes_vreg_q && !cf_sel_c[l] && cf_pres_c[l] &&
@@ -507,8 +591,8 @@ module sxrv_holsu #(
   always_comb begin
     automatic logic [63:0] pb, pe;
     automatic logic active_possible, preserve_possible, agnostic_possible, noop;
-    pb = 64'(pass_q) * 64'(OP_ELEMS);
-    pe = pb + 64'(OP_ELEMS);
+    pb = 64'(pass_q) * 64'(pass_elems_q);
+    pe = pb + 64'(pass_elems_q);
     noop = (64'(vstart_q) >= vl_total_q);
     active_possible = (vl_total_q > pb) && (64'(vstart_q) < vl_total_q) &&
                       (64'(vstart_q) < pe);
@@ -527,20 +611,39 @@ module sxrv_holsu #(
   end
 
   // ---------------------------------------------------------------------------
-  // Address presented to the translation stage
+  // Address presented to the translation stage and index-element mapping
   // ---------------------------------------------------------------------------
-  logic [LANES-1:0][63:0]      idx_sel;    // the offset element, before the base
-  logic [LANES-1:0][63:0]      va_sel;     // base + offset: the element's virtual address
+  // Offset element g (logical vector element index) resides in the index register
+  // group at member g/(OP_ELEMS*EPG_idx), lane (g mod member_elems)/(ELEMS*EPG_idx),
+  // granule and sub-element slot selected by idx_bits_q.  The logical lane is the
+  // data-layout lane, so the index may live in a different physical lane for
+  // mismatched index/data widths; the request crossbar below routes it.
+  logic [LANES-1:0][63:0]      va_sel;
   logic [LANES-1:0][VPN_W-1:0] va_vpn;
+  logic [LANES-1:0][2:0]       idx_member_c;
+  logic [LANES-1:0][LANE_W-1:0] idx_port_c;
+  logic [LANES-1:0][ELEM_W-1:0] idx_gran_c;
+  logic [LANES-1:0][2:0]       idx_slot_c;
+  logic [LANES-1:0][sxrv_pkg::PR_BITS-1:0] idx_reg_phys_c;
 
-  // The offset sits on the drain port in L_T and in va_q afterwards, so keeping the
-  // *offset* frozen and adding the base on the way out means a parked lane cannot add the
-  // base twice. va_q therefore holds what the state machine froze - an offset - and the
-  // address is one sum in front of the translation stage.
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      idx_sel[l] = (lstate[l] == L_T) ? drain_data_i[l] : va_q[l];
-      va_sel[l]  = base_q + idx_sel[l];
+      automatic int unsigned g, ipr, ile, loc, member, port_i, le, gran_i, slot_i;
+      g       = int'(pass_q) * int'(pass_elems_q) + l * int'(lane_elems_q) + int'(elem_q[l]);
+      ipr     = int'(OP_ELEMS) << int'(idx_epg_shift_q);
+      ile     = int'(ELEMS) << int'(idx_epg_shift_q);
+      member  = g / ipr;
+      loc     = g % ipr;
+      port_i  = loc / ile;
+      le      = loc % ile;
+      gran_i  = le >> int'(idx_epg_shift_q);
+      slot_i  = le & ((1 << int'(idx_epg_shift_q)) - 1);
+      idx_member_c[l]  = 3'(member);
+      idx_port_c[l]    = LANE_W'(port_i);
+      idx_gran_c[l]    = ELEM_W'(gran_i);
+      idx_slot_c[l]    = 3'(slot_i);
+      idx_reg_phys_c[l]= (member < 8) ? areg_g_q.r[3'(member)] : '0;
+      va_sel[l]  = base_q + va_q[l];
       va_vpn[l]  = va_sel[l][63:12];
     end
   end
@@ -662,7 +765,7 @@ module sxrv_holsu #(
   assign axi_araddr_o  = ar_addr;
   assign axi_arid_o    = ar_id;
   assign axi_arlen_o   = 8'd0;                              // one beat per element
-  assign axi_arsize_o  = 3'(SIZE_LOG);                      // eight bytes
+  assign axi_arsize_o  = data_size_log_q;
   assign axi_arburst_o = 2'b01;                             // INCR
 
   assign ar_fire = ar_valid && axi_arready_i;
@@ -723,19 +826,24 @@ module sxrv_holsu #(
     fill_reg_o  = '0;
     fill_elem_o = '0;
     fill_data_o = '0;
-    fill_be_o   = '1;
+    fill_be_o   = '0;
     for (int unsigned l = 0; l < LANES; l++) begin
       if (cf_fill_phase) begin
         fill_en_o[l]   = cf_pend_q[l];
         fill_reg_o[l]  = dreg_cur;
-        fill_elem_o[l] = cf_elem_q;
+        fill_elem_o[l] = elem_gran_of(cf_elem_q, epg_shift_q);
         fill_data_o[l] = cf_data_q[l];
+        fill_be_o[l]   = elem_be_mask(elem_slot_of(cf_elem_q, epg_shift_q), sew_bits_q);
         g_buf_take[l]  = 1'b0;
       end else begin
         fill_en_o[l]   = g_buf_vld[l];
         fill_reg_o[l]  = dreg_cur;
-        fill_elem_o[l] = g_buf_elem[l];
-        fill_data_o[l] = g_buf_data[l];
+        fill_elem_o[l] = elem_gran_of(g_buf_elem[l], epg_shift_q);
+        fill_data_o[l] = place_elem(g_buf_data[l],
+                                    elem_slot_of(g_buf_elem[l], epg_shift_q),
+                                    sew_bits_q);
+        fill_be_o[l]   = elem_be_mask(elem_slot_of(g_buf_elem[l], epg_shift_q),
+                                      sew_bits_q);
         g_buf_take[l]  = g_buf_vld[l] && fill_ready_i[l];
       end
     end
@@ -751,28 +859,60 @@ module sxrv_holsu #(
   // ---------------------------------------------------------------------------
   assign drain_valid_o = drain_vld_q;
 
+  logic [LANES-1:0] idx_req, idx_grant, data_req, data_gnt;
+  logic [LANES-1:0] idx_resp_phys_c;
   always_comb begin
+    idx_resp_phys_c = '0;
+    for (int unsigned q = 0; q < LANES; q++)
+      if (lstate[q] == L_I) idx_resp_phys_c[idx_port_q[q]] = 1'b1;
+  end
+
+  always_comb begin
+    logic [LANES-1:0] port_used;
     for (int unsigned l = 0; l < LANES; l++) begin
       drain_en_o[l]   = 1'b0;
       drain_reg_o[l]  = '0;
       drain_elem_o[l] = '0;
+      idx_req[l]      = 1'b0;
+      idx_grant[l]    = 1'b0;
+      data_req[l]     = 1'b0;
+      data_gnt[l]     = 1'b0;
     end
+    port_used = '0;
     if (mk_state_q == MK_REQ) begin
-      drain_en_o[0]   = 1'b1;
-      drain_reg_o[0]  = mask_reg_q;
-      drain_elem_o[0] = ELEM_W'(mk_cnt_q);
+      drain_en_o[mk_lane_c]   = 1'b1;
+      drain_reg_o[mk_lane_c]  = mask_reg_q;
+      drain_elem_o[mk_lane_c] = mk_elem_c;
     end else if (cf_state_q == CF_WALK) begin
       for (int unsigned l = 0; l < LANES; l++) begin
         drain_en_o[l]   = cf_copy_c[l];
         drain_reg_o[l]  = olddst_cur;
-        drain_elem_o[l] = ELEM_W'(cf_elem_q);
+        drain_elem_o[l] = elem_gran_of(cf_elem_q, epg_shift_q);
       end
     end else begin
       for (int unsigned l = 0; l < LANES; l++) begin
-        drain_en_o[l]   = lane_run[l] &&
-                          (((lstate[l] == L_A) && sel_cur[l]) || (lstate[l] == L_D));
-        drain_reg_o[l]  = (lstate[l] == L_D) ? dreg_cur : areg_cur;
-        drain_elem_o[l] = ELEM_W'(elem_q[l]);
+        idx_req[l]  = lane_run[l] && (lstate[l] == L_A) && sel_cur[l];
+        data_req[l] = lane_run[l] && (lstate[l] == L_D);
+      end
+      // Scatter's own-lane data read has priority on its lane port.
+      for (int unsigned l = 0; l < LANES; l++) begin
+        if (data_req[l]) begin
+          data_gnt[l]     = 1'b1;
+          port_used[l]    = 1'b1;
+          drain_en_o[l]   = 1'b1;
+          drain_reg_o[l]  = REG_W'(dreg_cur);
+          drain_elem_o[l] = elem_gran_of(elem_q[l], epg_shift_q);
+        end
+      end
+      // Cross-lane offset reads: each physical port serves one request per cycle.
+      for (int unsigned l = 0; l < LANES; l++) begin
+        if (idx_req[l] && !port_used[idx_port_c[l]]) begin
+          idx_grant[l]                  = 1'b1;
+          port_used[idx_port_c[l]]      = 1'b1;
+          drain_en_o[idx_port_c[l]]     = 1'b1;
+          drain_reg_o[idx_port_c[l]]    = REG_W'(idx_reg_phys_c[l]);
+          drain_elem_o[idx_port_c[l]]   = idx_gran_c[l];
+        end
       end
     end
   end
@@ -822,7 +962,7 @@ module sxrv_holsu #(
   assign axi_awid_o    = AXI_ID_W'(w_lane);
   assign axi_awaddr_o  = wq_addr[w_lane][wq_rd[w_lane]];
   assign axi_awlen_o   = 8'd0;
-  assign axi_awsize_o  = 3'(SIZE_LOG);
+  assign axi_awsize_o  = data_size_log_q;
   assign axi_awburst_o = 2'b01;                             // INCR
 
   // One beat per transaction, so WLAST is WVALID, and the payload comes from the queue
@@ -832,8 +972,9 @@ module sxrv_holsu #(
   // announced.
   assign axi_wvalid_o = (wq_state == WQ_W) && st_go_q;
   assign axi_wlast_o  = (wq_state == WQ_W);
-  assign axi_wstrb_o  = elem_wstrb(axi_awaddr_o);
-  assign axi_wdata_o  = elem_wdata(wq_data[w_lane][wq_rd[w_lane]], axi_awaddr_o);
+  assign axi_wstrb_o  = xfer_wstrb(axi_awaddr_o, sew_bits_q);
+  assign axi_wdata_o  = xfer_wdata(wq_data[w_lane][wq_rd[w_lane]],
+                                   axi_awaddr_o, sew_bits_q);
 
   assign axi_bready_o = (|st_b_out);
   assign b_lane       = axi_bid_i[LANE_W-1:0];
@@ -858,7 +999,7 @@ module sxrv_holsu #(
   // so an empty operation issues no transaction, fills no element and (with a renamed
   // destination) writes nothing the architectural state could observe.
   function automatic logic [ECNT_W-1:0] lane_ecnt(input int unsigned l);
-    return lane_ecnt_for(vl_q, l);
+    return lane_ecnt_for(vl_q, l, epg_shift_q);
   endfunction
 
   function automatic bit last_elem(input int unsigned l);
@@ -876,7 +1017,7 @@ module sxrv_holsu #(
         unique case (lstate[l])
           L_A: begin
             if (sel_cur[l]) begin
-              lstate_n[l] = L_T;
+              if (idx_grant[l]) lstate_n[l] = L_I;
             end else begin
               // Masked-off / prestart / tail element: no transaction or offset read.
               // A gather's skipped element is completed from the old destination (or ones)
@@ -885,6 +1026,7 @@ module sxrv_holsu #(
               lstate_n[l]  = last_elem(l) ? L_N : L_A;
             end
           end
+          L_I: lstate_n[l] = L_T;
           L_T, L_W: begin
             if (op_store_q) begin
               // The address is translated: read the data element next. Space in the queue
@@ -896,7 +1038,7 @@ module sxrv_holsu #(
               else if (lstate[l] == L_T) lstate_n[l] = L_W;
             end
           end
-          L_D: lstate_n[l] = L_P;
+          L_D: if (data_gnt[l]) lstate_n[l] = L_P;
           L_P: begin
             // The queue entry is written this edge and the stream walks on.
             wq_push[l]  = 1'b1;
@@ -1024,6 +1166,8 @@ module sxrv_holsu #(
       pass_q         <= '0;
       last_pass_q    <= '0;
       lmul_regs_q    <= 4'd1;
+      sew_bits_q     <= 7'd64;
+      idx_bits_q     <= 7'd64;
       vl_total_q     <= '0;
       vstart_q       <= '0;
       vta_q          <= 1'b0;
@@ -1050,6 +1194,8 @@ module sxrv_holsu #(
       pass_q        <= 3'd0;
       last_pass_q   <= last_pass_now;
       lmul_regs_q   <= lmul_regs_now;
+      sew_bits_q    <= sew_bits_c;
+      idx_bits_q    <= idx_bits_c;
       vl_total_q    <= disp_req_i.vl;
       vstart_q      <= disp_req_i.vstart;
       vta_q         <= disp_req_i.vtype[6];
@@ -1068,15 +1214,15 @@ module sxrv_holsu #(
       cf_pend_q     <= '0;
       cf_done_q     <= 1'b0;
     end else begin
-      // Packed mask prefetch from lane 0: one 64-bit mask granule per two cycles.  The
-      // mask register is kept in lane 0's slice for every SEW=64 LMUL up to 8.
+      // Packed mask prefetch: one 64-bit mask word from the physical lane that
+      // holds that word of the v0 register group, across all lanes as needed.
       unique case (mk_state_q)
         MK_REQ: begin
-          if (drain_ready_i[0]) mk_state_q <= MK_CAP;
+          if (drain_ready_i[mk_lane_c]) mk_state_q <= MK_CAP;
         end
         MK_CAP: begin
-          if (drain_valid_o[0]) begin
-            mask_q[int'(mk_cnt_q) * 64 +: 64] <= drain_data_i[0];
+          if (drain_valid_o[mk_lane_c]) begin
+            mask_q[int'(mk_cnt_q) * 64 +: 64] <= drain_data_i[mk_lane_c];
             if ((int'(mk_cnt_q) + 1) >= int'(mk_words_c)) begin
               mk_state_q <= MK_IDLE;
               mk_cnt_q   <= '0;
@@ -1107,7 +1253,7 @@ module sxrv_holsu #(
           CF_WALK: begin
             if (|cf_action_c) begin
               cf_state_q <= CF_CAPTURE;
-            end else if (int'(cf_elem_q) == (ELEMS - 1)) begin
+            end else if (int'(cf_elem_q) == (int'(lane_elems_q) - 1)) begin
               cf_state_q <= CF_IDLE;
               cf_done_q  <= 1'b1;
             end else begin
@@ -1124,7 +1270,7 @@ module sxrv_holsu #(
           CF_FILL: begin
             if (&(~cf_pend_q | fill_ready_i)) begin
               cf_pend_q <= '0;
-              if (int'(cf_elem_q) == (ELEMS - 1)) begin
+              if (int'(cf_elem_q) == (int'(lane_elems_q) - 1)) begin
                 cf_state_q <= CF_IDLE;
                 cf_done_q  <= 1'b1;
               end else begin
@@ -1155,6 +1301,8 @@ module sxrv_holsu #(
       base_q     <= '0;
       vl_q       <= '0;
       elem_q     <= '0;
+      idx_port_q <= '0;
+      idx_slot_q <= '0;
       ld_out     <= '0;
       g_buf_vld  <= '0;
       g_buf_elem <= '0;
@@ -1175,6 +1323,8 @@ module sxrv_holsu #(
       va_q       <= '0;
       paddr_q    <= '0;
       elem_q     <= '0;
+      idx_port_q <= '0;
+      idx_slot_q <= '0;
       ld_out     <= '0;
       g_buf_vld  <= '0;
       g_buf_elem <= '0;
@@ -1186,10 +1336,11 @@ module sxrv_holsu #(
       rl_wr      <= '0;
       rl_rd      <= '0;
       base_q     <= disp_req_i.rs1;
-      vl_q       <= pass_vl_of(disp_req_i.vl, 3'd0);
+      vl_q       <= pass_vl_of(disp_req_i.vl, 3'd0, epg_shift_c);
       for (int unsigned l = 0; l < LANES; l++)
         lstate[l] <= (disp_ok && !disp_req_i.uses_mask &&
-                      (pass_vl_of(disp_req_i.vl, 3'd0) > (64'(l) * 64'(ELEMS)))) ? L_A : L_N;
+                      (pass_vl_of(disp_req_i.vl, 3'd0, epg_shift_c) >
+                       (64'(l) * 64'(ELEMS << int'(epg_shift_c))))) ? L_A : L_N;
     end else if (!flush_i && pass_advance) begin
       // Next architectural register member of the group: clear per-pass transaction state
       // and start the new member's element stream.  The invariant (base, vl total, group
@@ -1197,6 +1348,8 @@ module sxrv_holsu #(
       va_q       <= '0;
       paddr_q    <= '0;
       elem_q     <= '0;
+      idx_port_q <= '0;
+      idx_slot_q <= '0;
       ld_out     <= '0;
       g_buf_vld  <= '0;
       g_buf_elem <= '0;
@@ -1207,14 +1360,14 @@ module sxrv_holsu #(
       wq_rd      <= '0;
       rl_wr      <= '0;
       rl_rd      <= '0;
-      vl_q       <= pass_vl_of(vl_total_q, pass_q + 3'd1);
+      vl_q       <= pass_vl_of(vl_total_q, pass_q + 3'd1, epg_shift_q);
       for (int unsigned l = 0; l < LANES; l++)
-        lstate[l] <= (pass_vl_of(vl_total_q, pass_q + 3'd1) >
-                      (64'(l) * 64'(ELEMS))) ? L_A : L_N;
+        lstate[l] <= (pass_vl_of(vl_total_q, pass_q + 3'd1, epg_shift_q) >
+                      (64'(l) * 64'(lane_elems_q))) ? L_A : L_N;
     end else if (!flush_i && mk_finish) begin
       // The packed mask prefetch completed; now the pass-0 element stream can start.
       for (int unsigned l = 0; l < LANES; l++)
-        lstate[l] <= (vl_q > (64'(l) * 64'(ELEMS))) ? L_A : L_N;
+        lstate[l] <= (vl_q > (64'(l) * 64'(lane_elems_q))) ? L_A : L_N;
     end else begin
       for (int unsigned l = 0; l < LANES; l++) begin
         // A flush stops the element stream and nothing else: the counters, the beat
@@ -1224,8 +1377,12 @@ module sxrv_holsu #(
           lstate[l] <= L_N;
         end else if (lstate[l] != lstate_n[l]) begin
           lstate[l] <= lstate_n[l];
-          if (lstate_n[l] == L_W || lstate_n[l] == L_D)
-            va_q[l] <= idx_sel[l];       // freeze the offset the arbiter did not take
+          if ((lstate[l] == L_A) && (lstate_n[l] == L_I)) begin
+            idx_port_q[l] <= idx_port_c[l];
+            idx_slot_q[l] <= idx_slot_c[l];
+          end
+          if ((lstate[l] == L_I) && (lstate_n[l] == L_T))
+            va_q[l] <= get_elem(drain_data_i[idx_port_q[l]], idx_slot_q[l], idx_bits_q);
           if (lstate_n[l] == L_D)
             paddr_q[l] <= paddr_sel[l];
         end
@@ -1239,8 +1396,8 @@ module sxrv_holsu #(
         // index is queued with its bus lane so a masked stream's holes cannot shift it.
         ld_out[l] <= ld_out[l] + CNT_W'(ar_take[l]) - CNT_W'(r_take[l]);
         if (ar_take[l]) begin
-          rl_off[l][rl_wr[l]] <= elem_lane_bit(ar_addr);
-          rl_elem[l][rl_wr[l]] <= ELEM_W'(elem_q[l]);
+          rl_off[l][rl_wr[l]] <= xfer_bit_off(ar_addr);
+          rl_elem[l][rl_wr[l]] <= elem_q[l];
           rl_wr[l]            <= ptr_inc(rl_wr[l]);
         end
         if (r_take[l]) rl_rd[l] <= ptr_inc(rl_rd[l]);
@@ -1252,7 +1409,7 @@ module sxrv_holsu #(
         if (r_take[l] && !abort_q) begin
           g_buf_vld[l]  <= 1'b1;
           g_buf_elem[l] <= rl_elem[l][rl_rd[l]];
-          g_buf_data[l] <= elem_rdata(axi_rdata_i, rx_off);
+          g_buf_data[l] <= xfer_rdata(axi_rdata_i, rx_off, sew_bits_q);
         end else if (g_buf_take[l]) begin
           g_buf_vld[l] <= 1'b0;
         end
@@ -1261,7 +1418,9 @@ module sxrv_holsu #(
         // count the responses still owed.
         if (wq_push[l]) begin
           wq_addr[l][wq_wr[l]] <= paddr_q[l];
-          wq_data[l][wq_wr[l]] <= drain_data_i[l];
+          wq_data[l][wq_wr[l]] <= get_elem(drain_data_i[l],
+                                           elem_slot_of(elem_q[l], epg_shift_q),
+                                           sew_bits_q);
           wq_wr[l]             <= ptr_inc(wq_wr[l]);
         end
         if (wq_pop[l]) wq_rd[l] <= ptr_inc(wq_rd[l]);
@@ -1288,12 +1447,16 @@ module sxrv_holsu #(
       ar_id_q   <= '0;
       ar_lane_q <= '0;
       ar_rr     <= '0;
-    end else if (flush_i || accept || pass_advance) begin
+    end else if (accept || pass_advance) begin
       ar_pend_q <= 1'b0;
       ar_rr     <= '0;
     end else begin
-      ar_pend_q <= ar_req && !axi_arready_i;
-      if (ar_req && !axi_arready_i) begin
+      // A presented AR cannot be withdrawn before ARREADY, including on a flush: an
+      // asserted-but-unaccepted request is held until the slave takes it and its R beat
+      // is drained by the abort path.
+      ar_pend_q <= (ar_pend_q || ar_req) && !axi_arready_i;
+      if (flush_i) ar_rr <= '0;
+      if (ar_req && !axi_arready_i && !ar_pend_q) begin
         ar_addr_q <= paddr_sel[ar_gnt];
         ar_id_q   <= AXI_ID_W'(ar_gnt);
         ar_lane_q <= ar_gnt;
@@ -1503,13 +1666,27 @@ module sxrv_holsu #(
     if (!BYPASS && (TLB_ENTRIES < 8)) $fatal(1, "sxrv_holsu: the vTLB needs at least 8 entries");
   end
 
-  logic [LANES-1:0][ELEMS-1:0] fill_seen;      // per-pass duplicate-fill detector
-  logic [LANES-1:0]            fill_any;
-  logic                         req_owed;       // accepted, not yet completed
+  logic [LANES-1:0][MAX_LANE_ELEMS-1:0] fill_seen;      // per-pass duplicate-fill detector
+  logic [LANES-1:0][ECNT_W-1:0]         fill_loc_elem_c;
+  logic [LANES-1:0]                     fill_any;
+  logic                                 req_owed;       // accepted, not yet completed
 
   always_comb begin
-    for (int unsigned l = 0; l < LANES; l++)
+    for (int unsigned l = 0; l < LANES; l++) begin
+      int unsigned first_b, slot_i;
+      logic found;
       fill_any[l] = fill_en_o[l] && fill_ready_i[l];
+      first_b = 0;
+      found   = 1'b0;
+      for (int unsigned b = 0; b < 8; b++) begin
+        if (fill_be_o[l][b] && !found) begin
+          first_b = b;
+          found   = 1'b1;
+        end
+      end
+      slot_i = first_b >> int'(data_size_log_q);
+      fill_loc_elem_c[l] = ECNT_W'((int'(fill_elem_o[l]) << int'(epg_shift_q)) + slot_i);
+    end
   end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
@@ -1536,10 +1713,11 @@ module sxrv_holsu #(
 
       for (int unsigned l = 0; l < LANES; l++) begin
         if (fill_any[l]) begin
-          if (fill_seen[l][fill_elem_o[l]])
-            $fatal(1, "sxrv_holsu: fill of lane %0d element %0d repeated", l,
-                   fill_elem_o[l]);
-          fill_seen[l][fill_elem_o[l]] <= 1'b1;
+          if (fill_loc_elem_c[l] >= ECNT_W'(MAX_LANE_ELEMS) ||
+              fill_seen[l][LEL_W'(fill_loc_elem_c[l])])
+            $fatal(1, "sxrv_holsu: fill of lane %0d element %0d repeated/out of range", l,
+                   fill_loc_elem_c[l]);
+          fill_seen[l][LEL_W'(fill_loc_elem_c[l])] <= 1'b1;
         end
       end
 
@@ -1549,13 +1727,18 @@ module sxrv_holsu #(
       // A scatter writes no destination, so no fill is expected.
       if (pass_advance || op_finish) begin
         for (int unsigned l = 0; l < LANES; l++) begin
-          for (int unsigned e = 0; e < ELEMS; e++) begin
-            automatic int unsigned g = int'(pass_q) * OP_ELEMS + l * ELEMS + e;
+          for (int unsigned e = 0; e < MAX_LANE_ELEMS; e++) begin
+            automatic int unsigned g = int'(pass_q) * int'(pass_elems_q) +
+                                       l * int'(lane_elems_q) + e;
             automatic logic sel, pres, exp_fill;
-            sel = elem_selected(g);
-            pres = elem_preserve(g);
-            exp_fill = !op_store_q && writes_vreg_q &&
-                       (sel || !pres || (olddst_cur != dreg_cur));
+            if (e < int'(lane_elems_q)) begin
+              sel = elem_selected(g);
+              pres = elem_preserve(g);
+              exp_fill = !op_store_q && writes_vreg_q &&
+                         (sel || !pres || (olddst_cur != dreg_cur));
+            end else begin
+              exp_fill = 1'b0;
+            end
             if (fill_seen[l][e] !== exp_fill)
               $fatal(1, "sxrv_holsu: pass %0d lane %0d element %0d fill=%0b expected=%0b",
                      pass_q, l, e, fill_seen[l][e], exp_fill);
@@ -1593,10 +1776,10 @@ module sxrv_holsu #(
       if (axi_rresp_i !== 2'b00) $fatal(1, "sxrv_holsu: read error response");
     end
     if (axi_awvalid_o && axi_awready_i) begin
-      if ((axi_awlen_o !== 8'd0) || (axi_awsize_o !== 3'(SIZE_LOG)) ||
+      if ((axi_awlen_o !== 8'd0) || (axi_awsize_o !== data_size_log_q) ||
           (axi_awburst_o !== 2'b01))
-        $fatal(1, "sxrv_holsu: AW payload is not one 8-byte INCR beat");
-      if ((64'(axi_awaddr_o) % 64'(ELEM_BITS / 8)) != 0)
+        $fatal(1, "sxrv_holsu: AW payload is not one element-sized INCR beat");
+      if ((64'(axi_awaddr_o) % (64'd1 << int'(data_size_log_q))) != 0)
         $fatal(1, "sxrv_holsu: unaligned scatter address");
       if (wq_cnt[w_lane] == '0)
         $fatal(1, "sxrv_holsu: AW for lane %0d with an empty write queue", w_lane);
@@ -1606,13 +1789,14 @@ module sxrv_holsu #(
       // recomputing the assignment: one element's worth of strobes, all of them under the
       // lane of the address this entry announced, the payload inside that lane, and no
       // data outside a strobe.
-      if ($countones(axi_wstrb_o) != ELEM_BYTES)
-        $fatal(1, "sxrv_holsu: %0d byte strobes on an 8-byte beat", $countones(axi_wstrb_o));
-      if (axi_wstrb_o !== elem_wstrb(axi_awaddr_o))
+      if ($countones(axi_wstrb_o) != (1 << int'(data_size_log_q)))
+        $fatal(1, "sxrv_holsu: %0d byte strobes on a %0d-byte beat", $countones(axi_wstrb_o),
+               1 << int'(data_size_log_q));
+      if (axi_wstrb_o !== xfer_wstrb(axi_awaddr_o, sew_bits_q))
         $fatal(1, "sxrv_holsu: WSTRB %h is not the lane of address %h", axi_wstrb_o,
                axi_awaddr_o);
-      if (elem_rdata(axi_wdata_o, elem_lane_bit(axi_awaddr_o)) !==
-          wq_data[w_lane][wq_rd[w_lane]])
+      if (xfer_rdata(axi_wdata_o, xfer_bit_off(axi_awaddr_o), sew_bits_q) !==
+          (wq_data[w_lane][wq_rd[w_lane]] & elem_mask_bits(sew_bits_q)))
         $fatal(1, "sxrv_holsu: WDATA does not carry the payload on the strobed lane");
       for (int unsigned b = 0; b < WAS_W; b++)
         if (!axi_wstrb_o[b] && (axi_wdata_o[b*8 +: 8] !== 8'h00))
@@ -1627,8 +1811,10 @@ module sxrv_holsu #(
     if (ar_fire) begin
       if (ld_out[ar_lane] == CNT_W'(OUTSTANDING))
         $fatal(1, "sxrv_holsu: lane %0d issued beyond the outstanding bound", ar_lane);
-      if ((64'(axi_araddr_o) % 64'(ELEM_BITS / 8)) != 0)
+      if ((64'(axi_araddr_o) % (64'd1 << int'(data_size_log_q))) != 0)
         $fatal(1, "sxrv_holsu: unaligned gather address");
+      if (axi_arsize_o !== data_size_log_q)
+        $fatal(1, "sxrv_holsu: AR size does not match the element width");
     end
     for (int unsigned l = 0; l < LANES; l++)
       if (wq_push[l] && (wq_cnt[l] == CNT_W'(OUTSTANDING)))
@@ -1636,7 +1822,7 @@ module sxrv_holsu #(
     // The capture side of the drain port must line up with the address side it belongs to.
     for (int unsigned l = 0; l < LANES; l++)
       if (drain_valid_o[l] &&
-          !(lstate[l] == L_T || lstate[l] == L_P || mk_busy ||
+          !(lstate[l] == L_P || idx_resp_phys_c[l] || mk_busy ||
             (cf_state_q == CF_CAPTURE)))
         $fatal(1, "sxrv_holsu: drain data returned for lane %0d outside a capture cycle", l);
   end
@@ -1648,10 +1834,11 @@ module sxrv_holsu #(
                disp_req_i.op, sxrv_pkg::sxrv_decode(disp_req_i.instr).op);
       // vl is obeyed, so a shorter operation is a shorter transaction stream rather than
       // a note in the log.  The architectural limit is LMUL*VLEN/SEW = LMUL group members
-      // times OP_ELEMS elements (fractional LMUL is < OP_ELEMS, enforced by the guard).
-      if (disp_ok && (disp_req_i.vl > (64'(lmul_regs_now) * 64'(OP_ELEMS))))
+      // times the per-register element count.
+      if (disp_ok && (disp_req_i.vl > (64'(lmul_regs_now) *
+                                       (64'(OP_ELEMS) << int'(epg_shift_c)))))
         $fatal(1, "sxrv_holsu: vl=%0d is longer than the %0d elements of the LMUL group",
-               disp_req_i.vl, 64'(lmul_regs_now) * 64'(OP_ELEMS));
+               disp_req_i.vl, 64'(lmul_regs_now) * (64'(OP_ELEMS) << int'(epg_shift_c)));
     end
     if (accept && !disp_ok)
       $display("sxrv_holsu: faulting dispatch that is not an indexed access (instr=%h)",

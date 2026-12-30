@@ -254,6 +254,7 @@ module tb_holsu_env #(
   logic [LANES-1:0][$clog2(VREGS)-1:0]  fill_reg;
   logic [LANES-1:0][$clog2(ELEMS)-1:0]  fill_elem;
   logic [LANES-1:0][63:0]               fill_data;
+  logic [LANES-1:0][7:0]                fill_be;
   logic [LANES-1:0]                     fill_ready;
   logic [LANES-1:0]                     drain_en;
   logic [LANES-1:0][$clog2(VREGS)-1:0]  drain_reg;
@@ -321,6 +322,7 @@ module tb_holsu_env #(
       .fill_reg_o     (fill_reg),
       .fill_elem_o    (fill_elem),
       .fill_data_o    (fill_data),
+      .fill_be_o      (fill_be),
       .fill_ready_i   (fill_ready),
       .drain_en_o     (drain_en),
       .drain_reg_o    (drain_reg),
@@ -437,13 +439,24 @@ module tb_holsu_env #(
   // visible even when the final data happens to match.
   // ---------------------------------------------------------------------------
   logic [63:0] vrf_mem [LANES][VREGS][ELEMS];
-  int unsigned fill_hits [LANES][ELEMS];
+  int unsigned fill_hits [LANES][ELEMS][8];
 
   always_ff @(posedge clk_i) begin
     for (int unsigned l = 0; l < LANES; l++) begin
       if (fill_en[l] && fill_ready[l]) begin
-        vrf_mem[l][fill_reg[l]][fill_elem[l]] <= fill_data[l];
-        fill_hits[l][fill_elem[l]]            <= fill_hits[l][fill_elem[l]] + 1;
+        automatic int unsigned fb = 0, nb = 0, slot;
+        automatic logic found = 1'b0;
+        for (int unsigned b = 0; b < 8; b++) begin
+          if (fill_be[l][b]) begin
+            if (!found) begin fb = b; found = 1'b1; end
+            nb = nb + 1;
+            vrf_mem[l][fill_reg[l]][fill_elem[l]][b*8 +: 8] <= fill_data[l][b*8 +: 8];
+          end
+        end
+        if (nb != 0) begin
+          slot = fb / nb;
+          fill_hits[l][fill_elem[l]][slot] <= fill_hits[l][fill_elem[l]][slot] + 1;
+        end
       end
     end
   end
@@ -603,6 +616,14 @@ module tb_holsu_env #(
     end
   endtask
 
+  task automatic tb_rd8(input logic [31:0] addr, output logic [7:0] data);
+    begin
+      ram_tb_addr = addr;
+      #1;
+      data = ram_tb_rdata;
+    end
+  endtask
+
   // ---------------------------------------------------------------------------
   // Helpers
   // ---------------------------------------------------------------------------
@@ -618,17 +639,19 @@ module tb_holsu_env #(
 
   task automatic clear_hits();
     for (int unsigned l = 0; l < LANES; l++)
-      for (int unsigned e = 0; e < ELEMS; e++) fill_hits[l][e] = 0;
+      for (int unsigned e = 0; e < ELEMS; e++)
+        for (int unsigned b = 0; b < 8; b++) fill_hits[l][e][b] = 0;
   endtask
 
   task automatic hit_stats(output int unsigned dups, output int unsigned total);
     dups  = 0;
     total = 0;
     for (int unsigned l = 0; l < LANES; l++)
-      for (int unsigned e = 0; e < ELEMS; e++) begin
-        if (fill_hits[l][e] > 1) dups = dups + 1;
-        total = total + fill_hits[l][e];
-      end
+      for (int unsigned e = 0; e < ELEMS; e++)
+        for (int unsigned b = 0; b < 8; b++) begin
+          if (fill_hits[l][e][b] > 1) dups = dups + 1;
+          total = total + fill_hits[l][e][b];
+        end
   endtask
 
   task automatic fill_vreg(input int unsigned regid, input logic [63:0] value);
@@ -769,6 +792,14 @@ module tb_holsu_env #(
     return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, vm, vs2, vs1, sxrv_pkg::WIDTH_64, vd, opc};
   endfunction
 
+  function automatic logic [31:0] enc_indexed_w(input logic [6:0] opc, input logic [4:0] vd,
+                                                input logic [4:0] vs1, input logic [4:0] vs2,
+                                                input logic [2:0] width, input logic vm);
+    logic [6:0] op;
+    op = (opc == sxrv_pkg::OPC_OP_V) ? sxrv_pkg::OPC_LOAD_FP : opc;
+    return {3'b000, 1'b0, sxrv_pkg::MOP_INDEXED, vm, vs2, vs1, width, vd, op};
+  endfunction
+
   // Base and length are test knobs rather than arguments on every drive_* task: the two
   // standard fields they stand for (X[rs1] and vl) are zero and "whole register" in most
   // of this file, and a knob keeps the call sites readable while making the two cases that
@@ -778,9 +809,9 @@ module tb_holsu_env #(
 
   task automatic clear_req();
     disp_req = '0;
-    // The indexed unit is element-width 64 only, and the vtype is its configuration:
-    // SEW 8 is vsew = 000 since the contract change, so an unset vtype would read as
-    // SEW 8 and be refused by the unit.  SEW 64, LMUL 1 (vsew = 011) is explicit here.
+    // The vtype is the unit's data-width configuration; the legacy cases keep the
+    // original SEW 64 LMUL 1 encoding (vsew = 011) explicit, while the width-sweep tests
+    // below override it with SEW 32/16/8 as needed.
     disp_req.vtype = 64'h0000_0000_0000_0018;
     disp_req.rs1 = drive_base;
     disp_req.vl  = drive_vl;
@@ -942,6 +973,7 @@ module tb_holsu_env #(
   logic [63:0]           wlane_word [BUS_LANES];      // the payload, read back out of its lane
   logic [AXI_DATA_W/8-1:0] wlane_strb [BUS_LANES];
   logic [31:0]             aw_addr  [1 << AXI_ID_W];   // the address of each ID's last AW
+  logic [2:0]              aw_size  [1 << AXI_ID_W];
 
   // The lane of the beat on the bus, as a signal rather than a function call inside the
   // index of a nonblocking assignment.
@@ -974,11 +1006,16 @@ module tb_holsu_env #(
         wlane_data[k] <= '0;
         wlane_word[k] <= '0;
       end
-      for (int unsigned i = 0; i < (1 << AXI_ID_W); i++) aw_addr[i] <= '0;
+      for (int unsigned i = 0; i < (1 << AXI_ID_W); i++) begin
+        aw_addr[i] <= '0;
+        aw_size[i] <= '0;
+      end
     end else begin
       if (arvalid && arready) begin
         mon_ar_cnt <= mon_ar_cnt + 1;
-        if ((arlen != 8'd0) || (arsize != 3'd3) || (arburst != 2'b01)) mon_ar_bad <= mon_ar_bad + 1;
+        if ((arlen != 8'd0) || (arsize > 3'd3) || (arburst != 2'b01) ||
+            ((araddr & ((32'd1 << arsize) - 32'd1)) != 0))
+          mon_ar_bad <= mon_ar_bad + 1;
         rlane_cnt[r_beat_lane] <= rlane_cnt[r_beat_lane] + 1;
         mon_owes_r[arid[LANE_W-1:0]] <= mon_owes_r[arid[LANE_W-1:0]] + 1;
         if ((mon_owes_r[arid[LANE_W-1:0]] + 1) > mon_max_out[arid[LANE_W-1:0]])
@@ -996,18 +1033,23 @@ module tb_holsu_env #(
       end
       if (awvalid && awready) begin
         mon_aw_cnt <= mon_aw_cnt + 1;
-        if ((awlen != 8'd0) || (awsize != 3'd3) || (awburst != 2'b01)) mon_aw_bad <= mon_aw_bad + 1;
+        if ((awlen != 8'd0) || (awsize > 3'd3) || (awburst != 2'b01) ||
+            ((awaddr & ((32'd1 << awsize) - 32'd1)) != 0))
+          mon_aw_bad <= mon_aw_bad + 1;
         mon_owes_b[awid[LANE_W-1:0]] <= mon_owes_b[awid[LANE_W-1:0]] + 1;
         aw_addr[awid] <= awaddr;
+        aw_size[awid] <= awsize;
       end
       if (wvalid && wready) begin
-        // The AXI4 narrow-transfer rule, checked against the address the AW announced and
-        // nothing else: the strobes select exactly the eight byte lanes of the element's
-        // address, the payload is inside them, and no data is driven outside them. This
-        // replaces a check that the strobes were the low eight lanes, which is the
-        // convention the unit used to implement.
+        automatic int unsigned off, nb;
+        automatic logic [AXI_DATA_W/8-1:0] exp_strb;
+        off = int'(aw_addr[awid] & 32'h3F);
+        nb  = 1 << int'(aw_size[awid]);
+        exp_strb = '0;
+        for (int unsigned b = 0; b < AXI_DATA_W/8; b++)
+          if ((b >= off) && (b < off + nb)) exp_strb[b] = 1'b1;
         mon_w_cnt <= mon_w_cnt + 1;
-        if ((wstrb !== lane_strb(int'(w_beat_lane))) || (wlast !== 1'b1))
+        if ((wstrb !== exp_strb) || (wlast !== 1'b1))
           mon_w_bad <= mon_w_bad + 1;
         for (int unsigned b = 0; b < AXI_DATA_W/8; b++)
           if (!wstrb[b] && (wdata[b*8 +: 8] !== 8'h00)) mon_w_data_bad <= mon_w_data_bad + 1;
@@ -1268,6 +1310,427 @@ module tb_holsu_env #(
           ok && !done_snap.fault && (bad == 0) && (checked == 256));
     check("masked LMUL2 scatter issues exactly the selected writes",
           (mon_aw_cnt - aw0) == 133);
+  endtask
+
+  // ---------------------------------------------------------------------------
+  // Element widths below SEW 64: SEW 8/16/32 data with matching index widths and
+  // a mismatched index width (SEW32 data, 64-bit index).
+  // ---------------------------------------------------------------------------
+  localparam logic [31:0] SW_G = 32'h0000_5000;
+  localparam logic [31:0] SW_S = 32'h0000_6000;
+  localparam logic [31:0] SW_SENT = 32'hDEAD_BEEF;
+  localparam logic [63:0] SW_SENT64 = 64'hDEAD_BEEF_CAFE_BABE;
+
+  function automatic int unsigned tb_epg_shift(input int unsigned bits);
+    begin
+      case (bits)
+        64: return 0;
+        32: return 1;
+        16: return 2;
+        default: return 3;
+      endcase
+    end
+  endfunction
+
+  function automatic logic [7:0] sw_byte(input logic [31:0] addr);
+    return 8'(((int'(addr) * 37) + 11) & 32'hFF);
+  endfunction
+
+  task automatic preload_sw(input logic [31:0] base, input int unsigned nbytes);
+    logic [63:0] w;
+    for (int unsigned q = 0; q < (nbytes / 8); q++) begin
+      for (int unsigned b = 0; b < 8; b++)
+        w[b*8 +: 8] = sw_byte(base + 32'(8*q + b));
+      tb_wr64(base + 32'(8*q), w);
+    end
+  endtask
+
+  task automatic set_vrf_elem(input int unsigned regid, input int unsigned g,
+                              input int unsigned eshift, input logic [63:0] val);
+    int unsigned le, lane, le_local, bits, gran, slot;
+    logic [63:0] mask, old;
+    begin
+      le       = ELEMS << eshift;
+      lane     = g / le;
+      le_local = g % le;
+      bits     = 64 >> eshift;
+      gran     = le_local >> eshift;
+      slot     = le_local & ((1 << eshift) - 1);
+      mask     = (bits == 64) ? ~64'd0 : ((64'd1 << bits) - 64'd1);
+      old      = vrf_mem[lane][regid][gran];
+      vrf_mem[lane][regid][gran] =
+          (old & ~(mask << (slot * bits))) | ((val & mask) << (slot * bits));
+    end
+  endtask
+
+  function automatic logic [63:0] get_vrf_elem(input int unsigned regid,
+                                               input int unsigned g,
+                                               input int unsigned eshift);
+    int unsigned le, lane, le_local, bits, gran, slot;
+    logic [63:0] mask, v;
+    begin
+      le       = ELEMS << eshift;
+      lane     = g / le;
+      le_local = g % le;
+      bits     = 64 >> eshift;
+      gran     = le_local >> eshift;
+      slot     = le_local & ((1 << eshift) - 1);
+      mask     = (bits == 64) ? ~64'd0 : ((64'd1 << bits) - 64'd1);
+      v        = vrf_mem[lane][regid][gran];
+      return (v >> (slot * bits)) & mask;
+    end
+  endfunction
+
+  task automatic set_idx_elem(input int unsigned regbase, input int unsigned idx_bits,
+                              input int unsigned g, input logic [63:0] val);
+    int unsigned shift, per_reg, ir, lg;
+    begin
+      shift   = tb_epg_shift(idx_bits);
+      per_reg = VL_ELEMS << shift;
+      ir      = g / per_reg;
+      lg      = g % per_reg;
+      set_vrf_elem(regbase + ir, lg, shift, val);
+    end
+  endtask
+
+  task automatic run_sew_widths();
+    bit ok;
+    int unsigned bad, ar0, aw0;
+    logic [63:0] got64;
+    logic [7:0] got8, exp8;
+    logic [15:0] got16, exp16;
+    logic [31:0] got32, exp32, off;
+
+    // ---- SEW32 data + 32-bit offsets: gather VL=100 over two lanes ----
+    preload_sw(SW_G, 1024);
+    preload_sw(SW_S, 1024);
+    fill_vreg(32, SW_SENT64);
+    for (int unsigned g = 0; g < 100; g++) begin
+      off = 32'(((g * 37 + 5) % 256) * 4);
+      set_idx_elem(40, 32, g, 64'(off));
+    end
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_LOAD_FP, 5'd32, 5'd0, 5'd40,
+                                         sxrv_pkg::WIDTH_32, 1'b1);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0010; // SEW32 LMUL1 vta=0 vma=0
+    disp_req.vl          = 64'd100;
+    disp_req.rs1         = 64'(SW_G);
+    disp_req.writes_vreg = 1'b1;
+    disp_req.idx         = 4'd8;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'd40; disp_req.pr_src2_g.n = 4'd1;
+    disp_req.pr_dst_g.r[0]  = 8'd32; disp_req.pr_dst_g.n  = 4'd1;
+    disp_req.pr_old_g.r[0]  = 8'd32; disp_req.pr_old_g.n  = 4'd1;
+    disp_req.pr_dst_g.r[1]  = 8'd32; disp_req.pr_old_g.r[1] = 8'd32;
+    disp_valid = 1'b1;
+    ar0 = mon_ar_cnt;
+    run_prepared(4'd8, 1'b0, ok);
+    bad = 0;
+    for (int unsigned g = 0; g < 100; g++) begin
+      automatic logic [31:0] addr = SW_G + 32'(((g * 37 + 5) % 256) * 4);
+      exp32 = {sw_byte(addr + 3), sw_byte(addr + 2), sw_byte(addr + 1), sw_byte(addr)};
+      if (get_vrf_elem(32, g, 1) !== 64'(exp32)) bad++;
+    end
+    check("SEW32 gather with 32-bit offsets fills 100 elements from two lanes",
+          ok && !done_snap.fault && (bad == 0));
+    check("SEW32 gather issues exactly VL transactions", (mon_ar_cnt - ar0) == 100);
+
+    // ---- SEW32 scatter with 32-bit offsets ----
+    for (int unsigned g = 0; g < 100; g++)
+      set_vrf_elem(34, g, 1, 64'hA500_0000 + 64'(g));
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_STORE_FP, 5'd34, 5'd0, 5'd40,
+                                         sxrv_pkg::WIDTH_32, 1'b1);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0010;
+    disp_req.vl          = 64'd100;
+    disp_req.rs1         = 64'(SW_S);
+    disp_req.writes_vreg = 1'b0;
+    disp_req.idx         = 4'd9;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'd40; disp_req.pr_src2_g.n = 4'd1;
+    disp_req.pr_old_g.r[0]  = 8'd34; disp_req.pr_old_g.n  = 4'd1;
+    disp_req.pr_old_g.r[1]  = 8'd34;
+    disp_valid = 1'b1;
+    aw0 = mon_aw_cnt;
+    run_prepared(4'd9, 1'b1, ok);
+    bad = 0;
+    for (int unsigned g = 0; g < 100; g++) begin
+      automatic logic [31:0] addr = SW_S + 32'(((g * 37 + 5) % 256) * 4);
+      exp32 = 32'hA500_0000 + 32'(g);
+      for (int unsigned b = 0; b < 4; b++) begin
+        tb_rd8(addr + 32'(b), got8);
+        if (got8 !== exp32[b*8 +: 8]) bad++;
+      end
+    end
+    check("SEW32 scatter with 32-bit offsets writes 100 elements byte-exact",
+          ok && !done_snap.fault && (bad == 0));
+    check("SEW32 scatter issues exactly VL writes", (mon_aw_cnt - aw0) == 100);
+
+    // ---- SEW16 data + 16-bit offsets: gather and scatter VL=200 ----
+    preload_sw(SW_G, 1024);
+    preload_sw(SW_S, 1024);
+    fill_vreg(33, SW_SENT64);
+    for (int unsigned g = 0; g < 200; g++) begin
+      automatic int unsigned off16 = ((g * 37 + 3) % 512) * 2;
+      set_idx_elem(42, 16, g, 64'(off16));
+    end
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_LOAD_FP, 5'd33, 5'd0, 5'd42,
+                                         sxrv_pkg::WIDTH_16, 1'b1);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0008; // SEW16 LMUL1
+    disp_req.vl          = 64'd200;
+    disp_req.rs1         = 64'(SW_G);
+    disp_req.writes_vreg = 1'b1;
+    disp_req.idx         = 4'd10;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'd42; disp_req.pr_src2_g.n = 4'd1;
+    disp_req.pr_dst_g.r[0]  = 8'd33; disp_req.pr_dst_g.n  = 4'd1;
+    disp_req.pr_old_g.r[0]  = 8'd33; disp_req.pr_old_g.n  = 4'd1;
+    disp_req.pr_dst_g.r[1]  = 8'd33; disp_req.pr_old_g.r[1] = 8'd33;
+    disp_valid = 1'b1;
+    ar0 = mon_ar_cnt;
+    run_prepared(4'd10, 1'b0, ok);
+    bad = 0;
+    for (int unsigned g = 0; g < 200; g++) begin
+      automatic logic [31:0] addr = SW_G + 32'(((g * 37 + 3) % 512) * 2);
+      exp16 = {sw_byte(addr + 1), sw_byte(addr)};
+      if (get_vrf_elem(33, g, 2) !== 64'(exp16)) bad++;
+    end
+    check("SEW16 gather with 16-bit offsets fills 200 elements across two lanes",
+          ok && !done_snap.fault && (bad == 0));
+    check("SEW16 gather issues exactly VL transactions", (mon_ar_cnt - ar0) == 200);
+
+    for (int unsigned g = 0; g < 200; g++)
+      set_vrf_elem(35, g, 2, 64'h5A00 + 64'(g));
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_STORE_FP, 5'd35, 5'd0, 5'd42,
+                                         sxrv_pkg::WIDTH_16, 1'b1);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0008;
+    disp_req.vl          = 64'd200;
+    disp_req.rs1         = 64'(SW_S);
+    disp_req.writes_vreg = 1'b0;
+    disp_req.idx         = 4'd11;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'd42; disp_req.pr_src2_g.n = 4'd1;
+    disp_req.pr_old_g.r[0]  = 8'd35; disp_req.pr_old_g.n  = 4'd1;
+    disp_req.pr_old_g.r[1]  = 8'd35;
+    disp_valid = 1'b1;
+    aw0 = mon_aw_cnt;
+    run_prepared(4'd11, 1'b1, ok);
+    bad = 0;
+    for (int unsigned g = 0; g < 200; g++) begin
+      automatic logic [31:0] addr = SW_S + 32'(((g * 37 + 3) % 512) * 2);
+      exp16 = 16'h5A00 + 16'(g);
+      for (int unsigned b = 0; b < 2; b++) begin
+        tb_rd8(addr + 32'(b), got8);
+        if (got8 !== exp16[b*8 +: 8]) bad++;
+      end
+    end
+    check("SEW16 scatter with 16-bit offsets writes 200 elements byte-exact",
+          ok && !done_snap.fault && (bad == 0));
+    check("SEW16 scatter issues exactly VL writes", (mon_aw_cnt - aw0) == 200);
+
+    // ---- SEW8 data + 8-bit offsets: gather VL=300 (crosses into lane 1), scatter VL=200 ----
+    preload_sw(SW_G, 256);
+    preload_sw(SW_S, 256);
+    fill_vreg(36, SW_SENT64);
+    for (int unsigned g = 0; g < 300; g++)
+      set_idx_elem(44, 8, g, 64'((g * 37 + 7) & 255));
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_LOAD_FP, 5'd36, 5'd0, 5'd44,
+                                         sxrv_pkg::WIDTH_8, 1'b1);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0000; // SEW8 LMUL1
+    disp_req.vl          = 64'd300;
+    disp_req.rs1         = 64'(SW_G);
+    disp_req.writes_vreg = 1'b1;
+    disp_req.idx         = 4'd12;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'd44; disp_req.pr_src2_g.n = 4'd1;
+    disp_req.pr_dst_g.r[0]  = 8'd36; disp_req.pr_dst_g.n  = 4'd1;
+    disp_req.pr_old_g.r[0]  = 8'd36; disp_req.pr_old_g.n  = 4'd1;
+    disp_req.pr_dst_g.r[1]  = 8'd36; disp_req.pr_old_g.r[1] = 8'd36;
+    disp_valid = 1'b1;
+    ar0 = mon_ar_cnt;
+    run_prepared(4'd12, 1'b0, ok);
+    bad = 0;
+    for (int unsigned g = 0; g < 300; g++) begin
+      automatic logic [31:0] addr = SW_G + 32'((g * 37 + 7) & 255);
+      if (get_vrf_elem(36, g, 3) !== {56'd0, sw_byte(addr)}) bad++;
+    end
+    check("SEW8 gather with 8-bit offsets fills 300 bytes across lane 0 and lane 1",
+          ok && !done_snap.fault && (bad == 0));
+    check("SEW8 gather issues exactly VL transactions", (mon_ar_cnt - ar0) == 300);
+
+    for (int unsigned g = 0; g < 200; g++)
+      set_vrf_elem(37, g, 3, 64'((g + 1) & 255));
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_STORE_FP, 5'd37, 5'd0, 5'd44,
+                                         sxrv_pkg::WIDTH_8, 1'b1);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0000;
+    disp_req.vl          = 64'd200;
+    disp_req.rs1         = 64'(SW_S);
+    disp_req.writes_vreg = 1'b0;
+    disp_req.idx         = 4'd13;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'd44; disp_req.pr_src2_g.n = 4'd1;
+    disp_req.pr_old_g.r[0]  = 8'd37; disp_req.pr_old_g.n  = 4'd1;
+    disp_req.pr_old_g.r[1]  = 8'd37;
+    disp_valid = 1'b1;
+    aw0 = mon_aw_cnt;
+    run_prepared(4'd13, 1'b1, ok);
+    bad = 0;
+    for (int unsigned g = 0; g < 200; g++) begin
+      automatic logic [31:0] addr = SW_S + 32'((g * 37 + 7) & 255);
+      tb_rd8(addr, got8);
+      if (got8 !== 8'((g + 1) & 255)) bad++;
+    end
+    check("SEW8 scatter with 8-bit offsets writes 200 bytes byte-exact",
+          ok && !done_snap.fault && (bad == 0));
+    check("SEW8 scatter issues exactly VL writes", (mon_aw_cnt - aw0) == 200);
+
+    // ---- mismatched widths: SEW32 data, 64-bit offsets (index EMUL=2, cross-lane) ----
+    preload_sw(SW_G, 512);
+    preload_sw(SW_S, 512);
+    fill_vreg(38, SW_SENT64);
+    for (int unsigned g = 0; g < 40; g++) begin
+      automatic int unsigned off32 = ((g * 17 + 3) % 128) * 4;
+      set_idx_elem(46, 64, g, 64'(off32));
+    end
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_LOAD_FP, 5'd38, 5'd0, 5'd46,
+                                         sxrv_pkg::WIDTH_64, 1'b1);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0010; // SEW32 LMUL1
+    disp_req.vl          = 64'd40;
+    disp_req.rs1         = 64'(SW_G);
+    disp_req.writes_vreg = 1'b1;
+    disp_req.idx         = 4'd14;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'd46; disp_req.pr_src2_g.r[1] = 8'd47;
+    disp_req.pr_src2_g.n = 4'd2;
+    disp_req.pr_dst_g.r[0]  = 8'd38; disp_req.pr_dst_g.n  = 4'd1;
+    disp_req.pr_old_g.r[0]  = 8'd38; disp_req.pr_old_g.n  = 4'd1;
+    disp_req.pr_dst_g.r[1]  = 8'd38; disp_req.pr_old_g.r[1] = 8'd38;
+    disp_valid = 1'b1;
+    ar0 = mon_ar_cnt;
+    run_prepared(4'd14, 1'b0, ok);
+    bad = 0;
+    for (int unsigned g = 0; g < 40; g++) begin
+      automatic logic [31:0] addr = SW_G + 32'(((g * 17 + 3) % 128) * 4);
+      exp32 = {sw_byte(addr + 3), sw_byte(addr + 2), sw_byte(addr + 1), sw_byte(addr)};
+      if (get_vrf_elem(38, g, 1) !== 64'(exp32)) bad++;
+    end
+    check("SEW32 gather with 64-bit cross-lane offsets fills 40 elements",
+          ok && !done_snap.fault && (bad == 0));
+    check("cross-width gather issues exactly VL transactions", (mon_ar_cnt - ar0) == 40);
+
+    for (int unsigned g = 0; g < 40; g++)
+      set_vrf_elem(39, g, 1, 64'hC300_0000 + 64'(g));
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_STORE_FP, 5'd39, 5'd0, 5'd46,
+                                         sxrv_pkg::WIDTH_64, 1'b1);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0010;
+    disp_req.vl          = 64'd40;
+    disp_req.rs1         = 64'(SW_S);
+    disp_req.writes_vreg = 1'b0;
+    disp_req.idx         = 4'd15;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    disp_req.pr_src2_g.r[0] = 8'd46; disp_req.pr_src2_g.r[1] = 8'd47;
+    disp_req.pr_src2_g.n = 4'd2;
+    disp_req.pr_old_g.r[0]  = 8'd39; disp_req.pr_old_g.n  = 4'd1;
+    disp_req.pr_old_g.r[1]  = 8'd39;
+    disp_valid = 1'b1;
+    aw0 = mon_aw_cnt;
+    run_prepared(4'd15, 1'b1, ok);
+    bad = 0;
+    for (int unsigned g = 0; g < 40; g++) begin
+      automatic logic [31:0] addr = SW_S + 32'(((g * 17 + 3) % 128) * 4);
+      exp32 = 32'hC300_0000 + 32'(g);
+      for (int unsigned b = 0; b < 4; b++) begin
+        tb_rd8(addr + 32'(b), got8);
+        if (got8 !== exp32[b*8 +: 8]) bad++;
+      end
+    end
+    check("SEW32 scatter with 64-bit cross-lane offsets writes 40 elements byte-exact",
+          ok && !done_snap.fault && (bad == 0));
+    check("cross-width scatter issues exactly VL writes", (mon_aw_cnt - aw0) == 40);
+
+    // ---- masked SEW8 LMUL4 gather: 4096-bit mask prefetch spans two physical lanes ----
+    preload_sw(SW_G, 256);
+    for (int unsigned r = 0; r < 4; r++) begin
+      fill_vreg(52 + r, SW_SENT64);
+      fill_vreg(56 + r, 64'd0);
+    end
+    fill_vreg(60, 64'd0);
+    for (int unsigned g = 0; g < 200; g++) begin
+      automatic int unsigned off8 = (g * 37 + 7) & 255;
+      set_idx_elem(56, 8, g, 64'(off8));
+      if ((g % 5) != 2)
+        vrf_mem[0][60][g / 64][g % 64] = 1'b1;
+    end
+    @(negedge clk_i);
+    clear_req();
+    disp_req.instr       = enc_indexed_w(sxrv_pkg::OPC_LOAD_FP, 5'd52, 5'd0, 5'd56,
+                                         sxrv_pkg::WIDTH_8, 1'b0);
+    disp_req.op          = sxrv_pkg::sxrv_decode(disp_req.instr).op;
+    disp_req.fu          = sxrv_pkg::FU_HOLSU;
+    disp_req.vtype       = 64'h0000_0000_0000_0002; // SEW8 LMUL4 vta=0 vma=0
+    disp_req.vl          = 64'd200;
+    disp_req.rs1         = 64'(SW_G);
+    disp_req.writes_vreg = 1'b1;
+    disp_req.uses_mask   = 1'b1;
+    disp_req.pr_mask     = 8'd60;
+    disp_req.idx         = 4'd16;
+    disp_req.xid         = sxrv_pkg::XID_W'(req_xid);
+    for (int unsigned r = 0; r < 4; r++) begin
+      disp_req.pr_src2_g.r[r] = 8'(56 + r);
+      disp_req.pr_dst_g.r[r]  = 8'(52 + r);
+      disp_req.pr_old_g.r[r]  = 8'(52 + r);
+    end
+    disp_req.pr_src2_g.n = 4'd4; disp_req.pr_dst_g.n = 4'd4; disp_req.pr_old_g.n = 4'd4;
+    disp_valid = 1'b1;
+    ar0 = mon_ar_cnt;
+    run_prepared(4'd16, 1'b0, ok);
+    begin
+      int unsigned sel_n;
+      sel_n = 0;
+      bad = 0;
+      for (int unsigned g = 0; g < 500; g++) begin
+        automatic logic sel = (g < 200) && ((g % 5) != 2);
+        automatic logic [63:0] sent_b = {56'd0, SW_SENT64[((g % 8) * 8) +: 8]};
+        automatic logic [63:0] want = sel ? {56'd0, sw_byte(SW_G + ((g * 37 + 7) & 255))}
+                                          : sent_b;
+        if (sel) sel_n++;
+        if (get_vrf_elem(52, g, 3) !== want) bad++;
+      end
+      check("masked SEW8 LMUL4 gather uses cross-lane packed v0 and preserves holes",
+            ok && !done_snap.fault && (bad == 0));
+      check("masked SEW8 LMUL4 gather issues only selected transactions",
+            (mon_ar_cnt - ar0) == sel_n);
+    end
   endtask
 
   // ---------------------------------------------------------------------------
@@ -1685,6 +2148,7 @@ module tb_holsu_env #(
     check($sformatf("the read channel really was stalled (%0d cycles of withheld beat)",
                     r_stall_cnt - stall_before), (r_stall_cnt - stall_before) > 0);
     run_multipass_bypass();
+    run_sew_widths();
   endtask
 
   // ---------------------------------------------------------------------------

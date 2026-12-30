@@ -1972,6 +1972,47 @@ package sxrv_pkg;
     end
   endfunction
 
+  // Indexed vector load/store classification and index-EEW geometry.  The load/store
+  // width field carries the offset EEW (8/16/32/64), while the data EEW is vtype SEW.
+  function automatic logic sxrv_is_indexed_mem(input logic [31:0] instr);
+    begin
+      if ((instr[6:0] != OPC_LOAD_FP) && (instr[6:0] != OPC_STORE_FP)) return 1'b0;
+      if (instr[31:26] != F6_VGATHER) return 1'b0;
+      return (instr[14:12] == WIDTH_8) || (instr[14:12] == WIDTH_16) ||
+             (instr[14:12] == WIDTH_32) || (instr[14:12] == WIDTH_64);
+    end
+  endfunction
+
+  function automatic logic [6:0] sxrv_index_eew(input logic [31:0] instr);
+    begin
+      case (instr[14:12])
+        WIDTH_8:  return 7'd8;
+        WIDTH_16: return 7'd16;
+        WIDTH_32: return 7'd32;
+        WIDTH_64: return 7'd64;
+        default:  return 7'd0;
+      endcase
+    end
+  endfunction
+
+  // Index EMUL = (index EEW / SEW) * LMUL must be between 1/8 and 8 (EMUL in
+  // eighths is 1..64); narrower fractional EMUL or EMUL > 8 is reserved.
+  function automatic logic sxrv_index_emul_ok(input logic [31:0] instr,
+                                              input logic [63:0] vtype);
+    logic [6:0] l8;
+    int unsigned eew, sew, emul8;
+    begin
+      if (!sxrv_is_indexed_mem(instr)) return 1'b0;
+      if (vtype[63]) return 1'b0;
+      l8 = sxrv_vtype_lmul8(vtype);
+      if (l8 == 7'd0) return 1'b0;
+      eew = int'(sxrv_index_eew(instr));
+      sew = sxrv_vtype_sew_impl(vtype);
+      emul8 = (int'(l8) * eew) / sew;
+      return (emul8 >= 1) && (emul8 <= 64);
+    end
+  endfunction
+
   // FP8 conversion group (SX-RV extension): OP-V / OPFVV funct6 0x30..0x36.
   // The custom BF16 widen form shares funct6 0x31 with the widening FP sum
   // reduction and is the conversion only for its unmasked, vs1 == 0 encoding.
@@ -2155,6 +2196,12 @@ package sxrv_pkg;
             g.src1_n = src1_vreg ? n_lmul : 4'd0;
           end
         endcase
+      end else if (sxrv_is_indexed_mem(instr)) begin
+        // Data group uses vtype SEW/LMUL; offset group uses the instruction's
+        // index EEW with EMUL=(index EEW/SEW)*LMUL.
+        g.dst_n  = n_lmul;
+        g.src2_n = sxrv_vtype_emul_regs(vtype, int'(sxrv_index_eew(instr)));
+        g.src1_n = 4'd0;
       end else if (sxrv_is_fp8cvt(instr)) begin
         // vtype describes the wide side: LMUL sizes the wide-side operand
         // (destination for widening, source for narrowing); the FP8 side has
@@ -2322,6 +2369,8 @@ package sxrv_pkg;
           if (!sxrv_reg_group_ok(vd, int'(g.dst_n))) return 1'b0;
         end
         OP_VGATHER, OP_VSCATTER: begin
+          if (sxrv_is_indexed_mem(instr) && !sxrv_index_emul_ok(instr, vtype))
+            return 1'b0;
           if (d.writes_vreg && !sxrv_reg_group_ok(vd, int'(g.dst_n))) return 1'b0;
           if (!d.writes_vreg && (d.op == OP_VSCATTER) && !sxrv_reg_group_ok(vd, int'(g.dst_n)))
             return 1'b0;

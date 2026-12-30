@@ -297,10 +297,19 @@ and `sxrv_cvt` applies the shared element policy per output granule (prestart
 and vma0/vta0 slots preserve the old destination, masked/tail agnostic slots
 write ones, flags are gated to computed slots, and masked destination v0 faults
 precisely).  Tests cover masked widening/narrowing with vstart, masks, vma/vta
-and LMUL2 passes.  Current counts: lane 166 / core 918 / differential 152;
+and LMUL2 passes.  §21.35 extends HOLSU indexed gather/scatter to SEW 8/16/32
+data widths with the instruction width field selecting index EEW 8/16/32/64:
+`sxrv_is_indexed_mem`/`sxrv_index_eew`/`sxrv_index_emul_ok` size and check the
+offset group `EMUL=(index EEW/SEW)*LMUL` in [1/8,8] with precise refusals,
+HOLSU derives dynamic element geometry and narrow AXI transfers, per-element
+fill byte enables, cross-lane index-read routing and full-register cross-lane
+mask prefetch.  Tests cover SEW8/16/32 gather+scatter across lanes, mixed
+SEW16/64-bit-index groups, masked cross-lane SEW8 gather/scatter and index
+EMUL/alignment faults (HOLSU 107, lmul 104, differential 175).  Current counts:
+lane 166 / core 918 / differential 175; HOLSU 107/0;
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
-`sim-int-div` 1 428/0; `sim-lmul` 97/0; `sim-perm` 33/0; `sim-mask-cache`
+`sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-perm` 33/0; `sim-mask-cache`
 21/0; sequencer 349/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
 `soc-elab` clean.

@@ -2337,3 +2337,83 @@ encoding collision (and its masked widening-reduction classification),
 LMUL=8 widening/narrowing arithmetic (EMUL=16 reserved), HOLSU indexed widths
 below SEW64, SFU mask prefetch bypassing the VFU mask cache, and wider
 register-group legality/CSR integration items.
+
+## 21.35 HOLSU indexed widths below SEW 64
+
+### 21.35.1 Index EEW/EMUL geometry and group legality
+
+Indexed loads and stores encode the *index* EEW in the instruction width field
+(8/16/32/64), while vtype SEW/LMUL defines the data element width and group.  New
+package helpers `sxrv_is_indexed_mem`, `sxrv_index_eew` and `sxrv_index_emul_ok`
+classify the indexed forms and enforce the architectural pair
+`EMUL = (index EEW / SEW) * LMUL` inside `[1/8, 8]`.  `sxrv_instr_groups` now reports
+`dst_n = LMUL` for the gather destination or scatter `vs3` data group and
+`src2_n = emul_regs(vtype, index EEW)` for the offset group.  `sxrv_instr_group_ok`
+applies the existing alignment/range checks to both groups and refuses an out-of-range
+EMUL or misaligned index group as a precise cause-2/`tval` illegal instruction.
+
+### 21.35.2 HOLSU geometry, dynamic transfers and cross-lane index reads
+
+`sxrv_holsu` now derives all element geometry from vtype SEW and the instruction's index
+EEW instead of fixed 64-bit elements.  The data stream uses SEW/LMUL block interleaving;
+offset element `g` maps to index group member `g/(OP_ELEMS*EPG_idx)`, physical lane
+`(g mod member_elems)/(ELEMS*EPG_idx)`, then granule and slot by `idx_epg_shift`.  A
+cross-lane index-read crossbar routes each lane's offset request to the physical VRF
+port that owns it through `L_A -> L_I -> L_T`: `L_I` captures the extracted offset into
+`va_q` and the translation/issue stage uses it.  Scatter's own-lane data read takes
+priority over a cross-lane index read on the same physical port.  The AXI narrow-transfer
+helpers now compute address-aligned WSTRB/WDATA/R extraction for 1/2/4/8-byte elements,
+drive ARSIZE/AWSIZE from the element width, and assert alignment/strobe/payload rules
+against that dynamic width.  The AR pending hold was also hardened so a presented AR
+cannot be withdrawn before ARREADY, including across a flush.
+
+Gather fill writes carry per-element byte enables (`fill_be_o`) and the granule index
+(`fill_elem_o` names the 64-bit granule inside the lane).  Mask prefetch is generalized
+across physical lanes (`lane = word/ELEMS`, `granule = word%ELEMS`) and mask storage is
+sized for one full architectural register (`MASK_MAX_BITS = OP_ELEMS*ELEM_BITS`),
+covering LMUL8/SEW8.  Duplicate-fill tracking is widened to `MAX_LANE_ELEMS`, and the
+completion pass iterates all `lane_elems_q = ELEMS << epg_shift` elements per lane,
+preserving `vta=0`/`vma=0` old-destination bytes or filling agnostic ones, including on
+zero-active lanes.
+
+### 21.35.3 Verification and remaining boundaries
+
+* `verif/tb_sxrv_holsu.sv`: 89 -> **107 checks**.  The VRF model honors `fill_be` per
+  byte (with per-byte duplicate tracking), the AXI monitor accepts dynamic transfer
+  sizes and WSTRB lanes, and the new `run_sew_widths` cases cover:
+  - SEW32 data with 32-bit offsets gather/scatter VL=100 crossing two lanes;
+  - SEW16 data with 16-bit offsets gather/scatter VL=200 crossing two lanes;
+  - SEW8 data with 8-bit offsets gather/scatter VL=300/200 crossing lane 0/1;
+  - SEW32 data with 64-bit offsets (index EMUL=2, cross-lane index read) VL=40;
+  - masked SEW8 LMUL4 gather with 4096-bit packed v0 mask prefetch spanning two
+    physical lanes, holes preserved under `vma=0` and only selected transactions.
+* `verif/tb_sxrv_lmul.sv`: 97 -> **104 checks**.  Added indexed group sizing/legality:
+  SEW32 with 64-bit index sizes `src2=2`, misaligned index group refused, SEW8/LMUL2
+  with 32-bit index sizes `src2=8`, SEW8/LMUL8 with 64-bit index (EMUL=64) refused,
+  SEW64/LMUL1 with 8-bit index (EMUL=1/8) legal, SEW64/LMUL1/8 with 8-bit index
+  (EMUL=1/16) refused, and scatter data/index group sizing.
+* `verif/tb_sxrv_diff.sv`: 152 -> **175 checks**.  Added full-core tests through
+  decode/rename/sequencer:
+  - SEW32/SEW16/SEW8 gather+scatter with matching 32/16/8-bit offsets crossing
+    physical lanes, checking exactly-VL AR/AW transactions and byte-exact data and
+    untouched surrounding memory;
+  - SEW16 data with a 64-bit offset group (EMUL=4, cross-lane index reads) gather and
+    scatter byte-exact;
+  - masked SEW8 gather VL=600 with mask holes at the lane boundary, checked over the
+    full 2048-byte destination register (selected gather, masked-off old destination,
+    tail and unprocessed lanes) and selected-only AR count 480;
+  - masked SEW8 scatter with selected elements in lane 0 and lane 1 pointing at
+    disjoint offsets, confirming lane1 data/index reads reach memory and only 256
+    writes are issued; and
+  - precise cause-2/`tval` refusals for index EMUL>8, index EMUL<1/8 and an EMUL=2
+    misaligned index group.
+* `verif/tb_sxrv_sequencer.sv`: existing **349/0** checks unchanged.
+
+Focused verification after this step: differential 175/0; sequencer 349/0;
+HOLSU bench 107/0; `sim-lmul` 104/0; `sim-fp8cvt` 103/0; `sim-shim` 83/0;
+core 918/0; `make lint` clean; `make drivers` 64 modules; `make tc-encodings`
+103/103; `make gen-check` clean.
+
+Remaining boundaries: ordered and segment indexed load/store forms (mop=11 and
+nf>1), SFU mask prefetch bypassing the VFU mask cache, and wider register-group
+legality/CSR integration items.
