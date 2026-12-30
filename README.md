@@ -326,15 +326,21 @@ prestart elements 0..127 and loading 128..255 from a new base, and trap ordering
 `5,2,2,5` against older/younger illegal scalar instructions.  §21.40 completes
 GEMM+Softmax milestone 2: `vmwrite`-seeded accumulator -> `vmread` (no AXI traffic)
 -> VRF Softmax on eight elements, max error 5.662e-07 and mass 1.0000022
-(differential 180).  Existing SoC tests stay green with the commit gate:
-smoke 25/0, `soc-vs` 12/0, stream 11/0, gather 11/0.
+(differential 180).  §21.41 implements interrupt/trap ordering and same-cycle VIQ kill
+(overlay patch 0009): decoder-attached interrupts on vector instructions survive the
+OP-V passthrough, `sxrv_trap_o`/`sxrv_redirect_o` kill speculative VIQ entries on the
+trap/redirect edge, and `soc-irq` (41/0, 3191 cycles, `+lat=16`) checks pending
+interrupt-before-load, load-fault-before-interrupt (vstart 128 preserved), scalar-trap
+killing a completed speculative VFU `vadd`, and older-vector survival plus wrong-path
+suppression across a mispredicted `jalr`.  Existing SoC tests stay green with the commit
+gate: smoke 25/0, `soc-vs` 12/0, stream 11/0, gather 11/0, `soc-trap` 21/0.
 Current counts: lane 166 / core 918 / differential 180; HOLSU 107/0;
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
 `sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-perm` 33/0; `sim-mask-cache`
 21/0; sequencer 349/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
-`soc-elab` clean; `soc-vs` 12/0; `soc-trap` 21/0.
+`soc-elab` clean; `soc-vs` 12/0; `soc-trap` 21/0; `soc-irq` 41/0.
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay

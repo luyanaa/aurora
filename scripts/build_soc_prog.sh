@@ -51,8 +51,12 @@ BIN="$WORK/${NAME}.bin"
 # --no-warn-rwx-segments keeps binutils 2.39+ from failing the link on a bare-metal image whose
 # text segment is naturally writable.
 # shellcheck disable=SC2086
-"${CROSS}gcc" -march=rv64gcv -mabi=lp64d -nostdlib -nostartfiles ${SOC_CFLAGS:-} \
-  -Wl,--no-warn-rwx-segments -Wl,-Ttext=0x80000000 -Wl,-e,_start \
+# -no-pie keeps a distro riscv64-linux-gnu-gcc from emitting dynamic/GOT sections, and
+# --build-id=none drops the note section whose VMA at 0x10000 makes `objcopy -O binary`
+# pad the image across a 2 GiB hole before the text at 0x80000000.
+"${CROSS}gcc" -march=rv64gcv -mabi=lp64d -nostdlib -nostartfiles \
+  -fno-pic -fno-pie -no-pie ${SOC_CFLAGS:-} \
+  -Wl,--build-id=none -Wl,--no-warn-rwx-segments -Wl,-Ttext=0x80000000 -Wl,-e,_start \
   -o "$ELF" "$SRC"
 "${CROSS}objcopy" -O binary "$ELF" "$BIN"
 "${CROSS}objdump" -d "$ELF" > "$WORK/${NAME}.dump"

@@ -121,6 +121,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
+        soc-prog-irq soc-irq \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
         sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
@@ -933,6 +934,18 @@ soc-prog-trap:
 soc-trap: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_trap.hex \
 	  +data=verif/toolchain/golden/soc_trap_data.hex +kernel=trap
+
+# Interrupt/fault ordering, speculative VIQ kill on a scalar trap, and older
+# vector survival across a mispredicted redirect. Reuses the trap data image
+# (OLD at 0x80002000, NEW at 0x80002800).
+soc-prog-irq:
+	@./scripts/build_soc_prog.sh soc_irq
+
+# +lat=16 makes the older 256-element HBLSU load outlast the younger VFU vadd in
+# section 3, so the speculative entry is completed and ready at the trap edge.
+soc-irq: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_irq.hex \
+	  +data=verif/toolchain/golden/soc_trap_data.hex +kernel=irq +lat=16
 
 # The memory latency sweep of reports/15 section 15.104, which is what decides whether a second load context
 # pays: the kernel cycles, the load operation's own wait, and the cycles a *ready* load spends behind another

@@ -482,8 +482,13 @@ module sxrv_viq #(
   // Dispatch request and fire
   // ---------------------------------------------------------------------------
   for (genvar p = 0; p < PORTS; p++) begin : gen_disp
-    assign disp_valid_o[p] = sel_valid[p];
-    assign disp_fire_o[p]  = sel_valid[p] && disp_ready_i[p];
+    // No dispatch in a kill/flush cycle.  A speculative entry (or the head
+    // itself on a scalar trap) must not start in the same cycle the queue is
+    // emptied; in particular HBLSU's accept+flush path is only a safety net,
+    // not a normal handshake, and the queue's own contract is that a flushed
+    // entry never reaches a unit.
+    assign disp_valid_o[p] = sel_valid[p] && !flush_i;
+    assign disp_fire_o[p]  = sel_valid[p] && disp_ready_i[p] && !flush_i;
 
     always_comb begin
       disp_req_o[p]               = '0;

@@ -2596,3 +2596,93 @@ integration beyond the scalar-exception ordering proven here; HBLSU store presta
 write bus-error faults are not yet converted; the RAT serial allocator and a stored
 group-bitmap VIQ ready scan remain the documented PPA timing targets; Softmax milestone
 3 (online Softmax with double-buffered matrix stream) remains follow-on work.
+
+## 21.41 Interrupt/fault ordering, same-cycle VIQ kill and mispredicted redirects
+
+The prior step proved ordering between vector faults and scalar exceptions, but two gaps
+remained: a pending external interrupt sampled on a vector instruction was silently
+dropped, and a speculative VIQ entry could dispatch/retire on the same edge a non-vector
+trap was taken.  Overlay patch `0009-interrupt-order-and-trap-kill.patch` closes both,
+and `verif/toolchain/soc/soc_irq.S` (`make soc-irq`) exercises the whole path.
+
+The interrupt loss was in the OP-V/vector-CSR passthrough: patch 0001 cleared
+`decoded_instruction.ex.valid` unconditionally, erasing an interrupt (or fetch exception)
+the decoder attached to the vector instruction itself.  Patch 0009 keeps any decoder-set
+exception/cause/tval intact, applies the VS=Off illegal-instruction check only when no
+decoder exception already owns the entry, and writes the vector-memory marker to
+`ex.tval` only in the no-exception case.  A pending interrupt at a vector PC now traps on
+that PC before the instruction reaches the sequencer; on `mret` the vector instruction
+re-executes normally.
+
+The speculative-VIQ race was exposed by the same-cycle flush experiment: a VIQ entry
+could still present `disp_valid_o` during the cycle the queue was being flushed, so a
+vector load accepted on a CSR-redirect/trap edge reached HBLSU and completed after its
+queue entry was gone (tripping HBLSU's completion-invariant check on the synthetic kill
+path).  `sxrv_viq` now gates `disp_valid_o`/`disp_fire_o` with `!flush_i`, so no entry
+dispatches in a kill cycle.  On the CVA6 side, `commit_stage` exports `sxrv_trap_o`
+(commit-head decoder/interrupt or CSR exception, excluding vector faults and
+`SpeculativeSb`-dropped entries) and the pipeline exports `sxrv_redirect_o`
+(fence/CSR side-effect/`eret`/debug), both sequencer-independent; `cva6.sv` ORs them
+into the shim's flush in the same cycle.  Vector faults stay on the registered
+`flush_ctrl_ex` path so a fault pulse cannot loop back through its own retire gate.
+`exception_handling` also explicitly refuses to accept a trap while a CVXIF head is
+waiting for its sequencer retirement/fault.  Branch-mispredict redirects deliberately do
+not flush older VIQ entries: CV-X-IF cannot issue on issue port 1 and issue is
+suppressed during the mispredict resolution cycle, so no speculative vector entry can
+exist behind the mispredicted branch while older in-flight vectors must survive.
+
+`soc_irq.S` has four sections and logs five traps at `0x8000_1040`:
+1. MEIP is pending from reset when `mstatus.MIE` is set; the first vector load
+   (`vec_irq1`, `vle64.v v1,(a0)`) is interrupted at decode (cause
+   `0x800000000000000B`, mepc `vec_irq1`, vstart 0), then after the handler returns the
+   load faults (cause 5, tval `0x8100_0000`, vstart 128) and resumes from vstart 128
+   preserving prestart elements with the redirected base.
+2. `vec_irq2` is accepted into the VIQ first; the bench asserts MEIP when the load is
+   accepted.  The older vector fault wins (cause 5 logged first, vstart 128); after the
+   handler's `mret` the pending interrupt traps on the same retry PC
+   (`vec_irq2`, vstart still 128), then the bench drops MEIP on the interrupt trap and
+   the second retry succeeds.
+3. Four 256-element loads precede a scalar illegal (`.word 0`) with a
+   `vadd.vv v5,v1,v2` behind it.  With `+lat=16` the older HBLSU load outlasts the VFU
+   add, so the add is completed and ready at the VIQ head on the trap edge; the bench
+   checks that a ready entry existed at the scalar-trap edge, that `retire_fire` was
+   zero on that edge, and the handler stores the architectural `v5` to `0x8000_7000` to
+   confirm the old sentinel mapping was committed rather than the speculative add.
+4. A `jalr` (BTB cold) mispredicts while `vle64.v v4,(t1)` is in flight; the older
+   vector result is stored to `0x8000_5000`, while a wrong-path `vse64.v v1,(t3)`
+   immediately after the `jalr` never writes `0x8000_5C00`.  The bench also verifies a
+   mispredicted branch was observed.
+
+Trap log checks: `[interrupt@vec_irq1, cause5@vec_irq1(vstart 128),
+cause5@vec_irq2(vstart 128), interrupt@vec_irq2(vstart 128), cause2@scalar_trap]`.
+All three 256-element output arrays match their expected old/new values, the wrong-path
+region is zero and the captured scratch array is the OLD sentinel.  Result:
+**41 checks, 0 errors, 3191 cycles** (`accepts=33 dispatches=18 faults=2`, two interrupt
+traps, one mispredicted redirect, one ready-at-trap-edge killed entry and zero
+retired-at-trap entries).  Existing SoC regressions stay at their previous counts:
+`soc-sim` 25/0 (699 cycles), `soc-vs` 12/0 (1321 cycles), `soc-stream` 11/0 (1366
+cycles), `soc-gather` 11/0 (5263 cycles), `soc-trap` 21/0 (1153 cycles).
+`scripts/build_soc_prog.sh` now passes `-fno-pic -fno-pie -no-pie -Wl,--build-id=none`
+so a distro `riscv64-linux-gnu-gcc` produces a compact bare-metal image (otherwise the
+build-id note at VMA 0x10000 makes `objcopy -O binary` emit a 2 GiB file).
+
+Focused verification after this step: full `make sim` 918/0 (sequencer 349/0,
+peripherals 66/0, lane 166/0, groupscore 56/0, PTW 46/0, xlate 35/0, mask unit 27/0,
+HBLSU AR 40/0, HBLSU 389/0 at three ST_FIFO depths, HOLSU 107/0, core 703/0 and
+918/0); `sim-diff` 180/0; `sim-lmul` 104/0; `sim-fp8cvt` 103/0; `sim-shim` 83/0;
+`soc-irq` 41/0; `soc-sim` 25/0, `soc-vs` 12/0, `soc-stream` 11/0, `soc-gather` 11/0,
+`soc-trap` 21/0; `make overlay` verifies all 9 patches; `make anchors` passes all 6
+anchors; `make lint` clean; `make drivers` 64 modules; `make tc-encodings` 103/103;
+`make gen-check` clean; `make ppa-check` clean; `make area` passes.
+
+Remaining boundaries after this step: an older scalar fault that resolves only after
+younger vector entries have already retired (for example a long scalar load/page fault)
+is still not rolled back; only traps that reach commit before the speculative entry
+retires are killed here.  HBLSU store prestart and write-bus-error faults remain
+unconverted.  A CV-X-IF rejected-issue writeback can collide with a returning scalar
+result on CVA6's single X writeback port (observed while building section 3; the test
+schedules the illegal past the pending `vsetvli` result rather than fixing the upstream
+collision).  The RAT serial allocator, stored group-bitmap VIQ ready scan and
+target-node STA of the CSA multiplier, SFU/cross-lane shared-port optimization, and
+GEMM+Softmax milestone 3 (online Softmax + double-buffered matrix stream) remain the
+next performance/architecture items.

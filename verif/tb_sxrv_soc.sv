@@ -101,6 +101,16 @@ module tb_sxrv_soc;
   localparam logic [63:0] TRAP_TLOG  = 64'h0000_0000_8000_1040;
   localparam logic [63:0] TRAP_OUT   = 64'h0000_0000_8000_4000;
   localparam logic [63:0] TRAP_PASS  = 64'h0054_5241_505F_4F4B;
+  // The interrupt/fault ordering / speculative-kill / redirect kernel.
+  localparam logic [63:0] IRQ_TSTAT = 64'h0000_0000_8000_1010;
+  localparam logic [63:0] IRQ_TLOG  = 64'h0000_0000_8000_1040;
+  localparam logic [63:0] IRQ_OUT1  = 64'h0000_0000_8000_4000;
+  localparam logic [63:0] IRQ_OUT2  = 64'h0000_0000_8000_4800;
+  localparam logic [63:0] IRQ_OUT3  = 64'h0000_0000_8000_5000;
+  localparam logic [63:0] IRQ_WRONG = 64'h0000_0000_8000_5C00;
+  localparam logic [63:0] IRQ_SCRATCH = 64'h0000_0000_8000_7000;
+  localparam logic [63:0] IRQ_PASS  = 64'h0049_5251_5F4F_4B00;
+  localparam logic [63:0] IRQ_MEI   = 64'h8000_0000_0000_000B;
   // The two result arrays the vector unit stores: A + B = 3 at DATA_ADDR + 0x800 and
   // A + 2B = 5 at DATA_ADDR + 0x200, eight elements each, written by vse64 and therefore in
   // memory with no cache in the way. These are what this testbench checks. A scalar copy of the
@@ -177,6 +187,22 @@ module tb_sxrv_soc;
 
   logic vec_flush;
 
+  // ---------------------------------------------------------------------------
+  // External-interrupt stimulus for the irq kernel.  MEIP (irq_i[0]) is held
+  // high from reset until the first interrupt trap (section 1), then re-raised
+  // once when the scenario-2 vector load is accepted into the sequencer, and
+  // dropped on each interrupt trap so the handler's mret can retry the load.
+  // ---------------------------------------------------------------------------
+  logic        irq_meip;
+  logic        irq_scen1_en;
+  logic        irq_v2_triggered;
+  int unsigned irq_traps_seen;
+  int unsigned irq_mispredicts;
+  int unsigned irq_trap_retire_ready;
+  int unsigned irq_trap_retired;
+  logic [1:0]  irq_vec;
+  assign irq_vec = {1'b0, irq_meip};
+
 `ifdef SXRV_CVXIF
   // ---------------------------------------------------------------------------
   // The translation authority CVA6 exports (overlay/patches/0005)
@@ -211,7 +237,7 @@ module tb_sxrv_soc;
       .rst_ni     (rst_n),
       .boot_addr_i(PROG_BASE),
       .hart_id_i  ('0),
-      .irq_i      ('0),
+      .irq_i      (irq_vec),
       .ipi_i      (1'b0),
       .time_irq_i (1'b0),
       .debug_req_i(1'b0),
@@ -274,6 +300,61 @@ module tb_sxrv_soc;
       .sxrv_sfence_o     (auth_sfence)
 `endif
   );
+
+  // ---------------------------------------------------------------------------
+  // External interrupt sequencing for the irq kernel
+  // ---------------------------------------------------------------------------
+  // The program cannot raise MEIP itself: it is an input port of the core.  The
+  // bench raises it from reset for section 1 (so the first vector instruction
+  // after MIE is enabled is interrupted), lowers it on every interrupt trap, and
+  // raises it once more when the vle64.v v2,(a0) of section 2 is accepted into
+  // the sequencer, keeping it pending across the vector fault so the retry is
+  // interrupted at its own PC.
+  logic irq_accept_v2;
+  logic irq_trap_now;
+  logic irq_scalar_trap_now;
+  assign irq_accept_v2 = i_core.i_cva6_pipeline.x_issue_valid &&
+                         i_core.i_cva6_pipeline.x_issue_ready &&
+                         i_core.i_cva6_pipeline.x_issue_resp.accept &&
+                         (i_core.i_cva6_pipeline.x_issue_req.instr[31:26] == 6'd0) &&
+                         (i_core.i_cva6_pipeline.x_issue_req.instr[25] == 1'b1) &&
+                         (i_core.i_cva6_pipeline.x_issue_req.instr[24:20] == 5'd0) &&
+                         (i_core.i_cva6_pipeline.x_issue_req.instr[19:15] == 5'd10) &&
+                         (i_core.i_cva6_pipeline.x_issue_req.instr[14:12] == 3'b111) &&
+                         (i_core.i_cva6_pipeline.x_issue_req.instr[11:7] == 5'd2) &&
+                         (i_core.i_cva6_pipeline.x_issue_req.instr[6:0] == 7'b0000111);
+  assign irq_trap_now = rvfi.instr.ex_commit_valid && rvfi.instr.ex_commit_cause[63];
+  assign irq_scalar_trap_now = rvfi.instr.ex_commit_valid &&
+                              (rvfi.instr.ex_commit_cause == 64'd2);
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      irq_meip         <= 1'b0;
+      irq_v2_triggered <= 1'b0;
+      irq_traps_seen   <= 0;
+      irq_mispredicts  <= 0;
+      irq_trap_retire_ready <= 0;
+      irq_trap_retired <= 0;
+    end else begin
+      if (irq_trap_now) begin
+        irq_meip       <= 1'b0;
+        irq_traps_seen <= irq_traps_seen + 1;
+      end
+      if (irq_scen1_en && (irq_traps_seen == 0) && !irq_trap_now)
+        irq_meip <= 1'b1;
+      if (irq_accept_v2 && !irq_v2_triggered) begin
+        irq_v2_triggered <= 1'b1;
+        irq_meip         <= 1'b1;
+      end
+      if (i_core.i_cva6_pipeline.resolved_branch.valid &&
+          i_core.i_cva6_pipeline.resolved_branch.is_mispredict)
+        irq_mispredicts <= irq_mispredicts + 1;
+      if (irq_scalar_trap_now && i_core.i_sxrv_cvxif_shim.i_seq.i_viq.retire_valid_o)
+        irq_trap_retire_ready <= irq_trap_retire_ready + 1;
+      if (irq_scalar_trap_now && i_core.i_sxrv_cvxif_shim.i_seq.retire_fire)
+        irq_trap_retired <= irq_trap_retired + 1;
+    end
+  end
 
   // ---------------------------------------------------------------------------
   // The vector backend
@@ -2040,6 +2121,176 @@ module tb_sxrv_soc;
     chk("the re-executed vector load preserved prestart and loaded the new body", bad == 0);
   endtask
 
+  // Interrupt/fault ordering, speculative VIQ kill on trap, and older-vector
+  // survival across a mispredicted redirect: the program logs five traps and
+  // stores three result arrays; the bench checks the log ordering/mepc pairing,
+  // tval/vstart values, and all output arrays including the untouched wrong path.
+  task automatic run_irq_kernel();
+    int unsigned i, bad;
+    logic [63:0] exp;
+    logic [63:0] pc_irq1, pc_irq2;
+    for (i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+    chk("the irq kernel reached its trap loop", same_pc_count > 50);
+    for (i = 0; i < 1000000; i++) begin
+      @(negedge clk);
+      if (vec_empty && (vec_count == 5'd0)) break;
+    end
+    chk("the vector queue drained after the irq kernel", vec_empty && (vec_count == 5'd0));
+    peek_addr = IRQ_TSTAT;
+    #1;
+    chk("the irq kernel completed its self-checks", peek_data == IRQ_PASS);
+    peek_addr = FAIL_ADDR;
+    #1;
+    chk("the irq kernel reported no failure code", peek_data == 64'd0);
+    chk("the irq kernel took two precise vector faults", faults_seen == 2);
+    chk("the irq kernel took two external interrupts", irq_traps_seen == 2);
+    chk("the irq kernel exercised a mispredicted redirect", irq_mispredicts != 0);
+    chk("a completed vector entry was ready at a trap edge", irq_trap_retire_ready != 0);
+    chk("no speculative vector entry retired on a trap edge", irq_trap_retired == 0);
+
+    peek_addr = IRQ_TLOG;
+    #1;
+    chk("trap 0 is the pending external interrupt (before the load)",
+        peek_data == IRQ_MEI);
+    peek_addr = IRQ_TLOG + 64'd8;
+    #1;
+    pc_irq1 = peek_data;
+    chk("trap 0 mepc is in the program text",
+        (pc_irq1 >= PROG_BASE) && (pc_irq1 < (PROG_BASE + 64'h1000)));
+    peek_addr = IRQ_TLOG + 64'd16;
+    #1;
+    chk("trap 0 (interrupt) has tval = 0", peek_data == 64'd0);
+    peek_addr = IRQ_TLOG + 64'd24;
+    #1;
+    chk("trap 0 (interrupt) recorded vstart = 0", peek_data == 64'd0);
+
+    peek_addr = IRQ_TLOG + 64'd32;
+    #1;
+    chk("trap 1 is cause 5 (vector load access fault after the interrupt)",
+        peek_data == 64'd5);
+    peek_addr = IRQ_TLOG + 64'd40;
+    #1;
+    chk("trap 1 faults on the same vector load PC as trap 0", peek_data == pc_irq1);
+    peek_addr = IRQ_TLOG + 64'd48;
+    #1;
+    chk("trap 1 tval is the out-of-range beat address",
+        peek_data == 64'h8100_0000);
+    peek_addr = IRQ_TLOG + 64'd56;
+    #1;
+    chk("trap 1 recorded vstart = 128", peek_data == 64'd128);
+
+    peek_addr = IRQ_TLOG + 64'd64;
+    #1;
+    chk("trap 2 is cause 5 (faulting load already in the VIQ wins first)",
+        peek_data == 64'd5);
+    peek_addr = IRQ_TLOG + 64'd72;
+    #1;
+    pc_irq2 = peek_data;
+    chk("trap 2 mepc is in the program text",
+        (pc_irq2 >= PROG_BASE) && (pc_irq2 < (PROG_BASE + 64'h1000)));
+    peek_addr = IRQ_TLOG + 64'd80;
+    #1;
+    chk("trap 2 tval is the out-of-range beat address",
+        peek_data == 64'h8100_0000);
+    peek_addr = IRQ_TLOG + 64'd88;
+    #1;
+    chk("trap 2 recorded vstart = 128", peek_data == 64'd128);
+
+    peek_addr = IRQ_TLOG + 64'd96;
+    #1;
+    chk("trap 3 is the pending interrupt after the vector fault",
+        peek_data == IRQ_MEI);
+    peek_addr = IRQ_TLOG + 64'd104;
+    #1;
+    chk("trap 3 interrupts the same retry PC as trap 2", peek_data == pc_irq2);
+    peek_addr = IRQ_TLOG + 64'd112;
+    #1;
+    chk("trap 3 (interrupt) has tval = 0", peek_data == 64'd0);
+    peek_addr = IRQ_TLOG + 64'd120;
+    #1;
+    chk("trap 3 preserved vstart = 128 across the interrupt",
+        peek_data == 64'd128);
+
+    peek_addr = IRQ_TLOG + 64'd128;
+    #1;
+    chk("trap 4 is cause 2 (illegal scalar after the older vector op)",
+        peek_data == 64'd2);
+    peek_addr = IRQ_TLOG + 64'd136;
+    #1;
+    chk("trap 4 mepc is in the program text",
+        (peek_data >= PROG_BASE) && (peek_data < (PROG_BASE + 64'h1000)));
+    peek_addr = IRQ_TLOG + 64'd144;
+    #1;
+    chk("trap 4 has tval = 0", peek_data == 64'd0);
+    peek_addr = IRQ_TLOG + 64'd152;
+    #1;
+    chk("trap 4 recorded vstart = 0", peek_data == 64'd0);
+
+    bad = 0;
+    for (int unsigned e = 0; e < 256; e++) begin
+      exp = (e < 128) ? (64'h1000 + 64'(e)) : (64'h2000 + 64'(e - 128));
+      peek_addr = IRQ_OUT1 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) begin
+        if (bad == 0)
+          $display("  irq OUT1[%0d] = %016h, expected %016h", e, peek_data, exp);
+        bad++;
+      end
+    end
+    chk("section 1 load preserved prestart and loaded the new body", bad == 0);
+
+    bad = 0;
+    for (int unsigned e = 0; e < 256; e++) begin
+      exp = (e < 128) ? (64'h1000 + 64'(e)) : (64'h2000 + 64'(e - 128));
+      peek_addr = IRQ_OUT2 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) begin
+        if (bad == 0)
+          $display("  irq OUT2[%0d] = %016h, expected %016h", e, peek_data, exp);
+        bad++;
+      end
+    end
+    chk("section 2 load preserved prestart and loaded the new body", bad == 0);
+
+    bad = 0;
+    for (int unsigned e = 0; e < 256; e++) begin
+      exp = 64'h1000 + 64'(e);
+      peek_addr = IRQ_OUT3 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) begin
+        if (bad == 0)
+          $display("  irq OUT3[%0d] = %016h, expected %016h", e, peek_data, exp);
+        bad++;
+      end
+    end
+    chk("section 4 older vector load survived the mispredicted redirect", bad == 0);
+
+    bad = 0;
+    for (int unsigned e = 0; e < 256; e++) begin
+      peek_addr = IRQ_WRONG + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== 64'd0) bad++;
+    end
+    chk("section 4 wrong-path vector store never wrote memory", bad == 0);
+
+    bad = 0;
+    for (int unsigned e = 0; e < 256; e++) begin
+      exp = 64'h1000 + 64'(e);
+      peek_addr = IRQ_SCRATCH + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) begin
+        if (bad == 0)
+          $display("  irq SCRATCH[%0d] = %016h, expected %016h (killed v5 sentinel)",
+                   e, peek_data, exp);
+        bad++;
+      end
+    end
+    chk("section 3 speculative vector add did not commit its destination map", bad == 0);
+  endtask
+
   task automatic run_stream_kernel(input bit dual, input bit gather);
     int unsigned   bad, first_bad;
     logic [63:0]   exp;
@@ -2168,6 +2419,7 @@ module tb_sxrv_soc;
 
     if (!$value$plusargs("prog=%s", prog_hex)) prog_hex = "verif/toolchain/golden/soc_smoke.hex";
     if (!$value$plusargs("kernel=%s", kernel_name)) kernel_name = "smoke";
+    irq_scen1_en = (kernel_name == "irq");
     // The data image belongs to the smoke program. The loop kernel's inputs are computed and
     // written by this testbench instead, so that the input and the expectation cannot drift apart
     // in a committed file - and so that a kernel run does not quietly preload somebody else's
@@ -2213,9 +2465,9 @@ module tb_sxrv_soc;
         (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather") &&
         (kernel_name != "chain") && (kernel_name != "indep") &&
         (kernel_name != "indep16") && (kernel_name != "smode") &&
-        (kernel_name != "vs") && (kernel_name != "trap")) begin
+        (kernel_name != "vs") && (kernel_name != "trap") && (kernel_name != "irq")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs, trap)",
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs, trap, irq)",
                kernel_name);
     end
 
@@ -2242,6 +2494,8 @@ module tb_sxrv_soc;
       run_vs_kernel();
     end else if (kernel_name == "trap") begin
       run_trap_kernel();
+    end else if (kernel_name == "irq") begin
+      run_irq_kernel();
     end else if (kernel_name == "chain") begin
       // The dependent chain: K in-order adds that each read the register the previous one writes.
       chain_kernel = 1'b1;

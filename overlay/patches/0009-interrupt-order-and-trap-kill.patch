@@ -1,0 +1,223 @@
+# 0009 -- interrupt/trap ordering against vector faults, and same-cycle VIQ kill
+#
+# Three changes at the CVA6/sequencer boundary, all inside `ifdef SXRV_CVXIF:
+#
+# 1. id_stage.sv: the OP-V/vector-CSR passthrough no longer clears an exception
+#    the decoder already attached to the instruction.  A pending interrupt
+#    sampled by the decoder on a vector instruction used to be wiped by the
+#    unconditional `ex.valid = 0' in patch 0001, so the interrupt was silently
+#    skipped and the vector instruction was offloaded instead.  The interrupt /
+#    fetch-fault cause and tval now survive, the VS=Off illegal-instruction
+#    check only fills an otherwise empty exception slot, and the memory marker
+#    is written to ex.tval only when no real exception owns tval.
+#
+# 2. commit_stage.sv: sxrv_trap_o is asserted when a non-vector-fault trap is
+#    taken from the commit head (decoder/interrupt exception or CSR exception),
+#    excluding SpeculativeSb-dropped entries.  It is derived without any
+#    sequencer feedback, so cva6 can OR it into the shim's flush in the same
+#    cycle: a speculative VIQ entry younger than the trapping scalar instruction
+#    can no longer dispatch or retire on the trap edge.  The vector-fault case
+#    stays on the registered flush path because it arrives from the sequencer
+#    and would close a combinational loop if fed back.  exception_handling also
+#    explicitly refuses to accept a trap while a CVXIF head is still waiting
+#    for its sequencer retirement/fault.
+#
+# 3. cva6_pipeline.sv / cva6.sv: export sxrv_trap_o and sxrv_redirect_o
+#    (fence/CSR side effect/eret, also sequencer-independent) and include both
+#    in the shim flush.  Branch-mispredict flushes still do not kill the VIQ:
+#    CVXIF cannot issue on issue port 1 and issue is suppressed in the
+#    mispredict resolution cycle, so no speculative vector entry can exist
+#    behind a mispredicted branch; older vectors remain untouched by the
+#    redirect (tested by soc_irq.S section 4).
+#
+# Apply after 0001-0008.
+--- a/core/id_stage.sv
++++ b/core/id_stage.sv
+@@ -532,28 +532,12 @@
+       decoded_instruction[i] = decoder_instruction[i];
+       decoded_instruction[i].fragsize_m1 = fetch_entry_i[i].fragsize_m1;
+ `ifdef SXRV_CVXIF
+-      // SX-RV passthrough (patch 0001): the sequencer owns these opcodes
++      // SX-RV passthrough (patches 0001/0006/0007/0009): the sequencer owns
++      // these opcodes.  A decoder exception already attached to this entry
++      // (a fetch fault, an interrupt or debug) takes precedence over both the
++      // VS=Off check and the coprocessor hand-off: clearing ex.valid here used
++      // to swallow an interrupt sampled on the vector instruction itself.
+       if (sxrv_seq_opcode(instruction_deco[i])) begin
+-`ifdef SXRV_CVXIF
+-        // RVV: any vector instruction or vector-CSR access with mstatus.VS = Off
+-        // raises an illegal-instruction exception in the scalar core.  The trap
+-        // is precise and leaves the vector backend untouched.
+-        if (vs_i == riscv::Off) begin
+-          decoded_instruction[i].valid        = 1'b1;
+-          decoded_instruction[i].fu           = ariane_pkg::CVXIF;
+-          decoded_instruction[i].op           = ariane_pkg::OFFLOAD;
+-          decoded_instruction[i].rs1          = instruction_deco[i][19:15];
+-          decoded_instruction[i].rs2          = instruction_deco[i][24:20];
+-          decoded_instruction[i].rd           = 5'b0;
+-          decoded_instruction[i].use_imm      = 1'b0;
+-          decoded_instruction[i].ex.valid     = 1'b1;
+-          decoded_instruction[i].ex.cause     = riscv::ILLEGAL_INSTR;
+-          decoded_instruction[i].ex.tval      = {{(CVA6Cfg.XLEN-32){1'b0}}, instruction_deco[i]};
+-        end else begin
+-`endif
+-        // no illegal-instruction trap from here: the coprocessor answers the
+-        // issue transaction and rejects what it does not implement
+-        decoded_instruction[i].ex.valid = 1'b0;
+         decoded_instruction[i].fu       = ariane_pkg::CVXIF;
+         decoded_instruction[i].op       = ariane_pkg::OFFLOAD;
+         decoded_instruction[i].rs1      = instruction_deco[i][19:15];
+@@ -564,16 +548,26 @@
+         decoded_instruction[i].rd = sxrv_scalar_dest(
+             instruction_deco[i]
+         ) ? instruction_deco[i][11:7] : 5'b0;
+-        // The memory marker rides in ex.tval and NOT in use_pc. use_pc replaces
+-        // operand A with the instruction's own address in issue_read_operands,
+-        // so a marker there hands the coprocessor the PC where the base address
+-        // belongs - the first SoC run dispatched a vle64 with rs1 = the PC of an
+-        // unrelated instruction. ex.tval is read only when ex.valid is set, and
+-        // ex.valid is cleared just above, so nothing else consumes this bit.
+-        decoded_instruction[i].ex.tval = sxrv_seq_mem(instruction_deco[i]) ? 'd1 : 'd0;
+-`ifdef SXRV_CVXIF
++        if (!decoded_instruction[i].ex.valid) begin
++          // RVV: any vector instruction or vector-CSR access with mstatus.VS = Off
++          // raises an illegal-instruction exception in the scalar core.  The trap
++          // is precise and leaves the vector backend untouched.
++          if (vs_i == riscv::Off) begin
++            decoded_instruction[i].valid        = 1'b1;
++            decoded_instruction[i].rd           = 5'b0;
++            decoded_instruction[i].ex.valid     = 1'b1;
++            decoded_instruction[i].ex.cause     = riscv::ILLEGAL_INSTR;
++            decoded_instruction[i].ex.tval      = {{(CVA6Cfg.XLEN-32){1'b0}}, instruction_deco[i]};
++          end else begin
++            // The memory marker rides in ex.tval and NOT in use_pc. use_pc replaces
++            // operand A with the instruction's own address in issue_read_operands,
++            // so a marker there hands the coprocessor the PC where the base address
++            // belongs - the first SoC run dispatched a vle64 with rs1 = the PC of an
++            // unrelated instruction.  Only write it when no real exception owns
++            // tval (the decoder puts the instruction word there for traps).
++            decoded_instruction[i].ex.tval = sxrv_seq_mem(instruction_deco[i]) ? 'd1 : 'd0;
++          end
+         end
+-`endif
+       end
+ `endif
+     end
+--- a/core/commit_stage.sv
++++ b/core/commit_stage.sv
+@@ -38,6 +38,9 @@
+ `ifdef SXRV_CVXIF
+     // Mark the V state as dirty - CSR_REGFILE
+     output logic dirty_vs_state_o,
++    // Trap (other than a vector fault) is being taken from the commit head this
++    // cycle; used to kill speculative vector entries before they can retire.
++    output logic sxrv_trap_o,
+     // Precise vector-fault gate.  The sequencer's fault and retirement pulses are
+     // keyed by CV-X-IF transaction id; the gate holds a CVXIF instruction at the
+     // commit head until the matching retirement arrives, then either commits it
+@@ -236,6 +239,17 @@
+                              !commit_instr_i[0].ex.valid &&
+                              (sxrv_fault_q[sxrv_id] || sxrv_head_fault_hit);
+   assign sxrv_head_done    = sxrv_done_q[sxrv_id] || sxrv_head_done_hit;
++  // A trap/interrupt carried by the commit-head instruction (decoder exception,
++  // interrupt or CSR access exception).  This deliberately excludes the vector
++  // fault path: that arrives from the sequencer and would form a combinational
++  // loop if it gated the sequencer's flush.  When a scalar/exception head traps,
++  // every vector entry still in the VIQ is younger than it, so an immediate flush
++  // is both safe and required to stop a speculative vector retirement on the same
++  // edge.  A pending vector fault at the head has ex.valid clear, so it is not
++  // included here; its own recovery flushes the queue on the next cycle.
++  assign sxrv_trap_o = commit_instr_i[0].valid && !halt_i &&
++                       !(CVA6Cfg.SpeculativeSb && commit_drop_i[0]) &&
++                       (commit_instr_i[0].ex.valid || csr_exception_i.valid);
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+@@ -608,6 +622,11 @@
+         exception_o.tinst = '0;
+         exception_o.gva   = 1'b0;
+         exception_o.timing = 1'b0;
++      end else if (sxrv_head_cvxif && !commit_instr_i[0].ex.valid) begin
++        // Gate trap acceptance on the vector-fault commit state: a CVXIF entry
++        // that is still waiting for its sequencer retirement must not pick up a
++        // stale CSR/trigger exception on the way, and cannot be committed early.
++        exception_o.valid = 1'b0;
+       end
+ `endif
+     end
+--- a/core/cva6_pipeline.sv
++++ b/core/cva6_pipeline.sv
+@@ -194,7 +194,12 @@
+     input  logic [sxrv_pkg::ID_W-1:0]   sxrv_done_id_i,
+     // A full pipeline redirect (trap/eret/fence/csr side effect) is exported so
+     // the shim can kill its queue and no stale vector transaction survives.
+-    output logic                        sxrv_flush_o
++    output logic                        sxrv_flush_o,
++    // Non-vector-fault trap and non-exception redirect pulses (overlay/patches/
++    // 0009-interrupt-order-and-trap-kill.patch): kill speculative VIQ entries in
++    // the same cycle they are taken instead of one cycle later.
++    output logic                        sxrv_trap_o,
++    output logic                        sxrv_redirect_o
+ `endif
+ );
+ 
+@@ -472,6 +477,7 @@
+   logic dirty_fp_state;
+ `ifdef SXRV_CVXIF
+   logic dirty_vs_state;
++  logic sxrv_trap_commit;
+ `endif
+   // LSU Commit
+   logic lsu_commit_commit_ex;
+@@ -1112,6 +1118,7 @@
+       .dirty_fp_state_o(dirty_fp_state),
+ `ifdef SXRV_CVXIF
+       .dirty_vs_state_o(dirty_vs_state),
++      .sxrv_trap_o      (sxrv_trap_commit),
+       .sxrv_fault_valid_i(sxrv_fault_valid_i),
+       .sxrv_fault_id_i   (sxrv_fault_id_i),
+       .sxrv_fault_tval_i (sxrv_fault_tval_i),
+@@ -1639,6 +1646,11 @@
+   // the shim consumes a registered copy so the fault pulse and the exception
+   // it raises cannot form a combinational loop through the sequencer.
+   assign sxrv_flush_o     = flush_ctrl_ex;
++  assign sxrv_trap_o      = sxrv_trap_commit;
++  // Fence/CSR side-effect/MRET redirects do not depend on the sequencer and can
++  // kill speculative VIQ entries on the same edge; ex_valid_i is deliberately
++  // excluded because a vector fault must not loop back into its own retire gate.
++  assign sxrv_redirect_o  = set_pc_ctrl_pcgen | eret | set_debug_pc;
+ `endif
+ 
+ endmodule  // ariane
+--- a/core/cva6.sv
++++ b/core/cva6.sv
+@@ -421,6 +421,8 @@
+   logic [sxrv_pkg::ID_W-1:0]   sxrv_done_id;
+   logic                        sxrv_pipe_flush;
+   logic                        sxrv_flush_pending_q;
++  logic                        sxrv_trap_now;
++  logic                        sxrv_redirect_now;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) sxrv_flush_pending_q <= 1'b0;
+@@ -453,7 +455,8 @@
+       .vl_i           (sxrv_vl_i),
+       .vtype_i        (sxrv_vtype_i),
+       .vl_valid_i     (sxrv_vl_valid_i),
+-      .flush_i        (sxrv_flush_i | sxrv_flush_pending_q),
++      .flush_i        (sxrv_flush_i | sxrv_flush_pending_q |
++                       sxrv_trap_now | sxrv_redirect_now),
+       // two dispatch ports, eight completion channels, one DMA bitmap
+       .disp_valid_o   (sxrv_disp_valid_o),
+       .disp_ready_i   (sxrv_disp_ready_i),
+@@ -611,7 +614,9 @@
+       .sxrv_fault_cause_i(sxrv_fault_cause),
+       .sxrv_done_valid_i (sxrv_done_valid),
+       .sxrv_done_id_i    (sxrv_done_id),
+-      .sxrv_flush_o      (sxrv_pipe_flush)
++      .sxrv_flush_o      (sxrv_pipe_flush),
++      .sxrv_trap_o       (sxrv_trap_now),
++      .sxrv_redirect_o   (sxrv_redirect_now)
+ `endif
+   );
+ 

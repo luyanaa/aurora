@@ -149,10 +149,19 @@ the test.
   is now implemented by overlay patch 0008 (`reports/21` §21.39): it also carries
   `fault_cause`/`retire_done` and holds a CVXIF entry at commit until retirement, so a
   younger scalar exception cannot overtake an older vector fault and vice versa.
+- **Interrupt/trap ordering** is carried by overlay patch 0009 (`reports/21` §21.41):
+  decoder-attached interrupts survive the vector passthrough, `sxrv_trap_o` and
+  `sxrv_redirect_o` kill speculative VIQ entries on the trap/redirect edge, and trap
+  acceptance is held while a CVXIF commit head still waits for its sequencer
+  retirement/fault.  `soc-irq` verifies interrupt-before-fault, fault-before-interrupt,
+  same-cycle VIQ kill of a completed speculative vector add, and older-vector survival
+  across a mispredicted redirect.
 - **Kill** is a conservative full flush: ids are allocated in issue order, so killing id
   `k` implies dropping `k` and everything younger. The price is paid only on traps and
   mispredicts; the alternative (per-entry id matching) buys little and complicates the
-  free-list recovery.
+  free-list recovery.  Branch-mispredict flushes leave older VIQ entries intact; CVXIF
+  cannot issue on issue port 1 and issue is suppressed in the resolution cycle, so no
+  speculative vector entry can exist behind the branch.
 
 ## 7. MMU: three tiers, three ports, one page walk
 
