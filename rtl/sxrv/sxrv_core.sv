@@ -285,6 +285,10 @@ module sxrv_core #(
       .issue_rs1_i    (issue_rs1_i),
       .issue_rs2_i    (issue_rs2_i),
       .issue_rs_valid_i(1'b1),
+      // Standalone core: no scalar commit stage; the sequencer parameter
+      // COMMIT_HEAD_GATE defaults to 0, so these are intentionally unused.
+      .commit_head_cvxif_i(1'b0),
+      .commit_head_id_i   ('0),
       .hold_i         (1'b0),
       .vl_i           (vl_i),
       .vtype_i        (vtype_i),

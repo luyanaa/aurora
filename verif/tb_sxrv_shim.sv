@@ -200,6 +200,9 @@ module tb_sxrv_shim;
 
   sxrv_cvxif_shim #(
       .DISP_PORTS    (sxrv_pkg::DISP_PORTS),
+      // Standalone shim bench: no scalar commit stage, so keep the sequencer
+      // ungated exactly as before patches/0011.
+      .COMMIT_HEAD_GATE(1'b0),
       .x_issue_req_t (x_issue_req_t),
       .x_issue_resp_t(x_issue_resp_t),
       .x_register_t  (x_register_t),
@@ -216,6 +219,8 @@ module tb_sxrv_shim;
       .vtype_i        (i_vtype),
       .vl_valid_i     (i_vl_valid),
       .flush_i        (flush),
+      .commit_head_cvxif_i(1'b0),
+      .commit_head_id_i   ('0),
       .disp_valid_o   (disp_valid),
       .disp_ready_i   (disp_ready),
       .disp_req_o     (disp_req),

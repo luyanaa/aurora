@@ -22,6 +22,10 @@
 
 module sxrv_cvxif_shim #(
     parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
+    // The CVA6 commit-head publication gate (patches/0011). On by default for the
+    // integrated machine; the standalone shim bench can turn it off to drive the
+    // sequencer without a scalar commit stage.
+    parameter bit COMMIT_HEAD_GATE = 1'b1,
     // CVA6 typedefs, passed through from cva6.sv
     parameter type x_issue_req_t  = logic,
     parameter type x_issue_resp_t = logic,
@@ -45,6 +49,12 @@ module sxrv_cvxif_shim #(
 
     // Global flush from the controller (branch mispredict, trap, fencei)
     input  logic                      flush_i,
+
+    // Scalar commit head from CVA6 (patches/0011): the oldest uncommitted
+    // instruction when it is a CVXIF entry (no decode exception), and its
+    // transaction id. The sequencer publishes an entry only when this names it.
+    input  logic                      commit_head_cvxif_i,
+    input  logic [sxrv_pkg::ID_W-1:0] commit_head_id_i,
 
     // ------------------------------------------------------------------ dispatch
     output logic [DISP_PORTS-1:0]     disp_valid_o,
@@ -226,7 +236,10 @@ module sxrv_cvxif_shim #(
       // instructions targeting the vector CSR group are decoded into OP_VCSR entries and
       // serialised with the vector queue, so software programming them is ordered against
       // every unretired vector instruction.
-      .CSR_INTERNAL(1'b1)
+      .CSR_INTERNAL(1'b1),
+      // Hold retirement and the pre-retire store grant until CVA6's in-order
+      // commit head names the entry (overlay/patches/0011).
+      .COMMIT_HEAD_GATE(COMMIT_HEAD_GATE)
   ) i_seq (
       .clk_i             (clk_i),
       .rst_ni            (rst_ni),
@@ -238,6 +251,8 @@ module sxrv_cvxif_shim #(
       .issue_rs1_i       (issue_rs1),
       .issue_rs2_i       (issue_rs2),
       .issue_rs_valid_i  (&issue_rs_valid),
+      .commit_head_cvxif_i(commit_head_cvxif_i),
+      .commit_head_id_i  (commit_head_id_i),
       .hold_i            (ack_valid_q || seq_res_pending),
       .vl_i              (vl_i),
       .vtype_i           (vtype_i),

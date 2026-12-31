@@ -121,7 +121,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
-        soc-prog-irq soc-irq \
+        soc-prog-irq soc-irq soc-prog-order soc-order \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 sim-mx-attn \
         sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
@@ -1006,6 +1006,22 @@ soc-prog-irq:
 soc-irq: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_irq.hex \
 	  +data=verif/toolchain/golden/soc_trap_data.hex +kernel=irq +lat=16
+
+# The commit-order reproducer. An older scalar load takes a late Sv39 page fault while
+# younger vector instructions wait behind it, and the kernel checks that nothing younger
+# retired and that no store beat reached the bus before the trap resolved. Two programs:
+# one with a register-writing vector instruction behind the faulting load, one with only a
+# vector store, so the register side and the memory side fail separately. +lat=128 makes
+# the page walk slow enough that the younger vector work is ready first.
+soc-prog-order:
+	@./scripts/build_soc_prog.sh soc_order
+	@SRC_NAME=soc_order_store ./scripts/build_soc_prog.sh soc_order_store
+
+soc-order: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_order.hex \
+	  +data=verif/toolchain/golden/soc_trap_data.hex +kernel=order +lat=128
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_order_store.hex \
+	  +data=verif/toolchain/golden/soc_trap_data.hex +kernel=order +lat=128
 
 # The memory latency sweep of reports/15 section 15.104, which is what decides whether a second load context
 # pays: the kernel cycles, the load operation's own wait, and the cycles a *ready* load spends behind another

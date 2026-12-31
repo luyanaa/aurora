@@ -98,6 +98,10 @@ module tb_sxrv_sequencer;
       .issue_rs1_i       (issue_rs1),
       .issue_rs2_i       (issue_rs2),
       .issue_rs_valid_i  (issue_rs_valid),
+      // This bench has no scalar commit pipeline; the sequencer's default
+      // COMMIT_HEAD_GATE=0 bypasses the external head check.
+      .commit_head_cvxif_i(1'b0),
+      .commit_head_id_i   ('0),
       .hold_i            (hold_issue),
       .vl_i              (vl),
       .vtype_i           (vtype),

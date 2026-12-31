@@ -42,7 +42,14 @@ module sxrv_sequencer #(
     // vxsat/vcsr and executes vector CSR instructions itself, serialised with the VIQ.
     // The standalone core keeps the external scalar-CSR sideband (default 0); the CVA6
     // shim selects 1 so software can program the vector CSRs through CSR instructions.
-    parameter bit CSR_INTERNAL = 1'b0
+    parameter bit CSR_INTERNAL = 1'b0,
+    // Architectural publication order. When 1, the sequencer retires an entry (RAT
+    // commit, physical free, result/fault/done, accumulator publication) and releases a
+    // store/DMA commit grant only while the external commit head is this entry's CVXIF
+    // transaction: every older scalar instruction has committed without faulting. The
+    // standalone core has no scalar pipeline and keeps this off (the external order is
+    // empty); the CVA6 shim turns it on (overlay/patches/0011-*).
+    parameter bit COMMIT_HEAD_GATE = 1'b0
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -55,6 +62,10 @@ module sxrv_sequencer #(
     input  logic [63:0]                 issue_rs1_i,
     input  logic [63:0]                 issue_rs2_i,
     input  logic                        issue_rs_valid_i,
+    // External commit head (CVA6 commit stage, see COMMIT_HEAD_GATE): the oldest
+    // uncommitted instruction when it is a CVXIF entry, and its transaction id.
+    input  logic                        commit_head_cvxif_i,
+    input  logic [sxrv_pkg::ID_W-1:0]   commit_head_id_i,
     // Hold: the CV-X-IF responder still has a result of its own to deliver, so an accept this
     // cycle would either be dropped or collide with it. One result per transaction and one
     // outstanding transaction at a time is the protocol; this is the sequencer's side of it.
@@ -228,6 +239,9 @@ module sxrv_sequencer #(
   logic [15:0]          retire_vstart;
   logic                 retire_ack;
   logic                 retire_fire;
+  // Publication gate: 1 when the sequencer's head entry may become architectural
+  // (retire) or release an irreversible side effect (store/DMA commit grant).
+  logic                 publish_ok;
 
   logic                 perf_dual_pulse;
   logic [5:0]           seq_cnt;
@@ -284,7 +298,15 @@ module sxrv_sequencer #(
   // retires is already too late to accept another instruction, so it is already too late to
   // let a lane keep filling or a memory unit keep draining.
   assign flush_o       = flush_all | fault_recover;
-  assign st_commit_valid_o = commit_valid && !flush_all && !fault_recover;
+  // Only the oldest VIQ entry may publish, and only once the scalar commit head is that
+  // entry's CVXIF transaction. In the CVA6 machine the commit stage is in order, so the
+  // match means every older scalar instruction has committed without faulting; an older
+  // scalar trap flushes this queue on the same edge and no effect escapes. The grant is
+  // gated by the same condition because a store's W beats (and the HOLSU's AW/W) are
+  // released by it: bytes must not reach memory for a younger store either.
+  assign publish_ok = !COMMIT_HEAD_GATE ||
+                      (commit_head_cvxif_i && (commit_head_id_i == retire_entry.id));
+  assign st_commit_valid_o = commit_valid && !flush_all && !fault_recover && publish_ok;
   assign st_commit_idx_o   = commit_idx;
   assign st_commit_xid_o   = commit_xid;
   // A retired accumulator is architectural: the tile map publishes the pending version named by
@@ -643,7 +665,7 @@ module sxrv_sequencer #(
   // no scalar result is presented, no fault/commit/publication pulse is generated and no CSR or
   // flag update occurs. Every downstream effect is derived from `retire_fire`, so this one gate is
   // the rule they all share.
-  assign retire_ack     = retire_valid && !flush_all &&
+  assign retire_ack     = retire_valid && !flush_all && publish_ok &&
                           (!retire_entry.wb || result_ready_i);
   assign retire_fire    = retire_valid && retire_ack;
 
@@ -716,7 +738,10 @@ module sxrv_sequencer #(
   // (dma.wait with rd != x0). It still returns a result transaction so the core can release
   // the scoreboard entry, with we = 0, and the precise fault leaves on the fault channel.
   assign retire_fault   = retire_fault_viq | csr_illegal;
-  assign result_valid_o = retire_valid && retire_entry.wb && !flush_all;
+  // A writing vector instruction's result is part of its architectural publication: hold
+  // it until publish_ok too, so a younger vsetvl/vcsr result cannot mark the scalar
+  // scoreboard ready or be consumed before the older scalar instruction has committed.
+  assign result_valid_o = retire_valid && retire_entry.wb && !flush_all && publish_ok;
   assign result_id_o    = retire_entry.id;
   assign result_data_o  = retire_entry.is_vsetvl ? retire_entry.vl :
                           ((retire_entry.op == sxrv_pkg::OP_VCSR) ? csr_old : retire_data);

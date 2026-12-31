@@ -111,6 +111,15 @@ module tb_sxrv_soc;
   localparam logic [63:0] IRQ_SCRATCH = 64'h0000_0000_8000_7000;
   localparam logic [63:0] IRQ_PASS  = 64'h0049_5251_5F4F_4B00;
   localparam logic [63:0] IRQ_MEI   = 64'h8000_0000_0000_000B;
+  // The scalar-fault / younger-vector ordering kernel (soc_order.S): the older
+  // scalar load page-faults after a slow Sv39 walk; the trap handler stores v9
+  // at trap entry to ST_ORDER_WIT and skips the two younger vector instructions.
+  localparam logic [63:0] ORDER_TSTAT = 64'h0000_0000_8000_1010;
+  localparam logic [63:0] ORDER_TLOG  = 64'h0000_0000_8000_1040;
+  localparam logic [63:0] ORDER_WIT  = 64'h0000_0000_8000_3000;
+  localparam logic [63:0] ORDER_ST   = 64'h0000_0000_8000_5000;
+  localparam logic [63:0] ORDER_BAD  = 64'h0000_0000_8000_4000;
+  localparam logic [63:0] ORDER_PASS = 64'h4F52_4445_525F_4F4B;
   // The two result arrays the vector unit stores: A + B = 3 at DATA_ADDR + 0x800 and
   // A + 2B = 5 at DATA_ADDR + 0x200, eight elements each, written by vse64 and therefore in
   // memory with no cache in the way. These are what this testbench checks. A scalar copy of the
@@ -607,6 +616,51 @@ module tb_sxrv_soc;
   int unsigned faults_seen;
   int unsigned disp_events;
   int unsigned dual_seen;
+  // Evidence for the ordering kernel: did a younger vector instruction retire
+  // or put a store beat on the bus before the older scalar fault was taken?
+  // Counted only while no cause-13 trap has been seen, so the handler's own
+  // witness store (taken after the trap) is not part of the window.
+  int unsigned order_vadd_retired;
+  int unsigned order_vst_retired;
+  int unsigned order_wbeats;
+  int unsigned order_trap_cycle;
+  int unsigned order_first_vadd_cycle;
+  int unsigned order_first_wbeat_cycle;
+  logic        order_trap_seen_q;
+  logic        order_scalar_fault_now;
+  assign order_scalar_fault_now = rvfi.instr.ex_commit_valid &&
+                                  (rvfi.instr.ex_commit_cause == 64'd13);
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      order_vadd_retired      <= 0;
+      order_vst_retired       <= 0;
+      order_wbeats            <= 0;
+      order_trap_cycle        <= 0;
+      order_first_vadd_cycle  <= 0;
+      order_first_wbeat_cycle <= 0;
+      order_trap_seen_q       <= 1'b0;
+    end else begin
+      if (!order_trap_seen_q) begin
+        if (i_core.i_sxrv_cvxif_shim.i_seq.retire_fire &&
+            (i_core.i_sxrv_cvxif_shim.i_seq.retire_entry.op == sxrv_pkg::OP_VALU)) begin
+          order_vadd_retired <= order_vadd_retired + 1;
+          if (order_first_vadd_cycle == 0) order_first_vadd_cycle <= cycles;
+        end
+        if (i_core.i_sxrv_cvxif_shim.i_seq.retire_fire &&
+            (i_core.i_sxrv_cvxif_shim.i_seq.retire_entry.op == sxrv_pkg::OP_VST)) begin
+          order_vst_retired <= order_vst_retired + 1;
+        end
+        if (vec_wvalid && vec_wready) begin
+          order_wbeats <= order_wbeats + 1;
+          if (order_first_wbeat_cycle == 0) order_first_wbeat_cycle <= cycles;
+        end
+        if (order_scalar_fault_now && !order_trap_seen_q) begin
+          order_trap_seen_q <= 1'b1;
+          order_trap_cycle  <= cycles;
+        end
+      end
+    end
+  end
   // ---------------------------------------------------------------------------
   // Where the cycles go, per operation class
   //
@@ -2291,6 +2345,78 @@ module tb_sxrv_soc;
     chk("section 3 speculative vector add did not commit its destination map", bad == 0);
   endtask
 
+  // Scalar-fault / younger-vector ordering kernel: the older scalar load's
+  // page fault resolves after the younger vadd/vse have completed in the
+  // sequencer.  A correct machine has not published either one (v9 still holds
+  // the 0x1000+i sentinel and ST_ORDER is untouched), and the bench prints the
+  // retire/W-beat cycles so the failing run can show the window was exercised.
+  task automatic run_order_kernel();
+    int unsigned i, bad;
+    logic [63:0] exp;
+    for (i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+    chk("the order kernel reached its trap loop", same_pc_count > 50);
+    for (i = 0; i < 1000000; i++) begin
+      @(negedge clk);
+      if (vec_empty && (vec_count == 5'd0)) break;
+    end
+    chk("the vector queue drained after the order kernel", vec_empty && (vec_count == 5'd0));
+    peek_addr = ORDER_TSTAT;
+    #1;
+    chk("the order kernel completed its self-checks", peek_data == ORDER_PASS);
+    peek_addr = FAIL_ADDR;
+    #1;
+    chk("the order kernel reported no failure code", peek_data == 64'd0);
+    $display("order: trap_cycle=%0d vadd_retired_before_trap=%0d vst_retired_before_trap=%0d wbeats_before_trap=%0d first_vadd_cycle=%0d first_wbeat_cycle=%0d",
+             order_trap_cycle, order_vadd_retired, order_vst_retired, order_wbeats,
+             order_first_vadd_cycle, order_first_wbeat_cycle);
+    chk("order: no younger vector instruction had retired before the scalar fault resolved",
+        (order_vadd_retired == 0) && (order_vst_retired == 0));
+    chk("order: no vector store beat reached the bus before the scalar fault resolved",
+        order_wbeats == 0);
+    peek_addr = ORDER_TLOG;
+    #1;
+    chk("order: trap 0 is cause 13 (load page fault on the older scalar load)",
+        peek_data == 64'd13);
+    peek_addr = ORDER_TLOG + 64'd8;
+    #1;
+    chk("order: trap 0 mepc is in the program text",
+        (peek_data >= PROG_BASE) && (peek_data < (PROG_BASE + 64'h1000)));
+    peek_addr = ORDER_TLOG + 64'd16;
+    #1;
+    chk("order: trap 0 stval is the unmapped scalar load address", peek_data == ORDER_BAD);
+
+    bad = 0;
+    for (int unsigned e = 0; e < 8; e++) begin
+      exp = 64'h1000 + 64'(e);
+      peek_addr = ORDER_WIT + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) begin
+        if (bad == 0)
+          $display("  order WIT[%0d] = %016h, expected %016h (vadd must not have moved v9)",
+                   e, peek_data, exp);
+        bad++;
+      end
+    end
+    chk("order: architectural v9 still holds the pre-vadd sentinel after the trap",
+        bad == 0);
+
+    bad = 0;
+    for (int unsigned e = 0; e < 8; e++) begin
+      peek_addr = ORDER_ST + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== 64'd0) begin
+        if (bad == 0)
+          $display("  order ST[%0d] = %016h, expected 0 (younger store must not write memory)",
+                   e, peek_data);
+        bad++;
+      end
+    end
+    chk("order: the younger vector store never wrote memory before the trap", bad == 0);
+  endtask
+
   task automatic run_stream_kernel(input bit dual, input bit gather);
     int unsigned   bad, first_bad;
     logic [63:0]   exp;
@@ -2465,9 +2591,10 @@ module tb_sxrv_soc;
         (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather") &&
         (kernel_name != "chain") && (kernel_name != "indep") &&
         (kernel_name != "indep16") && (kernel_name != "smode") &&
-        (kernel_name != "vs") && (kernel_name != "trap") && (kernel_name != "irq")) begin
+        (kernel_name != "vs") && (kernel_name != "trap") && (kernel_name != "irq") &&
+        (kernel_name != "order")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs, trap, irq)",
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs, trap, irq, order)",
                kernel_name);
     end
 
@@ -2496,6 +2623,8 @@ module tb_sxrv_soc;
       run_trap_kernel();
     end else if (kernel_name == "irq") begin
       run_irq_kernel();
+    end else if (kernel_name == "order") begin
+      run_order_kernel();
     end else if (kernel_name == "chain") begin
       // The dependent chain: K in-order adds that each read the register the previous one writes.
       chain_kernel = 1'b1;

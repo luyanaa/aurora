@@ -1,0 +1,146 @@
+# 0011 -- hold vector architectural publication until the scalar commit head
+#
+# The 0008 gate holds a CVXIF instruction at the CVA6 commit head until the
+# sequencer retires it, so every scalar instruction older than a vector
+# instruction has committed before that vector instruction's CVA6 commit.  It
+# does not order the sequencer's own architectural effects: the RAT commit,
+# physical-register release, result/fault/retire-done pulse and the pre-retire
+# store/DMA commit grant all happen when the VIQ head completes, which can be
+# before an older scalar instruction has resolved (a page-table walk, for
+# example).  A vector add can then have made its destination architectural and a
+# vector store can have put bytes on the bus before an older scalar load takes
+# its page fault; the trap handler resumes at the scalar PC while the vector
+# effect is still there.
+#
+# This patch exports the scalar commit head from commit_stage through the
+# pipeline and cva6 to the shim and sequencer:
+#   * sxrv_head_cvxif_o is high when the oldest uncommitted instruction in the
+#     in-order scoreboard is a CVXIF entry with no decode/interrupt exception
+#     and no speculative drop;
+#   * sxrv_head_id_o is that entry's transaction id, zero-extended to
+#     sxrv_pkg::ID_W.
+# The entry's result-ready `valid` bit is deliberately NOT required: a writing
+# vector instruction (vsetvl, VCSR, dma.wait) receives its result from the
+# sequencer, so requiring valid here would deadlock the head against the very
+# retirement the gate is waiting for.  The scoreboard slot is populated on
+# issue, so the transaction id is known as soon as the entry reaches the head.
+# The sequencer (rtl/sxrv/sxrv_sequencer.sv, patches/0011) gates retire_ack,
+# result_valid_o and st_commit_valid_o on this match.  Because the commit stage
+# is in order, the match means every older scalar instruction has committed
+# without faulting; an older scalar trap flushes the VIQ on the same edge in
+# 0009 and no effect escapes.  The new dependency is acyclic: head_cvxif/head_id
+# depend only on the scoreboard head entry, not on retire_done, fault or flush.
+#
+# Everything is inside `ifdef SXRV_CVXIF; apply after 0001-0010.
+--- a/core/commit_stage.sv
++++ b/core/commit_stage.sv
+@@ -41,6 +41,15 @@
+     // Trap (other than a vector fault) is being taken from the commit head this
+     // cycle; used to kill speculative vector entries before they can retire.
+     output logic sxrv_trap_o,
++    // Commit-head identity for the sequencer publication gate (patches/0011).
++    // head_cvxif_o is high when the oldest uncommitted instruction is a CVXIF
++    // entry with no decode exception and no speculative drop; head_id_o is its
++    // transaction id, zero-extended to the sequencer's id width. The entry's
++    // `valid` (result-ready) flag is deliberately NOT part of this: a writing
++    // vector instruction's result is still inside the sequencer, and requiring
++    // it would deadlock the head against its own retirement.
++    output logic                      sxrv_head_cvxif_o,
++    output logic [sxrv_pkg::ID_W-1:0] sxrv_head_id_o,
+     // Precise vector-fault gate.  The sequencer's fault and retirement pulses are
+     // keyed by CV-X-IF transaction id; the gate holds a CVXIF instruction at the
+     // commit head until the matching retirement arrives, then either commits it
+@@ -250,6 +259,18 @@
+   assign sxrv_trap_o = commit_instr_i[0].valid && !halt_i &&
+                        !(CVA6Cfg.SpeculativeSb && commit_drop_i[0]) &&
+                        (commit_instr_i[0].ex.valid || csr_exception_i.valid);
++  // The commit pointer is the oldest uncommitted scoreboard slot, and CVA6's
++  // commit stage is in order. When that slot holds a CVXIF entry with no
++  // decode/interrupt exception (and it is not a dropped speculative entry),
++  // every older scalar instruction has already committed without faulting.
++  // The slot's scoreboard_entry_t is valid as soon as the instruction was
++  // issued, independent of .valid (result ready), so a writing vector
++  // instruction can be named here before its result has returned - that is
++  // what keeps the new dependency acyclic.
++  assign sxrv_head_cvxif_o = (commit_instr_i[0].fu == CVXIF) && !halt_i &&
++                             !commit_instr_i[0].ex.valid &&
++                             !(CVA6Cfg.SpeculativeSb && commit_drop_i[0]);
++  assign sxrv_head_id_o    = sxrv_pkg::ID_W'(commit_instr_i[0].trans_id);
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) begin
+--- a/core/cva6_pipeline.sv
++++ b/core/cva6_pipeline.sv
+@@ -199,7 +199,11 @@
+     // 0009-interrupt-order-and-trap-kill.patch): kill speculative VIQ entries in
+     // the same cycle they are taken instead of one cycle later.
+     output logic                        sxrv_trap_o,
+-    output logic                        sxrv_redirect_o
++    output logic                        sxrv_redirect_o,
++    // Commit-head identity for the sequencer publication gate (overlay/patches/
++    // 0011-order-retire-on-scalar-commit.patch).
++    output logic                        sxrv_head_cvxif_o,
++    output logic [sxrv_pkg::ID_W-1:0]   sxrv_head_id_o
+ `endif
+ );
+ 
+@@ -478,6 +482,8 @@
+ `ifdef SXRV_CVXIF
+   logic dirty_vs_state;
+   logic sxrv_trap_commit;
++  logic sxrv_head_cvxif_commit;
++  logic [sxrv_pkg::ID_W-1:0] sxrv_head_id_commit;
+ `endif
+   // LSU Commit
+   logic lsu_commit_commit_ex;
+@@ -1119,6 +1125,8 @@
+ `ifdef SXRV_CVXIF
+       .dirty_vs_state_o(dirty_vs_state),
+       .sxrv_trap_o      (sxrv_trap_commit),
++      .sxrv_head_cvxif_o(sxrv_head_cvxif_commit),
++      .sxrv_head_id_o   (sxrv_head_id_commit),
+       .sxrv_fault_valid_i(sxrv_fault_valid_i),
+       .sxrv_fault_id_i   (sxrv_fault_id_i),
+       .sxrv_fault_tval_i (sxrv_fault_tval_i),
+@@ -1651,6 +1659,8 @@
+   // kill speculative VIQ entries on the same edge; ex_valid_i is deliberately
+   // excluded because a vector fault must not loop back into its own retire gate.
+   assign sxrv_redirect_o  = set_pc_ctrl_pcgen | eret | set_debug_pc;
++  assign sxrv_head_cvxif_o = sxrv_head_cvxif_commit;
++  assign sxrv_head_id_o    = sxrv_head_id_commit;
+ `endif
+ 
+ endmodule  // ariane
+--- a/core/cva6.sv
++++ b/core/cva6.sv
+@@ -423,6 +423,9 @@
+   logic                        sxrv_flush_pending_q;
+   logic                        sxrv_trap_now;
+   logic                        sxrv_redirect_now;
++  // Commit-head identity from the pipeline's commit stage (patches/0011).
++  logic                        sxrv_head_cvxif;
++  logic [sxrv_pkg::ID_W-1:0]   sxrv_head_id;
+ 
+   always_ff @(posedge clk_i or negedge rst_ni) begin
+     if (!rst_ni) sxrv_flush_pending_q <= 1'b0;
+@@ -457,6 +460,9 @@
+       .vl_valid_i     (sxrv_vl_valid_i),
+       .flush_i        (sxrv_flush_i | sxrv_flush_pending_q |
+                        sxrv_trap_now | sxrv_redirect_now),
++      // commit head of the scalar core, for the sequencer publication gate
++      .commit_head_cvxif_i(sxrv_head_cvxif),
++      .commit_head_id_i   (sxrv_head_id),
+       // two dispatch ports, eight completion channels, one DMA bitmap
+       .disp_valid_o   (sxrv_disp_valid_o),
+       .disp_ready_i   (sxrv_disp_ready_i),
+@@ -616,7 +622,9 @@
+       .sxrv_done_id_i    (sxrv_done_id),
+       .sxrv_flush_o      (sxrv_pipe_flush),
+       .sxrv_trap_o       (sxrv_trap_now),
+-      .sxrv_redirect_o   (sxrv_redirect_now)
++      .sxrv_redirect_o   (sxrv_redirect_now),
++      .sxrv_head_cvxif_o (sxrv_head_cvxif),
++      .sxrv_head_id_o    (sxrv_head_id)
+ `endif
+   );
+ 
