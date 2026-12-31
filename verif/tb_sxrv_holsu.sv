@@ -271,11 +271,72 @@ module tb_holsu_env #(
   logic [7:0]              arlen, awlen;
   logic [2:0]              arsize, awsize;
   logic [1:0]              arburst, awburst, rresp, bresp;
+  logic [1:0]              ram_rresp, ram_bresp;
   logic                    arvalid, arready, rvalid, rready, rlast;
   logic [AXI_DATA_W-1:0]   rdata;
   logic                    awvalid, awready, wvalid, wready, wlast, bvalid, bready;
   logic [AXI_DATA_W-1:0]   wdata;
   logic [AXI_DATA_W/8-1:0] wstrb;
+
+  // Bus-error injection: one per-lane queue of response-error bits, pushed from the AR/AW
+  // handshake (matching a chosen address) and popped from the R/B handshake, so the injected
+  // response is attributed to exactly the transaction it was armed for.
+  localparam int unsigned INJ_DEPTH = 16;
+  localparam int unsigned INJ_PTR_W = $clog2(INJ_DEPTH);
+  logic              inj_r_en, inj_b_en;
+  logic [31:0]       inj_r_addr, inj_b_addr;
+  logic [1:0]        inj_r_code, inj_b_code;
+  logic [INJ_DEPTH-1:0] inj_r_q [LANES];
+  logic [INJ_DEPTH-1:0] inj_b_q [LANES];
+  logic [INJ_PTR_W-1:0] inj_r_wr [LANES], inj_r_rd [LANES];
+  logic [INJ_PTR_W-1:0] inj_b_wr [LANES], inj_b_rd [LANES];
+  int unsigned       inj_r_seen, inj_b_seen;
+  logic [LANE_W-1:0] inj_ar_lane, inj_r_lane, inj_aw_lane, inj_b_lane;
+  assign inj_ar_lane = arid[LANE_W-1:0];
+  assign inj_r_lane  = rid[LANE_W-1:0];
+  assign inj_aw_lane = awid[LANE_W-1:0];
+  assign inj_b_lane  = bid[LANE_W-1:0];
+
+  assign rresp = (rvalid && inj_r_q[inj_r_lane][inj_r_rd[inj_r_lane]])
+                 ? inj_r_code : ram_rresp;
+  assign bresp = (bvalid && inj_b_q[inj_b_lane][inj_b_rd[inj_b_lane]])
+                 ? inj_b_code : ram_bresp;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      inj_r_seen <= 0;
+      inj_b_seen <= 0;
+      for (int unsigned l = 0; l < LANES; l++) begin
+        inj_r_q[l]  <= '0;
+        inj_b_q[l]  <= '0;
+        inj_r_wr[l] <= '0;
+        inj_r_rd[l] <= '0;
+        inj_b_wr[l] <= '0;
+        inj_b_rd[l] <= '0;
+      end
+    end else begin
+      if (arvalid && arready) begin
+        inj_r_q[inj_ar_lane][inj_r_wr[inj_ar_lane]] <=
+            inj_r_en && (araddr == inj_r_addr);
+        inj_r_wr[inj_ar_lane] <= INJ_PTR_W'(int'(inj_r_wr[inj_ar_lane]) + 1);
+      end
+      if (rvalid && rready) begin
+        if (inj_r_q[inj_r_lane][inj_r_rd[inj_r_lane]])
+          inj_r_seen <= inj_r_seen + 1;
+        inj_r_rd[inj_r_lane] <= INJ_PTR_W'(int'(inj_r_rd[inj_r_lane]) + 1);
+      end
+      if (awvalid && awready) begin
+        inj_b_q[inj_aw_lane][inj_b_wr[inj_aw_lane]] <=
+            inj_b_en && (awaddr == inj_b_addr);
+        inj_b_wr[inj_aw_lane] <= INJ_PTR_W'(int'(inj_b_wr[inj_aw_lane]) + 1);
+      end
+      if (bvalid && bready) begin
+        if (inj_b_q[inj_b_lane][inj_b_rd[inj_b_lane]])
+          inj_b_seen <= inj_b_seen + 1;
+        inj_b_rd[inj_b_lane] <= INJ_PTR_W'(int'(inj_b_rd[inj_b_lane]) + 1);
+      end
+    end
+  end
 
   // The R channel is the only one with a random-stall valve in it: the model side and the
   // DUT side are separate nets, and with the valve disabled it is a wire (en_i low makes
@@ -390,7 +451,7 @@ module tb_holsu_env #(
       .arready_o(arready),
       .rid_o    (rid),
       .rdata_o  (ram_rdata),
-      .rresp_o  (rresp),
+      .rresp_o  (ram_rresp),
       .rlast_o  (rlast),
       .rvalid_o (ram_rvalid),
       .rready_i (ram_rready),
@@ -407,7 +468,7 @@ module tb_holsu_env #(
       .wvalid_i (wvalid),
       .wready_o (wready),
       .bid_o    (bid),
-      .bresp_o  (bresp),
+      .bresp_o  (ram_bresp),
       .bvalid_o (bvalid),
       .bready_i (bready),
       .tb_we_i  (ram_tb_we),
@@ -1091,6 +1152,12 @@ module tb_holsu_env #(
     flush      = 1'b0;
     ptw_stall  = 1'b0;
     r_stall_en = 1'b0;
+    inj_r_en   = 1'b0;
+    inj_b_en   = 1'b0;
+    inj_r_addr = '0;
+    inj_b_addr = '0;
+    inj_r_code = 2'b10;
+    inj_b_code = 2'b10;
     req_xid    = 0;
     n_gathers  = 0;
     n_scatters = 0;
@@ -1740,7 +1807,7 @@ module tb_holsu_env #(
     bit ok, quiet;
     int unsigned bad, checked, dups, total;
     logic [63:0] decoy_before;
-    int unsigned ar_base, aw_base;
+    int unsigned ar_base, aw_base, ar_bad0, aw_bad0, inj0;
 
     init();
 
@@ -1880,6 +1947,81 @@ module tb_holsu_env #(
           ok && done_snap.fault);
     check("that fault carries the instruction word in tval",
           done_snap.tval == {32'h0, INSTR_PLAIN_VST});
+    check("a refused dispatch reports illegal instruction cause 2",
+          done_snap.cause == 4'd2);
+    check("a refused dispatch restarts at element 0",
+          done_snap.vstart == 16'd0);
+
+    // ---- misaligned indexed addresses are architectural faults (cause 4/6), not $fatal -
+    // Element 13 of the gather (lane 0) and element 7 of the scatter (lane 0) are unaligned
+    // to SEW 64; the reported vstart must be that element, not zero.
+    build_addr_vec(AREG_G, 0);
+    vrf_mem[0][AREG_G][13] = {32'h0, elem_va(0, 13) + 32'd1};
+    fill_vreg(DST_G, 64'h0BAD_0BAD_0000_0000);
+    ar_bad0 = mon_ar_bad;
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_G), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_G,
+           1'b0, 4'd13, ok);
+    check("a misaligned gather completes with fault=1 and cause 4",
+          ok && done_snap.fault && (done_snap.cause == 4'd4));
+    check("the misaligned gather reports the faulting element 13 in vstart",
+          done_snap.vstart == 16'd13);
+    check("the misaligned gather reports the misaligned virtual address in tval",
+          done_snap.tval == {32'h0, elem_va(0, 13) + 32'd1});
+    check("no misaligned AR reached the bus", mon_ar_bad == ar_bad0);
+
+    build_addr_vec(AREG_S, 1);
+    build_data_vec(DREG_S, 1'b0);
+    vrf_mem[0][AREG_S][7] = {32'h0, elem_va(1, 7) + 32'd2};
+    aw_bad0 = mon_aw_bad;
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_S), 5'(DREG_S)), AREG_S,
+           DREG_S, DECOY, 1'b1, 4'd14, ok);
+    check("a misaligned scatter completes with fault=1 and cause 6",
+          ok && done_snap.fault && (done_snap.cause == 4'd6));
+    check("the misaligned scatter reports the faulting element 7 in vstart",
+          done_snap.vstart == 16'd7);
+    check("the misaligned scatter reports the misaligned virtual address in tval",
+          done_snap.tval == {32'h0, elem_va(1, 7) + 32'd2});
+    check("no misaligned AW reached the bus", mon_aw_bad == aw_bad0);
+
+    // ---- a bus error response becomes a precise access fault (5 load / 7 store) ----
+    // RRESP SLVERR on the single beat of element 17 of a gather.
+    build_addr_vec(AREG_G, 0);
+    for (int unsigned g = 0; g < VL_ELEMS; g++) tb_wr64(elem_pa(0, g), pat(g));
+    fill_vreg(DST_G, 64'h0BAD_0BAD_0000_0000);
+    inj_r_code = 2'b10;
+    inj_r_addr = elem_va(0, 17);
+    inj_r_en   = 1'b1;
+    inj0       = inj_r_seen;
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_G), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_G,
+           1'b0, 4'd15, ok);
+    inj_r_en = 1'b0;
+    check("a gather bus error completes with fault=1 and cause 5",
+          ok && done_snap.fault && (done_snap.cause == 4'd5));
+    check("the gather bus error reports the faulting element 17 in vstart",
+          done_snap.vstart == 16'd17);
+    check("the gather bus error reports the faulting address in tval",
+          done_snap.tval == {32'h0, elem_va(0, 17)});
+    check("the injected RRESP error was consumed on exactly one beat",
+          (inj_r_seen - inj0) == 1);
+
+    // BRESP DECERR on the single write of element 23 of a scatter.
+    build_addr_vec(AREG_S, 1);
+    build_data_vec(DREG_S, 1'b0);
+    inj_b_code = 2'b11;
+    inj_b_addr = elem_va(1, 23);
+    inj_b_en   = 1'b1;
+    inj0       = inj_b_seen;
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_S), 5'(DREG_S)), AREG_S,
+           DREG_S, DECOY, 1'b1, 4'd12, ok);
+    inj_b_en = 1'b0;
+    check("a scatter bus error completes with fault=1 and cause 7",
+          ok && done_snap.fault && (done_snap.cause == 4'd7));
+    check("the scatter bus error reports the faulting element 23 in vstart",
+          done_snap.vstart == 16'd23);
+    check("the scatter bus error reports the faulting address in tval",
+          done_snap.tval == {32'h0, elem_va(1, 23)});
+    check("the injected BRESP error was consumed on exactly one beat",
+          (inj_b_seen - inj0) == 1);
 
     // ---- the eight byte lanes of the bus, then the two standard fields that are not
     //      the identity here: rs1 and vl
@@ -2400,6 +2542,43 @@ module tb_holsu_env #(
     check("never more than one page walk is outstanding", ptw_multi == 0);
     check("every page-table request was answered", ptw_requests == ptw_responses);
     run_multipass_tlb();
+
+    // ---- translation faults carry the right cause and the faulting element as vstart.
+    // Build an offset vector whose elements are all on the mapped page except element 5,
+    // which is on the page the walker refuses: the only faulting element is 5.
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        automatic int unsigned g = l * ELEMS + e;
+        vrf_mem[l][AREG_G][e] = (g == 5) ? {32'h0, FAULT_PAGE + 32'(8 * 5)}
+                                         : {32'h0, elem_va(2, g)};
+      end
+    fill_vreg(DST_3, 64'h0BAD_0BAD_0000_0000);
+    run_op(enc_indexed(sxrv_pkg::OPC_OP_V, 5'(DST_3), 5'd0, 5'(AREG_G)), DECOY, AREG_G, DST_3,
+           1'b0, 4'd6, ok);
+    check("a gather translation fault reports load page fault cause 13",
+          ok && done_snap.fault && (done_snap.cause == 4'd13));
+    check("the gather translation fault reports the faulting element 5 in vstart",
+          done_snap.vstart == 16'd5);
+    check("the gather translation fault reports the faulting virtual address in tval",
+          done_snap.tval == {32'h0, FAULT_PAGE + 32'(8 * 5)});
+
+    // The same shape for a scatter: element 9 is the one on the refused page, so a store
+    // must report cause 15 and vstart 9 rather than the load cause 13 at element 0.
+    build_data_vec(DREG_S, 1'b0);
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned e = 0; e < ELEMS; e++) begin
+        automatic int unsigned g = l * ELEMS + e;
+        vrf_mem[l][AREG_G][e] = (g == 9) ? {32'h0, FAULT_PAGE + 32'(8 * 9)}
+                                         : {32'h0, elem_va(2, g)};
+      end
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_G), 5'(DREG_S)), AREG_G,
+           DREG_S, DECOY, 1'b1, 4'd7, ok);
+    check("a scatter translation fault reports store page fault cause 15",
+          ok && done_snap.fault && (done_snap.cause == 4'd15));
+    check("the scatter translation fault reports the faulting element 9 in vstart",
+          done_snap.vstart == 16'd9);
+    check("the scatter translation fault reports the faulting virtual address in tval",
+          done_snap.tval == {32'h0, FAULT_PAGE + 32'(8 * 9)});
   endtask
 
   // Dispatch + wait, split out because the stall test forks around it.
@@ -2439,6 +2618,8 @@ module tb_holsu_env #(
            DREG_S, DECOY, 1'b1, 4'd1, ok);
     check("a scatter to a read-only translation raises a protection fault",
           ok && done_snap.fault);
+    check("the protection fault on a store is a store page fault (cause 15)",
+          done_snap.cause == 4'd15);
     check("the protection fault reports the denied element's virtual address",
           done_snap.tval == {32'h0, elem_va(2, 0)});
     check("a denied hit asks for no page walk", ptw_requests == n0);

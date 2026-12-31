@@ -914,7 +914,8 @@ package sxrv_pkg;
     logic [IDX_W-1:0] idx;
     logic [63:0] data;         // scalar writeback value when wb is set
     logic        fault;        // precise fault detected before commit
-    // What kind of fault, as an `mcause` value (0 none, 5/7 access, 13/15 page, 2 illegal). A unit
+    // What kind of fault, as an `mcause` value (0 none, 5/7 access, 13/15 page, 2 illegal,
+    // 4/6 misaligned). A unit
     // that detects a fault is the only one that knows which, and the sequencer is the only one that
     // knows whether the instruction writes an x-register, so the two facts are carried separately
     // and combined at retirement rather than guessed at either end. Reports/15 section 15.116.

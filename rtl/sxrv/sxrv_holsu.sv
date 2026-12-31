@@ -28,8 +28,10 @@
 // the entry. A gather's beat arrives long after its AR, so each lane keeps the bus offset
 // of its outstanding transactions in rl_off[]: one entry per credit in ld_out, pushed by the
 // AR handshake and retired by the beat. What is deliberately not modelled is a transfer that
-// straddles two bus lanes: the unit $fatals on any address that is not a multiple of the
-// element width, so its transfers are always aligned and always fit inside one bus lane.
+// straddles two bus lanes: an address that is not a multiple of the element width is refused
+// as an architectural misaligned-address exception (cause 4 for a gather, 6 for a scatter,
+// with the virtual address in tval and the faulting element in vstart), so its transfers are
+// always aligned and always fit inside one bus lane.
 //
 // The outstanding bound. OUTSTANDING = 4 elements per lane, so LANES*OUTSTANDING = 16 per
 // unit at four lanes, and the per-lane credit is the only thing that has to hold: one
@@ -362,6 +364,8 @@ module sxrv_holsu #(
   logic [sxrv_pkg::IDX_W-1:0] idx_q;
   logic [sxrv_pkg::XID_W-1:0] xid_q;
   logic [63:0]      tval_q;
+  logic [3:0]       cause_q;       // architectural cause latched with the fault
+  logic [15:0]      fault_vstart_q; // faulting element index, reported as vstart
   logic             op_store_q;
   // The commit latch. Set when the grant names the operation this unit holds; cleared by an accept and
   // by the kill, like every other piece of per-operation state here.
@@ -469,6 +473,7 @@ module sxrv_holsu #(
   logic [LANES-1:0][ECNT_W-1:0] g_buf_elem;
   logic [LANES-1:0][63:0]       g_buf_data;
   logic [LANES-1:0][OUTSTANDING-1:0][ECNT_W-1:0] rl_elem;
+  logic [LANES-1:0][OUTSTANDING-1:0][63:0] rl_va;   // virtual address per outstanding AR
 
   // Scatter bookkeeping, per lane: a queue of {physical address, data} waiting to be
   // issued, a count of it, and the responses still owed by the slave.
@@ -477,6 +482,14 @@ module sxrv_holsu #(
   logic [LANES-1:0][PTR_W-1:0]  wq_wr, wq_rd;
   logic [31:0]                  wq_addr [LANES][OUTSTANDING];
   logic [63:0]                  wq_data [LANES][OUTSTANDING];
+  logic [63:0]                  wq_va   [LANES][OUTSTANDING]; // virtual address per write
+  logic [ECNT_W-1:0]            wq_elem [LANES][OUTSTANDING]; // element index per write
+  // B-response metadata: pushed at AW handshake (one transaction per entry) and popped at B,
+  // because responses on one ID stay ordered. Needed to report the faulting element and its
+  // virtual address when BRESP is not OKAY.
+  logic [LANES-1:0][OUTSTANDING-1:0][ECNT_W-1:0] b_elem;
+  logic [LANES-1:0][OUTSTANDING-1:0][63:0] b_va;
+  logic [LANES-1:0][PTR_W-1:0] b_wr, b_rd;
 
   // Current pass's register members.  All eight members travel in the renamed group
   // descriptors; the active pass selects one offset member, one destination/data member
@@ -648,6 +661,23 @@ module sxrv_holsu #(
     end
   end
 
+  // Alignment: the unit handles only element-aligned addresses (one bus lane per transfer),
+  // so a misaligned element is refused as a cause-4/6 exception before it can reach the bus.
+  logic [63:0] align_mask_c;
+  logic [LANES-1:0] mis_addr;
+  logic [LANES-1:0][15:0] mis_elem_c;
+  assign align_mask_c = (64'd1 << int'(data_size_log_q)) - 64'd1;
+
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      mis_addr[l] = lane_run[l] &&
+                    ((lstate[l] == L_T) || (lstate[l] == L_W)) &&
+                    ((va_sel[l] & align_mask_c) != 64'd0);
+      mis_elem_c[l] = 16'(int'(pass_q) * int'(pass_elems_q) +
+                          int'(l) * int'(lane_elems_q) + int'(elem_q[l]));
+    end
+  end
+
   // ---------------------------------------------------------------------------
   // Translation: bypass, or one lookup port per lane into the L1 vTLB
   // ---------------------------------------------------------------------------
@@ -658,8 +688,10 @@ module sxrv_holsu #(
   logic [LANES-1:0][63:0]       xl_deny_va;
   logic                         walk_fault;  // the walker answered with a page fault
   logic [63:0]                  walk_fault_va;
+  logic [15:0]                  walk_fault_elem;
   logic                         abort_req;
   logic [63:0]                  abort_va;
+  logic [15:0]                  abort_elem;
 
   // A miss asks for a walk; a hit whose permissions deny the access does not, or the unit
   // would walk a page it can already translate and then deny it again, forever.
@@ -675,10 +707,13 @@ module sxrv_holsu #(
   always_comb begin
     abort_req = walk_fault;
     abort_va  = walk_fault_va;
+    abort_elem = walk_fault_elem;
     for (int unsigned l = 0; l < LANES; l++) begin
       if (xl_deny[l] && !abort_req) begin
         abort_req = 1'b1;
         abort_va  = xl_deny_va[l];
+        abort_elem = 16'(int'(pass_q) * int'(pass_elems_q) +
+                         int'(l) * int'(lane_elems_q) + int'(elem_q[l]));
       end
     end
   end
@@ -740,7 +775,7 @@ module sxrv_holsu #(
     for (int unsigned l = 0; l < LANES; l++) begin
       ld_cand[l] = lane_run[l] && !op_store_q &&
                    ((lstate[l] == L_T) || (lstate[l] == L_W)) &&
-                   xl_ok[l] && (ld_out[l] != CNT_W'(OUTSTANDING));
+                   xl_ok[l] && !mis_addr[l] && (ld_out[l] != CNT_W'(OUTSTANDING));
     end
   end
 
@@ -930,6 +965,7 @@ module sxrv_holsu #(
   logic [LANE_W-1:0]     w_lane;
   logic [LANE_W-1:0]     b_lane;
   logic                  b_fire;
+  logic                  aw_fire;
   logic [LANES-1:0]      b_take;
 
   typedef enum logic [1:0] {WQ_IDLE, WQ_AW, WQ_W} wq_state_e;
@@ -939,7 +975,7 @@ module sxrv_holsu #(
     for (int unsigned l = 0; l < LANES; l++) begin
       st_cand[l] = lane_run[l] && op_store_q &&
                    ((lstate[l] == L_T) || (lstate[l] == L_W)) &&
-                   xl_ok[l] &&
+                   xl_ok[l] && !mis_addr[l] &&
                    ((int'(wq_cnt[l]) + int'(st_b_out[l])) < int'(OUTSTANDING));
     end
   end
@@ -979,6 +1015,7 @@ module sxrv_holsu #(
   assign axi_bready_o = (|st_b_out);
   assign b_lane       = axi_bid_i[LANE_W-1:0];
   assign b_fire       = axi_bvalid_i && axi_bready_o;
+  assign aw_fire      = axi_awvalid_o && axi_awready_i;
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) b_take[l] = b_fire && (b_lane == LANE_W'(l));
@@ -988,6 +1025,66 @@ module sxrv_holsu #(
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) wq_pop[l] = wq_pop_ev && (w_lane == LANE_W'(l));
+  end
+
+  // ---------------------------------------------------------------------------
+  // Fault capture: translation/protection, bus error and misalignment all become one
+  // precise architectural exception. The first fault wins; its cause, tval and faulting
+  // element (vstart) are latched here and reported once the bus is quiescent.
+  // ---------------------------------------------------------------------------
+  logic             r_err_now, b_err_now;
+  logic [15:0]      r_err_elem_c, b_err_elem_c;
+  logic [63:0]      r_err_tval_c, b_err_tval_c;
+  logic             fault_req;
+  logic [3:0]       fault_cause_c;
+  logic [63:0]      fault_tval_c;
+  logic [15:0]      fault_vstart_c;
+
+  assign r_err_now = r_fire && busy_q && !abort_q && !op_store_q &&
+                     (axi_rresp_i != 2'b00);
+  assign b_err_now = b_fire && busy_q && !abort_q && (axi_bresp_i != 2'b00);
+
+  always_comb begin
+    r_err_elem_c = 16'(int'(pass_q) * int'(pass_elems_q) +
+                       int'(rx_lane) * int'(lane_elems_q) +
+                       int'(rl_elem[rx_lane][rl_rd[rx_lane]]));
+    r_err_tval_c = rl_va[rx_lane][rl_rd[rx_lane]];
+    b_err_elem_c = 16'(int'(pass_q) * int'(pass_elems_q) +
+                       int'(b_lane) * int'(lane_elems_q) +
+                       int'(b_elem[b_lane][b_rd[b_lane]]));
+    b_err_tval_c = b_va[b_lane][b_rd[b_lane]];
+  end
+
+  always_comb begin
+    fault_req      = 1'b0;
+    fault_cause_c  = 4'd0;
+    fault_tval_c   = 64'd0;
+    fault_vstart_c = 16'd0;
+    if (abort_req) begin
+      fault_req      = 1'b1;
+      fault_cause_c  = op_store_q ? 4'd15 : 4'd13;
+      fault_tval_c   = abort_va;
+      fault_vstart_c = abort_elem;
+    end else if (r_err_now) begin
+      fault_req      = 1'b1;
+      fault_cause_c  = 4'd5;
+      fault_tval_c   = r_err_tval_c;
+      fault_vstart_c = r_err_elem_c;
+    end else if (b_err_now) begin
+      fault_req      = 1'b1;
+      fault_cause_c  = 4'd7;
+      fault_tval_c   = b_err_tval_c;
+      fault_vstart_c = b_err_elem_c;
+    end else begin
+      for (int unsigned l = 0; l < LANES; l++) begin
+        if (mis_addr[l] && !fault_req) begin
+          fault_req      = 1'b1;
+          fault_cause_c  = op_store_q ? 4'd6 : 4'd4;
+          fault_tval_c   = va_sel[l];
+          fault_vstart_c = mis_elem_c[l];
+        end
+      end
+    end
   end
 
   // ---------------------------------------------------------------------------
@@ -1076,7 +1173,10 @@ module sxrv_holsu #(
   assign post_pass_ready = pass_ready && !cf_launch;
   assign pass_advance    = post_pass_ready && (pass_q < last_pass_q);
   assign op_finish       = post_pass_ready && (pass_q == last_pass_q);
-  assign abort_done      = abort_q && !mk_busy && !cf_active &&
+  // A presented AR cannot be withdrawn before ARREADY, so a fault that arrives while one is
+  // locked must wait for it to handshake and for its beat to drain before the operation
+  // completes: ar_pend_q is part of the quiesce, not just ld_out and the beat buffer.
+  assign abort_done      = abort_q && !mk_busy && !cf_active && !ar_pend_q &&
                            (&lane_n) && (&ld_quiet) && (&st_quiet);
 
   // ---------------------------------------------------------------------------
@@ -1100,6 +1200,8 @@ module sxrv_holsu #(
       idx_q        <= '0;
       xid_q        <= '0;
       tval_q       <= '0;
+      cause_q      <= 4'd0;
+      fault_vstart_q <= 16'd0;
       op_store_q   <= 1'b0;
       done_valid_o <= 1'b0;
       done_o       <= '0;
@@ -1108,7 +1210,9 @@ module sxrv_holsu #(
       done_valid_o <= 1'b0;
       done_o.data  <= '0;
       done_o.fault <= 1'b0;
+      done_o.cause <= 4'd0;
       done_o.tval  <= '0;
+      done_o.vstart <= 16'd0;
 
       if (flush_i) begin
         // The sequencer's kill: drop the element streams and translations, keep the
@@ -1119,6 +1223,9 @@ module sxrv_holsu #(
         busy_q     <= 1'b1;
         abort_q    <= 1'b0;
         fault_q    <= 1'b0;
+        tval_q     <= '0;
+        cause_q    <= 4'd0;
+        fault_vstart_q <= 16'd0;
         idx_q      <= disp_req_i.idx;
         xid_q      <= disp_req_i.xid;
         op_store_q <= instr_store;
@@ -1130,29 +1237,38 @@ module sxrv_holsu #(
           done_o.idx   <= disp_req_i.idx;
           done_o.xid   <= disp_req_i.xid;
           done_o.fault <= 1'b1;
+          done_o.cause <= 4'd2;
           done_o.tval  <= {32'h0, disp_req_i.instr};
+          done_o.vstart <= 16'd0;
         end
       end else if (op_finish) begin
         busy_q       <= 1'b0;
         done_valid_o <= 1'b1;
         done_o.idx   <= idx_q;
         done_o.xid   <= xid_q;
-      end else if (abort_req) begin
-        // A translation or protection fault: stop the element stream, report when quiet.
-        abort_q <= 1'b1;
-        fault_q <= 1'b1;
-        tval_q  <= abort_va;
+      end else if (fault_req && !abort_q) begin
+        // A translation/protection, bus or alignment fault: stop the element stream and
+        // report the cause, address and faulting element when the bus is quiet.
+        abort_q           <= 1'b1;
+        fault_q           <= 1'b1;
+        tval_q            <= fault_tval_c;
+        cause_q           <= fault_cause_c;
+        fault_vstart_q    <= fault_vstart_c;
       end else if (abort_done) begin
         busy_q <= 1'b0;
         abort_q <= 1'b0;
         if (fault_q) begin
-          done_valid_o <= 1'b1;
-          done_o.idx   <= idx_q;
-          done_o.xid   <= xid_q;
-          done_o.fault <= 1'b1;
-          done_o.tval  <= tval_q;
+          done_valid_o  <= 1'b1;
+          done_o.idx    <= idx_q;
+          done_o.xid    <= xid_q;
+          done_o.fault  <= 1'b1;
+          done_o.cause  <= cause_q;
+          done_o.tval   <= tval_q;
+          done_o.vstart <= fault_vstart_q;
         end
-        fault_q <= 1'b0;
+        fault_q        <= 1'b0;
+        cause_q        <= 4'd0;
+        fault_vstart_q <= 16'd0;
       end
     end
   end
@@ -1308,6 +1424,11 @@ module sxrv_holsu #(
       g_buf_elem <= '0;
       g_buf_data <= '0;
       rl_elem    <= '0;
+      rl_va      <= '0;
+      b_elem     <= '0;
+      b_va       <= '0;
+      b_wr       <= '0;
+      b_rd       <= '0;
       wq_cnt     <= '0;
       st_b_out   <= '0;
       wq_wr      <= '0;
@@ -1329,6 +1450,9 @@ module sxrv_holsu #(
       g_buf_vld  <= '0;
       g_buf_elem <= '0;
       rl_elem    <= '0;
+      rl_va      <= '0;
+      b_wr       <= '0;
+      b_rd       <= '0;
       wq_cnt     <= '0;
       st_b_out   <= '0;
       wq_wr      <= '0;
@@ -1354,6 +1478,9 @@ module sxrv_holsu #(
       g_buf_vld  <= '0;
       g_buf_elem <= '0;
       rl_elem    <= '0;
+      rl_va      <= '0;
+      b_wr       <= '0;
+      b_rd       <= '0;
       wq_cnt     <= '0;
       st_b_out   <= '0;
       wq_wr      <= '0;
@@ -1398,6 +1525,7 @@ module sxrv_holsu #(
         if (ar_take[l]) begin
           rl_off[l][rl_wr[l]] <= xfer_bit_off(ar_addr);
           rl_elem[l][rl_wr[l]] <= elem_q[l];
+          rl_va[l][rl_wr[l]]   <= va_sel[l];
           rl_wr[l]            <= ptr_inc(rl_wr[l]);
         end
         if (r_take[l]) rl_rd[l] <= ptr_inc(rl_rd[l]);
@@ -1406,7 +1534,7 @@ module sxrv_holsu #(
         // An aborted operation still accepts its beats (discarding them) so that the
         // slave can close the transaction. The payload is read from the lane the element's
         // address selected, not from lane 0: the other lanes belong to other addresses.
-        if (r_take[l] && !abort_q) begin
+        if (r_take[l] && !abort_q && !r_err_now) begin
           g_buf_vld[l]  <= 1'b1;
           g_buf_elem[l] <= rl_elem[l][rl_rd[l]];
           g_buf_data[l] <= xfer_rdata(axi_rdata_i, rx_off, sew_bits_q);
@@ -1421,9 +1549,18 @@ module sxrv_holsu #(
           wq_data[l][wq_wr[l]] <= get_elem(drain_data_i[l],
                                            elem_slot_of(elem_q[l], epg_shift_q),
                                            sew_bits_q);
+          wq_va[l][wq_wr[l]]   <= va_sel[l];
+          wq_elem[l][wq_wr[l]] <= elem_q[l];
           wq_wr[l]             <= ptr_inc(wq_wr[l]);
         end
         if (wq_pop[l]) wq_rd[l] <= ptr_inc(wq_rd[l]);
+        // B-response metadata follows the write through AW and B in the same lane order.
+        if (aw_fire && (w_lane == LANE_W'(l))) begin
+          b_elem[l][b_wr[l]] <= wq_elem[l][wq_rd[l]];
+          b_va[l][b_wr[l]]   <= wq_va[l][wq_rd[l]];
+          b_wr[l]            <= ptr_inc(b_wr[l]);
+        end
+        if (b_take[l]) b_rd[l] <= ptr_inc(b_rd[l]);
         wq_cnt[l]   <= wq_cnt[l] + CNT_W'(wq_push[l]) - CNT_W'(wq_pop[l]);
         st_b_out[l] <= st_b_out[l] + CNT_W'(wq_pop[l]) - CNT_W'(b_take[l]);
       end
@@ -1526,6 +1663,7 @@ module sxrv_holsu #(
       assign xl_deny_va  = '0;
       assign walk_fault    = 1'b0;
       assign walk_fault_va = '0;
+      assign walk_fault_elem = '0;
       assign ptw_req_valid_o = 1'b0;
       assign ptw_req_vpn_o   = '0;
     end else begin : gen_vtlb
@@ -1543,6 +1681,7 @@ module sxrv_holsu #(
       ptw_state_e        ptw_state;
       logic [VPN_W-1:0]  walk_vpn_q;
       logic [63:0]       walk_va_q;
+      logic [15:0]       walk_elem_q;
       logic              walk_start;
       logic [LANE_W-1:0] walk_lane;
       logic [TLB_IDX_W-1:0] fill_idx;
@@ -1595,6 +1734,7 @@ module sxrv_holsu #(
       assign ptw_req_vpn_o   = walk_vpn_q;
       assign walk_fault      = (ptw_state == P_WAIT) && ptw_rsp_valid_i && ptw_rsp_fault_i;
       assign walk_fault_va   = walk_va_q;
+      assign walk_fault_elem = walk_elem_q;
 
       assign fill_idx = tlb_rr;
 
@@ -1603,6 +1743,7 @@ module sxrv_holsu #(
           ptw_state  <= P_IDLE;
           walk_vpn_q <= '0;
           walk_va_q  <= '0;
+          walk_elem_q <= '0;
           tlb_valid  <= '0;
           tlb_vpn    <= '0;
           tlb_ppn    <= '0;
@@ -1616,6 +1757,9 @@ module sxrv_holsu #(
                 // reports if the walk faults: a byte address inside the failing page.
                 walk_vpn_q <= va_vpn[walk_lane];
                 walk_va_q  <= va_sel[walk_lane];
+                walk_elem_q <= 16'(int'(pass_q) * int'(pass_elems_q) +
+                                   int'(walk_lane) * int'(lane_elems_q) +
+                                   int'(elem_q[walk_lane]));
                 ptw_state  <= P_REQ;
               end
             end
@@ -1773,14 +1917,11 @@ module sxrv_holsu #(
       if (ld_out[rx_lane] == '0)
         $fatal(1, "sxrv_holsu: R beat for lane %0d with no transaction open", rx_lane);
       if (axi_rlast_i !== 1'b1) $fatal(1, "sxrv_holsu: RLAST low on a one-beat burst");
-      if (axi_rresp_i !== 2'b00) $fatal(1, "sxrv_holsu: read error response");
     end
     if (axi_awvalid_o && axi_awready_i) begin
       if ((axi_awlen_o !== 8'd0) || (axi_awsize_o !== data_size_log_q) ||
           (axi_awburst_o !== 2'b01))
         $fatal(1, "sxrv_holsu: AW payload is not one element-sized INCR beat");
-      if ((64'(axi_awaddr_o) % (64'd1 << int'(data_size_log_q))) != 0)
-        $fatal(1, "sxrv_holsu: unaligned scatter address");
       if (wq_cnt[w_lane] == '0)
         $fatal(1, "sxrv_holsu: AW for lane %0d with an empty write queue", w_lane);
     end
@@ -1806,13 +1947,10 @@ module sxrv_holsu #(
     if (b_fire) begin
       if (st_b_out[b_lane] == '0)
         $fatal(1, "sxrv_holsu: B response for lane %0d with no write outstanding", b_lane);
-      if (axi_bresp_i !== 2'b00) $fatal(1, "sxrv_holsu: write error response");
     end
     if (ar_fire) begin
       if (ld_out[ar_lane] == CNT_W'(OUTSTANDING))
         $fatal(1, "sxrv_holsu: lane %0d issued beyond the outstanding bound", ar_lane);
-      if ((64'(axi_araddr_o) % (64'd1 << int'(data_size_log_q))) != 0)
-        $fatal(1, "sxrv_holsu: unaligned gather address");
       if (axi_arsize_o !== data_size_log_q)
         $fatal(1, "sxrv_holsu: AR size does not match the element width");
     end
