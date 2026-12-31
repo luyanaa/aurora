@@ -4941,7 +4941,7 @@ Two consequences, and both are boundaries rather than results:
 | sky130 fd_sc_hd | 107 345 | 4 102 | 751 330.6 | 3.7536 | **200.2** |
 | IHP sg13g2 | 118 222 | 4 102 | 1 365 504.5 | 7.2576 | **188.1** |
 
-The lane's geometry is the machine's: 64 registers of 64 elements of 64 bits, an SFU
+The lane's geometry is the machine's: 64 registers of 32 elements of 64 bits, an SFU
 lane in path B (the PWL arithmetic), the segmented multiplier (`MUL_IMPL=0`), and the
 group-score block with the cross-lane arbitration.
 
@@ -4970,9 +4970,10 @@ digit.
 **The two libraries' worst paths are different structures, and the difference is the
 point.**  In sky130 the worst path is the SFU's PWL divider: from
 `u_sfu.gen_pwl.u_impl.state_q[0]` to `u_sfu.gen_pwl.u_impl.res_q[21]`, 251 logic
-levels, the restoring-division residue network 21 bits deep, 72.4 ns.  It is a *logic*
-path: the largest single delay on it is 4.2 ns and the other 250 cells share the rest,
-which is what a deep chain looks like.
+levels, the restoring-division residue network carried from the divider's state
+register to the residue bit 21, 72.4 ns.  It is a *logic* path: the largest single
+delay on it is 4.2 ns and the other 250 cells share the rest, which is what a deep
+chain looks like.
 
 In IHP the worst path is 33 levels and 112.9 ns, and it is a *load* path.  Two drivers
 carry 94.2 ns of the 112.8 - 83 % - because the nets they drive have 393 and 399 loads:
@@ -5016,3 +5017,139 @@ not a frequency the design achieves (§21.59.5).
 
 **This is one lane of eight.**  A core has eight lanes and the die has four cores, so
 the die's vector-side load is 32 times this, and the register file's share is per lane.
+
+## 21.61 The acceptance ledger
+
+The review's P0 and P1 lists are this round's acceptance criteria.  This section is the
+ledger: for every criterion, the command that ran it, the exit status, the check count
+and where the log is.  It ends with the criteria that are **not** evidenced, and that
+last list is the part a reader should not skip.
+
+Every row is reproducible from a clean checkout with the command in the second column:
+`make <target>` rebuilds the bench and runs it, and `scripts/run_sim.sh` turns a
+self-reported `FAIL` or a non-zero error count into a non-zero exit, so `rc = 0` is the
+bench's own verdict and not the wrapper's.  This round's logs are under
+`/tmp/opencode/verify/` (one file per row, and `summary.txt` as the roll-up); they are
+not committed, because they are large and because the benches and the goldens they
+compare against are committed, so every number here can be re-derived from the command.
+
+### 21.61.1 P0: system correctness
+
+| criterion | command | rc | checks | log |
+|---|---|---|---|---|
+| an older scalar's page fault may not be overtaken by a younger vector's retire or store | `make soc-order` | 0 | 18 / 0 (twice) | `soc-order.log` |
+| CV-X-IF reject and result write-back in the same cycle | `make sim-cvxif-wb` | 0 | 30 / 0 | `sim-cvxif-wb.log` |
+| HBLSU store prestart, and a non-OKAY BRESP | `make sim` (tb_sxrv_hblsu at ST_FIFO 4, 2 and 8) | 0 | 407 / 0 at each depth | `sim.log` |
+| HOLSU misalignment, bus error and fault restart | `make sim` (tb_sxrv_holsu) | 0 | 132 / 0 | `sim.log` |
+| FP8's custom encoding against the standard's funct6 space | `make sim-fp8cvt` | 0 | 103 / 0 | `sim-fp8cvt.log` |
+| Attention NaN detection | `make sim-mx-attn` | 0 | 36 / 0 | `sim-mx-attn.log` |
+| FP owner ordering, mixed precision, back-pressure, and a late result after a flush | `make sim-fp-owner` | 0 | 93 / 0 | `sim-fp-owner.log` |
+
+Three of these carry a negative control, which is what makes the positive result worth
+something:
+
+* **The commit ordering.**  On the unfixed tree the same bench fails with 4 errors and
+  exit 134; on the fixed tree it is 18 / 0 (§21.47).  The bench's own evidence is a
+  counter, not a comment: `order: trap_cycle=4390 vadd_retired_before_trap=0
+  vst_retired_before_trap=0 wbeats_before_trap=0` - no younger vector instruction
+  retired and no vector store beat reached the bus before the older scalar's fault
+  resolved.
+* **The NaN detector.**  The bench poisons its own scratch with a NaN and an Inf and
+  checks that the detector fires: `self-test scratch: NaN=1 Inf=1 flagged=2
+  max=1.000e+30` and `PASS T4 the non-finite detector fires on a poisoned scratch NaN
+  and Inf`.  Without that self-test the run's "no non-finite value reached any result"
+  would also pass on a detector that never fires, which is exactly the hole §21.51
+  closed.
+* **The shared maximum.**  The bench recomputes the *old* algorithm with the
+  hardware's own arithmetic and shows it degenerating: `negative control: low query
+  l = 0.000e+00, zero denominators = 6` (§21.53).
+
+The same round's regression, so that the seven rows above are read against a machine
+that is otherwise quiet: `make sim` gives the sequencer 352 / 0, the peripheral unit
+66 / 0, the lane 166 / 0, the group-score block 101 / 0, the page-table walker 46 / 0,
+the translator 35 / 0, the mask unit 27 / 0, the address-range unit 40 / 0 and the core
+703 / 0 and 925 / 0; `make sim-lmul` 106 / 0; `make sim-diff` 190 / 0 against Spike's
+committed goldens over two iterations at VLMAX 256; and, on the SoC side,
+`make soc-trap` 21 / 0 and `make soc-irq` 41 / 0.
+
+### 21.61.2 P1: tensor milestone 5
+
+| criterion | command | rc | checks | log |
+|---|---|---|---|---|
+| per-query maximum and denominator | `make sim-mx-attn` | 0 | 36 / 0 | `sim-mx-attn.log` |
+| a wide dynamic range between queries | the same run | 0 | the per-query chunk-max spread is 4.0 / 163.0 / 307.0 | the same |
+| VRF → Matrix operand bypass | `make sim-mx-v2p` | 0 | 31 / 0 | `sim-mx-v2p.log` |
+| QK^T over several K blocks | `make sim-mx-attn SIM_ARGS="+HD=128"` | 0 | 36 / 0 | `attn_hd128.log` |
+| a resident accumulator over several value tiles | the same three head-dimension runs | 0 | one accumulator stays resident while the K blocks stream: 60 / 108 / 204 panel-pair commits at HD 32 / 64 / 128 | the same |
+| head dimension 32 / 64 / 128 | `make sim-mx-attn SIM_ARGS="+HD=32"` / `"+HD=64"` / `"+HD=128"` | 0 | 36 / 0 at each | `attn_hd32.log`, `attn_hd64.log`, `attn_hd128.log` |
+| sequence length 128 / 512 / 2 048 | `make sim-mx-attn SIM_ARGS="+NKEY=128"` / `"+NKEY=512"` / `"+NKEY=2048"` | 0 | 36 / 0 at each | `attn_nkey128.log`, `attn_nkey512.log`, `attn_nkey2048.log` |
+| the causal mask | `make sim-mx-attn` | 0 | 36 / 0 - the -inf sentinel exactly where the mask says, and exactly NQ(NQ-1)/2 masked scores | `sim-mx-attn.log` |
+| FP8, TF32 and BF16 error statistics | `make sim-mx-attn SIM_ARGS="+FMT=1"` | 0 | 9 / 0 | `attn_fmt.log` |
+| zero AXI traffic for the intermediate P block | `make sim-mx-attn` and `make sim-mx-v2p` | 0 | `read=164 write=48` on the buses, `in the P/panel region read=0 write=0` | both |
+| DMA / MXU / RVV / SFU utilisation counters | `make sim-mx-attn` | 0 | `dma=540 mxu=14126 sfu=993 rvv=234364`, with the six pairwise overlaps | `sim-mx-attn.log` |
+
+What the rows rest on, in the runs' own numbers:
+
+* **The P block never travels through memory.**  `PASS T4 the probability block never
+  travelled through memory` and `PASS T4 the AXI monitor was live while the
+  probability block stayed off the bus`, with the monitor seeing 164 reads and 48
+  writes on the buses and none of them in the P or panel region; the bypass bench
+  agrees: `zero AXI beats touched the P/panel region over the whole run`.
+* **The narrow formats are measured, not asserted equal.**  Against the exact
+  reference: TF32 1.675e-02 max / 1.006e-02 RMS, BF16 3.046e-02 / 9.541e-03, FP16
+  4.011e-03 / 1.802e-03, FP8 4.873e-01 / 1.975e-01 - FP8's worst error is
+  twenty-nine times TF32's, which is the number that says the format's precision and
+  not the test's.
+* **The head dimension is the matrix unit's work.**  At HD 32 / 64 / 128 the copy
+  engine is busy 1 620 / 3 060 / 5 940 cycles and the matrix unit 14 300 / 14 540 /
+  15 020, while the vector unit's 234 364 does not move at all.
+* **The sequence length moves the copy engine and the matrix unit together.**  At 24 /
+  128 / 512 / 2 048 keys the copy engine is busy 540 / 2 880 / 11 520 / 46 080 cycles
+  and the matrix unit 14 126 / 74 004 / 295 060 / 1 179 444, and the vector unit
+  overlaps the matrix unit for 13 186 / 68 956 / 274 844 / 1 098 556 cycles - 93 % of
+  the matrix unit's busy time at the longest length.
+* **The longest run reproduces the committed numbers exactly.**  12 383 639 cycles,
+  `dma=46080 mxu=1179444 sfu=84340 rvv=12133790`, AXI `read=13826 write=2072` with
+  zero in the P/panel region, `max |P error| = 2.235e-08`, 36 / 0, 5 591 s.
+
+### 21.61.3 What is not evidenced
+
+This is the list the review should read as the open items.  None of them is a defect a
+bench could have caught; they are measurements this repository has no flow for, and
+each one is named with the reason.
+
+1. **Target-node frequency and power.**  There is no target Liberty, no SRAM macro
+   model, no SDC and no wire model in this repository.  §21.57 to §21.60 are sky130
+   and IHP sg13g2 with the *mapper's own delay target* as the period: the slack numbers
+   are not a frequency the design achieves, and the switched-capacitance numbers are an
+   alpha = 1 bound on the load capacitance, not a power figure.
+2. **The matrix engine's area, capacitance and power.**  `sxrv_mxu` does not map on
+   either library - the sky130 run reached yosys's SAT-based resource-sharing pass
+   after 5 400 s, and the IHP run was stopped in the checking pass after 1 800 s - so
+   the matrix half of the concurrency estimate is a bound, and the matrix's own area
+   is a row with `status = failed` in the variant table.
+3. **The real floating-point unit.**  There is no `cvfpu` in this build, so
+   `make sim-sfu-core-micro-fpu` is not runnable, and the FP owner's ordering is
+   verified against the behavioural macro model rather than against the unit that will
+   be there.  If a future `cvfpu` lets different operation groups return out of
+   order, the owner FIFO has to carry a tag rather than a position (§21.52).
+4. **The vector functional unit.**  `sxrv_vfu` does not elaborate - the elaborator's
+   unroll limit is exhausted inside `sxrv_sfu_reduce.sv`, and `sxrv_cvt.sv` carries a
+   `$error` that slang refuses for synthesis - so the execution unit is not measured,
+   and the lane's row is not the whole unit's.
+5. **The register file.**  `sxrv_vrf` maps at no geometry the flow can measure (128
+   kbit and REGS=8 both time out on both libraries); it is bounded at 20.35 kGE per
+   kbit of flops, about 2 600 kGE per lane, against a budget row that assumes an SRAM
+   macro.  The banking question is therefore still open.
+6. **The SFU's coefficient ROM.**  `sxrv_sfu_coeff` - 3 456 x 64 bits - does not map in
+   1 800 s on either library, so path A's area is path A's *lane*, not path A.
+7. **Any path through the lane's black boxes.**  The FP macro and the register file are
+   black boxes (§21.60), so a path that begins or ends at a macro pin is not timed.
+8. **The review's wider judgement.**  The seven P0 rows close the review's P0 list and
+   the eleven P1 rows close its P1 list, but the review's own table - "Linux 可用的精确
+   异常" (Linux-usable precise exceptions), "完整 RVV ISA 合规" (full RVV ISA
+   compliance) and "ASIC PPA 收敛" (ASIC PPA convergence) - is not closed by them.
+   The trap and interrupt benches (21 / 0 and 41 / 0) touch the SoC's ordering, and
+   the PPA work above is two open PDKs with the target node still unmeasured; the
+   remaining RVV ISA gaps are listed in their own sections and are not in this round's
+   scope.
