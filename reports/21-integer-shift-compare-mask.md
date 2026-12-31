@@ -3376,3 +3376,465 @@ for the cycle, and the other retries.  A macro whose latency is long enough to m
 still bounded by the owner's FIFO, which is sized for the lane's result queue plus one
 Path A result; a deeper queue would be needed if the lane ever had more than eight
 outstanding results.
+## 21.47 The scalar commit head: vector publication waits for it
+
+The P0 list of the last review opened with one item that no unit bench could see, because it
+is a property of the machine's *order* and not of any unit: an older scalar instruction that
+faults late, followed by younger vector instructions that complete early.  The sequencer
+published its architectural effects when the VIQ head completed — the RAT commit, the physical
+register release, the result, fault and retire-done pulses, and the pre-retire store and DMA
+grant.  Completing is not retiring.  A scalar load in the middle of an Sv39 page-table walk
+is still unresolved when the vector unit has already retired a `vadd` and put a store's bytes
+on the bus, and the trap handler then resumes at the scalar PC and finds the vector effect
+already there.
+
+### 21.47.1 Where the order was wrong
+
+Three places published before the scalar order was known, and they are the three the review
+named:
+
+| What | Where | When it happened |
+| --- | --- | --- |
+| RAT commit and physical free | `sxrv_sequencer.sv` at `retire_fire` | the head completed |
+| result / fault / retire-done pulses | `sxrv_sequencer.sv` at `retire_fire` | the head completed |
+| pre-retire store and DMA grant | `st_commit_valid_o`, ungated | the head completed |
+
+The store grant was the sharpest edge, because a store's bytes cannot be taken back: the
+HBLSU latches the sequencer's grant into `st_go_q` and only then drives `axi_awvalid_o` and
+`axi_wvalid_o`, so a grant given too early is a write that no later trap can undo.  The
+HOLSU gates its AW and W the same way.
+
+### 21.47.2 The fix: publish only at the scalar commit head
+
+CVA6's commit stage is in order, so its commit head says exactly what has already committed.
+Overlay patch `0011-order-retire-on-scalar-commit.patch` exports that head:
+`sxrv_head_cvxif_o` is high when the oldest uncommitted instruction is a CVXIF entry with no
+decode exception and no speculative drop, and `sxrv_head_id_o` is that entry's transaction
+id.  The sequencer computes
+
+```
+publish_ok = !COMMIT_HEAD_GATE || (commit_head_cvxif_i && (commit_head_id_i == retire_entry.id));
+```
+
+and gates three things on it: `retire_ack`, `result_valid_o` and `st_commit_valid_o`.  Because
+the RAT commit, the physical free, the rollback, the accumulator publication, the VCSR commit,
+the `vstart` and flag updates and the fault recovery are all derived from `retire_fire`, one
+gate covers every architectural effect.  The `COMMIT_HEAD_GATE` parameter is off in the
+standalone core, which has no scalar pipeline, and on in the CVA6 shim.
+
+The head export deliberately **omits** the entry's result-ready `valid` bit.  A writing vector
+instruction (`vsetvl`, a vector CSR access, `dma.wait`) receives its result from the sequencer
+itself, so requiring the result to be ready would deadlock the head against the very
+retirement the gate is waiting for.  The scoreboard slot is populated at issue, so the
+transaction id is known as soon as the entry reaches the head.
+
+The new dependency is acyclic: `sxrv_head_cvxif_o` and `sxrv_head_id_o` are functions of the
+commit head entry's `fu`, `trans_id`, `ex.valid`, `drop` and `halt` only — not of
+`retire_done`, `fault`, `commit_ack`, `flush` or the head's own `valid`.  A vector entry that
+is the commit head therefore matches immediately, a non-writing entry retires and delivers
+`retire_done` in the same cycle, and a writing entry asserts its result at that point, which
+CVA6 consumes and turns into a valid scoreboard entry on the next edge.
+
+### 21.47.3 The reproducer, and what it failed on
+
+Two bare-metal programs (`verif/toolchain/soc/soc_order.S` and `soc_order_store.S`) put the
+defect in reach.  An older scalar load takes a late page fault on an unmapped Sv39 leaf — the
+three-level walk is made slow with `+lat=128` — while a younger `vadd.vv` and a younger
+`vse64.v` are already in the sequencer.  The supervisor trap handler records
+`{scause, sepc, stval}`, witnesses the architectural `v9` with a vector store at trap entry,
+and skips the two younger instructions so that they are never re-executed.
+
+The bench (`verif/tb_sxrv_soc.sv`, kernel `order`) counts, before the cause-13 trap is seen,
+how many vector entries retired and how many vector store beats reached the bus, and records
+the cycle of the first of each.  The handler's own witness store is after the trap, so it is
+outside the window.
+
+On the unfixed tree the reproducer fails, and it fails in the two ways separately:
+
+```
+order: trap_cycle=4390 vadd_retired_before_trap=1 vst_retired_before_trap=1 wbeats_before_trap=1
+       first_vadd_cycle=4146 first_wbeat_cycle=4151
+  order WIT[0] = 0000000000002000, expected 0000000000001000
+  order ST[0]  = 0000000000002000, expected 0
+FAIL order: no younger vector instruction had retired before the scalar fault resolved
+FAIL order: no vector store beat reached the bus before the scalar fault resolved
+FAIL order: architectural v9 still holds the pre-vadd sentinel after the trap
+FAIL order: the younger vector store never wrote memory before the trap
+```
+
+`checks=18 errors=4`, exit status 134.  The store-only program isolates the memory side and
+fails on three checks with `vst_retired_before_trap=0` but `wbeats_before_trap=1`: the store
+took the sequencer's pre-retire commit grant on its own and wrote its beat at cycle 4129, two
+hundred and sixty cycles before the fault.
+
+After the fix both programs are clean: `vadd_retired_before_trap=0`,
+`vst_retired_before_trap=0`, `wbeats_before_trap=0`, `WIT` holds `0x1000+i` and `ST` is all
+zero — `checks=18 errors=0` for each.  The kernel is reachable as `make soc-order`.
+
+### 21.47.4 What it cost, and what it did not break
+
+The gate only holds publication; execution and dispatch are untouched, so a vector instruction
+can still execute and complete while an older scalar instruction is stalled.  The cost is that
+the VIQ head and its destination physical registers are held until the scalar head advances,
+which is the lifetime a precise in-order machine requires anyway.  On the `stream` kernel the
+same inputs went from 1366 to 1372 cycles (+0.44 %) with the same `accepts` and `dispatches`;
+the ordering kernel's own cycle count is unchanged because its fault walk dominates.
+
+The SoC kernels all still pass: `soc-sim` 25/0, `soc-trap` 21/0, `soc-irq` 41/0, `soc-vs`
+12/0, `soc-stream` 11/0, `soc-gather` 11/0, `soc-order` 18/0 for both programs.  The
+sequencer bench is 352/0, the shim bench 83/0 and the core bench 925/0.
+
+### 21.47.5 Boundaries
+
+The ordering argument assumes that every accepted VIQ entry has a CVA6 scoreboard entry that
+will reach the commit head.  That holds in this configuration because CVXIF never issues on
+issue port 1 and issue is suppressed in the branch-resolution cycle, so a wrong-path VIQ entry
+cannot exist.  If a future change allowed speculative CVXIF issue, the mispredict path would
+have to kill the speculative VIQ suffix as well, or a wrong-path entry would never match the
+head and would block the queue.
+
+The held physical registers are bounded by the eight-entry scoreboard, but a deeper scoreboard
+or a wider vector issue would turn that into a register-pressure term.
+
+## 21.48 The CV-X-IF write-back collision
+
+### 21.48.1 One port, two events
+
+CVA6's `cvxif_fu` merges two events onto its single X_WB port: a *rejected* issue (the
+`x_illegal_i` pulse, for an instruction the coprocessor refuses) and a *returning result* (for
+an older accepted instruction).  Upstream drives `x_valid_o` and the illegal transaction's id
+from the illegal event, but takes `x_result_o`, `x_we_o` and `x_rd_o` from `result_i`.  When
+both land in the same cycle the older result is therefore written back **under the illegal
+transaction's id**, and the illegal instruction is handed a write-back it never asked for.
+`result_ready_o` is tied high, so the result is consumed either way and there is no second
+write-back channel to recover it.
+
+The consequence is architectural: a vector instruction that is refused has taken an unrelated
+value into a scalar register, and the scoreboard entry named by the illegal transaction is
+marked written when it must not be.
+
+### 21.48.2 The hold
+
+Overlay patch `0010-cvxif-writeback-collision.patch` adds a one-deep result hold inside
+`ifdef SXRV_CVXIF`, so the tree without the define stays upstream:
+
+* an illegal issue always wins the port in its own cycle, carrying its own transaction id for
+  exception attribution and `x_we_o = 0` — no write-back;
+* if a result coincides with it, that result is captured and written back on the next cycle
+  with its own id, data, `we` and `rd`;
+* `result_ready_o` is low while the hold is occupied, so a second result arriving behind the
+  held one is not consumed and cannot be lost.
+
+A one-cycle delay is not observable to the core: a CV-X-IF result carries its own transaction
+id, and CVA6 matches every write-back against the scoreboard entry named by `trans_id_i`
+(`scoreboard.sv`), not against the instruction currently in execute.  Out-of-order completion
+by id is the interface's normal case.
+
+### 21.48.3 The bench
+
+`verif/tb_sxrv_cvxif_wb.sv` drives the collision deliberately: an illegal issue in the same
+cycle as a returning result, with a second result arriving behind the held one.  It checks
+that the illegal transaction receives no write-back, that the older result is written back
+with its own id and data, that the third result is not consumed while the hold is occupied,
+and that the exception still carries the offending instruction as `tval`.  **30 checks,
+0 errors.**
+
+The overlay stays verifiable: `make overlay` reports `PASS 11 patch(es) verified; deps/cva6
+untouched` and `make anchors` reports `PASS all 6 anchors unique in deps/cva6`.
+
+## 21.49 Precise exceptions in the two memory units
+
+### 21.49.1 The indexed unit reported three of its four failure modes by killing the simulation
+
+The HOLSU's failure modes were not architectural events.  A misaligned element address, a
+non-OKAY `RRESP` on a gather and a non-OKAY `BRESP` on a scatter each ended the run with a
+`$fatal`, and a machine that aborts the simulation on them cannot be said to take a precise
+exception.  All four fault paths now converge on one latch — cause, `tval` and `vstart` — and
+are reported on the completion:
+
+| Event | Cause | `tval` | `vstart` |
+| --- | --- | --- | --- |
+| gather, misaligned element address | 4 (load misaligned) | the element address | the faulting element |
+| scatter, misaligned element address | 6 (store misaligned) | the element address | the faulting element |
+| gather, `RRESP` not OKAY | 5 (load access fault) | the faulting address | the faulting element |
+| scatter, `BRESP` not OKAY | 7 (store access fault) | the faulting address | the faulting element |
+| gather, translation/protection fault | 13 (load page fault) | the faulting address | the faulting element |
+| scatter, translation/protection fault | 15 (store page fault) | the faulting address | the faulting element |
+| refused dispatch | 2 (illegal instruction) | the instruction | — |
+
+`vstart` is the architectural element index of the faulting element, computed from the element
+stream (pass, lane and element within the lane) and carried through the outstanding-address
+and B-response queues, so the handler resumes at the element that faulted rather than at the
+start of the operation.
+
+The unit's one-bus-lane invariant is the reason the misaligned cases are *refused* rather
+than realigned: a transfer that straddles two bus lanes is not something the unit models, so
+an unaligned element address is an architectural exception with the element address in `tval`.
+
+One latch was added on the way: the abort path now also waits for a locked AR, because
+otherwise an address phase that had not yet handshaken could complete after the operation
+had, leaving an orphan read beat and no credits.
+
+The bench grows from 107 to **132 checks**, with a directed injection for each case: a
+misaligned gather (and that no misaligned AR reaches the bus), a misaligned scatter, a gather
+`RRESP` SLVERR, a scatter `BRESP` DECERR, a translated gather fault, a translated scatter fault
+and a refused dispatch.
+
+### 21.49.2 The store side: prestart, and a bus error that is a fault
+
+The HBLSU had two gaps of its own.
+
+*Store prestart.*  The store side drained, addressed and wrote beats from the lane's first
+beat, so an operation with `vstart > 0` wrote the elements below `vstart` as well.  The beat
+cursors now start at the beat holding the prestart boundary, the strobe mask drops the prestart
+slots, and the "beats owed" count is measured from that boundary, so a lane whose prestart is
+past its last element owes nothing and completes immediately.
+
+*Store bus errors.*  A non-OKAY `BRESP` was a `$fatal` in the testbench and had no
+architectural form.  It is now a precise store access fault (cause 7) with `tval` at the
+faulting burst's address and `vstart` at its first active element — the same shape the load
+side already used for `RRESP`.  The unit stops presenting new address phases, lets the beats
+already on the wire finish, collects the pending B responses and completes with the fault once
+that side of the bus is quiet.
+
+The bench grows from 389 to **407 checks**, and the same directed sequence now runs at three
+write-buffer depths (2, 4 and 8), all at 407 checks and 0 errors.  The depth-2 case is the one
+the unit used to forbid, where the buffer wraps before the operation ends.
+
+Together with §21.47 the three fault families now have one shape: a cause, a `tval` and a
+`vstart` that names the faulting element, delivered on the completion channel the sequencer
+already understands.
+
+## 21.50 The FP8 conversion group moves into the reserved funct6 space
+
+### 21.50.1 The conflict
+
+The custom FP8 conversion instructions were encoded at OPFVV funct6 `0x30`, `0x31`, `0x32` and
+`0x33`.  RVV 1.0 gives those four codes to `vfmaccbf16.vv` (`0x30`), `vfwredusum.vs` (`0x31`)
+and `vfwredosum.vs` (`0x32`), with `0x33` in the reserved widening-float group.  The decode
+table could not tell the two apart: a program that used the *standard* widening float sum
+reduction had its own encoding shadowed by the custom conversion, so the standard instruction
+was unreachable and the custom one was reachable under the standard's name.  The predicate
+`sxrv_is_fp8cvt` was not a membership test in a reserved space any more, it was a test that
+answered "yes" for two standard instructions.
+
+This is the kind of defect that no differential bench against a *custom* instruction set can
+find, because the custom side was consistent with itself.
+
+### 21.50.2 The new encoding
+
+The conversion group now sits entirely inside the space the standard leaves reserved:
+
+| funct6 | Instruction | Group |
+| --- | --- | --- |
+| `0x33` | `vf8cvtw.f16` | OPFVV, SFU |
+| `0x34` | `vf8cvtw.bf16` | OPFVV, SFU |
+| `0x35` | `vf8cvtw.f32` | OPFVV, SFU |
+| `0x36` | `vf8cvtn.f32` | OPFVV, SFU |
+| `0x37` | `vf8cvtn.f16` | OPFVV, SFU |
+| `0x3E` | `vf8cvtn.bf16` | OPFVV, SFU |
+
+and `0x30`, `0x31` and `0x32` keep their standard meanings, which the decode table now
+states explicitly.  `sxrv_is_fp8cvt` is a pure funct6 membership test again.
+
+### 21.50.3 The verification
+
+The benches follow the new encoding, and the differential bench grows a `vfwredusum.vs` case so
+that the *standard* instruction is covered by a random test rather than by a decode
+assertion: `sim-lmul` 106/0, `sim-fp8cvt` 103/0 and `sim-diff` 190/0 (was 189 — the new case
+is the nineteenth-to-twentieth check).
+
+## 21.51 Non-finite detection in the attention bench
+
+### 21.51.1 The gap
+
+The attention bench compared the hardware's answers against a binary64 reference through
+`sxrv_pkg::sxrv_f32_to_real()`, which preserves NaN.  Every IEEE comparison against NaN is
+false, so a NaN in the score tile, in the probability block, in the normalisation denominator
+or in the output made `err > threshold` false, never incremented the failure counter, and left
+the reported maximum error clean.  The bench could not distinguish "correct" from "not a
+number", and it reported `max |output error| = 2.689e-05` after a NaN had already been in the
+data.
+
+### 21.51.2 The detector
+
+The detector now works on the raw bits — exponent all ones, with a non-zero payload for NaN
+and a zero payload for Inf — and is applied to all four quantities: the score tile, the
+probability block `P`, the running sum `l` and the final output.  Each hit increments that
+comparison's own counter, prints the location and the bit pattern, and pushes the error
+statistic to a large finite sentinel (`1.0e30`) so that the summary cannot still read as
+clean after a non-finite value has been seen.
+
+The negative self-test is the part that makes the detector credible: the bench injects a
+non-finite value into a *local scratch copy* of the compared data, runs the same comparison
+routine over it, and asserts that the detector fires and the comparison fails.  A detector
+that has never been seen to fire is not a detector.
+
+The attention bench goes from 13 to **15 checks, 0 errors**.
+
+## 21.52 The FP owner FIFO's ordering discipline
+
+### 21.52.1 What the design assumes
+
+Path A arbitrates the FP macro per cycle, and each lane's results are returned through a
+16-entry owner FIFO: the FIFO records which consumer asked for which result, and hands each
+result to the consumer that asked for it.  That is only correct if the macro returns results
+in acceptance order.  The assumption was about the *macro*, not about this RTL, and nothing
+tested it: the FIFO's count, its pointer discipline, its capacity refusal and its behaviour
+after a flush were all untested, and a macro that returned results out of order would deliver
+a result to the wrong consumer with nothing to notice.
+
+### 21.52.2 The assertions
+
+The lane now carries simulation-only assertions for the FIFO's count and pointer discipline,
+the count transitions, the capacity refusal, the absence of orphan and underflow events, the
+single-consumer rule, the launch/return pairing, the post-flush state and the flush-cycle
+gating.  They are assertions rather than checks because the property is local to the lane and
+holds on every path, including the ones a directed test would not reach.
+
+The new bench (`verif/tb_sxrv_fp_owner.sv`) drives the lane through mixed precisions and
+back-pressure, checks that the assertions hold, and checks the late-result behaviour: a
+result that arrives after a flush is dropped rather than delivered to a consumer that no
+longer exists.  **93 checks, 0 errors.**
+
+### 21.52.3 What the property is actually worth
+
+The macro model in the tree is in order by construction — a fixed-latency shift register with
+`LATENCY = 3` and `ready_o = 1` — so the ordering property is verified against the
+*behavioural* macro and not against a real `cvfpu`, which is not in this repository.  If a
+future macro allows different operation groups, precisions or latencies to complete out of
+order, the FIFO has to carry an owner tag on the return path instead of relying on order.
+The assertions are the tripwire for that change: they are what says the assumption still
+holds.
+
+## 21.53 A per-query maximum, and a probability block that never reaches memory
+
+This section closes the three issues the review raised about the attention bench, and the
+first two of them are numerical rather than structural.
+
+### 21.53.1 The shared maximum was a numerical risk, not a shortcut
+
+The bench used one running maximum for the whole score tile.  The maximum was therefore the
+tile's *largest* score, and a query whose own scores were far below it computed
+`exp(s - m)` below the SFU's flush at -87.3365 (`rtl/sxrv/sxrv_sfu_range.sv:196-216`), so
+every one of its probabilities came out as exactly zero.  Its denominator was then exactly
+zero and its output was 0/0 — the normalisation failed silently, and the failure is invisible
+in a comparison that treats zero as "a small number".
+
+The review's own table shows the shape of it:
+
+| Query | largest score | relative to the tile maximum |
+| --- | --- | --- |
+| Q0 | 80 | 0 |
+| Q1 | 20 | −60 |
+| Q2 | −20 | −100 |
+| Q3 | −80 | −160 |
+
+The last row is 160 below the maximum, which is far beyond the flush threshold.
+
+### 21.53.2 Per-query maximum, in the order-preserving key domain
+
+The ISA has no elementwise floating-point maximum and no segmented reduction, so the per-query
+maximum is built from what the machine does have.  The scores are mapped into an
+order-preserving unsigned key,
+
+```
+key = bits ^ ((bits >>> 31) | 0x80000000)
+```
+
+which is monotone for binary32 (the sign is folded into the top bit and the exponent and
+mantissa keep their order), combined elementwise across the two half-tiles with `vmaxu.vv`,
+and reduced over the four key rows with the same slide-by-8 and slide-by-16 butterfly the sum
+already used.  The running maximum is kept in the key domain, one element per query, and the
+new maximum is mapped back to binary32 with the inverse mask
+`~(key >>> 31) | 0x80000000`, built from `vrsub` against -1.  The forward transform is not an
+involution, which is why the inverse is not the forward.
+
+The per-query maximum has to reach two different layouts, and it does so with two gathers:
+
+* the probability tile is **key major** — element `8k + q` is `score[key k][query q]` — so
+  the maximum pattern is `[m0..m7]` repeated four times, a gather with index `i % 8`;
+* the output accumulator is **query major** — element `8q + d` — so the rescale factor's
+  pattern is `[a0 × 8, a1 × 8, …]`, a gather with index `i / 8` for the first half and
+  `4 + i / 8` for the second.
+
+The running sum was already per query; what changed is that the *maximum* is now per query
+too, so the two agree and the rescale is a per-query factor rather than a shared scalar.
+
+### 21.53.3 The test that makes it meaningful
+
+The injected data now has a per-query score offset that spans 160 at chunk 1 and 320 at chunk
+2 — far wider than the flush threshold — and the bench recomputes the *old* shared-maximum
+algorithm with the hardware's own arithmetic (the same flush at -87.3365, binary32 rounding
+of the running sum and of the accumulator) as a negative control.  The control asserts the
+shape that makes the new test meaningful: the low query's probabilities in the injected chunks
+are all exactly zero, its denominator underflows to exactly zero and its output numerator is
+zero, so the old kernel would end at 0/0.  The measured per-query chunk-maximum spread is
+**4.0, 163.0 and 323.0** across the three chunks, and every denominator is at least 1.000005.
+
+### 21.53.4 The probability block no longer travels through memory
+
+The P block of a chunk is 8 × 8 binary32 values: 256 bytes of payload in a 512-byte TF32
+container.  It was written to memory by a `vse` and read back by a 2-D DMA, so each chunk cost
+a store and a DMA read of the block, and three chunks cost 1 536 bytes of extra traffic before
+any AXI overhead.
+
+The block now goes from the register file into the matrix operand buffer directly.
+
+*The instruction.*  `vmpanel.v` is a new operation on the third major opcode — RISC-V
+custom-2 (`0x5B`), `funct3 = 000` — with the source register in `vd`, the operand select in
+bit 21 and the panel select in bit 20.  The third opcode was needed because the two earlier
+custom funct3 spaces were already full.
+
+*The mechanism.*  The transfer reuses the panel lifecycle the copy engine uses, so the
+panel's ownership, epoch and READY state are unchanged, and it writes through the operand
+store's existing fill port — the same port the copy engine's DMA writes through, arbitrated
+by the feed, which blocks the DMA while a bypass fill is in flight.  It does **not** give the
+matrix registers a second port: the register file keeps its physical isolation, and the
+transfer is an explicit, schedulable operation rather than a multi-ported RVV access to the
+matrix registers.  On the register-file side it reads the existing lane drain port, so no
+second VRF read port is added either.
+
+*The layout.*  The chunk's block is naturally split: the accumulator bridge hands out one
+half-tile at a time, so the first four key rows are in one register and the second four in
+another.  The panel wants all eight rows in one register, and `vslideup.vx` by 32 puts the
+second half above the first — the elements below the offset keep their old value, which is
+exactly the first half of the block.  The result is one register holding the whole 8 × 8
+block in panel order: row `k` at elements `8k .. 8k+7`.
+
+*The evidence.*  The bench reads the probabilities out of the operand panel — the same words
+the matrix unit multiplies with — and watches both AXI masters:
+
+```
+T4: cycles=120816, dma_busy=270, mxu_busy=6975, overlap=52, bridge_bytes=25088, commits=12
+T4: max |P error| = 2.235e-08, max |output error| = 2.073e-05
+T4: per-query chunk-max spread = 4.0, 163.0, 323.0
+T4: AXI beats read=82 write=27, in the P/panel region read=0 write=0
+T4: 22 checks, 0 errors
+```
+
+The monitor is live (82 read beats and 27 write beats on the buses, for the score tiles and the
+output) and the P region and the panel destination window see **zero** beats.  The
+probability block is not in memory at any point of the program.
+
+*The bypass bench.*  `verif/tb_sxrv_mx_v2p.sv` isolates the transfer: it drives `vmpanel.v`,
+watches the operand store and both AXI buses while the matrix unit multiplies the bypassed
+panel, and checks the panel's words against the register file's.  **31 checks, 0 errors**;
+36 read beats and 1 write beat on the buses, zero of them in the P/panel region, with 8 feed
+commits and 80 cycles of `v2p_busy`.
+
+### 21.53.5 Boundaries
+
+The bypass is one producer per panel: the transfer takes the panel's owner, so a second
+producer cannot claim a panel that is already being filled.
+
+The feed has no retire signal, so a kill between the head-granted commit beat and the
+instruction's retirement leaves a complete READY panel that a replayed `vmpanel.v` would be
+refused for.  The window is narrow — the kill has to land between two adjacent beats — but it
+is real, and closing it means the feed needs to learn about retirement.
+
+The bench's geometry is still the small one: three chunks of eight keys, eight queries, a
+head dimension of eight and a value dimension of eight.  The wider geometries (head dimension
+32/64/128, sequence length 128/512/2048, more than one K block per query, a causal mask) are
+not yet in the bench, and the numbers above are therefore a structural result and not a
+throughput claim.

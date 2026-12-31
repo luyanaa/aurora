@@ -394,13 +394,67 @@ dedicated slot is one register tag and one counter against a full live-set colum
 container path needed one flow fix: the IIC image ships its Liberty files compressed
 (`*.lib.gz`) while the flow named plain `.lib` paths, so the flow now reads the
 repository's own extracted copy under `build/pdk`.  Target-node STA remains unavailable.
-Current counts: lane 166 / core 925 / differential 189; HOLSU 107/0;
+§21.47 closes the P0 commit-ordering defect.  The sequencer published its architectural
+effects when the VIQ head completed, which is not the same as retiring: a vector `vadd`
+could commit its destination map, and a vector store could put bytes on the bus, before an
+older scalar load had resolved its page fault.  Overlay patch **0011** exports CVA6's
+in-order commit head (`sxrv_head_cvxif_o`/`sxrv_head_id_o`) and the sequencer now publishes
+only while that head names the entry (`publish_ok` gates `retire_ack`, `result_valid_o` and
+the pre-retire store/DMA grant, and every other effect is derived from `retire_fire`).  The
+head export deliberately omits the entry's result-ready bit, or a writing vector instruction
+would deadlock against its own retirement.  Two bare-metal reproducers
+(`verif/toolchain/soc/soc_order.S`, `soc_order_store.S`) fail on the unfixed tree — 4 and 3
+errors, exit 134, with the younger store's beat on the bus 260 cycles before the trap — and
+pass after the fix (18/0 each, `WIT` still `0x1000+i`, `ST` still zero).  `make soc-order`
+runs them; `soc-sim` 25/0, `soc-trap` 21/0, `soc-irq` 41/0, `soc-vs` 12/0, `soc-stream` 11/0,
+`soc-gather` 11/0, sequencer 352/0, core 925/0.  §21.48 fixes the CV-X-IF write-back
+collision (patch 0010): an illegal issue and a returning result in the same cycle wrote the
+older result under the illegal transaction's id, and the fix is a one-deep result hold that
+gives the port to the illegal issue and writes the result back a cycle later with its own id
+(30 checks, 0 errors).  §21.49 gives both memory units precise exceptions: the indexed
+unit's misalignment, bus-error, translation-fault and refused-dispatch paths converge on one
+cause/`tval`/`vstart` latch with `vstart` naming the faulting element (HOLSU 107 -> 132/0,
+three `$fatal`s removed), and the store side honours the prestart boundary and turns a
+non-OKAY `BRESP` into cause 7 (HBLSU 389 -> 407/0 at three write-buffer depths).  §21.50
+moves the custom FP8 conversion group out of the standard's funct6 space into the reserved
+codes 0x33-0x37 and 0x3E, so `vfmaccbf16`, `vfwredusum` and `vfwredosum` are reachable again
+and `sxrv_is_fp8cvt` is a pure membership test (sim-lmul 106/0, sim-fp8cvt 103/0,
+sim-diff 190/0 with a new standard `vfwredusum` case).  §21.51 closes the attention bench's
+NaN hole: the comparison went through a NaN-preserving conversion, so every IEEE comparison
+against NaN was false, the failure counter never moved and the reported error statistic
+stayed clean; the detector now works on the raw bits over the score tile, P, the running sum
+and the output, and a negative self-test proves it fires (attention 13 -> 15/0).
+§21.52 turns the FP owner FIFO's ordering assumption into a checked property, with
+simulation-only assertions for the count, the pointer discipline, the capacity refusal, the
+launch/return pairing and the post-flush state, and a bench that mixes precisions and
+back-pressure and checks the late result (`sim-fp-owner` 93/0).  §21.53 closes the three
+issues the review raised about the attention bench.  The shared running maximum was a
+numerical risk, not a shortcut: a query 160 below the tile maximum had every probability
+flushed to zero by the SFU's -87.3365 limit and a denominator of exactly zero, so its output
+was 0/0.  The running maximum and the running sum are now **per query**, computed in an
+order-preserving unsigned key domain (`bits ^ ((bits >>> 31) | 0x80000000)`) with `vmaxu.vv`
+and the slide butterfly the sum already used, and broadcast into the key-major probability
+tile and the query-major accumulator with two `vrgather.vv` patterns; the injected data now
+spans 160 and 320 across queries and a negative control recomputes the old algorithm with
+the hardware's own arithmetic and proves it degenerates (measured chunk-maximum spread 4.0,
+163.0, 323.0, every denominator at least 1.000005).  And the probability block **no longer
+travels through memory**: `vmpanel.v` (custom-2, 0x5B, funct3 000, source register in `vd`,
+operand in bit 21, panel in bit 20) moves the register file's image of the 8 x 8 block into
+the A1 operand panel through the existing panel lifecycle, the existing operand-store fill
+port and the existing lane drain port, so the register file keeps its physical isolation and
+no new port is added anywhere.  The bench reads the probabilities out of the panel — the same
+words the matrix unit multiplies with — and watches both AXI masters: **82 read and 27 write
+beats on the buses, zero in the P region or the panel window** (attention 22/0, max |P| error
+2.235e-08, max output error 2.073e-05), with an isolating bench for the transfer itself
+(`sim-mx-v2p` 31/0, 36 read and 1 write beat, zero in the P/panel region).
+Current counts: lane 166 / core 925 / differential 190; HOLSU 132/0; HBLSU 407/0 (ST_FIFO 2/4/8);
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
-`sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-rat` 36/0; `sim-viq` 27/0; `sim-perm` 33/0; `sim-mask-cache`
-39/0; `sim-sfu-unit` 25/0; groupscore 101/0; sequencer 349/0; `tc-encodings` 103/103; `drivers` 64 modules;
-`sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
-`soc-elab` clean; `soc-vs` 12/0; `soc-trap` 21/0; `soc-irq` 41/0.
+`sim-int-div` 1 428/0; `sim-lmul` 106/0; `sim-rat` 36/0; `sim-viq` 27/0; `sim-perm` 33/0; `sim-mask-cache`
+39/0; `sim-sfu-unit` 25/0; groupscore 101/0; sequencer 352/0; `tc-encodings` 103/103; `drivers` 64 modules;
+`sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; `sim-fp-owner` 93/0; `sim-mx-v2p` 31/0;
+attention `sim-mx-attn` 22/0; CV-X-IF write-back `sim-cvxif-wb` 30/0; formal ALU 41/41;
+`soc-elab` clean; `soc-vs` 12/0; `soc-trap` 21/0; `soc-irq` 41/0; `soc-order` 18/0 (both programs).
 
 CVA6 is the scalar-core base (6-stage in-order, CV-X-IF decoupled vector interface). It is
 never modified in place: `overlay/anchors.json` maps the six points where the overlay
