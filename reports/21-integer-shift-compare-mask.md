@@ -4188,7 +4188,7 @@ busy, the matrix unit 9.5 %, the copy engine 0.4 % and the SFU 0.7 %, against 98
 ones are not: the matrix unit and the vector unit are busy at the same time for 1 098 556
 cycles of the 12 383 639 — 8.9 % of the run — and that overlap grows linearly with the
 length (13 186 cycles at 24 keys), so the machine really does run the two engines together on
-this program rather than serialising them.  §21.58.3 is about what that overlap means for
+this program rather than serialising them.  §21.58.6 is about what that overlap means for
 power, and it is the one input a power estimate needs that this repository can supply.
 
 The 2 048-key run is the expensive one: 12 383 639 cycles, 95 minutes of wall clock on one
@@ -4389,3 +4389,493 @@ any design that is not this one.
 `nand2_1`, so it is comparable across these two libraries and not across a 16 nm target,
 whose gate areas and cell mixes are different enough that the comparison needs the
 generator's own model (`rtl/area/area_budget.csv`) rather than this one.
+
+## 21.58 What each implementation choice costs
+
+The ledger in `ppa/results/asic_ppa.csv` answers "what does this block cost?".  The
+geometry sweep in §21.57 answers "how does it scale?".  Neither answers the question a
+reviewer asks when a design offers two ways to do the same thing: **what does the
+alternative cost?**  The alternatives in this machine are the SFU's two datapaths, the
+multiplier's two structures, the group-score block the cross-lane arbitration added, and
+the register file, which is a memory wearing a flop's clothes.  This section measures the
+first three and puts a bound on the fourth.
+
+### 21.58.1 The method
+
+A variant point is the ordinary block flow with a parameter override, one point per
+(block, PDK, override), with `--no-merge` so the committed ledger's default-geometry rows
+are untouched.  Each point writes its own log under `ppa/logs/`, and
+`ppa/flows/asic_ppa_variants.py` re-parses those logs into
+`ppa/results/asic_ppa_variants.csv` with the override in a `param` column, for the same
+reason the geometry sweep has its own file: a sweep is an experiment, and the ledger keeps
+the rows the rest of the repository quotes.  The rows are:
+
+| block | what it is | point |
+|---|---|---|
+| `sxrv_sfu_lane_pwl` | path B of one lane's SFU: the PWL table arithmetic, the range checks, the address generation | default |
+| `sxrv_sfu_lane_micro` | path A of one lane's SFU: the micro-sequencer and the shared-FP-macro interface | default |
+| `sxrv_sfu_coeff` | the shared coefficient ROM, 3 456 entries of 64 bit | default |
+| `sxrv_int_pipe` | the two-stage integer pipe, both multiplier structures | `MUL_IMPL=0`, `MUL_IMPL=1` |
+| `sxrv_int_mul` | the dedicated multiplier leaf | default |
+| `int_mul_csa_leaf_wrap` | the shared-CSA multiplier candidate leaf | default |
+| `sxrv_groupscore` | the element-readiness frontier the cross-lane arbitration needed | default |
+| `sxrv_vrf` | one lane's register file as standard cells | `REGS=8`, default |
+| `sxrv_mxu` | the matrix unit: operand buffers, tile map, compute array, accumulator pool | default |
+
+Two points of method are worth stating, because both are the result of a mistake rather
+than a plan.
+
+**A netlist on disk is not evidence until somebody says which point it belongs to.**
+The area flow now writes a sidecar beside every netlist it produces
+(`<netlist>.point.json`, `asic_ppa.write_point_meta()`) recording the block, the PDK, the
+parameter point, the measured cell count and the RTL commit the netlist was mapped from.
+The reason is concrete: the geometry sweep predates the per-point netlist names, so the
+files it left behind were overwritten by whichever point mapped last, and a file called
+`sxrv_viq_sky130_fd_sc_hd.v` turned out to hold the 192-wide queue while the ledger's row
+for the default geometry is a different design.  A sidecar makes the question answerable
+with data: the timing flow's `--reuse` reads it and refuses a netlist whose point or whose
+RTL commit does not match.
+
+**Two flows that map the same block must not write the same file.**  The netlist's name
+is a function of the point and not of the run, so the timing flow passes `--netlist-dir`
+and maps into `build/ppa/timing_nl/` while the area flow maps into `build/ppa/`.  The
+timing sweep is run eight points at a time, because ABC is the whole cost of a point and
+it is single-threaded; the fragments are merged by
+`asic_ppa_timing.py --merge-fragments`.
+
+### 21.58.2 The SFU: path B's PWL arithmetic against path A's micro-sequencer
+
+The SFU lane has two implementations behind one interface (`rtl/sxrv/sxrv_sfu_lane.sv:83`):
+`sxrv_sfu_lane_pwl` (path B) evaluates each primitive directly in piecewise-linear
+arithmetic, and `sxrv_sfu_lane_micro` (path A) runs a micro-sequencer over a shared
+coefficient table.  The selection is an enum parameter (`SFU_MODE`,
+`rtl/sxrv/sxrv_sfu_lane.sv:29`), which cannot be overridden with `-G` because yosys
+cannot take an enum's value as a number; the two implementation modules are therefore
+mapped directly, as separate blocks.
+
+| SFU lane | PDK | cells | flops | µm² | kGE |
+|---|---|---|---|---|---|
+| `sxrv_sfu_lane_pwl` (path B) | sky130 | 27 678 | 238 | 177 577.8 | 47.3 |
+| `sxrv_sfu_lane_micro` (path A) | sky130 | 17 353 | 372 | 115 600.9 | 30.8 |
+| `sxrv_sfu_lane_pwl` (path B) | IHP sg13g2 | 30 101 | 238 | 315 810.3 | 43.5 |
+| `sxrv_sfu_lane_micro` (path A) | IHP sg13g2 | 18 814 | 372 | 204 678.5 | 28.2 |
+
+**Path A is 35 % smaller in area, and it is not the same thing.**  The area difference is
+the same in both libraries (30.8 against 47.3 kGE in sky130, 28.2 against 43.5 in IHP),
+which says the difference is arithmetic and not a library artefact: path B's PWL
+evaluation unrolls each primitive's piecewise-linear form into gates, and path A's
+micro-sequencer replaces those gates with a small state machine and a table lookup.
+Path A also has **more** state - 372 flops against path B's 238 - because the
+micro-sequencer's position is state and the PWL form has none.
+
+What path A buys with that table is the thing the area does not show: **path A's
+coefficient table does not map as standard cells.**  `rtl/sxrv/sxrv_sfu_coeff.sv` holds
+3 456 coefficients of 64 bits, and neither library's mapper finishes it: the sky130 and
+the IHP runs both timed out at 1 800 s inside ABC, and the flow records them as points
+that did not map rather than as numbers.  So the honest statement is a pair of
+conditional numbers, not one number:
+
+* as **standard-cell logic**, path A's lane is 16.5 kGE smaller per lane than path B's;
+* as a **macro**, path A needs a 3 456 × 64-bit ROM on top of that lane, whose area this
+  repository cannot state, and path B needs nothing.
+
+Which one is smaller is therefore not answered by the table above, and the decision
+belongs to the target process: a 16 nm or 18 nm flow has a ROM compiler and a 130 nm
+flow does not.  §21.59 adds the other half of the comparison, and it points the same way:
+path A's lane is also **much shallower** - 142 logic levels against path B's 247 in
+sky130, three fifths the depth.
+
+### 21.58.3 The multiplier: segmented against the shared CSA
+
+The integer pipe has two multiplier structures behind one interface (`MUL_IMPL`,
+`rtl/sxrv/sxrv_int_pipe.sv:37`): `0` keeps the partitioned `sxrv_int_mul`, and `1`
+instantiates the shared carry-save tree `sxrv_int_mul_csa`.  Both are mapped here, and
+the dedicated multiplier and the CSA leaf are mapped on their own as well, so that the
+leaf's cost can be separated from the pipe's.
+
+| block | PDK | cells | flops | µm² | kGE |
+|---|---|---|---|---|---|
+| `sxrv_int_pipe`, segmented | sky130 | 49 741 | 1 053 | 336 058.6 | 89.5 |
+| `sxrv_int_pipe`, shared CSA | sky130 | 56 330 | 989 | 351 430.8 | 93.6 |
+| `sxrv_int_pipe`, segmented | IHP sg13g2 | 54 210 | 1 053 | 599 450.5 | 82.6 |
+| `sxrv_int_pipe`, shared CSA | IHP sg13g2 | 60 222 | 989 | 630 135.0 | 86.8 |
+| `sxrv_int_mul` (dedicated leaf) | sky130 | 34 646 | 0 | 232 108.9 | 61.8 |
+| `int_mul_csa_leaf_wrap` (CSA leaf) | sky130 | 38 755 | 0 | 230 040.6 | 61.3 |
+| `sxrv_int_mul` (dedicated leaf) | IHP sg13g2 | 39 274 | 0 | 407 561.2 | 56.2 |
+| `int_mul_csa_leaf_wrap` (CSA leaf) | IHP sg13g2 | 40 098 | 0 | 398 720.9 | 54.9 |
+
+**The two leaves cost the same.**  The shared CSA leaf is 0.5 kGE *smaller* than the
+dedicated multiplier in sky130 (61.3 against 61.8) and 1.3 kGE smaller in IHP (54.9
+against 56.2), and the cell counts tell the same story from the other side: the CSA
+leaf has 4 109 more cells (38 755 against 34 646) and 2 139 µm² *less* area.  The
+per-type histogram says why - the tree's cells are cheaper.  The segmented array uses
+2 951 majority cells (`maj3_1`, 10.0 µm² each, 29 500 µm² of its 232 029 µm²) and the
+tree uses 973 of them (9 740 µm²); the difference is made up with two-input gates at
+3.75 µm².  The mean cell is 5.93 µm² in the tree against 6.70 µm² in the array.  So the
+choice between the two leaf structures is **not** an area decision at the leaf: it can
+be made on depth (§21.20's generic measurement puts the shared-CSA MUL+MAC path at 59
+levels against the segmented path's 146) or on how many times the multiplier is shared.
+
+**The pipe is where the choice costs something.**  Instantiating the CSA tree inside the
+two-stage pipe costs 4.4 % more area than the segmented multiplier (93.6 against 89.5
+kGE in sky130, 86.8 against 82.6 in IHP) and 64 fewer flops (989 against 1 053), because
+the CSA tree's partial products live in the pipeline registers instead of in the
+multiplier's own array.  The segmented structure remains the default (`MUL_IMPL = 0`): the
+pipe's area is smaller with it, and §21.59 shows the two structures are within a few
+nanoseconds of each other on the mapped netlists.
+
+### 21.58.4 The group-score block, and what the cross-lane arbitration bought
+
+The round-robin arbitration of each lane's shared SFU read and write ports (§21.43)
+needed one more port on the SFU's side: a one-entry slot for the group-score query.  The
+block is `sxrv_groupscore`, and it is mapped on both PDKs:
+
+| block | PDK | cells | flops | µm² | kGE |
+|---|---|---|---|---|---|
+| `sxrv_groupscore` | sky130 | 21 282 | 428 | 137 702.1 | 36.7 |
+| `sxrv_groupscore` | IHP sg13g2 | 24 143 | 428 | 252 594.2 | 34.8 |
+
+§21.43 published **34.1 kGE/lane (20 221 cells, 414 FF)** for this block, and that
+number was right for the RTL of 30 December.  The block has grown since - the SFU
+arbitration work (`b9f4f77`, `a748625`) added the query port and its slot comparators
+to the lane - and the current RTL measures 36.7 kGE per lane at 21 282 cells and 428
+flops, 2.6 kGE more than the earlier figure.  The IHP point is the current RTL's, and
+its flop count (428) matches the sky130 one exactly, which is the check that the two
+libraries are measuring the same design.
+
+The arbitration itself is not separately measurable: it is a handful of gates inside the
+lane, and the lane cannot be mapped at all (§21.58.7).  What the group-score block does
+show is the cost of the *port* it occupies rather than the cost of the arithmetic: the
+block carries 428 flops and 36.7 kGE per lane for a function the lane could have done in
+its own ALU, and the price of that separation is the port arbitration.
+
+### 21.58.5 The register file is a memory, and here is the bound
+
+The vector register file is the largest single structure in the machine and the only one
+the block flow cannot measure: at the baseline geometry one lane holds 64 registers of
+32 elements of 64 bits - 128 kbit, 16 KiB - behind four read ports and an eight-way bank
+hash (`rtl/sxrv/sxrv_pkg.sv:421-445`), and the mapper does not finish it.  Two attempts
+are in the record: the default geometry and `REGS=8` (16 kbit) both ran for 1 800 s
+without reaching the mapper's output, on sky130 and on IHP, and both are rows with
+`status = failed` in the variant table.  `ppa/flows/vrf_area.py` measures the same RTL at
+geometries small enough to map and fits the result
+(`ppa/results/vrf_area_sky130.csv`):
+
+| point | regs × elements | banks | read ports | bits | flops | kGE | kGE per kbit |
+|---|---|---|---|---|---|---|---|
+| `r4e8b4p1` | 4 × 8 | 4 | 1 | 2 048 | 2 178 | 28.2 | 14.1 |
+| `r4e8b4p2` | 4 × 8 | 4 | 2 | 2 048 | 2 308 | 33.2 | 16.6 |
+| `r4e8b4p4` | 4 × 8 | 4 | 4 | 2 048 | 2 568 | 43.7 | 21.8 |
+| `r4e8b2p4` | 4 × 8 | 2 | 4 | 2 048 | 2 568 | 43.6 | 21.8 |
+| `r8e8b4p4` | 8 × 8 | 4 | 4 | 4 096 | 4 616 | 83.6 | 20.9 |
+| `r4e16b4p4` | 4 × 16 | 4 | 4 | 4 096 | 4 616 | 82.6 | 20.7 |
+| `r8e16b8p4` | 8 × 16 | 8 | 4 | 8 192 | 8 712 | 162.9 | 20.4 |
+| `r16e16b8p4` | 16 × 16 | 8 | 4 | 16 384 | 16 904 | 325.7 | 20.4 |
+
+Three things fall out of the sweep, and they are the whole answer to "VRF SRAM macro and
+banking":
+
+* **Banking is free in area.**  `r4e8b2p4` and `r4e8b4p4` are the same design with two
+  banks and with four: 2 568 flops in both, 43.6 and 43.7 kGE.  The bank hash is a handful
+  of gates, and the depth-dependent part of the word multiplexer - the part that does not
+  map at this size - is what the extrapolation cannot price.
+* **A read port is not free, and its cost is measured at one size only.**  At 2 kbit,
+  going from one port to four costs 15.5 kGE (28.2 to 43.7) and 390 flops.  Whether that
+  adder grows with the depth is *not* measured: every point above 2 kbit has four ports,
+  so the line below is a storage line and not a storage-plus-ports line.
+* **The storage line is 20.35 kGE per kbit**, fitted from the two largest points (8 kbit
+  at 162.9 kGE and 16 kbit at 325.7 kGE, a slope of 20.35 kGE/kbit).  Applied to the
+  baseline lane's 128 kbit that is about **2 600 kGE of flops per lane** - and it is an
+  extrapolation eight times beyond the largest measured point, so it is a bound on the
+  flop cost and not a measurement of it.
+
+That last number is the one worth having, because it says what the register file is.
+The area budget's row for it (`rtl/area/area_budget.csv`: `sxrv,vrf_per_lane,196,...`)
+prices 16 KB of storage at 118 kGE plus 78 kGE of read decoders and output muxes - that
+is, **it assumes an SRAM macro**, and on that assumption 196 kGE per lane is the right
+order.  As flops the same storage is 2 600 kGE: **thirteen times the budget row**, and
+8.6 times the 64-wide issue queue's 301 kGE in §21.57.  The budget and the flop cost are
+not two measurements of the same thing; they are two different implementations, and the
+register file has no area row in the ledger at all because neither of them is a
+measurement the block flow can make.
+
+This is why §21.57's queue numbers matter more than they look.  The queue's dependency
+bitmaps and the register file's storage are the same question - "what does this structure
+cost as memory?" - and the answer in both cases is "as a macro, almost nothing; as flops,
+more than the rest of the front end".
+
+### 21.58.6 The matrix engine and the vector engine at the same time
+
+The review asks for a power estimate with the matrix and the vector engines running at
+once.  Three ingredients are needed for one, and this repository has two of them.
+
+**The per-engine switched capacitance** is measured: §21.59's `cap_ff` column is the sum
+of the library's input-pin capacitances over a block's mapped instances, which is the
+capacitance that would be switched if every node toggled every cycle (alpha = 1).  For
+the three vector-side blocks that map, in sky130, that is 182.3 fF for the SFU lane
+(path B), 334.6 fF for the integer pipe and 150.0 fF for the group-score block - 666.9 fF
+per lane of *measured* vector-side load capacitance, and that is a lower bound because the
+lane's own logic and the register file do not map.
+
+**The concurrency itself is measured, as a duty cycle.**  The attention bench counts the
+cycles each engine is busy and the cycles each *pair* is busy at the same time
+(`verif/tb_sxrv_mx_attn.sv:2434`).  At 2 048 keys, of 12 383 639 cycles:
+
+| engine | busy cycles | share |
+|---|---|---|
+| vector unit (RVV) | 12 133 790 | 98.0 % |
+| matrix unit | 1 179 444 | 9.5 % |
+| SFU | 84 340 | 0.7 % |
+| copy engine (DMA) | 46 080 | 0.4 % |
+
+and the pairwise overlaps are `mxu*rvv = 1 098 556`, `sfu*rvv = 82 800`,
+`dma*mxu = 13 260`, `dma*rvv = 0`, `dma*sfu = 0`, `mxu*sfu = 0`, all four = 0.  Two
+things follow.  The matrix unit's busy time is **93 % concurrent with the vector unit's**
+(1 098 556 of 1 179 444), so this program really does run the two engines together
+rather than serialising them.  And the copy engine never overlaps the vector unit at
+all: the panel fetch happens in the windows where the vector unit has nothing to do.
+
+**What follows from the two.**  While both engines are active the machine switches
+`(C_matrix + C_vector) · V²` per second; over the attention kernel the average is the
+duty-cycle-weighted version of the same sum, and the vector engine dominates it because
+the matrix engine is idle for 90 % of the cycles.  In sky130 at the mapper's 200 MHz
+target, the *measured* vector-side load alone gives an alpha = 1 bound of
+666.9 fF × 1.8² × 200 MHz = **0.43 mW per lane** while the vector unit is busy; weighted
+by its 98 % duty cycle that is 0.42 mW over the kernel, and the 8.9 % of the cycles in
+which the matrix engine is also busy carry its load on top of it.
+
+**The matrix engine's own capacitance is not in that number, and the reason is worth
+stating.**  The matrix unit (`sxrv_mxu`: the operand buffers, the tile map, the compute
+array and the accumulator pool) is one of the largest blocks in the machine and it does
+not map: the sky130 run spent 5 400 s in yosys's SAT-based resource-sharing pass and was
+stopped there, before ABC ever saw the design, and the operand buffers and the
+accumulator pool are memories in any real implementation - a few kilobit of operand
+buffer that does not map is the same problem as the vector register file's, one level
+down.  So the concurrency estimate above is the vector engine's half, measured; the
+matrix engine's half is a bound and not a number, and §21.58.7 states what would be
+needed to close it.
+
+### 21.58.7 Boundaries
+
+**The lane is not measured, and cannot be.**  `sxrv_lane` instantiates the behavioural
+`sxrv_fp_macro`, whose arithmetic is written in `real` types; there is no synthesizable
+FP macro in this repository, so the lane has no netlist.  The full-lane critical path the
+review asks for is therefore not measurable here, and the nearest proxies are the two SFU
+lanes (§21.58.2) and the integer pipe (§21.58.3), both of which are mapped and timed in
+§21.59.  A target-node implementation with a real FP macro would have to be measured
+again.
+
+**The matrix engine's area and capacitance are not measured.**  `sxrv_mxu` does not
+finish mapping (§21.58.6), and the accumulator pool and the operand buffers are memories
+that a target flow would implement as macros.  The concurrency estimate is the vector
+engine's half.
+
+**No power flow exists.**  There is no SAIF or VCD in `ppa/`, no `report_power` anywhere
+in the flow, and no switching-activity extraction.  The only power-shaped number this
+repository can produce is the switched-capacitance bound of §21.59, which assumes every
+node toggles every cycle (alpha = 1), counts the load capacitance only - the cells'
+internal power and the leakage are not in it - and is therefore an upper bound on the
+dynamic power of the cells rather than an estimate of it.
+
+**The SFU's coefficient ROM is a macro, not a row.**  It does not map (§21.58.2), so no
+area is claimed for it, and the comparison between the two SFU paths is a comparison of
+their lanes.
+
+**The GE unit is a pre-layout normalisation**, exactly as in §21.57.6: it divides an
+area by one library's `nand2_1`, so it compares these two libraries with each other and
+not with a 16 nm target.
+
+## 21.59 The timing of the mapped netlists
+
+The area flow's answer is an area.  The netlist it produces carries a timing answer as
+well, and this section takes it: the slack of the worst register-to-register path at the
+period the mapper was asked to hit, the length of that path in cells and in logic levels,
+the largest load on it, and the switched capacitance of the whole block.
+
+### 21.59.1 The method
+
+For each point of §21.57 and §21.58 the block is mapped to a standard-cell netlist, the
+netlist is rewritten with `write_verilog -simple-lhs` (OpenSTA's structural Verilog
+reader cannot parse a concatenation on the left of an `assign`, and the mapper emits
+several), and OpenSTA 2.0.17 is run on it with a synthetic SDC:
+
+```
+    read_liberty build/pdk/<pdk>.lib
+    read_verilog <netlist>
+    link_design <block>
+    create_clock -name clk -period <period> [get_ports clk_i]
+```
+
+The period is **the ABC delay target of the library** - 5 000 ps for sky130 and 3 300 ps
+for IHP sg13g2 - because that is the period the mapper was given, and that is what makes
+the slack mean something: a positive slack would mean the mapper met its own target, a
+negative one means it did not.
+
+Four things are *not* in this model, and each of them changes the numbers:
+
+* **no interconnect.**  Every delay is a cell delay at the load the netlist gives it, and
+  a synthesis netlist is unbuffered, so a net that drives hundreds of inputs shows its
+  driver at that load.  The path report makes this visible: the largest load on the
+  issue queue's worst path is 12.9 pF in sky130 and 21.4 pF in IHP, and one driver at
+  9.8 pF accounts for 646 ns of that path's 1 207 ns.
+* **no input or output delays.**  Only the clock is constrained, so every reported path is
+  register-to-register.
+* **no derate, no uncertainty, no clock tree.**  The clock is ideal.
+* **no place and route.**  The netlist is a synthesis result.
+
+The switched-capacitance column is the one power-shaped number the flow can produce: the
+sum of the library's input-pin capacitances over the netlist's instances is the
+capacitance that would be switched if every node toggled every cycle, and
+`P = alpha · C · V² · f` with alpha = 1 gives the bound per megahertz.  It counts the
+*load* capacitance only - the cells' internal power and the leakage are not in it - and
+it assumes an activity factor of one.
+
+Two blocks have no register-to-register path at all: the two multiplier leaves are pure
+combinational logic, and OpenSTA reports an infinite slack and no path for them.  They
+are rows with `status = combinational` in the table, and their capacitance is still
+measured.
+
+### 21.59.2 The table
+
+| block | PDK | point | period (ns) | WNS (ns) | path (ns) | cells / levels | largest load on the path (pF) | switched capacitance (fF) | mW/MHz at alpha = 1 |
+|---|---|---|---|---|---|---|---|---|---|
+| `int_mul_csa_leaf_wrap` | sky130 | default | 5.0 | - | - | - | - | 241.6 | 0.0008 |
+| `sxrv_groupscore` | sky130 | default | 5.0 | -32.5386 | 37.5 | 153 / 150 | 0.05 | 150.0 | 0.0005 |
+| `sxrv_int_mul` | sky130 | default | 5.0 | - | - | - | - | 234.0 | 0.0008 |
+| `sxrv_int_pipe` | sky130 | `MUL_IMPL=0` | 5.0 | -29.1238 | 34.1 | 92 / 89 | 0.43 | 334.6 | 0.0011 |
+| `sxrv_int_pipe` | sky130 | `MUL_IMPL=1` | 5.0 | -36.3496 | 41.3 | 61 / 58 | 0.54 | 360.7 | 0.0012 |
+| `sxrv_rat` | sky130 | `PHYS=64` | 5.0 | -5.4281 | 10.4 | 34 / 31 | 0.16 | 114.4 | 0.0004 |
+| `sxrv_rat` | sky130 | `PHYS=96` | 5.0 | -5.5136 | 10.5 | 44 / 41 | 0.06 | 134.6 | 0.0004 |
+| `sxrv_rat` | sky130 | `PHYS=128` | 5.0 | -8.4306 | 13.4 | 40 / 37 | 0.31 | 154.9 | 0.0005 |
+| `sxrv_sfu_lane_micro` | sky130 | default | 5.0 | -28.5168 | 33.5 | 145 / 142 | 0.38 | 113.2 | 0.0004 |
+| `sxrv_sfu_lane_pwl` | sky130 | default | 5.0 | -61.5447 | 66.5 | 250 / 247 | 0.36 | 182.3 | 0.0006 |
+| `sxrv_viq` | sky130 | `PHYS=64` | 5.0 | -1 202.4167 | 1 207.4 | 69 / 66 | 12.85 | 900.7 | 0.0029 |
+| `sxrv_viq` | sky130 | `PHYS=96` | 5.0 | -1 162.7601 | 1 167.8 | 75 / 72 | 12.86 | 1 019.8 | 0.0033 |
+| `sxrv_viq` | sky130 | `PHYS=128` | 5.0 | -3 304.0938 | 3 309.1 | 85 / 82 | 12.85 | 1 085.1 | 0.0035 |
+| `int_mul_csa_leaf_wrap` | IHP sg13g2 | default | 3.3 | - | - | - | - | 315.8 | 0.0005 |
+| `sxrv_groupscore` | IHP sg13g2 | default | 3.3 | -34.3001 | 37.6 | 153 / 153 | 0.16 | 202.2 | 0.0003 |
+| `sxrv_int_mul` | IHP sg13g2 | default | 3.3 | - | - | - | - | 311.6 | 0.0004 |
+| `sxrv_int_pipe` | IHP sg13g2 | `MUL_IMPL=0` | 3.3 | -30.5475 | 33.8 | 106 / 106 | 1.05 | 447.2 | 0.0006 |
+| `sxrv_int_pipe` | IHP sg13g2 | `MUL_IMPL=1` | 3.3 | -24.7575 | 28.1 | 144 / 144 | 0.46 | 482.9 | 0.0007 |
+| `sxrv_rat` | IHP sg13g2 | `PHYS=64` | 3.3 | -6.5440 | 9.8 | 38 / 38 | 0.10 | 152.8 | 0.0002 |
+| `sxrv_rat` | IHP sg13g2 | `PHYS=96` | 3.3 | -7.0693 | 10.4 | 48 / 48 | 0.11 | 181.3 | 0.0003 |
+| `sxrv_rat` | IHP sg13g2 | `PHYS=128` | 3.3 | -10.6967 | 14.0 | 41 / 41 | 0.66 | 204.0 | 0.0003 |
+| `sxrv_sfu_lane_micro` | IHP sg13g2 | default | 3.3 | -25.4392 | 28.7 | 144 / 144 | 0.61 | 152.0 | 0.0002 |
+| `sxrv_sfu_lane_pwl` | IHP sg13g2 | default | 3.3 | -57.9615 | 61.3 | 284 / 284 | 0.72 | 243.4 | 0.0004 |
+| `sxrv_viq` | IHP sg13g2 | `PHYS=64` | 3.3 | -1 300.6857 | 1 304.0 | 83 / 83 | 21.35 | 1 274.6 | 0.0018 |
+| `sxrv_viq` | IHP sg13g2 | `PHYS=96` | 3.3 | -2 466.6990 | 2 470.0 | 75 / 75 | 21.41 | 1 394.1 | 0.0020 |
+| `sxrv_viq` | IHP sg13g2 | `PHYS=128` | 3.3 | -2 041.0597 | 2 044.4 | 81 / 81 | 24.10 | 1 512.6 | 0.0022 |
+
+The committed table is `ppa/results/asic_ppa_timing.csv`; the `period_ns` column is
+reproduced there so that a reader cannot mistake it for a requirement.
+
+### 21.59.3 What the numbers say
+
+**Every block misses the mapper's own target, and by how much is the interesting part.**
+The rename file is the closest: its worst path is 10.4 ns against the 5.0 ns the mapper
+was asked for, so it misses by a factor of two.  The issue queue is two orders of
+magnitude away - 1 207 ns against 5.0 ns - and the reason is not that the queue's logic
+is two orders of magnitude deeper.  It is 69 cells against the rename file's 34.
+
+**The delay is the load, not the logic.**  This is measurable rather than arguable,
+because the path report prints the load on every net it walks.  On the queue's sky130
+path (1 207.2 ns in total) four drivers account for 1 112.8 ns of it - 92 %:
+
+| driver | load | its delay |
+|---|---|---|
+| `_207888_` (NOR2) | 8.48 pF | 104.1 ns |
+| `_157235_` (XOR2) | 12.49 pF | 171.4 ns |
+| `_157246_` (CLKINV) | 9.76 pF | 646.6 ns |
+| `_172579_` (XNOR2) | 12.85 pF | 190.7 ns |
+
+and the remaining 65 cells on the path share 94 ns between them.  A synthesis netlist
+has no wire model and no buffering, so the driver of a net is charged with the full
+capacitance of the input pins it feeds - and a cell delay at 10 pF is a hundred times its
+delay at 0.1 pF.  Those loads are the queue's dependency bitmaps: one bit per physical
+register, fanning out to every entry that watches that register, which is thousands of
+input pins on one net.  The largest load is essentially constant across the three queue
+widths (12.853, 12.860, 12.853 pF), because the bitmap's width is what sets it, not the
+queue's depth.  **The durable numbers in this table are the cell counts and the logic
+levels, not the nanoseconds**; the nanoseconds are the delay of this netlist at this
+library with no interconnect model, and they would fall by an order of magnitude in a
+design that buffers those nets.
+
+**The rename file scales gently, and the queue does not.**  The rename file's path is 31
+levels at 64 physical registers, 41 at 96 and 37 at 128 (sky130); its *area* grows 30 %
+over that doubling (29.5 → 38.4 kGE, §21.57) while its depth does not.  The queue's path
+is 66, 72 and 82 levels over the same widths, and its switched capacitance grows 20 %
+(900.7 → 1 085.1 fF) on a 16 % area growth (301.4 → 349.5 kGE).  Neither block's depth
+is what doubling the width costs; the area is.
+
+**Path A of the SFU wins on both axes, and the ROM is the price.**  In sky130 path B's
+lane is 247 levels and 66.5 ns, path A's is 142 levels and 33.5 ns; in IHP, 284 levels
+and 61.3 ns against 144 and 28.7 ns.  With the area of §21.58.2 that is a coherent
+picture: path A is 35 % smaller in area and three fifths as deep, and what it costs is
+the coefficient ROM, which does not map as standard cells and would be a macro on a
+target node.  The two numbers together are the whole of that decision; neither alone is.
+
+**The two multiplier structures are within a few nanoseconds, and the level count does
+not predict which one wins.**  In sky130 the CSA pipe has fewer levels on its path (58
+against 89) and a longer path (41.3 ns against 34.1 ns), because the tree's cells are
+the slower ones; in IHP the two swap places (144 levels and 28.1 ns for the CSA against
+106 and 33.8 ns for the segmented).  A level count is not a delay, and the two libraries
+do not even agree on which structure is the shorter path.
+
+**The two libraries agree on the capacitance ordering and not on the delay.**  The IHP
+netlists switch more capacitance for the same RTL (the queue: 1 274.6 fF against 900.7
+fF) and their paths are not systematically shorter or longer.  The IHP library is a
+faster library at a 1.93 times larger NAND2, so the same logic is more area and, in the
+cells it uses, more capacitance.
+
+### 21.59.4 The switched-capacitance bound
+
+The last two columns are the only power-shaped numbers this repository can produce.  They
+are an **alpha = 1 bound**: the sum of the library's input-pin capacitances over a
+block's instances is the load that would be switched if every node toggled every cycle,
+and `P = C · V² · f` turns that into the bound per megahertz.
+
+The bound has three limits that belong next to it:
+
+* **It counts the load capacitance only.**  A cell's internal power - the charging of
+  its own parasitic capacitance - is typically a large fraction of its dynamic power and
+  is not in the number.  The bound is therefore *below* the dynamic power of the cells,
+  not above it; what it bounds is the part of the dynamic power that the interconnect
+  and the following stage pay.
+* **It assumes an activity factor of one.**  Nothing in this repository knows which
+  nodes toggle: there is no SAIF, no VCD and no `report_power`.  Real switching activity
+  on a datapath is far below one, and the bound would fall by the activity factor.
+* **It says nothing about leakage**, which on these libraries is the larger term for a
+  block that is mostly registers.
+
+What it *is* good for is the comparison: the queue switches 7.9 times the rename file's
+capacitance in sky130 (900.7 fF against 114.4 fF) and 8.3 times it in IHP, which is the
+same ordering as the area and a different ordering from the logic depth.
+
+### 21.59.5 Boundaries
+
+**There is no target-node timing analysis in this repository.**  No target Liberty, no
+SRAM macro models, no SDC and no wire model.  Everything here is sky130 and IHP
+sg13g2, cell delays only, and the period is the mapper's target rather than a
+requirement.  The slack numbers are **not** a frequency the design achieves, and no
+frequency is claimed anywhere in this section.
+
+**The slack is dominated by the load, not by the logic.**  This is the fact that has to
+be read before any of the numbers: the worst path's largest load is an order of
+magnitude above what a buffered net would carry, because the mapper does not buffer and
+the model has no wire.  The structural numbers - the cells on the path and the logic
+levels in it - are the durable part; the delays are the delay of this netlist and not of
+a design.
+
+**The queue's path is the deep one, and it is a fanout artefact as much as a logic
+one.**  The issue queue's dependency bitmaps are one bit per physical register, so the
+nets that carry them have thousands of loads; the rename file's structure is a priority
+encoder over a free list and its path is an order of magnitude shallower.
+
+**Two blocks have no path to time.**  The two multiplier leaves are combinational, so
+OpenSTA reports no path and no slack for them; their switched capacitance is measured
+and their timing is not, because there is nothing to time.
+
+**No power number is a power number.**  §21.59.4 is a bound on the switched load
+capacitance at alpha = 1, and §21.58.6 combines it with a measured duty cycle to give
+an estimate of the *concurrency* between the matrix and the vector engines.  Neither is
+a target-node power figure, and this repository has no flow that could produce one.

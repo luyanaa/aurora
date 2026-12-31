@@ -1,0 +1,19 @@
+block,pdk,param,clock_mhz,cells,dff_cells,area_um2,nand2_um2,ge,kge,tool,budget_row,caveat,status
+sxrv_sfu_lane_pwl,sky130,,200.0,27678,238,177577.8,3.7536,47309,47.3,host,,"path B (PWL) of one lane's SFU: the table arithmetic, the range checks and the address generation; the shared coefficient ROM and the shared FP macro are outside this top",ok
+sxrv_sfu_lane_pwl,ihp-sg13g2,,303.0,30101,238,315810.3,7.2576,43514,43.5,host,,"path B (PWL) of one lane's SFU: the table arithmetic, the range checks and the address generation; the shared coefficient ROM and the shared FP macro are outside this top",ok
+sxrv_sfu_lane_micro,sky130,,200.0,17353,372,115600.9,3.7536,30797,30.8,host,,"path A (micro-sequenced) of one lane's SFU: the sequencer, the range checks and the shared-FP-macro interface; the FP macro itself is outside this top",ok
+sxrv_sfu_lane_micro,ihp-sg13g2,,303.0,18814,372,204678.5,7.2576,28202,28.2,host,,"path A (micro-sequenced) of one lane's SFU: the sequencer, the range checks and the shared-FP-macro interface; the FP macro itself is outside this top",ok
+sxrv_sfu_coeff,sky130,,200.0,0,0,0.0,3.7536,0,0.0,host,,"the shared coefficient ROM, 3456 entries of 64 bit; a memory macro in any real implementation",failed
+sxrv_sfu_coeff,ihp-sg13g2,,303.0,0,0,0.0,7.2576,0,0.0,host,,"the shared coefficient ROM, 3456 entries of 64 bit; a memory macro in any real implementation",failed
+sxrv_int_pipe,sky130,MUL_IMPL=0,200.0,49741,1053,336058.6,3.7536,89530,89.5,host,,"two-stage pipelined integer ALU used by the lane (stage-1/2 registers; MUL_IMPL=0 segmented, 1 shared-CSA)",ok
+sxrv_int_pipe,sky130,MUL_IMPL=1,200.0,56330,989,351430.8,3.7536,93625,93.6,host,,"two-stage pipelined integer ALU used by the lane (stage-1/2 registers; MUL_IMPL=0 segmented, 1 shared-CSA)",ok
+sxrv_int_pipe,ihp-sg13g2,MUL_IMPL=0,303.0,54210,1053,599450.5,7.2576,82596,82.6,host,,"two-stage pipelined integer ALU used by the lane (stage-1/2 registers; MUL_IMPL=0 segmented, 1 shared-CSA)",ok
+sxrv_int_pipe,ihp-sg13g2,MUL_IMPL=1,303.0,60222,989,630135.0,7.2576,86824,86.8,host,,"two-stage pipelined integer ALU used by the lane (stage-1/2 registers; MUL_IMPL=0 segmented, 1 shared-CSA)",ok
+sxrv_int_mul,sky130,,200.0,34646,0,232108.9,3.7536,61836,61.8,host,,multiplier leaf only,ok
+sxrv_int_mul,ihp-sg13g2,,303.0,39274,0,407561.2,7.2576,56156,56.2,host,,multiplier leaf only,ok
+int_mul_csa_leaf_wrap,sky130,,200.0,38755,0,230040.6,3.7536,61285,61.3,host,,shared-CSA multiplier candidate (full product),ok
+int_mul_csa_leaf_wrap,ihp-sg13g2,,303.0,40098,0,398720.9,7.2576,54938,54.9,host,,shared-CSA multiplier candidate (full product),ok
+sxrv_groupscore,sky130,,200.0,21282,428,137702.1,3.7536,36685,36.7,host,sxrv/lane_datapath_per_lane,"the element-readiness frontier alone, which is part of the lane-datapath row it is compared with, so the ratio is a lower bound",ok
+sxrv_groupscore,ihp-sg13g2,,303.0,24143,428,252594.2,7.2576,34804,34.8,host,sxrv/lane_datapath_per_lane,"the element-readiness frontier alone, which is part of the lane-datapath row it is compared with, so the ratio is a lower bound",ok
+sxrv_vrf,sky130,REGS=8,200.0,0,0,0.0,3.7536,0,0.0,host,,one lane's register file as standard cells; a real implementation is an SRAM macro,failed
+sxrv_vrf,ihp-sg13g2,REGS=8,303.0,0,0,0.0,7.2576,0,0.0,host,,one lane's register file as standard cells; a real implementation is an SRAM macro,failed

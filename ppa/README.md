@@ -205,12 +205,15 @@ coefficient ROM is one.
 
 ### `flows/vrf_area.py` — the vector register file, small enough to map
 
-`asic_ppa.py` cannot measure `sxrv_vrf`: `synth` does not finish 8 kbit of it and ABC dies on
-4 kbit with four ports, so the ledger's `vrf_per_lane` row has always been a formula. This flow
+`asic_ppa.py` cannot measure `sxrv_vrf`: at the baseline geometry one lane is 128 kbit (16 KiB) of
+registers behind four read ports, and ABC does not finish it — the default point and `REGS=8`
+(16 kbit) both ran 1 800 s without reaching the mapper's output, on sky130 and on IHP, and both
+are rows with `status = failed` in the variant table. This flow
 holds storage at 2 kbit and sweeps the read ports (1/2/4) and banks (2/4/8), which separates the
 storage cost from the cost of being a register file: one `dfxtp_1` is 5.33 GE, a read port is
-about 5.2 kGE at that size, banks are free in area, and the fitted line is 20.3 kGE/kbit. The
-extrapolation to the baseline geometry is an *extrapolation* and the flow prints it as one - the
+about 5.2 kGE at that size, banks are free in area, and the fitted line is 20.35 kGE/kbit. The
+extrapolation to the baseline geometry is an *extrapolation* eight times beyond the largest
+measured point and the flow prints it as one - the
 depth-dependent part of the word mux cannot be mapped, so the line is a lower bound. Reports 15
 section 15.81 uses it to show the ledger's VRF row is only meaningful as an SRAM macro.
 

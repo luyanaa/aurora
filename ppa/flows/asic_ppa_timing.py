@@ -309,6 +309,26 @@ def analyse(netlist: pathlib.Path, top: str, pdk: dict, period_ns: float, sta: s
             "path_end": end.group(1) if end else ""}, "ok"
 
 
+PDK_ORDER = {"sky130": 0, "ihp-sg13g2": 1, "gf180": 2}
+
+
+def _row_order(row: dict) -> tuple:
+    """Sort the merged table by PDK, block and parameter point.
+
+    The parameter points are named `KEY=VALUE` and the values are numbers, so the
+    order has to be numeric: sorting `PHYS=128` before `PHYS=64` as text would put
+    the narrowest queue last in a table that is read by width.
+    """
+    pdk = row.get("pdk", "")
+    param = row.get("param", "") or ""
+    key, _, value = param.partition("=")
+    try:
+        value_key = (0, float(value))
+    except ValueError:
+        value_key = (1, value)
+    return (PDK_ORDER.get(pdk, 9), pdk, row.get("block", ""), key, value_key)
+
+
 def merge_fragments(parts: pathlib.Path, out_csv: pathlib.Path) -> int:
     """Merge the per-point CSV fragments of a parallel sweep into one table.
 
@@ -322,7 +342,7 @@ def merge_fragments(parts: pathlib.Path, out_csv: pathlib.Path) -> int:
     for frag in sorted(parts.glob("*.csv")):
         with frag.open() as fh:
             rows.extend(csv.DictReader(fh))
-    rows.sort(key=lambda r: (r.get("pdk", ""), r.get("block", ""), r.get("param", "")))
+    rows.sort(key=_row_order)
     out_csv.parent.mkdir(parents=True, exist_ok=True)
     with out_csv.open("w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=FIELDS)

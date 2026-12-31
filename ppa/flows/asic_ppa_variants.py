@@ -39,9 +39,13 @@ sys.path.insert(0, str(ROOT / "ppa" / "flows"))
 
 import asic_ppa  # noqa: E402  (the flow is a sibling script, not an installed package)
 
-# (block, pdk, param) triples; param is None for the default geometry.  The last two
-# points (the full register file) are expected not to map and are capped at 1200 s when
-# measured.
+# (block, pdk, param) triples; param is None for the default geometry.  The last four
+# points are the ones that are expected not to map: the full register file (default and
+# REGS=8) and the matrix unit.  They are not skipped - a point that does not map is a
+# row with `status = failed`, and the row is kept - but a measurement of them has to be
+# capped, because "the mapper does not finish" is only a statement about a run that was
+# stopped.  The cap is the caller's `timeout` wrapper (this repository's sweep used
+# 1 800 s); the flow itself has no time limit of its own.
 POINTS = (
     ("sxrv_sfu_lane_pwl", "sky130", None),
     ("sxrv_sfu_lane_pwl", "ihp-sg13g2", None),
@@ -63,6 +67,8 @@ POINTS = (
     ("sxrv_vrf", "ihp-sg13g2", "REGS=8"),
     ("sxrv_vrf", "sky130", None),
     ("sxrv_vrf", "ihp-sg13g2", None),
+    ("sxrv_mxu", "sky130", None),
+    ("sxrv_mxu", "ihp-sg13g2", None),
 )
 
 PDKS = tuple(dict.fromkeys(p[1] for p in POINTS))

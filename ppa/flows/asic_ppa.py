@@ -105,7 +105,7 @@ BLOCKS = {
     #   * `sxrv_lane` / `sxrv_vfu` instantiate `sxrv_fp_macro`, the behavioural FP model, which is
     #     written on `real`. slang rejects it for synthesis, and a second FP datapath would have to
     #     be invented to measure the lane - the real one is cvfpu, which this flow cannot read.
-    #   * `sxrv_vrf` does elaborate, and ABC does not finish it: one lane's 8 KiB of registers with
+    #   * `sxrv_vrf` does elaborate, and ABC does not finish it: one lane's 16 KiB of registers with
     #     its read muxes is past what two cores and 8 GiB will map in a sitting. That is the same
     #     argument the budget row makes in the other direction - a register file wants an SRAM macro,
     #     not flops - and it is left out rather than reported as an abandoned run.
