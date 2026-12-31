@@ -2341,6 +2341,133 @@ module sxrv_lane #(
         $error("sxrv_lane %0d: collector did not advance", LANE_ID);
     end
   end
+  // synopsys translate_off
+  // ---------------------------------------------------------------------------------------------
+  // Owner FIFO contract: assertions on the shared FP macro's result ordering
+  //
+  // The macro has no result tag of its own; a returned result is handed to the owner pushed at
+  // its launch, at the head of the owner FIFO. That is sound only if the macro returns results
+  // in launch order. The behavioural cell is a fixed-latency shift register (sxrv_fp_macro.sv:
+  // vld_q / res_q, LATENCY = 3, ready_o = 1), so it is in order by construction; the real
+  // cvfpu wrapper is not in this tree. These assertions pin the part of that contract visible
+  // at the lane boundary and at the FIFO; tb_sxrv_fp_owner pins the result value and owner
+  // transport end to end against mixed formats.
+  //
+  // The observation state below (shadow push/pop/count, launch sequence numbers) is
+  // simulation-only (`ifndef SXRV_SYNTH`) and costs no gates in synthesis.
+  // ---------------------------------------------------------------------------------------------
+`ifndef SXRV_SYNTH
+  logic                    sim_fp_push_q, sim_fp_pop_q;
+  logic [FP_OWN_W:0]       sim_fp_cnt_q;
+  logic                    sim_fp_flush_q;
+  logic [31:0]             sim_fp_launch_seq, sim_fp_return_seq;
+  logic [FP_OWN_DEPTH-1:0][31:0] sim_fp_seq_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      sim_fp_push_q     <= 1'b0;
+      sim_fp_pop_q      <= 1'b0;
+      sim_fp_cnt_q      <= '0;
+      sim_fp_flush_q    <= 1'b0;
+      sim_fp_launch_seq <= '0;
+      sim_fp_return_seq <= '0;
+      sim_fp_seq_q      <= '0;
+    end else if (flush_i) begin
+      sim_fp_push_q     <= 1'b0;
+      sim_fp_pop_q      <= 1'b0;
+      sim_fp_cnt_q      <= '0;
+      sim_fp_flush_q    <= 1'b1;
+      sim_fp_launch_seq <= '0;
+      sim_fp_return_seq <= '0;
+      sim_fp_seq_q      <= '0;
+    end else begin
+      sim_fp_push_q   <= fp_own_push;
+      sim_fp_pop_q    <= fp_own_pop;
+      sim_fp_cnt_q    <= fp_own_cnt_q;
+      sim_fp_flush_q  <= 1'b0;
+      if (fp_own_push) begin
+        sim_fp_seq_q[fp_own_wr_q] <= sim_fp_launch_seq;
+        sim_fp_launch_seq         <= sim_fp_launch_seq + 32'd1;
+      end
+      if (fp_own_pop)
+        sim_fp_return_seq <= sim_fp_return_seq + 32'd1;
+    end
+  end
+
+  always_ff @(posedge clk_i) begin
+    if (rst_ni) begin
+      // Count discipline. The occupancy is the pointer distance modulo the depth: 16 is
+      // represented by equal pointers and a count of 16, so the low FP_OWN_W bits are the
+      // difference and the top bit separates full from empty. The pointers wrap independently.
+      assert (fp_own_cnt_q <= FP_OWN_FULL)
+        else $error("sxrv_lane %0d: FP owner FIFO count %0d exceeds depth", LANE_ID, fp_own_cnt_q);
+      assert (fp_own_cnt_q[FP_OWN_W-1:0] == FP_OWN_W'(fp_own_wr_q - fp_own_rd_q))
+        else $error("sxrv_lane %0d: FP owner FIFO count %0d disagrees with pointers wr=%0d rd=%0d",
+                    LANE_ID, fp_own_cnt_q, fp_own_wr_q, fp_own_rd_q);
+      // Every accepted launch pushes one owner and every returned result pops one: the count
+      // moves by exactly push - pop and for no other reason. Checked against the previous
+      // cycle's sampled events, so this is not a restatement of the counter's own case arm.
+      if (!sim_fp_flush_q)
+        assert (fp_own_cnt_q ==
+                (sim_fp_cnt_q + (FP_OWN_W+1)'(sim_fp_push_q) - (FP_OWN_W+1)'(sim_fp_pop_q)))
+          else $error("sxrv_lane %0d: FP owner FIFO count jumped %0d -> %0d (push %0b pop %0b)",
+                      LANE_ID, sim_fp_cnt_q, fp_own_cnt_q, sim_fp_push_q, sim_fp_pop_q);
+      // Capacity. A full FIFO refuses the next launch instead of overwriting the oldest owner;
+      // both requesters already include !fp_own_full, so a launch cannot coincide with full.
+      assert (!(fp_own_full && fp_own_push))
+        else $error("sxrv_lane %0d: FP macro launch accepted while owner FIFO is full", LANE_ID);
+      // No orphan result and no underflow. A macro result with an empty owner FIFO has no
+      // consumer to belong to - the signature of a duplicated return or a return past a kill.
+      assert (!(fp_macro_valid_o && fp_own_empty))
+        else $error("sxrv_lane %0d: FP macro result with empty owner FIFO", LANE_ID);
+      assert (!(fp_own_pop && fp_own_empty))
+        else $error("sxrv_lane %0d: FP owner FIFO pop while empty", LANE_ID);
+      // Exactly one consumer. The head owner is one bit, so a result that is accepted is
+      // delivered to the lane XOR to Path A, never to both and never to neither.
+      assert (!(fp_ret_lane && fp_ret_sfu))
+        else $error("sxrv_lane %0d: FP result delivered to both consumers", LANE_ID);
+      assert (!(fp_macro_valid_o && !fp_own_empty) || (fp_ret_lane ^ fp_ret_sfu))
+        else $error("sxrv_lane %0d: FP result delivered to neither consumer", LANE_ID);
+      // Order. The head entry is always the next launch in sequence; the sequence number
+      // advances only on an accepted launch and on an accepted return, so each launch has
+      // exactly one return and the returned result is paired with the oldest launch. If the
+      // macro ever returned out of order the value/owner scoreboard in tb_sxrv_fp_owner
+      // fails; this asserts the FIFO side of that pairing.
+      if (fp_macro_valid_o && !fp_own_empty)
+        assert (sim_fp_seq_q[fp_own_rd_q] == sim_fp_return_seq)
+          else $error("sxrv_lane %0d: FP result sequence %0d does not match FIFO head %0d",
+                      LANE_ID, sim_fp_return_seq, sim_fp_seq_q[fp_own_rd_q]);
+      assert (fp_own_cnt_q == (FP_OWN_W+1)'(sim_fp_launch_seq - sim_fp_return_seq))
+        else $error("sxrv_lane %0d: owner FIFO occupancy %0d != launches %0d - returns %0d",
+                    LANE_ID, fp_own_cnt_q, sim_fp_launch_seq, sim_fp_return_seq);
+      // Flush. The macro's flush_i is the same net as the lane's, so its vld_q shift register
+      // is cleared on the kill edge along with the owner FIFO. In the cycle after a flush there
+      // is no owner, no macro result and no result delivered to either consumer.
+      if (sim_fp_flush_q) begin
+        assert (fp_own_cnt_q == '0)
+          else $error("sxrv_lane %0d: owner FIFO not empty after flush", LANE_ID);
+        assert (fp_own_wr_q == fp_own_rd_q)
+          else $error("sxrv_lane %0d: owner FIFO pointers differ after flush", LANE_ID);
+        assert (!fp_macro_valid_o)
+          else $error("sxrv_lane %0d: macro result survived flush", LANE_ID);
+        assert (!fp_valid_o && !sfu_fp_valid_res)
+          else $error("sxrv_lane %0d: result delivered after flush", LANE_ID);
+      end
+      // In the flush cycle itself the raw macro valid_o / FIFO head may still be the pre-flush
+      // launch (the kill is applied to the state at the clock edge), but no write or accept
+      // reaches a consumer: wr0_en, fp_q_pop and sfu_wr_accept are qualified by !flush_i and
+      // every state update has its flush branch first. Assert that effect, not the pulse.
+      if (flush_i) begin
+        assert (!wr0_en)
+          else $error("sxrv_lane %0d: lane write in flush cycle", LANE_ID);
+        assert (!sfu_wr_accept)
+          else $error("sxrv_lane %0d: SFU write accept in flush cycle", LANE_ID);
+        assert (!fp_head_write)
+          else $error("sxrv_lane %0d: FP queue pop in flush cycle", LANE_ID);
+      end
+    end
+  end
+`endif
   // synopsys translate_on
 
 endmodule

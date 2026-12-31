@@ -669,6 +669,12 @@ sim-fp8cvt:
 	  -o sim_fp8cvt $(CORE) verif/tb_sxrv_fp8cvt.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_fp8cvt/sim_fp8cvt
 
+sim-fp-owner:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_fp_owner --Mdir $(BUILD)/obj_fp_owner \
+	  -o sim_fp_owner $(EXEC) verif/tb_sxrv_fp_owner.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_fp_owner/sim_fp_owner
+
 deps-fpu:
 	git -C deps/cva6 submodule update --init --recursive core/cvfpu
 
