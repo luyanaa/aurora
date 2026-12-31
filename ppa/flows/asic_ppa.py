@@ -100,18 +100,23 @@ BLOCKS = {
                         "budget row covers the LSU edit, not this comparator"),
     # The execution side, which the ledger has only ever *modelled* (reports/15 section 15.56).
     #
-    # Two blocks are measurable today and two are not, for reasons that belong in the flow rather
-    # than in a silent absence:
-    #   * `sxrv_lane` / `sxrv_vfu` instantiate `sxrv_fp_macro`, the behavioural FP model, which is
-    #     written on `real`. slang rejects it for synthesis, and a second FP datapath would have to
-    #     be invented to measure the lane - the real one is cvfpu, which this flow cannot read.
+    # `sxrv_lane` is measurable with its two macros black-boxed (see BLACKBOX_MODULES below):
+    # the register file is an SRAM macro on a target node and the FP arithmetic is a vendor
+    # cell, so black-boxing them is the honest boundary, and what is measured is the lane's
+    # own standard-cell logic.  Two execution-side blocks are still not measurable, for reasons
+    # that belong in the flow rather than in a silent absence:
+    #   * `sxrv_vfu` - the vector functional unit, the lane plus the permutation, mask, conversion
+    #     and FP8 units - does not elaborate: the elaborator's unroll limit is exhausted inside
+    #     the reduction unit (`sxrv_sfu_reduce.sv`) and `sxrv_cvt.sv` carries a `$error` that
+    #     slang refuses for synthesis.  It is nominally the same lane plus more logic, but it is
+    #     not measured here and no number is claimed for it.
     #   * `sxrv_vrf` does elaborate, and ABC does not finish it: one lane's 16 KiB of registers with
     #     its read muxes is past what two cores and 8 GiB will map in a sitting. That is the same
     #     argument the budget row makes in the other direction - a register file wants an SRAM macro,
     #     not flops - and it is left out rather than reported as an abandoned run.
-    #   * `sxrv_hblsu` was the third: its ANSI port list referred to localparams declared below it
-    #     (EPB, MASK_BITS), which Verilator tolerates and slang does not. The geometry moved into the
-    #     parameter list, where a port can see it, and the unit is measured below.
+    # (`sxrv_hblsu` was a third: its ANSI port list referred to localparams declared below it,
+    # which Verilator tolerates and slang does not.  The geometry moved into the parameter
+    # list, where a port can see it, and the unit is measured below.)
     "sxrv_groupscore": (["rtl/sxrv/sxrv_groupscore.sv"], ["sxrv/lane_datapath_per_lane"],
                         "the element-readiness frontier alone, which is part of the lane-datapath "
                         "row it is compared with, so the ratio is a lower bound"),
@@ -180,6 +185,35 @@ BLOCKS = {
                   "rtl/sxrv/sxrv_pkg.sv"], [],
                  "the matrix unit: the operand buffers, the tile map, the compute array and the "
                  "accumulator pool, without the DMA engine that feeds it"),
+    # One lane's datapath, which could not be mapped before, for two reasons that are both facts
+    # about a target node rather than about this flow:
+    #   * `sxrv_fp_macro` is the behavioural FP model, written on `real`, which slang refuses to
+    #     elaborate.  On a target node the FP arithmetic is a vendor cell, so it is mapped here
+    #     as a black box and the lane's own logic is what is measured.
+    #   * `sxrv_vrf` is 128 kbit of registers per lane with its decoders and output muxing, and
+    #     ABC does not finish it.  On a target node the register file is an SRAM macro, so it is
+    #     mapped here as a black box for the same reason.
+    # `sxrv_sfu_coeff` - the 3456 x 64-bit coefficient ROM - is instantiated by `sxrv_vfu`, not
+    # by the lane, so it does not appear in this block's scope.
+    "sxrv_lane": (["rtl/sxrv/sxrv_lane.sv", "rtl/sxrv/sxrv_vrf.sv",
+                   "rtl/sxrv/sxrv_groupscore.sv", "rtl/sxrv/sxrv_elem_policy.sv",
+                   "rtl/sxrv/sxrv_sfu_pkg.sv", "rtl/sxrv/sxrv_sfu_lane.sv",
+                   "rtl/sxrv/sxrv_sfu_range.sv", "rtl/sxrv/sxrv_sfu_pwl.sv",
+                   "rtl/sxrv/sxrv_int_pipe.sv", "rtl/sxrv/sxrv_int_adder.sv",
+                   "rtl/sxrv/sxrv_int_alu.sv", "rtl/sxrv/sxrv_int_shift.sv",
+                   "rtl/sxrv/sxrv_int_mul.sv", "rtl/sxrv/sxrv_int_mul_csa.sv",
+                   "rtl/sxrv/sxrv_int_fixed.sv", "rtl/sxrv/sxrv_int_div.sv",
+                   "rtl/sxrv/sxrv_int_narrow.sv", "rtl/sxrv/sxrv_int_widen.sv",
+                   "rtl/sxrv/sxrv_fp_macro.sv"], [],
+                  "one lane's datapath: the integer pipe, the SFU lane and the FP interface, "
+                  "with the register file and the FP arithmetic black-boxed as macros"),
+}
+
+# The parts of a top that are macros on a target node and are therefore mapped as black boxes
+# here.  The stub is generated from the real module's header at run time, so the port list can
+# never drift away from the RTL it stands in for.
+BLACKBOX_MODULES = {
+    "sxrv_lane": ["sxrv_fp_macro", "sxrv_vrf"],
 }
 
 STAT_AREA = re.compile(r"Chip area for module '\\?(\w+)':\s+([0-9.]+)")
@@ -215,9 +249,50 @@ def lib_path(pdk: dict, toolchain: str) -> str:
     return pdk["lib"]
 
 
+def module_header(path: pathlib.Path, name: str) -> str:
+    """The module declaration of `name` in `path`: parameters and port list, no body."""
+    text = path.read_text()
+    m = re.search(rf"^module\s+{re.escape(name)}\b", text, re.M)
+    if not m:
+        raise SystemExit(f"asic_ppa: no module {name} in {path}")
+    end = re.search(r"^\);", text[m.start():], re.M)
+    if not end:
+        raise SystemExit(f"asic_ppa: cannot find the end of {name}'s port list in {path}")
+    return text[m.start(): m.start() + end.end()]
+
+
+def write_blackbox_stubs(mods: list[str], sources: list[str], out_dir: pathlib.Path
+                         ) -> tuple[pathlib.Path, list[str]]:
+    """Write a black-box stub for each module and drop its real file from the read.
+
+    A stub carries the real module's header - the parameters and the port list - and
+    nothing else, and it is marked `blackbox`, so the elaborator instantiates it as an
+    opaque cell with the real interface.  The real file is dropped from the read because
+    the elaborator takes one definition of a module and the stub has to be that one; the
+    header is copied from the real file at run time, so the port list cannot drift away
+    from the RTL the stub stands in for.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dropped: list[str] = []
+    for name in mods:
+        owner = None
+        for src in sources:
+            if re.search(rf"^module\s+{re.escape(name)}\b", (ROOT / src).read_text(), re.M):
+                owner = src
+                break
+        if owner is None:
+            raise SystemExit(f"asic_ppa: no source in this block defines {name}")
+        (out_dir / f"{name}.sv").write_text(
+            f"// Generated by ppa/flows/asic_ppa.py: a black-box stand-in for {name},\n"
+            f"// taken from {owner}'s header so the port list cannot drift.\n"
+            "(* blackbox *)\n" + module_header(ROOT / owner, name) + "\nendmodule\n")
+        dropped.append(owner)
+    return out_dir, [s for s in sources if s not in dropped]
+
+
 def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
                  toolchain: str = "docker", params: list[str] | None = None,
-                 netlist_dir: str = "build/ppa") -> str:
+                 netlist_dir: str = "build/ppa", libdir: str | None = None) -> str:
     reads = " ".join(sources)
     # -G overrides a module parameter for the measurement, which is how a structural question - how
     # much of the frontier is its query count, how much of the memory unit is its beat buffer - gets
@@ -225,6 +300,9 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
     # the report; the committed CSV keeps the default-geometry rows.
     g = "".join(f" -G {p}" for p in (params or []) if p)
     lib = lib_path(pdk, toolchain)
+    # A block with black-boxed parts is read with `--libdir`: the elaborator looks there for
+    # the modules it cannot find in the block's own sources, and finds the stub.
+    ld = f" --libdir {libdir}" if libdir else ""
     # The netlist is named after the point it belongs to, so two parameter points of the same
     # block do not overwrite each other's netlist: the geometry sweep measures PHYS=64..192 of
     # one block, and the timing flow maps the same points again.
@@ -238,7 +316,7 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
         # declared next to the logic that owns them, and rewriting that layout to satisfy a linter
         # is a bigger change than this measurement needs. The relaxation is stated here rather than
         # hidden, and it is the only one the flow uses.
-        f"read_slang --allow-use-before-declare --unroll-limit=100000 -DSXRV_SYNTH -Irtl/sxrv{g} --top {top} "
+        f"read_slang{ld} --allow-use-before-declare --unroll-limit=100000 -DSXRV_SYNTH -Irtl/sxrv{g} --top {top} "
         f"rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_int_pkg.sv "
         f"{reads}",
         f"hierarchy -top {top}",
@@ -429,6 +507,15 @@ def main(argv: list[str] | None = None) -> int:
         for top in blocks:
             sources, budget_rows, caveat = BLOCKS[top]
             budget_row = "+".join(budget_rows)
+            # A block whose parts are macros on a target node is measured with those parts
+            # blackboxed: the stub is generated from the real module's header and the real
+            # file is dropped from the read, so the elaborated design has the macro's real
+            # interface and nothing of its interior.
+            libdir = None
+            if top in BLACKBOX_MODULES:
+                stub_dir, sources = write_blackbox_stubs(BLACKBOX_MODULES[top], sources,
+                                                          BUILD / "stubs")
+                libdir = str(stub_dir.relative_to(ROOT))
             # Parameter overrides are experiments: give each one its own script and log so
             # multiple candidate mappings can run side by side without overwriting evidence.
             tag = ""
@@ -443,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 script = BUILD / f"{top}{tag}_{pname}.ys"
                 script.write_text(yosys_script(top, sources, pdk, delay, toolchain, args.param,
-                                              str(args.netlist_dir)))
+                                              str(args.netlist_dir), libdir))
                 out = run_in_container(
                     f"yosys -s {script.relative_to(ROOT)} 2>&1 | tee {log.relative_to(ROOT)}",
                     check=False, toolchain=toolchain)

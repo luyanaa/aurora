@@ -21,3 +21,5 @@ sxrv_vrf,sky130,,200.0,0,0,0.0,3.7536,0,0.0,host,,one lane's register file as st
 sxrv_vrf,ihp-sg13g2,,303.0,0,0,0.0,7.2576,0,0.0,host,,one lane's register file as standard cells; a real implementation is an SRAM macro,failed
 sxrv_mxu,sky130,,200.0,0,0,0.0,3.7536,0,0.0,host,,"the matrix unit: the operand buffers, the tile map, the compute array and the accumulator pool, without the DMA engine that feeds it",failed
 sxrv_mxu,ihp-sg13g2,,303.0,0,0,0.0,7.2576,0,0.0,host,,"the matrix unit: the operand buffers, the tile map, the compute array and the accumulator pool, without the DMA engine that feeds it",failed
+sxrv_lane,sky130,,200.0,107345,4102,751330.6,3.7536,200163,200.2,host,,"one lane's datapath: the integer pipe, the SFU lane and the FP interface, with the register file and the FP arithmetic black-boxed as macros",ok
+sxrv_lane,ihp-sg13g2,,303.0,118222,4102,1365504.5,7.2576,188148,188.1,host,,"one lane's datapath: the integer pipe, the SFU lane and the FP interface, with the register file and the FP arithmetic black-boxed as macros",ok

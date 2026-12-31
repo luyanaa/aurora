@@ -12,7 +12,10 @@ What this flow does, per point:
        `build/ppa/<block>_<pdk>_<libcell>.v`;
     2. rewrite that netlist with `write_verilog -simple-lhs`, because OpenSTA's
        structural Verilog reader cannot parse a concatenation on the left of an
-       `assign` and the mapper emits several;
+       `assign` and the mapper emits several; instances of cell types that are not in the
+       library - the black-boxed macros of a block such as `sxrv_lane` - are deleted in
+       the same step, so the paths are the mapped logic between the macros and a path
+       that begins or ends at a macro pin is not timed;
     3. constrain one clock - `create_clock` on `clk_i` at the period the mapper was
        given (the PDK's ABC delay target) - and analyse the netlist with OpenSTA;
     4. record the worst slack, the total negative slack and the length of the worst
@@ -176,22 +179,45 @@ def map_block(pdk: str, block: str, param: str | None, toolchain: str,
     return netlist, "ok"
 
 
-def simple_lhs(netlist: pathlib.Path, out: pathlib.Path) -> bool:
+def simple_lhs(netlist: pathlib.Path, out: pathlib.Path,
+               known_cells: set[str] | None = None) -> bool:
     """Rewrite the netlist without left-hand-side concatenations.
 
     OpenSTA's structural Verilog reader stops at `assign { a[3:0], b[1:0] } = ...`,
     and the mapper emits exactly that for the constant-driven output ports.  Reading
     the netlist back into yosys and writing it with `-simple-lhs` is the cheapest
     fix that does not touch the mapping flow.
+
+    With `known_cells` (the liberty cell names), instances of any other cell type are
+    deleted before the write.  Those are the black boxes of a block whose macros are
+    not mapped: a unit with no timing model cannot be traversed, and leaving the
+    instance in the file makes OpenSTA either refuse the parameterised instance or
+    report an unconstrained endpoint as -INF.  Deleting the instance makes the
+    boundary explicit - the path stops at the logic, the macro is outside the
+    measurement - and the report says so.
     """
-    script = (f"read_verilog {netlist.relative_to(ROOT)}; "
-              f"write_verilog -noattr -noexpr -simple-lhs {out.relative_to(ROOT)}")
+    script = f"read_verilog {netlist.relative_to(ROOT)}; "
+    if known_cells:
+        unknown = sorted(netlist_cell_types(netlist) - known_cells)
+        if unknown:
+            script += "delete " + " ".join(f"t:{t}" for t in unknown) + "; "
+    script += f"write_verilog -noattr -noexpr -simple-lhs {out.relative_to(ROOT)}"
     yosys = shutil.which("yosys")
     if not yosys:
         raise SystemExit("yosys not found on PATH")
     proc = subprocess.run([yosys, "-p", script], cwd=ROOT, capture_output=True, text=True,
                           env=host_env())
     return proc.returncode == 0 and out.exists()
+
+
+def netlist_cell_types(netlist: pathlib.Path) -> set[str]:
+    """Every cell type instantiated in a mapped netlist, parameterised ones included."""
+    types: set[str] = set()
+    for line in netlist.read_text(errors="ignore").splitlines():
+        m = re.match(r"^  ([A-Za-z_]\w*)\s+(?:#\(|[\w\\\[\]$]+\s*\()", line)
+        if m:
+            types.add(m.group(1))
+    return types
 
 
 def liberty_caps(lib: pathlib.Path) -> tuple[dict[str, float], float]:
@@ -251,10 +277,11 @@ def switched_capacitance(netlist: pathlib.Path, caps: dict[str, float]) -> tuple
 
 
 def analyse(netlist: pathlib.Path, top: str, pdk: dict, period_ns: float, sta: str,
-            workdir: pathlib.Path) -> tuple[dict, str]:
+            workdir: pathlib.Path,
+            known_cells: set[str] | None = None) -> tuple[dict, str]:
     """Run OpenSTA on one netlist and parse the numbers it reports."""
     simple = workdir / f"{netlist.stem}_simple.v"
-    if not simple_lhs(netlist, simple):
+    if not simple_lhs(netlist, simple, known_cells):
         return {}, "failed"
     sdc = workdir / f"{netlist.stem}.sdc"
     sdc.write_text(
@@ -404,10 +431,11 @@ def main(argv: list[str] | None = None) -> int:
         if netlist is not None:
             work = BUILD
             work.mkdir(parents=True, exist_ok=True)
-            got, status = analyse(netlist, block, asic_ppa.PDKS[pdk], period_ns, sta, work)
+            caps, voltage = liberty_caps(pathlib.Path(asic_ppa.lib_path(asic_ppa.PDKS[pdk], "host")))
+            got, status = analyse(netlist, block, asic_ppa.PDKS[pdk], period_ns, sta, work,
+                                  set(caps))
             row.update({k: v for k, v in got.items()})
             row["status"] = status
-            caps, voltage = liberty_caps(pathlib.Path(asic_ppa.lib_path(asic_ppa.PDKS[pdk], "host")))
             cap_ff, n_cells = switched_capacitance(netlist, caps)
             row["cap_ff"] = round(cap_ff, 1)
             # P = alpha * C * V^2 * f, with alpha = 1 (every node toggling every cycle)

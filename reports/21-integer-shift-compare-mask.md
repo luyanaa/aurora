@@ -4618,11 +4618,15 @@ once.  Three ingredients are needed for one, and this repository has two of them
 
 **The per-engine switched capacitance** is measured: §21.59's `cap_ff` column is the sum
 of the library's input-pin capacitances over a block's mapped instances, which is the
-capacitance that would be switched if every node toggled every cycle (alpha = 1).  For
-the three vector-side blocks that map, in sky130, that is 182.3 fF for the SFU lane
-(path B), 334.6 fF for the integer pipe and 150.0 fF for the group-score block - 666.9 fF
-per lane of *measured* vector-side load capacitance, and that is a lower bound because the
-lane's own logic and the register file do not map.
+capacitance that would be switched if every node toggled every cycle (alpha = 1).  The
+whole lane now maps (§21.60), with the register file and the FP arithmetic black-boxed,
+so the per-lane figure is the lane's own: **718.9 fF** in sky130 and **979.3 fF** in IHP
+sg13g2.  The three vector-side blocks that were measurable on their own - the SFU lane
+(path B) at 182.3 fF, the integer pipe at 334.6 fF and the group-score block at 150.0 fF -
+are 666.9 fF of that, 93 %, and the remaining 52.0 fF (7 %) is the lane's own logic: the
+element policy, the control and the pipeline registers.  The two black boxes are outside
+the number, so it is still a lower bound on the lane's load, by the register file's and
+the FP unit's own capacitance.
 
 **The concurrency itself is measured, as a duty cycle.**  The attention bench counts the
 cycles each engine is busy and the cycles each *pair* is busy at the same time
@@ -4647,9 +4651,11 @@ all: the panel fetch happens in the windows where the vector unit has nothing to
 duty-cycle-weighted version of the same sum, and the vector engine dominates it because
 the matrix engine is idle for 90 % of the cycles.  In sky130 at the mapper's 200 MHz
 target, the *measured* vector-side load alone gives an alpha = 1 bound of
-666.9 fF × 1.8² × 200 MHz = **0.43 mW per lane** while the vector unit is busy; weighted
-by its 98 % duty cycle that is 0.42 mW over the kernel, and the 8.9 % of the cycles in
-which the matrix engine is also busy carry its load on top of it.
+718.9 fF × 1.8² × 200 MHz = **0.466 mW per lane** while the vector unit is busy; weighted
+by its 98 % duty cycle that is 0.456 mW over the kernel, and the 8.9 % of the cycles in
+which the matrix engine is also busy carry its load on top of it.  The same bound for the
+IHP lane is 979.3 fF × 1.2² × 303 MHz = **0.427 mW** - a lower number at a higher clock,
+because that library's supply is lower.
 
 **The matrix engine's own capacitance is not in that number, and the reason is worth
 stating.**  The matrix unit (`sxrv_mxu`: the operand buffers, the tile map, the compute
@@ -4665,12 +4671,16 @@ needed to close it.
 
 ### 21.58.7 Boundaries
 
-**The lane is not measured, and cannot be.**  `sxrv_lane` instantiates the behavioural
-`sxrv_fp_macro`, whose arithmetic is written in `real` types; there is no synthesizable
-FP macro in this repository, so the lane has no netlist.  The full-lane critical path the
-review asks for is therefore not measurable here, and the nearest proxies are the two SFU
-lanes (§21.58.2) and the integer pipe (§21.58.3), both of which are mapped and timed in
-§21.59.  A target-node implementation with a real FP macro would have to be measured
+**The lane is measured now, with two black boxes in it.**  `sxrv_lane` instantiates the
+behavioural `sxrv_fp_macro`, whose arithmetic is written in `real` types, and the
+register file, which is a memory; neither maps, and until now that meant the lane had no
+netlist at all.  The flow now black-boxes them (§21.60): a stub generated from each
+real module's header is handed to the mapper in place of the module, so the lane's
+mapped logic - the integer pipe, the SFU lane, the group-score block, the element policy
+and the lane's control - is measured, while a path that begins or ends at a macro pin is
+not timed and the macros' own area and capacitance are not in the lane's.  The full-lane
+critical path the review asks for is therefore measured *for the mapped logic*, and a
+target-node implementation with a real FP macro and a real SRAM would have to be measured
 again.
 
 **The matrix engine's area and capacitance are not measured.**  `sxrv_mxu` does not
@@ -4752,6 +4762,7 @@ measured.
 | `sxrv_int_mul` | sky130 | default | 5.0 | - | - | - | - | 234.0 | 0.0008 |
 | `sxrv_int_pipe` | sky130 | `MUL_IMPL=0` | 5.0 | -29.1238 | 34.1 | 92 / 89 | 0.43 | 334.6 | 0.0011 |
 | `sxrv_int_pipe` | sky130 | `MUL_IMPL=1` | 5.0 | -36.3496 | 41.3 | 61 / 58 | 0.54 | 360.7 | 0.0012 |
+| `sxrv_lane` | sky130 | default | 5.0 | -67.4349 | 72.4 | 254 / 251 | 0.30 | 718.9 | 0.0023 |
 | `sxrv_rat` | sky130 | `PHYS=64` | 5.0 | -5.4281 | 10.4 | 34 / 31 | 0.16 | 114.4 | 0.0004 |
 | `sxrv_rat` | sky130 | `PHYS=96` | 5.0 | -5.5136 | 10.5 | 44 / 41 | 0.06 | 134.6 | 0.0004 |
 | `sxrv_rat` | sky130 | `PHYS=128` | 5.0 | -8.4306 | 13.4 | 40 / 37 | 0.31 | 154.9 | 0.0005 |
@@ -4765,6 +4776,7 @@ measured.
 | `sxrv_int_mul` | IHP sg13g2 | default | 3.3 | - | - | - | - | 311.6 | 0.0004 |
 | `sxrv_int_pipe` | IHP sg13g2 | `MUL_IMPL=0` | 3.3 | -30.5475 | 33.8 | 106 / 106 | 1.05 | 447.2 | 0.0006 |
 | `sxrv_int_pipe` | IHP sg13g2 | `MUL_IMPL=1` | 3.3 | -24.7575 | 28.1 | 144 / 144 | 0.46 | 482.9 | 0.0007 |
+| `sxrv_lane` | IHP sg13g2 | default | 3.3 | -109.6284 | 112.9 | 31 / 31 | 2.25 | 979.3 | 0.0014 |
 | `sxrv_rat` | IHP sg13g2 | `PHYS=64` | 3.3 | -6.5440 | 9.8 | 38 / 38 | 0.10 | 152.8 | 0.0002 |
 | `sxrv_rat` | IHP sg13g2 | `PHYS=96` | 3.3 | -7.0693 | 10.4 | 48 / 48 | 0.11 | 181.3 | 0.0003 |
 | `sxrv_rat` | IHP sg13g2 | `PHYS=128` | 3.3 | -10.6967 | 14.0 | 41 / 41 | 0.66 | 204.0 | 0.0003 |
@@ -4887,3 +4899,120 @@ and their timing is not, because there is nothing to time.
 capacitance at alpha = 1, and §21.58.6 combines it with a measured duty cycle to give
 an estimate of the *concurrency* between the matrix and the vector engines.  Neither is
 a target-node power figure, and this repository has no flow that could produce one.
+
+## 21.60 The whole lane, mapped
+
+The review asks for "the full lane's critical path", and until now this repository could
+not answer it: `sxrv_lane` instantiates a behavioural FP macro and a register file, and
+the mapper can do neither, so the lane had no netlist at all.  The way out is not to
+leave the two out - that is what "no netlist" means - but to put a box around them and
+measure everything around the box, and then to say exactly what the box hides.
+
+### 21.60.1 Two black boxes, not two omissions
+
+`ppa/flows/asic_ppa.py` has a black-box path now.  For a block whose sources name a
+module the mapper cannot handle, the flow writes a stub for that module into a library
+directory and hands yosys that directory (`read_slang --libdir`).  The stub is generated
+at run time from the *real* module's header - its parameter list and its ports - so a
+change to the port list breaks the mapping instead of silently changing the netlist,
+and it carries `(* blackbox *)`, so the mapper keeps the instance and invents no logic
+for it.
+
+For the lane the two boxes are `sxrv_fp_macro` - the FP arithmetic, written in `real`
+types - and `sxrv_vrf`, the register file.  Everything else in the lane maps: the
+integer pipe, the SFU lane, the group-score block, the element policy, the lane's own
+control and its pipeline registers.
+
+Two consequences, and both are boundaries rather than results:
+
+* **A path that begins or ends at a macro pin is not timed.**  OpenSTA's structural
+  Verilog reader cannot parse a parameterised instance, and it creates `-INF` endpoints
+  for a module it does not know, so the timing flow now deletes the instances whose
+  cell type is not in the Liberty file before it writes the netlist for OpenSTA.  The
+  reported path is the worst path *in the mapped logic*, and a path through the FP unit
+  or through the register file is not in the set at all.
+* **The macros' area and capacitance are not in the lane's.**  200.2 kGE is the lane's
+  mapped logic; the FP arithmetic and the 128 kbit register file are outside it.
+
+### 21.60.2 The area
+
+| PDK | cells | FFs | area (µm²) | NAND2 (µm²) | kGE |
+|---|---|---|---|---|---|
+| sky130 fd_sc_hd | 107 345 | 4 102 | 751 330.6 | 3.7536 | **200.2** |
+| IHP sg13g2 | 118 222 | 4 102 | 1 365 504.5 | 7.2576 | **188.1** |
+
+The lane's geometry is the machine's: 64 registers of 64 elements of 64 bits, an SFU
+lane in path B (the PWL arithmetic), the segmented multiplier (`MUL_IMPL=0`), and the
+group-score block with the cross-lane arbitration.
+
+The three leaves §21.58 measured on their own are 92 % of it: the integer pipe at
+49 741 cells, the SFU's path-B lane at 27 678 and the group-score block at 21 282 are
+98 701 of the lane's 107 345.  The 8 644 cells in between (8 %) are the lane's own
+logic - the element policy, the control, the mask assembly and the pipeline registers
+- or the difference between mapping a leaf alone and mapping it in context, where ABC
+can merge logic across the boundary.  The split is not measured, so 8 644 cells is an
+upper bound on the lane's own logic, and it is the first honest statement of what the
+lane costs *over* the sum of its parts.  In registers the gap is larger: the three
+leaves have 1 719 FFs (1 053 + 238 + 428) against the lane's 4 102, so the lane itself
+owns 2 383 registers - its pipeline, its eight-entry FP queue and its control state.
+
+### 21.60.3 The timing, and the two paths
+
+| PDK | period (ns) | WNS (ns) | path (ns) | cells / levels | largest load (pF) | switched capacitance (fF) |
+|---|---|---|---|---|---|---|
+| sky130 fd_sc_hd | 5.0 | -67.4349 | 72.4349 | 254 / 251 | 0.3026 | 718.9 |
+| IHP sg13g2 | 3.3 | -109.6284 | 112.9284 | 31 / 31 | 2.2514 | 979.3 |
+
+Both rows are reproducible: two independent runs of the timing flow on each library
+returned the same worst slack, the same path and the same capacitance to the last
+digit.
+
+**The two libraries' worst paths are different structures, and the difference is the
+point.**  In sky130 the worst path is the SFU's PWL divider: from
+`u_sfu.gen_pwl.u_impl.state_q[0]` to `u_sfu.gen_pwl.u_impl.res_q[21]`, 251 logic
+levels, the restoring-division residue network 21 bits deep, 72.4 ns.  It is a *logic*
+path: the largest single delay on it is 4.2 ns and the other 250 cells share the rest,
+which is what a deep chain looks like.
+
+In IHP the worst path is 33 levels and 112.9 ns, and it is a *load* path.  Two drivers
+carry 94.2 ns of the 112.8 - 83 % - because the nets they drive have 393 and 399 loads:
+the lane's control and select words, fanned out to every element of the SFU's 64 lanes
+with no buffering.  The same netlist's `flush_i` alone has 330 loads and `fp_q_rd[0]`
+331, and the three largest fanouts in the whole lane are 399, 393 and 365.
+
+So the same RTL, in two libraries, produces two different critical paths: one deep and
+logic-bound, one shallow and fanout-bound.  A design that buffers its control fanout
+would move the IHP number by an order of magnitude and leave the sky130 number nearly
+where it is.  This is the same lesson as the issue queue's path in §21.59.3, and it is
+why the cells and the levels are the durable part of this table and the nanoseconds are
+not.
+
+### 21.60.4 What the lane's capacitance says about §21.58.6
+
+The concurrency estimate in §21.58.6 was built from three leaves plus a statement that
+the lane itself was missing.  The lane's own number is measured now: 718.9 fF in sky130
+against the leaves' 666.9 fF - the 7.8 % that is the lane's own logic - and 979.3 fF
+in IHP.  At the two libraries' mapper targets the alpha = 1 bound of §21.59.4 is
+therefore **0.466 mW per lane** in sky130 at 200 MHz and **0.427 mW** in IHP at 303 MHz,
+and the duty-cycle-weighted vector-side figure over the attention kernel is 0.456 mW
+at the measured 98 % vector duty.
+
+The matrix engine's half of that sum is still missing: `sxrv_mxu` does not map on either
+library (§21.58.6), so the concurrency estimate still has one measured term and one
+bounded one.
+
+### 21.60.5 Boundaries
+
+**The two black boxes are outside every number in this section.**  No path through the
+FP macro or the register file is timed, and neither one's area nor its capacitance is in
+the lane's 200.2 kGE or 718.9 fF.  On a target node the FP arithmetic would be a hard
+macro or a synthesised unit and the register file a compiled SRAM, and both would change
+the lane's critical path - the register file's most of all, because it sits between the
+lane's write and read ports.
+
+**This is still not a target-node timing analysis.**  No target Liberty, no SRAM
+models, no SDC and no wire model; the period is the mapper's target and the slack is
+not a frequency the design achieves (§21.59.5).
+
+**This is one lane of eight.**  A core has eight lanes and the die has four cores, so
+the die's vector-side load is 32 times this, and the register file's share is per lane.
