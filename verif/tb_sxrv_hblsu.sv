@@ -323,6 +323,24 @@ module tb_hblsu_env #(
   // store with st_b_pend already zero.
   assign bvalid_m    = bvalid && !b_hold;
 
+  // Test-only BRESP error injection. The memory model always answers OKAY, so the store
+  // fault path has a hook that can substitute SLVERR/DECERR on the B response of one chosen
+  // lane once, while leaving the handshake and the model's own view of it intact.
+  logic              b_err_arm;
+  logic [1:0]        b_err_code;
+  int unsigned       b_err_lane;
+  logic              b_err_fired;
+  logic              b_err_hit;
+  logic [1:0]        bresp_dut;
+  assign b_err_hit  = b_err_arm && bvalid_m &&
+                      (int'(bid[$clog2(LANES)-1:0]) == b_err_lane) && !b_err_fired;
+  assign bresp_dut  = b_err_hit ? b_err_code : bresp;
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni)                    b_err_fired <= 1'b0;
+    else if (!b_err_arm)            b_err_fired <= 1'b0;
+    else if (b_err_hit && bready)   b_err_fired <= 1'b1;
+  end
+
 
   logic [AXI_DATA_W-1:0]   wdata;
   logic [AXI_DATA_W/8-1:0] wstrb;
@@ -514,7 +532,7 @@ module tb_hblsu_env #(
       .axi_wvalid_o   (wvalid),
       .axi_wready_i   (wready),
       .axi_bid_i      (bid),
-      .axi_bresp_i    (bresp),
+      .axi_bresp_i    (bresp_dut),
       .axi_bvalid_i   (bvalid_m),
       .axi_bready_o   (bready)
   );
@@ -715,6 +733,53 @@ module tb_hblsu_env #(
     return t;
   endfunction
 
+  // Prestart geometry: elements below vstart are not part of the operation. A lane's first
+  // active beat is the beat containing its prestart boundary, or its beat count when every
+  // element is prestart; the traffic budget and the monitor's AW/AR cursors both start there.
+  function automatic int unsigned vl_lane_pre(input int unsigned vstart, input int unsigned l);
+    int unsigned first;
+    first = l * ELEMS;
+    if (vstart <= first) return 0;
+    return ((vstart - first) > ELEMS) ? ELEMS : (vstart - first);
+  endfunction
+
+  function automatic int unsigned vl_lane_start_beat(input int unsigned vl, input int unsigned vstart,
+                                                     input int unsigned l);
+    int unsigned ne, pre;
+    ne  = vl_lane_elems(vl, l);
+    pre = vl_lane_pre(vstart, l);
+    if (pre >= ne) return vl_lane_beats(vl, l);
+    return pre / EPB;
+  endfunction
+
+  function automatic int unsigned vl_op_beats_v(input int unsigned vl, input int unsigned vstart);
+    int unsigned t;
+    t = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      t = t + (vl_lane_beats(vl, l) - vl_lane_start_beat(vl, vstart, l));
+    return t;
+  endfunction
+
+  function automatic int unsigned vl_op_bursts_at_v(input logic [63:0] base, input int unsigned vl,
+                                                    input int unsigned vstart);
+    int unsigned t, left, cut, sb;
+    logic [63:0] addr;
+    t = 0;
+    for (int unsigned l = 0; l < LANES; l++) begin
+      sb   = vl_lane_start_beat(vl, vstart, l);
+      left = vl_lane_beats(vl, l) - sb;
+      addr = base + 64'(l * ELEMS * 8) + 64'(sb) * 64'(AXI_DATA_W / 8);
+      while (left != 0) begin
+        cut = beats_to_page_end(addr);
+        if (cut > left) cut = left;
+        left = left - cut;
+        addr = addr + 64'(cut) * 64'(AXI_DATA_W / 8);
+        t = t + 1;
+      end
+    end
+    return t;
+  endfunction
+
   // The strobe a beat may carry: the whole bus, except on a lane's last beat, where only
   // the elements below vl are legal and the rest of the beat must not be written.
   function automatic logic [AXI_DATA_W/8-1:0] vl_wstrb(input int unsigned vl,
@@ -727,6 +792,20 @@ module tb_hblsu_env #(
       valid = vl_lane_elems(vl, l) - beat * EPB;
       for (int unsigned k = 0; k < EPB; k++) m[k*8 +: 8] = (k < valid) ? 8'hFF : 8'h00;
     end
+    return m;
+  endfunction
+
+  // The same strobe with prestart elements cleared: `beat` is the lane's absolute beat index.
+  function automatic logic [AXI_DATA_W/8-1:0] vl_wstrb_pre(input int unsigned vl,
+                                                           input int unsigned vstart,
+                                                           input int unsigned l,
+                                                           input int unsigned beat);
+    logic [AXI_DATA_W/8-1:0] m;
+    int unsigned pre;
+    m   = vl_wstrb(vl, l, beat);
+    pre = vl_lane_pre(vstart, l);
+    for (int unsigned k = 0; k < EPB; k++)
+      if (((beat * EPB) + k) < pre) m[k*8 +: 8] = 8'h00;
     return m;
   endfunction
 
@@ -829,6 +908,7 @@ module tb_hblsu_env #(
   // accumulated per accepted operation instead of assumed to be LANES * BEATS, so a short
   // operation is held to its own smaller budget and not excused from the check.
   int unsigned           axi_vl;
+  int unsigned           axi_vstart;
   // Per-lane read cursors: with the page split a lane's window may take more than one burst,
   // so the monitor tracks where each lane's next burst must start and how many beats it still
   // owes, rather than assuming one burst per lane.
@@ -845,6 +925,7 @@ module tb_hblsu_env #(
   always @(negedge clk_i) begin
     if (!rst_ni) begin
       axi_vl        <= 0;
+      axi_vstart    <= 0;
       w_owner       <= 0;
       exp_r_beats   <= 0;
       exp_w_beats   <= 0;
@@ -853,23 +934,31 @@ module tb_hblsu_env #(
       exp_b_resps   <= 0;
       for (int unsigned l = 0; l < LANES; l++) w_len[l] <= 0;
     end else if (req_valid && req_ready) begin
-      axi_vl <= int'(req.vl);
+      axi_vl     <= int'(req.vl);
+      axi_vstart <= int'(req.vstart);
       for (int unsigned l = 0; l < LANES; l++) begin
-        ar_left[l] <= 9'(vl_lane_beats(int'(req.vl), l));
-        ar_next[l] <= req.rs1 + 64'(l * ELEMS * 8);
-        aw_left[l] <= 9'(vl_lane_beats(int'(req.vl), l));
-        aw_next[l] <= req.rs1 + 64'(l * ELEMS * 8);
+        int unsigned sb;
+        sb = vl_lane_start_beat(int'(req.vl), int'(req.vstart), l);
+        ar_left[l] <= 9'(vl_lane_beats(int'(req.vl), l) - sb);
+        ar_next[l] <= req.rs1 + 64'(l * ELEMS * 8)
+                      + 64'(sb) * 64'(AXI_DATA_W / 8);
+        aw_left[l] <= 9'(vl_lane_beats(int'(req.vl), l) - sb);
+        aw_next[l] <= req.rs1 + 64'(l * ELEMS * 8)
+                      + 64'(sb) * 64'(AXI_DATA_W / 8);
       end
       if (req.op == sxrv_pkg::OP_VLD) begin
         // Split-aware: a lane window that straddles a page boundary owes two bursts, so the
         // budget is a function of the base as well as of vl.
-        exp_ar_bursts <= exp_ar_bursts + vl_op_bursts_at(req.rs1, int'(req.vl));
-        exp_r_beats   <= exp_r_beats + vl_op_beats(int'(req.vl));
+        exp_ar_bursts <= exp_ar_bursts + vl_op_bursts_at_v(req.rs1, int'(req.vl),
+                                                           int'(req.vstart));
+        exp_r_beats   <= exp_r_beats + vl_op_beats_v(int'(req.vl), int'(req.vstart));
       end else begin
-        exp_aw_bursts <= exp_aw_bursts + vl_op_bursts_at(req.rs1, int'(req.vl));
-        exp_w_beats   <= exp_w_beats + vl_op_beats(int'(req.vl));
+        exp_aw_bursts <= exp_aw_bursts + vl_op_bursts_at_v(req.rs1, int'(req.vl),
+                                                           int'(req.vstart));
+        exp_w_beats   <= exp_w_beats + vl_op_beats_v(int'(req.vl), int'(req.vstart));
         // One B per address phase, so the split shows up here as well.
-        exp_b_resps   <= exp_b_resps + vl_op_bursts_at(req.rs1, int'(req.vl));
+        exp_b_resps   <= exp_b_resps + vl_op_bursts_at_v(req.rs1, int'(req.vl),
+                                                         int'(req.vstart));
       end
     end
   end
@@ -970,8 +1059,14 @@ module tb_hblsu_env #(
           wr_owed <= wr_owed - 32'(1);
           if (wlast != (32'(w_pos) == w_len[w_owner])) axi_w_bad <= axi_w_bad + 1;
           // Byte-exact strobes: the whole bus on every beat but this lane's last, where
-          // only the elements below vl may be written.
-          if (wstrb != vl_wstrb(axi_vl, w_owner, 32'(w_pos))) axi_w_bad <= axi_w_bad + 1;
+          // only the elements below vl may be written, and the prestart elements of the
+          // first beat are never strobed.
+          begin
+            int unsigned abs_beat;
+            abs_beat = vl_lane_start_beat(axi_vl, axi_vstart, w_owner) + int'(w_pos);
+            if (wstrb != vl_wstrb_pre(axi_vl, axi_vstart, w_owner, abs_beat))
+              axi_w_bad <= axi_w_bad + 1;
+          end
         end
         w_pos <= w_pos + 8'(1);
       end
@@ -997,7 +1092,7 @@ module tb_hblsu_env #(
                            input bit sew32 = 1'b0, input bit masked = 1'b0,
                            input int unsigned mask_reg = 0, input bit vma = 1'b1,
                            input int unsigned lmul = 1, input int unsigned vreg_hi = 0,
-                           input int unsigned acc_hi = 0);
+                           input int unsigned acc_hi = 0, input int unsigned vstart = 0);
     req       = '0;
     req.op    = is_store ? sxrv_pkg::OP_VST : sxrv_pkg::OP_VLD;
     req.fu    = sxrv_pkg::FU_HBLSU;
@@ -1005,6 +1100,7 @@ module tb_hblsu_env #(
     req.idx   = sxrv_pkg::IDX_W'(idx);
     req.xid   = sxrv_pkg::XID_W'(req_xid);
     req.vl    = 64'(vl);
+    req.vstart = 16'(vstart);
     // e64, LMUL 1, and the tail policy: bit 6 is vta, 1 = tail-agnostic (the toolchain default,
     // where the tail of the destination is architecturally unspecified) and 0 = tail-undisturbed,
     // where the unit has to copy the tail out of the old mapping.
@@ -1171,7 +1267,8 @@ module tb_hblsu_env #(
                           input int unsigned vl = VL_ELEMS,
                           input bit masked = 1'b0, input int unsigned mask_reg = 0,
                           input bit vma = 1'b1, input int unsigned lmul = 1,
-                          input int unsigned vreg_hi = 0, input int unsigned acc_hi = 0);
+                          input int unsigned vreg_hi = 0, input int unsigned acc_hi = 0,
+                          input int unsigned vstart = 0);
     bit acc, quiet;
     int unsigned c0, rb0, wb0, ra0, wa0, ba0;
     ok  = 1'b0;
@@ -1183,7 +1280,7 @@ module tb_hblsu_env #(
     ba0 = axi_b_resps;
     @(negedge clk_i);
     drive_req(is_store, base, vreg, idx, vl, 1'b1, 0, 1'b0, masked, mask_reg, vma,
-              lmul, vreg_hi, acc_hi);
+              lmul, vreg_hi, acc_hi, vstart);
     wait_accept(acc);
     for (int unsigned n = 0; n < DONE_BUDGET; n++) begin
       if (done_valid) begin
@@ -1356,6 +1453,9 @@ module tb_hblsu_env #(
     w_hold_period  = 0;
     w_hold_cycles  = 0;
     b_hold_len     = 0;
+    b_err_arm      = 1'b0;
+    b_err_code     = 2'b00;
+    b_err_lane     = 0;
     n_stores   = 0;
     n_loads    = 0;
 
@@ -2699,6 +2799,97 @@ module tb_hblsu_env #(
           ok && (bad_lo == 0) && (bad_hi == 0) && (meas_wbeats == 1) && (meas_wbursts == 1));
   endtask
 
+  // ---------------------------------------------------------------------------
+  // Store prestart and write-side bus errors
+  //
+  // The store path's two former boundaries: a non-zero request vstart must leave the
+  // elements below it untouched and start the address/data stream in the beat containing
+  // it, and a non-OKAY BRESP must become a precise store access fault (cause 7) after the
+  // remaining outstanding bursts are quiesced rather than a simulation abort.
+  // ---------------------------------------------------------------------------
+  task automatic store_prestart_bresp_test();
+    bit ok;
+    int unsigned bad_lo, bad_mid, bad_hi, checked;
+    int unsigned awbad0, wbad0, bbad0;
+    logic [7:0]  b;
+    logic [63:0] exp;
+    localparam logic [63:0] PB = 64'h0000_0000_0001_6000;
+    localparam logic [63:0] BB = 64'h0000_0000_0001_8000;
+    localparam int unsigned PVL = 48;
+    localparam int unsigned PVS = 13;
+
+    // ---- store with vstart = 13 and vl = 48: lanes own elements 0..31 and 32..47.
+    // Lane 0's first beat (elements 0..7) is entirely prestart and must not be addressed,
+    // beat 1 holds elements 8..15 and must strobe off 8..12, and lane 1 is all active.
+    // The poison is snapshotted for the whole region so the below-vstart and past-vl
+    // checks are before/after comparisons rather than assumptions.
+    for (int unsigned i = 0; i < REGION_BYTES; i++) mem_poke_port(PB + 64'(i), 8'hEE);
+    region_snapshot(PB);
+    fill_vreg(VREG_A, 64'h0000_0000_0001_1000, 64'd3);
+    awbad0 = axi_aw_bad;
+    wbad0  = axi_w_bad;
+    bbad0  = axi_b_bad;
+    run_op_x(1'b1, PB, VREG_A, 51, 1'b0, ok, PVL, 1'b0, 0, 1'b1, 1, 0, 0, PVS);
+    check("store prestart (vstart=13) completes without a fault and reports vstart 0",
+          ok && (last_done.fault == 1'b0) && (last_done.vstart == 16'd0));
+    bad_lo = 0;
+    bad_mid = 0;
+    bad_hi = 0;
+    checked = 0;
+    for (int unsigned i = 0; i < REGION_BYTES; i++) begin
+      mem_peek_port(PB + 64'(i), b);
+      checked = checked + 1;
+      if (i < PVS * 8) begin
+        if (b !== snap[i]) bad_lo = bad_lo + 1;
+      end else if (i < PVL * 8) begin
+        exp = 64'h0000_0000_0001_1000 + 64'(i / 8) * 64'd3;
+        if (b !== exp[(i % 8) * 8 +: 8]) bad_mid = bad_mid + 1;
+      end else if (b !== snap[i]) begin
+        bad_hi = bad_hi + 1;
+      end
+    end
+    check("store prestart leaves every byte below vstart untouched", bad_lo == 0);
+    check("store prestart writes elements vstart..vl-1 byte-exact",
+          (bad_mid == 0) && (checked == REGION_BYTES));
+    check("store prestart writes nothing at or past vl", bad_hi == 0);
+    check("store prestart uses 5 W beats in 2 AW bursts and 2 B responses",
+          (meas_wbeats == 5) && (meas_wbursts == 2) && (meas_bresps == 2));
+    check("store prestart keeps the AXI burst shape and strobes exact",
+          (axi_aw_bad == awbad0) && (axi_w_bad == wbad0) && (axi_b_bad == bbad0));
+
+    // ---- BRESP SLVERR and DECERR on lane 2's burst of a full store. The response is
+    // injected at the B handshake; the unit must complete with fault = 1, cause 7, the
+    // burst's first element as vstart and its address as tval, and quiesce the other
+    // outstanding write bursts instead of aborting the simulation.
+    for (int unsigned ci = 0; ci < 2; ci++) begin
+      automatic logic [1:0] code = (ci == 0) ? 2'b10 : 2'b11;
+      automatic string nm = (ci == 0) ? "SLVERR" : "DECERR";
+      automatic int unsigned lidx = 52 + ci;
+      for (int unsigned i = 0; i < REGION_BYTES; i++)
+        mem_poke_port(BB + 64'(i), 8'hEE);
+      fill_vreg(VREG_A, 64'h0000_0000_0002_0000 + 64'(ci) * 64'h100, 64'd7);
+      b_err_arm  = 1'b0;
+      b_err_code = code;
+      b_err_lane = 2;
+      @(negedge clk_i);
+      b_err_arm = 1'b1;
+      run_op_x(1'b1, BB, VREG_A, lidx, 1'b1, ok, VL_ELEMS);
+      b_err_arm = 1'b0;
+      check($sformatf("BRESP %s on a store completes with a fault and no simulation abort",
+                      nm), ok && b_err_fired);
+      check($sformatf("BRESP %s reports a precise store access fault (cause 7)", nm),
+            last_done.fault && (last_done.cause == 4'd7));
+      check($sformatf("BRESP %s names the faulting burst's address in tval", nm),
+            last_done.tval == (BB + 64'(2 * ELEMS * 8)));
+      check($sformatf("BRESP %s names the faulting element in vstart", nm),
+            last_done.vstart == 16'(2 * ELEMS));
+      check($sformatf("BRESP %s tval and vstart agree", nm),
+            last_done.tval == (BB + 8 * 64'(last_done.vstart)));
+      check($sformatf("BRESP %s quiesces outstanding bursts and returns idle", nm),
+            (i_dut.st_b_pend == '0) && !i_dut.busy_q && req_ready);
+    end
+  endtask
+
 endmodule
 
 // ---------------------------------------------------------------------------
@@ -2964,6 +3155,7 @@ module tb_sxrv_hblsu #(
     i_env4.kill_test();
     i_env4.store_commit_test();
     i_env4.vl_edge_test();
+    i_env4.store_prestart_bresp_test();
 
     axi_ram_direct_test();
 

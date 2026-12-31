@@ -59,10 +59,12 @@
 //   * AXI SLVERR/DECERR on a load R beat is converted to a precise load access fault
 //     (cause 5) with `tval` = the beat's address and `vstart` at the first active
 //     element of that beat; the unit quiesces the other outstanding bursts before
-//     completing.  Write-side bus errors remain a simulation check.
-//   * `vstart` prestart is honoured for loads: elements below vstart are not fetched
-//     and keep the old destination mapping, and the remaining elements resume normally.
-//     Store prestart (skipping elements below vstart) is still a boundary.
+//     completing. A non-OKAY store B response is converted the same way to a precise
+//     store access fault (cause 7) with `tval` = the burst's address and `vstart` at
+//     the first active element of that burst, and the remaining outstanding store
+//     bursts are quiesced before completion.
+//   * `vstart` prestart is honoured for loads and stores: elements below vstart are
+//     not fetched (load) or written (store), and the remaining elements resume normally.
 //
 // The strict path that serves those cases is a second engine, sharing address generation and access
 // checks with the HOLSU rather than becoming a third LSU. Until it exists, a caller that needs
@@ -478,6 +480,29 @@ module sxrv_hblsu #(
     end
   endfunction
 
+  // First beat of a lane that still has an active element: the beat containing the
+  // prestart boundary, or the lane's beat count when every element is below it.  The
+  // store side initialises its beat cursors to this so it neither drains, addresses nor
+  // writes beats entirely below vstart; a partial beat is strobed off per element.
+  function automatic logic [CNT_W-1:0] lane_start_beat(input logic [63:0] vl,
+                                                       input logic [63:0] pass_pre,
+                                                       input int unsigned lane,
+                                                       input logic [1:0] shift);
+    automatic int unsigned   cap = ELEMS << int'(shift);
+    automatic int unsigned   epl = 1 << int'(shift);
+    automatic logic [63:0]   first;
+    automatic logic [NW-1:0] ne, pre;
+    automatic logic [ELEM_W:0] ng;
+    begin
+      first = 64'(lane) * 64'(cap);
+      ne    = vl_lane_elems(vl, first, cap);
+      pre   = lane_prestart(pass_pre, lane, shift);
+      ng    = (ELEM_W + 1)'((int'(ne) + epl - 1) >> int'(shift));
+      if (int'(pre) >= int'(ne)) return beats_of(ng);
+      return CNT_W'(int'(pre) >> (SUB_W + int'(shift)));
+    end
+  endfunction
+
   // A beat/read error is converted to a precise load access fault rather than
   // asserted: the bus model answers DECERR outside its array, and a vector load
   // that reaches that address has to trap at the element it was about to fetch.
@@ -772,7 +797,13 @@ module sxrv_hblsu #(
   // after the last outstanding burst closes, so the unit cannot accept a new
   // operation while a late R beat still belongs to the old one.
   assign ar_stop      = flush_i || kill_q || err_q || err_now;
-  assign err_now      = r_fire && ld_active_q && op_ld_q && (axi_rresp_i != 2'b00);
+  // Both bus channels convert an error response into a precise architectural fault.
+  // A store's error is latched and reported the way a load's is; `st_stop` then blocks
+  // new write address phases while the bursts already offered on the wire finish.
+  assign err_now      = (r_fire && ld_active_q && op_ld_q && (axi_rresp_i != 2'b00)) ||
+                        (b_fire && st_active_q && !op_ld_q && (axi_bresp_i != 2'b00));
+  logic  st_stop;
+  assign st_stop      = (err_q || err_now) && !op_ld_q;
   // The quiesce is a *load* path: it waits for the bursts already on the wire to close. A store is not
   // quiesced but finished - its W beats continue because the commit's permission survives the kill (see
   // st_go_q) - so a store that reached this path would report a second completion for one operation. The
@@ -1256,6 +1287,17 @@ module sxrv_hblsu #(
   // One B per address phase, so a split lane is owed two: a flag would let the second response
   // arrive after the operation had already been declared done.
   logic [LANES-1:0][CNT_W-1:0] st_b_pend;
+  // First beat a lane still owes: the beat containing its prestart boundary, or its beat count
+  // when every element is prestart.  `st_aw_beats` and `st_iss_beat` are absolute beat indices
+  // starting there, and `st_rd_num` counts the beats drained from that point.
+  logic [LANES-1:0][CNT_W-1:0] st_first_beat_q;
+  logic [LANES-1:0][CNT_W-1:0] st_lane_start_c;
+  logic [LANES-1:0][CNT_W-1:0] st_owed_beats;
+  // Start beat of the oldest and next outstanding address phase on each lane, so a non-OKAY B
+  // names the burst it answered: same-ID responses are in order, and a lane owes at most two
+  // bursts (its window is 256 bytes at this geometry, so it spans at most two pages).
+  logic [LANES-1:0][CNT_W-1:0] st_b_first;
+  logic [LANES-1:0][CNT_W-1:0] st_b_second;
   logic [LANES-1:0][CNT_W-1:0] st_rd_num;                    // beats pushed to the fifo
   logic [LANES-1:0][CNT_W-1:0] st_iss_beat;                   // beat being addressed
   logic [LANES-1:0][CNT_W-1:0] st_cap_beat;                  // its beat
@@ -1279,6 +1321,18 @@ module sxrv_hblsu #(
   function automatic logic [ST_PTR_W-1:0] st_ptr_inc(input logic [ST_PTR_W-1:0] p);
     return ST_PTR_W'((int'(p) + 1) % ST_FIFO);
   endfunction
+
+  // Beat cursors start at the prestart boundary and beat counts are measured from it; the
+  // same rule the load run scan applies by making beat_sel all zero below the boundary.
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      if (accept)
+        st_lane_start_c[l] = lane_start_beat(pass0_vl_c, pass0_pre_c, l, req_shift);
+      else
+        st_lane_start_c[l] = lane_start_beat(next_pass_vl_c, next_pass_pre_c, l, epg_shift_q);
+      st_owed_beats[l]   = op_beats[l] - st_first_beat_q[l];
+    end
+  end
 
   // Drain address side. A beat is one request, so the only question is whether its buffer slot is
   // free and whether the register file can answer a window this cycle.
@@ -1321,8 +1375,10 @@ module sxrv_hblsu #(
       int unsigned k;
       k = (int'(w_rr) + int'(i) - 1) % LANES;
       // Same rule as the AR arbiter: a lane with zero beats has no address phase, so it
-      // is not eligible and it also is not owed a B response (see st_lane_done).
-      if (st_active_q && st_go_q && (st_aw_beats[LANE_W'(k)] < op_beats[LANE_W'(k)])) begin
+      // is not eligible and it also is not owed a B response (see st_lane_done). A bus
+      // error stops new address phases; the offered one still completes on the wire.
+      if (st_active_q && st_go_q && !st_stop &&
+          (st_aw_beats[LANE_W'(k)] < op_beats[LANE_W'(k)])) begin
         w_gnt_any = 1'b1;
         w_gnt     = LANE_W'(k);
       end
@@ -1365,7 +1421,30 @@ module sxrv_hblsu #(
                          ? 16'(pass_floor_global_c) : 16'(st_fault_elem_c);
   // The grant is locked in w_lane for the whole burst, so the AW of the next lane
   // cannot appear until this lane's WLAST: W beats of one burst never interleave.
-  assign axi_awvalid_o = (w_state == W_AW) && !st_unmapped;
+  // `st_active_q` also makes a cleared store stop presenting an address (the FSM state
+  // survives a fault, as the note above records).
+  assign axi_awvalid_o = st_active_q && (w_state == W_AW) && !st_unmapped;
+
+  // A non-OKAY B response names the burst whose oldest outstanding response it is: its
+  // address is the burst's first beat and its element is that beat's first active element,
+  // clamped up to the pass's prestart boundary exactly as the load-side error does.
+  logic [63:0] st_err_beat_elem_c, st_err_tval_c;
+  logic [15:0] st_err_vstart_c;
+  always_comb begin
+    st_err_beat_elem_c = 64'(burst_elem(b_lane, int'(st_b_first[b_lane]),
+                                        epg_shift_q, pass_q));
+    st_err_tval_c      = base_q + 64'(b_lane) * 64'(LANE_BYTES) +
+                         64'(st_b_first[b_lane]) * 64'(BUS_BYTES);
+    st_err_vstart_c    = (st_err_beat_elem_c < pass_floor_global_c)
+                         ? 16'(pass_floor_global_c) : 16'(st_err_beat_elem_c);
+  end
+
+  // A store error quiesces once no B remains and the write FSM is not in the middle
+  // of a burst; an address phase that was already presented is not withdrawable and is
+  // allowed to complete (`w_state == W_AW` with AWVALID high waits for its handshake).
+  logic st_err_done;
+  assign st_err_done = (st_b_pend == '0) && (w_state != W_DATA) &&
+                       ((w_state != W_AW) || !axi_awvalid_o);
 
   // W channel: one lane's burst at a time, so WLAST and the B it announces belong to
   // exactly one address.
@@ -1399,18 +1478,24 @@ module sxrv_hblsu #(
   end
 
   // The element mask of the beat on the bus: each byte belongs to one slot of its granule, and
-  // that slot's predicate is the element's own mask bit.
+  // that slot's predicate is the element's own mask bit. Prestart slots are never written, the
+  // same rule the load fill path applies to the destination.
+  logic [CNT_W-1:0] w_abs_beat;
+  assign w_abs_beat = st_aw_beats[w_lane] - w_chunk_q + CNT_W'(w_beat);
   logic [AXI_DATA_W/8-1:0] wstrb_m;
 
   always_comb begin
     for (int unsigned k = 0; k < EPB; k++) begin
-      automatic int unsigned g = (int'(w_beat) * EPB) + k;
+      automatic int unsigned g = (int'(w_abs_beat) * EPB) + k;
       for (int unsigned b = 0; b < G_BE; b++) begin
         automatic int unsigned s = int'(b) >> (3 - int'(epg_shift_q));
-        if (!masked_q)
+        automatic int unsigned idx = g * int'(epg) + s;
+        if (idx < int'(pre_q[w_lane]))
+          wstrb_m[k*8 + b] = 1'b0;
+        else if (!masked_q)
           wstrb_m[k*8 + b] = 1'b1;
         else
-          wstrb_m[k*8 + b] = mask_el[w_lane][g * int'(epg) + s];
+          wstrb_m[k*8 + b] = mask_el[w_lane][idx];
       end
     end
   end
@@ -1421,7 +1506,7 @@ module sxrv_hblsu #(
   // selects nothing in. Making AW run-based the way AR is would close that, and the machinery is the
   // same; until then a masked store announces its range and strobes zeros inside it, which is a
   // place where an inaccessible page under a cleared element would still fault.
-  assign axi_wstrb_o = ((w_beat == BEAT_W'(op_beats[w_lane] - CNT_W'(1))) ?
+  assign axi_wstrb_o = ((w_abs_beat == (op_beats[w_lane] - CNT_W'(1))) ?
                         wstrb_last : wstrb_full) & wstrb_m;
   assign axi_wvalid_o = (w_state == W_DATA) && (st_cnt[w_lane] != '0) && st_go_q;
   assign axi_wlast_o  = (w_state == W_DATA) && (w_beat == BEAT_W'(w_chunk_q - CNT_W'(1)));
@@ -1440,6 +1525,8 @@ module sxrv_hblsu #(
   // ---------------------------------------------------------------------------
   logic [LANES-1:0]  st_push;
   logic [LANES-1:0]  st_pop;
+  logic [LANES-1:0]  st_b_push;
+  logic [LANES-1:0]  st_b_pop;
   logic [OUT_W-1:0]  rd_out_nxt;
 
   // One beat is one push: what the drain side calls a beat and what the fifo holds are the same
@@ -1449,8 +1536,10 @@ module sxrv_hblsu #(
   // last place that knows.
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      st_push[l] = st_cap_vld[l] && drain_valid_i[l];
-      st_pop[l]  = w_fire && (w_lane == LANE_W'(l));
+      st_push[l]   = st_cap_vld[l] && drain_valid_i[l];
+      st_pop[l]    = w_fire && (w_lane == LANE_W'(l));
+      st_b_push[l] = aw_fire && (w_lane == LANE_W'(l));
+      st_b_pop[l]  = b_fire && (b_lane == LANE_W'(l));
     end
   end
 
@@ -1468,15 +1557,17 @@ module sxrv_hblsu #(
   logic        ld_clr, st_clr;
   logic [LANES-1:0] st_lane_done;
   logic        ld_finish, st_finish, op_finish, cp_finish;
+  logic        err_quiet, st_err_finish;
 
 
   always_comb begin
     for (int unsigned l = 0; l < LANES; l++) begin
-      // A store lane is done when it has retired its own beats. A lane with zero beats is done
-      // immediately, and it owes no B response because it never issued an AW, which is
-      // what lets vl = 0 complete on the cycle after it is accepted.
-      st_lane_done[l] = (st_rd_num[l] == op_beats[l]) && (st_cnt[l] == '0) &&
-                        ((op_beats[l] == '0) ||
+      // A store lane is done when it has retired its own beats. A lane with zero owed beats is
+      // done immediately, and it owes no B response because it never issued an AW, which is
+      // what lets vl = 0 complete on the cycle after it is accepted. "Owed" counts from the
+      // prestart beat, so a lane whose prestart is past its last element also owes nothing.
+      st_lane_done[l] = (st_rd_num[l] == st_owed_beats[l]) && (st_cnt[l] == '0) &&
+                        ((st_owed_beats[l] == '0) ||
                          (st_aw_done[l] && (st_b_pend[l] == '0)));
     end
   end
@@ -1493,10 +1584,18 @@ module sxrv_hblsu #(
   assign ld_finish = ld_active_q && (&ld_lane_done) && cp_finish;
   assign st_finish = st_active_q && (&st_lane_done);
   assign op_finish = ld_finish || st_finish;
-  assign pass_restart_c = op_finish && (pass_q < last_pass_q) && !flush_i && !kill_q;
+  // A pass does not advance while a bus error is being quiesced: the operation retires with the
+  // fault, not with the next register member.
+  assign pass_restart_c = op_finish && (pass_q < last_pass_q) && !flush_i && !kill_q &&
+                          !err_q && !err_now;
   assign pass_xl_start  = pass_restart_c && pass_xl_go_c;
   assign ld_clr = (accept && op_is_ld) || (pass_restart_c && op_ld_q) || ld_kill_done;
-  assign st_clr = (accept && op_is_st) || (pass_restart_c && !op_ld_q);
+  // The load and store quiesce conditions mirror each other: the load waits for every accepted
+  // R burst to close (the store's `st_err_done` below is the same statement on the write side),
+  // and a store error completion resets the write datapath on the same edge as the completion.
+  assign err_quiet = op_ld_q ? ((rd_out == '0) && !ar_lock_q && !axi_rvalid_i) : st_err_done;
+  assign st_err_finish = err_q && !op_ld_q && st_err_done;
+  assign st_clr = (accept && op_is_st) || (pass_restart_c && !op_ld_q) || st_err_finish;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -1670,15 +1769,16 @@ module sxrv_hblsu #(
           done_o.xid   <= req_i.xid;
         end
       end else if (err_q || err_now) begin
-        // A read beat returned a bus error. Latch the offending element/address on the first
-        // error, then quiesce: accept and discard the remaining beats of every accepted burst
-        // (the load state releases each run on its last beat while ar_stop blocks new ARs and
-        // fills) and complete with a precise load access fault once the bus is quiet.
+        // A bus error was returned on the read or write channel. Latch the offending element and
+        // address on the first error, then quiesce: stop announcing new addresses, accept the
+        // remaining beats of every accepted burst (the load discards them while the store finishes
+        // its W beats and collects every pending B), and complete with the precise access fault
+        // once that side of the bus is quiet.
         if (!err_q) begin
           err_q        <= 1'b1;
-          err_tval_q   <= err_tval_c;
-          err_vstart_q <= err_vstart_c;
-        end else if ((rd_out == '0) && !ar_lock_q && !axi_rvalid_i) begin
+          err_tval_q   <= op_ld_q ? err_tval_c : st_err_tval_c;
+          err_vstart_q <= op_ld_q ? err_vstart_c : st_err_vstart_c;
+        end else if (err_quiet) begin
           err_q        <= 1'b0;
           busy_q       <= 1'b0;
           ld_active_q  <= 1'b0;
@@ -1690,7 +1790,7 @@ module sxrv_hblsu #(
           done_o.idx   <= idx_q;
           done_o.xid   <= xid_q;
           done_o.fault <= 1'b1;
-          done_o.cause <= 4'd5;
+          done_o.cause <= op_ld_q ? 4'd5 : 4'd7;
           done_o.tval  <= err_tval_q;
           done_o.vstart <= err_vstart_q;
         end
@@ -2022,7 +2122,10 @@ module sxrv_hblsu #(
     if (!rst_ni) begin
       st_aw_done  <= '0;
       st_aw_beats <= '0;
+      st_first_beat_q <= '0;
       st_b_pend   <= '0;
+      st_b_first  <= '0;
+      st_b_second <= '0;
       w_chunk_q   <= '0;
       st_rd_num  <= '0;
       st_iss_beat<= '0;
@@ -2037,11 +2140,11 @@ module sxrv_hblsu #(
       w_beat     <= '0;
     end else if (st_clr) begin
       st_aw_done  <= '0;
-      st_aw_beats <= '0;
       st_b_pend   <= '0;
+      st_b_first  <= '0;
+      st_b_second <= '0;
       w_chunk_q   <= '0;
       st_rd_num  <= '0;
-      st_iss_beat<= '0;
       st_cap_beat <= '0;
       st_cap_vld <= '0;
       st_cnt     <= '0;
@@ -2051,6 +2154,19 @@ module sxrv_hblsu #(
       w_lane     <= '0;
       w_rr       <= '0;
       w_beat     <= '0;
+      // A store starts its beat cursors at the prestart boundary; the prestart beats below it
+      // are never drained, addressed or written. A reset for a bus error completion leaves zero.
+      for (int unsigned l = 0; l < LANES; l++) begin
+        if (accept || pass_restart_c) begin
+          st_aw_beats[l]     <= st_lane_start_c[l];
+          st_iss_beat[l]     <= st_lane_start_c[l];
+          st_first_beat_q[l] <= st_lane_start_c[l];
+        end else begin
+          st_aw_beats[l]     <= '0;
+          st_iss_beat[l]     <= '0;
+          st_first_beat_q[l] <= '0;
+        end
+      end
     end else if (st_active_q) begin
       // Capture side: the element addressed last cycle returns now. Waiting one cycle
       // is what makes the drain a synchronous SRAM read rather than a combinational
@@ -2092,7 +2208,6 @@ module sxrv_hblsu #(
           end else if (aw_fire) begin
             w_chunk_q           <= w_chunk_c;
             st_aw_beats[w_lane] <= st_aw_beats[w_lane] + w_chunk_c;
-            st_b_pend[w_lane]   <= st_b_pend[w_lane] + CNT_W'(1);
             if ((st_aw_beats[w_lane] + w_chunk_c) == op_beats[w_lane])
               st_aw_done[w_lane] <= 1'b1;
             w_rr                <= LANE_W'((int'(w_lane) + 1) % LANES);
@@ -2123,9 +2238,26 @@ module sxrv_hblsu #(
         end
         default: w_state <= W_IDLE;
       endcase
-      // B channel: tag the response by ID so out-of-order responses would still land
-      // on the right lane.
-      if (b_fire) st_b_pend[b_lane] <= st_b_pend[b_lane] - CNT_W'(1);
+      // B bookkeeping: one response per AW, tagged by ID. Keeping the start beats of the two
+      // bids a lane may have outstanding lets a non-OKAY response name its own burst, and the
+      // combined push/pop update handles the same-cycle AW+B coincidence on one lane.
+      for (int unsigned l = 0; l < LANES; l++) begin
+        if (st_b_push[l] && st_b_pop[l]) begin
+          if (st_b_pend[l] == CNT_W'(1)) begin
+            st_b_first[l] <= st_aw_beats[l];
+          end else begin
+            st_b_first[l]  <= st_b_second[l];
+            st_b_second[l] <= st_aw_beats[l];
+          end
+        end else if (st_b_push[l]) begin
+          st_b_pend[l] <= st_b_pend[l] + CNT_W'(1);
+          if (st_b_pend[l] == '0) st_b_first[l]  <= st_aw_beats[l];
+          else                    st_b_second[l] <= st_aw_beats[l];
+        end else if (st_b_pop[l]) begin
+          st_b_pend[l]  <= st_b_pend[l] - CNT_W'(1);
+          st_b_first[l] <= st_b_second[l];
+        end
+      end
     end
   end
 
@@ -2373,7 +2505,8 @@ module sxrv_hblsu #(
     if (b_fire) begin
       if (!(st_active_q && (st_b_pend[b_lane] != '0)))
         $fatal(1, "sxrv_hblsu: B response without a matching AW");
-      if (axi_bresp_i !== 2'b00) $fatal(1, "sxrv_hblsu: write error response");
+      // A non-OKAY BRESP is an architectural store access fault handled in the control
+      // FSM (err_now / st_err_done), mirroring the load-side RRESP path.
     end
     if (ar_fire) begin
       automatic logic [63:0] ar_v;
