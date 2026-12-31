@@ -105,6 +105,25 @@ module sxrv_mx_feed #(
     // producer's committed panel stays available for the replay.
     input  logic                        panel_cancel_valid_i,
     input  logic                        panel_cancel_panel_i,
+    // ------------------------------------------------------------------ VRF bypass panel fill
+    // The MXU's VRF -> panel transfer presents panel beats here. The feed stays the single
+    // owner of `st_q` and of the operand write port: it grants a start only on a FREE buffer
+    // whose sibling on the same operand is not being filled, blocks the DMA destination path
+    // while the bypass is offering or owning a fill, and returns the buffer to FREE on an
+    // explicit abort (a killed transfer). The MXU pulses the matching operand store's fill
+    // flush; no second write port is added.
+    input  logic                        byp_valid_i,
+    output logic                        byp_ready_o,
+    input  logic                        byp_operand_i,
+    input  logic                        byp_panel_i,
+    input  logic [$clog2(KM)-1:0]       byp_step_i,
+    input  logic [N-1:0][31:0]          byp_data_i,
+    input  logic                        byp_start_i,
+    input  logic                        byp_commit_i,
+    input  logic                        byp1_valid_i,
+    input  logic [$clog2(KM)-1:0]       byp1_step_i,
+    input  logic [N-1:0][31:0]          byp1_data_i,
+    input  logic                        byp_abort_i,
     output logic                        abort_o,
     // ------------------------------------------------------------------ observation
     output logic [3:0][2:0]             panel_state_o,
@@ -121,13 +140,20 @@ module sxrv_mx_feed #(
   localparam int unsigned LOG_N     = (N > 1) ? $clog2(N) : 1;
   localparam int unsigned PW_COUNT  = $clog2(KM + 1);
 
-  localparam logic [2:0] FS_FREE    = 3'd0;
-  localparam logic [2:0] FS_FILL    = 3'd1;
-  localparam logic [2:0] FS_READY   = 3'd2;
-  localparam logic [2:0] FS_ACTIVE  = 3'd3;
-  localparam logic [2:0] FS_RELEASE = 3'd4;
+  localparam logic [2:0] FS_FREE    = sxrv_pkg::MX_PANEL_FREE;
+  localparam logic [2:0] FS_FILL    = sxrv_pkg::MX_PANEL_FILL;
+  localparam logic [2:0] FS_READY   = sxrv_pkg::MX_PANEL_READY;
+  localparam logic [2:0] FS_ACTIVE  = sxrv_pkg::MX_PANEL_ACTIVE;
+  // Conservative encoding kept for stale external drivers; the normal release path lands in
+  // FREE directly.
+  localparam logic [2:0] FS_RELEASE = sxrv_pkg::MX_PANEL_RELEASE;
 
   logic [3:0][2:0]          st_q;
+  // Buffers a VRF->panel transfer opened and still owns. At most one bit is ever set: the
+  // bypass engine moves one panel at a time, and [3:0] mirrors `st_q`. This is what lets a
+  // killed transfer return only its own buffer to FREE, and lets the DMA path be held off
+  // while the bypass holds the write port.
+  logic [3:0]               byp_own_q;
   sxrv_pkg::mxstream_panel_meta_t meta_q [4];
   for (genvar ms = 0; ms < 4; ms++) begin : gen_meta_out
     assign panel_meta_o[ms] = meta_q[ms];
@@ -204,6 +230,14 @@ module sxrv_mx_feed #(
   logic                     sel_ready_c;
   logic [N-1:0][31:0]       row_full_c;
   logic                     any_fill_c;
+  // Bypass admission and DMA hold-off. `byp_blocks_dma_c` is the single arbitration point:
+  // while a bypass beat is offered or a bypass fill is open, the DMA destination path and the
+  // packed emitter are stalled, so the bypass is the only writer of the operand write port.
+  logic [1:0]               byp_buf_c, byp_sib_c;
+  logic                     byp_state_ok_c;
+  logic                     byp_store_ready_c;
+  logic                     byp_fire_c;
+  logic                     byp_blocks_dma_c;
 
   always_comb begin
     offset_c       = dst_addr_i - PANEL_BASE;
@@ -238,13 +272,37 @@ module sxrv_mx_feed #(
   assign commit_c    = dst_last_i;
   assign sel_ready_c = op_c ? b_wr_ready_i : a_wr_ready_i;
 
+  // Bypass handshake. A start beat is admitted only on a FREE buffer whose sibling panel of
+  // the same operand is not filling: that is what guarantees a later kill flush of this
+  // operand store cannot touch a DMA-owned panel. Continuation beats require the buffer this
+  // transfer opened. The operand store's own ready is checked too, because the bypass drives
+  // the same `a_wr_*`/`b_wr_*` handshake as the DMA emitters and the store's ready is the
+  // authority on whether a write will land.
+  assign byp_buf_c = {byp_operand_i, byp_panel_i};
+  assign byp_sib_c = {byp_operand_i, ~byp_panel_i};
+  always_comb begin
+    if (byp_start_i)
+      byp_state_ok_c = (st_q[byp_buf_c] == FS_FREE) &&
+                       (st_q[byp_sib_c] != FS_FILL);
+    else
+      byp_state_ok_c = byp_own_q[byp_buf_c] && (st_q[byp_buf_c] == FS_FILL);
+  end
+  assign byp_store_ready_c = byp_operand_i ? b_wr_ready_i : a_wr_ready_i;
+  assign byp_ready_o = !clear_ready_i && !err_now_c && !byp_abort_i &&
+                       byp_state_ok_c && byp_store_ready_c;
+  assign byp_fire_c  = byp_valid_i && byp_ready_o;
+  assign byp_blocks_dma_c = byp_valid_i || (|byp_own_q);
+
   assign pack_buf_busy_c = pack_inflight_q[buf_c] ||
                            (emit_a_active_q && (emit_a_buf_c == buf_c)) ||
                            (emit_b_active_q && (emit_b_buf_c == buf_c));
   // A packed fill accepts continuation beats directly into its byte buffer even while the
   // emitter is draining earlier steps; only a buffer whose row already ended waits for the
   // emitter to publish READY. A fresh row still needs the buffer free and no old unpack owner.
+  // The bypass takes priority over every DMA destination beat: a descriptor aimed at a panel
+  // the bypass owns is stalled here exactly as it is for a READY/ACTIVE panel.
   assign dst_ready_o = !normal_c ? 1'b1
+                      : byp_blocks_dma_c ? 1'b0
                       : packed_c  ? ((tgt_state_c == FS_FILL) ? !pack_eol_q[buf_c]
                                      : ((tgt_state_c == FS_FREE) && !pack_buf_busy_c))
                       :             (state_ok_c && (row_completes_c ? sel_ready_c : 1'b1));
@@ -280,7 +338,7 @@ module sxrv_mx_feed #(
     emit_a_steps_c     = PW_COUNT'(int'(pack_len_q[emit_a_buf_c]) >> LOG_N);
     // Before the row's EOL arrives, keep the newest complete step in reserve: it may be the
     // last step, and a commit cannot be guessed. Earlier steps are safe to write immediately.
-    emit_a_valid_c     = !clear_ready_i && !err_now_c &&
+    emit_a_valid_c     = !clear_ready_i && !err_now_c && !byp_blocks_dma_c &&
                          (emit_a_active_q || (pack_pend_a_cnt_q != '0)) &&
                          (int'(emit_a_step_c) < int'(emit_a_steps_c)) &&
                          (pack_eol_q[emit_a_buf_c] ||
@@ -301,7 +359,7 @@ module sxrv_mx_feed #(
     emit_b_buf_c       = {1'b1, emit_b_sel_panel_c};
     emit_b_step_c      = emit_b_active_q ? emit_b_step_q : '0;
     emit_b_steps_c     = PW_COUNT'(int'(pack_len_q[emit_b_buf_c]) >> LOG_N);
-    emit_b_valid_c     = !clear_ready_i && !err_now_c &&
+    emit_b_valid_c     = !clear_ready_i && !err_now_c && !byp_blocks_dma_c &&
                          (emit_b_active_q || (pack_pend_b_cnt_q != '0)) &&
                          (int'(emit_b_step_c) < int'(emit_b_steps_c)) &&
                          (pack_eol_q[emit_b_buf_c] ||
@@ -339,6 +397,7 @@ module sxrv_mx_feed #(
     if (emit_c && dst_last_i) commit_inc_c = commit_inc_c + 3'd1;
     if (emit_a_commit_c)      commit_inc_c = commit_inc_c + 3'd1;
     if (emit_b_commit_c)      commit_inc_c = commit_inc_c + 3'd1;
+    if (byp_fire_c && byp_commit_i) commit_inc_c = commit_inc_c + 3'd1;
   end
 
   // Expand one packed step of each operand into N 32-bit words with the byte in lane 0 (upper
@@ -378,37 +437,65 @@ module sxrv_mx_feed #(
     b_wr1_en_o    = 1'b0;
     b_wr1_step_o  = step_c;
     b_wr1_data_o  = '0;
-    if (emit_a_valid_c) begin
-      a_wr_en_o     = 1'b1;
-      a_wr_start_o  = (emit_a_step_c == '0);
-      a_wr_commit_o = emit_a_last_c;
-      a_wr_panel_o  = emit_a_buf_c[0];
-      a_wr_step_o   = emit_a_step_c;
-      a_wr_data_o   = pack_emit_a_data_c;
-      a_wr1_en_o    = emit_a_pair_c;
-      a_wr1_step_o  = emit_a_step_c + STEP_W'(1);
-      a_wr1_data_o  = pack_emit_a_data1_c;
-    end else if (dst_valid_i && normal_c && !packed_c && row_completes_c &&
-                 state_ok_c && !op_c) begin
-      a_wr_en_o     = 1'b1;
-      a_wr_start_o  = start_c;
-      a_wr_commit_o = commit_c;
-    end
-    if (emit_b_valid_c) begin
-      b_wr_en_o     = 1'b1;
-      b_wr_start_o  = (emit_b_step_c == '0);
-      b_wr_commit_o = emit_b_last_c;
-      b_wr_panel_o  = emit_b_buf_c[0];
-      b_wr_step_o   = emit_b_step_c;
-      b_wr_data_o   = pack_emit_b_data_c;
-      b_wr1_en_o    = emit_b_pair_c;
-      b_wr1_step_o  = emit_b_step_c + STEP_W'(1);
-      b_wr1_data_o  = pack_emit_b_data1_c;
-    end else if (dst_valid_i && normal_c && !packed_c && row_completes_c &&
-                 state_ok_c && op_c) begin
-      b_wr_en_o     = 1'b1;
-      b_wr_start_o  = start_c;
-      b_wr_commit_o = commit_c;
+    if (byp_valid_i) begin
+      // Present the bypass's own start/panel/step fields even when the handshake has not yet
+      // been granted: the operand store's wr_ready_o is computed from those fields, and the
+      // feed's byp_ready_o (below, combinationally) needs that answer to decide the grant.
+      // The store's ready does not depend on wr_valid, so this is not a loop.
+      if (!byp_operand_i) begin
+        a_wr_en_o     = byp_fire_c;
+        a_wr_start_o  = byp_start_i;
+        a_wr_commit_o = byp_commit_i;
+        a_wr_panel_o  = byp_panel_i;
+        a_wr_step_o   = byp_step_i;
+        a_wr_data_o   = byp_data_i;
+        a_wr1_en_o    = byp1_valid_i;
+        a_wr1_step_o  = byp1_step_i;
+        a_wr1_data_o  = byp1_data_i;
+      end else begin
+        b_wr_en_o     = byp_fire_c;
+        b_wr_start_o  = byp_start_i;
+        b_wr_commit_o = byp_commit_i;
+        b_wr_panel_o  = byp_panel_i;
+        b_wr_step_o   = byp_step_i;
+        b_wr_data_o   = byp_data_i;
+        b_wr1_en_o    = byp1_valid_i;
+        b_wr1_step_o  = byp1_step_i;
+        b_wr1_data_o  = byp1_data_i;
+      end
+    end else begin
+      if (emit_a_valid_c) begin
+        a_wr_en_o     = 1'b1;
+        a_wr_start_o  = (emit_a_step_c == '0);
+        a_wr_commit_o = emit_a_last_c;
+        a_wr_panel_o  = emit_a_buf_c[0];
+        a_wr_step_o   = emit_a_step_c;
+        a_wr_data_o   = pack_emit_a_data_c;
+        a_wr1_en_o    = emit_a_pair_c;
+        a_wr1_step_o  = emit_a_step_c + STEP_W'(1);
+        a_wr1_data_o  = pack_emit_a_data1_c;
+      end else if (dst_valid_i && normal_c && !packed_c && row_completes_c &&
+                   state_ok_c && !op_c && !byp_blocks_dma_c) begin
+        a_wr_en_o     = 1'b1;
+        a_wr_start_o  = start_c;
+        a_wr_commit_o = commit_c;
+      end
+      if (emit_b_valid_c) begin
+        b_wr_en_o     = 1'b1;
+        b_wr_start_o  = (emit_b_step_c == '0);
+        b_wr_commit_o = emit_b_last_c;
+        b_wr_panel_o  = emit_b_buf_c[0];
+        b_wr_step_o   = emit_b_step_c;
+        b_wr_data_o   = pack_emit_b_data_c;
+        b_wr1_en_o    = emit_b_pair_c;
+        b_wr1_step_o  = emit_b_step_c + STEP_W'(1);
+        b_wr1_data_o  = pack_emit_b_data1_c;
+      end else if (dst_valid_i && normal_c && !packed_c && row_completes_c &&
+                   state_ok_c && op_c && !byp_blocks_dma_c) begin
+        b_wr_en_o     = 1'b1;
+        b_wr_start_o  = start_c;
+        b_wr_commit_o = commit_c;
+      end
     end
   end
 
@@ -432,6 +519,7 @@ module sxrv_mx_feed #(
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       st_q                  <= '0;
+      byp_own_q             <= '0;
       for (int unsigned s = 0; s < 4; s++) meta_q[s] <= '0;
       row_partial_q         <= 1'b0;
       row_buf_q             <= '0;
@@ -511,6 +599,7 @@ module sxrv_mx_feed #(
         emit_b_active_q   <= 1'b0;
         emit_b_step_q     <= '0;
         emit_b_panel_q    <= 1'b0;
+        byp_own_q         <= '0;
       end
 
       // Capture the stream identity when a fill starts on a FREE buffer. Subsequent beats of
@@ -555,6 +644,33 @@ module sxrv_mx_feed #(
         end
         pack_len_q[buf_c] <= pack_new_len_c;
         pack_rcv_q[buf_c] <= !dst_eol_i;
+      end
+
+      // VRF -> panel bypass beats. The feed admits them only through byp_ready_o above, so
+      // these transitions are the mirror of the operand store's own start/commit sequence:
+      // the first beat opens FS_FILL and records ownership, the closing beat publishes
+      // FS_READY. `byp_abort_i` is the killed-transfer cleanup and drops only the buffer
+      // this transfer opened, returning it to FREE; the operand store's matching FILL flush
+      // is pulsed by the MXU, which is what keeps a DMA-owned sibling panel untouched.
+      if (byp_fire_c) begin
+        if (byp_commit_i) begin
+          st_q[byp_buf_c]      <= FS_READY;
+          byp_own_q[byp_buf_c] <= 1'b0;
+          meta_q[byp_buf_c]    <= '0;
+        end else if (byp_start_i) begin
+          st_q[byp_buf_c]      <= FS_FILL;
+          byp_own_q[byp_buf_c] <= 1'b1;
+          meta_q[byp_buf_c]    <= '0;
+        end
+      end
+      if (byp_abort_i) begin
+        for (int unsigned s = 0; s < 4; s++) begin
+          if (byp_own_q[s]) begin
+            if (st_q[s] == FS_FILL) st_q[s] <= FS_FREE;
+            byp_own_q[s] <= 1'b0;
+            meta_q[s]    <= '0;
+          end
+        end
       end
 
       // Per-operand pending FIFO pushes and pops.
@@ -699,6 +815,7 @@ module sxrv_mx_feed #(
         panel_started_q <= '0;
         discard_q       <= 1'b0;
         err_q           <= 1'b0;
+        byp_own_q       <= '0;
       end
 
       if (commit_inc_c != 3'd0)

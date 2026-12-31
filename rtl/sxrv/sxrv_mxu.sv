@@ -266,6 +266,26 @@ module sxrv_mxu #(
     input  logic [LANES-1:0][sxrv_pkg::VRF_FILL_GRANS*sxrv_pkg::ELEN_BITS-1:0] br_drain_data_i,
     input  logic [LANES-1:0]        br_drain_ready_i,
     input  logic [LANES-1:0]        br_drain_win_ready_i,
+    // ------------------------------------------------------------------ VRF -> operand panel
+    // The feed's four-buffer state map, indexed {operand, panel}: the MXU consults it at
+    // dispatch to refuse a transfer into a panel that is not FREE, and the transfer engine
+    // consults it again before opening the fill. The feed remains the only owner of state.
+    input  logic [3:0][2:0]         panel_state_i,
+    // Panel write channel to the feed's single write-port arbiter. The bypass never drives
+    // the operand store directly; the feed grants `byp_ready_i` and muxes these beats onto
+    // `op_a_wr_*` / `op_b_wr_*`.
+    output logic                    byp_valid_o,
+    input  logic                    byp_ready_i,
+    output logic                    byp_operand_o,
+    output logic                    byp_panel_o,
+    output logic [2:0]              byp_step_o,
+    output logic [N-1:0][31:0]      byp_data_o,
+    output logic                    byp_start_o,
+    output logic                    byp_commit_o,
+    output logic                    byp1_valid_o,
+    output logic [2:0]              byp1_step_o,
+    output logic [N-1:0][31:0]      byp1_data_o,
+    output logic                    byp_abort_o,
     // ------------------------------------------------------------------ observation
     output logic                    busy_o,
     // Finished arithmetic, waiting for the commit grant before the first tile row is written.
@@ -322,7 +342,8 @@ module sxrv_mxu #(
     S_RUN          = 3'd3,   // load, k steps, store
     S_REPORT       = 3'd4,   // one completion, fault or not
     S_BRIDGE_START = 3'd5,   // VMRB allocation/map lookup before the bridge engine runs
-    S_BRIDGE       = 3'd6    // VMRB transfer in flight
+    S_BRIDGE       = 3'd6,   // VMRB transfer in flight
+    S_V2P          = 3'd7    // VRF -> operand panel transfer in flight (vmpanel.v)
   } state_e;
 
   state_e              state_q;
@@ -376,6 +397,12 @@ module sxrv_mxu #(
   logic [2:0]  br_acc_f;
   mx_br_op_e   br_op_f;
   logic [REG_W-1:0] br_vreg_f;
+  logic        is_v2p_f;
+  logic        v2p_illegal_f;
+  logic        v2p_refuse_f;
+  logic        v2p_operand_f;
+  logic        v2p_panel_f;
+  logic [1:0]  v2p_buf_f;
 
   assign k_f    = disp_req_i.instr[19:15];
   assign fmt_f  = disp_req_i.instr[24:22];
@@ -407,8 +434,28 @@ module sxrv_mxu #(
                         (disp_req_i.op == OP_VMZERO)  ? MXBR_ZERO  : MXBR_FLUSH;
   assign br_vreg_f    = (disp_req_i.op == OP_VMREAD)
                         ? disp_req_i.pr_dst_g.r[0][REG_W-1:0]
-                        : ((disp_req_i.op == OP_VMWRITE)
+                        : (((disp_req_i.op == OP_VMWRITE) || is_v2p_f)
                            ? disp_req_i.pr_old_g.r[0][REG_W-1:0] : '0);
+
+  // VRF -> operand panel transfer. Its fields follow vmmacc's real-estate convention: the
+  // source register is the instruction's vd field (carried in pr_old_g because writes_vreg is
+  // 0), the operand select is bit 21 and the panel select is bit 20 (the same bit vmmacc calls
+  // its panel). Everything else is reserved and must be zero; a nonzero reserved bit is an
+  // illegal instruction with cause 2, not a silent alias onto a different panel.
+  assign is_v2p_f      = (disp_req_i.op == OP_VMPANEL);
+  assign v2p_operand_f = disp_req_i.instr[21];
+  assign v2p_panel_f   = disp_req_i.instr[20];
+  assign v2p_buf_f     = {v2p_operand_f, v2p_panel_f};
+  assign v2p_illegal_f = (disp_req_i.instr[31:22] != 10'd0) ||
+                         (disp_req_i.instr[19:15] != 5'd0) ||
+                         (disp_req_i.instr[14:12] != 3'd0) ||
+                         disp_req_i.uses_mask;
+  // One producer per panel: the transfer may only claim a buffer the feed reports FREE.
+  // READY/ACTIVE/FILL means someone else owns or has delivered that panel; refusing here
+  // (before the engine opens anything) keeps the instruction precise and cannot deadlock
+  // the queue behind a panel only a younger consumer could release.
+  assign v2p_refuse_f  = is_v2p_f && !v2p_illegal_f &&
+                         (panel_state_i[v2p_buf_f] != sxrv_pkg::MX_PANEL_FREE);
 
   // A zero bit without an acquire is not an operation: there is no base to replace and a bare clear
   // would be a fifth mode. Residency itself is not a legality property (reports/16 section
@@ -419,7 +466,8 @@ module sxrv_mxu #(
                             (fmt_f > 3'(MXF_INT8)) ||
                             !vm_f || (zero_f && !tile_load_f) ||
                             disp_req_i.uses_mask;
-  assign illegal_f = is_br_f ? 1'b0 :
+  assign illegal_f = is_v2p_f ? v2p_illegal_f :
+                     is_br_f ? 1'b0 :
                      ((disp_req_i.op == OP_VMMACC) ? vmmacc_illegal_f : 1'b1);
 
   // vl is the column count of a matrix pass. A vl past the tile is the whole tile, and vl = 0 is the
@@ -464,18 +512,35 @@ module sxrv_mxu #(
   logic                 pass_claimed_q;
   logic                 op_release_now;
   logic                 op_cancel_now;
-  logic                 op_store_flush;
+  logic                 op_a_flush, op_b_flush;
   logic                 a_commit_fire, b_commit_fire;
   logic                 panel_f;
   logic                 want_panel_f;
   logic                 strict_panel_fault_f;
   logic                 pass_fault_f;
   logic                 retire_match_c;
+  // VRF -> panel transfer sideband between the command state machine and its engine.
+  logic                 v2p_flush;
+  logic                 v2p_cmd_valid, v2p_cmd_ready;
+  logic                 v2p_drain_en_any;
+  logic                 v2p_fill_open;
+  logic                 v2p_done_valid, v2p_done_fault;
+  logic                 v2p_busy;
+  logic [LANES-1:0]     v2p_drain_en;
+  logic [REG_W-1:0]     v2p_drain_reg;
+  logic [ELEM_W-1:0]    v2p_drain_elem;
 
   // The producer owns the FILL lifecycle. A pipeline redirect cancels speculative Matrix
   // consumers only; it must not drop an in-flight DMA panel fill, so the store's fill-kill input
-  // is the producer abort alone (`sxrv_dma` fault) and not the pipeline flush. Reset clears all.
-  assign op_store_flush = op_abort_i;
+  // is the producer abort alone (`sxrv_dma` fault) and not the pipeline flush. The vmpanel fill
+  // is different: it belongs to the instruction being killed, so a pipeline flush pulses THAT
+  // operand store's flush (and only that one, and only if the engine had opened a fill), while
+  // the feed returns only the buffer the transfer owned. A sibling DMA fill on the other
+  // operand - or on the other panel, which the feed does not allow while a bypass fill is open -
+  // is untouched.
+  assign v2p_flush  = flush_i || op_clear_ready_i || op_abort_i;
+  assign op_a_flush = op_abort_i || (flush_i && v2p_fill_open && !instr_q[21]);
+  assign op_b_flush = op_abort_i || (flush_i && v2p_fill_open &&  instr_q[21]);
   assign panel_f = disp_req_i.instr[20];
   assign want_panel_f = op_strict_i ? panel_f : last_panel_q;
   assign strict_panel_fault_f = op_strict_i &&
@@ -483,7 +548,7 @@ module sxrv_mxu #(
       (!(op_a_rdy[want_panel_f] && op_b_rdy[want_panel_f]) ||
        (int'(k_f) > int'(op_a_len[want_panel_f])) ||
        (int'(k_f) > int'(op_b_len[want_panel_f])));
-  assign pass_fault_f = illegal_f || strict_panel_fault_f;
+  assign pass_fault_f = illegal_f || strict_panel_fault_f || v2p_refuse_f;
   assign op_a_wr_valid  = op_a_wr_en_i;
   assign op_b_wr_valid  = op_b_wr_en_i;
   assign op_a_wr_ready_o = op_a_ready;
@@ -497,7 +562,7 @@ module sxrv_mxu #(
   ) i_op_a (
       .clk_i       (clk_i),
       .rst_ni      (rst_ni),
-      .flush_i     (op_store_flush),
+      .flush_i     (op_a_flush),
       .clear_ready_i(op_clear_ready_i),
       .wr_valid_i  (op_a_wr_valid),
       .wr_ready_o  (op_a_ready),
@@ -530,7 +595,7 @@ module sxrv_mxu #(
   ) i_op_b (
       .clk_i       (clk_i),
       .rst_ni      (rst_ni),
-      .flush_i     (op_store_flush),
+      .flush_i     (op_b_flush),
       .clear_ready_i(op_clear_ready_i),
       .wr_valid_i  (op_b_wr_valid),
       .wr_ready_o  (op_b_ready),
@@ -663,7 +728,7 @@ module sxrv_mxu #(
   // the block enters S_STEP on the accept edge instead of spending a cycle in S_START.
   logic fast_start_c;
   assign fast_start_c = (state_q == S_IDLE) && disp_valid_i && disp_ready_o && !flush_i &&
-                        !pass_fault_f && !noop_f && !is_br_f;
+                        !pass_fault_f && !noop_f && !is_br_f && !is_v2p_f;
 
   // Bookkeeping outputs without a consumer in the unit yet: the pending id/ready and the
   // publish/rollback/evict counters belong to the tile map's own bench. Declared as sinks rather
@@ -950,6 +1015,9 @@ module sxrv_mxu #(
   );
 
   // ------------------------------------------------------------------ VMRB bridge engine
+  logic [LANES-1:0]    br_drain_en_int;
+  logic [REG_W-1:0]    br_drain_reg_int;
+  logic [ELEM_W-1:0]   br_drain_elem_int;
   sxrv_mx_bridge #(
       .RM   (N),
       .RN   (N),
@@ -986,9 +1054,9 @@ module sxrv_mxu #(
       .fill_data_o       (br_fill_data_o),
       .fill_be_o         (br_fill_be_o),
       .fill_ready_i      (br_fill_ready_i),
-      .drain_en_o        (br_drain_en_o),
-      .drain_reg_o       (br_drain_reg_o),
-      .drain_elem_o      (br_drain_elem_o),
+      .drain_en_o        (br_drain_en_int),
+      .drain_reg_o       (br_drain_reg_int),
+      .drain_elem_o      (br_drain_elem_int),
       .drain_valid_i     (br_drain_valid_i),
       .drain_data_i      (br_drain_data_i),
       .drain_ready_i     (br_drain_ready_i),
@@ -1006,6 +1074,57 @@ module sxrv_mxu #(
       .perf_copy_cycles_o(br_perf_copy_cycles),
       .perf_bytes_o      (br_perf_bytes)
   );
+
+  // ------------------------------------------------------------------ VRF -> operand panel engine
+  // The vmpanel.v command state machine issues exactly one command per accepted instruction;
+  // the engine stays busy until it pulses done (fault if the target stopped being FREE while
+  // staging). The drain port is muxed by state because the unit runs one of bridge or v2p at a
+  // time, and the backend selects this unit's drain path only while `bridge_busy_o` is high.
+  assign v2p_cmd_valid = (state_q == S_V2P) && !v2p_flush;
+  sxrv_mx_v2p #(
+      .N    (N),
+      .KM   (KMAX),
+      .LANES(LANES),
+      .ELEMS(ELEMS),
+      .REGS (REGS)
+  ) i_v2p (
+      .clk_i            (clk_i),
+      .rst_ni           (rst_ni),
+      .flush_i          (v2p_flush),
+      .cmd_valid_i      (v2p_cmd_valid),
+      .cmd_ready_o      (v2p_cmd_ready),
+      .cmd_operand_i    (instr_q[21]),
+      .cmd_panel_i      (instr_q[20]),
+      .cmd_vreg_i       (vreg_q),
+      .panel_state_i    (panel_state_i),
+      .commit_ok_i      (mx_commit),
+      .drain_en_o       (v2p_drain_en),
+      .drain_reg_o      (v2p_drain_reg),
+      .drain_elem_o     (v2p_drain_elem),
+      .drain_valid_i    (br_drain_valid_i),
+      .drain_data_i     (br_drain_data_i),
+      .drain_ready_i    (br_drain_ready_i),
+      .drain_win_ready_i(br_drain_win_ready_i),
+      .byp_valid_o      (byp_valid_o),
+      .byp_ready_i      (byp_ready_i),
+      .byp_operand_o    (byp_operand_o),
+      .byp_panel_o      (byp_panel_o),
+      .byp_step_o       (byp_step_o),
+      .byp_data_o       (byp_data_o),
+      .byp_start_o      (byp_start_o),
+      .byp_commit_o     (byp_commit_o),
+      .byp1_valid_o     (byp1_valid_o),
+      .byp1_step_o      (byp1_step_o),
+      .byp1_data_o      (byp1_data_o),
+      .byp_abort_o      (byp_abort_o),
+      .fill_open_o      (v2p_fill_open),
+      .busy_o           (v2p_busy),
+      .done_valid_o     (v2p_done_valid),
+      .done_fault_o     (v2p_done_fault)
+  );
+  assign br_drain_en_o   = (state_q == S_V2P) ? v2p_drain_en   : br_drain_en_int;
+  assign br_drain_reg_o  = (state_q == S_V2P) ? v2p_drain_reg  : br_drain_reg_int;
+  assign br_drain_elem_o = (state_q == S_V2P) ? v2p_drain_elem : br_drain_elem_int;
 
   assign perf_bridge_busy_o        = br_perf_busy_cycles;
   assign perf_bridge_fill_stall_o  = br_perf_fill_stall;
@@ -1087,13 +1206,17 @@ module sxrv_mxu #(
   assign op_cancel_panel_o = pass_panel_q;
 
   assign disp_ready_o = (state_q == S_IDLE) && !mx_busy && !tm_pending && !tm_evict_busy &&
-                        !br_busy;
-  assign busy_o       = (state_q != S_IDLE) || mx_busy || tm_pending || tm_evict_valid || br_busy;
+                        !br_busy && !v2p_busy;
+  assign busy_o       = (state_q != S_IDLE) || mx_busy || tm_pending || tm_evict_valid ||
+                        br_busy || v2p_busy;
   assign commit_wait_o = mx_commit_wait;
-  // Bridge ownership for the backend's VRF fill/drain arbitration. It covers the lookup/allocation
-  // states as well, so a memory unit cannot be accepted while a bridge op reserves the ports.
-  assign bridge_busy_o = ((state_q == S_BRIDGE_START) || (state_q == S_BRIDGE) ||
-                          ((state_q == S_EVICT) && is_br_op_q)) && is_br_op_q;
+  // Bridge/v2p ownership for the backend's VRF fill/drain arbitration. It covers the
+  // lookup/allocation states as well, so a memory unit cannot be accepted while a bridge op
+  // reserves the ports, and it stays high through S_V2P so the lane drain mux selects this
+  // unit's drain vector (which the mux above points at the v2p engine in that state).
+  assign bridge_busy_o = (((state_q == S_BRIDGE_START) || (state_q == S_BRIDGE) ||
+                           ((state_q == S_EVICT) && is_br_op_q)) && is_br_op_q) ||
+                         (state_q == S_V2P);
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -1198,6 +1321,7 @@ module sxrv_mxu #(
               pass_claimed_q <= (disp_req_i.op == OP_VMMACC) && !pass_fault_f && !noop_f &&
                                 op_a_rdy[want_panel_f] && op_b_rdy[want_panel_f];
               state_q  <= (pass_fault_f || noop_f) ? S_REPORT :
+                          is_v2p_f ? S_V2P :
                           is_br_f ? S_BRIDGE_START :
                           tm_start_ready ? S_RUN : S_EVICT;
             end
@@ -1237,6 +1361,17 @@ module sxrv_mxu #(
           end
           S_BRIDGE: begin
             if (br_done_valid) state_q <= S_REPORT;
+          end
+          S_V2P: begin
+            // The engine holds the command until it completes; a negative completion (the target
+            // stopped being FREE, or the unit refused the encoding) comes back as a fault with
+            // cause 2 and the instruction word in tval, like every other matrix illegal.
+            // A feed abort/clear (v2p_flush) resets only the engine; the command is reissued on
+            // the next idle cycle, so the instruction retries instead of wedging in S_V2P.
+            if (v2p_done_valid && !v2p_flush) begin
+              fault_q <= v2p_done_fault;
+              state_q <= S_REPORT;
+            end
           end
           S_REPORT: begin
             done_valid_reg_q <= 1'b1;

@@ -431,7 +431,8 @@ module sxrv_backend #(
                        !vfu_mk_busy && !vfu_mask_offer &&
                        !sfu_mk_busy && !sfu_mask_offer;
       else if (f == int'(sxrv_pkg::FU_MXU))
-        unit_gate[f] = !(sxrv_pkg::sxrv_is_bridge(unit_req[f].op) &&
+        unit_gate[f] = !((sxrv_pkg::sxrv_is_bridge(unit_req[f].op) ||
+                          sxrv_pkg::sxrv_is_v2p(unit_req[f].op)) &&
                          (hblsu_busy || holsu_busy || vfu_mk_busy || vfu_mask_offer ||
                           sfu_mk_busy || sfu_mask_offer));
       else if ((f == int'(sxrv_pkg::FU_SFU)) &&
@@ -1183,6 +1184,10 @@ module sxrv_backend #(
   logic                      mx_panel_claim_valid, mx_panel_claim_panel;
   logic                      mx_panel_release_valid, mx_panel_release_panel;
   logic                      mx_panel_cancel_valid, mx_panel_cancel_panel;
+  logic                      mx_byp_valid, mx_byp_ready, mx_byp_operand, mx_byp_panel;
+  logic [2:0]                mx_byp_step, mx_byp1_step;
+  logic [MX_N-1:0][31:0]     mx_byp_data, mx_byp1_data;
+  logic                      mx_byp_start, mx_byp_commit, mx_byp1_valid, mx_byp_abort;
   logic [3:0][2:0]           mx_feed_panel_state;
   logic [31:0]               mx_feed_commits, mx_feed_aborts, mx_feed_stalls;
   logic [2:0]                mxu_tile_rd_id;
@@ -1280,6 +1285,21 @@ module sxrv_backend #(
           .br_drain_data_i(lane_drain_data),
           .br_drain_ready_i(lane_drain_ready),
           .br_drain_win_ready_i(lane_drain_win_ready),
+          // VRF -> operand panel bypass: the feed's panel state is the ownership oracle and
+          // the bypass write channel goes back to the feed's single write-port arbiter.
+          .panel_state_i  (mx_feed_panel_state),
+          .byp_valid_o    (mx_byp_valid),
+          .byp_ready_i    (mx_byp_ready),
+          .byp_operand_o  (mx_byp_operand),
+          .byp_panel_o    (mx_byp_panel),
+          .byp_step_o     (mx_byp_step),
+          .byp_data_o     (mx_byp_data),
+          .byp_start_o    (mx_byp_start),
+          .byp_commit_o   (mx_byp_commit),
+          .byp1_valid_o   (mx_byp1_valid),
+          .byp1_step_o    (mx_byp1_step),
+          .byp1_data_o    (mx_byp1_data),
+          .byp_abort_o    (mx_byp_abort),
           // The commit grant, on the same wires the memory units take. A matrix drain writes the
           // accumulator tile, so it is gated exactly as a store is: the sequencer only grants it
           // once the instruction is the head and nothing older can still fault or be squashed
@@ -1596,6 +1616,18 @@ module sxrv_backend #(
       .panel_release_panel_i(mx_panel_release_panel),
       .panel_cancel_valid_i  (mx_panel_cancel_valid),
       .panel_cancel_panel_i  (mx_panel_cancel_panel),
+      .byp_valid_i          (mx_byp_valid),
+      .byp_ready_o          (mx_byp_ready),
+      .byp_operand_i        (mx_byp_operand),
+      .byp_panel_i          (mx_byp_panel),
+      .byp_step_i           (mx_byp_step),
+      .byp_data_i           (mx_byp_data),
+      .byp_start_i          (mx_byp_start),
+      .byp_commit_i         (mx_byp_commit),
+      .byp1_valid_i         (mx_byp1_valid),
+      .byp1_step_i          (mx_byp1_step),
+      .byp1_data_i          (mx_byp1_data),
+      .byp_abort_i          (mx_byp_abort),
       .abort_o              (mx_feed_abort),
       .panel_state_o        (mx_feed_panel_state),
       .perf_commits_o       (mx_feed_commits),
@@ -1768,7 +1800,8 @@ module sxrv_backend #(
              (disp_req_i[p].fu == sxrv_pkg::FU_HOLSU)) && mxu_bridge_busy)
           bridge_lsu_conflict_c = 1'b1;
         if ((disp_req_i[p].fu == sxrv_pkg::FU_MXU) &&
-            sxrv_pkg::sxrv_is_bridge(disp_req_i[p].op) &&
+            (sxrv_pkg::sxrv_is_bridge(disp_req_i[p].op) ||
+             sxrv_pkg::sxrv_is_v2p(disp_req_i[p].op)) &&
             (hblsu_busy || holsu_busy))
           bridge_lsu_conflict_c = 1'b1;
       end

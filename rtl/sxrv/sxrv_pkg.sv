@@ -14,7 +14,8 @@
 //      encodings, with the SEW and LMUL ranges checked by the vtype resolver;
 //   2. the standard vector-configuration encodings (OP-V funct3 = 111), decoded and
 //      retired as a no-op until the vector CSR file exists;
-//   3. the SX extensions, moved wholesale into custom-0 (0x0B) and custom-1 (0x2B).
+//   3. the SX extensions, moved wholesale into custom-0 (0x0B), custom-1 (0x2B) and
+//      custom-2 (0x5B, added for vmpanel.v once both earlier funct3 spaces were full).
 //
 // The previous revision used OP-V funct3 = 111 as a private space for vadd/vfadd/
 // vfmacc. In RVV 1.0 that is the vector-configuration encoding (vsetvli/vsetivli/
@@ -96,6 +97,7 @@
 // | 0x2B custom-1  | 101           | vreg=[11:7], acc=[17:15], half=[20] | vmwrite.v | OP_VMWRITE| MXU/bridge |
 // | 0x2B custom-1  | 110           | acc=[17:15], half=[20] reserved 0| vmzero.m     | OP_VMZERO | MXU/bridge |
 // | 0x2B custom-1  | 111           | acc=[17:15], half=[20] reserved 0| vmflush.m    | OP_VMFLUSH| MXU/bridge |
+// | 0x5B custom-2  | 000           | vreg=[11:7], opnd=[21], panel=[20] | vmpanel.v | OP_VMPANEL| MXU/feed |
 //
 //   * vfdiv decodes so that it is *recognised* (a legal RVV instruction, not an
 //     illegal one) and faults at the VFU, which has no divide datapath.
@@ -118,6 +120,14 @@
 //   * vrgather.acc reuses OP_VGATHER because it is the same unit and the same memory
 //     ordering class as an indexed load; decoded_t.writes_vreg tells the two apart
 //     (a gather allocates a vector register, an accumulator gather does not).
+//   * custom-0 and custom-1 have no free funct3 left, so the VRF -> operand-panel transfer
+//     `vmpanel.v` takes a third major opcode: RISC-V custom-2 (0x5B), funct3 = 000, base
+//     funct6 = 000000. Its fields reuse the real estate vmmacc already uses so a scheduler
+//     reads one matrix field map: the source VRF register is the vd field (inst[11:7], like
+//     vmwrite), the operand select is inst[21] (0 = A, 1 = B) and the panel select is
+//     inst[20], the same bit vmmacc calls its panel. inst[19:15], inst[14:12] (funct3) and
+//     inst[31:22] are reserved and must be zero; the MXU checks them and faults with cause 2
+//     rather than computing a different panel than the one the instruction named.
 //
 // ---------------------------------------------------------------------------
 // Legal-with-fault versus illegal, and why
@@ -493,8 +503,18 @@ package sxrv_pkg;
     OP_VMWRITE    = 5'd19, // vmwrite.v  VRF half-tile -> COW accumulator working version
     OP_VMZERO     = 5'd20, // vmzero.m   allocate a zeroed accumulator working version
     OP_VMFLUSH    = 5'd21, // vmflush.m  materialize the committed accumulator to SRAM
-    OP_VCSR       = 5'd22  // vector CSR access (vstart/vxsat/vxrm/vcsr/vl/vtype/vlenb)
+    OP_VCSR       = 5'd22, // vector CSR access (vstart/vxsat/vxrm/vcsr/vl/vtype/vlenb)
+    OP_VMPANEL    = 5'd23  // vmpanel.v  VRF image -> matrix operand panel (custom-2)
   } op_e;
+
+  // Operand-panel lifecycle states, as the feed reports them on panel_state_o. The feed is
+  // the single owner of the four buffers; naming the encoding here lets the MXU decide
+  // whether the panel a VRF->panel transfer names is FREE without a second copy of the map.
+  localparam logic [2:0] MX_PANEL_FREE    = 3'd0;
+  localparam logic [2:0] MX_PANEL_FILL    = 3'd1;
+  localparam logic [2:0] MX_PANEL_READY   = 3'd2;
+  localparam logic [2:0] MX_PANEL_ACTIVE  = 3'd3;
+  localparam logic [2:0] MX_PANEL_RELEASE = 3'd4;
 
   // ---------------------------------------------------------------------------
   // Instruction encoding map
@@ -506,6 +526,7 @@ package sxrv_pkg;
   localparam logic [6:0] OPC_OP_V     = 7'b1010111;   // 0x57
   localparam logic [6:0] OPC_CUSTOM0  = 7'b0001011;   // 0x0B: SX vector operations
   localparam logic [6:0] OPC_CUSTOM1  = 7'b0101011;   // 0x2B: matrix and DMA
+  localparam logic [6:0] OPC_CUSTOM2  = 7'b1011011;   // 0x5B: matrix operand fill from the VRF
   localparam logic [6:0] OPC_SYSTEM   = 7'b1110011;   // 0x73: CSR instructions (vector CSRs)
 
   // Vector CSR addresses (RVV 1.0).  The unprivileged group 0x008..0x00F and the
@@ -545,7 +566,7 @@ package sxrv_pkg;
       OP_VALU, OP_VREC, OP_VSCAN, OP_VEXPAND, OP_VBREV,
       OP_VLD, OP_VST, OP_VLD_ACC, OP_VST_ACC, OP_VGATHER, OP_VSCATTER,
       OP_VMMACC, OP_VSFU, OP_VSETVL, OP_VMREAD, OP_VMWRITE,
-      OP_VMZERO, OP_VMFLUSH: return 1'b1;
+      OP_VMZERO, OP_VMFLUSH, OP_VMPANEL: return 1'b1;
       default: return 1'b0;
     endcase
   endfunction
@@ -726,6 +747,10 @@ package sxrv_pkg;
   localparam logic [2:0] C1_VMWRITE   = 3'd5;         // VMRB: VRF slice -> COW accumulator
   localparam logic [2:0] C1_VMZERO    = 3'd6;         // VMRB: allocate a zeroed accumulator version
   localparam logic [2:0] C1_VMFLUSH   = 3'd7;         // VMRB: materialize the committed accumulator
+
+  // custom-2 (0x5B) funct3. Only the base form exists; other funct3 values stay undecoded
+  // so the core reports them as illegal instead of routing them to a unit that would guess.
+  localparam logic [2:0] C2_VMPANEL   = 3'd0;         // VRF image -> operand panel
 
   // ---------------------------------------------------------------------------
   // Names kept only for consumers that are in flight elsewhere
@@ -1397,6 +1422,26 @@ package sxrv_pkg;
             default: ;                      // funct3 = 4..7 in the old map: now VMRB
           endcase
         end
+        // ---------------------------------------------------------------- custom-2
+        // The VRF -> operand-panel transfer. funct3 = 000 is the only form; the operand,
+        // panel and vreg fields are re-read from the instruction word by `sxrv_mxu` (like
+        // vmmacc's immediate shape), so the decode carries none of them and zeroes vs1/vs2
+        // to keep the queue from inventing VRF dependencies on reserved bits. The source
+        // register stays in vd: writes_vreg = 0 means it is a read, and sxrv_reads_vd
+        // makes the queue look up its old mapping for pr_old_g.
+        OPC_CUSTOM2: begin
+          case (f3)
+            C2_VMPANEL: begin
+              d.valid       = 1'b1;
+              d.op          = OP_VMPANEL;
+              d.fu          = FU_MXU;
+              d.writes_vreg = 1'b0;
+              d.vs1         = '0;
+              d.vs2         = '0;
+            end
+            default: ;
+          endcase
+        end
         // ---------------------------------------------------------------- vector CSRs
         // CSR instructions naming the vector CSR group are claimed by the sequencer so
         // that reads/writes are ordered with in-flight vector instructions (the queue
@@ -1447,11 +1492,22 @@ package sxrv_pkg;
            (op == OP_VMZERO) || (op == OP_VMFLUSH);
   endfunction
 
+  // Is this the VRF -> matrix operand-panel transfer? It is deliberately not a member of
+  // sxrv_is_bridge: the bridge means the VMRB accumulator/VRF family and `sxrv_mxu` routes
+  // those to its accumulator gearbox, while this operation writes an operand panel through
+  // the feed. It shares the VRF drain port and the matrix unit, which is why the ordering
+  // and port predicates below name it alongside the bridge.
+  function automatic logic sxrv_is_v2p(input op_e op);
+    return op == OP_VMPANEL;
+  endfunction
+
   // Any instruction that owns the matrix accumulator state for its duration. The MXU is a
   // single context, and the queue also uses this to keep accumulator operations ordered with
-  // respect to each other rather than only with memory operations.
+  // respect to each other rather than only with memory operations. vmpanel writes an operand
+  // panel the next vmmacc consumes, so it belongs to the same execution context even though
+  // it touches no accumulator tile.
   function automatic logic sxrv_is_acc(input op_e op);
-    return (op == OP_VMMACC) || sxrv_is_bridge(op);
+    return (op == OP_VMMACC) || sxrv_is_bridge(op) || sxrv_is_v2p(op);
   endfunction
 
   // Does a vector-register-writing operation have no architectural effect when vl = 0?
@@ -1473,7 +1529,8 @@ package sxrv_pkg;
   // field instead (through reads_vd). The queue uses this to avoid inventing RAW dependencies
   // from a matrix opcode's immediate fields.
   function automatic logic sxrv_uses_vrf_sources(input op_e op);
-    return !((op == OP_VMMACC) || (op == OP_VCSR) || sxrv_is_bridge(op));
+    return !((op == OP_VMMACC) || (op == OP_VCSR) ||
+             sxrv_is_bridge(op) || sxrv_is_v2p(op));
   endfunction
 
   // Does this operation touch memory? Used for in-order memory dispatch. The bridge is listed
@@ -1482,7 +1539,7 @@ package sxrv_pkg;
   function automatic logic sxrv_is_mem(input op_e op);
     return (op == OP_VLD) || (op == OP_VST) || (op == OP_VLD_ACC) ||
            (op == OP_VST_ACC) || (op == OP_VGATHER) || (op == OP_VSCATTER) ||
-           (op == OP_DMA2D) || sxrv_is_bridge(op);
+           (op == OP_DMA2D) || sxrv_is_bridge(op) || sxrv_is_v2p(op);
   endfunction
 
   // Does the operation write memory? A store has a side effect the pipeline cannot undo, so the
@@ -1528,8 +1585,12 @@ package sxrv_pkg;
   function automatic logic sxrv_needs_commit(input op_e op);
     // Only irreversible side effects wait for the head pre-retire grant. A bridge COW write
     // lives in an unpublished working slot and a flush writes only a copy of the committed
-    // version, so neither takes this grant; vmmacc's store still does.
-    return sxrv_is_store(op) || (op == OP_VMMACC) || sxrv_launches_dma(op);
+    // version, so neither takes this grant; vmmacc's store still does. vmpanel's closing beat
+    // publishes a READY operand panel, which is as unrecallable as a DMA destination: holding
+    // it for the head grant means an older fault can still kill the transfer mid-fill and a
+    // committed panel can only come from an instruction that was actually going to retire.
+    return sxrv_is_store(op) || (op == OP_VMMACC) ||
+           sxrv_launches_dma(op) || sxrv_is_v2p(op);
   endfunction
 
   // ---------------------------------------------------------------------------
@@ -2458,7 +2519,7 @@ package sxrv_pkg;
       //    bridge write uses the same field as its source register, and it is always a read
       //    of the old mapping regardless of tail policy.
       if ((d.op == OP_VST) || (d.op == OP_VSCATTER) || (d.op == OP_VST_ACC) ||
-          (d.op == OP_VMWRITE))
+          (d.op == OP_VMWRITE) || (d.op == OP_VMPANEL))
         return 1'b1;
       // The other bridge forms either write a complete VRF slice (vmread) or do not touch the
       // VRF at all (vmzero/vmflush); none of them merges a tail from the old vd.

@@ -585,4 +585,321 @@ module sxrv_mx_bridge #(
 
 endmodule
 
+// ---------------------------------------------------------------------------------------
+// VRF -> matrix operand panel transfer (vmpanel.v)
+//
+// The bridge above moves accumulator half-tiles between the matrix unit's slot storage and
+// the VRF. This sibling module is the other direction of the same idea for the operand
+// side: it moves the RVV result (an exp/probability block, for instance) out of a vector
+// register and into one of the four operand panels, without the DSP writing it to memory and
+// the DMA reading it back. The datapath is the lane's existing drain port and the operand
+// store's existing write port, both used one owner at a time; no second VRF read port and no
+// second operand write port is added.
+//
+// Geometry. The VRF register is read as 512-bit windows through the lane drain port: one
+// window is FILL_GRANS 64-bit granules = WINDOW_WORDS 32-bit words per lane. The panel is
+// KM steps of N words (KM*N words total), laid out in the same block-interleaved 32-bit-word
+// order the bridge uses for its half-tiles: linear word index i lives in lane
+// i / GRAN_WORDS at window (i % GRAN_WORDS) / WINDOW_WORDS, word (i % GRAN_WORDS) %
+// WINDOW_WORDS, where GRAN_WORDS = 2 * ELEMS is one lane's SEW-32 register slice. At the
+// 8 x 8 simulation tile the 64-word panel is lane 0's first 64 words; at the 32 x 32 die it is
+// the first 256 words across lanes 0..3. The engine drains every window that holds panel
+// words into a full-panel staging buffer, then emits the panel as KM/2 adjacent-step pairs
+// through the feed's write channel (wr + wr1), so the transfer takes 2*NWIN drain cycles and
+// KM/2 emit cycles after the command accept.
+//
+// Ownership. The engine does NOT touch `sxrv_mx_operand` directly. It presents beats to
+// `sxrv_mx_feed`, which is the single owner of both the panel lifecycle and the operand write
+// port, and the feed arbitrates those beats against its DMA destination path. A transfer may
+// only start on a FREE buffer (the MXU refuses anything else with an illegal-instruction
+// fault before the command is issued) and its first beat also waits for the sibling panel of
+// the same operand not to be in FS_FILL, so a killed transfer's fill flush can only ever hit
+// the buffer the transfer itself opened. The closing beat waits for `commit_ok_i`, the
+// sequencer's pre-retire head grant, which is what makes the READY transition unforgeable by
+// a squashed instruction.
+//
+// Kill. A pipeline kill (or the feed's clear/abort) drops the staging and returns the state
+// machine to idle. If the fill had already opened, `byp_abort_o` tells the feed to return the
+// buffer to FREE and `fill_open_o` tells the MXU to pulse that operand store's FILL flush.
+// Because no other fill exists on that operand store while the bypass owns it, the flush
+// cannot disturb a DMA-owned panel on the sibling buffer; a committed panel (the closing
+// beat already accepted) is the head-granted exception and is never rolled back.
+// ---------------------------------------------------------------------------------------
+module sxrv_mx_v2p #(
+    parameter int unsigned N     = 8,
+    parameter int unsigned KM    = 8,
+    parameter int unsigned LANES = sxrv_pkg::SIM_LANES,
+    parameter int unsigned ELEMS = sxrv_pkg::VL_ELEMS / LANES,
+    parameter int unsigned REGS  = sxrv_pkg::VRF_REGS,
+    parameter int unsigned REG_W = $clog2(REGS),
+    parameter int unsigned ELEM_W = $clog2(ELEMS),
+    parameter int unsigned STEP_W = (KM > 1) ? $clog2(KM) : 1
+) (
+    input  logic                        clk_i,
+    input  logic                        rst_ni,
+    input  logic                        flush_i,
+    // ------------------------------------------------------------------ command
+    input  logic                        cmd_valid_i,
+    output logic                        cmd_ready_o,
+    input  logic                        cmd_operand_i,   // 0 = A, 1 = B
+    input  logic                        cmd_panel_i,
+    input  logic [REG_W-1:0]            cmd_vreg_i,
+    // Feed's buffer state map, indexed {operand, panel}: the engine reads it to know which
+    // buffer it may open; the feed remains the only writer of the state.
+    input  logic [3:0][2:0]             panel_state_i,
+    // Pre-retire head grant for the closing beat that commits the panel.
+    input  logic                        commit_ok_i,
+    // ------------------------------------------------------------------ VRF drain
+    output logic [LANES-1:0]            drain_en_o,
+    output logic [REG_W-1:0]            drain_reg_o,
+    output logic [ELEM_W-1:0]           drain_elem_o,
+    input  logic [LANES-1:0]            drain_valid_i,
+    input  logic [LANES-1:0][sxrv_pkg::VRF_FILL_GRANS*sxrv_pkg::ELEN_BITS-1:0] drain_data_i,
+    input  logic [LANES-1:0]            drain_ready_i,
+    input  logic [LANES-1:0]            drain_win_ready_i,
+    // ------------------------------------------------------------------ panel write channel
+    output logic                        byp_valid_o,
+    input  logic                        byp_ready_i,
+    output logic                        byp_operand_o,
+    output logic                        byp_panel_o,
+    output logic [STEP_W-1:0]           byp_step_o,
+    output logic [N-1:0][31:0]          byp_data_o,
+    output logic                        byp_start_o,
+    output logic                        byp_commit_o,
+    output logic                        byp1_valid_o,
+    output logic [STEP_W-1:0]           byp1_step_o,
+    output logic [N-1:0][31:0]          byp1_data_o,
+    output logic                        byp_abort_o,
+    output logic                        fill_open_o,
+    // ------------------------------------------------------------------ completion
+    output logic                        busy_o,
+    output logic                        done_valid_o,
+    output logic                        done_fault_o
+);
+
+  localparam int unsigned PANEL_WORDS = KM * N;
+  localparam int unsigned GRAN_WORDS  = 2 * ELEMS;
+  localparam int unsigned WIN_WORDS   = 2 * sxrv_pkg::VRF_FILL_GRANS;
+  localparam int unsigned NWIN        = GRAN_WORDS / WIN_WORDS;
+  localparam int unsigned WIN_W       = (NWIN > 1) ? $clog2(NWIN) : 1;
+
+  typedef enum logic [2:0] {
+    V_IDLE   = 3'd0,
+    V_DRAIN  = 3'd1,   // request/capture the VRF windows into the staging buffer
+    V_EMIT   = 3'd2,   // write the staged panel into the feed, one or two steps per cycle
+    V_FINISH = 3'd3,   // one-cycle success completion
+    V_FAIL   = 3'd4    // one-cycle refusal completion
+  } vstate_e;
+
+  vstate_e                      state_q;
+  logic                         operand_q;
+  logic                         panel_q;
+  logic [REG_W-1:0]             vreg_q;
+  logic [WIN_W-1:0]             win_q;
+  logic                         dr_phase_q;
+  logic [STEP_W-1:0]            step_q;
+  logic                         fill_open_q;
+  logic                         done_valid_q;
+  logic                         done_fault_q;
+  logic [PANEL_WORDS-1:0][31:0] stage_q;
+
+  // ------------------------------------------------------------------ drain window
+  logic [LANES-1:0] win_lanes_c;
+  logic             req_ok_c;
+  logic             resp_ok_c;
+
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++)
+      win_lanes_c[l] = ((int'(l) * int'(GRAN_WORDS) +
+                         int'(win_q) * int'(WIN_WORDS)) < int'(PANEL_WORDS));
+    req_ok_c  = 1'b1;
+    resp_ok_c = 1'b1;
+    for (int unsigned l = 0; l < LANES; l++) begin
+      if (win_lanes_c[l]) begin
+        req_ok_c  = req_ok_c  && drain_ready_i[l] && drain_win_ready_i[l];
+        resp_ok_c = resp_ok_c && drain_valid_i[l];
+      end
+    end
+  end
+
+  always_comb begin
+    drain_en_o   = '0;
+    drain_reg_o  = vreg_q;
+    drain_elem_o = ELEM_W'(int'(win_q) * sxrv_pkg::VRF_FILL_GRANS);
+    if ((state_q == V_DRAIN) && !dr_phase_q && !flush_i &&
+        (win_lanes_c != '0) && req_ok_c)
+      drain_en_o = win_lanes_c;
+  end
+
+  // ------------------------------------------------------------------ panel ownership
+  logic [1:0] target_slot_c;
+  logic [1:0] sib_slot_c;
+  logic       target_free_c;
+  logic       sib_filling_c;
+
+  always_comb begin
+    target_slot_c = {operand_q, panel_q};
+    sib_slot_c    = {operand_q, ~panel_q};
+    target_free_c = (panel_state_i[target_slot_c] == sxrv_pkg::MX_PANEL_FREE);
+    sib_filling_c = (panel_state_i[sib_slot_c] == sxrv_pkg::MX_PANEL_FILL);
+  end
+
+  // ------------------------------------------------------------------ emit
+  logic emit_pair_c;
+  logic emit_last_c;
+  logic emit_fire_c;
+
+  assign emit_pair_c = (int'(step_q) + 1) < int'(KM);
+  assign emit_last_c = (int'(step_q) + (emit_pair_c ? 2 : 1)) >= int'(KM);
+
+  // A start beat is offered only while the target is FREE and the sibling is not being
+  // filled; once the fill is open the remaining beats are unconditional until the commit.
+  // The closing beat waits for the pre-retire head grant.
+  assign byp_valid_o   = (state_q == V_EMIT) && !flush_i &&
+                         (fill_open_q || (target_free_c && !sib_filling_c)) &&
+                         (!emit_last_c || commit_ok_i);
+  assign byp_operand_o = operand_q;
+  assign byp_panel_o   = panel_q;
+  assign byp_step_o    = step_q;
+  assign byp_start_o   = !fill_open_q;
+  assign byp_commit_o  = emit_last_c;
+  assign byp1_valid_o  = emit_pair_c;
+  assign byp1_step_o   = step_q + STEP_W'(1);
+  assign byp_abort_o   = flush_i && fill_open_q;
+  assign fill_open_o   = fill_open_q;
+  assign emit_fire_c   = byp_valid_o && byp_ready_i;
+
+  always_comb begin
+    byp_data_o  = '0;
+    byp1_data_o = '0;
+    for (int unsigned c = 0; c < N; c++) begin
+      automatic int unsigned idx;
+      idx = int'(step_q) * int'(N) + int'(c);
+      if (idx < PANEL_WORDS) byp_data_o[c] = stage_q[idx];
+    end
+    for (int unsigned c = 0; c < N; c++) begin
+      automatic int unsigned idx;
+      idx = (int'(step_q) + 1) * int'(N) + int'(c);
+      if (emit_pair_c && (idx < PANEL_WORDS)) byp1_data_o[c] = stage_q[idx];
+    end
+  end
+
+  // ------------------------------------------------------------------ ready / observation
+  assign cmd_ready_o  = (state_q == V_IDLE) && !done_valid_q && !flush_i;
+  assign busy_o       = (state_q != V_IDLE) || done_valid_q;
+  assign done_valid_o = done_valid_q;
+  assign done_fault_o = done_fault_q;
+
+  // ------------------------------------------------------------------ state
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      state_q      <= V_IDLE;
+      operand_q    <= 1'b0;
+      panel_q      <= 1'b0;
+      vreg_q       <= '0;
+      win_q        <= '0;
+      dr_phase_q   <= 1'b0;
+      step_q       <= '0;
+      fill_open_q  <= 1'b0;
+      done_valid_q <= 1'b0;
+      done_fault_q <= 1'b0;
+      for (int unsigned i = 0; i < PANEL_WORDS; i++) stage_q[i] <= 32'd0;
+    end else if (flush_i) begin
+      state_q      <= V_IDLE;
+      dr_phase_q   <= 1'b0;
+      fill_open_q  <= 1'b0;
+      done_valid_q <= 1'b0;
+      done_fault_q <= 1'b0;
+    end else begin
+      done_valid_q <= 1'b0;
+      case (state_q)
+        V_IDLE: begin
+          if (cmd_valid_i && cmd_ready_o) begin
+            operand_q   <= cmd_operand_i;
+            panel_q     <= cmd_panel_i;
+            vreg_q      <= cmd_vreg_i;
+            win_q       <= '0;
+            dr_phase_q  <= 1'b0;
+            step_q      <= '0;
+            fill_open_q <= 1'b0;
+            if (panel_state_i[{cmd_operand_i, cmd_panel_i}] == sxrv_pkg::MX_PANEL_FREE)
+              state_q <= V_DRAIN;
+            else
+              state_q <= V_FAIL;
+          end
+        end
+        V_DRAIN: begin
+          if (!dr_phase_q) begin
+            if (win_lanes_c == '0) begin
+              // An empty window carries no panel word (a narrow N panel ends before the
+              // register's window count does); skip it without touching the drain port.
+              if (int'(win_q) == int'(NWIN) - 1) state_q <= V_EMIT;
+              else win_q <= win_q + WIN_W'(1);
+            end else if (req_ok_c) begin
+              dr_phase_q <= 1'b1;
+            end
+          end else if (resp_ok_c) begin
+            for (int unsigned l = 0; l < LANES; l++) begin
+              if (win_lanes_c[l]) begin
+                for (int unsigned w = 0; w < WIN_WORDS; w++) begin
+                  automatic int unsigned idx;
+                  idx = int'(l) * int'(GRAN_WORDS) +
+                        int'(win_q) * int'(WIN_WORDS) + int'(w);
+                  if (idx < PANEL_WORDS)
+                    stage_q[idx] <= drain_data_i[l][w*32 +: 32];
+                end
+              end
+            end
+            dr_phase_q <= 1'b0;
+            if (int'(win_q) == int'(NWIN) - 1) state_q <= V_EMIT;
+            else win_q <= win_q + WIN_W'(1);
+          end
+        end
+        V_EMIT: begin
+          if (!fill_open_q && !target_free_c) begin
+            // The target stopped being FREE while the staging was being drained: refuse
+            // without writing, exactly as a non-FREE panel is refused at dispatch.
+            state_q <= V_FAIL;
+          end else if (emit_fire_c) begin
+            if (emit_last_c) begin
+              fill_open_q <= 1'b0;
+              state_q     <= V_FINISH;
+            end else begin
+              fill_open_q <= 1'b1;
+              step_q      <= step_q + (emit_pair_c ? STEP_W'(2) : STEP_W'(1));
+            end
+          end
+        end
+        V_FINISH: begin
+          done_valid_q <= 1'b1;
+          done_fault_q <= 1'b0;
+          state_q      <= V_IDLE;
+        end
+        V_FAIL: begin
+          done_valid_q <= 1'b1;
+          done_fault_q <= 1'b1;
+          state_q      <= V_IDLE;
+        end
+        default: state_q <= V_IDLE;
+      endcase
+    end
+  end
+
+  // synopsys translate_off
+  initial begin
+    if ((GRAN_WORDS % WIN_WORDS) != 0)
+      $fatal(1, "sxrv_mx_v2p: %0d words per lane is not a whole number of %0d-word windows",
+             GRAN_WORDS, WIN_WORDS);
+    if (NWIN == 0)
+      $fatal(1, "sxrv_mx_v2p: no drain windows per lane");
+    if (sxrv_pkg::VRF_FILL_GRANS * sxrv_pkg::ELEN_BITS != WIN_WORDS * 32)
+      $fatal(1, "sxrv_mx_v2p: drain window width disagrees with the 32-bit word layout");
+    if ((KM % 2) != 0)
+      $fatal(1, "sxrv_mx_v2p: KM = %0d is odd; the adjacent-step pair channel expects an even panel",
+             KM);
+  end
+  // synopsys translate_on
+
+endmodule
+
 `endif // SXRV_MX_BRIDGE_SV

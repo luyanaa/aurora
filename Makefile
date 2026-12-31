@@ -547,6 +547,15 @@ sim-mx-attn:
 	  -o sim_mx_attn $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_mx_attn.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_mx_attn/sim_mx_attn
 
+# The VRF -> matrix operand bypass: `vmpanel.v` moves a vector register into an operand panel
+# without touching memory at all, and the bench proves it by watching the AXI buses and the
+# operand store while the matrix unit multiplies the bypassed panel.
+sim-mx-v2p:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_v2p --Mdir $(BUILD)/obj_mx_v2p \
+	  -o sim_mx_v2p $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_mx_v2p.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_mx_v2p/sim_mx_v2p
+
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs
 # neither the toolchain nor Spike to run; regenerating them does (`make spike-golden`).

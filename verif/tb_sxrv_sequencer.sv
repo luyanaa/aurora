@@ -474,6 +474,13 @@ module tb_sxrv_sequencer;
             sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
+  // vmpanel.v: custom-2, funct3 = C2_VMPANEL, source VRF register in [11:7], operand in [21]
+  // (0 = A, 1 = B) and panel in [20]. Reserved bits [31:22] and [19:15] are zero.
+  function automatic logic [31:0] enc_vmpanel(input logic [4:0] vreg, input logic operand,
+                                              input logic panel);
+    return {10'd0, operand, panel, 5'd0, sxrv_pkg::C2_VMPANEL, vreg, sxrv_pkg::OPC_CUSTOM2};
+  endfunction
+
   // ---------------------------------------------------------------------------
   // Decode table
   // ---------------------------------------------------------------------------
@@ -733,6 +740,21 @@ module tb_sxrv_sequencer;
                        sxrv_pkg::OPC_CUSTOM1});
       check("T0 vrgather.acc -> OP_VGATHER on the HOLSU without a vector write",
             d.valid && (d.op == OP_VGATHER) && (d.fu == FU_HOLSU) && !d.writes_vreg);
+      // VRF -> matrix operand panel transfer: custom-2 (0x5B), funct3 = 000. The source
+      // register is in vd (no destination allocation), the operand and panel bits are re-read
+      // by the MXU off the instruction word exactly as vmmacc's fields are.
+      d = sxrv_decode(enc_vmpanel(5'd12, 1'b0, 1'b1));
+      check("T0 vmpanel.v -> OP_VMPANEL on the MXU, source register in vd, no vreg write",
+            d.valid && (d.op == OP_VMPANEL) && (d.fu == FU_MXU) && !d.writes_vreg &&
+            (d.vd == 5'd12) && (d.vs1 == 5'd0) && (d.vs2 == 5'd0) &&
+            !d.uses_mask && !d.wb);
+      check("T0 vmpanel.v is ordered as a memory/matrix source consumer",
+            sxrv_is_v2p(OP_VMPANEL) && !sxrv_is_bridge(OP_VMPANEL) &&
+            sxrv_is_mem(OP_VMPANEL) && sxrv_is_acc(OP_VMPANEL) &&
+            sxrv_needs_commit(OP_VMPANEL) && !sxrv_uses_vrf_sources(OP_VMPANEL) &&
+            sxrv_reads_vd(enc_vmpanel(5'd12, 1'b0, 1'b1), 1'b1, '0, 1'b1));
+      d = sxrv_decode({10'd0, 1'b0, 1'b0, 5'd0, 3'd1, 5'd0, sxrv_pkg::OPC_CUSTOM2});
+      check("T0 custom-2 with funct3 = 001 is not decoded", !d.valid);
       check("T0 an all-zero word is not a vector instruction", !sxrv_decode(32'h0).valid);
 
       // ------------------------------------------------------------ reads_vd
