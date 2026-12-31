@@ -125,6 +125,7 @@ module tb_sxrv_mx_attn;
   localparam int unsigned DBG_BASE  = 32'h0000_2000;  // the score tiles, 3 x 0x100
   localparam int unsigned OUT_BASE  = 32'h0000_2400;  // the output, 8 rows x 64 B
   localparam int unsigned GUARD_BASE= 32'h0000_2800;  // sentinel guards
+  localparam int unsigned L_BASE    = 32'h0000_2C00;  // the running sum l, 8 x 4 B
   localparam int unsigned CHUNK_STR = 32'h0000_0200;  // the stride between chunk blocks
 
   // The four panel buffers, decoded from bits [11:10] of the destination offset, and the
@@ -966,14 +967,53 @@ module tb_sxrv_mx_attn;
   endtask
 
   // ------------------------------------------------------------------ the checks
-  int unsigned bad_score, bad_pt, bad_out, bad_guard;
-  real max_err_pt, max_err_out;
+  // A binary32 bit pattern is non-finite when its exponent field is all ones: the mantissa
+  // separates NaN (non-zero payload) from Inf (zero payload). This deliberately works on
+  // the raw bits: converting to a real loses the payload and every IEEE comparison against
+  // NaN is false, so an error test that relies on the converted value goes silently clean.
+  function automatic int f32_nonfinite(input logic [31:0] f);
+    if (f[30:23] != 8'hFF) return 0;
+    if (f[22:0] != 23'd0) return 1;  // NaN
+    return 2;                        // +Inf or -Inf
+  endfunction
+
+  function automatic string f32_nonfinite_name(input int kind);
+    if (kind == 1) return "NaN";
+    if (kind == 2) return "Inf";
+    return "finite";
+  endfunction
+
+  // Flag one non-finite element: count it as a comparison failure, count it in the
+  // non-finite tally, and push the error statistic to a large finite sentinel so the
+  // summary cannot still report a small max error when a NaN/Inf was seen.
+  task automatic flag_nonfinite(
+      input  logic [31:0] bits,
+      input  int          kind,
+      input  string       where,
+      inout  int unsigned bad_cnt,
+      inout  int unsigned nf_cnt,
+      inout  real         max_err);
+    begin
+      bad_cnt = bad_cnt + 1;
+      nf_cnt  = nf_cnt + 1;
+      max_err = 1.0e30;
+      $display("  non-finite %0s at %0s: bits 0x%08h",
+               f32_nonfinite_name(kind), where, bits);
+    end
+  endtask
+
+  int unsigned bad_score, bad_pt, bad_l, bad_out, bad_guard;
+  int unsigned nf_score, nf_pt, nf_l, nf_out;
+  real max_err_score, max_err_pt, max_err_l, max_err_out;
 
   task automatic compare_scores();
     logic [63:0] got;
     int unsigned addr;
+    int kind;
     begin
       bad_score = 0;
+      nf_score = 0;
+      max_err_score = 0.0;
       for (int unsigned p = 0; p < NCH; p++)
         for (int unsigned k = 0; k < NCHUNK; k++) begin
           // The tile is key major: a key's eight query scores are eight contiguous
@@ -982,10 +1022,18 @@ module tb_sxrv_mx_attn;
           addr = DBG_BASE + p * 32'h100 + ((k < 4) ? 32'h0 : 32'h80) + (k % 4) * 32;
           for (int unsigned q = 0; q < NQ; q++) begin
             pk32(addr + q * 4, got);
-            // The tile holds binary32, so the comparison is on the value, not on the bits:
-            // the reference is a real and the hardware's answer is a float.
-            if (sxrv_pkg::sxrv_f32_to_real(got[31:0]) != ref_score[q][p * NCHUNK + k]) begin
+            kind = f32_nonfinite(got[31:0]);
+            if (kind != 0) begin
+              flag_nonfinite(got[31:0], kind,
+                             $sformatf("score chunk %0d key %0d query %0d at %h",
+                                       p, k, q, addr + q * 4),
+                             bad_score, nf_score, max_err_score);
+            end else if (sxrv_pkg::sxrv_f32_to_real(got[31:0]) !=
+                         ref_score[q][p * NCHUNK + k]) begin
+              // The tile holds binary32, so the comparison is on the value, not on the bits:
+              // the reference is a real and the hardware's answer is a float.
               bad_score++;
+              max_err_score = 1.0e30;
               if (bad_score <= 4)
                 $display("  score chunk %0d key %0d query %0d at %h got %f want %f",
                          p, k, q, addr + q * 4, sxrv_pkg::sxrv_f32_to_real(got[31:0]),
@@ -993,19 +1041,30 @@ module tb_sxrv_mx_attn;
             end
           end
         end
+      if (max_err_score > 1.0e29)
+        max_err_score = 1.0e30;
     end
   endtask
 
   task automatic compare_pt();
     logic [63:0] got;
     real gv, want, err;
+    int kind;
     begin
       bad_pt = 0;
+      nf_pt = 0;
       max_err_pt = 0.0;
       for (int unsigned p = 0; p < NCH; p++)
         for (int unsigned k = 0; k < NCHUNK; k++)
           for (int unsigned q = 0; q < NQ; q++) begin
             pk32(P_BASE + p * CHUNK_STR + k * 64 + q * 4, got);
+            kind = f32_nonfinite(got[31:0]);
+            if (kind != 0) begin
+              flag_nonfinite(got[31:0], kind,
+                             $sformatf("P chunk %0d key %0d query %0d", p, k, q),
+                             bad_pt, nf_pt, max_err_pt);
+              continue;
+            end
             gv   = sxrv_pkg::sxrv_f32_to_real(got[31:0]);
             want = ref_p[p][k][q];
             err  = gv - want;
@@ -1023,15 +1082,55 @@ module tb_sxrv_mx_attn;
     end
   endtask
 
+  task automatic compare_l();
+    logic [63:0] got;
+    real gv, want, err;
+    int kind;
+    begin
+      bad_l = 0;
+      nf_l = 0;
+      max_err_l = 0.0;
+      for (int unsigned q = 0; q < NQ; q++) begin
+        pk32(L_BASE + q * 4, got);
+        kind = f32_nonfinite(got[31:0]);
+        if (kind != 0) begin
+          flag_nonfinite(got[31:0], kind,
+                         $sformatf("running sum l query %0d", q),
+                         bad_l, nf_l, max_err_l);
+          continue;
+        end
+        gv   = sxrv_pkg::sxrv_f32_to_real(got[31:0]);
+        want = ref_l[q];
+        err  = gv - want;
+        if (err < 0.0) err = -err;
+        if (err > max_err_l) max_err_l = err;
+        if ((err > 5.0e-3) && ((want < 1.0e-6) || (err > 2.0e-3 * want))) begin
+          bad_l++;
+          if (bad_l <= 4)
+            $display("  l query %0d got %f want %f", q, gv, want);
+        end
+      end
+    end
+  endtask
+
   task automatic compare_out();
     logic [63:0] got;
     real gv, want, err;
+    int kind;
     begin
       bad_out = 0;
+      nf_out = 0;
       max_err_out = 0.0;
       for (int unsigned q = 0; q < NQ; q++)
         for (int unsigned dv = 0; dv < NDV; dv++) begin
           pk32(OUT_BASE + q * 64 + dv * 4, got);
+          kind = f32_nonfinite(got[31:0]);
+          if (kind != 0) begin
+            flag_nonfinite(got[31:0], kind,
+                           $sformatf("out[%0d][%0d]", q, dv),
+                           bad_out, nf_out, max_err_out);
+            continue;
+          end
           gv   = sxrv_pkg::sxrv_f32_to_real(got[31:0]);
           want = ref_out[q][dv];
           err  = gv - want;
@@ -1075,9 +1174,56 @@ module tb_sxrv_mx_attn;
     end
   endtask
 
+  // ------------------------------------------------------------------ detector self-test
+  // The detector itself has to be proven to fire. Poison a scratch copy of a few binary32
+  // words - never the memory the kernel wrote - and run the same classification and
+  // flagging path over it. Local state is reset at the end; the real comparison state is
+  // untouched.
+  task automatic selftest_nonfinite(output bit ok);
+    logic [31:0] scratch [0:3];
+    logic [63:0] raw;
+    int unsigned local_bad, local_nf;
+    int unsigned nan_cnt, inf_cnt;
+    real local_max;
+    int kind;
+    begin
+      pk32(P_BASE, raw);
+      scratch[0] = 32'h7FC0_0000;  // quiet NaN, non-zero payload
+      scratch[1] = 32'hFF80_0000;  // -Inf
+      scratch[2] = raw[31:0];      // an untouched finite element from the P block
+      scratch[3] = 32'h3F80_0000;  // 1.0, finite
+
+      local_bad = 0;
+      local_nf  = 0;
+      local_max = 0.0;
+      nan_cnt   = 0;
+      inf_cnt   = 0;
+      for (int unsigned i = 0; i < 4; i++) begin
+        kind = f32_nonfinite(scratch[i]);
+        if (kind == 1) nan_cnt++;
+        if (kind == 2) inf_cnt++;
+        if (kind != 0)
+          flag_nonfinite(scratch[i], kind, $sformatf("scratch[%0d]", i),
+                         local_bad, local_nf, local_max);
+      end
+      ok = (nan_cnt == 1) && (inf_cnt == 1) && (local_bad == 2) &&
+           (local_nf == 2) && (local_max > 1.0e29);
+      $display("  self-test scratch: NaN=%0d Inf=%0d flagged=%0d max=%0.3e",
+               nan_cnt, inf_cnt, local_bad, local_max);
+      // Reset the local detector state.
+      local_bad = 0;
+      local_nf  = 0;
+      local_max = 0.0;
+      nan_cnt   = 0;
+      inf_cnt   = 0;
+      for (int unsigned i = 0; i < 4; i++) scratch[i] = 32'd0;
+    end
+  endtask
+
   // ------------------------------------------------------------------ main
   int unsigned fc0;
   logic [63:0] gotv;
+  logic selftest_ok;
 
   initial begin
     ram_we    = 1'b0;
@@ -1167,6 +1313,13 @@ module tb_sxrv_mx_attn;
     for (int unsigned p = 0; p < NCH; p++)
       run_chunk(p);
 
+    // ---------------------------------------------------------------- the denominator
+    // Publish the running sum so the denominator is checked numerically, not only through
+    // the final division.
+    issue(enc_vst32(R_L, 5'd0), 64'(L_BASE), 64'd8, VTYPE32);
+    do_fence();
+    wait_idle(200000);
+
     // ---------------------------------------------------------------- the normalization
     // The output accumulator holds the unnormalized sum; the final division by the
     // running sum is the only place a division happens, and it is the only place a
@@ -1193,11 +1346,14 @@ module tb_sxrv_mx_attn;
     // ---------------------------------------------------------------- the checks
     compare_scores();
     compare_pt();
+    compare_l();
     compare_out();
     compare_guards();
+    selftest_nonfinite(selftest_ok);
 
     check("T4 the score tile is the exact integer reference", bad_score == 0);
     check("T4 the P block matches the reference exponentials", bad_pt == 0);
+    check("T4 the running sum matches the reference denominator", bad_l == 0);
     check("T4 the normalized output matches the online-Softmax reference", bad_out == 0);
     check("T4 the output guards were not written", bad_guard == 0);
     check("T4 the whole program ran without a fault", fault_cnt == fc0);
@@ -1212,6 +1368,8 @@ module tb_sxrv_mx_attn;
           perf_bridge_bytes > 32'd0);
     check("T4 the reference needed a rescale in later chunks",
           ref_rescales > 0);
+    check("T4 the non-finite detector fires on a poisoned scratch NaN and Inf",
+          selftest_ok);
 
     $display("  T4: cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d, bridge_bytes=%0d, commits=%0d",
              cyc, dma_busy_cycles_q, mxu_busy_cycles_q, dma_mxu_overlap_q,

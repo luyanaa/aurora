@@ -15,7 +15,7 @@ sxrv_rat,sky130,200.0,20498,704,77425.5,3.7536,20627,20.6,host,sxrv/rename_file,
 sxrv_sequencer,sky130,200.0,162496,9167,691221.7,3.7536,184149,184.1,docker,sxrv/rename_file+sxrv/issue_queue_and_dispatch,"the top instantiates rat + viq, so the budget is the sum",ok
 sxrv_sequencer,sky130,200.0,123734,8554,580052.6,3.7536,154532,154.5,host,sxrv/rename_file+sxrv/issue_queue_and_dispatch,"the top instantiates rat + viq, so the budget is the sum",ok
 sxrv_store_gate,gf180,149.3,78,8,1088.8,10.976,99,0.1,docker,,"budget row covers the LSU edit, not this comparator",ok
-sxrv_store_gate,ihp-sg13g2,303.0,74,8,671.3,7.2576,92,0.1,docker,,"budget row covers the LSU edit, not this comparator",ok
+sxrv_store_gate,ihp-sg13g2,303.0,76,8,647.7,7.2576,89,0.1,docker,,"budget row covers the LSU edit, not this comparator",ok
 sxrv_store_gate,sky130,200.0,64,8,355.3,3.7536,95,0.1,docker,,"budget row covers the LSU edit, not this comparator",ok
 sxrv_store_gate,sky130,200.0,66,8,341.6,3.7536,91,0.1,host,,"budget row covers the LSU edit, not this comparator",ok
 sxrv_viq,gf180,149.3,123274,8100,1541759.2,10.976,140466,140.5,docker,sxrv/issue_queue_and_dispatch,exact scope,ok
