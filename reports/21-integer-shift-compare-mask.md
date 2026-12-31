@@ -3095,3 +3095,284 @@ head dimension is the K depth of one pass, so a head dimension larger than eight
 need the multi-block K loop the matrix stream already provides.  Target-node timing for
 this path remains unavailable for the same reason as everywhere else in this chapter:
 no target Liberty/SDC exists in this repository.
+
+## 21.46 SFU concurrency: independent engines, per-cycle arbitration and one mask fetch
+
+Five changes, in the order the priority list gave them: the FP8 conversion engine and the
+cross-lane engines stop excluding each other, the SFU stops fetching the mask vector the
+VFU already has, Path A stops owning the lane's FP macro for a whole operation, the SFU's
+mask and descriptor paths stop losing work under backpressure, and the destination
+lifetimes stop being able to have two owners at once.
+
+The changes are not one mechanism.  They are a split of the shared resources into
+per-cycle arbiters, one shared resource made shareable, two liveness holes closed, and one
+ownership rule made symmetric.
+
+### 21.46.1 One owner per physical register (item 5)
+
+The groupscore's live-set table answers "who owns this register, and how far has it got".
+Before this change two owners could name the same physical register in the same cycle: the
+shared dispatch slot and the dedicated SFU slot (port C) each kept their own entry, and the
+query mux took whichever matched last in the scan.  A register with two owners has two
+frontiers, and only one of them is the truth.
+
+The rule now is one entry per physical register, always, and it is enforced symmetrically:
+
+* A dispatch to a register another owner already holds **supersedes** that owner in the
+  same cycle.  The loser's frontier is *discarded* rather than left alive with a frontier
+  that no port advances and no finish can reach - a superseded owner that merely lost its
+  entry would still be able to report a finish later and retire a lifetime the winner had
+  already replaced.
+* A shared dispatch beats a dedicated one on the same register, and port C beats port D
+  on a same-cycle C/D conflict.  That is the same order the query mux uses (shared, then
+  C, then D), so the answer to "who owns this register" does not depend on whether the
+  question is asked as a dispatch or as a readiness query.
+* The write-without-dispatch fallbacks (one per write port, for a write whose dispatch was
+  missed) are suppressed when a dedicated slot or a dedicated dispatch already names that
+  register, so a fallback cannot create the second entry the rule forbids.
+* The query mux is deterministic: the first match wins, in the priority order above.
+
+On a kill the table returns to the committed state: `started_q` is restored from the flush
+map, and the tags and counters are zeroed as well, so no stale tag survives to be compared
+against a later write.  The restore is exact because **a write cannot land in the kill
+cycle**: the lane closes its write ports in the cycle the kill arrives (`wr0_en` and
+`mask_wr_fire` are qualified by `!flush_i` in `sxrv_lane.sv`), the shared engine and SFU
+write is closed the same way (`wr_accept_any` and the VRF's `wr2_en_i`), and the fill port
+is closed by the backend's `lane_fill_en && !kill` and by the HBLSU's `ar_stop`.  So the
+register file takes nothing on that edge either: a write asserted during the flush cycle
+describes a lifetime the kill discards, and this branch has absolute priority over it, over
+every dispatch and over every finish.
+
+Groupscore bench: **56 -> 101 checks, 0 errors**.
+
+### 21.46.2 The conversion gets its own producer lifetime
+
+The FP8 conversion engine writes a vector register like any other producer, so it needs a
+lifetime of its own: a start, a destination, a write observation and a finish.  It gets
+**port D** of the groupscore (`start_d_i`, `writes_vreg_d_i`, `pr_dst_d_i`, `finish_d_i`,
+`wr_d_valid_i`, `wr_d_pr_i`, `wr_d_elem_i`), with a dedicated slot like port C, because at
+most one conversion is in flight at a time.
+
+A full fourth live-set column was measured at **37.1 kGE/lane** against **26.8 kGE/lane**
+for the same function (§21.43), so the dedicated slot is what keeps `NALLOC` at 6 and `SLOTS`
+unchanged: one register tag and one counter, not a second allocator table.
+
+### 21.46.3 Liveness: the window is held until it is captured, and the orphan is drained (item 4)
+
+Two holes in the SFU's own paths, both of which lose work rather than stall.
+
+**The mask prefetch dropped a late window.**  The prefetch advanced its word counter on the
+*grant* and captured the beat only in the single cycle after it, clearing the pending
+window unconditionally on the next cycle.  If the beat did not arrive in that exact cycle -
+and the drain port is shared with the memory units and the matrix bridge, so it does not -
+the window was silently dropped and the operation ran with an all-zero (or all-one) mask.
+That is a wrong answer, not a hang, and nothing in the counters noticed.
+
+Now the counter advances only on capture, the pending window's metadata (`mk_cap_q`,
+`mk_cap_lane_q`) is held across a delayed beat, and the next window may be requested in
+the same cycle the pending one is captured.  The invariant that makes the hold safe is
+that a granted window is always accepted: `drain_win_ready` implies `drain_ready`, because
+the element frontier of a register is a single monotone counter and readiness never goes
+backwards.
+
+**A kill with an outstanding descriptor read stranded the AXI channel.**  The external
+table fetch (`SFU_TBL_LOAD`) reads its descriptor over the shared AXI read master.  If a
+kill arrived while that read was outstanding, the descriptor FSM was left in a state
+nothing could leave, and the orphaned beat had no owner to accept it - the shared read
+channel was blocked for everyone afterwards.
+
+A kill in `TBL_R` now enters a new **`TBL_DRAIN`** state that holds `tbl_busy_o` and
+`desc_rready_o` until the orphaned beat handshakes, and then drops to idle.  The address
+phase is **not** re-issued: the descriptor read was accepted before the kill, so a second
+AR would be a second descriptor read for one operation.
+
+### 21.46.4 The conversion gets its own lane channel (item 1)
+
+The VFU's engine channel multiplexed the cross-lane engines (permute, narrow, widen) *and*
+the FP8 conversion, and the backend serialised the conversion against the cross-lane
+engines for the whole operation.  The conversion is now a first-class lane channel:
+
+* The VFU's `eng_*` mux is the cross-lane engines only, in the order perm > narrow > widen;
+  the conversion goes straight through the lane's own `cvt_*` port group.  Each engine sees
+  the cross-lane group gated by its own operation, so an engine never sees a grant meant
+  for another.
+* The lane arbitrates **three ways** on its shared SFU read port and its `wr2` write port:
+  the cross-lane engine, the conversion and the SFU's own lane engine.  The arbiter is a
+  2-bit rotating priority pointer that resets to the cross-lane engine; on a granted
+  read or write the pointer advances to the successor of the winner, and a denied
+  requester simply retries - the same `rd_accept`/`wr_accept` handshake the engines
+  already used.
+* The read return is tagged by its owner (`rd_owner_q`), so the read data port is split
+  without adding a second read port.
+* The groupscore has **eight** query slots (was seven): slot 5 is the cross-lane source,
+  slot 6 the conversion source, slot 7 the SFU source.
+* The backend's conversion-against-engine serialisation is gone; the table-descriptor gate,
+  the mask gates and the port-0 priority are unchanged.
+
+The core bench now *requires* the overlap instead of forbidding it (T34, and T38's Path-A
+handoff), and a new monitor (T59) checks that a conversion and a widening operation are
+in flight together, that neither faults, and that both destinations are numerically right
+(256 E4M3 `1.0` -> binary32 `0x3F800000`, and 256 widening results equal `3000 + 2k`).
+
+### 21.46.5 Path A arbitrates the FP macro per cycle (item 3)
+
+Path A - the micro-sequenced SFU - and the lane's own FP datapath share one FP macro.  They
+could not use it at the same time: the backend serialised whole operations and the lane
+gave the macro to one of them for the operation's lifetime.  The macro is now arbitrated
+**per cycle**:
+
+* Two requesters: the lane's FP datapath (`lane_fp_req`, which has no ready term, so the
+  grant cannot close a combinational loop through the macro) and Path A
+  (`sfu_fp_req`).  A round-robin turn picks one when both ask; the loser withdraws and
+  retries next cycle.  Neither is held off for the other's lifetime.
+* The result's owner cannot ride a shift register, because the macro's latency is
+  implementation-dependent, not a constant.  The owner is carried in a **16-entry FIFO**,
+  pushed on every accepted launch and popped on every returned result, and the result and
+  status are routed only to the popped owner; the other consumer sees a quiet cycle.  The
+  bound that makes 16 enough: the lane's own results in flight are bounded by its result
+  queue (`FPQ_DEPTH = 8`, a launch requires `!fp_q_full`) and Path A has at most one launch
+  in flight (its micro-sequencer waits in `M_FMA_WAIT`/`M_ADD_WAIT`), so at most nine
+  results are ever outstanding.
+* The backend's whole-operation serialisation under `SFU_MODE_MICRO` is gone.  A same-cycle
+  offer pair is still resolved by port-0 priority (the older entry wins), so an operation
+  is never admitted twice, but an admitted VFU operation and an admitted SFU operation now
+  run together.
+
+### 21.46.6 One mask fetch serves two engines (item 2)
+
+The SFU fetched the very same packed v0 vector the VFU already caches, one 512-bit drain
+window at a time, through the shared lane drain port that the memory units and the matrix
+bridge also want.  Two masked operations that wanted the same v0 paid for the fetch twice,
+and the SFU's fetch competed with everyone else for the port.
+
+The **one**-entry cache now lives in `sxrv_backend.sv` as a shared resource with **two
+lookup ports and two fill ports** behind the single entry: port 0 is the VFU's, port 1 the
+SFU's.
+
+* The tag is the physical v0 register and the element-width shift that selected the packed
+  mask.  The SFU reads masks at the SEW-32 packing, so its tag is `(pr_mask, 2'd1)`; a VFU
+  fill at another width misses, which is conservative and correct.
+* The layouts agree, which is what makes a hit usable: the VFU's `packed_q` and the SFU's
+  `mask_bits_q` are both the *architectural positional* mask vector - bit *i* is the
+  predicate of element *i* - filled from the same lane drain windows with the same word
+  index.  The cache holds the first `PASS_MASK_BITS` bits of it, which is one SEW-32 pass.
+* On a hit the SFU latches the cached bits at the accept edge, sets its word counter to
+  the end, and starts on the next cycle: **no drain request is made at all**.  The count
+  loaded at accept is the *new* operation's count (`mk_words_disp_c`), because `lmul_regs_q`
+  at that edge still holds the previous operation's value - the trap the VFU's
+  `mk_words_disp` was written for.
+* On a miss the SFU prefetches exactly as before and fills the cache when the prefetch
+  completes.  The fill is suppressed when the operation needs more than one pass
+  (`LMUL > 1`) or a wider mask than one SEW-32 pass: the cache holds one pass, so it
+  cannot answer those.
+* The cache is therefore usable only for a single-pass operation.  With `LMUL > 1` the
+  SFU needs several passes and must prefetch, and must not fill.
+
+One entry is enough, and the reason has to stay true: the backend admits a masked VFU
+operation only when the SFU's mask prefetch is idle, and a masked SFU operation only when
+the VFU's mask prefetch is idle and no masked VFU operation is on offer.  The second term
+was **missing on the VFU side** before this change, so an SFU masked offer and a VFU masked
+offer in the same cycle could both have been admitted, and two mask vectors could have
+been wanted at once; the gate now closes that.  With it closed, the two masked prefetches
+are never in flight together, so there is never more than one mask vector wanted at a
+time, and the two ports can share the entry instead of each having one.  A same-cycle
+double fill is resolved in favour of port 0 (the VFU's fetch is the older of the two);
+"last writer wins" is not a rule, and the case cannot arise.
+
+### 21.46.7 What the new bench proves
+
+`verif/tb_sxrv_sfu_unit.sv` (new, built by `make sim-sfu-unit`) instantiates `sxrv_sfu.sv`
+directly with the lane interface, the drain port and the descriptor AXI port stubbed, so the
+liveness boundaries the core bench cannot reach are reachable.  **25 checks, 0 errors**:
+
+* T01-T07 - the descriptor fetch: AR valid and address, the handshake enters `TBL_R`,
+  exactly one AR for the fetch, the response binds the slot and the table id, the FSM
+  returns to idle and drops `tbl_busy`, and the operation completes without a fault.
+* T08-T13 - the kill with an outstanding descriptor read: the kill enters the drain state,
+  `tbl_busy` and `rready` stay asserted under a continued kill *and* after the kill ends,
+  the orphaned beat's handshake drops both, and no second AR is issued.
+* T14-T15 - the late drain beat: a beat four cycles after the grant is still captured, the
+  mask reaches the lane mask outputs, and the late beat *delays* the start instead of
+  losing the window.
+* T16 - the SFU's prefetch fills the cache and port 0 sees the same vector.
+* T17-T19 - the cache hit: no drain request is issued, the cached predicate is applied, and
+  the operation completes without a fault.
+* T20-T23 - the cache miss: one drain request for the v0 window, the predicate from v0, and
+  the *same* operation afterwards hits with no request and the identical predicate.
+* T24-T25 - a VFU-style (port 0) fill serves the SFU's port-1 hit with no drain request,
+  and the cached predicate reaches the SFU's lane mask outputs.
+
+### 21.46.8 What was measured
+
+Every number below is measured on this tree, at the same geometry as everything else in
+this chapter (eight lanes, 32 elements per lane, `ARCH_VREGS = 32`).
+
+| bench / target | before | after | what it covers |
+| --- | --- | --- | --- |
+| `make sim` (core, path B) | 921 / 0 | **925 / 0** | T34/T38 now *require* the VFU/SFU overlap, T59 adds 4 checks for a conversion overlapping a widening operation |
+| `make sim-sfu-core-micro` (core, path A) | 915 / 0 | **919 / 0** | the same core bench with `SFU_MODE_MICRO`; the MICRO build has six fewer checks than the path-B build (the pre-existing path-B-only table-directory checks) |
+| `make sim-sfu` | 3 / 0, 12 / 0, 19 / 0, 23 / 0 | unchanged | `sfu_math`, `sfu_lane`, `sfu_micro`, `sfu_reduce` |
+| `make sim-sfu-unit` | - | **25 / 0** | new bench for `sxrv_sfu.sv`: the descriptor fetch, the orphaned beat after a kill, the late drain beat, the cache hit and miss, a port-0 fill serving the port-1 hit |
+| `make sim-groupscore` | 56 / 0 | **101 / 0** | one owner per register: the symmetric supersede, the deterministic query mux, the flush restore |
+| `make sim-mask-cache` | 21 / 0 | **39 / 0** | the cache's second lookup port and second fill port behind the one entry |
+| `make sim-fp8cvt` | 103 / 0 | 103 / 0 | the conversion engine itself |
+| `make sim-perm` | 33 / 0 | 33 / 0 | the cross-lane permutation engine |
+| `make sim-diff` | 189 / 0 | 189 / 0 | the differential against Spike's golden arrays |
+| `make sim-mx-attn` | 13 / 0 | 13 / 0 | the milestone-4 attention kernel (§21.45) still passes on the new lane |
+| `make lint` / `make drivers` / `make anchors` / `make gen-check` / `make ppa-check` | clean | clean | lint clean, 64 modules with one driver per signal, 6 anchors, generated files match |
+
+The contention counters the core bench prints (T58) are the machine's own measurement of
+what the per-cycle arbitration bought.  They are the same counters §21.43 used, so the
+comparison is like for like:
+
+| counter | path B before | path B after | path A before | path A after |
+| --- | --- | --- | --- | --- |
+| `narrow_sfu_conflict` | 382 | 382 | 5 405 | **3 471** (-35.8%) |
+| `engine_sfu_conflict` | 382 | 382 | 5 405 | **3 471** (-35.8%) |
+| `mixed_cycles` | 3 605 | 3 605 | 5 667 | **3 674** (-35.2%) |
+
+Path B is unchanged, and that is the point rather than a disappointment: the PWL
+arithmetic engine never touches the lane's FP macro, so removing the whole-operation
+serialisation between the VFU and the SFU cannot change how often the two *engines* meet
+on the shared lane ports.  Path A is where the serialisation lived, and 1 934 conflict
+cycles of the 5 405 disappear: the SFU no longer holds the macro for a whole session while
+the lane's own FP datapath waits for it.
+
+The area row that matters is the groupscore's, because port D is a dedicated slot like
+port C and the lane arbiter is the other structural cost:
+
+| groupscore, sky130, ABC target 5 000 ps | cells | FF | kGE |
+| --- | --- | --- | --- |
+| before (port C only, host toolchain) | 40 442 | 414 | 34.1 |
+| after (port D and the three-way arbiter, IIC container) | 42 588 | 428 | **36.7** |
+
+**+2.6 kGE and +14 flops** for port D - the same order as port C's +7.3 kGE in §21.43,
+which is what a dedicated slot (one register tag and one counter) is worth against a
+full live-set column.  Both rows stay in `ppa/results/asic_ppa.csv`: the ledger keys a
+row by block, PDK and toolchain, so the pre-change host measurement and the current
+container measurement sit side by side and the report says which is which.  The container
+row is the one to quote from now on.
+
+### 21.46.9 Boundaries
+
+Target-node timing for this path remains unavailable for the same reason as everywhere else
+in this chapter: no target Liberty/SDC exists in this repository.  The local yosys has no
+`read_slang` front end either, so the sky130 number above is a container measurement.
+
+One thing had to be fixed in the flow to take it: the IIC image ships its Liberty files
+compressed (`*.lib.gz`) while the flow's PDK table names plain `.lib` paths, so the docker
+path failed with `cannot find area of sky130_fd_sc_hd__nand2_1 in ...lib` - which reads
+like a broken PDK and is not one.  The flow now reads the repository's own extracted copy
+under `build/pdk` (the same library; the repository is mounted at `/work` in the
+container) when it is there, and falls back to the table's path otherwise.
+
+The mask cache is still one entry, and the SFU still needs one pass to use it: an
+`LMUL > 1` operation has several passes to fetch and the cache holds one.  Making the
+cache two entries would let the two engines prefetch at the same time, at the cost of a
+second 256-byte data budget for a case the dispatch rules cannot produce.
+
+The path-A arbitration is per cycle, not per element: the macro is granted to one requester
+for the cycle, and the other retries.  A macro whose latency is long enough to matter is
+still bounded by the owner's FIFO, which is sized for the lane's result queue plus one
+Path A result; a deeper queue would be needed if the lane ever had more than eight
+outstanding results.

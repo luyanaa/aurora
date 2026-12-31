@@ -1714,13 +1714,25 @@ module tb_sxrv_core #(
     else if (dut.i_backend.i_vfu.disp_valid_i && dut.i_backend.i_vfu.disp_ready_o)
       vfu_start_mask_q <= dut.i_backend.i_vfu.start;
   end
-  // Cycles where the VFU and SFU are busy together: positive in path B, zero in
-  // path A where the backend serialises them over the shared lane FP macro.
+  // Cycles where the VFU and SFU are busy together. Independent operations are expected
+  // to overlap in both SFU implementations now: path B shares the lane SFU ports per
+  // cycle, and path A arbitrates the shared FP macro per cycle, so the old whole-operation
+  // VFU/SFU serialisation boundary is gone.
   int unsigned sfu_vfu_overlap_q;
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) sfu_vfu_overlap_q <= 0;
     else if (dut.i_backend.i_vfu.busy_o && dut.i_backend.sfu_busy)
       sfu_vfu_overlap_q <= sfu_vfu_overlap_q + 1;
+  end
+  // Cycles where the FP8 conversion engine and a VFU cross-lane engine are both in
+  // flight: the conversion owns its own lane channel and groupscore producer port.
+  int unsigned cvt_eng_overlap_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) cvt_eng_overlap_q <= 0;
+    else if (dut.i_backend.sfu_cvt_busy &&
+             (dut.i_backend.vfu_narrow_busy || dut.i_backend.vfu_widen_busy ||
+              dut.i_backend.vfu_perm_busy))
+      cvt_eng_overlap_q <= cvt_eng_overlap_q + 1;
   end
   // Physical-register free-count watcher for the vl=0 no-op tests: a zero-length
   // operation must never take a fresh physical register even temporarily.
@@ -4577,7 +4589,9 @@ module tb_sxrv_core #(
       issue(enc_vld32(5'd5, 5'd0), 8'd222, 64'h25800, 64'd256, VT32);
       issue(enc_vld32(5'd7, 5'd0), 8'd223, 64'h26000, 64'd256, VT32);
       wait_idle(10000);
-      // Independent VFU add and SFU exp2 back-to-back; path B overlaps them.
+      // Independent VFU add and SFU exp2 back-to-back. Both paths overlap them now:
+      // Path B shares the lane ports per cycle and Path A arbitrates the FP macro per
+      // cycle (the VFU add is an integer operation, the SFU exp2 uses the macro).
       push(enc_opv(sxrv_pkg::F6_VADD, 3'b111, 5'd3, 5'd1, 5'd2),
            8'd224, 64'd0, 64'd256, VT32);
       push(enc_vsfu(6'd1, 1'b1, 5'd4, 5'd5),
@@ -4586,8 +4600,8 @@ module tb_sxrv_core #(
       wait_idle(60000);
       repeat (4) @(negedge clk);
       if (SFU_MODE_MICRO)
-        check("T34 path A serialises VFU and SFU (no overlap cycles)",
-              (sfu_vfu_overlap_q == ov0) && (fault_cnt == fc0));
+        check("T34 path A overlaps VFU and SFU on independent registers",
+              (sfu_vfu_overlap_q > ov0) && (fault_cnt == fc0));
       else
         check("T34 path B overlaps VFU and SFU on independent registers",
               (sfu_vfu_overlap_q > ov0) && (fault_cnt == fc0));
@@ -4867,8 +4881,8 @@ module tb_sxrv_core #(
       repeat (4) @(negedge clk);
       check("T38 VFU->SFU->VFU sequence raised no fault", fault_cnt == fc0);
       if (SFU_MODE_MICRO)
-        check("T38 Path A handoff serialises the shared FP macro",
-              sfu_vfu_overlap_q == ov0);
+        check("T38 Path A overlaps the VFU across the shared FP macro",
+              sfu_vfu_overlap_q > ov0);
       issue(enc_vst32(5'd5, 5'd0), 8'd249, 64'h33000, 64'd256, VT32);
       wait_idle(20000);
       repeat (4) @(negedge clk);
@@ -7437,6 +7451,87 @@ module tb_sxrv_core #(
                dc2 - dc0, dmc2 - dmc0, ds2 - ds0);
       $display("mask-stats: narrow_sfu_conflict=%0d engine_sfu_conflict=%0d mixed_cycles=%0d",
                nsc1 - nsc0, esc1 - esc0, mix_cyc);
+    end
+
+    // ------------- T59 FP8 conversion overlapping a cross-lane engine
+    // The conversion has its own lane channel and groupscore producer port; it runs
+    // simultaneously with a VFU widening engine, arbitrating the shared SFU read/wr2
+    // ports per cycle. Check both results numerically against the reference.
+    begin : t59_cvt_engine_overlap
+      localparam int unsigned T59_SRC2 = 32'h30000;
+      localparam int unsigned T59_SRC1 = 32'h30400;
+      localparam int unsigned T59_CVT  = 32'h30800;
+      localparam int unsigned T59_CVTO = 32'h30C00;
+      localparam int unsigned T59_WIDE = 32'h31000;
+      localparam logic [63:0] VT32 = 64'h0000_0000_0000_00D0; // e32 m1 ta,ma
+      localparam logic [63:0] VT8  = 64'h0000_0000_0000_00C0; // e8  m1 ta,ma
+      localparam logic [63:0] VT64 = 64'h0000_0000_0000_0018; // e64 m1 ta,ma
+      localparam logic [31:0] CVT_OP = {sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd1, 5'd0,
+                                        sxrv_pkg::F3_OPFVV, 5'd8, sxrv_pkg::OPC_OP_V};
+      int unsigned fc0, ov0;
+      logic [7:0] idn;
+      logic ok;
+      logic [63:0] got64;
+
+      // v2[e] = 1000+e, v3[e] = 2000+e (SEW32); v1 is 256 FP8 E4M3 0x38 bytes (1.0).
+      for (int unsigned j = 0; j < 128; j++) begin
+        poke64(T59_SRC2 + j*8, {32'(1000 + 2*j + 1), 32'(1000 + 2*j)});
+        poke64(T59_SRC1 + j*8, {32'(2000 + 2*j + 1), 32'(2000 + 2*j)});
+      end
+      for (int unsigned j = 0; j < 32; j++)
+        poke64(T59_CVT + j*8, 64'h3838_3838_3838_3838);
+      for (int unsigned j = 0; j < 128; j++)
+        poke64(T59_CVTO + j*8, 64'd0);
+      for (int unsigned j = 0; j < 256; j++)
+        poke64(T59_WIDE + j*8, 64'd0);
+
+      issue(enc_vld8(5'd1, 5'd0), 8'd250, 64'(T59_CVT), 64'd256, VT8);
+      issue(enc_vld32(5'd2, 5'd0), 8'd251, 64'(T59_SRC2), 64'd256, VT32);
+      issue(enc_vld32(5'd3, 5'd0), 8'd252, 64'(T59_SRC1), 64'd256, VT32);
+      wait_idle(40000);
+      repeat (4) @(negedge clk);
+      fc0 = fault_cnt;
+      ov0 = cvt_eng_overlap_q;
+      idn = 8'd20;
+      // Back-to-back conversion and widening on independent destinations v8 and v4/v5.
+      push(CVT_OP, 8'(idn++), 64'd0, 64'd256, VT32);
+      push(enc_widen(sxrv_pkg::F6_VWADDU, sxrv_pkg::F3_OPMVV, 5'd4, 5'd2, 5'd3),
+           8'(idn++), 64'd0, 64'd256, VT32);
+      push_end();
+      wait_idle(120000);
+      repeat (4) @(negedge clk);
+      check("T59 conversion and cross-lane engine overlapped in flight",
+            cvt_eng_overlap_q > ov0);
+      check("T59 concurrent conversion/widening raised no fault", fault_cnt == fc0);
+
+      issue(enc_vst32(5'd8, 5'd0), 8'(idn++), 64'(T59_CVTO), 64'd256, VT32);
+      issue(enc_vst(5'd4, 5'd0), 8'(idn++), 64'(T59_WIDE), 64'd128, VT64);
+      issue(enc_vst(5'd5, 5'd0), 8'(idn++), 64'(T59_WIDE + 32'h400), 64'd128, VT64);
+      wait_idle(40000);
+      repeat (4) @(negedge clk);
+
+      ok = 1'b1;
+      for (int unsigned k = 0; k < 256; k++) begin
+        pk32(T59_CVTO + k*4, got64);
+        if (got64[31:0] !== 32'h3F80_0000) begin
+          ok = 1'b0;
+          if (errors < 8)
+            $display("  T59 cvt elem %0d got %08h want 3f800000", k, got64[31:0]);
+        end
+      end
+      check("T59 conversion destination holds 256 E4M3 1.0 -> f32 1.0 values", ok);
+
+      ok = 1'b1;
+      for (int unsigned k = 0; k < 256; k++) begin
+        peek64(T59_WIDE + k*8, got64);
+        if (got64 !== 64'(3000 + 2*k)) begin
+          ok = 1'b0;
+          if (errors < 8)
+            $display("  T59 wide elem %0d got %016h want %016h",
+                     k, got64, 64'(3000 + 2*k));
+        end
+      end
+      check("T59 widening destination holds 256 vwaddu results", ok);
     end
 
     $display("checks=%0d errors=%0d", checks, errors);

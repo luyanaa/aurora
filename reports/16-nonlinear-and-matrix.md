@@ -3238,3 +3238,33 @@ the K depth of one pass, so a head dimension above eight needs the multi-block K
 the matrix stream already provides.  Target-node timing for this path remains
 unavailable: no target Liberty/SDC exists in this repository, so the level counts
 elsewhere in this chapter are structure evidence only.
+
+## 16.25 SFU concurrency: the conversion gets a lane channel and the mask is fetched once
+
+The SFU and the vector FP unit shared two resources that were arbitrated for a whole
+operation rather than for a cycle, and the FP8 conversion engine shared a third with the
+cross-lane engines.  All three are now arbitrated per cycle, and the mask vector the SFU
+used to fetch on its own comes out of the cache the VFU already keeps:
+
+* the FP8 conversion engine has **its own lane channel** (the VFU's engine mux is
+  cross-lane engines only), so a conversion and a widening operation are in flight
+  together; the lane arbitrates its shared SFU read port and `wr2` write port three ways
+  (cross-lane engine, conversion, SFU lane engine) with a rotating priority pointer, and
+  the groupscore gives the conversion its own producer lifetime on a new port D;
+* path A (the micro-sequenced SFU) and the lane's own FP datapath now **arbitrate the FP
+  macro per cycle** instead of taking turns for a whole operation, and the result's owner
+  travels in a 16-entry FIFO, because the macro's latency is not a constant and cannot ride
+  a shift register;
+* the **one-entry mask cache moves to the backend** and gains a second lookup port and a
+  second fill port: the VFU is port 0, the SFU is port 1, and a masked SFU operation that
+  hits the cache issues **no drain request at all**;
+* the SFU's mask prefetch now **holds a granted window until its beat is captured** (it used
+  to drop the window and run with a zero mask when the beat was late), and a kill with an
+  outstanding descriptor read **drains the orphaned beat** instead of stranding the shared
+  AXI read channel;
+* a physical register now has **one owner**: a dispatch that names a register another owner
+  holds supersedes that owner in the same cycle, symmetrically, and the kill restores the
+  table to the committed state.
+
+The write-up, the measured check counts and the new unit bench are in
+[`21`](21-integer-shift-compare-mask.md) §21.46.

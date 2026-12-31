@@ -216,6 +216,11 @@ module sxrv_backend #(
   // everywhere else from the lane's own ELEM_BITS.
   localparam int unsigned FILL_GRANS = sxrv_pkg::VRF_FILL_GRANS;
   localparam int unsigned FILL_BITS  = FILL_GRANS * EBITS;
+  // The shared one-entry mask cache holds one pass of the widest width the VFU
+  // fetches (SEW 8 at LMUL=1); the SFU reads the SEW-32 pass, which is the low
+  // N_LANES*2*ELEMS bits of that same entry.
+  localparam int unsigned MC_BITS      = N_LANES * sxrv_pkg::MAX_EPG * ELEMS;
+  localparam int unsigned SFU_MC_BITS  = N_LANES * 2 * ELEMS;
   logic [N_LANES-1:0]                       lane_fill_en;
   logic [N_LANES-1:0][REG_W-1:0]            lane_fill_reg;
   logic [N_LANES-1:0][ELEM_W-1:0]           lane_fill_elem;
@@ -315,11 +320,21 @@ module sxrv_backend #(
   logic                              mask_drain_conflict_c, mask_drain_mem_conflict_c;
   logic                              mask_dispatch_stall_c;
   logic                              engine_sfu_conflict_c, narrow_sfu_conflict_c;
-  logic                              sfu_blocks_engine, engine_blocks_sfu;
-  logic                              p0_sfu_offer, p0_vfu_engine_offer;
-  logic                              vfu_engine_offer, vfu_engine_busy;
-  logic                              sfu_cvt_offer, p0_sfu_cvt_offer, sfu_cvt_busy;
-  logic                              engine_blocks_cvt, cvt_blocks_engine;
+  logic                              engine_blocks_sfu;
+  logic                              p0_sfu_offer;
+  logic                              sfu_cvt_busy;
+  // Shared mask-cache client port groups: VFU -> port 0, SFU -> port 1.
+  logic [sxrv_pkg::PR_BITS-1:0]      vfu_mc_req_pr, vfu_mc_fill_pr;
+  logic [1:0]                        vfu_mc_req_epg, vfu_mc_fill_epg;
+  logic                              vfu_mc_hit, vfu_mc_fill_valid;
+  logic [MC_BITS-1:0]                vfu_mc_data, vfu_mc_fill_data;
+  logic                              mc_inval;
+  logic [sxrv_pkg::PR_BITS-1:0]      sfu_mc_req_pr, sfu_mc_fill_pr;
+  logic [1:0]                        sfu_mc_req_epg, sfu_mc_fill_epg;
+  logic                              sfu_mc_hit, sfu_mc_fill_valid;
+  logic [MC_BITS-1:0]                sfu_mc_data_full;
+  logic [SFU_MC_BITS-1:0]            sfu_mc_data, sfu_mc_fill_data;
+  logic [MC_BITS-1:0]                sfu_mc_fill_data_padded;
 
   // ---------------------------------------------------------------------------
   // Port router: the two dispatch ports are not bound to units
@@ -383,41 +398,16 @@ module sxrv_backend #(
     sfu_offer = ((disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU)) ||
                  (disp_valid_i[1] && (disp_req_i[1].fu == sxrv_pkg::FU_SFU)));
     sfu_tbl_offer = 1'b0;
-    sfu_cvt_offer = 1'b0;
-    p0_sfu_cvt_offer = 1'b0;
     for (int unsigned p = 0; p < DISP_PORTS; p++) begin
       if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_SFU) &&
           (disp_req_i[p].op == sxrv_pkg::OP_VSFU) &&
           (disp_req_i[p].instr[31:26] == 6'd13))
         sfu_tbl_offer = 1'b1;
-      if (disp_valid_i[p] && (disp_req_i[p].fu == sxrv_pkg::FU_SFU) &&
-          (disp_req_i[p].op == sxrv_pkg::OP_VSFU) &&
-          sxrv_sfu_pkg::sfu_op_is_cvt(
-              sxrv_sfu_pkg::sfu_op_from_instr(disp_req_i[p].instr))) begin
-        sfu_cvt_offer = 1'b1;
-        if (p == 0) p0_sfu_cvt_offer = 1'b1;
-      end
     end
   end
 
   assign p0_sfu_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU);
-  assign p0_vfu_engine_offer = disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU) &&
-                               (disp_req_i[0].op == sxrv_pkg::OP_VALU) &&
-                               (sxrv_pkg::sxrv_is_narrowing(disp_req_i[0].instr) ||
-                                sxrv_pkg::sxrv_is_widening(disp_req_i[0].instr) ||
-                                (sxrv_pkg::sxrv_cross_op(disp_req_i[0].instr) != sxrv_pkg::XOP_NONE));
-  assign sfu_blocks_engine = sfu_offer && !p0_vfu_engine_offer;
   assign engine_blocks_sfu = (vfu_narrow_offer || vfu_widen_offer || vfu_perm_offer) && !p0_sfu_offer;
-  assign vfu_engine_offer  = vfu_narrow_offer || vfu_widen_offer || vfu_perm_offer;
-  assign vfu_engine_busy   = vfu_narrow_busy || vfu_widen_busy || vfu_perm_busy;
-
-
-  // Path-B PWL arithmetic SFU operations and VFU cross-lane engines can run
-  // concurrently through the lane's round-robin shared-port arbiter.  A
-  // conversion still uses the VFU engine channel, so it keeps the old
-  // whole-operation ordering against narrow/widen/perm.
-  assign engine_blocks_cvt = vfu_engine_offer && !p0_sfu_cvt_offer;
-  assign cvt_blocks_engine = sfu_cvt_offer && !p0_vfu_engine_offer;
 
   always_comb begin
     for (int unsigned f = 0; f < NUM_FU; f++) begin
@@ -454,40 +444,28 @@ module sxrv_backend #(
                        !vfu_narrow_busy && !vfu_widen_busy && !vfu_perm_busy &&
                        !engine_blocks_sfu;
       else if (f == int'(sxrv_pkg::FU_VFU)) begin
-        // Path A shares the lane FP macro: one of VFU/SFU at a time.  If
-        // both are offered while idle, the older port-0 entry wins.  A
-        // masked VFU operation also needs the lane drain port for its v0
-        // prefetch, so it waits for the memory units and the bridge.
+        // Both implementations now allow an SFU operation and a VFU operation to be in
+        // flight together: Path A arbitrates the lane FP macro per cycle, and the lanes
+        // arbitrate the shared SFU read/wr2 ports per cycle. Same-cycle offers are still
+        // resolved by port-0 priority (the older entry wins). A masked VFU operation also
+        // needs the lane drain port for its v0 prefetch, so it waits for the memory units
+        // and the bridge.
         unit_gate[f] = 1'b1;
         if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
-          unit_gate[f] = !sfu_busy &&
-                         !(sfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU));
+          unit_gate[f] = !(sfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_SFU));
         if (unit_req[f].uses_mask)
           unit_gate[f] = unit_gate[f] && !hblsu_busy && !holsu_busy &&
-                         !mxu_bridge_busy && !vfu_mk_busy && !sfu_mk_busy;
-        if ((unit_req[f].op == sxrv_pkg::OP_VALU) &&
-            (sxrv_pkg::sxrv_is_narrowing(unit_req[f].instr) ||
-             sxrv_pkg::sxrv_is_widening(unit_req[f].instr) ||
-             (sxrv_pkg::sxrv_cross_op(unit_req[f].instr) != sxrv_pkg::XOP_NONE))) begin
-          if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
-            unit_gate[f] = unit_gate[f] && !sfu_busy && !sfu_blocks_engine;
-          else
-            unit_gate[f] = unit_gate[f] && !sfu_cvt_busy && !cvt_blocks_engine;
-        end
+                         !mxu_bridge_busy && !vfu_mk_busy && !sfu_mk_busy &&
+                         !sfu_mask_offer;
       end
       else if (f == int'(sxrv_pkg::FU_SFU)) begin
-        if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO) begin
-          unit_gate[f] = !vfu_narrow_busy && !vfu_widen_busy && !vfu_perm_busy &&
-                         !engine_blocks_sfu && !vfu_busy &&
-                         !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
-        end else if (sfu_cvt_offer) begin
-          unit_gate[f] = !vfu_engine_busy && !engine_blocks_cvt;
-        end else begin
-          // PWL arithmetic/table SFU may overlap a VFU cross-lane engine; the
-          // lane arbiter interleaves the shared read/wr2 ports and the VFU/ SFU
-          // destination lifetimes use separate groupscore producer ports.
+        if (SFU_MODE == sxrv_sfu_pkg::SFU_IMPL_MICRO)
+          unit_gate[f] = !(vfu_offer && disp_valid_i[0] && (disp_req_i[0].fu == sxrv_pkg::FU_VFU));
+        else
+          // Path-B PWL arithmetic and FP8 conversions may overlap a VFU cross-lane
+          // engine; the lane arbiter interleaves the shared read/wr2 ports and every
+          // producer owns a separate groupscore destination lifetime.
           unit_gate[f] = 1'b1;
-        end
         if (unit_req[f].uses_mask)
           unit_gate[f] = unit_gate[f] && !hblsu_busy && !holsu_busy &&
                          !mxu_bridge_busy && !vfu_mk_busy && !vfu_mask_offer &&
@@ -566,6 +544,51 @@ module sxrv_backend #(
   end
 
   // ---------------------------------------------------------------------------
+  // Shared one-entry mask cache
+  //
+  // The VFU's v0 prefetch and the SFU's mask prefetch look up the very same
+  // packed architectural v0 vector; the vector one of them fetched serves the
+  // other.  Port 0 belongs to the VFU, port 1 to the SFU.  The dispatch rules
+  // keep the two masked prefetches mutually exclusive, so one entry is enough.
+  // ---------------------------------------------------------------------------
+  always_comb begin
+    sfu_mc_data = sfu_mc_data_full[SFU_MC_BITS-1:0];
+    sfu_mc_fill_data_padded = '0;
+    sfu_mc_fill_data_padded[SFU_MC_BITS-1:0] = sfu_mc_fill_data;
+  end
+  sxrv_mask_cache #(
+      .DATA_BITS (MC_BITS),
+      .PR_BITS   (sxrv_pkg::PR_BITS),
+      .EPG_BITS  (2),
+      .VER_BITS  (8)
+  ) u_mk_cache (
+      .clk_i       (clk_i),
+      .rst_ni      (rst_ni),
+      .flush_i     (kill),
+      .free_valid_i(pr_free_valid_i),
+      .free_pr_i   (pr_free_id_i),
+      .alloc_valid_i(pr_alloc_valid_i),
+      .alloc_pr_i  (pr_alloc_id_i),
+      .req_pr_i    (vfu_mc_req_pr),
+      .req_epg_i   (vfu_mc_req_epg),
+      .hit_o       (vfu_mc_hit),
+      .data_o      (vfu_mc_data),
+      .req2_pr_i   (sfu_mc_req_pr),
+      .req2_epg_i  (sfu_mc_req_epg),
+      .hit2_o      (sfu_mc_hit),
+      .data2_o     (sfu_mc_data_full),
+      .fill_valid_i(vfu_mc_fill_valid),
+      .fill_pr_i   (vfu_mc_fill_pr),
+      .fill_epg_i  (vfu_mc_fill_epg),
+      .fill_data_i (vfu_mc_fill_data),
+      .fill2_valid_i(sfu_mc_fill_valid),
+      .fill2_pr_i  (sfu_mc_fill_pr),
+      .fill2_epg_i (sfu_mc_fill_epg),
+      .fill2_data_i(sfu_mc_fill_data_padded),
+      .inval_o     (mc_inval)
+  );
+
+  // ---------------------------------------------------------------------------
   // FU_VFU: the lane array
   // ---------------------------------------------------------------------------
   sxrv_vfu #(
@@ -588,10 +611,6 @@ module sxrv_backend #(
       .fill_finish_pr_i(mem_fill_pr_q),
       .frm_i        (frm_i),
       .vxrm_i       (vxrm_i),
-      .pr_free_valid_i(pr_free_valid_i),
-      .pr_free_id_i (pr_free_id_i),
-      .pr_alloc_valid_i(pr_alloc_valid_i),
-      .pr_alloc_id_i(pr_alloc_id_i),
       .done_valid_o (done_valid_o[int'(sxrv_pkg::FU_VFU)]),
       .done_o       (done_o[int'(sxrv_pkg::FU_VFU)]),
       .sfu_start_i  (sfu_start),
@@ -634,6 +653,15 @@ module sxrv_backend #(
       .mk_drain_reg_o(vfu_mk_drain_reg),
       .mk_drain_elem_o(vfu_mk_drain_elem),
       .mk_busy_o     (vfu_mk_busy),
+      .mc_req_pr_o   (vfu_mc_req_pr),
+      .mc_req_epg_o  (vfu_mc_req_epg),
+      .mc_hit_i      (vfu_mc_hit),
+      .mc_data_i     (vfu_mc_data),
+      .mc_fill_valid_o(vfu_mc_fill_valid),
+      .mc_fill_pr_o  (vfu_mc_fill_pr),
+      .mc_fill_epg_o (vfu_mc_fill_epg),
+      .mc_fill_data_o(vfu_mc_fill_data),
+      .mc_inval_i    (mc_inval),
       .busy_o       (vfu_busy),
       .narrow_busy_o(vfu_narrow_busy),
       .widen_busy_o (vfu_widen_busy),
@@ -705,7 +733,15 @@ module sxrv_backend #(
       .desc_rdata_i  (sfu_desc_rdata),
       .desc_rresp_i  (sfu_desc_rresp),
       .desc_rlast_i  (sfu_desc_rlast),
-      .desc_rready_o (sfu_desc_rready)
+      .desc_rready_o (sfu_desc_rready),
+      .mc_req_pr_o   (sfu_mc_req_pr),
+      .mc_req_epg_o  (sfu_mc_req_epg),
+      .mc_hit_i      (sfu_mc_hit),
+      .mc_data_i     (sfu_mc_data),
+      .mc_fill_valid_o(sfu_mc_fill_valid),
+      .mc_fill_pr_o  (sfu_mc_fill_pr),
+      .mc_fill_epg_o (sfu_mc_fill_epg),
+      .mc_fill_data_o(sfu_mc_fill_data)
   );
 
   // ---------------------------------------------------------------------------

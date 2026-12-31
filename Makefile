@@ -612,9 +612,21 @@ sim-sfu:
 	  verif/tb_sxrv_sfu_reduce.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_red/sim_sfu_red
 
+# The SFU unit: the mask prefetch, the mask-cache path and the descriptor fetch, with the
+# lane and the AXI port stubbed so the liveness boundaries are reachable.
+sim-sfu-unit:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_sfu_unit --Mdir $(BUILD)/obj_sfu_unit \
+	  -o sim_sfu_unit $(PKG) rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_coeff.sv \
+	  rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv rtl/sxrv/sxrv_mask_unit.sv \
+	  rtl/sxrv/sxrv_mask_cache.sv rtl/sxrv/sxrv_sfu.sv verif/tb_sxrv_sfu_unit.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_sfu_unit/sim_sfu_unit
+
 # The same core-level SFU suite with the micro-sequenced SFU option selected:
-# proves path A through the real lane FP macro and that the backend serialises
-# VFU/SFU (zero overlap cycles) while producing identical results.
+# proves path A through the real lane FP macro and that the VFU and the SFU now
+# overlap (the shared FP macro is arbitrated per cycle, so the old whole-operation
+# serialisation and its zero-overlap cycles are gone) while producing identical
+# results.
 sim-sfu-core-micro:
 	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core -GSFU_MODE_MICRO=1 \

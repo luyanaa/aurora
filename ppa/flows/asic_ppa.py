@@ -162,9 +162,20 @@ def resolve_toolchain(requested: str) -> str:
 
 
 def lib_path(pdk: dict, toolchain: str) -> str:
-    """Liberty path as seen by the toolchain: local copy for host, /foss for docker."""
+    """Liberty path as seen by the toolchain: local copy for host, /foss for docker.
+
+    The container's IIC image ships its Liberty files compressed (`*.lib.gz`) while the
+    PDK table names plain `.lib` paths, so the path in the table does not exist inside
+    the image any more.  The repository's own extracted copy under `build/pdk` is the
+    same library, and the repository is mounted at `/work` in the container, so the
+    container path of that copy is used when it is present; otherwise the table's path
+    is kept, which is what an image with uncompressed libraries wants.
+    """
     if toolchain == "host":
         return str(ROOT / "build" / "pdk" / pdk["local"])
+    local = ROOT / "build" / "pdk" / pdk["local"]
+    if local.exists():
+        return "/work/" + str(local.relative_to(ROOT))
     return pdk["lib"]
 
 
@@ -215,7 +226,8 @@ def nand2_area(pdk: dict, measure: bool = True, toolchain: str = "docker") -> fl
             capture_output=True, text=True).stdout.strip()
     else:
         out = run_in_container(
-            f"python3 ppa/tools/library_area.py {pdk['lib']} {pdk['nand2']}", check=False)
+            f"python3 ppa/tools/library_area.py {lib_path(pdk, toolchain)} {pdk['nand2']}",
+            check=False)
     m = re.search(r"^([0-9]+\.[0-9]+)\s*$", out, re.M)
     if m:
         return float(m.group(1))

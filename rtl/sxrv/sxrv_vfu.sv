@@ -58,11 +58,6 @@ module sxrv_vfu #(
     input  logic [sxrv_pkg::PR_BITS-1:0] fill_finish_pr_i,
     input  logic [2:0]              frm_i,          // rounding mode from the scalar CSR side band
     input  logic [1:0]              vxrm_i,         // fixed-point rounding mode side band
-    // Physical-register free/reuse events for mask-cache invalidation.
-    input  logic                    pr_free_valid_i,
-    input  logic [sxrv_pkg::PR_BITS-1:0] pr_free_id_i,
-    input  logic                    pr_alloc_valid_i,
-    input  logic [sxrv_pkg::PR_BITS-1:0] pr_alloc_id_i,
     output logic                    done_valid_o,
     output sxrv_pkg::done_t         done_o,
     // A narrowing operation is active in the cross-lane engine (shared SFU port);
@@ -127,6 +122,18 @@ module sxrv_vfu #(
     // High while the mask fetch owns (or is waiting for) the drain port.  The backend blocks
     // memory-unit dispatches while this is high so the single drain port cannot have two owners.
     output logic                                      mk_busy_o,
+    // ------------------------------------------------------------ shared mask-cache client
+    // The one-entry mask cache lives in the backend; this is the VFU's client port group,
+    // wired to cache port 0.
+    output logic [sxrv_pkg::PR_BITS-1:0]              mc_req_pr_o,
+    output logic [1:0]                                mc_req_epg_o,
+    input  logic                                      mc_hit_i,
+    input  logic [N_LANES*sxrv_pkg::MAX_EPG*ELEMS-1:0] mc_data_i,
+    output logic                                      mc_fill_valid_o,
+    output logic [sxrv_pkg::PR_BITS-1:0]              mc_fill_pr_o,
+    output logic [1:0]                                mc_fill_epg_o,
+    output logic [N_LANES*sxrv_pkg::MAX_EPG*ELEMS-1:0] mc_fill_data_o,
+    input  logic                                      mc_inval_i,
     // ------------------------------------------------------------ status
     output logic                    busy_o,
     output logic [31:0]             perf_done_o,    // operations completed
@@ -451,29 +458,16 @@ module sxrv_vfu #(
                             (lmul_regs_q == 4'd1);
   assign cache_hit_now    = need_fetch_now && cache_hit_raw && (lmul_regs_now == 4'd1);
 
-  sxrv_mask_cache #(
-      .DATA_BITS (MK_CACHE_BITS),
-      .PR_BITS   (sxrv_pkg::PR_BITS),
-      .EPG_BITS  (2),
-      .VER_BITS  (8)
-  ) u_mk_cache (
-      .clk_i       (clk_i),
-      .rst_ni      (rst_ni),
-      .flush_i     (flush_i),
-      .free_valid_i(pr_free_valid_i),
-      .free_pr_i   (pr_free_id_i),
-      .alloc_valid_i(pr_alloc_valid_i),
-      .alloc_pr_i  (pr_alloc_id_i),
-      .req_pr_i    (disp_req_i.pr_mask),
-      .req_epg_i   (epg_shift),
-      .hit_o       (cache_hit_raw),
-      .data_o      (cache_data_o),
-      .fill_valid_i(cache_fill_valid),
-      .fill_pr_i   (mask_pr_full_q),
-      .fill_epg_i  (epg_shift_q),
-      .fill_data_i (cache_fill_data),
-      .inval_o     (cache_inval)
-  );
+  // Shared mask cache client port group: the cache instance lives in sxrv_backend.
+  assign cache_hit_raw = mc_hit_i;
+  assign cache_data_o  = mc_data_i;
+  assign cache_inval   = mc_inval_i;
+  assign mc_req_pr_o   = disp_req_i.pr_mask;
+  assign mc_req_epg_o  = epg_shift;
+  assign mc_fill_valid_o = cache_fill_valid;
+  assign mc_fill_pr_o    = mask_pr_full_q;
+  assign mc_fill_epg_o   = epg_shift_q;
+  assign mc_fill_data_o  = cache_fill_data;
 
   logic [LANE_W_L-1:0] mk_req_lane_c;
   logic [ELEM_W_L-1:0] mk_req_elem_c;
@@ -1078,19 +1072,17 @@ module sxrv_vfu #(
       .flags_o     (perm_flags)
   );
 
+  // Cross-lane engine channel mux (priority perm > narrow > widen). The conversion keeps
+  // its own lane channel and is no longer the fallback here, so the two can be in flight
+  // together and arbitrate the lane's shared SFU read/wr2 ports per cycle.
   always_comb begin
-    widen_rd_accept = '0;
-    widen_rd_valid  = '0;
-    widen_rd_data   = '0;
-    widen_wr_accept = '0;
-    narrow_rd_accept = '0;
-    narrow_rd_valid  = '0;
-    narrow_rd_data   = '0;
-    narrow_wr_accept = '0;
-    perm_rd_accept   = '0;
-    perm_rd_valid    = '0;
-    perm_rd_data     = '0;
-    perm_wr_accept   = '0;
+    eng_rd_en   = '0;
+    eng_rd_reg  = '0;
+    eng_rd_elem = '0;
+    eng_wr_en   = '0;
+    eng_wr_elem = '0;
+    eng_wr_data = '0;
+    eng_wr_be   = '0;
     if (perm_op_q) begin
       eng_rd_en   = perm_rd_en;
       eng_rd_reg  = perm_rd_reg;
@@ -1099,10 +1091,6 @@ module sxrv_vfu #(
       eng_wr_elem = perm_wr_elem;
       eng_wr_data = perm_wr_data;
       eng_wr_be   = perm_wr_be;
-      perm_rd_accept = cvt_rd_accept;
-      perm_rd_valid  = cvt_rd_valid;
-      perm_rd_data   = cvt_rd_data;
-      perm_wr_accept = cvt_wr_accept;
     end else if (narrow_op_q) begin
       eng_rd_en   = narrow_rd_en;
       eng_rd_reg  = narrow_rd_reg;
@@ -1111,10 +1099,6 @@ module sxrv_vfu #(
       eng_wr_elem = narrow_wr_elem;
       eng_wr_data = narrow_wr_data;
       eng_wr_be   = narrow_wr_be;
-      narrow_rd_accept = cvt_rd_accept;
-      narrow_rd_valid  = cvt_rd_valid;
-      narrow_rd_data   = cvt_rd_data;
-      narrow_wr_accept = cvt_wr_accept;
     end else if (widen_op_q) begin
       eng_rd_en   = widen_rd_en;
       eng_rd_reg  = widen_rd_reg;
@@ -1123,20 +1107,23 @@ module sxrv_vfu #(
       eng_wr_elem = widen_wr_elem;
       eng_wr_data = widen_wr_data;
       eng_wr_be   = widen_wr_be;
-      widen_rd_accept = cvt_rd_accept;
-      widen_rd_valid  = cvt_rd_valid;
-      widen_rd_data   = cvt_rd_data;
-      widen_wr_accept = cvt_wr_accept;
-    end else begin
-      eng_rd_en   = cvt_rd_en;
-      eng_rd_reg  = cvt_rd_reg;
-      eng_rd_elem = cvt_rd_elem;
-      eng_wr_en   = cvt_wr_en;
-      eng_wr_elem = cvt_wr_elem;
-      eng_wr_data = cvt_wr_data;
-      eng_wr_be   = cvt_wr_be;
     end
   end
+
+  // Each cross-lane engine receives the lane's cross-lane channel returns only while its
+  // own operation owns the VFU; the conversion keeps its own group's signals directly.
+  assign perm_rd_accept   = perm_op_q   ? eng_rd_accept : '0;
+  assign perm_rd_valid    = perm_op_q   ? eng_rd_valid  : '0;
+  assign perm_rd_data     = perm_op_q   ? eng_rd_data   : '0;
+  assign perm_wr_accept   = perm_op_q   ? eng_wr_accept : '0;
+  assign narrow_rd_accept = narrow_op_q ? eng_rd_accept : '0;
+  assign narrow_rd_valid  = narrow_op_q ? eng_rd_valid  : '0;
+  assign narrow_rd_data   = narrow_op_q ? eng_rd_data   : '0;
+  assign narrow_wr_accept = narrow_op_q ? eng_wr_accept : '0;
+  assign widen_rd_accept  = widen_op_q  ? eng_rd_accept : '0;
+  assign widen_rd_valid   = widen_op_q  ? eng_rd_valid  : '0;
+  assign widen_rd_data    = widen_op_q  ? eng_rd_data   : '0;
+  assign widen_wr_accept  = widen_op_q  ? eng_wr_accept : '0;
 
   for (genvar l = 0; l < N_LANES; l++) begin : gen_lane
     sxrv_lane #(
@@ -1183,18 +1170,29 @@ module sxrv_vfu #(
         .sfu_coeff_seg_o(lane_sfu_coeff_seg[l]),
         .sfu_coeff_data_i(lane_sfu_coeff_data[l]),
         .cvt_active_i   (cvt_active),
-        .cvt_rd_en_i    (eng_rd_en[l]),
-        .cvt_rd_reg_i   (eng_rd_reg[l]),
-        .cvt_rd_elem_i  (eng_rd_elem[l]),
+        .cvt_rd_en_i    (cvt_rd_en[l]),
+        .cvt_rd_reg_i   (cvt_rd_reg[l]),
+        .cvt_rd_elem_i  (cvt_rd_elem[l]),
         .cvt_rd_accept_o(cvt_rd_accept[l]),
         .cvt_rd_valid_o (cvt_rd_valid[l]),
         .cvt_rd_data_o  (cvt_rd_data[l]),
-        .cvt_wr_en_i    (eng_wr_en[l]),
-        .cvt_wr_elem_i  (eng_wr_elem[l]),
-        .cvt_wr_data_i  (eng_wr_data[l]),
-        .cvt_wr_be_i    (eng_wr_be[l]),
+        .cvt_wr_en_i    (cvt_wr_en[l]),
+        .cvt_wr_elem_i  (cvt_wr_elem[l]),
+        .cvt_wr_data_i  (cvt_wr_data[l]),
+        .cvt_wr_be_i    (cvt_wr_be[l]),
         .cvt_wr_accept_o(cvt_wr_accept[l]),
-        .cvt_lane_done_i(narrow_op_q ? narrow_done : cvt_lane_done[l]),
+        .cvt_lane_done_i(cvt_lane_done[l]),
+        .eng_rd_en_i    (eng_rd_en[l]),
+        .eng_rd_reg_i   (eng_rd_reg[l]),
+        .eng_rd_elem_i  (eng_rd_elem[l]),
+        .eng_rd_accept_o(eng_rd_accept[l]),
+        .eng_rd_valid_o (eng_rd_valid[l]),
+        .eng_rd_data_o  (eng_rd_data[l]),
+        .eng_wr_en_i    (eng_wr_en[l]),
+        .eng_wr_elem_i  (eng_wr_elem[l]),
+        .eng_wr_data_i  (eng_wr_data[l]),
+        .eng_wr_be_i    (eng_wr_be[l]),
+        .eng_wr_accept_o(eng_wr_accept[l]),
         .narrow_start_i (start_narrow),
         .narrow_active_i(narrow_op_q),
         .narrow_pr_dst_i(dst_lane),

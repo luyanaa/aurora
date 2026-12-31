@@ -67,6 +67,12 @@ Two decisions worth knowing:
 * **`memory_map` before mapping.** Without it a register file can survive as `$mem`,
   which `stat -liberty` reports with *unknown* area. Silent under-counting is worse than
   a failed run.
+* **The Liberty file the container reads.** The IIC image ships its libraries compressed
+  (`*.lib.gz`), while the PDK table names plain `.lib` paths that do not exist inside the
+  image any more, so the flow reads the repository's own extracted copy under
+  `build/pdk` (the same library, mounted at `/work` in the container) when it is present
+  and falls back to the table's path otherwise. Without this the docker path fails on
+  `cannot find area of ... in ...lib`, which reads like a broken PDK and is not one.
 
 ### `flows/fpga_ppa.py` — Xilinx 7-series fit
 

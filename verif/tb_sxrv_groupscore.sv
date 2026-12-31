@@ -36,7 +36,12 @@ module tb_sxrv_groupscore;
   // The table restores its "whole" bits from this on a kill.
   logic [PHYS-1:0]   flush_map;
   logic              start, fill_start, fill_finish, finish, writes_vreg;
+  logic              start_c, writes_vreg_c, finish_c, wr_c_valid;
+  logic              start_d, writes_vreg_d, finish_d, wr_d_valid;
   logic [PR_BITS-1:0] pr_dst;
+  logic [PR_BITS-1:0] pr_dst_c, wr_c_pr;
+  logic [PR_BITS-1:0] pr_dst_d, wr_d_pr;
+  logic [2:0]        wr_c_elem, wr_d_elem;
   logic [PR_BITS-1:0] fill_start_pr;
   logic [PR_BITS-1:0] fill_finish_pr;
   localparam int unsigned FG = sxrv_pkg::VRF_FILL_GRANS;
@@ -83,13 +88,20 @@ module tb_sxrv_groupscore;
       .wr_b_valid_i  (1'b0),
       .wr_b_pr_i     ('0),
       .wr_b_elem_i   ('0),
-      .start_c_i     (1'b0),
-      .writes_vreg_c_i(1'b0),
-      .pr_dst_c_i    ('0),
-      .finish_c_i    (1'b0),
-      .wr_c_valid_i  (1'b0),
-      .wr_c_pr_i     ('0),
-      .wr_c_elem_i   ('0),
+      .start_c_i     (start_c),
+      .writes_vreg_c_i(writes_vreg_c),
+      .pr_dst_c_i    (pr_dst_c),
+      .finish_c_i    (finish_c),
+      .wr_c_valid_i  (wr_c_valid),
+      .wr_c_pr_i     (wr_c_pr),
+      .wr_c_elem_i   (wr_c_elem),
+      .start_d_i     (start_d),
+      .writes_vreg_d_i(writes_vreg_d),
+      .pr_dst_d_i    (pr_dst_d),
+      .finish_d_i    (finish_d),
+      .wr_d_valid_i  (wr_d_valid),
+      .wr_d_pr_i     (wr_d_pr),
+      .wr_d_elem_i   (wr_d_elem),
       .wr0_valid_i   (wr0_valid),
       .wr0_pr_i      (wr0_pr),
       .wr0_elem_i    (wr0_elem),
@@ -158,6 +170,46 @@ module tb_sxrv_groupscore;
     writes_vreg = 1'b0;
   endtask
 
+  // Port C (in-lane SFU arithmetic engine) and port D (FP8 conversion engine): one dispatch
+  // pulse, one write granule, in the same shape as the shared tasks above.
+  task automatic dispatch_c(input logic [PR_BITS-1:0] pr);
+    @(negedge clk);
+    start_c       = 1'b1;
+    writes_vreg_c = 1'b1;
+    pr_dst_c      = pr;
+    @(negedge clk);
+    start_c       = 1'b0;
+    writes_vreg_c = 1'b0;
+  endtask
+
+  task automatic w_c(input logic [PR_BITS-1:0] pr, input int unsigned elem);
+    @(negedge clk);
+    wr_c_valid = 1'b1;
+    wr_c_pr    = pr;
+    wr_c_elem  = 3'(elem);
+    @(negedge clk);
+    wr_c_valid = 1'b0;
+  endtask
+
+  task automatic dispatch_d(input logic [PR_BITS-1:0] pr);
+    @(negedge clk);
+    start_d       = 1'b1;
+    writes_vreg_d = 1'b1;
+    pr_dst_d      = pr;
+    @(negedge clk);
+    start_d       = 1'b0;
+    writes_vreg_d = 1'b0;
+  endtask
+
+  task automatic w_d(input logic [PR_BITS-1:0] pr, input int unsigned elem);
+    @(negedge clk);
+    wr_d_valid = 1'b1;
+    wr_d_pr    = pr;
+    wr_d_elem  = 3'(elem);
+    @(negedge clk);
+    wr_d_valid = 1'b0;
+  endtask
+
   // One kill pulse, one cycle. The lane clears `done_o` on a kill rather than pulsing it, so this is
   // the only event a killed producer ever gets.
   task automatic kill();
@@ -212,6 +264,20 @@ module tb_sxrv_groupscore;
     wr1_pr      = '0;
     wr0_elem    = '0;
     wr1_elem    = '0;
+    start_c     = 1'b0;
+    writes_vreg_c = 1'b0;
+    pr_dst_c    = '0;
+    finish_c    = 1'b0;
+    wr_c_valid  = 1'b0;
+    wr_c_pr     = '0;
+    wr_c_elem   = '0;
+    start_d     = 1'b0;
+    writes_vreg_d = 1'b0;
+    pr_dst_d    = '0;
+    finish_d    = 1'b0;
+    wr_d_valid  = 1'b0;
+    wr_d_pr     = '0;
+    wr_d_elem   = '0;
     q_pr        = '0;
     q_elem      = '0;
     repeat (3) @(negedge clk);
@@ -593,6 +659,194 @@ module tb_sxrv_groupscore;
     w0(4'd5, 0);
     q(4'd5, 0, rdy);
     chk("... which is what makes it readable", rdy);
+
+    // ---------------------------------------------- port C supersedes a shared slot
+    // One entry per physical register: a C dispatch to a register a shared slot still names takes
+    // the register over and frees the shared entry in the same cycle. Left alive it could never
+    // advance (the C write does not feed the shared step chain) and never free (the C finish does
+    // not match its tag), so it would leak a live-set slot and its frontier would be the wrong
+    // answer for the register.
+    kill();
+    dispatch(4'd5);
+    w0(4'd5, 0);
+    #0.1;
+    chk("a shared dispatch gives the register a live entry", live_of(4'd5) == 1);
+    q(4'd5, 0, rdy);
+    chk("the shared producer's element 0 is readable", rdy);
+    dispatch_c(4'd5);
+    #0.1;
+    chk("a C dispatch frees the shared slot on the same register", live_total() == 0);
+    chk("... and the C slot now owns the register",
+        dut.c_vld_q && (dut.c_tag_q == 3'd5));
+    q(4'd5, 0, rdy);
+    chk("... the shared producer's old element is no longer readable", !rdy);
+    w_c(4'd5, 0);
+    q(4'd5, 0, rdy);
+    chk("... a C write makes the C lifetime's element 0 readable", rdy);
+    q(4'd5, 1, rdy);
+    chk("... while an element C has not written is refused", !rdy);
+    chk("... and the register is started by that C write", started[5] === 1'b1);
+
+    // ---------------------------------------------- shared dispatch supersedes the C slot
+    kill();
+    dispatch_c(4'd6);
+    w_c(4'd6, 0);
+    #0.1;
+    chk("a C dispatch opens a C lifetime on a fresh register",
+        dut.c_vld_q && (dut.c_tag_q == 3'd6));
+    q(4'd6, 0, rdy);
+    chk("... whose written element is readable", rdy);
+    dispatch(4'd6);
+    #0.1;
+    chk("a shared dispatch clears the C slot on the same register", !dut.c_vld_q);
+    chk("... and opens exactly one shared entry for it", live_of(4'd6) == 1);
+    q(4'd6, 0, rdy);
+    chk("... dropping the C producer's old frontier", !rdy);
+    w0(4'd6, 0);
+    q(4'd6, 0, rdy);
+    chk("... and the shared producer's first write makes it readable", rdy);
+    // The memory dispatch is a shared dispatch too: it must supersede the C slot in the same way.
+    kill();
+    dispatch_c(4'd7);
+    w_c(4'd7, 0);
+    @(negedge clk);
+    fill_start    = 1'b1;
+    fill_start_pr = 4'd7;
+    @(negedge clk);
+    fill_start = 1'b0;
+    #0.1;
+    chk("a memory dispatch supersedes the C slot as well",
+        !dut.c_vld_q && (live_of(4'd7) == 1));
+
+    // ---------------------------------------------- a kill: committed map, no stale lifetime
+    // A kill discards every lifetime in flight and returns the table to the committed map. The
+    // lane gates its write ports on the kill cycle, so the register file takes no write there
+    // either; a write asserted during the kill must be discarded with the lifetime it belongs to,
+    // not resurrected by the write-without-dispatch fallback on the next cycle.
+    kill();
+    dispatch(4'd5);
+    w0(4'd5, 0);
+    w0(4'd5, 1);
+    q(4'd5, 1, rdy);
+    chk("a mid-lifetime register is readable before the kill", rdy);
+    @(negedge clk);
+    flush     = 1'b1;
+    wr0_valid = 1'b1;
+    wr0_pr    = 4'd5;
+    wr0_elem  = 3'd0;
+    @(negedge clk);
+    flush     = 1'b0;
+    wr0_valid = 1'b0;
+    #0.1;
+    chk("a kill empties every shared entry", live_total() == 0);
+    chk("... clears the dedicated slots", !dut.c_vld_q && !dut.d_vld_q);
+    chk("... and returns the tags and counters to their reset state",
+        (dut.slot_tag_q == '0) && (dut.slot_cnt_q == '0));
+    q(4'd5, 0, rdy);
+    chk("a killed lifetime is not whole: the committed map does not name it", !rdy);
+    q(4'd5, 1, rdy);
+    chk("... at any element", !rdy);
+    chk("... and a write in the kill cycle does not resurrect its started bit",
+        started[5] === 1'b0);
+    q(4'd3, 7, rdy);
+    chk("a register the committed map names is whole again after the kill", rdy);
+    // The other half of the same rule: a kill-cycle write to a committed register must not
+    // destroy the wholeness the committed map restores either.
+    @(negedge clk);
+    flush     = 1'b1;
+    wr0_valid = 1'b1;
+    wr0_pr    = 4'd3;
+    wr0_elem  = 3'd0;
+    @(negedge clk);
+    flush     = 1'b0;
+    wr0_valid = 1'b0;
+    #0.1;
+    q(4'd3, 7, rdy);
+    chk("a kill-cycle write does not destroy a committed register's wholeness", rdy);
+    chk("... and leaves no entry behind for it", live_of(4'd3) == 0);
+
+    // ---------------------------------------------- port D: the FP8 conversion engine
+    kill();
+    dispatch_d(4'd4);
+    #0.1;
+    chk("a D dispatch takes the dedicated D slot",
+        dut.d_vld_q && (dut.d_tag_q == 3'd4));
+    chk("... without consuming a shared live-set entry", live_total() == 0);
+    q(4'd4, 0, rdy);
+    chk("... with an empty frontier", !rdy);
+    w_d(4'd4, 0);
+    q(4'd4, 0, rdy);
+    chk("a D write makes element 0 readable", rdy);
+    q(4'd4, 1, rdy);
+    chk("... and not element 1 yet", !rdy);
+    w_d(4'd4, 1);
+    q(4'd4, 1, rdy);
+    chk("the next D write advances its frontier", rdy);
+    chk("... and marks the register started", started[4] === 1'b1);
+    @(negedge clk);
+    finish_d      = 1'b1;
+    writes_vreg_d = 1'b1;
+    pr_dst_d      = 4'd4;
+    @(negedge clk);
+    finish_d      = 1'b0;
+    writes_vreg_d = 1'b0;
+    #0.1;
+    chk("a D finish releases its dedicated slot", !dut.d_vld_q);
+    q(4'd4, 7, rdy);
+    chk("... and leaves the register whole", rdy);
+    // The write-without-dispatch fallback applies to D exactly as it does to C and the shared set.
+    kill();
+    w_d(4'd4, 0);
+    #0.1;
+    chk("a D write at element 0 without a dispatch opens a D lifetime",
+        dut.d_vld_q && (dut.d_tag_q == 3'd4));
+    q(4'd4, 0, rdy);
+    chk("... whose first element is readable", rdy);
+
+    // ---------------------------------------------- D supersedes and is superseded
+    kill();
+    dispatch(4'd5);
+    w0(4'd5, 0);
+    dispatch_d(4'd5);
+    #0.1;
+    chk("a D dispatch supersedes a shared slot on the same register",
+        (live_total() == 0) && dut.d_vld_q && (dut.d_tag_q == 3'd5));
+    q(4'd5, 0, rdy);
+    chk("... clearing the shared producer's frontier", !rdy);
+    w_d(4'd5, 0);
+    q(4'd5, 0, rdy);
+    chk("... and the D write makes its own element 0 readable", rdy);
+    kill();
+    dispatch_c(4'd6);
+    w_c(4'd6, 0);
+    dispatch_d(4'd6);
+    #0.1;
+    chk("a D dispatch supersedes the C slot on the same register",
+        !dut.c_vld_q && dut.d_vld_q && (dut.d_tag_q == 3'd6));
+    q(4'd6, 0, rdy);
+    chk("... dropping the C frontier", !rdy);
+    w_d(4'd6, 0);
+    q(4'd6, 0, rdy);
+    chk("... and D's own write makes it readable", rdy);
+    kill();
+    dispatch_d(4'd7);
+    w_d(4'd7, 0);
+    dispatch_c(4'd7);
+    #0.1;
+    chk("a C dispatch supersedes a D slot on the same register",
+        !dut.d_vld_q && dut.c_vld_q && (dut.c_tag_q == 3'd7));
+    q(4'd7, 0, rdy);
+    chk("... dropping the D frontier", !rdy);
+    kill();
+    dispatch_d(4'd4);
+    @(negedge clk);
+    fill_start    = 1'b1;
+    fill_start_pr = 4'd4;
+    @(negedge clk);
+    fill_start = 1'b0;
+    #0.1;
+    chk("a memory dispatch supersedes the D slot",
+        !dut.d_vld_q && (live_of(4'd4) == 1));
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d", checks, errors);

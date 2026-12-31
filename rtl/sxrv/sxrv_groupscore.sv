@@ -145,6 +145,20 @@ module sxrv_groupscore #(
     input  logic                        wr_c_valid_i,
     input  logic [PR_BITS-1:0]          wr_c_pr_i,
     input  logic [$clog2(ELEMS)-1:0]    wr_c_elem_i,
+    // Fourth compute producer (the FP8 conversion engine): a dedicated slot like
+    // port C, because at most one conversion is in flight at a time.  Independent
+    // destination and write observation so the conversion and the cross-lane
+    // engine (port B) can overlap without sharing a lifetime.  A full fourth
+    // live-set column was measured at 37.1 kGE/lane against 26.8 kGE/lane for the
+    // same function (reports/21 section 21.43), so the dedicated slot keeps
+    // NALLOC at 6 and SLOTS unchanged.
+    input  logic                        start_d_i,
+    input  logic                        writes_vreg_d_i,
+    input  logic [PR_BITS-1:0]          pr_dst_d_i,
+    input  logic                        finish_d_i,
+    input  logic                        wr_d_valid_i,
+    input  logic [PR_BITS-1:0]          wr_d_pr_i,
+    input  logic [$clog2(ELEMS)-1:0]    wr_d_elem_i,
     // The datapath's write port, one granule, in element order.
     input  logic                        wr0_valid_i,
     input  logic [PR_BITS-1:0]          wr0_pr_i,
@@ -188,10 +202,12 @@ module sxrv_groupscore #(
   // ---------------------------------------------------------------------------
   // Each port names one register, so each port costs SLOTS tag comparators and one count select -
   // not PHYS x SLOTS. That is the whole reason the live set is affordable.
-  logic [SLOTS-1:0]            w0_hit, w1_hit, wb_hit, fin_hit, fin_b_hit;
+  logic [SLOTS-1:0]            w0_hit, w1_hit, wb_hit, wc_hit, wd_hit,
+                               fin_hit, fin_b_hit;
   logic [SLOTS-1:0][NQ-1:0]    q_hit;
   logic [CW-1:0]               w0_cnt, w1_cnt, wb_cnt, fin_cnt, fin_b_cnt;
   logic [CW-1:0]               q_cnt [NQ];
+  logic [NQ-1:0]               q_matched;
   // The in-lane SFU arithmetic engine has at most one operation in flight,
   // so its third compute-producer lifetime gets one fixed slot rather than a
   // second full allocator/counter table column.  The slot participates in the
@@ -203,12 +219,32 @@ module sxrv_groupscore #(
   logic [PW-1:0]               clear_c_pr;
   logic                        c_finish_now;
   logic [CW-1:0]               c_base_eff, c_nxt, c_fb_nxt;
+  // Fourth compute producer (FP8 conversion engine): the same dedicated-slot
+  // pattern as port C, so at most one conversion lifetime exists without adding
+  // a live-set column or allocator primary.
+  logic                        d_vld_q;
+  logic [PW-1:0]               d_tag_q;
+  logic [CW-1:0]               d_cnt_q;
+  logic                        clear_d_vld;
+  logic [PW-1:0]               clear_d_pr;
+  logic                        d_finish_now;
+  logic [CW-1:0]               d_base_eff, d_nxt, d_fb_nxt;
+  // One entry per physical register, always: a shared dispatch preempts a
+  // dedicated slot that names its register, and a dedicated dispatch preempts a
+  // shared slot.  A same-cycle conflict between the two dedicated dispatches is
+  // resolved C over D, and a shared dispatch always beats a dedicated one on the
+  // same register, matching the query priority (shared, then C, then D).
+  logic                        c_disp_take, d_disp_take;
+  logic                        c_superseded, d_superseded;
+  logic                        c_fb_shared_busy, d_fb_shared_busy;
 
   always_comb begin
     for (int unsigned s = 0; s < SLOTS; s++) begin
       w0_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr0_pr_i));
       w1_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr1_pr_i));
       wb_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr_b_pr_i));
+      wc_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr_c_pr_i));
+      wd_hit[s]    = slot_vld_q[s] && (slot_tag_q[s] == PW'(wr_d_pr_i));
       fin_hit[s]   = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_i));
       fin_b_hit[s] = slot_vld_q[s] && (slot_tag_q[s] == PW'(pr_dst_b_i));
       for (int unsigned q = 0; q < NQ; q++)
@@ -226,19 +262,32 @@ module sxrv_groupscore #(
       if (fin_hit[s])   fin_cnt = slot_cnt_q[s];
       if (fin_b_hit[s]) fin_b_cnt = slot_cnt_q[s];
     end
+    // The three owners of a register are disjoint by the invariant above, so
+    // the first match is unique and the order is only a deterministic tie-break:
+    // shared slot first, then the C slot, then the D slot.  Keeping the shared
+    // slot first matches the rule that a shared dispatch beats a dedicated one
+    // for a register named by both in the same cycle.
     for (int unsigned q = 0; q < NQ; q++) begin
-      q_cnt[q] = '0;
+      logic found;
+      q_cnt[q]     = '0;
+      found        = 1'b0;
       for (int unsigned s = 0; s < SLOTS; s++)
-        if (q_hit[s][q]) q_cnt[q] = slot_cnt_q[s];
-      if (c_vld_q && (c_tag_q == PW'(q_pr_i[q]))) q_cnt[q] = c_cnt_q;
+        if (!found && q_hit[s][q]) begin
+          q_cnt[q] = slot_cnt_q[s];
+          found    = 1'b1;
+        end
+      if (!found && c_vld_q && (c_tag_q == PW'(q_pr_i[q]))) begin
+        q_cnt[q] = c_cnt_q;
+        found    = 1'b1;
+      end
+      if (!found && d_vld_q && (d_tag_q == PW'(q_pr_i[q]))) begin
+        q_cnt[q] = d_cnt_q;
+        found    = 1'b1;
+      end
+      q_matched[q] = found;
     end
   end
 
-
-  // Column of the port-to-entry match matrix: the entries that hold this query's register.
-  function automatic logic [SLOTS-1:0] q_hit_col(input int unsigned q);
-    for (int unsigned s = 0; s < SLOTS; s++) q_hit_col[s] = q_hit[s][q];
-  endfunction
 
   // ---------------------------------------------------------------------------
   // Queries: strictly past the element being read
@@ -252,10 +301,8 @@ module sxrv_groupscore #(
   // because the query port already knows whether its own register matched an entry.
   always_comb begin
     for (int unsigned q = 0; q < NQ; q++) begin
-      logic hit;
-      hit = (|q_hit_col(q)) ||
-            (c_vld_q && (c_tag_q == PW'(q_pr_i[q])));
-      q_ready_o[q] = hit ? (q_cnt[q] > CW'(q_elem_i[q])) : started_q[PW'(q_pr_i[q])];
+      q_ready_o[q] = q_matched[q] ? (q_cnt[q] > CW'(q_elem_i[q]))
+                                  : started_q[PW'(q_pr_i[q])];
     end
     for (int unsigned p = 0; p < PHYS; p++)
       started_o[p] = started_q[p];
@@ -266,7 +313,9 @@ module sxrv_groupscore #(
   // ---------------------------------------------------------------------------
   // Three primary live-set producers can start in the same cycle: the VFU
   // compute operation, a memory fill, and the VFU cross-lane/SFU-conversion
-  // engine.  The in-lane SFU arithmetic engine uses its dedicated slot above.
+  // engine.  The in-lane SFU arithmetic engine (port C) and the FP8 conversion
+  // engine (port D) each use a dedicated slot above instead of an allocator
+  // entry, because at most one operation of each is in flight at a time.
   // A small array of allocators reserves one free slot per unique register;
   // the first three are the primary events and the last three absorb a
   // write-without-dispatch fallback if the table somehow missed a start.
@@ -292,6 +341,43 @@ module sxrv_groupscore #(
     clear_b_pr  = PW'(pr_dst_b_i);
     clear_c_vld = start_c_i && writes_vreg_c_i;
     clear_c_pr  = PW'(pr_dst_c_i);
+    clear_d_vld = start_d_i && writes_vreg_d_i;
+    clear_d_pr  = PW'(pr_dst_d_i);
+    // One entry per physical register, always.  A dispatch to a register another
+    // owner already holds supersedes that owner in the same cycle; the loser's
+    // frontier is discarded (the winner starts its own lifetime at zero) rather
+    // than left alive with a frontier nobody advances or frees.  A shared
+    // dispatch wins over a dedicated one on the same register, and C wins over D
+    // on a same-cycle C/D conflict to the same register, matching the query
+    // priority above.  The loser is suppressed rather than merely cleared so it
+    // does not also set `started_q` or its own slot.
+    c_disp_take = clear_c_vld &&
+                  !((clear_vld && (clear_pr == clear_c_pr)) ||
+                    (fill_start_i && (PW'(fill_start_pr_i) == clear_c_pr)) ||
+                    (clear_b_vld && (clear_b_pr == clear_c_pr)));
+    d_disp_take = clear_d_vld &&
+                  !((clear_vld && (clear_pr == clear_d_pr)) ||
+                    (fill_start_i && (PW'(fill_start_pr_i) == clear_d_pr)) ||
+                    (clear_b_vld && (clear_b_pr == clear_d_pr))) &&
+                  !(clear_c_vld && (clear_c_pr == clear_d_pr));
+    c_superseded = c_vld_q &&
+                   ((clear_vld && (clear_pr == c_tag_q)) ||
+                    (fill_start_i && (PW'(fill_start_pr_i) == c_tag_q)) ||
+                    (clear_b_vld && (clear_b_pr == c_tag_q)) ||
+                    (d_disp_take && (clear_d_pr == c_tag_q)));
+    d_superseded = d_vld_q &&
+                   ((clear_vld && (clear_pr == d_tag_q)) ||
+                    (fill_start_i && (PW'(fill_start_pr_i) == d_tag_q)) ||
+                    (clear_b_vld && (clear_b_pr == d_tag_q)) ||
+                    (c_disp_take && (clear_c_pr == d_tag_q)));
+    // The dedicated write-without-dispatch fallbacks must not create a second
+    // entry when a shared dispatch claims the same register this cycle.
+    c_fb_shared_busy = (clear_vld && (clear_pr == PW'(wr_c_pr_i))) ||
+                       (fill_start_i && (PW'(fill_start_pr_i) == PW'(wr_c_pr_i))) ||
+                       (clear_b_vld && (clear_b_pr == PW'(wr_c_pr_i)));
+    d_fb_shared_busy = (clear_vld && (clear_pr == PW'(wr_d_pr_i))) ||
+                       (fill_start_i && (PW'(fill_start_pr_i) == PW'(wr_d_pr_i))) ||
+                       (clear_b_vld && (clear_b_pr == PW'(wr_d_pr_i)));
   end
 
   function automatic logic alloc_has_pr(input logic [PW-1:0] pr);
@@ -329,9 +415,14 @@ module sxrv_groupscore #(
     end
     // Write-without-dispatch fallbacks, one per write port, into the extra
     // allocator entries.  Suppressed when any entry or primary already names
-    // the same register this cycle.
+    // the same register this cycle, and when a dedicated slot owns the register
+    // or a dedicated dispatch claims it (one entry per register).
     if (wr0_valid_i && (wr0_elem_i == '0) && !(|w0_hit) &&
-        !started_q[PW'(wr0_pr_i)] && !alloc_has_pr(PW'(wr0_pr_i))) begin
+        !started_q[PW'(wr0_pr_i)] && !alloc_has_pr(PW'(wr0_pr_i)) &&
+        !(c_vld_q && (c_tag_q == PW'(wr0_pr_i))) &&
+        !(d_vld_q && (d_tag_q == PW'(wr0_pr_i))) &&
+        !(c_disp_take && (clear_c_pr == PW'(wr0_pr_i))) &&
+        !(d_disp_take && (clear_d_pr == PW'(wr0_pr_i)))) begin
       for (int unsigned a = 3; a < NALLOC; a++)
         if (!fallback_found && !alloc_vld[a]) begin
           alloc_vld[a] = 1'b1; alloc_pr[a] = PW'(wr0_pr_i); fallback_found = 1'b1;
@@ -339,7 +430,11 @@ module sxrv_groupscore #(
     end
     fallback_found = 1'b0;
     if (wr1_valid_i[0] && (wr1_elem_i == '0) && !(|w1_hit) &&
-        !started_q[PW'(wr1_pr_i)] && !alloc_has_pr(PW'(wr1_pr_i))) begin
+        !started_q[PW'(wr1_pr_i)] && !alloc_has_pr(PW'(wr1_pr_i)) &&
+        !(c_vld_q && (c_tag_q == PW'(wr1_pr_i))) &&
+        !(d_vld_q && (d_tag_q == PW'(wr1_pr_i))) &&
+        !(c_disp_take && (clear_c_pr == PW'(wr1_pr_i))) &&
+        !(d_disp_take && (clear_d_pr == PW'(wr1_pr_i)))) begin
       for (int unsigned a = 3; a < NALLOC; a++)
         if (!fallback_found && !alloc_vld[a]) begin
           alloc_vld[a] = 1'b1; alloc_pr[a] = PW'(wr1_pr_i); fallback_found = 1'b1;
@@ -347,7 +442,11 @@ module sxrv_groupscore #(
     end
     fallback_found = 1'b0;
     if (wr_b_valid_i && (wr_b_elem_i == '0) && !(|wb_hit) &&
-        !started_q[PW'(wr_b_pr_i)] && !alloc_has_pr(PW'(wr_b_pr_i))) begin
+        !started_q[PW'(wr_b_pr_i)] && !alloc_has_pr(PW'(wr_b_pr_i)) &&
+        !(c_vld_q && (c_tag_q == PW'(wr_b_pr_i))) &&
+        !(d_vld_q && (d_tag_q == PW'(wr_b_pr_i))) &&
+        !(c_disp_take && (clear_c_pr == PW'(wr_b_pr_i))) &&
+        !(d_disp_take && (clear_d_pr == PW'(wr_b_pr_i)))) begin
       for (int unsigned a = 3; a < NALLOC; a++)
         if (!fallback_found && !alloc_vld[a]) begin
           alloc_vld[a] = 1'b1; alloc_pr[a] = PW'(wr_b_pr_i); fallback_found = 1'b1;
@@ -376,11 +475,18 @@ module sxrv_groupscore #(
 
   assign c_finish_now = finish_c_i && writes_vreg_c_i &&
                         c_vld_q && (c_tag_q == PW'(pr_dst_c_i));
-  assign c_base_eff   = clear_c_vld ? '0 : c_cnt_q;
+  assign c_base_eff   = c_disp_take ? '0 : c_cnt_q;
   assign c_nxt        = step(c_base_eff, wr_c_valid_i, PW'(wr_c_pr_i), wr_c_elem_i,
-                             clear_c_vld ? clear_c_pr : c_tag_q);
+                             c_disp_take ? clear_c_pr : c_tag_q);
   assign c_fb_nxt     = step('0, wr_c_valid_i, PW'(wr_c_pr_i), wr_c_elem_i,
                              PW'(wr_c_pr_i));
+  assign d_finish_now = finish_d_i && writes_vreg_d_i &&
+                        d_vld_q && (d_tag_q == PW'(pr_dst_d_i));
+  assign d_base_eff   = d_disp_take ? '0 : d_cnt_q;
+  assign d_nxt        = step(d_base_eff, wr_d_valid_i, PW'(wr_d_pr_i), wr_d_elem_i,
+                             d_disp_take ? clear_d_pr : d_tag_q);
+  assign d_fb_nxt     = step('0, wr_d_valid_i, PW'(wr_d_pr_i), wr_d_elem_i,
+                             PW'(wr_d_pr_i));
 
   // ---------------------------------------------------------------------------
   // Frontier advance
@@ -414,6 +520,9 @@ module sxrv_groupscore #(
       c_vld_q     <= 1'b0;
       c_tag_q     <= '0;
       c_cnt_q     <= '0;
+      d_vld_q     <= 1'b0;
+      d_tag_q     <= '0;
+      d_cnt_q     <= '0;
     end else if (flush_i) begin
       // A kill returns this table to the committed state, because that is what the register file holds
       // again: every producer in flight is gone, so no register is mid-lifetime, and the registers the
@@ -421,15 +530,33 @@ module sxrv_groupscore #(
       // cleared, and it is restored from the map rather than from the register index - after the first
       // rename the set of registers holding architectural contents is scattered across the file, and a
       // tail merge reads exactly such a register (the committed destination of its own operation).
+      //
+      // The restore is exact because a write cannot land in the kill cycle: the lane's write port is
+      // closed in the cycle the kill arrives (`wr0_en` and `mask_wr_fire` are qualified by `!flush_i`
+      // in sxrv_lane.sv), the shared engine/SFU write is closed the same way (`wr_accept_any` and the
+      // VRF's `wr2_en_i`), and the fill port is closed by the backend's `lane_fill_en && !kill` (and
+      // by the HBLSU's `ar_stop`). So the register file takes nothing on this edge either; a write
+      // asserted during the flush cycle describes a lifetime the kill discards, and this branch has
+      // absolute priority over it, over every dispatch, and over every finish. Leaving the write
+      // ports out of the flush update is therefore the rule the register file holds to, and it is
+      // what keeps the write-without-dispatch fallback from resurrecting a killed lifetime.
+      //
+      // The tags and counters are zeroed as well, so the table really is back in its reset state and
+      // no stale tag survives to be compared against a later write.
       for (int unsigned p = 0; p < PHYS; p++)
         started_q[p] <= flush_map_i[p];
       slot_vld_q  <= '0;
+      slot_tag_q  <= '0;
+      slot_cnt_q  <= '0;
       c_vld_q     <= 1'b0;
       c_tag_q     <= '0;
       c_cnt_q     <= '0;
+      d_vld_q     <= 1'b0;
+      d_tag_q     <= '0;
+      d_cnt_q     <= '0;
     end else begin
       for (int unsigned s = 0; s < SLOTS; s++) begin
-        logic        alloc_this, reset_this, free_this;
+        logic        alloc_this, reset_this, free_this, superseded;
         logic [PW-1:0] this_pr;
         logic [CW-1:0] base, nxt;
 
@@ -444,6 +571,15 @@ module sxrv_groupscore #(
         // allocating a second one: one entry per register is an invariant of the table.
         reset_this = (clear_vld && start_hit[s]) || (fill_start_i && fill_hit[s]) ||
                      (clear_b_vld && start_b_hit[s]);
+        // A dedicated dispatch to a register this shared slot names supersedes the slot: the new
+        // lifetime owns the register through its dedicated counter, so the shared entry is freed in
+        // the same cycle rather than left alive with a frontier no port can advance and no finish can
+        // reach.  A shared dispatch to the same register preempts the dedicated one (`c_disp_take`/
+        // `d_disp_take` are clear then), so `reset_this` and `superseded` never both hold for the
+        // same register and the table keeps exactly one entry per register.
+        superseded = slot_vld_q[s] &&
+                     ((c_disp_take && (slot_tag_q[s] == clear_c_pr)) ||
+                      (d_disp_take && (slot_tag_q[s] == clear_d_pr)));
         // The walk can finish in two ways. A compute producer has a lane done pulse that names
         // its destination, which is `finish_i` (or `finish_b_i` for the SFU). A memory producer
         // (a load, gather or the bridge's `vmread`) has no lane done pulse, but its frontier
@@ -464,6 +600,8 @@ module sxrv_groupscore #(
           slot_vld_q[s] <= (nxt != CW_FULL);
           slot_tag_q[s] <= this_pr;
           slot_cnt_q[s] <= nxt;
+        end else if (superseded) begin
+          slot_vld_q[s] <= 1'b0;
         end else if (free_this) begin
           slot_vld_q[s] <= 1'b0;
         end else if (slot_vld_q[s]) begin
@@ -471,21 +609,55 @@ module sxrv_groupscore #(
         end
       end
 
-      // Dedicated SFU slot: one lifetime, freed on finish or frontier saturation.
-      if (clear_c_vld) begin
+      // Dedicated SFU slot: one lifetime, freed on finish or frontier saturation.  A dispatch to
+      // the same register takes the slot fresh from zero; a shared dispatch to the register, or a
+      // D dispatch that supersedes it, clears the slot in the same cycle.
+      if (c_disp_take) begin
         c_vld_q <= (c_nxt != CW_FULL);
         c_tag_q <= clear_c_pr;
         c_cnt_q <= c_nxt;
+      end else if (c_superseded) begin
+        c_vld_q <= 1'b0;
       end else if (c_vld_q) begin
         if (c_finish_now || (c_nxt == CW_FULL))
           c_vld_q <= 1'b0;
         else
           c_cnt_q <= c_nxt;
       end else if (wr_c_valid_i && (wr_c_elem_i == '0) &&
-                   !started_q[PW'(wr_c_pr_i)]) begin
+                   !started_q[PW'(wr_c_pr_i)] && !(|wc_hit) &&
+                   !c_fb_shared_busy &&
+                   !(d_vld_q && (d_tag_q == PW'(wr_c_pr_i))) &&
+                   !(d_disp_take && (clear_d_pr == PW'(wr_c_pr_i))) &&
+                   !alloc_has_pr(PW'(wr_c_pr_i))) begin
         c_vld_q <= (c_fb_nxt != CW_FULL);
         c_tag_q <= PW'(wr_c_pr_i);
         c_cnt_q <= c_fb_nxt;
+      end
+
+      // Dedicated FP8 conversion slot: the same lifetime rules as the C slot.  Supersede is
+      // symmetric with the shared slots and with C above: a dispatch to a register another owner
+      // names takes it over and the loser is cleared this cycle, so at most one owner ever exists.
+      if (d_disp_take) begin
+        d_vld_q <= (d_nxt != CW_FULL);
+        d_tag_q <= clear_d_pr;
+        d_cnt_q <= d_nxt;
+      end else if (d_superseded) begin
+        d_vld_q <= 1'b0;
+      end else if (d_vld_q) begin
+        if (d_finish_now || (d_nxt == CW_FULL))
+          d_vld_q <= 1'b0;
+        else
+          d_cnt_q <= d_nxt;
+      end else if (wr_d_valid_i && (wr_d_elem_i == '0) &&
+                   !started_q[PW'(wr_d_pr_i)] && !(|wd_hit) &&
+                   !d_fb_shared_busy &&
+                   !(c_vld_q && (c_tag_q == PW'(wr_d_pr_i))) &&
+                   !(c_disp_take && (clear_c_pr == PW'(wr_d_pr_i))) &&
+                   !(wr_c_valid_i && (PW'(wr_c_pr_i) == PW'(wr_d_pr_i))) &&
+                   !alloc_has_pr(PW'(wr_d_pr_i))) begin
+        d_vld_q <= (d_fb_nxt != CW_FULL);
+        d_tag_q <= PW'(wr_d_pr_i);
+        d_cnt_q <= d_fb_nxt;
       end
 
       for (int unsigned p = 0; p < PHYS; p++) begin
@@ -493,14 +665,17 @@ module sxrv_groupscore #(
         first_write = (wr0_valid_i && (PW'(wr0_pr_i) == PW'(p)) && (wr0_elem_i == '0)) ||
                       (wr_b_valid_i && (PW'(wr_b_pr_i) == PW'(p)) && (wr_b_elem_i == '0)) ||
                       (wr_c_valid_i && (PW'(wr_c_pr_i) == PW'(p)) && (wr_c_elem_i == '0)) ||
+                      (wr_d_valid_i && (PW'(wr_d_pr_i) == PW'(p)) && (wr_d_elem_i == '0)) ||
                       (wr1_valid_i[0] && (PW'(wr1_pr_i) == PW'(p)) && (wr1_elem_i == '0));
         clears      = (clear_vld && (PW'(pr_dst_i) == PW'(p))) ||
                       (clear_b_vld && (PW'(pr_dst_b_i) == PW'(p))) ||
                       (clear_c_vld && (PW'(pr_dst_c_i) == PW'(p))) ||
+                      (clear_d_vld && (PW'(pr_dst_d_i) == PW'(p))) ||
                       (fill_start_i && (PW'(fill_start_pr_i) == PW'(p)));
         finishes    = (finish_i && writes_vreg_i && (PW'(pr_dst_i) == PW'(p))) ||
                       (finish_b_i && writes_vreg_b_i && (PW'(pr_dst_b_i) == PW'(p))) ||
-                      (finish_c_i && writes_vreg_c_i && (PW'(pr_dst_c_i) == PW'(p)));
+                      (finish_c_i && writes_vreg_c_i && (PW'(pr_dst_c_i) == PW'(p))) ||
+                      (finish_d_i && writes_vreg_d_i && (PW'(pr_dst_d_i) == PW'(p)));
         finishes_mem = fill_finish_i && (PW'(fill_finish_pr_i) == PW'(p));
         // A write that arrives with its own dispatch wins over the clear: it proves the lifetime has
         // begun, which is the only thing this bit is asked.

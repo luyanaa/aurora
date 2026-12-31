@@ -1,4 +1,5 @@
 block,pdk,clock_mhz,cells,dff_cells,area_um2,nand2_um2,ge,kge,tool,budget_row,caveat,status
+sxrv_groupscore,sky130,200.0,42588,428,137571.9,3.7536,36651,36.7,docker,sxrv/lane_datapath_per_lane,"the element-readiness frontier alone, which is part of the lane-datapath row it is compared with, so the ratio is a lower bound",ok
 sxrv_groupscore,sky130,200.0,40442,414,127922.7,3.7536,34080,34.1,host,sxrv/lane_datapath_per_lane,"the element-readiness frontier alone, which is part of the lane-datapath row it is compared with, so the ratio is a lower bound",ok
 sxrv_hblsu,sky130,200.0,86724,17255,689699.0,3.7536,183743,183.7,host,sxrv/hblsu,"exact scope: one unit-stride memory unit, without the AXI interconnect it is behind or the second master the machine plans",ok
 sxrv_l2tlb,gf180,149.3,47456,5268,935934.5,10.976,85271,85.3,docker,sxrv/shared_l2tlb,exact scope,ok

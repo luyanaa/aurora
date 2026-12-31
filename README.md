@@ -358,14 +358,47 @@ width costs area and registers but no depth.  New benches:
 `sim-rat` 36/0 (allocator against a reference free list) and `sim-viq` 27/0 (RAW
 release latency, chaining, mask dependency, memory issue order, matrix
 accumulator order, flush, store-at-head, no shared physical destination);
-`sim-lmul` 104/0, sequencer 349/0, core 921/0, differential 189/0 and
+`sim-lmul` 104/0, sequencer 349/0, core 925/0, differential 189/0 and
 `sim-fp8cvt` 103/0 preserved.  Existing SoC tests stay green with the commit gate: smoke 25/0, `soc-vs` 12/0, stream
-11/0, gather 11/0, `soc-trap` 21/0.
-Current counts: lane 166 / core 921 / differential 189; HOLSU 107/0;
+11/0, gather 11/0, `soc-trap` 21/0.  §21.46 then makes the SFU and the vector FP unit
+concurrency real rather than scheduled: the FP8 conversion engine gets **its own lane
+channel** (the VFU's engine mux is cross-lane engines only), the lane arbitrates its
+shared SFU read/`wr2` ports **three ways** with a rotating pointer, and the groupscore
+gives the conversion its own producer lifetime on a new **port D** (a dedicated slot, so
+`NALLOC` stays 6).  Path A and the lane's own FP datapath now **arbitrate the FP macro per
+cycle** instead of taking turns for a whole operation, and the result's owner travels in a
+16-entry FIFO, because the macro's latency is not a constant and cannot ride a shift
+register.  The **one-entry mask cache moves to the backend** with a second lookup port and
+a second fill port: the VFU is port 0, the SFU is port 1, and a masked SFU operation that
+hits the cache issues **no drain request at all** - the one-entry argument survives because
+the backend now closes the masked-VFU gate on an SFU masked *offer* as well as on the
+SFU's prefetch, so the two masked prefetches are never in flight together.  Two liveness
+holes are closed: the SFU's mask prefetch **holds a granted window until its beat is
+captured** (it used to drop the window and run the operation with a zero mask when the
+beat was late), and a kill with an outstanding descriptor read **drains the orphaned AXI
+beat** instead of stranding the shared read channel.  A physical register now has **one
+owner**: a dispatch naming a register another owner holds supersedes that owner in the
+same cycle, symmetrically, and the kill restores the table to the committed state.
+Groupscore 56 -> 101/0, new `sim-sfu-unit` 25/0 (the descriptor fetch, the orphaned beat
+after a kill, the late drain beat, the cache hit/miss and the VFU-fill serving the SFU),
+core 925/0 and 919/0 under `SFU_MODE_MICRO`, `sim-sfu` 3/12/19/23, `sim-mask-cache`
+39/0.  The machine's own contention counters are the measurement that matters: under
+`SFU_MODE_MICRO` the narrow/SFU and engine/SFU conflict cycles fall **5 405 -> 3 471**
+(-35.8%) and the mixed cycles 5 667 -> 3 674, because the SFU no longer holds the lane
+FP macro for a whole session while the lane's own FP datapath waits for it; path B is
+unchanged at 382 / 3 605, as it must be (the PWL engine never touches that macro).
+The groupscore maps to **36.7 kGE/lane** on sky130 (IIC container, ABC target 5 000 ps:
+42 588 cells, 428 FF), which is **+2.6 kGE and +14 flops** for port D against the
+pre-change 34.1 kGE host row - the same order as port C's +7.3 kGE in §21.43, because a
+dedicated slot is one register tag and one counter against a full live-set column.  The
+container path needed one flow fix: the IIC image ships its Liberty files compressed
+(`*.lib.gz`) while the flow named plain `.lib` paths, so the flow now reads the
+repository's own extracted copy under `build/pdk`.  Target-node STA remains unavailable.
+Current counts: lane 166 / core 925 / differential 189; HOLSU 107/0;
 `sim-int-narrow` 7 936/0; `sim-int-alu` 6 765/0 + policy 43/0;
 `sim-int-mul` 784/0; `sim-int-pipe` 8 003/0; `sim-int-mul-csa` 8 768/0;
 `sim-int-div` 1 428/0; `sim-lmul` 104/0; `sim-rat` 36/0; `sim-viq` 27/0; `sim-perm` 33/0; `sim-mask-cache`
-21/0; sequencer 349/0; `tc-encodings` 103/103; `drivers` 64 modules;
+39/0; `sim-sfu-unit` 25/0; groupscore 101/0; sequencer 349/0; `tc-encodings` 103/103; `drivers` 64 modules;
 `sim-fp8cvt` 103/0; `sim-core32` 152/0; `sim-shim` 83/0; formal ALU 41/41;
 `soc-elab` clean; `soc-vs` 12/0; `soc-trap` 21/0; `soc-irq` 41/0.
 

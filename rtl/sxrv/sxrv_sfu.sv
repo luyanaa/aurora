@@ -18,6 +18,10 @@
 // descriptor/bus errors complete precisely (cause 2 for a malformed descriptor,
 // cause 5 for a read error).  A kill drops the in-flight operation and waits for
 // the lanes to clear (the backend-wide flush also clears each lane's state).
+// The mask prefetch holds a granted drain window pending until its beat is
+// actually captured (it never advances past an uncaptured window), and a kill
+// with an outstanding descriptor read keeps the AXI read master busy until the
+// orphaned beat has been drained.
 
 `ifndef SXRV_SFU_SV
 `define SXRV_SFU_SV
@@ -74,6 +78,17 @@ module sxrv_sfu #(
     input  logic                    mk_drain_gnt_i,
     input  logic [N_LANES-1:0]      drain_valid_i,
     input  logic [N_LANES-1:0][sxrv_pkg::VRF_FILL_GRANS*sxrv_pkg::ELEN_BITS-1:0] drain_data_i,
+    // Mask-cache client port group: the one-entry cache lives in the backend and this is
+    // the SFU's side, wired to cache port 1.  The mask view is fixed at the SEW-32 packing,
+    // so the tag is always (pr_mask, 2'd1).
+    output logic [sxrv_pkg::PR_BITS-1:0]        mc_req_pr_o,
+    output logic [1:0]                          mc_req_epg_o,
+    input  logic                                mc_hit_i,
+    input  logic [N_LANES*2*ELEMS-1:0]          mc_data_i,
+    output logic                                mc_fill_valid_o,
+    output logic [sxrv_pkg::PR_BITS-1:0]        mc_fill_pr_o,
+    output logic [1:0]                          mc_fill_epg_o,
+    output logic [N_LANES*2*ELEMS-1:0]          mc_fill_data_o,
     // External table-load descriptor fetch (single AXI read beat; the low 64
     // bits of the 64-byte beat carry the descriptor word).  The backend muxes
     // this onto its shared AXI4 read master while tbl_busy_o is high.
@@ -95,6 +110,7 @@ module sxrv_sfu #(
   localparam int unsigned ELEM_W_L = $clog2(ELEMS);
   localparam int unsigned LANE_W_L = (N_LANES > 1) ? $clog2(N_LANES) : 1;
   localparam int unsigned PASS_MASK_BITS  = N_LANES * 2 * ELEMS;
+  localparam int unsigned PASS_MASK_WORDS = (PASS_MASK_BITS + 63) / 64;
   localparam int unsigned SFU_MASK_BITS   = 16 * PASS_MASK_BITS;
   localparam int unsigned SFU_MASK_WORDS  = (SFU_MASK_BITS + 63) / 64;
   localparam int unsigned SFU_MASK_PAD    = SFU_MASK_WORDS * 64;
@@ -138,10 +154,18 @@ module sxrv_sfu #(
   // Mask prefetch state (flat packed v0 bit vector, one bit per global element).
   logic [SFU_MASK_PAD-1:0] mask_bits_q;
   logic [REG_W_L-1:0]      mask_reg_q;
+  logic [sxrv_pkg::PR_BITS-1:0] mask_pr_full_q;
+  logic                    mask_from_cache_q;
   logic                    mask_fetch_q;
   logic [MK_W-1:0]         mk_cnt_q, mk_word_q, mk_words_c;
+  logic [MK_W-1:0]         mk_words_disp_c;
+  logic                    cache_hit_now, cache_fill_valid_c;
+  logic [PASS_MASK_BITS-1:0] cache_fill_data_c;
   logic                    mk_cap_q;
   logic [LANE_W_L-1:0]     mk_cap_lane_q;
+  logic                    mk_capture_now;
+  logic [MK_W-1:0]         mk_req_idx_c;
+  logic [LANE_W_L-1:0]     mk_req_lane_c;
   logic                    mk_done;
   logic                    accept_masked_start, masked_start_now;
   logic                    mask_en_now_c;
@@ -162,10 +186,13 @@ module sxrv_sfu #(
   logic [3:0]        tbl_sel_q;
   logic [15:0][31:0] tbl_desc_addr_q;
 
-  // External descriptor fetch state: IDLE -> AR -> R -> IDLE.
-  localparam logic [1:0] TBL_IDLE = 2'd0;
-  localparam logic [1:0] TBL_AR   = 2'd1;
-  localparam logic [1:0] TBL_R    = 2'd2;
+  // External descriptor fetch state: IDLE -> AR -> R -> IDLE, plus DRAIN when a
+  // kill arrives with an accepted read still outstanding (the orphaned beat must
+  // be consumed before the shared read master may be handed back).
+  localparam logic [1:0] TBL_IDLE  = 2'd0;
+  localparam logic [1:0] TBL_AR    = 2'd1;
+  localparam logic [1:0] TBL_R     = 2'd2;
+  localparam logic [1:0] TBL_DRAIN = 2'd3;
   logic [1:0]        tbl_state_q;
   logic [31:0]       desc_addr_q;
   logic [3:0]        fault_cause_q;
@@ -351,22 +378,74 @@ module sxrv_sfu #(
     mk_words_c = MK_W'((bits + 63) / 64);
     if (mk_words_c == '0) mk_words_c = MK_W'(1);
   end
+  // Mask-cache lookup: the SFU's mask view is the SEW-32 packing, so the tag is
+  // always (pr_mask, 2'd1).  The cache is usable only when the operation needs
+  // a single PASS_MASK_BITS pass (LMUL==1 and, for a conversion whose wide SEW
+  // needs a wider mask, at most one pass of bits).  The lookup is combinational
+  // at dispatch; a hit latches the cached bits and sets the word counter to the
+  // new operation's end so the existing masked_start path fires next cycle.
   always_comb begin
+    int unsigned bits_d;
+    if (sfu_op_is_cvt(op_f))
+      bits_d = int'(sxrv_pkg::sxrv_vtype_vlmax(disp_req_i.vtype,
+                                               N_LANES * ELEMS * sxrv_pkg::ELEN_BITS));
+    else
+      bits_d = int'(lmul_regs_f) * PASS_MASK_BITS;
+    mk_words_disp_c = MK_W'((bits_d + 63) / 64);
+    if (mk_words_disp_c == '0) mk_words_disp_c = MK_W'(1);
+  end
+  assign cache_hit_now = accept_masked_start && (lmul_regs_f == 4'd1) &&
+                         (int'(mk_words_disp_c) <= int'(PASS_MASK_WORDS)) &&
+                         mc_hit_i;
+  assign cache_fill_valid_c = mk_done && !mask_from_cache_q && !fault_q && !flush_i &&
+                              (lmul_regs_q == 4'd1) &&
+                              (int'(mk_words_c) <= int'(PASS_MASK_WORDS));
+  assign cache_fill_data_c  = mask_bits_q[PASS_MASK_BITS-1:0];
+
+  assign mc_req_pr_o     = disp_req_i.pr_mask;
+  assign mc_req_epg_o    = 2'd1;
+  assign mc_fill_valid_o = cache_fill_valid_c;
+  assign mc_fill_pr_o    = mask_pr_full_q;
+  assign mc_fill_epg_o   = 2'd1;
+  assign mc_fill_data_o  = cache_fill_data_c;
+
+  // A granted window is captured whenever its beat actually arrives.  The old
+  // prefetch advanced mk_cnt_q on the grant and captured only in the single
+  // cycle after it, clearing mk_cap_q unconditionally on the next cycle: if
+  // drain_valid did not assert in that exact cycle the window was silently
+  // dropped and the mask became all-zero/all-one with no retry.  Here mk_cnt_q
+  // stays on the window until its beat is captured (it only advances on
+  // mk_capture_now), mk_cap_q holds the pending window's metadata across a
+  // delayed beat, and the following window may be requested in the same cycle
+  // that the pending beat is captured without overwriting either.
+  always_comb begin
+    logic [MK_W-1:0] next_idx;
     logic [LANE_W_L-1:0] req_lane;
     logic [ELEM_W_L-1:0] req_elem;
-    req_lane = LANE_W_L'(int'(mk_cnt_q) / ELEMS);
-    req_elem = ELEM_W_L'(int'(mk_cnt_q) % ELEMS);
+    mk_capture_now = mk_cap_q && drain_valid_i[mk_cap_lane_q];
+    next_idx = mk_cnt_q;
+    if (mk_cap_q && mk_capture_now) begin
+      if ((int'(mk_cnt_q) + MK_EPB) >= int'(mk_words_c))
+        next_idx = mk_words_c;
+      else
+        next_idx = MK_W'(int'(mk_cnt_q) + MK_EPB);
+    end
+    mk_req_idx_c = next_idx;
+    req_lane = LANE_W_L'(int'(next_idx) / ELEMS);
+    req_elem = ELEM_W_L'(int'(next_idx) % ELEMS);
+    mk_req_lane_c = req_lane;
     mk_drain_en_o   = '0;
     mk_drain_reg_o  = '0;
     mk_drain_elem_o = '0;
-    if (mask_fetch_q && (mk_cnt_q < mk_words_c) &&
+    if (mask_fetch_q && (!mk_cap_q || mk_capture_now) &&
+        (int'(next_idx) < int'(mk_words_c)) &&
         (int'(req_lane) < int'(N_LANES))) begin
       mk_drain_en_o[req_lane]   = 1'b1;
       mk_drain_reg_o[req_lane]  = mask_reg_q;
       mk_drain_elem_o[req_lane] = req_elem;
     end
   end
-  assign mk_busy_o = mask_fetch_q;
+  assign mk_busy_o = mask_fetch_q && !mask_from_cache_q;
   assign mk_done   = mask_fetch_q && (mk_cnt_q >= mk_words_c) && !mk_cap_q;
   assign accept_masked_start = accept && legal_f && disp_req_i.writes_vreg &&
                                disp_req_i.uses_mask;
@@ -424,11 +503,52 @@ module sxrv_sfu #(
   assign busy_cvt_o = busy_q && sfu_op_is_cvt(op_q);
 
   // External descriptor fetch port: a single 64-byte AXI beat at desc_addr_q;
-  // the descriptor word is in the low 64 bits of the returned beat.
+  // the descriptor word is in the low 64 bits of the returned beat.  TBL_DRAIN
+  // keeps desc_rready asserted unconditionally (even under a held flush) so the
+  // orphaned beat of a killed read is always consumed while tbl_busy_o keeps the
+  // backend's AXI mux pointed at the SFU; without this the beat returns with no
+  // owner and strands the shared read channel.
   assign tbl_busy_o    = (tbl_state_q != TBL_IDLE);
   assign desc_arvalid_o = (tbl_state_q == TBL_AR) && !flush_i;
   assign desc_araddr_o  = desc_addr_q;
-  assign desc_rready_o  = (tbl_state_q == TBL_R) && !flush_i;
+  assign desc_rready_o  = ((tbl_state_q == TBL_R) && !flush_i) ||
+                          (tbl_state_q == TBL_DRAIN);
+
+  // Descriptor fetch FSM.  A kill while TBL_R has an accepted AR outstanding so
+  // the returning beat cannot simply be abandoned: the FSM enters TBL_DRAIN
+  // (holding tbl_busy_o and the shared read master) until the beat handshakes,
+  // and only then returns to IDLE.  TBL_AR has not been accepted yet (arvalid
+  // is gated off in the kill cycle), so a kill there has no beat to drain and
+  // returns immediately.  AR is never re-issued after a kill.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      tbl_state_q <= TBL_IDLE;
+    end else begin
+      case (tbl_state_q)
+        TBL_IDLE: begin
+          if (accept && legal_f && (op_f == SFU_TBL_LOAD))
+            tbl_state_q <= TBL_AR;
+        end
+        TBL_AR: begin
+          if (flush_i)
+            tbl_state_q <= TBL_IDLE;
+          else if (desc_arready_i)
+            tbl_state_q <= TBL_R;
+        end
+        TBL_R: begin
+          if (flush_i)
+            tbl_state_q <= TBL_DRAIN;
+          else if (desc_rvalid_i && desc_rready_o)
+            tbl_state_q <= TBL_IDLE;
+        end
+        TBL_DRAIN: begin
+          if (desc_rvalid_i && desc_rready_o)
+            tbl_state_q <= TBL_IDLE;
+        end
+        default: tbl_state_q <= TBL_IDLE;
+      endcase
+    end
+  end
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -462,7 +582,6 @@ module sxrv_sfu #(
       tbl_loaded_q   <= '0;
       tbl_sel_q      <= '0;
       tbl_desc_addr_q <= '0;
-      tbl_state_q    <= TBL_IDLE;
       desc_addr_q    <= '0;
       fault_cause_q  <= 4'd0;
       lmul_regs_q    <= 4'd1;
@@ -471,6 +590,8 @@ module sxrv_sfu #(
       mask_en_q      <= 1'b0;
       mask_bits_q    <= '0;
       mask_reg_q     <= '0;
+      mask_pr_full_q <= '0;
+      mask_from_cache_q <= 1'b0;
       mask_fetch_q   <= 1'b0;
       mk_cnt_q       <= '0;
       mk_word_q      <= '0;
@@ -487,20 +608,18 @@ module sxrv_sfu #(
         restart_q      <= 1'b0;
         pass_q         <= 3'd0;
         acc_flags_q    <= '0;
-        tbl_state_q    <= TBL_IDLE;
         mask_fetch_q   <= 1'b0;
         mk_cnt_q       <= '0;
         mk_word_q      <= '0;
         mk_cap_q       <= 1'b0;
         mask_en_q      <= 1'b0;
+        mask_from_cache_q <= 1'b0;
       end else begin
-        // Descriptor read handshake runs independently of the completion FSM;
-        // a response validates the descriptor and either binds the slot or
-        // latches a precise fault for the following completion cycle.
-        if (tbl_state_q == TBL_AR && desc_arready_i)
-          tbl_state_q <= TBL_R;
+        // Descriptor read response validation runs independently of the completion
+        // FSM; a response validates the descriptor and either binds the slot or
+        // latches a precise fault for the following completion cycle.  The fetch
+        // state itself is advanced by the dedicated FSM above.
         if (tbl_state_q == TBL_R && desc_rvalid_i && desc_rready_o) begin
-          tbl_state_q <= TBL_IDLE;
           if (desc_rresp_i != 2'b00 || !desc_rlast_i) begin
             fault_q       <= 1'b1;
             fault_cause_q <= 4'd5;
@@ -535,9 +654,16 @@ module sxrv_sfu #(
           vstart_q       <= disp_req_i.vstart;
           mask_en_q      <= disp_req_i.uses_mask;
           mask_reg_q     <= REG_W_L'(disp_req_i.pr_mask);
-          mask_bits_q    <= '0;
+          mask_pr_full_q <= disp_req_i.pr_mask;
+          mask_from_cache_q <= cache_hit_now;
+          if (cache_hit_now) begin
+            mask_bits_q <= {{(SFU_MASK_PAD-PASS_MASK_BITS){1'b0}}, mc_data_i};
+            mk_cnt_q    <= mk_words_disp_c;
+          end else begin
+            mask_bits_q <= '0;
+            mk_cnt_q    <= '0;
+          end
           mask_fetch_q   <= accept_masked_start;
-          mk_cnt_q       <= '0;
           mk_word_q      <= '0;
           mk_cap_q       <= 1'b0;
           mk_cap_lane_q  <= '0;
@@ -555,7 +681,6 @@ module sxrv_sfu #(
           grp_old_q      <= disp_req_i.pr_old_g;
           if (legal_f && (op_f == SFU_TBL_LOAD)) begin
             desc_addr_q <= disp_req_i.rs1[31:0];
-            tbl_state_q <= TBL_AR;
           end else if (legal_f && (op_f == SFU_TBL_SEL)) begin
             tbl_sel_q <= disp_req_i.rs1[3:0];
           end
@@ -576,23 +701,27 @@ module sxrv_sfu #(
             pass_q       <= 3'd0;
             acc_flags_q  <= '0;
           end else if (mask_fetch_q) begin
-            if (mk_cap_q && drain_valid_i[mk_cap_lane_q])
+            if (mk_capture_now) begin
               for (int unsigned w = 0; w < MK_EPB; w++)
                 if ((int'(mk_word_q) + int'(w)) < int'(mk_words_c))
                   mask_bits_q[(int'(mk_word_q) + int'(w)) * 64 +: 64] <=
                       drain_data_i[mk_cap_lane_q][w * 64 +: 64];
-            if ((|mk_drain_en_o) && mk_drain_gnt_i) begin
               if ((int'(mk_cnt_q) + MK_EPB) >= int'(mk_words_c))
                 mk_cnt_q <= mk_words_c;
               else
                 mk_cnt_q <= MK_W'(int'(mk_cnt_q) + MK_EPB);
-              mk_word_q <= mk_cnt_q;
-              mk_cap_lane_q <= LANE_W_L'(int'(mk_cnt_q) / ELEMS);
             end
-            mk_cap_q <= (|mk_drain_en_o) && mk_drain_gnt_i;
+            if ((|mk_drain_en_o) && mk_drain_gnt_i) begin
+              mk_cap_q      <= 1'b1;
+              mk_word_q     <= mk_req_idx_c;
+              mk_cap_lane_q <= mk_req_lane_c;
+            end else if (mk_capture_now) begin
+              mk_cap_q <= 1'b0;
+            end
             if (mk_done) begin
               mask_fetch_q   <= 1'b0;
               mk_cap_q       <= 1'b0;
+              mask_from_cache_q <= 1'b0;
               lane_pending_q <= {N_LANES{1'b1}};
             end
           end else if (sfu_start_next) begin
