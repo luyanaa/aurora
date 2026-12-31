@@ -110,6 +110,9 @@ INC_DIRS   := +incdir+rtl/sxrv
 LINT_FLAGS := --lint-only -Wall -Wno-UNUSEDPARAM -Wno-UNUSEDSIGNAL \
               -Wno-DECLFILENAME -Wno-TIMESCALEMOD -Wno-SYNCASYNCNET $(INC_DIRS)
 SIM_FLAGS  := --binary --timing --assert -j 0 -Wno-fatal $(INC_DIRS)
+
+# Extra arguments for a simulation binary, e.g. `make sim-mx-attn SIM_ARGS=+HD=32`.
+SIM_ARGS  ?=
 # Extra -D for the SoC build only. Used by the store-buffer depth sweep in reports/15 section
 # 15.82, which needs the same recipe at several depths; empty means the RTL defaults.
 # Example: make soc-build SOC_DEFS=-DSXRV_ST_FIFO=2
@@ -545,7 +548,7 @@ sim-mx-attn:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_attn --Mdir $(BUILD)/obj_mx_attn \
 	  -o sim_mx_attn $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_mx_attn.sv
-	./scripts/run_sim.sh ./$(BUILD)/obj_mx_attn/sim_mx_attn
+	./scripts/run_sim.sh ./$(BUILD)/obj_mx_attn/sim_mx_attn $(SIM_ARGS)
 
 # The CV-X-IF write-back collision bench (overlay/patches/0010).  It instantiates the
 # *patched* CVA6 cvxif_fu, so it needs a materialised tree: `soc-target` applies every

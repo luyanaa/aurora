@@ -3936,3 +3936,268 @@ The mask is applied to the score tile *after* the matrix unit has produced it, s
 masked entries have already been computed.  A masked score still costs its dot product.  That
 is what the hardware can do without a masked matrix unit, and it is why the mask is a
 correctness feature here and not a performance one.
+
+## 21.55 A head dimension of more than eight, and what the narrow formats cost
+
+The bench's head dimension was eight, and eight is what one matrix pass covers.  Two things
+were needed to go further: the head dimension has to be split into several passes that
+accumulate into one accumulator, and the score pass has to be able to run in a format other
+than TF32.
+
+### 21.55.1 One pass is eight words, and that is a hard limit
+
+`vmmacc`'s `k` field is the number of 32-bit operand words the pass consumes, and it is
+checked against `MX_KW_MAX = 8` (`rtl/sxrv/sxrv_mx_pkg.sv:80`, `rtl/sxrv/sxrv_mxu.sv:465`): a
+pass with `k = 9` is an illegal instruction, not a clamped pass.  The operand store is eight
+steps deep (`KM = 8`, `rtl/sxrv/sxrv_mx_operand.sv:69-71`), and the copy engine refuses a
+descriptor with more than `PANEL_MAX_STEPS = 8` rows (`rtl/sxrv/sxrv_dma.sv:364`,
+`rtl/sxrv/sxrv_backend.sv:1467`).
+
+So a head dimension of 32 is four passes of eight words and not one pass of 32 words, and the
+four passes have to accumulate into the same accumulator.
+
+### 21.55.2 The K-block chain
+
+The tile field's low two bits are the residency mode (`rtl/sxrv/sxrv_mxu.sv:420-427`): bit 0
+is the acquire and bit 1 is the store.  A GEMM of *n* K blocks is
+
+```
+    vmmacc acc, load = 1, store = 0      acquire: read the base, keep the tile resident
+    vmmacc acc, load = 0, store = 0      continue in the shadow
+    ...
+    vmmacc acc, load = 0, store = 1      drain: materialize into the accumulator SRAM
+```
+
+which is the sequence the tile map exists for (`rtl/sxrv/sxrv_mx_tilemap.sv:8-12`): the
+committed version and the working version of the pass in flight are separate, so a kill
+between two blocks cannot destroy the version the machine has already made architectural.
+
+Two things follow that are not obvious:
+
+* each block needs **its own pair of panel fetches**.  A panel is released when the pass
+  that claimed it retires (`rtl/sxrv/sxrv_mxu.sv:1187-1203`), and the operand store holds
+  two panels per operand, so a block cannot be fed from the panel the previous block has just
+  used;
+* the copy engine's traffic therefore grows with the number of blocks.  The measurement
+  below shows it exactly: the copy engine's busy cycles go 540, 1 620, 3 060, 5 940 for
+  1, 4, 8, 16 blocks.
+
+### 21.55.3 The measurements
+
+The head dimension is a run-time argument of the bench (`+HD=32`), and the map, the
+descriptors and the reference follow it.  The score tile is checked against the exact
+reference in every geometry, and the reference is a full `hd`-term dot product, so the check
+at 128 is a real check and not a scaled-down one: the last head dimension carries the
+per-query offset, scaled with the head dimension so that the spread the test is about does
+not drown in the noise.
+
+| head dimension | K blocks | panel commits | cycles | copy engine busy | matrix unit busy | checks |
+|---|---|---|---|---|---|---|
+| 8 | 1 | 24 | 238 518 | 540 | 14 126 | 36 / 0 |
+| 32 | 4 | 60 | 239 953 | 1 620 | 14 300 | 36 / 0 |
+| 64 | 8 | 108 | 241 872 | 3 060 | 14 540 | 36 / 0 |
+| 128 | 16 | 204 | 245 712 | 5 940 | 15 020 | 36 / 0 |
+
+(The table is the sequence-length bench of §21.56, so it carries that section's `vmzero`
+per chunk: 142 cycles and 118 matrix-unit cycles above the numbers this section first
+recorded, and the same in all four geometries.  "Panel commits" is the matrix operand
+feed's commit counter, `mx_feed_commits`, and it is `2 * chunks * (2 * K blocks + 2)`.)
+
+The matrix unit's time barely moves (14 126 → 15 020 cycles, six per cent) while the head
+dimension grows sixteen-fold, because the passes are the same width and the same length and
+only their number changes.  The copy engine's time grows seven-fold, because the operand
+traffic is the head dimension.  That is the shape of the trade the mode was designed for: the
+tile stays in the accumulator and the operands come in once per block.
+
+### 21.55.4 The narrow formats
+
+`vmmacc`'s format field is bits [24:22] and it is the format of *both* operands.  The array
+sums the elements of a word into one accumulator (`rtl/sxrv/sxrv_mx_pe.sv:74-85,128-140`), and a
+word holds `mx_epw(f)` elements: one for TF32, two for BF16 and FP16, four for FP8 and INT8
+(`rtl/sxrv/sxrv_mx_pkg.sv:102-111`).  So a narrower format contracts *more* of the head
+dimension per pass: at FP8 a head dimension of 32 is one pass of eight words, and at TF32 it
+is four.
+
+The bench measures each format's error against an exact binary32 reference, on data that is
+deliberately not representable in the narrow formats (the values are k/97 and k/89, which
+have no finite binary expansion), with the magnitudes held above 2^-6 so that the eight-bit
+format's exponent is never zero.  A zero exponent is flushed to zero on the input, and that
+would measure the flush rather than the rounding.
+
+```
+T4: format phase, the reference's largest score = 17.4183
+T4: format TF32: max |score error| = 1.675e-02, RMS = 1.006e-02, relative = 9.618e-04
+T4: format BF16: max |score error| = 3.046e-02, RMS = 9.541e-03, relative = 1.749e-03
+T4: format FP16: max |score error| = 4.011e-03, RMS = 1.802e-03, relative = 2.303e-04
+T4: format FP8:  max |score error| = 4.873e-01, RMS = 1.975e-01, relative = 2.798e-02
+T4: 9 checks, 0 errors
+```
+
+The ordering is the one the formats predict, and it is worth reading carefully:
+
+* **FP8 is the outlier**: 2.8 % of the score's scale, twenty-nine times the TF32 error.  The
+  four-bit significand is the whole story;
+* **BF16 is twice as bad as TF32**: eight significand bits against ten;
+* **FP16 is the most accurate of the three**, four times better than TF32, and that is not a
+  mistake.  TF32 *truncates* the low thirteen mantissa bits
+  (`rtl/sxrv/sxrv_mx_pkg.sv:168-173`) while FP16 *rounds* them, so the same ten-bit
+  significand is worth a factor of two.  The difference between a format that is a mask and a
+  format that is a conversion is invisible in the format's name.
+
+The RMS is below the maximum in every format, which is what a rounding error looks like: a
+few entries dominate.
+
+### 21.55.5 A finding: the zeroed acquire is unreachable
+
+The `vmmacc` encoding has a zeroed-acquire bit, and the matrix unit reads it from
+`instr[12]` (`rtl/sxrv/sxrv_mxu.sv:427`).  The decoder routes the instruction to the matrix
+unit on `funct3 == C1_VMMACC`, and `C1_VMMACC` is `3'd0` (`rtl/sxrv/sxrv_pkg.sv:739`), while
+`funct3` is `instr[14:12]` (`rtl/sxrv/sxrv_pkg.sv:1120`).  A dispatched pass therefore always
+has `instr[12] == 0`: the zeroed acquire can never be requested, and the same bit's rule that
+a zero without an acquire is illegal can never fire either.
+
+The consequence is architectural and not cosmetic.  A score accumulator's base is its home in
+the accumulator SRAM, and with no zeroed acquire there is no way to clear that home, so an
+accumulator id whose home has held a tile can never be used for a fresh accumulation.  The
+bench works around it by giving every chunk its own accumulator id - there are eight, and the
+program needs four per phase - and the format phase needs four more, which is why it is a
+mode of its own rather than a third phase of the same program.
+
+The fix is one bit: move the zeroed acquire out of the funct3 and into a reserved bit of the
+`vmmacc` encoding (`instr[21]` is reserved and zero in the current encoder), and move the
+decoder's routing and the illegal-instruction rule with it.  It is recorded here rather than
+done, because it changes an instruction encoding that other benches and the toolchain's
+encoding table also read.
+
+### 21.55.6 Boundaries
+
+The **value dimension** is still eight.  The accumulator tile is `MX_N` square and `MX_N` is
+8 on this build (`rtl/sxrv/sxrv_mxu.sv:158`), so the output accumulator has eight
+columns, and the `vmmacc` instruction has no field that names a column offset: a second pass
+with a different B panel adds into the *same* eight columns rather than widening them.  A
+value dimension of 32 is therefore either a parameter change (`MX_N = 32`, which makes the
+tile 32 x 32 and needs a 2 KiB panel buffer) or several accumulators, one per eight-value
+slice, with the rescale and the normalization applied to each.
+
+The **sequence length** is a run-time argument of the bench (`+NKEY=`), and §21.56 takes it
+from twenty-four keys to two thousand and forty-eight.  The mechanism is the bridge's own
+`vmzero.m`: the zeroed acquire of `vmmacc` is unreachable (§21.55.5), but a zeroed
+*working version* of an accumulator is one opcode away, and one score accumulator id can
+therefore serve every chunk of a sequence instead of one id per chunk.
+
+The **formats** are measured on the score pass only.  The tile the matrix unit produces is
+binary32 in every format, so the Softmax above it is format-independent and its error is
+the score's error propagated; the bench measures the score because that is where the format
+is.
+
+## 21.56 The sequence length is a run-time argument
+
+§21.55.6 listed the sequence length as a boundary: the reference arrays were sized by local
+parameters, and the program gave every chunk its own score accumulator, so the eight
+accumulator ids capped the sequence at eight chunks.  Two things remove both limits, and
+neither needs a new instruction.
+
+### 21.56.1 The accumulator is reused, and its zeroed base comes from `vmzero`
+
+§21.55.5 found that the zeroed acquire — the instruction-level way of saying "this
+accumulation starts from zero" — is architecturally unreachable, because its bit sits inside
+`funct3`.  What is reachable is the bridge's own `vmzero.m` (`C1_VMZERO = 3'd6`,
+`rtl/sxrv/sxrv_pkg.sv:748`), which allocates a *zeroed working version* of an accumulator into
+a shadow slot (`rtl/sxrv/sxrv_mx_bridge.sv:143`, `:434`, `:536`).  It does the job the
+unreachable bit would have done, one opcode away, and it is the pattern `tb_sxrv_core32.sv`
+already uses.
+
+So a phase has one score accumulator, and every chunk begins with
+
+```
+    vmzero.m  acc            publish a zeroed working version of the accumulator
+    vmmacc    acc, load=1    acquire that version instead of the stale home
+```
+
+Without the zeroed base an accumulator id could be used once and never again, because the
+accumulator's home in the SRAM holds the previous chunk's tile and no instruction can clear
+it.  Eight ids would then have capped the sequence at eight chunks of eight keys: sixty-four
+keys.
+
+The slot discipline this creates is the reason the program looks the way it does.  There are
+two shadow slots and eight accumulators, and a pass needs a free slot of its own:
+
+* the score accumulator is zeroed at the top of the chunk, so it is a *resident* id whose
+  base is a zeroed working version, and the score pass needs one free slot for its own
+  version;
+* the output accumulator is resident and holds the other slot, so the score pass's start
+  evicts it — the eviction writes the committed version home and the pass retries — and the
+  output comes back from SRAM on the value pass;
+* after the score tile has been read back, the score accumulator is flushed back to SRAM,
+  which frees its slot and leaves the output accumulator resident;
+* the two `vmwrite`s of the rescaled accumulator need a free slot each, and the fence
+  between them is what lets the first one publish its version;
+* the value pass then takes the slot the first `vmwrite` released.
+
+### 21.56.2 The map and the reference follow the run-time length
+
+`+NKEY=` is the sequence length: a whole number of chunks of eight, at least three chunks and
+at most 2 048.  The reference arrays are sized for the longest sequence the bench accepts
+(`NKEY_MAX = 2048`, `NCH_MAX = 256`) and the loops run over the run-time value, so the
+reference is a real reference at every length and not a scaled-down one.
+
+The memory map is computed at run time too (`build_map()`), because everything in it depends
+on the length: the K region is one chunk per eight keys, the value region likewise, there is
+one A descriptor per (chunk, K block), one B descriptor per K block and one per chunk for the
+value panel, and the debug regions hold one 256-byte slot per chunk.  A map that ran past the
+memory model's words would wrap, and a wrapped map is a bench that passes for the wrong
+reason, so the bench refuses it:
+
+```
+      if ((FDESC_BASE + (FMT_N * nkb + nch * nkb + nkb + nch + 4) * 64) > 32'h0010_0000)
+        $fatal(1, "tb_sxrv_mx_attn: the map for %0d keys needs more than the memory model's 1 MiB",
+               nkey);
+```
+
+The memory model was widened to 1 MiB (`WORDS = 131072`) for the same reason.  The check is
+on the *map*; the data regions sit below it.
+
+### 21.56.3 The measurements
+
+| keys | chunks | panel commits | cycles | copy engine busy | matrix unit busy | vector unit busy | AXI read / write beats | P-region beats | checks |
+|---|---|---|---|---|---|---|---|---|---|
+| 24 | 3 | 24 | 238 518 | 540 | 14 126 | 234 364 | 164 / 48 | 0 / 0 | 36 / 0 |
+| 128 | 16 | 128 | 862 809 | 2 880 | 74 004 | 846 030 | 866 / 152 | 0 / 0 | 36 / 0 |
+| 512 | 64 | 512 | 3 167 216 | 11 520 | 295 060 | 3 103 823 | 3 458 / 536 | 0 / 0 | 36 / 0 |
+
+The cost of a chunk is the same at every length: the marginal cost is (862 809 − 238 518)/13
+= 48 022 cycles per chunk from the first row to the second and (3 167 216 − 862 809)/48 =
+48 008 from the second to the third, and a single line through all three rows predicts the
+longest run to within 644 cycles in 3 167 216.  Six thousand cycles per key, and the
+intercept — about 94 500 cycles of fixed cost, which does not grow with the length — is the
+program's own setup and teardown rather than anything per key.
+
+The traffic is linear in the length and nothing else: 6.75 read beats and 2.1 write beats
+per key at both ends of the table, and the P region is empty at every length.  That last
+number is the §21.53.4 result holding at a twenty-one-fold longer sequence — the probability
+block still never reaches memory, and the assertion is a counting monitor on the AXI buses
+rather than a claim about the program's shape.
+
+The four engines are as busy as they were at twenty-four keys, and no more: at 512 keys the
+vector unit is 98.0 % busy, the matrix unit 9.3 %, the copy engine 0.4 % and the SFU 0.7 %,
+and the four-way overlap is zero throughout.
+
+### 21.56.4 Boundaries
+
+The **measured cost is an upper bound on a kernel's cost**, because the program stores the
+score tile to memory after every chunk, twice, so that the bench can compare it against the
+reference element by element.  A kernel that keeps the scores in the register file would not
+pay that, and the store is also why the write beats per key are 2.1 rather than zero.
+
+The **value dimension** is still eight (§21.55.6), and the **head dimension** and the
+**sequence length** are independent run-time arguments: the map accounts for both, and a
+128-dimensional head over 512 keys is a run that costs both the K-block chain of §21.55.2 and
+the chunk chain of this section.
+
+The **zeroed acquire of `vmmacc` is still unreachable** (§21.55.5), and this section's
+mechanism is the workaround rather than the fix.  The fix is one bit — move the zeroed
+acquire out of `funct3` into a reserved bit of the `vmmacc` encoding — and it is recorded
+rather than done because it changes an encoding that other benches and the toolchain's
+encoding table read.  What this section shows is that the workaround is not a bench
+special: `vmzero.m` is an architectural instruction with its own opcode, and a kernel that
+wants a fresh accumulator base has one.

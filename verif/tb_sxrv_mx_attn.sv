@@ -71,10 +71,63 @@ module tb_sxrv_mx_attn;
   // Attention geometry.
   localparam int unsigned NQ      = 8;   // queries
   localparam int unsigned NKEY    = 24;  // keys, in three chunks of eight
-  localparam int unsigned NCH     = 3;   // key chunks
   localparam int unsigned NCHUNK  = 8;   // keys per chunk
-  localparam int unsigned NHD     = 8;   // head dimension
+  // The sequence length is a run-time argument (`+NKEY=`), so the reference arrays and
+  // the memory map are sized for the longest sequence the bench accepts and the loops
+  // run over the run-time value.  2048 keys is 256 chunks of eight, which is the
+  // sequence length the milestone asks for.
+  localparam int unsigned NKEY_MAX = 2048;
+  localparam int unsigned NCH_MAX  = NKEY_MAX / NCHUNK;
   localparam int unsigned NDV     = 8;   // value dimension
+  localparam int unsigned KMAX    = 8;   // the words one matrix pass consumes
+
+  // The head dimension is a run-time parameter, because a matrix pass is eight words deep
+  // and a longer head dimension has to be split into several passes that accumulate into
+  // one accumulator. `hd` is the head dimension in elements and `nkb` is the number of
+  // K blocks it is split into: a head dimension of 8 is one block, 32 is four, 128 is
+  // sixteen. The bench takes it from +HD=..., and 8 is the default.
+  int unsigned hd;
+  int unsigned nkb;
+  int unsigned nkey;
+  int unsigned nch;
+
+  // The score pass's input formats, in the matrix unit's own order
+  // (rtl/sxrv/sxrv_mx_pkg.sv:72-78).  A word holds `fmt_epw(f)` elements, and the
+  // array sums the elements of a word into one accumulator, so a narrower format
+  // contracts more of the head dimension per pass.
+  localparam int unsigned FMT_N    = 4;
+  localparam int unsigned FMT_TF32 = 0;
+  localparam int unsigned FMT_BF16 = 1;
+  localparam int unsigned FMT_FP16 = 2;
+  localparam int unsigned FMT_FP8  = 3;
+
+  function automatic int unsigned fmt_epw(input int unsigned f);
+    case (f)
+      FMT_TF32: return 1;
+      FMT_BF16: return 2;
+      FMT_FP16: return 2;
+      default:  return 4;
+    endcase
+  endfunction
+
+  function automatic string fmt_name(input int unsigned f);
+    case (f)
+      FMT_TF32: return "TF32";
+      FMT_BF16: return "BF16";
+      FMT_FP16: return "FP16";
+      default:  return "FP8";
+    endcase
+  endfunction
+
+  // How many passes a head dimension of `hd` takes in format f: a pass contracts
+  // eight words, and a word holds `fmt_epw(f)` elements.
+  function automatic int unsigned fmt_nkb(input int unsigned f);
+    int unsigned per;
+    begin
+      per  = KMAX * fmt_epw(f);
+      fmt_nkb = (hd + per - 1) / per;
+    end
+  endfunction
 
   // ------------------------------------------------------------------ vector registers
   // The whole program lives in v1..v29. The running state is two registers: the running
@@ -131,21 +184,105 @@ module tb_sxrv_mx_attn;
 
   // Memory map. Every block is 64-byte aligned; every panel source row is 64 bytes apart,
   // because the copy engine reads whole beats and refuses a row that starts inside one.
-  localparam int unsigned Q_BASE    = 32'h0000_0200;  // Q^T, 8 rows x 64 B
-  localparam int unsigned K_BASE    = 32'h0000_0400;  // K^T chunk p, at K_BASE + p*0x200
-  localparam int unsigned V_BASE    = 32'h0000_0A00;  // V chunk p, at V_BASE + p*0x200
-  localparam int unsigned P_BASE    = 32'h0000_1000;  // P chunk p, at P_BASE + p*0x200
-  localparam int unsigned NEG_BASE  = 32'h0000_1600;  // the -inf seed
-  localparam int unsigned DESC_BASE = 32'h0000_1800;  // descriptors, 16 x 64 B
-  localparam int unsigned DBG_BASE  = 32'h0000_2000;  // the score tiles, 3 x 0x100
-  localparam int unsigned OUT_BASE  = 32'h0000_2400;  // the output, 8 rows x 64 B
-  localparam int unsigned GUARD_BASE= 32'h0000_2800;  // sentinel guards
-  localparam int unsigned L_BASE    = 32'h0000_2C00;  // the running sum l, 8 x 4 B
-  localparam int unsigned DIAG_BASE = 32'h0000_2E00;  // directed vrgather.vv scratch
-  localparam int unsigned DBG2_BASE = 32'h0000_3000;  // the causal phase's score tiles
-  localparam int unsigned OUT2_BASE = 32'h0000_3400;  // the causal phase's output
-  localparam int unsigned L2_BASE   = 32'h0000_3800;  // the causal phase's running sum
-  localparam int unsigned CHUNK_STR = 32'h0000_0200;  // the stride between chunk blocks
+  //
+  // The map is computed at run time rather than declared, because the head dimension is:
+  // a head dimension of 32 needs four times the rows that a head dimension of eight does,
+  // and the map has to follow it. `build_map` lays the blocks out in the order the program
+  // uses them.
+  int unsigned Q_BASE;      // Q^T, one row per head dimension
+  int unsigned K_BASE;      // K^T chunk p, at K_BASE + p*CHUNK_STR
+  int unsigned V_BASE;      // V chunk p, at V_BASE + p*0x200
+  int unsigned P_BASE;      // the region the probability block must never reach
+  int unsigned NEG_BASE;    // the -inf seed
+  int unsigned DESC_BASE;   // the descriptors
+  int unsigned DBG_BASE;    // the score tiles, one 0x100 per chunk
+  int unsigned OUT_BASE;    // the output, 8 rows x 64 B
+  int unsigned GUARD_BASE;  // sentinel guards
+  int unsigned L_BASE;      // the running sum l, 8 x 4 B
+  int unsigned DIAG_BASE;   // directed vrgather.vv scratch
+  int unsigned DBG2_BASE;   // the causal phase's score tiles
+  int unsigned OUT2_BASE;   // the causal phase's output
+  int unsigned L2_BASE;     // the causal phase's running sum
+  int unsigned CHUNK_STR;   // the stride between the K blocks: one head dimension per row
+  int unsigned V_STR;       // the stride between the V blocks: eight keys per chunk
+  int unsigned FQ_BASE;     // the format phase's Q, one block per format
+  int unsigned FK_BASE;     // the format phase's K, one block per format
+  int unsigned FSTRIDE;     // the stride between the format phase's blocks
+  int unsigned FDBG_BASE;   // the format phase's score tiles, one 0x100 per format
+  int unsigned FDESC_BASE;  // the format phase's descriptors
+
+  // The descriptor slots, laid out after the data blocks: one A0 slot per (chunk, K
+  // block), one B0 slot per K block and one B1 slot per chunk. The A1 panel has no
+  // descriptor at all: it is filled by the VRF -> operand bypass.
+  int unsigned DESC_A0;
+  int unsigned DESC_B0;
+  int unsigned DESC_B1;
+
+  // The format phase's descriptor slots: one A and one B slot per (format, K block).
+  function automatic int unsigned fd_a0(input int unsigned f, input int unsigned b);
+    return FDESC_BASE + (f * nkb + b) * 64;
+  endfunction
+
+  function automatic int unsigned fd_b0(input int unsigned f, input int unsigned b);
+    return FDESC_BASE + (FMT_N * nkb + f * nkb + b) * 64;
+  endfunction
+
+  // The map, laid out in the order the program uses it. The head dimension decides how
+  // much room the K region needs, and the K blocks decide how many descriptors there are:
+  // one A descriptor per (chunk, K block), one B descriptor per K block, and one B
+  // descriptor per chunk for the value panel.
+  task automatic build_map();
+    int unsigned desc_slots;
+    begin
+      hd  = 8;
+      void'($value$plusargs("HD=%d", hd));
+      nkey = NKEY;
+      void'($value$plusargs("NKEY=%d", nkey));
+      if ((hd == 0) || ((hd % KMAX) != 0))
+        $fatal(1, "tb_sxrv_mx_attn: the head dimension must be a positive multiple of %0d, got %0d",
+               KMAX, hd);
+      nkb = hd / KMAX;
+      // The sequence length: a whole number of chunks, and at least three of them
+      // because the checks about the later chunks (the rescale, the spread of the
+      // per-query maxima) are about the second and the third.
+      if ((nkey < 3 * NCHUNK) || ((nkey % NCHUNK) != 0) || (nkey > NKEY_MAX))
+        $fatal(1, "tb_sxrv_mx_attn: the sequence length must be a multiple of %0d between %0d and %0d, got %0d",
+               NCHUNK, 3 * NCHUNK, NKEY_MAX, nkey);
+      nch = nkey / NCHUNK;
+      desc_slots = nch * nkb + nkb + nch + 4;
+      Q_BASE     = 32'h0000_0200;
+      CHUNK_STR  = hd * 64;
+      V_STR      = 32'h0000_0200;
+      K_BASE     = Q_BASE + hd * 64;
+      V_BASE     = K_BASE + nch * CHUNK_STR;
+      P_BASE     = V_BASE + nch * V_STR;
+      NEG_BASE   = P_BASE + nch * V_STR;
+      DESC_BASE  = NEG_BASE + 32'h100;
+      DESC_A0    = DESC_BASE;
+      DESC_B0    = DESC_BASE + nch * nkb * 64;
+      DESC_B1    = DESC_BASE + (nch * nkb + nkb) * 64;
+      DBG_BASE   = DESC_BASE + desc_slots * 64;
+      OUT_BASE   = DBG_BASE + nch * 32'h100;
+      GUARD_BASE = OUT_BASE + 32'h400;
+      L_BASE     = GUARD_BASE + 32'h100;
+      DIAG_BASE  = L_BASE + 32'h100;
+      DBG2_BASE  = DIAG_BASE + 32'h200;
+      OUT2_BASE  = DBG2_BASE + nch * 32'h100;
+      L2_BASE    = OUT2_BASE + 32'h400;
+      // The format phase's blocks.  A format's block is as long as the widest
+      // format's, which is the TF32 one: one row per head dimension.
+      FSTRIDE    = hd * 64;
+      FQ_BASE    = L2_BASE + 32'h400;
+      FK_BASE    = FQ_BASE + FMT_N * FSTRIDE;
+      FDBG_BASE  = FK_BASE + FMT_N * FSTRIDE;
+      FDESC_BASE = FDBG_BASE + FMT_N * 32'h100;
+      // The map has to fit in the memory model: a map that runs past the model's words
+      // would wrap, and a wrapped map is a bench that passes for the wrong reason.
+      if ((FDESC_BASE + (FMT_N * nkb + nch * nkb + nkb + nch + 4) * 64) > 32'h0010_0000)
+        $fatal(1, "tb_sxrv_mx_attn: the map for %0d keys needs more than the memory model's 1 MiB",
+               nkey);
+    end
+  endtask
 
   // The four panel buffers, decoded from bits [11:10] of the destination offset, and the
   // panel state indices they correspond to.
@@ -157,12 +294,6 @@ module tb_sxrv_mx_attn;
   localparam int unsigned PS_A1 = 1;
   localparam int unsigned PS_B0 = 2;
   localparam int unsigned PS_B1 = 3;
-
-  // Descriptor slots: one A0 per chunk, one B0 for all of them, one B1 per chunk. The A1
-  // panel has no descriptor: it is filled by the VRF -> operand bypass.
-  localparam int unsigned DESC_A0 = DESC_BASE + 0 * 64;
-  localparam int unsigned DESC_B0 = DESC_BASE + 3 * 64;
-  localparam int unsigned DESC_B1 = DESC_BASE + 7 * 64;
 
   localparam logic [63:0] VTYPE32 = 64'h10;  // SEW32, LMUL1, vta = 0, vma = 0
 
@@ -390,7 +521,7 @@ module tb_sxrv_mx_attn;
       .P1_ID_W  (AXI_ID),
       .ADDR_W   (32),
       .BASE     (64'h0),
-      .WORDS    (32768),
+      .WORDS    (131072),
       .P0_RD_SLOTS(4),
       .P1_RD_SLOTS(4)
   ) i_ram (
@@ -599,7 +730,7 @@ module tb_sxrv_mx_attn;
   // never appear on AXI either. The counters also prove the monitor is live, because
   // the score tiles and the output are written through the same buses.
   function automatic bit in_watched(input logic [31:0] a);
-    return ((a >= P_BASE) && (a < (P_BASE + NCH * CHUNK_STR))) ||
+    return ((a >= P_BASE) && (a < (P_BASE + nch * V_STR))) ||
            ((a >= 32'h4000_0000) && (a < 32'h4000_2000));
   endfunction
 
@@ -659,6 +790,15 @@ module tb_sxrv_mx_attn;
                                              input logic store, input logic load,
                                              input logic panel);
     return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_TF32), 1'b0, panel, k,
+            sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  // The same pass in a named format.  The format field is bits [24:22] and it is
+  // the format of *both* operands: a pass has one format for its A and its B.
+  function automatic logic [31:0] enc_mmacc_fmt(input logic [4:0] k, input logic [2:0] acc,
+                                                 input logic store, input logic load,
+                                                 input logic panel, input logic [2:0] fmt);
+    return {sxrv_pkg::F6_CUSTOM, 1'b1, fmt, 1'b0, panel, k,
             sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
@@ -778,6 +918,18 @@ module tb_sxrv_mx_attn;
     poke64(a + 24, {8'd0, {5'd0, tag}, 8'd0, {5'd0, 3'd2}, 16'd8, 16'd8});
   endtask
 
+  // The same descriptor with the element width and the column count of a format.
+  // The row is still 32 bytes - eight words of the panel - so the panel's geometry
+  // is the same in every format; only the way the bytes are read changes.
+  task automatic make_desc_fmt(input int unsigned a, input logic [63:0] src,
+                               input logic [31:0] dst, input logic [2:0] tag,
+                               input logic [15:0] cols, input logic [2:0] elem);
+    poke64(a,      src);
+    poke64(a + 8,  dst);
+    poke64(a + 16, {32'd32, 32'd64});   // dstr = 32 B, sstr = 64 B
+    poke64(a + 24, {8'd0, {5'd0, tag}, 8'd0, {5'd0, elem}, cols, 16'd8});
+  endtask
+
   // ------------------------------------------------------------------ issue and drain
   int unsigned id_ctr;
   int unsigned timeouts;
@@ -868,16 +1020,82 @@ module tb_sxrv_mx_attn;
 
   function automatic int signed q_val(input int unsigned q, input int unsigned d);
     int unsigned t;
-    if (d == NHD - 1) return q_offset(q);
+    // The per-query offset rides on the last head dimension, and it is scaled with the
+    // head dimension: a longer head dimension sums more terms, so the offset has to grow
+    // with them or the per-query spread the test is about would drown in the noise.
+    if (d == hd - 1) return q_offset(q) * int'(hd / KMAX);
     t = ((q * 3 + d * 5) % 8) % 5;
     return int'(t) - 2;
   endfunction
 
   function automatic int signed k_val(input int unsigned g, input int unsigned d);
     int unsigned t;
-    if (d == NHD - 1) return int'(g / NCHUNK);
+    if (d == hd - 1) return int'(g / NCHUNK);
     t = ((g * 3 + d * 5 + (g / NCHUNK) * 3) % 8) % 5;
     return int'(t) - 2;
+  endfunction
+
+  // The format phase's operands.  They are deliberately *not* exactly representable
+  // in the narrow formats: a value like k/97 has no finite binary expansion, so
+  // every format has to round it and the error statistics measure that rounding.
+  // The magnitudes stay above 2^-6 so that the eight-bit format's exponent is never
+  // zero, because the matrix unit flushes a zero exponent to zero on the input and
+  // that would measure the flush rather than the rounding.
+  function automatic real qf_val(input int unsigned q, input int unsigned d);
+    real m;
+    begin
+      m = 0.25 + 2.0 * (real'((q * 7 + d * 13) % 97) / 97.0);
+      if (((q + d) % 2) == 0) m = -m;
+      qf_val = m;
+    end
+  endfunction
+
+  function automatic real kf_val(input int unsigned g, input int unsigned d);
+    real m;
+    begin
+      m = 0.25 + 2.0 * (real'((g * 11 + d * 5 + 3) % 89) / 89.0);
+      if (((g + d) % 2) == 0) m = -m;
+      kf_val = m;
+    end
+  endfunction
+
+  // One word of a packed panel row: the elements of one key (the A operand) or of
+  // one query (the B operand).  The element order inside the word is the matrix
+  // unit's own (rtl/sxrv/sxrv_mx_pkg.sv:157-199): element 0 is the low half of the
+  // word for the sixteen-bit formats and its low byte for the eight-bit one, and
+  // the TF32 element is the whole word with its low thirteen mantissa bits dropped.
+  function automatic logic [31:0] fmt_word(input int unsigned f,
+                                           input real e0, input real e1,
+                                           input real e2, input real e3);
+    logic [31:0] f32b;
+    logic [9:0]  p8;
+    logic [7:0]  b0, b1, b2, b3;
+    begin
+      case (f)
+        FMT_TF32: begin
+          f32b    = sxrv_pkg::sxrv_real_to_f32(e0);
+          f32b[12:0] = 13'd0;
+          fmt_word = f32b;
+        end
+        FMT_BF16: begin
+          fmt_word = {sxrv_pkg::sxrv_real_to_bf16(e1), sxrv_pkg::sxrv_real_to_bf16(e0)};
+        end
+        FMT_FP16: begin
+          fmt_word = {sxrv_pkg::sxrv_real_to_f16(e1), sxrv_pkg::sxrv_real_to_f16(e0)};
+        end
+        default: begin
+          p8 = sxrv_pkg::sxrv_f32_to_fp8(sxrv_pkg::sxrv_real_to_f32(e0), 1'b0);
+          b0 = p8[7:0];
+          p8 = sxrv_pkg::sxrv_f32_to_fp8(sxrv_pkg::sxrv_real_to_f32(e1), 1'b0);
+          b1 = p8[7:0];
+          p8 = sxrv_pkg::sxrv_f32_to_fp8(sxrv_pkg::sxrv_real_to_f32(e2), 1'b0);
+          b2 = p8[7:0];
+          p8 = sxrv_pkg::sxrv_f32_to_fp8(sxrv_pkg::sxrv_real_to_f32(e3), 1'b0);
+          b3 = p8[7:0];
+          fmt_word = {b3, b2, b1, b0};
+        end
+      endcase
+    end
   endfunction
 
   function automatic int signed v_val(input int unsigned g, input int unsigned dv);
@@ -895,12 +1113,12 @@ module tb_sxrv_mx_attn;
   endfunction
 
   // ------------------------------------------------------------------ references
-  real ref_score [0:NQ-1][0:NKEY-1];              // [query][key]
-  bit  ref_masked [0:NQ-1][0:NKEY-1];             // the key is beyond the query's position
-  real ref_p     [0:NCH-1][0:NCHUNK-1][0:NQ-1];   // [chunk][key][query]
+  real ref_score [0:NQ-1][0:NKEY_MAX-1];          // [query][key]
+  bit  ref_masked [0:NQ-1][0:NKEY_MAX-1];         // the key is beyond the query's position
+  real ref_p     [0:NCH_MAX-1][0:NCHUNK-1][0:NQ-1]; // [chunk][key][query]
   real ref_out   [0:NQ-1][0:NDV-1];
   real ref_l     [0:NQ-1];
-  real ref_spread [0:NCH-1];                      // spread of per-query chunk maxima
+  real ref_spread [0:NCH_MAX-1];                   // spread of per-query chunk maxima
   int unsigned ref_rescales;
 
   // The binary64 online-Softmax reference: the same algorithm the hardware runs, now with
@@ -923,16 +1141,16 @@ module tb_sxrv_mx_attn;
     begin
       ref_rescales = 0;
       for (int unsigned q = 0; q < NQ; q++) begin
-        for (int unsigned g = 0; g < NKEY; g++) begin
+        for (int unsigned g = 0; g < nkey; g++) begin
           sc = 0.0;
-          for (int unsigned d = 0; d < NHD; d++)
+          for (int unsigned d = 0; d < hd; d++)
             sc = sc + real'(q_val(q, d)) * real'(k_val(g, d));
           ref_score[q][g] = sc;
           ref_masked[q][g] = 1'b0;
-          // The causal mask: the queries are the last NQ positions of an NKEY-long
-          // sequence, so query q sits at position (NKEY - NQ) + q and every key beyond
+          // The causal mask: the queries are the last NQ positions of an nkey-long
+          // sequence, so query q sits at position (nkey - NQ) + q and every key beyond
           // that position is not part of its attention.
-          if (causal && (g > ((NKEY - NQ) + q))) begin
+          if (causal && (g > ((nkey - NQ) + q))) begin
             ref_score[q][g] = -1.0e30;
             ref_masked[q][g] = 1'b1;
           end
@@ -942,7 +1160,7 @@ module tb_sxrv_mx_attn;
         for (int unsigned dv = 0; dv < NDV; dv++) ov[q][dv] = 0.0;
       end
       // One running maximum per query: the query's own maximum stays in its own lane.
-      for (int unsigned p = 0; p < NCH; p++) begin
+      for (int unsigned p = 0; p < nch; p++) begin
         for (int unsigned q = 0; q < NQ; q++) begin
           pm_q[q] = -1.0e30;
           for (int unsigned kk = 0; kk < NCHUNK; kk++)
@@ -1002,8 +1220,8 @@ module tb_sxrv_mx_attn;
   int unsigned nc_zero_denom;
   int unsigned nc_low_nonzero_p;
   int unsigned nc_low_chunk0_p;
-  real nc_m [0:NCH-1];
-  real nc_alpha [0:NCH-1];
+  real nc_m [0:NCH_MAX-1];
+  real nc_alpha [0:NCH_MAX-1];
   real nc_l_low;
 
   task automatic negative_control(output bit degenerate);
@@ -1021,7 +1239,7 @@ module tb_sxrv_mx_attn;
         for (int unsigned dv = 0; dv < NDV; dv++) ov_sh[q][dv] = 0.0;
       end
       m = -1.0e30;
-      for (int unsigned p = 0; p < NCH; p++) begin
+      for (int unsigned p = 0; p < nch; p++) begin
         pm = -1.0e30;
         for (int unsigned q = 0; q < NQ; q++)
           for (int unsigned kk = 0; kk < NCHUNK; kk++)
@@ -1074,9 +1292,12 @@ module tb_sxrv_mx_attn;
   //
   // The slot discipline is the reason the sequence looks the way it does. There are two
   // shadow slots and eight accumulators, and a pass needs a free slot of its own:
-  //   * the score accumulator of this chunk is a cold id, so its base is the zeroed SRAM
-  //     home and the pass needs one free slot;
-  //   * the output accumulator is resident, so it holds the other slot;
+  //   * the score accumulator is zeroed at the top of the chunk, so it is a *resident* id
+  //     whose base is a zeroed working version, and the pass needs one free slot for its
+  //     own version;
+  //   * the output accumulator is resident, so it holds the other slot, and the score
+  //     pass's start evicts it - the eviction writes the committed version home and the
+  //     pass retries - so the output comes back from SRAM on the value pass;
   //   * after the score tile has been read back, the score accumulator is flushed back
   //     to SRAM, which frees its slot and leaves the output accumulator resident;
   //   * the two vmwrites of the rescaled accumulator need a free slot each, and the
@@ -1086,21 +1307,45 @@ module tb_sxrv_mx_attn;
     logic [2:0] acc_sc;
     logic [2:0] acc_o;
     begin
-      acc_sc = (ph == 0) ? (ACC_SC0 + 3'(p)) : (ACC_SCC0 + 3'(p));
+      // One score accumulator per phase, reused by every chunk.  The accumulator's home
+      // holds the previous chunk's tile, so a fresh chunk needs a zeroed base, and the
+      // zeroed acquire is what provides it: `vmzero.m` publishes a zeroed working version
+      // of the accumulator, and the pass that follows acquires that version instead of the
+      // stale home.  Without it an accumulator id could be used once and never again -
+      // eight ids would have capped the sequence at eight chunks - so the reuse is what
+      // makes the sequence length a run-time argument rather than a local parameter.
+      acc_sc = (ph == 0) ? ACC_SC0 : ACC_SCC0;
       acc_o  = (ph == 0) ? ACC_O : ACC_OC;
 
-      // ---- 1. the score panels: A0 = K^T of this chunk, B0 = Q^T
-      issue(enc_dma2d(5'd0), 64'(DESC_A0 + p * 64), 64'd0, 64'h0);
-      issue(enc_dmawait(3'd0, 5'd0), 64'd0, 64'd0, 64'h0);
-      issue(enc_dma2d(5'd0), 64'(DESC_B0), 64'd0, 64'h0);
-      issue(enc_dmawait(3'd1, 5'd0), 64'd0, 64'd0, 64'h0);
-      wait_panel(PS_A0, 3'd2);
-      wait_panel(PS_B0, 3'd2);
-
-      // ---- 2. the score pass: C[key][query] = K . Q^T, in TF32, into a cold accumulator
-      issue(enc_mmacc(5'd8, acc_sc, 1'b0, 1'b1, 1'b0), 64'd0, 64'(MX), VTYPE32);
+      // ---- 0. the zeroed base of this chunk's score tile.
+      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, acc_sc, 1'b0),
+            64'd0, 64'(VL32), VTYPE32);
       do_fence();
       wait_idle(200000);
+
+      // ---- 1. the score pass: C[key][query] = K . Q^T, in TF32, into a cold accumulator.
+      //
+      //          A matrix pass consumes eight words of the contraction dimension, so a
+      //          head dimension longer than that is split into several K blocks, and the
+      //          blocks accumulate into one accumulator: the first block acquires it
+      //          (load = 1), the middle blocks continue in its shadow (load = 0, store = 0)
+      //          and the last one drains it (load = 0, store = 1). Each block is a
+      //          separate pair of panel fetches, because the operand store holds two
+      //          panels per operand and a panel is released when the pass that claimed it
+      //          retires.
+      for (int unsigned b = 0; b < nkb; b++) begin
+        issue(enc_dma2d(5'd0), 64'(DESC_A0 + (p * nkb + b) * 64), 64'd0, 64'h0);
+        issue(enc_dmawait(3'd0, 5'd0), 64'd0, 64'd0, 64'h0);
+        issue(enc_dma2d(5'd0), 64'(DESC_B0 + b * 64), 64'd0, 64'h0);
+        issue(enc_dmawait(3'd1, 5'd0), 64'd0, 64'd0, 64'h0);
+        wait_panel(PS_A0, 3'd2);
+        wait_panel(PS_B0, 3'd2);
+        issue(enc_mmacc(5'd8, acc_sc,
+                        (nkb > 1) && (b == nkb - 1), (b == 0), 1'b0),
+              64'd0, 64'(MX), VTYPE32);
+        do_fence();
+        wait_idle(200000);
+      end
 
       // ---- 3. read the score tile back: keys 0..3 and keys 4..7
       issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC0, acc_sc, 1'b0),
@@ -1125,9 +1370,9 @@ module tb_sxrv_mx_attn;
         issue(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_T0, R_IDX_O0, 5'd10),
               64'(p * NCHUNK), 64'd32, VTYPE32);
         // The position of every element's query in the sequence: the queries are the last
-        // NQ positions of an NKEY-long sequence.
+        // NQ positions of an nkey-long sequence.
         issue(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_T2, R_IDX_PROB, 5'd10),
-              64'(NKEY - NQ), 64'd32, VTYPE32);
+              64'(nkey - NQ), 64'd32, VTYPE32);
         // v0 = (position < key): the elements the mask discards.
         issue(enc_vop(sxrv_pkg::F6_VMSLTU, sxrv_pkg::F3_OPIVV, 5'd0, R_T2, R_T0),
               64'd0, 64'd32, VTYPE32);
@@ -1406,7 +1651,7 @@ module tb_sxrv_mx_attn;
       nf_score[ph] = 0;
       masked_seen[ph] = 0;
       max_err_score[ph] = 0.0;
-      for (int unsigned p = 0; p < NCH; p++)
+      for (int unsigned p = 0; p < nch; p++)
         for (int unsigned k = 0; k < NCHUNK; k++) begin
           // The tile is key major: a key's eight query scores are eight contiguous
           // elements, and the half-tile holds four keys. The chunk holds eight keys,
@@ -1456,7 +1701,7 @@ module tb_sxrv_mx_attn;
   // bypassed into. The block never reaches memory, so the panel is the only place the
   // probabilities exist, and reading them there is reading exactly what the matrix
   // unit multiplies with.
-  logic [31:0] p_cap [NCH][NCHUNK*NQ];
+  logic [31:0] p_cap [NCH_MAX][NCHUNK*NQ];
 
   task automatic compare_pt(input int unsigned ph);
     logic [63:0] got;
@@ -1466,7 +1711,7 @@ module tb_sxrv_mx_attn;
       bad_pt[ph] = 0;
       nf_pt[ph] = 0;
       max_err_pt[ph] = 0.0;
-      for (int unsigned p = 0; p < NCH; p++)
+      for (int unsigned p = 0; p < nch; p++)
         for (int unsigned k = 0; k < NCHUNK; k++)
           for (int unsigned q = 0; q < NQ; q++) begin
             got = {32'd0, p_cap[p][k * NQ + q]};
@@ -1713,7 +1958,7 @@ module tb_sxrv_mx_attn;
     logic [2:0] acc_o;
     begin
       acc_o = (ph == 0) ? ACC_O : ACC_OC;
-      for (int unsigned p = 0; p < NCH; p++)
+      for (int unsigned p = 0; p < nch; p++)
         run_chunk(p, ph);
 
       // ---------------------------------------------------------------- the denominator
@@ -1756,6 +2001,128 @@ module tb_sxrv_mx_attn;
     end
   endtask
 
+  // ------------------------------------------------------------------ the format phase
+  // The score pass in each of the four input formats.  Only the score pass changes:
+  // the tile it produces is binary32 in every format, so the tile is read the same
+  // way in all four and the error that is measured is the data path's own.
+  //
+  // Each format gets its own accumulator id, and each id is used once.  A score
+  // accumulator's base is its home in the accumulator SRAM, and the zeroed acquire
+  // that would clear a home is not reachable through the instruction encoding - the
+  // zero bit is the low bit of the funct3 the decoder routes the pass on - so a home
+  // that has held a tile cannot be used again.  The format phase therefore has the
+  // machine to itself, which is why it is a mode of its own.
+  real    fmt_err_max [0:FMT_N-1];
+  real    fmt_err_rms [0:FMT_N-1];
+  real    fmt_ref_absmax;
+  int unsigned fmt_bad [0:FMT_N-1];
+  int unsigned fmt_nf  [0:FMT_N-1];
+  int unsigned fmt_tiles;
+  real    ref_fmt_score [0:NQ-1][0:NCHUNK-1];
+
+  task automatic build_format_reference();
+    begin
+      for (int unsigned q = 0; q < NQ; q++)
+        for (int unsigned g = 0; g < NCHUNK; g++) begin
+          real sc;
+          sc = 0.0;
+          for (int unsigned d = 0; d < hd; d++)
+            sc = sc + qf_val(q, d) * kf_val(g, d);
+          ref_fmt_score[q][g] = sc;
+        end
+    end
+  endtask
+
+  task automatic run_format_phase();
+    int unsigned nkb_f;
+    begin
+      fmt_tiles = 0;
+      for (int unsigned f = 0; f < FMT_N; f++) begin
+        nkb_f = fmt_nkb(f);
+        for (int unsigned b = 0; b < nkb_f; b++) begin
+          // The A panel is the keys of this chunk, the B panel is the queries.
+          // A head dimension longer than one pass covers is split into K blocks,
+          // and the blocks accumulate into one accumulator.
+          issue(enc_dma2d(5'd0), 64'(fd_a0(f, b)), 64'd0, 64'h0);
+          issue(enc_dmawait(3'd0, 5'd0), 64'd0, 64'd0, 64'h0);
+          issue(enc_dma2d(5'd0), 64'(fd_b0(f, b)), 64'd0, 64'h0);
+          issue(enc_dmawait(3'd1, 5'd0), 64'd0, 64'd0, 64'h0);
+          wait_panel(PS_A0, 3'd2);
+          wait_panel(PS_B0, 3'd2);
+          issue(enc_mmacc_fmt(5'd8, 3'(f),
+                              (nkb_f > 1) && (b == nkb_f - 1), (b == 0), 1'b0, 3'(f)),
+                64'd0, 64'(MX), VTYPE32);
+          do_fence();
+          wait_idle(200000);
+        end
+        // The tile back, out of the accumulator.
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC0, 3'(f), 1'b0),
+              64'd0, 64'(VL32), VTYPE32);
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC1, 3'(f), 1'b1),
+              64'd0, 64'(VL32), VTYPE32);
+        do_fence();
+        wait_idle(200000);
+        issue(enc_vst32(R_SC0, 5'd0), 64'(FDBG_BASE + f * 32'h100), 64'd32, VTYPE32);
+        issue(enc_vst32(R_SC1, 5'd0), 64'(FDBG_BASE + f * 32'h100 + 32'h80),
+              64'd32, VTYPE32);
+        do_fence();
+        wait_idle(200000);
+        // The accumulator goes home, which frees the shadow slot it held.
+        issue(enc_bridge(sxrv_pkg::C1_VMFLUSH, 5'd0, 3'(f), 1'b0),
+              64'd0, 64'(VL32), VTYPE32);
+        do_fence();
+        wait_idle(200000);
+        fmt_tiles = fmt_tiles + 1;
+      end
+    end
+  endtask
+
+  task automatic compare_format_scores();
+    logic [63:0] got;
+    real err;
+    real sum_sq;
+    int unsigned n;
+    int unsigned addr;
+    begin
+      fmt_ref_absmax = 0.0;
+      for (int unsigned q = 0; q < NQ; q++)
+        for (int unsigned g = 0; g < NCHUNK; g++)
+          if (ref_fmt_score[q][g] > fmt_ref_absmax)
+            fmt_ref_absmax = ref_fmt_score[q][g];
+      for (int unsigned f = 0; f < FMT_N; f++) begin
+        fmt_err_max[f] = 0.0;
+        fmt_err_rms[f] = 0.0;
+        fmt_bad[f] = 0;
+        fmt_nf[f] = 0;
+        sum_sq = 0.0;
+        n = 0;
+        for (int unsigned k = 0; k < NCHUNK; k++) begin
+          // The tile is key major: a key's eight query scores are eight contiguous
+          // elements, and the half-tile holds four keys.
+          addr = FDBG_BASE + f * 32'h100 + ((k < 4) ? 32'h0 : 32'h80) + (k % 4) * 32;
+          for (int unsigned q = 0; q < NQ; q++) begin
+            pk32(addr + q * 4, got);
+            if (f32_nonfinite(got[31:0]) != 0) begin
+              fmt_bad[f] = fmt_bad[f] + 1;
+              fmt_nf[f] = fmt_nf[f] + 1;
+              fmt_err_max[f] = 1.0e30;
+              if (fmt_bad[f] <= 4)
+                $display("  format %0s: non-finite score at %h", fmt_name(f),
+                         addr + q * 4);
+            end else begin
+              err = sxrv_pkg::sxrv_f32_to_real(got[31:0]) - ref_fmt_score[q][k];
+              if (err < 0.0) err = -err;
+              if (err > fmt_err_max[f]) fmt_err_max[f] = err;
+              sum_sq = sum_sq + err * err;
+              n = n + 1;
+            end
+          end
+        end
+        if (n > 0) fmt_err_rms[f] = $sqrt(sum_sq / n);
+      end
+    end
+  endtask
+
   // ------------------------------------------------------------------ main
   int unsigned fc0;
   logic [63:0] gotv;
@@ -1764,8 +2131,15 @@ module tb_sxrv_mx_attn;
   logic selftest_ok;
   logic gather_ok;
   logic neg_ok;
+  int unsigned fmt_mode;
 
   initial begin
+    // The map first: everything below it is placed by it, and the head dimension decides
+    // how much of it there is.
+    build_map();
+    fmt_mode = 0;
+    void'($value$plusargs("FMT=%d", fmt_mode));
+
     ram_we    = 1'b0;
     ram_addr  = 32'd0;
     ram_wdata = 64'd0;
@@ -1783,31 +2157,86 @@ module tb_sxrv_mx_attn;
     // The panels' sources. Q^T: eight rows of the head dimension, each holding the eight
     // queries. K^T: eight rows of the head dimension, each holding the eight keys of the
     // chunk. V: eight rows of the keys, each holding the eight value dimensions.
-    for (int unsigned d = 0; d < NHD; d++)
+    for (int unsigned d = 0; d < hd; d++)
       for (int unsigned q = 0; q < NQ; q++)
         poke32(Q_BASE + d * 64 + q * 4, f32_of(q_val(q, d)));
-    for (int unsigned p = 0; p < NCH; p++)
-      for (int unsigned d = 0; d < NHD; d++)
+    for (int unsigned p = 0; p < nch; p++)
+      for (int unsigned d = 0; d < hd; d++)
         for (int unsigned k = 0; k < NCHUNK; k++)
           poke32(K_BASE + p * CHUNK_STR + d * 64 + k * 4,
                  f32_of(k_val(p * NCHUNK + k, d)));
-    for (int unsigned p = 0; p < NCH; p++)
+    for (int unsigned p = 0; p < nch; p++)
       for (int unsigned k = 0; k < NCHUNK; k++)
         for (int unsigned dv = 0; dv < NDV; dv++)
-          poke32(V_BASE + p * CHUNK_STR + k * 64 + dv * 4,
+          poke32(V_BASE + p * V_STR + k * 64 + dv * 4,
                  f32_of(v_val(p * NCHUNK + k, dv)));
 
     // The -inf seed of the maximum reductions.
     poke32(NEG_BASE, 32'hFF80_0000);
 
+    // The format phase's operands, packed the way each format's matrix unit reads
+    // them: a word holds `fmt_epw(f)` elements, and a row of a panel is eight words -
+    // eight keys for the A operand, eight queries for the B one.  A row therefore
+    // covers `fmt_epw(f)` head dimensions, and the head dimensions past the end of
+    // the head are zero, so a format that packs more elements into a word needs
+    // fewer rows for the same head dimension.
+    for (int unsigned f = 0; f < FMT_N; f++) begin
+      int unsigned epw;
+      real e0, e1, e2, e3;
+      epw = fmt_epw(f);
+      for (int unsigned r = 0; r < nkb * KMAX; r++) begin
+        for (int unsigned k = 0; k < NCHUNK; k++) begin
+          e0 = ((r * epw + 0) < hd) ? kf_val(k, r * epw + 0) : 0.0;
+          e1 = ((r * epw + 1) < hd) ? kf_val(k, r * epw + 1) : 0.0;
+          e2 = ((r * epw + 2) < hd) ? kf_val(k, r * epw + 2) : 0.0;
+          e3 = ((r * epw + 3) < hd) ? kf_val(k, r * epw + 3) : 0.0;
+          poke32(FK_BASE + f * FSTRIDE + r * 64 + k * 4,
+                 fmt_word(f, e0, e1, e2, e3));
+        end
+        for (int unsigned q = 0; q < NQ; q++) begin
+          e0 = ((r * epw + 0) < hd) ? qf_val(q, r * epw + 0) : 0.0;
+          e1 = ((r * epw + 1) < hd) ? qf_val(q, r * epw + 1) : 0.0;
+          e2 = ((r * epw + 2) < hd) ? qf_val(q, r * epw + 2) : 0.0;
+          e3 = ((r * epw + 3) < hd) ? qf_val(q, r * epw + 3) : 0.0;
+          poke32(FQ_BASE + f * FSTRIDE + r * 64 + q * 4,
+                 fmt_word(f, e0, e1, e2, e3));
+        end
+      end
+    end
+
     // The descriptors. A0 and B1 move with the chunk; B0 never changes. There is no
     // descriptor for the A1 panel: the probability block reaches it through the
     // VRF -> operand bypass, not through the copy engine.
-    for (int unsigned p = 0; p < NCH; p++) begin
-      make_desc(DESC_A0 + p * 64, 64'(K_BASE + p * CHUNK_STR), PAN_A0, 3'd0);
-      make_desc(DESC_B1 + p * 64, 64'(V_BASE + p * CHUNK_STR), PAN_B1, 3'd3);
+    for (int unsigned p = 0; p < nch; p++) begin
+      for (int unsigned b = 0; b < nkb; b++)
+        make_desc(DESC_A0 + (p * nkb + b) * 64,
+                  64'(K_BASE + p * CHUNK_STR + b * KMAX * 64), PAN_A0, 3'd0);
+      make_desc(DESC_B1 + p * 64, 64'(V_BASE + p * V_STR), PAN_B1, 3'd3);
     end
-    make_desc(DESC_B0, 64'(Q_BASE), PAN_B0, 3'd1);
+    for (int unsigned b = 0; b < nkb; b++)
+      make_desc(DESC_B0 + b * 64, 64'(Q_BASE + b * KMAX * 64), PAN_B0, 3'd1);
+
+    // The format phase's descriptors: one A (the keys) and one B (the queries) per
+    // (format, K block).  The element width is the format's own, and the row stays
+    // 32 bytes - eight words of the panel - in every format.
+    for (int unsigned f = 0; f < FMT_N; f++) begin
+      int unsigned nkb_f;
+      logic [15:0] cols;
+      logic [2:0]  elem;
+      nkb_f = fmt_nkb(f);
+      case (f)
+        FMT_TF32: begin cols = 16'd8;  elem = 3'd2; end
+        FMT_BF16: begin cols = 16'd16; elem = 3'd1; end
+        FMT_FP16: begin cols = 16'd16; elem = 3'd1; end
+        default:  begin cols = 16'd32; elem = 3'd0; end
+      endcase
+      for (int unsigned b = 0; b < nkb_f; b++) begin
+        make_desc_fmt(fd_a0(f, b), 64'(FK_BASE + f * FSTRIDE + b * KMAX * 64),
+                      PAN_A0, 3'd0, cols, elem);
+        make_desc_fmt(fd_b0(f, b), 64'(FQ_BASE + f * FSTRIDE + b * KMAX * 64),
+                      PAN_B0, 3'd1, cols, elem);
+      end
+    end
 
     // The guards: the output block and the words around it.
     for (int unsigned w = 0; w < 80; w++)
@@ -1827,6 +2256,40 @@ module tb_sxrv_mx_attn;
     fc0 = fault_cnt;
 
     check("T4 the core is idle after reset", empty && !busy && (viq_count == 0));
+
+    // ---------------------------------------------------------------- the format phase
+    // With +FMT=1 the bench measures the score pass in each of the four input
+    // formats instead of running the kernel.  It runs on its own because it needs
+    // accumulator ids whose homes are still zero, and a home that has held a tile
+    // cannot be zeroed again: the zeroed acquire is not reachable through the
+    // instruction encoding.
+    if (fmt_mode != 0) begin
+      build_format_reference();
+      run_format_phase();
+      compare_format_scores();
+      check("T4 the format phase produced four score tiles", fmt_tiles == FMT_N);
+      check("T4 no format produced a non-finite score",
+            (fmt_nf[0] + fmt_nf[1] + fmt_nf[2] + fmt_nf[3]) == 0);
+      check("T4 the eight-bit path's error is far above the ten-bit path's",
+            fmt_err_max[FMT_FP8] > 8.0 * fmt_err_max[FMT_TF32]);
+      check("T4 the eight-bit mantissa path is worse than the ten-bit one",
+            fmt_err_max[FMT_BF16] > fmt_err_max[FMT_TF32]);
+      check("T4 the sixteen-bit path is at least as good as the eight-bit mantissa one",
+            fmt_err_max[FMT_FP16] <= fmt_err_max[FMT_BF16]);
+      check("T4 every format stayed inside a quarter of the score's scale",
+            fmt_err_max[FMT_FP8] < 0.25 * fmt_ref_absmax);
+      check("T4 the format phase ran without a fault", fault_cnt == fc0);
+      check("T4 every instruction was accepted", issue_timeouts == 0);
+      $display("  T4: format phase, the reference's largest score = %0.4f",
+               fmt_ref_absmax);
+      for (int unsigned f = 0; f < FMT_N; f++)
+        $display("  T4: format %0s: max |score error| = %0.3e, RMS = %0.3e, relative = %0.3e",
+                 fmt_name(f), fmt_err_max[f], fmt_err_rms[f],
+                 fmt_err_max[f] / fmt_ref_absmax);
+      $display("  T4: %0d checks, %0d errors", checks, errors);
+      if (errors != 0) $fatal(1, "tb_sxrv_mx_attn: %0d failure(s)", errors);
+      $finish;
+    end
 
     // ---------------------------------------------------------------- the setup
     setup_phase(0);
@@ -1960,8 +2423,8 @@ module tb_sxrv_mx_attn;
     check("T4 the plain run has no masked score", masked_seen[0] == 0);
     check("T4 the causal run masked exactly the scores beyond each query",
           masked_seen[1] == (NQ * (NQ - 1) / 2));
-    check("T4 the panel frontend committed twenty-four panels",
-          dut.i_backend.mx_feed_commits == 32'd24);
+    check("T4 the panel frontend committed one panel pair per K block and chunk",
+          dut.i_backend.mx_feed_commits == 32'(2 * nch * (2 * nkb + 2)));
 
     $display("  T4: cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d, bridge_bytes=%0d, commits=%0d",
              cyc, dma_busy_cycles_q, mxu_busy_cycles_q, dma_mxu_overlap_q,
@@ -1977,6 +2440,7 @@ module tb_sxrv_mx_attn;
              max_err_pt[1], max_err_out[1]);
     $display("  T4: per-query chunk-max spread = %0.1f, %0.1f, %0.1f",
              ref_spread[0], ref_spread[1], ref_spread[2]);
+    $display("  T4: the sequence is %0d keys in %0d chunks of %0d", nkey, nch, NCHUNK);
     $display("  T4: AXI beats read=%0d write=%0d, in the P/panel region read=%0d write=%0d",
              axi_rd_all_q, axi_wr_all_q, axi_rd_watch_q, axi_wr_watch_q);
     $display("  T4: %0d checks, %0d errors", checks, errors);
