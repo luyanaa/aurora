@@ -23,8 +23,11 @@ The sweep is reproducible in two steps:
     python3 ppa/flows/asic_ppa_geometry.py --csv ppa/results/asic_ppa_geometry.csv
 
 Step 2 is the one that writes the committed file, and it reads the logs rather than the
-synthesiser, so the table in the report can be rebuilt from the evidence in the
-repository without spending another hour of synthesis.
+synthesiser, so a sweep that has already been measured can be re-assembled without
+spending another hour of synthesis.  The logs themselves are not in the repository
+(`.gitignore` keeps `ppa/logs/*.log` out, as it does for every other flow), so the
+committed CSV is the sweep's evidence: a clone that wants to check a number re-measures
+the point, and a clone that wants the table reads the CSV.
 """
 
 from __future__ import annotations

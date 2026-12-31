@@ -108,6 +108,33 @@ shared/replicated/FP16-BF16-width/single-lookup comparison extrapolated from
 finish in a sitting; that inability is itself the SRAM-mapping argument.  The
 script needs no docker or PDK at run time.
 
+### `flows/asic_ppa_geometry.py` — the geometry sweep
+
+`asic_ppa.py` answers "what does this block cost?".  A geometry sweep answers a different
+question: "how does the block scale when its geometry changes?", and for the rename file and
+the issue queue that question is the parameter `PHYS`, the number of physical vector
+registers.  The rows live in their own file, `results/asic_ppa_geometry.csv`, with the
+override in a `param` column, because a sweep is an experiment and the committed ledger
+keeps the default-geometry rows:
+
+```
+    for pdk in sky130 ihp-sg13g2; do
+      for blk in sxrv_rat sxrv_viq; do
+        for n in 64 96 128 192; do
+          python3 ppa/flows/asic_ppa.py --pdk $pdk --block $blk --param PHYS=$n \
+              --toolchain host --no-merge
+        done
+      done
+    done
+    python3 ppa/flows/asic_ppa_geometry.py --csv ppa/results/asic_ppa_geometry.csv
+```
+
+The second command re-parses `logs/` and writes the table without spending another hour of
+synthesis.  `--measure` re-synthesises instead.  `--no-merge` is what keeps the sweep out
+of `results/asic_ppa.csv`.  The logs are not in the repository - `.gitignore` keeps
+`ppa/logs/*.log` out as it does for every other flow - so the committed CSV is the sweep's
+evidence.
+
 ### `flows/vrf_area.py` — the vector register file, small enough to map
 
 `asic_ppa.py` cannot measure `sxrv_vrf`: `synth` does not finish 8 kbit of it and ABC dies on
@@ -137,6 +164,7 @@ the first real data point on that line.
 | File | Contents |
 | --- | --- |
 | `results/asic_ppa.csv` | block × PDK × toolchain: cells, flops, µm², GE, kGE, budget rows |
+| `results/asic_ppa_geometry.csv` | the geometry sweep: block × PDK × parameter (`PHYS`), with the override in its own column |
 | `results/vrf_area_sky130.csv` | the register-file geometry sweep: regs, elems, banks, ports, bits, kGE |
 | `results/fpga_ppa_xc7a100t.csv` | block × toolchain: LUT/FF/CARRY4/BRAM and utilisation |
 | `results/riscv_cores.csv` | core × PDK: cells, flops, µm², kGE |

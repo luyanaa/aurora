@@ -4201,3 +4201,147 @@ rather than done because it changes an encoding that other benches and the toolc
 encoding table read.  What this section shows is that the workaround is not a bench
 special: `vmzero.m` is an architectural instruction with its own opcode, and a kernel that
 wants a fresh accumulator base has one.
+
+## 21.57 The geometry sweep on two open PDKs
+
+The question a whole-machine PPA question asks is "how does this machine scale?", and the
+parameter that answers it for the front end is `PHYS`, the number of physical vector
+registers: the rename file allocates them, and the issue queue's dependency bitmaps are as
+wide as they are.  This section measures that scaling on two open PDKs, which is what the
+review asked for as the P2 reference point.
+
+### 21.57.1 The method
+
+A sweep point is the ordinary block flow with a parameter override (`-G PHYS=N`,
+`ppa/flows/asic_ppa.py:185-190`), one point per (block, PDK, geometry), with `--no-merge` so
+the committed default-geometry rows are untouched.  Each point writes its own log under
+`ppa/logs/`, and `ppa/flows/asic_ppa_geometry.py` re-parses those logs into
+`ppa/results/asic_ppa_geometry.csv` with the override in a `param` column.  The rows live in
+their own file because a sweep is an experiment; the ledger keeps the default-geometry rows
+that the rest of the repository quotes.
+
+A row whose `status` is `failed` is a point that did not map: its zeros are not a
+measurement, and they are left in the table rather than deleted, because the point that
+does not map is the point the report has to talk about.
+
+The host toolchain does the work because a geometry takes about a minute on it and about
+twelve in the container.  The two toolchains are compared below on the current RTL, because
+the comparison report 11 §11.4 measured was made on the previous one.
+
+### 21.57.2 The two tables
+
+sky130A (`sky130_fd_sc_hd`, ABC delay target 5 000 ps):
+
+| `PHYS` | rename file: cells | flops | kGE | issue queue: cells | flops | kGE |
+|---|---|---|---|---|---|---|
+| 64 | 35 306 | 576 | 29.5 | 255 492 | 15 449 | 301.4 |
+| 96 | 40 794 | 608 | 33.8 | 282 370 | 16 473 | 327.1 |
+| 128 | 46 174 | 640 | 38.4 | 301 894 | 17 497 | 349.5 |
+| 192 | **not mapped** | | | 323 242 | 19 545 | 395.6 |
+
+IHP sg13g2 (ABC delay target 3 300 ps):
+
+| `PHYS` | rename file: cells | flops | kGE | issue queue: cells | flops | kGE |
+|---|---|---|---|---|---|---|
+| 64 | 35 172 | 576 | 27.7 | 258 700 | 15 449 | 283.1 |
+| 96 | 40 478 | 608 | 31.9 | 284 582 | 16 473 | 305.0 |
+| 128 | 44 722 | 640 | 35.4 | 305 624 | 17 497 | 328.2 |
+| 192 | **not mapped** | | | 346 214 | 19 545 | 369.4 |
+
+### 21.57.3 What the trends say
+
+**Both blocks are linear in the rename width, with a large fixed part.**  The rename file
+fits `cells = 24 456 + 169.8 · PHYS` in sky130 and `25 799 + 149.2 · PHYS` in IHP; the issue
+queue fits `229 087 + 513.9 · PHYS` and `217 683 + 675.8 · PHYS`.  Doubling the rename window
+from 64 to 128 therefore costs the rename file 31 % more cells and the issue queue 18 %, not
+twice as much.  The die's rename width is not the expensive part of either block; the fixed
+part is.
+
+**The linear model is good to about six per cent at a width it was not fitted to.**  A line
+through the queue's 64, 96 and 128 points predicts 420.0 kGE at 192; the measured value is
+395.6 kGE, six per cent lower.  The line is therefore good enough to bound a point and not
+good enough to quote one, and §21.57.4 is about a point that cannot be measured at all: the
+same line puts the rename file at 47.6 kGE at 192 in sky130 and 43.0 kGE in IHP — an
+extrapolation, not a measurement.
+
+**The flops are the physical registers, and the issue queue's are the bitmaps.**  The rename
+file's flop count is `512 + PHYS` exactly: two 32-entry maps of eight-bit physical ids
+(2 · 32 · 8 = 512) and the registered image of the committed map, one bit per physical
+register.  The issue queue's is `13 401 + 32 · PHYS`: sixteen entries, two bitmaps
+(`dst_bm_q`, `wait_bm_q`) of one bit per physical register each.  At the die's width the
+queue would spend 6 144 flops on dependency bitmaps alone.  That is the part a target-node
+implementation would move into a memory, and it is why this measurement is a statement about
+*standard-cell* area and not about a die.
+
+**The two PDKs agree in GE and not in µm².**  The same RTL is 6 % smaller in GE in IHP than
+in sky130 (27.7 against 29.5 kGE for the rename file, 283.1 against 301.4 for the queue)
+while it is 1.8 times larger in absolute area, because IHP's `nand2_1` is 1.93 times sky130's
+(7.2576 against 3.7536 µm²).  This is the property the area budget relies on when it mixes
+a measured 130 nm block with a 16 nm projection, and it is measured rather than assumed.
+
+### 21.57.4 The rename file does not map at the die's rename width
+
+The rename file's default `PHYS` is `SXRV_CFG_PHYS_VREGS = 192`
+(`rtl/sxrv/sxrv_config.svh:30`), which is the die's rename width, and **ABC does not
+converge on it**.  The 192-wide instance is 74 893 cells before mapping, against 56 098 at
+128 and 46 710 at 96; the same script maps the 128-wide instance in about a minute.  Four
+attempts were made: the container (yosys 0.68) on sky130, the host (yosys 0.70) on sky130
+and on IHP, and a fourth on sky130 with a reduced ABC script (`strash; &get -n; &nf {D};
+&put`, with the fraiging and the choice computation removed).  None finished: all four logs
+end inside ABC.  The two host runs were stopped at 75 and 43 minutes, and the reduced script
+was still inside ABC when its forty-minute budget expired.
+
+The consequences are worth stating plainly, because they are a limit of the flow and not of
+the RTL:
+
+* the ledger's `sxrv_rat` row **cannot** be refreshed at the die's width.  A failed run is
+  not a row: `ppa/tools/check_results.py` refuses a failed row in `results/asic_ppa.csv`,
+  so the ledger would rather carry an old number than a zero.
+* the ledger's `sxrv_sequencer` row cannot be refreshed either, because the sequencer
+  instantiates the rename file.
+* the area budget's `sxrv/rename_file` row (22 kGE, `rtl/area/area_budget.csv`) is therefore
+  measured against a block that costs at least 38.4 kGE at *half* the die's rename width.
+  The budget is wrong by a factor of about two, and the budget's own note says where its
+  number came from: "192-bit free list, three read ports, priority encoder" — a description
+  of the serial allocator that §21.44 replaced.
+
+### 21.57.5 The ledger's front-end rows predate the front end
+
+The ledger's rows for `sxrv_rat`, `sxrv_viq` and `sxrv_sequencer` were last measured at
+commit `13b3b5b` (2026-12-13); §21.44 rewrote both blocks at `2eaced6` (2026-12-30) and did
+not re-measure them.  The rows are stale, and the sweep is the replacement evidence:
+
+| block | ledger (old RTL) | sweep (current RTL) | ratio |
+|---|---|---|---|
+| `sxrv_rat`, sky130, 192 wide | 20.5 kGE (container) | not mapped; 38.4 kGE at 128 wide | ≥ 1.87 |
+| `sxrv_viq`, sky130, 64 wide | 183.1 kGE (container) | 301.4 kGE (host) | 1.65 |
+
+The ratio is not all RTL: the container and the host are different yosys releases, and on
+the *old* queue they differed by 27 % (157 030 against 114 498 cells).  On the *current*
+rename file the two toolchains agree exactly — 35 306 cells and 110 851.3 µm² from the
+container and from the host, at `PHYS = 64` — so the toolchain is not the explanation there.
+The rows are left in the ledger as they were measured, and the sweep is in its own file,
+rather than a stale row being overwritten by a number whose scope is different.
+
+### 21.57.6 Boundaries
+
+**No target-node frequency, and no power.**  The `clock_mhz` column of the CSV is
+`1 / (ABC's delay target)`: 200 MHz for sky130 and 303 MHz for IHP.  It is the period ABC
+is asked to hit when it maps the design, and it is **not** a frequency the design achieves,
+on these PDKs or on any other.  The repository has no target-node Liberty, no SRAM macro
+models and no SDC, so there is no static timing analysis, no WNS, no TNS and no power
+number, and this section does not estimate one.
+
+**No power flow exists.**  There is no SAIF or VCD in `ppa/`, no `report_power` anywhere in
+the flow, and no switching-activity extraction; the only numbers here are area and the
+cell counts they come from.
+
+**The numbers are standard-cell area.**  A register file, a descriptor queue and the SRAM
+the accumulator lives in are all memories in a real implementation.  The queue's 6 144
+dependency-bitmap flops at the die's width are the clearest example: they are a memory in
+any design that is not this one.
+
+**The GE unit is a pre-layout normalisation.**  It divides an area by one library's
+`nand2_1`, so it is comparable across these two libraries and not across a 16 nm target,
+whose gate areas and cell mixes are different enough that the comparison needs the
+generator's own model (`rtl/area/area_budget.csv`) rather than this one.
