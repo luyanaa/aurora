@@ -1,0 +1,111 @@
+# 0010 -- CV-X-IF result/write-back collision hold
+#
+# CVA6's cvxif_fu merges two events onto one X_WB port.  An illegal issue
+# (x_illegal_i, a rejected CV-X-IF issue transaction) and a returning result
+# (result_valid_i, for an older accepted instruction) can land in the same cycle.
+# Upstream drives x_valid_o and the illegal transaction's id, but takes
+# x_result_o/x_we_o/x_rd_o from result_i, so the older result is written back
+# under the illegal transaction's id and the illegal instruction is handed a
+# write-back it never asked for.  result_ready_o is tied high, so the result is
+# consumed either way and there is no second write-back channel to recover it.
+#
+# The fix is a one-deep result hold, inside `ifdef SXRV_CVXIF so the tree without
+# the define is still upstream:
+#   * an illegal issue always wins the port in its own cycle, carrying its own
+#     transaction id for exception attribution and x_we_o = 0 (no write-back);
+#     x_exception_o is unchanged and still carries ILLEGAL_INSTR and the
+#     offending instruction as tval;
+#   * if a result coincides with it, that result is captured and written back on
+#     the next cycle with its own id, data, we and rd;
+#   * result_ready_o is low while the hold is occupied, so a second result
+#     arriving behind the held one is not consumed and cannot be lost.
+#
+# A one-cycle delay is acceptable because a CV-X-IF result carries its own
+# transaction id and CVA6 matches every write-back against the scoreboard entry
+# named by trans_id_i (scoreboard.sv), not against the instruction currently in
+# execute; out-of-order completion by id is the interface's normal case.
+#
+# Apply after 0001-0009.
+--- a/core/cvxif_fu.sv
++++ b/core/cvxif_fu.sv
+@@ -52,6 +52,72 @@
+ 
+ 
+ 
++`ifdef SXRV_CVXIF
++  // ---------------------------------------------------------------------------
++  // Result-writeback collision hold (overlay/patches/0010-cvxif-writeback-collision.patch)
++  // ---------------------------------------------------------------------------
++  // CVA6 merges the rejected-issue exception and the returning coprocessor result
++  // onto the single X_WB port, so when both arrive in the same cycle only one can
++  // use it.  The illegal issue must be delivered at once (x_illegal_i is a
++  // single-cycle pulse and the core attributes the precise exception from its
++  // transaction id), so it takes the port with no write-back; the older result is
++  // captured into a one-deep hold and written back on the next cycle with its own
++  // id, data, we and rd.  result_ready_o stays low while the hold is occupied so
++  // a result arriving behind the held one is not consumed and cannot be lost.
++  // A result carries its own transaction id and the scoreboard matches a
++  // write-back on that id (scoreboard.sv: trans_id_i[i]), not on cycle order, so
++  // delaying a result by one cycle is not observable to the core.
++  logic      result_hold_valid_q;
++  x_result_t result_hold_q;
++
++  always_ff @(posedge clk_i or negedge rst_ni) begin
++    if (!rst_ni) begin
++      result_hold_valid_q <= 1'b0;
++      result_hold_q       <= '0;
++    end else if (x_illegal_i && result_valid_i && !result_hold_valid_q) begin
++      // Collision: the illegal issue takes this cycle's port; keep the result.
++      result_hold_valid_q <= 1'b1;
++      result_hold_q       <= result_i;
++    end else if (result_hold_valid_q && !x_illegal_i) begin
++      // The held result is written back this cycle; the hold is now free.
++      result_hold_valid_q <= 1'b0;
++    end
++    // A second illegal while the hold is occupied keeps the hold; no result is
++    // accepted on that cycle because result_ready_o is low.
++  end
++
++  assign result_ready_o = !result_hold_valid_q;
++
++  assign x_ready_o = 1'b1; // Readiness of cvxif_fu is determined in issue stage by CVXIF issue interface
++  // Result signals
++  always_comb begin
++    x_valid_o    = 1'b0;
++    x_result_o   = '0;
++    x_trans_id_o = '0;
++    x_we_o       = 1'b0;
++    x_rd_o       = '0;
++    if (x_illegal_i) begin
++      // The illegal issue owns the port: carry its id for exception attribution,
++      // and never claim a register write on its behalf.
++      x_valid_o    = 1'b1;
++      x_trans_id_o = x_trans_id_i;
++    end else if (result_hold_valid_q) begin
++      // The older result deferred from the collision cycle, intact.
++      x_valid_o    = 1'b1;
++      x_result_o   = result_hold_q.data;
++      x_trans_id_o = result_hold_q.id;
++      x_we_o       = result_hold_q.we[0];
++      x_rd_o       = result_hold_q.rd;
++    end else if (result_valid_i) begin
++      // Normal path: a result alone is written back immediately.
++      x_valid_o    = 1'b1;
++      x_result_o   = result_i.data;
++      x_trans_id_o = result_i.id;
++      x_we_o       = result_i.we[0];
++      x_rd_o       = result_i.rd;
++    end
++  end
++`else
+   assign result_ready_o = 1'b1;
+ 
+   assign x_ready_o = 1'b1; // Readiness of cvxif_fu is determined in issue stage by CVXIF issue interface
+@@ -61,6 +127,7 @@
+   assign x_trans_id_o = x_illegal_i ? x_trans_id_i : result_i.id;
+   assign x_we_o = result_i.we;
+   assign x_rd_o = result_i.rd;
++`endif
+ 
+   // Handling of illegal instruction exception
+   always_comb begin
