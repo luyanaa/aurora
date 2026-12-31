@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import pathlib
 import re
@@ -215,7 +216,8 @@ def lib_path(pdk: dict, toolchain: str) -> str:
 
 
 def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
-                 toolchain: str = "docker", params: list[str] | None = None) -> str:
+                 toolchain: str = "docker", params: list[str] | None = None,
+                 netlist_dir: str = "build/ppa") -> str:
     reads = " ".join(sources)
     # -G overrides a module parameter for the measurement, which is how a structural question - how
     # much of the frontier is its query count, how much of the memory unit is its beat buffer - gets
@@ -247,7 +249,7 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
         "setundef -zero",
         "opt_clean -purge",
         f"stat -liberty {lib}",
-        f"write_verilog -noattr -noexpr build/ppa/{netlist_name(top, params[0] if params else None, pdk)}",
+        f"write_verilog -noattr -noexpr {netlist_dir}/{netlist_name(top, params[0] if params else None, pdk)}",
         "",
     ])
 
@@ -266,6 +268,58 @@ def netlist_name(top: str, param: str | None, pdk: dict | str) -> str:
         tag = "_" + param.replace("=", "")
     lib = pdk["nand2"].split("__")[0]
     return f"{top}{tag}_{lib}.v"
+
+
+def rtl_commit() -> str:
+    """The commit the RTL is at, with a `-dirty` marker when it is not.
+
+    The netlist of a point is only evidence for that point if the RTL it was mapped
+    from is the RTL the report is about.  The marker is what the timing flow's
+    `--reuse` checks before it takes a netlist that already exists instead of
+    mapping the point again.
+    """
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,
+                               text=True, check=False).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "rtl/"], cwd=ROOT,
+                               capture_output=True, text=True, check=False).stdout.strip()
+    except OSError:
+        return "unknown"
+    return f"{head}-dirty" if dirty else head
+
+
+def write_point_meta(netlist: pathlib.Path, block: str, pdk: str, param: str | None,
+                     cells: int, dff_cells: int, area_um2: float, toolchain: str) -> None:
+    """Record beside a netlist which point it is the netlist of.
+
+    Without this, a netlist on disk is a filename and a guess: the same block at two
+    parameter points has two files, but a file left over from an earlier run of a
+    different flow says nothing about which point it holds.  The sidecar answers the
+    question the timing flow needs - "is this netlist the one for this point, mapped
+    from this RTL?" - with data rather than with a convention.
+    """
+    meta = {
+        "block": block,
+        "pdk": pdk,
+        "param": param or "",
+        "cells": cells,
+        "dff_cells": dff_cells,
+        "area_um2": area_um2,
+        "toolchain": toolchain,
+        "rtl_commit": rtl_commit(),
+    }
+    netlist.with_suffix(netlist.suffix + ".point.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+
+def read_point_meta(netlist: pathlib.Path) -> dict | None:
+    """The sidecar of a netlist, or None when it has none."""
+    path = netlist.with_suffix(netlist.suffix + ".point.json")
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def nand2_area(pdk: dict, measure: bool = True, toolchain: str = "docker") -> float:
@@ -349,6 +403,10 @@ def main(argv: list[str] | None = None) -> int:
                          "'param' column. A geometry sweep has one row per parameter point, and the "
                          "committed results/asic_ppa.csv keeps one row per block and PDK, so the "
                          "experiment rows go to their own file")
+    ap.add_argument("--netlist-dir", metavar="PATH", default="build/ppa",
+                    help="where the mapped netlist goes (default build/ppa). Two flows that map the "
+                         "same block at the same time write the same file name, so a flow that runs "
+                         "beside another one gives itself its own directory")
     args = ap.parse_args(argv)
 
     toolchain = resolve_toolchain(args.toolchain)
@@ -384,7 +442,8 @@ def main(argv: list[str] | None = None) -> int:
                 out = log.read_text()
             else:
                 script = BUILD / f"{top}{tag}_{pname}.ys"
-                script.write_text(yosys_script(top, sources, pdk, delay, toolchain, args.param))
+                script.write_text(yosys_script(top, sources, pdk, delay, toolchain, args.param,
+                                              str(args.netlist_dir)))
                 out = run_in_container(
                     f"yosys -s {script.relative_to(ROOT)} 2>&1 | tee {log.relative_to(ROOT)}",
                     check=False, toolchain=toolchain)
@@ -401,6 +460,12 @@ def main(argv: list[str] | None = None) -> int:
             kge = ge / 1000.0
             print(f"  {top}: {st['cells']} cells, {st['dff_cells']} FF, "
                   f"{st['area_um2']:.1f} µm² = {ge:.0f} GE = {kge:.1f} kGE", flush=True)
+            # The netlist of this point, with a sidecar that says which point it is.
+            netlist = pathlib.Path(args.netlist_dir) / netlist_name(
+                top, args.param[0] if args.param else None, pdk)
+            if netlist.exists():
+                write_point_meta(netlist, top, pname, args.param[0] if args.param else None,
+                                 st["cells"], st["dff_cells"], st["area_um2"], toolchain)
             rows.append({"block": top, "pdk": pname, "clock_mhz": round(1e6 / delay, 1),
                          "cells": st["cells"], "dff_cells": st["dff_cells"],
                          "area_um2": round(st["area_um2"], 1), "nand2_um2": n2,

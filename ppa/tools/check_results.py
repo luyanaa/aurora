@@ -23,6 +23,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 RESULTS = ROOT / "ppa" / "results"
 BUDGET = ROOT / "rtl" / "area" / "area_budget.csv"
 REQUIRED = ["asic_ppa.csv", "riscv_cores.csv", "toolchain.json"]
+# The experiment tables are committed too, and a table that is empty is a table that
+# says nothing: the sweeps are the evidence for the geometry, timing and variant
+# sections of the report.
+EXPERIMENTS = ["asic_ppa_geometry.csv", "asic_ppa_timing.csv", "asic_ppa_variants.csv"]
 
 
 def read_csv(path: pathlib.Path) -> list[dict]:
@@ -49,6 +53,13 @@ def main() -> int:
         print("\n".join(problems), file=sys.stderr)
         return 1
 
+    for name in EXPERIMENTS:
+        path = RESULTS / name
+        if not path.exists() or path.stat().st_size == 0:
+            problems.append(f"missing or empty: {path.relative_to(ROOT)}")
+        elif not read_csv(path):
+            problems.append(f"no rows: {path.relative_to(ROOT)}")
+
     asic = read_csv(RESULTS / "asic_ppa.csv")
     budget = budget_rows()
     failed = [r for r in asic if r.get("status") != "ok"]
@@ -69,6 +80,16 @@ def main() -> int:
                 and r.get("caveat") == "exact scope" else "")
         print(f"{r['block']:<20}{r['pdk']:<12}{r.get('tool',''):<8}{float(r['kge']):>8.1f}"
               f"{(b if b else 0):>8.0f}{ratio:>7.2f}  {r['budget_row'] or '-'}{flag}")
+
+    for name in EXPERIMENTS:
+        rows = read_csv(RESULTS / name)
+        # "combinational" is a block with no registers and therefore no
+        # register-to-register path; it is a result, like "failed".
+        failed = [r for r in rows if r.get("status") not in ("ok", "failed", "combinational")]
+        if failed:
+            problems.append(f"{name}: {len(failed)} rows with an unknown status")
+        notok = [r for r in rows if r.get("status") == "failed"]
+        print(f"{name}: {len(rows)} rows, {len(notok)} points that did not map")
 
     pdks = {r["pdk"] for r in asic if r.get("status") == "ok"}
     tools = {r.get("tool", "docker") for r in asic if r.get("status") == "ok"}

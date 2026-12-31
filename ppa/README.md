@@ -135,6 +135,74 @@ of `results/asic_ppa.csv`.  The logs are not in the repository - `.gitignore` ke
 `ppa/logs/*.log` out as it does for every other flow - so the committed CSV is the sweep's
 evidence.
 
+Three points are worth stating because they cost a day each to find.  The first is that a
+parameter point must get **its own log and its own netlist**: the netlist is named after the
+point (`sxrv_rat_PHYS96_sky130_fd_sc_hd.v`, `asic_ppa.netlist_name()`), because the geometry
+sweep measures four widths of one block and the timing flow maps the same points again, and
+without the tag the second flow's netlist replaces the first flow's.  The second is that a
+second flow which needs the first flow's logs must write somewhere else: the timing flow
+passes `--log-dir ppa/logs/timing/`, because a flow that writes `ppa/logs/` with the same
+file name replaces the geometry sweep's evidence with its own.  The third is that a netlist
+on disk is not evidence of anything until somebody says which point it belongs to: the
+flow writes a sidecar beside it (`<netlist>.point.json`, `asic_ppa.write_point_meta()`)
+recording the block, the PDK, the parameter point, the measured cell count and the RTL
+commit the netlist was mapped from.  The timing flow's `--reuse` reads that sidecar and
+refuses a netlist whose point or whose RTL commit does not match, so a file left over from
+another flow cannot be analysed as if it were this point's design.  A flow that maps the
+same block at the same time as another one passes `--netlist-dir` and writes into its own
+directory, because the file name is a function of the point and not of the run.
+
+### `flows/asic_ppa_timing.py` — static timing on the mapped netlists
+
+The area flow maps a block to a standard-cell netlist, and that netlist carries a timing
+answer too: the slack of the worst register-to-register path at the period the mapper was
+asked to hit.  The flow maps the point, rewrites the netlist with `write_verilog
+-simple-lhs` (OpenSTA's Verilog reader cannot parse a concatenation on the left of an
+`assign`, and the mapper emits several), writes a synthetic SDC with one `create_clock`, and
+runs OpenSTA:
+
+```
+    python3 ppa/flows/asic_ppa_timing.py --pdk sky130 --block sxrv_rat --param PHYS=64
+    python3 ppa/flows/asic_ppa_timing.py --csv ppa/results/asic_ppa_timing.csv
+```
+
+A sweep is run one point per process, because ABC is the whole cost of a point and it is
+single-threaded; each process writes its own CSV fragment and the fragments are merged
+into the committed table with
+
+```
+    python3 ppa/flows/asic_ppa_timing.py --merge-fragments <dir> --csv ppa/results/asic_ppa_timing.csv
+```
+
+The period is the PDK's ABC delay target (5 000 ps for sky130, 3 300 ps for IHP), so a
+negative slack means the mapper could not meet its own target.  It is **not** a frequency the
+design achieves: there is no target-node Liberty, no SRAM macro model and no SDC in this
+repository, the interconnect is absent (every delay is a cell delay), and the netlist is a
+synthesis result rather than a placed-and-routed one.  The table also carries a switched
+capacitance bound (`cap_ff`, `mw_per_mhz`): the sum of the library's input-pin capacitances
+over the netlist's instances is the capacitance that would be switched if every node toggled
+every cycle, which is the alpha = 1 bound - the only power statement this repository can make
+without a switching-activity model.
+
+### `flows/asic_ppa_variants.py` — the implementation-variant sweep
+
+The ledger answers "what does this block cost?".  A variant sweep answers "what does each
+implementation choice cost?": the two SFU datapaths (path B's PWL arithmetic against path A's
+micro-sequencer), the two multiplier structures (segmented against a shared CSA tree), the
+shared coefficient ROM, the group-score block and the register file at a reduced register
+count.  The rows live in `results/asic_ppa_variants.csv`, with the override in a `param`
+column, for the same reason the geometry sweep has its own file:
+
+```
+    python3 ppa/flows/asic_ppa_variants.py --measure --csv /tmp/opencode/variants.csv
+    python3 ppa/flows/asic_ppa_variants.py --csv ppa/results/asic_ppa_variants.csv
+```
+
+The second command re-parses `logs/` and writes the committed table; `--measure`
+re-synthesises instead.  A point that does not map is a row with `status = failed` and zero
+cells, and it is kept: the point that does not map is a result, and the SFU's 3 456-entry
+coefficient ROM is one.
+
 ### `flows/vrf_area.py` — the vector register file, small enough to map
 
 `asic_ppa.py` cannot measure `sxrv_vrf`: `synth` does not finish 8 kbit of it and ABC dies on
@@ -165,6 +233,8 @@ the first real data point on that line.
 | --- | --- |
 | `results/asic_ppa.csv` | block × PDK × toolchain: cells, flops, µm², GE, kGE, budget rows |
 | `results/asic_ppa_geometry.csv` | the geometry sweep: block × PDK × parameter (`PHYS`), with the override in its own column |
+| `results/asic_ppa_timing.csv` | the timing sweep: block × PDK × parameter, with the slack, the path and the switched-capacitance bound |
+| `results/asic_ppa_variants.csv` | the variant sweep: block × PDK × parameter, one row per implementation choice |
 | `results/vrf_area_sky130.csv` | the register-file geometry sweep: regs, elems, banks, ports, bits, kGE |
 | `results/fpga_ppa_xc7a100t.csv` | block × toolchain: LUT/FF/CARRY4/BRAM and utilisation |
 | `results/riscv_cores.csv` | core × PDK: cells, flops, µm², kGE |

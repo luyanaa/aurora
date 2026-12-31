@@ -125,7 +125,7 @@ SOC_DEFS   ?=
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
         soc-prog-irq soc-irq soc-prog-order soc-order sim-cvxif-wb \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 sim-mx-attn \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group ppa-timing ppa-variants sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 sim-mx-attn \
         sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -801,6 +801,17 @@ ppa-sfu:
 # Generic-gate breakdown of the RAT/VIQ group-rename slices (no PDK/ABC dependency).
 ppa-rename-group:
 	$(PYTHON) ppa/flows/rename_group_generic.py
+
+# Static timing on the mapped netlists: OpenSTA with a synthetic SDC, one row per
+# (block, PDK, parameter) point.  The period is the PDK's ABC delay target, so the slack
+# is the mapper's own target - it is not a frequency the design achieves.
+ppa-timing:
+	$(PYTHON) ppa/flows/asic_ppa_timing.py --csv ppa/results/asic_ppa_timing.csv
+
+# The implementation-variant sweep: SFU path A against path B, the segmented against the
+# shared-CSA multiplier, the group-score block and the register file at a reduced count.
+ppa-variants:
+	$(PYTHON) ppa/flows/asic_ppa_variants.py --csv ppa/results/asic_ppa_variants.csv
 
 # CVA6 regression: runs the upstream core itself, not just our anchors inside it.
 regress-cva6:
