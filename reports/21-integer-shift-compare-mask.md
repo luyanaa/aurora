@@ -4164,34 +4164,48 @@ on the *map*; the data regions sit below it.
 | 24 | 3 | 24 | 238 518 | 540 | 14 126 | 234 364 | 164 / 48 | 0 / 0 | 36 / 0 |
 | 128 | 16 | 128 | 862 809 | 2 880 | 74 004 | 846 030 | 866 / 152 | 0 / 0 | 36 / 0 |
 | 512 | 64 | 512 | 3 167 216 | 11 520 | 295 060 | 3 103 823 | 3 458 / 536 | 0 / 0 | 36 / 0 |
+| 2 048 | 256 | 2 048 | 12 383 639 | 46 080 | 1 179 444 | 12 133 790 | 13 826 / 2 072 | 0 / 0 | 36 / 0 |
 
-The cost of a chunk is the same at every length: the marginal cost is (862 809 − 238 518)/13
-= 48 022 cycles per chunk from the first row to the second and (3 167 216 − 862 809)/48 =
-48 008 from the second to the third, and a single line through all three rows predicts the
-longest run to within 644 cycles in 3 167 216.  Six thousand cycles per key, and the
-intercept — about 94 500 cycles of fixed cost, which does not grow with the length — is the
-program's own setup and teardown rather than anything per key.
+The cost of a chunk is the same at every length.  The marginal cost is 48 022 cycles per chunk
+from the first row to the second, 48 008 from the second to the third and 48 002 from the third
+to the fourth, and a single line through all four rows — `cycles = 94 721 + 48 004 · chunks` —
+predicts every measured point to within 250 cycles, which is 0.008 % of the longest run.
+Six thousand cycles per key, and the intercept — about 94 700 cycles of fixed cost, which does
+not grow with the length — is the program's own setup and teardown rather than anything per
+key.
 
-The traffic is linear in the length and nothing else: 6.75 read beats and 2.1 write beats
-per key at both ends of the table, and the P region is empty at every length.  That last
-number is the §21.53.4 result holding at a twenty-one-fold longer sequence — the probability
-block still never reaches memory, and the assertion is a counting monitor on the AXI buses
-rather than a claim about the program's shape.
+The traffic is linear in the length and nothing else: 6.83, 6.77, 6.75 and 6.75 read beats per
+key at the four lengths, and 2.00, 1.19, 1.05 and 1.01 write beats per key — the write side is
+the per-chunk score store plus a fixed set of bench stores, so it amortises towards one beat
+per key.  The P region is empty at every length.  That last number is the §21.53.4 result
+holding at an eighty-five-fold longer sequence — the probability block still never reaches
+memory, and the assertion is a counting monitor on the AXI buses rather than a claim about the
+program's shape.
 
-The four engines are as busy as they were at twenty-four keys, and no more: at 512 keys the
-vector unit is 98.0 % busy, the matrix unit 9.3 %, the copy engine 0.4 % and the SFU 0.7 %,
-and the four-way overlap is zero throughout.
+The four engines' shares barely move with the length: at 2 048 keys the vector unit is 98.0 %
+busy, the matrix unit 9.5 %, the copy engine 0.4 % and the SFU 0.7 %, against 98.3 %, 5.9 %,
+0.2 % and 0.4 % at twenty-four keys.  The four-way overlap is zero throughout, but the pairwise
+ones are not: the matrix unit and the vector unit are busy at the same time for 1 098 556
+cycles of the 12 383 639 — 8.9 % of the run — and that overlap grows linearly with the
+length (13 186 cycles at 24 keys), so the machine really does run the two engines together on
+this program rather than serialising them.  §21.58.3 is about what that overlap means for
+power, and it is the one input a power estimate needs that this repository can supply.
+
+The 2 048-key run is the expensive one: 12 383 639 cycles, 95 minutes of wall clock on one
+core, 520 MB of simulator memory.  It is a different binary from the other three rows
+(`build/obj_mx_attn_long/sim_mx_attn`), because the memory model has to hold the 2048-key
+reference arrays and the default one does not.
 
 ### 21.56.4 Boundaries
 
 The **measured cost is an upper bound on a kernel's cost**, because the program stores the
 score tile to memory after every chunk, twice, so that the bench can compare it against the
 reference element by element.  A kernel that keeps the scores in the register file would not
-pay that, and the store is also why the write beats per key are 2.1 rather than zero.
+pay that, and the store is also why the write beats per key are about one rather than zero.
 
 The **value dimension** is still eight (§21.55.6), and the **head dimension** and the
 **sequence length** are independent run-time arguments: the map accounts for both, and a
-128-dimensional head over 512 keys is a run that costs both the K-block chain of §21.55.2 and
+128-dimensional head over 2 048 keys is a run that costs both the K-block chain of §21.55.2 and
 the chunk chain of this section.
 
 The **zeroed acquire of `vmmacc` is still unreachable** (§21.55.5), and this section's
@@ -4320,6 +4334,13 @@ The ratio is not all RTL: the container and the host are different yosys release
 the *old* queue they differed by 27 % (157 030 against 114 498 cells).  On the *current*
 rename file the two toolchains agree exactly — 35 306 cells and 110 851.3 µm² from the
 container and from the host, at `PHYS = 64` — so the toolchain is not the explanation there.
+
+On the *current* queue the container does not produce a number at all: the same 64-wide
+instance that the host maps in about a minute reaches ABC in the container as 188 586
+combinational cells and is still inside ABC when a forty-minute budget expires.  So the
+ledger's container row for the queue has no current counterpart in either direction, and
+the queue's current cost is known only from the host toolchain.
+
 The rows are left in the ledger as they were measured, and the sweep is in its own file,
 rather than a stale row being overwritten by a number whose scope is different.
 
