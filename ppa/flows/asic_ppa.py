@@ -277,6 +277,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-merge", action="store_true",
                     help="do not write this run's rows into results/asic_ppa.csv (use with --param: an "
                          "override is an experiment, and the committed CSV keeps the default geometry)")
+    ap.add_argument("--csv", metavar="PATH", default=None,
+                    help="write this run's rows to PATH as a CSV with the parameter overrides in a "
+                         "'param' column. A geometry sweep has one row per parameter point, and the "
+                         "committed results/asic_ppa.csv keeps one row per block and PDK, so the "
+                         "experiment rows go to their own file")
     args = ap.parse_args(argv)
 
     toolchain = resolve_toolchain(args.toolchain)
@@ -335,6 +340,20 @@ def main(argv: list[str] | None = None) -> int:
                          "budget_row": budget_row, "caveat": caveat,
                          "status": "ok"})
 
+    if args.csv:
+        # The experiment rows: one row per (block, PDK, parameter) point, with the
+        # parameter override as its own column so a sweep is one file rather than
+        # one file per point.
+        path = pathlib.Path(args.csv)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fields = ["block", "pdk", "param", "clock_mhz", "cells", "dff_cells", "area_um2",
+                  "nand2_um2", "ge", "kge", "tool", "budget_row", "caveat", "status"]
+        with path.open("w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=fields)
+            w.writeheader()
+            for r in rows:
+                w.writerow({**r, "param": ";".join(args.param or [])})
+        print(f"wrote {path}")
     if args.no_merge:
         print("--no-merge: results/asic_ppa.csv left untouched")
         bad = [r for r in rows if r["status"] != "ok"]
