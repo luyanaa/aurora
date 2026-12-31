@@ -122,7 +122,7 @@ SOC_DEFS   ?=
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
         soc-prog-irq soc-irq \
-        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 \
+        ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 sim-mx-attn \
         sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
@@ -534,6 +534,18 @@ sim-core32:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core32 --Mdir $(BUILD)/obj_core32 \
 	  -o sim_core32 $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core32.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_core32/sim_core32
+
+# Tensor Milestone 4: online Softmax with a resident output accumulator on the reduced 8 x 8
+# tile.  The DMA fills the A/B panels, the MXU computes the score tile and then the P.V product,
+# and the RVV/SFU side keeps the running row max, the running row sum and the rescaling factors
+# in vector registers: the only probability block that ever exists is the 8 x 8 one the panel
+# needs, and the output accumulator stays resident in the matrix unit from the first chunk to
+# the last.  Outside `check` like `sim-core32`: a long program on the whole core.
+sim-mx-attn:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_attn --Mdir $(BUILD)/obj_mx_attn \
+	  -o sim_mx_attn $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_mx_attn.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_mx_attn/sim_mx_attn
 
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs

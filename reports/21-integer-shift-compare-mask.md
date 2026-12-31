@@ -2980,3 +2980,118 @@ one; neither is a target-stack timing number.  The VIQ's dependency bitmap
 assumes one live producer per physical register, which the RTL now asserts;
 a design that allowed two live producers of one register would need a
 multi-writer bitmap and is out of scope here.
+
+## 21.45 GEMM+Softmax milestone 4: attention with a resident output accumulator
+
+`verif/tb_sxrv_mx_attn.sv` (new, built by `make sim-mx-attn`, kept out of `make check`
+like `sim-core32` because it elaborates the eight-lane die geometry) runs a complete
+attention kernel on the MXU and the RVV/SFU engines with **no RTL change and no new
+instruction**: eight queries, twenty-four keys in three chunks of eight, head dimension
+eight, value dimension eight, all in TF32.
+
+### 21.45.1 What the program does
+
+The kernel is the textbook online attention, written so that the probability matrix is
+never materialized.  Only three things are kept: the running maximum `m`, the running
+sum `l` (eight numbers, one per query) and a **resident output accumulator** `O` that
+survives from the first chunk to the last.  The only probability block that ever exists
+is the 8 x 8 block of the chunk in hand, and it is consumed by the matrix unit as soon
+as it has been written.
+
+Per key chunk:
+
+1. **Four explicit panel descriptors.**  `dma.2d` moves `K^T` into the A0 panel buffer,
+   `Q^T` into B0, the chunk's probability block into A1 and `V` into B1 - one descriptor
+   each, 32-byte destination stride, 64-byte source stride, four-byte elements.  The
+   panel window is decoded from bits [11:10] of the destination offset, so the four
+   buffers are addressed by the descriptor itself.
+2. **The score tile.**  `vmmacc.k8` with the panel bit selecting the buffer pair computes
+   `C[key][query] = K . Q^T` in TF32 into a *cold* accumulator id, one per chunk, so each
+   chunk's pass starts from the zeroed SRAM home.
+3. **The readback and the online Softmax.**  Two `vmread`s bring the two half-tiles into
+   the VRF.  `vfredmax` (seed = the running maximum) reduces the tile to one shared
+   scalar, `vsfu.exp` produces the rescale factor `exp(m_old - m_new)` and the
+   probabilities `exp(score - m_new)`, and a two-step slide/add butterfly over each
+   half-tile reduces the eight rows to the eight per-query chunk sums, which are added
+   into `l`.
+4. **The value product.**  The probability block is written to memory as eight rows of
+   eight elements - the panel row of key *k* is exactly elements `8k..8k+7`, so the A1
+   panel needs no transpose - and the value pass `vmmacc.k8` accumulates
+   `O[query][value] += P . V` into the **resident** accumulator.  Between chunks the
+   accumulator is read back, multiplied by the shared rescale factor and written back
+   with two copy-on-write `vmwrite`s, and the resident version is what the next chunk
+   adds to.
+
+The score tile is *key major* (`C[key][query]`).  That orientation is what makes the P
+block a panel row for free; its cost is that the running maximum is one scalar for the
+whole tile instead of one per query.  With a shared shift `exp(s - m)` is
+mathematically identical for every query, so the chunk sum is eight numbers rather than
+eight vectors and the accumulator rescale is a plain scalar multiply rather than a
+per-row factor gather.
+
+### 21.45.2 The slot discipline
+
+There are two shadow slots and eight accumulators, and the schedule is what fits the
+accumulator into them.  The cold score accumulator takes a free slot and is flushed back
+to SRAM once its tile has been read (which frees the slot); the resident output
+accumulator holds the other one; the two copy-on-write `vmwrite`s of the rescaled
+accumulator each need a free slot of their own, and the `fence` between them is what
+publishes the first version.  The value pass then takes the slot the first `vmwrite`
+released.  The bench never has three live versions, and the tile map's
+`start_ready_o` (one pending version at a time) is respected by construction.
+
+### 21.45.3 The precision cost of the TF32 panel
+
+The matrix unit reads a panel as binary32 with thirteen mantissa bits ignored, so the
+probabilities that enter the value product are the TF32 truncation of the exponentials:
+a relative error of 2^-11 on each probability.  The reference models exactly that
+truncation - it is not a tolerance that hides the effect, it is the same operation the
+hardware performs - and the running sum `l` is *not* truncated, because the Softmax
+accumulated the exponentials in the vector register before the matrix unit ever saw
+them.  Measured on the bench: **max |P error| 1.201e-06** against the binary64
+reference exponentials (the SFU's published bound is 2^-12 relative) and **max |output
+error| 2.689e-05** against the binary64 online-Softmax reference.
+
+### 21.45.4 What the bench proves, and what it caught
+
+Thirteen checks, zero errors: the score tile equals the exact integer reference (the
+test data are small integers, so the TF32 dot product is exact), the probability block
+matches the reference exponentials, the normalized output matches the online-Softmax
+reference, the guard words around the output block were not written, the program ran
+without a fault, every instruction was accepted, the panel frontend committed twelve
+panels and aborted none, the copy engine and the matrix unit overlapped (52 cycles),
+the bridge moved bytes, and the reference needed a rescale in the later chunks.  Total
+143 999 cycles.
+
+Two faults in the bench itself were worth recording, because both are silent and both
+are easy to repeat:
+
+* **The panel sources must hold binary32 bit patterns, not integers.**  The matrix unit
+  reads a panel as binary32, so the integer 1 written as `0x00000001` is a denormal
+  (flushed to zero) and the integer -2 written as `0xFFFFFFFE` is a NaN.  The score
+  tile came back as a mixture of zeros and saturated maxima (`0x7F7FFFFF`) instead of
+  the exact dot products it was supposed to be, while every panel, commit and overlap
+  counter still looked healthy.
+* **The memory word is 64 bits wide and the elements are 4 bytes apart.**  A 64-bit
+  backdoor write of `{32'd0, value}` puts the value in the *high* half of the word, so
+  two neighbouring elements collide and one of them is lost - the panel then carries a
+  value every other element, which is a plausible-looking array of the right shape and
+  the wrong numbers.  The image is written with a read-modify-write of the 64-bit word.
+
+Two faults in the *checks* were of the same family: the score tile holds binary32, so
+the comparison is on the value and not on the bit pattern, and `pk32` returns a 32-bit
+half in the low word, so the sentinel comparison against a 64-bit constant could never
+succeed.
+
+### 21.45.5 Boundaries
+
+The kernel is a software-visible instruction sequence over the existing matrix, DMA and
+VFU/SFU engines: the Softmax runs between the two passes, so the chunk's probability
+block goes to memory and comes back through the copy engine.  A fused epilogue - the
+matrix unit publishing the exponentials into the VRF without the round trip - is still
+roadmap.  The maximum is shared by the whole tile (a consequence of the key-major
+orientation, and a deliberate choice rather than a limitation of the hardware).  The
+head dimension is the K depth of one pass, so a head dimension larger than eight would
+need the multi-block K loop the matrix stream already provides.  Target-node timing for
+this path remains unavailable for the same reason as everywhere else in this chapter:
+no target Liberty/SDC exists in this repository.

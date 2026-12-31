@@ -3196,3 +3196,45 @@ not yet been assigned OP-V decode entries or wired to a VRF streaming path; the 
 GEMM+Softmax kernel therefore remains a follow-on integration item, while the
 GEMM epilogue envelope is ready for element-wise SiLU/Sigmoid/exp2/sin/cos using
 the SFU.
+
+## 16.24 Attention on the explicit-panel path: milestone 4
+
+The full attention kernel - eight queries, twenty-four keys in three chunks, head and
+value dimension eight, TF32 - now runs on the explicit-panel DMA path described in
+§16.21, with no RTL change and no new instruction: four `dma.2d` descriptors per chunk
+(`A0 = K^T`, `B0 = Q^T`, `A1 = P`, `B1 = V`), one `vmmacc.k8` score pass into a cold
+accumulator, the VMRB bridge reading the two half-tiles into the VRF, the online Softmax
+reduced in the vector registers, and a value pass that accumulates into a **resident**
+output accumulator across all three chunks.  The probability matrix is never
+materialized: only the running maximum, the running sum and the resident accumulator
+are kept, and the only probability block that ever exists is the 8 x 8 block of the
+chunk in hand.
+
+The write-up, the measured numbers (13 checks, 0 errors; max |P error| 1.201e-06, max
+|output error| 2.689e-05; 52 cycles of DMA/MXU overlap) and the two silent
+test-authoring faults the machine exposed - a panel source written as integer bit
+patterns instead of binary32, and four-byte elements colliding inside the 64-bit
+memory word - are in [`21`](21-integer-shift-compare-mask.md) §21.45.
+
+What this adds to the panel path described earlier in this chapter:
+
+* the explicit-panel path (four buffers, one descriptor each, the panel bit of
+  `vmmacc` selecting the buffer pair) is now exercised by a *kernel* and not only by
+  a GEMM, which is what makes the residency rules - the cold accumulator per chunk, the
+  resident output accumulator, the copy-on-write rescale between chunks, and the fence
+  that publishes a version - visible as a schedule rather than as an invariant;
+* the TF32 panel format's precision cost is now measured on a real kernel: the matrix
+  unit drops thirteen mantissa bits when it unpacks a panel, so the probabilities that
+  enter the value product carry a 2^-11 relative error, and the reference models that
+  truncation instead of hiding it in a tolerance;
+* the key-major orientation (`C[key][query]`) is what makes the probability block a
+  panel row without a transpose, at the price of one shared maximum for the whole tile
+  instead of one per query.
+
+Boundaries: the Softmax is a software sequence between the two passes, so the chunk's
+probability block makes a round trip through memory; a fused epilogue that publishes the
+exponentials from the matrix unit into the VRF is still roadmap.  The head dimension is
+the K depth of one pass, so a head dimension above eight needs the multi-block K loop
+the matrix stream already provides.  Target-node timing for this path remains
+unavailable: no target Liberty/SDC exists in this repository, so the level counts
+elsewhere in this chapter are structure evidence only.

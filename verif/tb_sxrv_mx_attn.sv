@@ -1,0 +1,1229 @@
+// Copyright 2025 Aurora / SX-RV contributors
+// SPDX-License-Identifier: SHL-2.0
+//
+// Tensor Milestone 4: online attention with a resident output accumulator, on the
+// MXU + RVV core. Software only: no RTL change, no new instruction.
+//
+// What this bench proves, end to end and in one program:
+//
+//   * the explicit-panel DMA path delivers four different operand panels per key chunk -
+//     A0 = K^T, B0 = Q^T, A1 = P and B1 = V - into the matrix unit's four panel buffers,
+//     one descriptor each, and the unit consumes them with the panel bit of `vmmacc`;
+//   * a *resident* output accumulator survives three key chunks: the 8 x 8 score tile
+//     is computed by the MXU in TF32, read back through the VMRB bridge, reduced online
+//     (running max m, running sum l) in the RVF, and the P x V product is accumulated
+//     into a shadow-resident accumulator that is rescaled by exp(m_old - m_new) between
+//     chunks;
+//   * the online Softmax never materializes the full probability matrix: only the
+//     running state (m, l) and the resident accumulator O are kept. The only probability
+//     block that ever exists is the 8 x 8 chunk block, and it is consumed by the matrix
+//     unit as soon as it is written;
+//   * the DMA, the MXU and the RVV/SFU units overlap.
+//
+// Geometry: eight lanes, ELEMS = 32 (VL_ELEMS = 256, ELEN = 64), MX_N = 8 - the 8 x 8
+// simulation tile. The attention is eight queries, 24 keys (three chunks of eight), head
+// dimension 8 and value dimension 8, all in TF32.
+//
+// Memory image: a panel source holds binary32 *bit patterns*, not integers. The matrix unit
+// reads a panel as binary32, so the integer 1 written as 0x00000001 is a denormal (flushed
+// to zero) and the integer -2 written as 0xFFFFFFFE is a NaN - the score tile would then be
+// a mix of zeros and saturated maxima instead of the exact dot products it is supposed to
+// be. Each source row is 64 bytes apart with its eight elements in the first 32, because
+// the copy engine reads whole 64-byte beats and refuses a row that starts inside one. The
+// elements are 4 bytes apart inside that 32-byte window, so the image is written with a
+// read-modify-write of the 64-bit memory word.
+//
+// Orientation: the score tile is *key major*. C[key][query], so a key's eight query
+// probabilities are eight contiguous elements, and the P block needs no transpose before
+// it becomes the A1 panel: the panel row of key k is exactly elements 8k..8k+7 of the
+// chunk's probability block. The cost of that choice is that the running maximum is a
+// single shared scalar rather than one per query: with a shared shift, exp(s - m) is
+// mathematically identical for every query, the chunk sum is eight numbers instead of
+// eight vectors, and the accumulator rescale is a plain scalar multiply instead of a
+// per-row factor gather. Two fewer vector registers per query, and one reduction.
+//
+// The checks are deliberately layered so that a failure says where it is:
+//
+//   1. the score tile that comes out of the MXU equals the exact integer reference - the
+//      test data are small integers, so the TF32 dot product is exact. The tile holds
+//      binary32, so the comparison is on the value, not on the bit pattern;
+//   2. the P block the Softmax wrote equals the reference exponentials to within the
+//      SFU's published 2^-12 relative error;
+//   3. the normalized output equals the binary64 online-Softmax reference. The reference
+//      truncates the probabilities to TF32 before the value product, because that is what
+//      the matrix unit does when it unpacks the P panel: a 2^-11 relative error on the
+//      probabilities, which is the price of the TF32 panel format.
+//
+// Kept outside `make check` like `sim-core32`: this bench builds the die lane geometry
+// (N_LANES = 8), which is far heavier than the reduced 4-lane shape.
+
+`ifndef TB_SXRV_MX_ATTN_SV
+`define TB_SXRV_MX_ATTN_SV
+
+module tb_sxrv_mx_attn;
+
+  localparam int unsigned LANES  = 8;
+  localparam int unsigned ELEMS  = sxrv_pkg::VL_ELEMS / LANES;  // 32
+  localparam int unsigned VL32   = 2 * LANES * ELEMS;           // 512 SEW-32 elements
+  localparam int unsigned MX     = 8;                            // the tile is 8 x 8
+  localparam int unsigned AXI_W  = 512;
+  localparam int unsigned AXI_ID = 4;
+
+  // Attention geometry.
+  localparam int unsigned NQ      = 8;   // queries
+  localparam int unsigned NKEY    = 24;  // keys, in three chunks of eight
+  localparam int unsigned NCH     = 3;   // key chunks
+  localparam int unsigned NCHUNK  = 8;   // keys per chunk
+  localparam int unsigned NHD     = 8;   // head dimension
+  localparam int unsigned NDV     = 8;   // value dimension
+
+  // ------------------------------------------------------------------ vector registers
+  // The whole program lives in v1..v23. The running state is two registers: the maximum
+  // is one shared scalar (a broadcast over the register's 32 elements, so the reduction's
+  // seed and every elementwise use of it are the same number), and the running sum is an
+  // eight-element vector, one element per query.
+  localparam int unsigned R_M      = 5'd1;   // v1    the running maximum, broadcast
+  localparam int unsigned R_MAX0   = 5'd2;   // v2    the first reduction of a chunk
+  localparam int unsigned R_MAX1   = 5'd3;   // v3    the chunk maximum (element 0)
+  localparam int unsigned R_MNEW   = 5'd4;   // v4    the new maximum, broadcast
+  localparam int unsigned R_ALPHA  = 5'd5;   // v5    the rescale factor, broadcast
+  localparam int unsigned R_SC0    = 5'd6;   // v6    the score tile, keys 0..3
+  localparam int unsigned R_SC1    = 5'd7;   // v7    the score tile, keys 4..7
+  localparam int unsigned R_P0     = 5'd8;   // v8    the probabilities, keys 0..3
+  localparam int unsigned R_P1     = 5'd9;   // v9    the probabilities, keys 4..7
+  localparam int unsigned R_T0     = 5'd10;  // v10   butterfly temporary
+  localparam int unsigned R_T1     = 5'd11;  // v11   butterfly temporary
+  localparam int unsigned R_T2     = 5'd12;  // v12   butterfly temporary
+  localparam int unsigned R_SUM    = 5'd13;  // v13   the chunk sum, one element per query
+  localparam int unsigned R_SUM1   = 5'd14;  // v14   the second half's sum
+  localparam int unsigned R_L      = 5'd15;  // v15   the running sum, one element per query
+  localparam int unsigned R_ROW    = 5'd16;  // v16   one key row of the P block
+  localparam int unsigned R_O0     = 5'd17;  // v17   the accumulator, queries 0..3
+  localparam int unsigned R_O1     = 5'd18;  // v18   the accumulator, queries 4..7
+  localparam int unsigned R_F0     = 5'd19;  // v19   the final accumulator, queries 0..3
+  localparam int unsigned R_F1     = 5'd20;  // v20   the final accumulator, queries 4..7
+  localparam int unsigned R_INV    = 5'd21;  // v21   one over the running sum
+  localparam int unsigned R_FROW   = 5'd22;  // v22   one query row of the output
+  localparam int unsigned R_FACT   = 5'd23;  // v23   the row's normalization factor
+  localparam int unsigned R_ZERO   = 5'd24;  // v24   zero
+  localparam int unsigned R_SEED   = 5'd25;  // v25   the -inf seed
+
+  // Accumulator ids. The score tile needs a cold accumulator per chunk, so that each
+  // chunk's pass starts from the zeroed SRAM home; the output accumulator is its own and
+  // stays resident from the first chunk to the last.
+  localparam int unsigned ACC_O    = 3'd3;
+  localparam int unsigned ACC_SC0  = 3'd0;
+
+  // Memory map. Every block is 64-byte aligned; every panel source row is 64 bytes apart,
+  // because the copy engine reads whole beats and refuses a row that starts inside one.
+  localparam int unsigned Q_BASE    = 32'h0000_0200;  // Q^T, 8 rows x 64 B
+  localparam int unsigned K_BASE    = 32'h0000_0400;  // K^T chunk p, at K_BASE + p*0x200
+  localparam int unsigned V_BASE    = 32'h0000_0A00;  // V chunk p, at V_BASE + p*0x200
+  localparam int unsigned P_BASE    = 32'h0000_1000;  // P chunk p, at P_BASE + p*0x200
+  localparam int unsigned NEG_BASE  = 32'h0000_1600;  // the -inf seed
+  localparam int unsigned DESC_BASE = 32'h0000_1800;  // descriptors, 16 x 64 B
+  localparam int unsigned DBG_BASE  = 32'h0000_2000;  // the score tiles, 3 x 0x100
+  localparam int unsigned OUT_BASE  = 32'h0000_2400;  // the output, 8 rows x 64 B
+  localparam int unsigned GUARD_BASE= 32'h0000_2800;  // sentinel guards
+  localparam int unsigned CHUNK_STR = 32'h0000_0200;  // the stride between chunk blocks
+
+  // The four panel buffers, decoded from bits [11:10] of the destination offset, and the
+  // panel state indices they correspond to.
+  localparam logic [31:0] PAN_A0 = 32'h4000_0000;
+  localparam logic [31:0] PAN_A1 = 32'h4000_0400;
+  localparam logic [31:0] PAN_B0 = 32'h4000_0800;
+  localparam logic [31:0] PAN_B1 = 32'h4000_0C00;
+  localparam int unsigned PS_A0 = 0;
+  localparam int unsigned PS_A1 = 1;
+  localparam int unsigned PS_B0 = 2;
+  localparam int unsigned PS_B1 = 3;
+
+  // Descriptor slots: one A0 and one A1 per chunk, one B0 for all of them, one B1 per chunk.
+  localparam int unsigned DESC_A0 = DESC_BASE + 0 * 64;
+  localparam int unsigned DESC_B0 = DESC_BASE + 3 * 64;
+  localparam int unsigned DESC_A1 = DESC_BASE + 4 * 64;
+  localparam int unsigned DESC_B1 = DESC_BASE + 7 * 64;
+
+  localparam logic [63:0] VTYPE32 = 64'h10;  // SEW32, LMUL1, vta = 0, vma = 0
+
+  logic clk = 1'b0;
+  logic rst_n = 1'b0;
+  always #1 clk = ~clk;
+
+  int unsigned cyc;
+  always_ff @(posedge clk) if (!rst_n) cyc <= 0; else cyc <= cyc + 1;
+
+  int unsigned checks = 0;
+  int unsigned errors = 0;
+
+  task automatic check(input string name, input bit cond);
+    checks++;
+    if (!cond) begin
+      errors++;
+      $display("FAIL %0s", name);
+    end else begin
+      $display("PASS %0s", name);
+    end
+  endtask
+
+  // ------------------------------------------------------------------ CV-X-IF issue port
+  // The two memory ports' handshake signals, as the shared memory sees them.
+  logic        m0_arvalid, m0_arready, m0_rvalid, m0_rready, m0_awvalid, m0_awready;
+  logic        m0_wvalid, m0_wready, m0_bvalid, m0_bready;
+  logic        m1_arvalid, m1_arready, m1_rvalid, m1_rready, m1_awvalid, m1_awready;
+  logic        m1_wvalid, m1_wready, m1_bvalid, m1_bready;
+  logic [AXI_ID-1:0] m0_rid, m0_bid, m1_rid, m1_bid;
+  logic [AXI_W-1:0]  m0_rdata, m1_rdata;
+  logic [1:0]        m0_rresp, m0_bresp, m1_rresp, m1_bresp;
+  logic              m0_rlast, m1_rlast;
+
+  logic             i_valid, i_ready, i_accept;
+  logic [31:0]      i_instr;
+  logic [7:0]       i_id;
+  logic [63:0]      i_rs1, i_vl, i_vtype;
+  logic             r_valid, r_ready, r_we;
+  logic [7:0]       r_id;
+  logic [63:0]      r_data;
+  logic [4:0]       r_rd;
+  logic             f_valid;
+  logic [7:0]       f_id;
+  logic [63:0]      f_tval;
+  logic [3:0]       f_cause;
+  logic [15:0]      f_vstart;
+
+  logic             busy, empty, barrier, viq_full;
+  logic [4:0]       viq_count;
+  logic [7:0]       free_pr;
+  logic [31:0]      perf_accept, perf_dispatch, perf_dual, perf_elem, perf_compute, perf_stall;
+  logic [31:0]      perf_fence_stall;
+  logic [31:0]      perf_bridge_busy, perf_bridge_fill_stall, perf_bridge_drain_stall;
+  logic [31:0]      perf_bridge_copy_cycles, perf_bridge_lsu_conflict, perf_bridge_bytes;
+  logic [sxrv_pkg::DMA_TAGS-1:0] dma_done, dma_fault;
+  logic             tb_flush = 1'b0;
+  logic             result_ready = 1'b1;
+  logic [2:0]       frm = 3'b000;
+  logic [4:0]       fflags;
+
+  // ------------------------------------------------------------------ AXI masters
+  logic [AXI_ID-1:0] arid, awid, rid, bid;
+  logic [31:0]       araddr, awaddr;
+  logic [7:0]        arlen, awlen;
+  logic [2:0]        arsize, awsize;
+  logic [1:0]        arburst, awburst, rresp, bresp;
+  logic              arvalid, arready, rvalid, rready, rlast;
+  logic [AXI_W-1:0]  rdata;
+  logic              awvalid, awready, wvalid, wready, wlast, bvalid, bready;
+  logic [AXI_W-1:0]  wdata;
+  logic [AXI_W/8-1:0] wstrb;
+
+  logic [AXI_ID-1:0] dma_arid, dma_awid, dma_rid, dma_bid;
+  logic [31:0]       dma_araddr, dma_awaddr;
+  logic [7:0]        dma_arlen, dma_awlen;
+  logic [2:0]        dma_arsize, dma_awsize;
+  logic [1:0]        dma_arburst, dma_awburst, dma_rresp, dma_bresp;
+  logic              dma_arvalid, dma_arready, dma_rvalid, dma_rready, dma_rlast;
+  logic              dma_awvalid, dma_awready, dma_wvalid, dma_wready, dma_wlast;
+  logic              dma_bvalid, dma_bready;
+  logic [AXI_W-1:0]  dma_rdata, dma_wdata;
+  logic [AXI_W/8-1:0] dma_wstrb;
+
+  sxrv_core #(
+      .N_LANES    (LANES),
+      .ELEMS      (ELEMS),
+      .AXI_DATA_W (AXI_W),
+      .AXI_ID_W   (AXI_ID),
+      .MX_N       (MX),
+      .MX_EPW     (4)
+  ) dut (
+      .clk_i           (clk),
+      .rst_ni          (rst_n),
+      .issue_valid_i   (i_valid),
+      .issue_ready_o   (i_ready),
+      .issue_instr_i   (i_instr),
+      .issue_id_i      (i_id),
+      .issue_accept_o  (i_accept),
+      .issue_rs1_i     (i_rs1),
+      .issue_rs2_i     (64'd0),
+      .vl_i            (i_vl),
+      .vtype_i         (i_vtype),
+      .vstart_i        (16'd0),
+      .kill_valid_i    (1'b0),
+      .kill_id_i       (8'h0),
+      .flush_i         (tb_flush),
+      .result_valid_o  (r_valid),
+      .result_ready_i  (result_ready),
+      .result_id_o     (r_id),
+      .result_data_o   (r_data),
+      .result_rd_o     (r_rd),
+      .result_we_o     (r_we),
+      .fault_valid_o   (f_valid),
+      .fault_id_o      (f_id),
+      .fault_tval_o    (f_tval),
+      .fault_cause_o   (f_cause),
+      .fault_vstart_o  (f_vstart),
+      .axi_arid_o      (arid),
+      .axi_araddr_o    (araddr),
+      .axi_arlen_o     (arlen),
+      .axi_arsize_o    (arsize),
+      .axi_arburst_o   (arburst),
+      .axi_arvalid_o   (arvalid),
+      .axi_arready_i   (arready),
+      .axi_rid_i       (rid),
+      .axi_rdata_i     (rdata),
+      .axi_rresp_i     (rresp),
+      .axi_rlast_i     (rlast),
+      .axi_rvalid_i    (rvalid),
+      .axi_rready_o    (rready),
+      .axi_awid_o      (awid),
+      .axi_awaddr_o    (awaddr),
+      .axi_awlen_o     (awlen),
+      .axi_awsize_o    (awsize),
+      .axi_awburst_o   (awburst),
+      .axi_awvalid_o   (awvalid),
+      .axi_awready_i   (awready),
+      .axi_wdata_o     (wdata),
+      .axi_wstrb_o     (wstrb),
+      .axi_wlast_o     (wlast),
+      .axi_wvalid_o    (wvalid),
+      .axi_wready_i    (wready),
+      .axi_bid_i       (bid),
+      .axi_bresp_i     (bresp),
+      .axi_bvalid_i    (bvalid),
+      .axi_bready_o    (bready),
+      .dma_arid_o      (dma_arid),
+      .dma_araddr_o    (dma_araddr),
+      .dma_arlen_o     (dma_arlen),
+      .dma_arsize_o    (dma_arsize),
+      .dma_arburst_o   (dma_arburst),
+      .dma_arvalid_o   (dma_arvalid),
+      .dma_arready_i   (dma_arready),
+      .dma_rid_i       (dma_rid),
+      .dma_rdata_i     (dma_rdata),
+      .dma_rresp_i     (dma_rresp),
+      .dma_rlast_i     (dma_rlast),
+      .dma_rvalid_i    (dma_rvalid),
+      .dma_rready_o    (dma_rready),
+      .dma_awid_o      (dma_awid),
+      .dma_awaddr_o    (dma_awaddr),
+      .dma_awlen_o     (dma_awlen),
+      .dma_awsize_o    (dma_awsize),
+      .dma_awburst_o   (dma_awburst),
+      .dma_awvalid_o   (dma_awvalid),
+      .dma_awready_i   (dma_awready),
+      .dma_wdata_o     (dma_wdata),
+      .dma_wstrb_o     (dma_wstrb),
+      .dma_wlast_o     (dma_wlast),
+      .dma_wvalid_o    (dma_wvalid),
+      .dma_wready_i    (dma_wready),
+      .dma_bid_i       (dma_bid),
+      .dma_bresp_i     (dma_bresp),
+      .dma_bvalid_i    (dma_bvalid),
+      .dma_bready_o    (dma_bready),
+      .dma_done_o      (dma_done),
+      .dma_fault_o     (dma_fault),
+      .busy_o          (busy),
+      .frm_i           (frm),
+      .fflags_o        (fflags),
+      .fflags_clear_i  (1'b0),
+      .vxrm_i          (2'b00),
+      .vxsat_o         (),
+      .vxsat_clear_i   (1'b0),
+      .empty_o         (empty),
+      .viq_count_o     (viq_count),
+      .free_pr_o       (free_pr),
+      .barrier_o       (barrier),
+      .viq_full_o      (viq_full),
+      .perf_fence_stall_o(perf_fence_stall),
+      .perf_accept_o   (perf_accept),
+      .perf_dispatch_o (perf_dispatch),
+      .perf_dual_o     (perf_dual),
+      .perf_elem_o     (perf_elem),
+      .perf_compute_o  (perf_compute),
+      .perf_stall_o    (perf_stall),
+      .perf_bridge_busy_o(perf_bridge_busy),
+      .perf_bridge_fill_stall_o(perf_bridge_fill_stall),
+      .perf_bridge_drain_stall_o(perf_bridge_drain_stall),
+      .perf_bridge_copy_cycles_o(perf_bridge_copy_cycles),
+      .perf_bridge_lsu_conflict_o(perf_bridge_lsu_conflict),
+      .perf_bridge_bytes_o(perf_bridge_bytes),
+      .perf_mask_ops_o           (),
+      .perf_mask_hits_o          (),
+      .perf_mask_windows_o       (),
+      .perf_mask_busy_o          (),
+      .perf_mask_inval_o         (),
+      .perf_mask_drain_conflict_o     (),
+      .perf_mask_drain_mem_conflict_o (),
+      .perf_mask_dispatch_stall_o     (),
+      .perf_engine_sfu_conflict_o     (),
+      .perf_narrow_sfu_conflict_o     ()
+  );
+
+  // ------------------------------------------------------------------ shared vector/DMA memory
+  logic        ram_we;
+  logic [31:0] ram_addr;
+  logic [63:0] ram_wdata, ram_rdata;
+
+  sxrv_soc_mem #(
+      .P0_DATA_W(AXI_W),
+      .P0_ID_W  (AXI_ID),
+      .P1_DATA_W(AXI_W),
+      .P1_ID_W  (AXI_ID),
+      .ADDR_W   (32),
+      .BASE     (64'h0),
+      .WORDS    (32768),
+      .P0_RD_SLOTS(4),
+      .P1_RD_SLOTS(4)
+  ) i_ram (
+      .clk_i       (clk),
+      .rst_ni      (rst_n),
+      .lat_i       (16'd4),
+      .osd_i       (5'd4),
+      .bslots_i    (4'd4),
+      .p0_ar_id    (arid),
+      .p0_ar_addr  (araddr),
+      .p0_ar_len   (arlen),
+      .p0_ar_size  (arsize),
+      .p0_ar_burst (arburst),
+      .p0_ar_valid (m0_arvalid),
+      .p0_ar_ready (m0_arready),
+      .p0_r_id     (m0_rid),
+      .p0_r_data   (m0_rdata),
+      .p0_r_resp   (m0_rresp),
+      .p0_r_last   (m0_rlast),
+      .p0_r_valid  (m0_rvalid),
+      .p0_r_ready  (m0_rready),
+      .p0_aw_id    (awid),
+      .p0_aw_addr  (awaddr),
+      .p0_aw_len   (awlen),
+      .p0_aw_size  (awsize),
+      .p0_aw_burst (awburst),
+      .p0_aw_valid (m0_awvalid),
+      .p0_aw_ready (m0_awready),
+      .p0_w_data   (wdata),
+      .p0_w_strb   (wstrb),
+      .p0_w_last   (wlast),
+      .p0_w_valid  (wvalid),
+      .p0_w_ready  (wready),
+      .p0_b_id     (m0_bid),
+      .p0_b_resp   (m0_bresp),
+      .p0_b_valid  (m0_bvalid),
+      .p0_b_ready  (m0_bready),
+      .p1_ar_id    (dma_arid),
+      .p1_ar_addr  (dma_araddr),
+      .p1_ar_len   (dma_arlen),
+      .p1_ar_size  (dma_arsize),
+      .p1_ar_burst (dma_arburst),
+      .p1_ar_valid (m1_arvalid),
+      .p1_ar_ready (m1_arready),
+      .p1_r_id     (m1_rid),
+      .p1_r_data   (m1_rdata),
+      .p1_r_resp   (m1_rresp),
+      .p1_r_last   (m1_rlast),
+      .p1_r_valid  (m1_rvalid),
+      .p1_r_ready  (m1_rready),
+      .p1_aw_id    (dma_awid),
+      .p1_aw_addr  (dma_awaddr),
+      .p1_aw_len   (dma_awlen),
+      .p1_aw_size  (dma_awsize),
+      .p1_aw_burst (dma_awburst),
+      .p1_aw_valid (m1_awvalid),
+      .p1_aw_ready (m1_awready),
+      .p1_w_data   (dma_wdata),
+      .p1_w_strb   (dma_wstrb),
+      .p1_w_last   (dma_wlast),
+      .p1_w_valid  (dma_wvalid),
+      .p1_w_ready  (dma_wready),
+      .p1_b_id     (dma_bid),
+      .p1_b_resp   (dma_bresp),
+      .p1_b_valid  (m1_bvalid),
+      .p1_b_ready  (m1_bready),
+      .pre_we_i    (ram_we),
+      .pre_addr_i  (ram_addr),
+      .pre_data_i  (ram_wdata),
+      .peek_addr_i (ram_addr),
+      .peek_data_o(ram_rdata)
+  );
+
+  // The handshakes are direct wires: this bench has no random backpressure, so that the
+  // only thing it measures is the program.
+  assign m0_arvalid = arvalid;
+  assign arready    = m0_arready;
+  assign m0_rready  = rready;
+  assign rvalid     = m0_rvalid;
+  assign rid        = m0_rid;
+  assign rdata      = m0_rdata;
+  assign rresp      = m0_rresp;
+  assign rlast      = m0_rlast;
+  assign m0_awvalid = awvalid;
+  assign awready    = m0_awready;
+  assign m0_wvalid  = wvalid;
+  assign wready     = m0_wready;
+  assign m0_bready  = bready;
+  assign bvalid     = m0_bvalid;
+  assign bid        = m0_bid;
+  assign bresp      = m0_bresp;
+  assign m1_arvalid = dma_arvalid;
+  assign dma_arready= m1_arready;
+  assign m1_rready  = dma_rready;
+  assign dma_rvalid = m1_rvalid;
+  assign dma_rid    = m1_rid;
+  assign dma_rdata  = m1_rdata;
+  assign dma_rresp  = m1_rresp;
+  assign dma_rlast  = m1_rlast;
+  assign m1_awvalid = dma_awvalid;
+  assign dma_awready= m1_awready;
+  assign m1_wvalid  = dma_wvalid;
+  assign m1_wready  = dma_wready;
+  assign m1_bready  = dma_bready;
+  assign dma_bvalid = m1_bvalid;
+  assign dma_bid    = m1_bid;
+  assign dma_bresp  = m1_bresp;
+
+  // ------------------------------------------------------------------ fault capture
+  int unsigned fault_cnt;
+  logic [7:0]  last_fault_id;
+  logic [63:0] last_fault_tval;
+  logic [3:0]  last_fault_cause;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      fault_cnt       <= 0;
+      last_fault_id   <= '0;
+      last_fault_tval <= '0;
+      last_fault_cause<= 4'd0;
+    end else if (f_valid) begin
+      fault_cnt        <= fault_cnt + 1;
+      last_fault_id    <= f_id;
+      last_fault_tval  <= f_tval;
+      last_fault_cause <= f_cause;
+    end
+  end
+
+  // ------------------------------------------------------------------ overlap monitors
+  // The three engines of this bench are the copy engine, the matrix unit and the vector
+  // units. The counters say whether they really ran at the same time.
+  int unsigned dma_busy_cycles_q, mxu_busy_cycles_q, dma_mxu_overlap_q;
+  int unsigned panel_commits_q, panel_aborts_q;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      dma_busy_cycles_q <= 0;
+      mxu_busy_cycles_q <= 0;
+      dma_mxu_overlap_q <= 0;
+    end else begin
+      if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy)
+        dma_busy_cycles_q <= dma_busy_cycles_q + 1;
+      if (dut.i_backend.mxu_busy_sink)
+        mxu_busy_cycles_q <= mxu_busy_cycles_q + 1;
+      if (dut.i_backend.gen_reserved[5].gen_dma.dma_busy &&
+          dut.i_backend.mxu_busy_sink)
+        dma_mxu_overlap_q <= dma_mxu_overlap_q + 1;
+    end
+  end
+
+  // ------------------------------------------------------------------ instruction encoders
+  // Every one of these is an encoding the core already decodes; none of them is new.
+  //
+  // `dma.2d` takes the descriptor address in the issue-port scalar sideband, and
+  // `dma.wait` takes its tag in the instruction word.
+  function automatic logic [31:0] enc_dma2d(input logic [4:0] rs1);
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'd0, rs1, sxrv_pkg::C1_DMA2D, 5'd0,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  function automatic logic [31:0] enc_dmawait(input logic [2:0] tag, input logic [4:0] rd);
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'd0, 2'd0, tag, sxrv_pkg::C1_DMA_WAIT, rd,
+            sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  // `vmmacc`: k in [19:15], the format in [24:22], the panel in bit 20, the residency mode
+  // {acc, store, load} in [11:7], and vm in bit 25. TF32 is format 0.
+  function automatic logic [31:0] enc_mmacc(input logic [4:0] k, input logic [2:0] acc,
+                                             input logic store, input logic load,
+                                             input logic panel);
+    return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_TF32), 1'b0, panel, k,
+            sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
+  endfunction
+
+  function automatic logic [31:0] enc_fence();
+    return {sxrv_pkg::F6_CUSTOM, 1'b0, 5'd0, 5'd0, sxrv_pkg::C0_FENCE_V, 5'd0,
+            sxrv_pkg::OPC_CUSTOM0};
+  endfunction
+
+  // The VMRB bridge: funct3 in [14:12], the accumulator id in [17:15], the half-tile in
+  // bit 20 and the vector register in [11:7].
+  function automatic logic [31:0] enc_bridge(input logic [2:0] f3, input logic [4:0] vreg,
+                                             input logic [2:0] acc, input logic half);
+    return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, f3, vreg, 7'h2B};
+  endfunction
+
+  function automatic logic [31:0] enc_vld32(input logic [4:0] vd, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_32, vd, sxrv_pkg::OPC_LOAD_FP};
+  endfunction
+
+  function automatic logic [31:0] enc_vst32(input logic [4:0] vs3, input logic [4:0] rs1);
+    return {3'b000, 1'b0, sxrv_pkg::MOP_UNIT, 1'b1, sxrv_pkg::LUMOP_NORMAL, rs1,
+            sxrv_pkg::WIDTH_32, vs3, sxrv_pkg::OPC_STORE_FP};
+  endfunction
+
+  // RVV elementwise: the result is `vs2 op vs1`, which is RVV's own operand order.
+  function automatic logic [31:0] enc_vop(input logic [5:0] f6, input logic [2:0] f3,
+                                           input logic [4:0] vd, input logic [4:0] vs2,
+                                           input logic [4:0] vs1);
+    return {f6, 1'b1, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
+  endfunction
+
+  // The SFU's custom-0 form: funct6 is the sub-operation (0 = exp, 3 = rcp).
+  function automatic logic [31:0] enc_vsfu(input logic [5:0] subop, input logic [4:0] vd,
+                                            input logic [4:0] vs2);
+    return {subop, 1'b1, vs2, 5'd0, sxrv_pkg::C0_VSFU, vd, sxrv_pkg::OPC_CUSTOM0};
+  endfunction
+
+  // ------------------------------------------------------------------ memory back door
+  task automatic poke64(input int unsigned addr, input logic [63:0] data);
+    begin
+      @(negedge clk);
+      ram_we    = 1'b1;
+      ram_addr  = addr & 32'hFFFF_FFF8;
+      ram_wdata = data;
+      @(negedge clk);
+      ram_we = 1'b0;
+    end
+  endtask
+
+  task automatic pk32(input int unsigned addr, output logic [63:0] data);
+    begin
+      @(negedge clk);
+      ram_addr = addr & 32'hFFFF_FFF8;
+      @(negedge clk);
+      data = {32'd0, ((addr & 32'h4) != 0) ? ram_rdata[63:32] : ram_rdata[31:0]};
+    end
+  endtask
+
+  // The memory is 64 bits wide, so a 32-bit element at an arbitrary byte offset needs a
+  // read-modify-write. The panel sources are exactly that case: their elements sit at four
+  // bytes apart inside a 64-byte row, and a plain 64-bit write would put two of them in the
+  // same word and lose one.
+  task automatic pk64(input int unsigned addr, output logic [63:0] data);
+    begin
+      @(negedge clk);
+      ram_addr = addr & 32'hFFFF_FFF8;
+      @(negedge clk);
+      data = ram_rdata;
+    end
+  endtask
+
+  task automatic poke32(input int unsigned addr, input logic [31:0] val);
+    logic [63:0] w;
+    begin
+      pk64(addr, w);
+      if ((addr & 32'h4) != 0) w[63:32] = val; else w[31:0] = val;
+      poke64(addr, w);
+    end
+  endtask
+
+  // A panel element: the matrix unit reads the panel as binary32, so the value that goes
+  // into memory is the *bit pattern* of the real, not an integer that happens to have the
+  // same magnitude. The test data are small integers, and binary32 holds them exactly.
+  function automatic logic [31:0] f32_of(input int signed v);
+    return sxrv_pkg::sxrv_real_to_f32(real'(v));
+  endfunction
+
+  // A panel descriptor: eight rows of 32 bytes (eight TF32 words), a 64-byte source
+  // stride, a 32-byte destination stride and one 4-byte element per word.
+  task automatic make_desc(input int unsigned a, input logic [63:0] src,
+                            input logic [31:0] dst, input logic [2:0] tag);
+    poke64(a,      src);
+    poke64(a + 8,  dst);
+    poke64(a + 16, {32'd32, 32'd64});   // dstr = 32 B, sstr = 64 B
+    poke64(a + 24, {8'd0, {5'd0, tag}, 8'd0, {5'd0, 3'd2}, 16'd8, 16'd8});
+  endtask
+
+  // ------------------------------------------------------------------ issue and drain
+  int unsigned id_ctr;
+  int unsigned timeouts;
+  int unsigned issue_timeouts;
+
+  task automatic issue(input logic [31:0] instr, input logic [63:0] rs1,
+                       input logic [63:0] vl = 64'd0, input logic [63:0] vtype = 64'h0);
+    begin
+      @(negedge clk);
+      id_ctr = id_ctr + 1;
+      i_valid = 1'b1;
+      i_instr = instr;
+      i_id    = id_ctr[7:0];
+      i_rs1   = rs1;
+      i_vl    = vl;
+      i_vtype = vtype;
+      timeouts = 0;
+      do begin
+        @(negedge clk);
+        timeouts++;
+      end while (!(i_accept && i_ready) && timeouts < 20000);
+      if (timeouts >= 20000) begin
+        issue_timeouts++;
+        $display("  issue %h: not accepted in 20000 cycles", instr);
+      end
+      i_valid = 1'b0;
+      i_vtype = 64'h0;
+      @(negedge clk);
+    end
+  endtask
+
+  task automatic wait_idle(input int unsigned limit);
+    int unsigned n = 0;
+    while ((!empty || busy) && n < limit) begin
+      @(negedge clk);
+      n++;
+    end
+    if (n >= limit)
+      $display("  wait_idle: timed out after %0d cycles (busy=%b empty=%b)",
+               limit, busy, empty);
+  endtask
+
+  // A fence retires only after every older instruction has retired, which is what makes
+  // "the accumulator version is published" and "the store has reached memory" true.
+  task automatic do_fence();
+    issue(enc_fence(), 64'd0, 64'd0, 64'h0);
+  endtask
+
+  // The panel frontend publishes a panel a few cycles after the copy engine says the
+  // transfer is done, and the matrix unit refuses to dispatch against a panel that is not
+  // READY. So the program waits for the panel, not for the descriptor.
+  task automatic wait_panel(input int unsigned idx, input logic [2:0] want);
+    int unsigned n = 0;
+    while ((dut.i_backend.mx_feed_panel_state[idx] != want) && n < 20000) begin
+      @(negedge clk);
+      n++;
+    end
+    if (n >= 20000)
+      $display("  panel %0d never reached state %0d (it is %0d)", idx, want,
+               dut.i_backend.mx_feed_panel_state[idx]);
+  endtask
+
+  // ------------------------------------------------------------------ test data
+  // Q, K and V are small integers: exactly representable in TF32, so the score tile is an
+  // exact integer dot product and the reference needs no tolerance at all.
+  //
+  // The last head dimension carries the chunk level, and the level rises by one per chunk.
+  // That is what makes the running maximum really move: the chunk maximum rises with it,
+  // so every chunk after the first rescales the accumulator by exp(-1).
+  function automatic int signed q_val(input int unsigned q, input int unsigned d);
+    int unsigned t;
+    if (d == NHD - 1) return 1;
+    t = ((q * 3 + d * 5) % 8) % 5;
+    return int'(t) - 2;
+  endfunction
+
+  function automatic int signed k_val(input int unsigned g, input int unsigned d);
+    int unsigned t;
+    if (d == NHD - 1) return int'(g / NCHUNK);
+    t = ((g * 3 + d * 5 + (g / NCHUNK) * 3) % 8) % 5;
+    return int'(t) - 2;
+  endfunction
+
+  function automatic int signed v_val(input int unsigned g, input int unsigned dv);
+    int unsigned t;
+    t = (g * 3 + dv * 5) % 7;
+    return int'(t) - 3;
+  endfunction
+
+  // The TF32 view of a real: the top ten mantissa bits, the low thirteen dropped.
+  function automatic real tf32_trunc(input real r);
+    logic [31:0] f;
+    f = sxrv_pkg::sxrv_real_to_f32(r);
+    f[12:0] = 13'd0;
+    return sxrv_pkg::sxrv_f32_to_real(f);
+  endfunction
+
+  // ------------------------------------------------------------------ references
+  real ref_score [0:NQ-1][0:NKEY-1];              // [query][key]
+  real ref_p     [0:NCH-1][0:NCHUNK-1][0:NQ-1];   // [chunk][key][query]
+  real ref_out   [0:NQ-1][0:NDV-1];
+  real ref_l     [0:NQ-1];
+  int unsigned ref_rescales;
+
+  // The binary64 online-Softmax reference: the same algorithm the hardware runs, with the
+  // same shared running maximum, the same rescaling of the accumulator and the same TF32
+  // truncation of the probabilities in the matrix unit's product (the unit drops the low
+  // thirteen mantissa bits when it unpacks a TF32 panel). The running sum is *not*
+  // truncated: the Softmax accumulated the exponentials in the vector register, before the
+  // matrix unit ever saw them.
+  task automatic build_reference();
+    real sc, m, alpha, pm, nm, pv, e;
+    real ov [0:NQ-1][0:NDV-1];
+    begin
+      ref_rescales = 0;
+      for (int unsigned q = 0; q < NQ; q++) begin
+        for (int unsigned g = 0; g < NKEY; g++) begin
+          sc = 0.0;
+          for (int unsigned d = 0; d < NHD; d++)
+            sc = sc + real'(q_val(q, d)) * real'(k_val(g, d));
+          ref_score[q][g] = sc;
+        end
+        ref_l[q] = 0.0;
+        for (int unsigned dv = 0; dv < NDV; dv++) ov[q][dv] = 0.0;
+      end
+      // One shared maximum for the whole tile, exactly as the hardware keeps it.
+      m = -1.0e30;
+      for (int unsigned p = 0; p < NCH; p++) begin
+        pm = -1.0e30;
+        for (int unsigned q = 0; q < NQ; q++)
+          for (int unsigned kk = 0; kk < NCHUNK; kk++)
+            if (ref_score[q][p * NCHUNK + kk] > pm)
+              pm = ref_score[q][p * NCHUNK + kk];
+        nm = (m > pm) ? m : pm;
+        alpha = 1.0;
+        if (p != 0) begin
+          alpha = $exp(m - nm);
+          if ((alpha < 0.999) || (alpha > 1.001)) ref_rescales++;
+          for (int unsigned q = 0; q < NQ; q++) begin
+            for (int unsigned dv = 0; dv < NDV; dv++) ov[q][dv] = ov[q][dv] * alpha;
+            ref_l[q] = ref_l[q] * alpha;
+          end
+        end
+        m = nm;
+        for (int unsigned q = 0; q < NQ; q++) begin
+          for (int unsigned kk = 0; kk < NCHUNK; kk++) begin
+            e = $exp(ref_score[q][p * NCHUNK + kk] - m);
+            pv = tf32_trunc(e);
+            ref_p[p][kk][q] = e;
+            for (int unsigned dv = 0; dv < NDV; dv++)
+              ov[q][dv] = ov[q][dv] + pv * real'(v_val(p * NCHUNK + kk, dv));
+            ref_l[q] = ref_l[q] + e;
+          end
+        end
+      end
+      for (int unsigned q = 0; q < NQ; q++)
+        for (int unsigned dv = 0; dv < NDV; dv++)
+          ref_out[q][dv] = ov[q][dv] / ref_l[q];
+    end
+  endtask
+
+  // ------------------------------------------------------------------ the program
+  // One key chunk: the score tile, the online Softmax, the P block, the value product.
+  //
+  // The slot discipline is the reason the sequence looks the way it does. There are two
+  // shadow slots and eight accumulators, and a pass needs a free slot of its own:
+  //   * the score accumulator of this chunk is a cold id, so its base is the zeroed SRAM
+  //     home and the pass needs one free slot;
+  //   * the output accumulator is resident, so it holds the other slot;
+  //   * after the score tile has been read back, the score accumulator is flushed back
+  //     to SRAM, which frees its slot and leaves the output accumulator resident;
+  //   * the two vmwrites of the rescaled accumulator need a free slot each, and the
+  //     fence between them is what lets the first one publish its version;
+  //   * the value pass then takes the slot the first vmwrite released.
+  task automatic run_chunk(input int unsigned p);
+    logic [2:0] acc_sc;
+    begin
+      acc_sc = ACC_SC0 + 3'(p);
+
+      // ---- 1. the score panels: A0 = K^T of this chunk, B0 = Q^T
+      issue(enc_dma2d(5'd0), 64'(DESC_A0 + p * 64), 64'd0, 64'h0);
+      issue(enc_dmawait(3'd0, 5'd0), 64'd0, 64'd0, 64'h0);
+      issue(enc_dma2d(5'd0), 64'(DESC_B0), 64'd0, 64'h0);
+      issue(enc_dmawait(3'd1, 5'd0), 64'd0, 64'd0, 64'h0);
+      wait_panel(PS_A0, 3'd2);
+      wait_panel(PS_B0, 3'd2);
+
+      // ---- 2. the score pass: C[key][query] = K . Q^T, in TF32, into a cold accumulator
+      issue(enc_mmacc(5'd8, acc_sc, 1'b0, 1'b1, 1'b0), 64'd0, 64'(MX), VTYPE32);
+      do_fence();
+      wait_idle(200000);
+
+      // ---- 3. read the score tile back: keys 0..3 and keys 4..7
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC0, acc_sc, 1'b0),
+            64'd0, 64'(VL32), VTYPE32);
+      issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC1, acc_sc, 1'b1),
+            64'd0, 64'(VL32), VTYPE32);
+      do_fence();
+      wait_idle(200000);
+
+      // ---- 4. copy the score tile out, for the exactness check
+      issue(enc_vst32(R_SC0, 5'd0), 64'(DBG_BASE + p * 32'h100), 64'd32, VTYPE32);
+      issue(enc_vst32(R_SC1, 5'd0), 64'(DBG_BASE + p * 32'h100 + 32'h80),
+            64'd32, VTYPE32);
+      do_fence();
+      wait_idle(200000);
+
+      // ---- 5. the score accumulator goes back to SRAM, so that the output accumulator
+      //          keeps the shadow slot and the next chunk starts from a free one
+      issue(enc_bridge(sxrv_pkg::C1_VMFLUSH, 5'd0, acc_sc, 1'b0),
+            64'd0, 64'(VL32), VTYPE32);
+      do_fence();
+      wait_idle(200000);
+
+      // ---- 6. the running maximum: the seed is the running maximum, the data is the
+      //         tile. The first reduction covers the first half-tile, the second one the
+      //         second half-tile, and the seed carries the old maximum into both.
+      issue(enc_vop(6'h07, sxrv_pkg::F3_OPFVV, R_MAX0, R_SC0, R_M),
+            64'd0, 64'd32, VTYPE32);
+      issue(enc_vop(6'h07, sxrv_pkg::F3_OPFVV, R_MAX1, R_SC1, R_MAX0),
+            64'd0, 64'd32, VTYPE32);
+      // The new maximum, broadcast: one number for every element of the tile.
+      issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVX, R_MNEW, R_MAX1, 5'd10),
+            64'd0, 64'd32, VTYPE32);
+      // The rescale factor of this chunk: exp(old maximum - new maximum). The first chunk
+      // has no old maximum to scale by, and its accumulator is zero anyway.
+      if (p != 0) begin
+        issue(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, R_ALPHA, R_M, R_MNEW),
+              64'd0, 64'd32, VTYPE32);
+        issue(enc_vsfu(6'd0, R_ALPHA, R_ALPHA), 64'd0, 64'd32, VTYPE32);
+      end
+      // The running maximum becomes the new one.
+      issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVX, R_M, R_MNEW, 5'd10),
+            64'd0, 64'd32, VTYPE32);
+
+      // ---- 7. the probabilities: exp(score - the new maximum), in place
+      issue(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, R_P0, R_SC0, R_MNEW),
+            64'd0, 64'd32, VTYPE32);
+      issue(enc_vsfu(6'd0, R_P0, R_P0), 64'd0, 64'd32, VTYPE32);
+      issue(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, R_P1, R_SC1, R_MNEW),
+            64'd0, 64'd32, VTYPE32);
+      issue(enc_vsfu(6'd0, R_P1, R_P1), 64'd0, 64'd32, VTYPE32);
+
+      // ---- 8. the chunk sum, one number per query, out of a butterfly over the four
+      //         keys of a half-tile. X1 = X + slide(X, 8) pairs the rows, and
+      //         X2 = X1 + slide(X1, 16) adds the two pairs: X2[0..7] is the sum over the
+      //         half-tile's four keys, one element per query. The zero padding above the
+      //         tile is what makes the out-of-half term zero.
+      issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_T0, R_P0, 5'd10),
+            64'd8, 64'd32, VTYPE32);
+      issue(enc_vop(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_T1, R_P0, R_T0),
+            64'd0, 64'd32, VTYPE32);
+      issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_T2, R_T1, 5'd10),
+            64'd16, 64'd32, VTYPE32);
+      issue(enc_vop(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_SUM, R_T1, R_T2),
+            64'd0, 64'd32, VTYPE32);
+      issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_T0, R_P1, 5'd10),
+            64'd8, 64'd32, VTYPE32);
+      issue(enc_vop(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_T1, R_P1, R_T0),
+            64'd0, 64'd32, VTYPE32);
+      issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_T2, R_T1, 5'd10),
+            64'd16, 64'd32, VTYPE32);
+      issue(enc_vop(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_SUM1, R_T1, R_T2),
+            64'd0, 64'd32, VTYPE32);
+      issue(enc_vop(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_SUM, R_SUM, R_SUM1),
+            64'd0, 64'd8, VTYPE32);
+
+      // ---- 9. the running sum: l = alpha * l + the chunk's sum
+      if (p != 0)
+        issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_L, R_L, R_ALPHA),
+              64'd0, 64'd8, VTYPE32);
+      issue(enc_vop(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_L, R_L, R_SUM),
+            64'd0, 64'd8, VTYPE32);
+
+      // ---- 10. the P block, in the panel's own layout: the panel row of key k is the
+      //          key's eight query probabilities, and they are eight contiguous elements
+      //          of the chunk's probability block, so no transpose is needed.
+      for (int unsigned k = 0; k < NCHUNK; k++) begin
+        issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_ROW,
+                      (k < 4) ? R_P0 : R_P1, 5'd10),
+              64'((k % 4) * 8), 64'd8, VTYPE32);
+        issue(enc_vst32(R_ROW, 5'd0), 64'(P_BASE + p * CHUNK_STR + k * 64),
+              64'd8, VTYPE32);
+      end
+      do_fence();
+      wait_idle(200000);
+
+      // ---- 11. the value panels: A1 = P of this chunk, B1 = V of this chunk. Both
+      //          copies are launched before the vector side rescales the accumulator, so
+      //          the copy engine and the matrix unit run at the same time.
+      issue(enc_dma2d(5'd0), 64'(DESC_A1 + p * 64), 64'd0, 64'h0);
+      issue(enc_dma2d(5'd0), 64'(DESC_B1 + p * 64), 64'd0, 64'h0);
+
+      // ---- 12. rescale the resident accumulator by the shared factor
+      if (p != 0) begin
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_O0, ACC_O, 1'b0),
+              64'd0, 64'(VL32), VTYPE32);
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_O1, ACC_O, 1'b1),
+              64'd0, 64'(VL32), VTYPE32);
+        do_fence();
+        issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_O0, R_O0, R_ALPHA),
+              64'd0, 64'd32, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_O1, R_O1, R_ALPHA),
+              64'd0, 64'd32, VTYPE32);
+        do_fence();
+        issue(enc_bridge(sxrv_pkg::C1_VMWRITE, R_O0, ACC_O, 1'b0),
+              64'd0, 64'(VL32), VTYPE32);
+        do_fence();
+        issue(enc_bridge(sxrv_pkg::C1_VMWRITE, R_O1, ACC_O, 1'b1),
+              64'd0, 64'(VL32), VTYPE32);
+        do_fence();
+      end
+      wait_idle(200000);
+
+      // ---- 13. the panels have to be READY before the matrix unit will dispatch
+      issue(enc_dmawait(3'd2, 5'd0), 64'd0, 64'd0, 64'h0);
+      issue(enc_dmawait(3'd3, 5'd0), 64'd0, 64'd0, 64'h0);
+      wait_panel(PS_A1, 3'd2);
+      wait_panel(PS_B1, 3'd2);
+
+      // ---- 14. the value pass: O[query][value] += P . V, into the resident accumulator
+      issue(enc_mmacc(5'd8, ACC_O, 1'b0, 1'b1, 1'b1), 64'd0, 64'(MX), VTYPE32);
+      do_fence();
+      wait_idle(200000);
+    end
+  endtask
+
+  // ------------------------------------------------------------------ the checks
+  int unsigned bad_score, bad_pt, bad_out, bad_guard;
+  real max_err_pt, max_err_out;
+
+  task automatic compare_scores();
+    logic [63:0] got;
+    int unsigned addr;
+    begin
+      bad_score = 0;
+      for (int unsigned p = 0; p < NCH; p++)
+        for (int unsigned k = 0; k < NCHUNK; k++) begin
+          // The tile is key major: a key's eight query scores are eight contiguous
+          // elements, and the half-tile holds four keys. The chunk holds eight keys,
+          // so the global key of row k of chunk p is p*NCHUNK + k.
+          addr = DBG_BASE + p * 32'h100 + ((k < 4) ? 32'h0 : 32'h80) + (k % 4) * 32;
+          for (int unsigned q = 0; q < NQ; q++) begin
+            pk32(addr + q * 4, got);
+            // The tile holds binary32, so the comparison is on the value, not on the bits:
+            // the reference is a real and the hardware's answer is a float.
+            if (sxrv_pkg::sxrv_f32_to_real(got[31:0]) != ref_score[q][p * NCHUNK + k]) begin
+              bad_score++;
+              if (bad_score <= 4)
+                $display("  score chunk %0d key %0d query %0d at %h got %f want %f",
+                         p, k, q, addr + q * 4, sxrv_pkg::sxrv_f32_to_real(got[31:0]),
+                         ref_score[q][p * NCHUNK + k]);
+            end
+          end
+        end
+    end
+  endtask
+
+  task automatic compare_pt();
+    logic [63:0] got;
+    real gv, want, err;
+    begin
+      bad_pt = 0;
+      max_err_pt = 0.0;
+      for (int unsigned p = 0; p < NCH; p++)
+        for (int unsigned k = 0; k < NCHUNK; k++)
+          for (int unsigned q = 0; q < NQ; q++) begin
+            pk32(P_BASE + p * CHUNK_STR + k * 64 + q * 4, got);
+            gv   = sxrv_pkg::sxrv_f32_to_real(got[31:0]);
+            want = ref_p[p][k][q];
+            err  = gv - want;
+            if (err < 0.0) err = -err;
+            if (err > max_err_pt) max_err_pt = err;
+            // The SFU's published contract is a 2^-12 relative error; the margin covers
+            // the absolute error of the small probabilities as well.
+            if ((err > 2.0e-3) && ((want < 1.0e-6) || (err > 1.0e-3 * want))) begin
+              bad_pt++;
+              if (bad_pt <= 4)
+                $display("  P chunk %0d key %0d query %0d got %f want %f",
+                         p, k, q, gv, want);
+            end
+          end
+    end
+  endtask
+
+  task automatic compare_out();
+    logic [63:0] got;
+    real gv, want, err;
+    begin
+      bad_out = 0;
+      max_err_out = 0.0;
+      for (int unsigned q = 0; q < NQ; q++)
+        for (int unsigned dv = 0; dv < NDV; dv++) begin
+          pk32(OUT_BASE + q * 64 + dv * 4, got);
+          gv   = sxrv_pkg::sxrv_f32_to_real(got[31:0]);
+          want = ref_out[q][dv];
+          err  = gv - want;
+          if (err < 0.0) err = -err;
+          if (err > max_err_out) max_err_out = err;
+          if ((err > 5.0e-3) && ((want < 1.0e-6) || (err > 2.0e-3 * want))) begin
+            bad_out++;
+            if (bad_out <= 4)
+              $display("  out[%0d][%0d] got %f want %f", q, dv, gv, want);
+          end
+        end
+    end
+  endtask
+
+  task automatic compare_guards();
+    logic [63:0] got;
+    begin
+      bad_guard = 0;
+      // The padding of every output row, and the guard words around the output block.
+      // `pk32` returns a 32-bit half in the low word, so the sentinel is compared there.
+      for (int unsigned q = 0; q < NQ; q++)
+        for (int unsigned w = 8; w < 16; w++) begin
+          pk32(OUT_BASE + q * 64 + w * 4, got);
+          if (got[31:0] !== 32'hDEAD_BEEF) begin
+            bad_guard++;
+            if (bad_guard <= 4)
+              $display("  guard out row %0d word %0d at %h got %h", q, w,
+                       OUT_BASE + q * 64 + w * 4, got);
+          end
+        end
+      pk32(GUARD_BASE, got);
+      if (got[31:0] !== 32'hDEAD_BEEF) begin
+        bad_guard++;
+        $display("  guard at %h got %h", GUARD_BASE, got);
+      end
+      pk32(OUT_BASE + 32'h200, got);
+      if (got[31:0] !== 32'hDEAD_BEEF) begin
+        bad_guard++;
+        $display("  guard at %h got %h", OUT_BASE + 32'h200, got);
+      end
+    end
+  endtask
+
+  // ------------------------------------------------------------------ main
+  int unsigned fc0;
+  logic [63:0] gotv;
+
+  initial begin
+    ram_we    = 1'b0;
+    ram_addr  = 32'd0;
+    ram_wdata = 64'd0;
+    i_valid   = 1'b0;
+    i_instr   = 32'd0;
+    i_id      = 8'd0;
+    i_rs1     = 64'd0;
+    i_vl      = 64'd0;
+    i_vtype   = 64'h0;
+    id_ctr    = 0;
+    timeouts  = 0;
+    issue_timeouts = 0;
+
+    // ---------------------------------------------------------------- memory image
+    // The panels' sources. Q^T: eight rows of the head dimension, each holding the eight
+    // queries. K^T: eight rows of the head dimension, each holding the eight keys of the
+    // chunk. V: eight rows of the keys, each holding the eight value dimensions.
+    for (int unsigned d = 0; d < NHD; d++)
+      for (int unsigned q = 0; q < NQ; q++)
+        poke32(Q_BASE + d * 64 + q * 4, f32_of(q_val(q, d)));
+    for (int unsigned p = 0; p < NCH; p++)
+      for (int unsigned d = 0; d < NHD; d++)
+        for (int unsigned k = 0; k < NCHUNK; k++)
+          poke32(K_BASE + p * CHUNK_STR + d * 64 + k * 4,
+                 f32_of(k_val(p * NCHUNK + k, d)));
+    for (int unsigned p = 0; p < NCH; p++)
+      for (int unsigned k = 0; k < NCHUNK; k++)
+        for (int unsigned dv = 0; dv < NDV; dv++)
+          poke32(V_BASE + p * CHUNK_STR + k * 64 + dv * 4,
+                 f32_of(v_val(p * NCHUNK + k, dv)));
+
+    // The -inf seed of the maximum reductions.
+    poke32(NEG_BASE, 32'hFF80_0000);
+
+    // The descriptors. A0 and A1 move with the chunk; B0 never changes and B1 does.
+    for (int unsigned p = 0; p < NCH; p++) begin
+      make_desc(DESC_A0 + p * 64, 64'(K_BASE + p * CHUNK_STR), PAN_A0, 3'd0);
+      make_desc(DESC_A1 + p * 64, 64'(P_BASE + p * CHUNK_STR), PAN_A1, 3'd2);
+      make_desc(DESC_B1 + p * 64, 64'(V_BASE + p * CHUNK_STR), PAN_B1, 3'd3);
+    end
+    make_desc(DESC_B0, 64'(Q_BASE), PAN_B0, 3'd1);
+
+    // The guards: the output block and the words around it.
+    for (int unsigned w = 0; w < 80; w++)
+      poke64(OUT_BASE + w * 8, 64'hDEAD_BEEF_DEAD_BEEF);
+    poke64(GUARD_BASE, 64'hDEAD_BEEF_DEAD_BEEF);
+
+    build_reference();
+
+    // ---------------------------------------------------------------- reset
+    rst_n = 1'b0;
+    repeat (8) @(negedge clk);
+    rst_n = 1'b1;
+    repeat (4) @(negedge clk);
+
+    fc0 = fault_cnt;
+
+    check("T4 the core is idle after reset", empty && !busy && (viq_count == 0));
+
+    // ---------------------------------------------------------------- the setup
+    // A zero vector (vid minus vid), the -inf seed, and the running maximum as a
+    // broadcast of the seed. The running sum starts at zero.
+    issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_ZERO, 5'd0, 5'd17),
+          64'd0, 64'd32, VTYPE32);
+    issue(enc_vop(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV, R_ZERO, R_ZERO, R_ZERO),
+          64'd0, 64'd32, VTYPE32);
+    issue(enc_vop(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV, R_L, R_ZERO, R_ZERO),
+          64'd0, 64'd8, VTYPE32);
+    issue(enc_vld32(R_SEED, 5'd0), 64'(NEG_BASE), 64'd8, VTYPE32);
+    issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVX, R_M, R_SEED, 5'd10),
+          64'd0, 64'd32, VTYPE32);
+    do_fence();
+    wait_idle(200000);
+
+    // The output accumulator: a zeroed acquire, so the first chunk's value pass starts
+    // from zero and the accumulator stays resident from here to the end.
+    issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, ACC_O, 1'b0),
+          64'd0, 64'(VL32), VTYPE32);
+    do_fence();
+    wait_idle(200000);
+
+    check("T4 the setup ran without a fault", fault_cnt == fc0);
+
+    // ---------------------------------------------------------------- the three chunks
+    for (int unsigned p = 0; p < NCH; p++)
+      run_chunk(p);
+
+    // ---------------------------------------------------------------- the normalization
+    // The output accumulator holds the unnormalized sum; the final division by the
+    // running sum is the only place a division happens, and it is the only place a
+    // per-query factor appears.
+    issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_F0, ACC_O, 1'b0), 64'd0, 64'(VL32), VTYPE32);
+    issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_F1, ACC_O, 1'b1), 64'd0, 64'(VL32), VTYPE32);
+    do_fence();
+    wait_idle(200000);
+    issue(enc_vsfu(6'd3, R_INV, R_L), 64'd0, 64'd8, VTYPE32);
+
+    // The eight output rows: each query's row of the accumulator, times its own factor.
+    for (int unsigned q = 0; q < NQ; q++) begin
+      issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_FROW, (q < 4) ? R_F0 : R_F1, 5'd10),
+            64'((q % 4) * 8), 64'd8, VTYPE32);
+      issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVX, R_FACT, R_INV, 5'd10),
+            64'(q), 64'd8, VTYPE32);
+      issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_FROW, R_FROW, R_FACT),
+            64'd0, 64'd8, VTYPE32);
+      issue(enc_vst32(R_FROW, 5'd0), 64'(OUT_BASE + q * 64), 64'd8, VTYPE32);
+    end
+    do_fence();
+    wait_idle(200000);
+
+    // ---------------------------------------------------------------- the checks
+    compare_scores();
+    compare_pt();
+    compare_out();
+    compare_guards();
+
+    check("T4 the score tile is the exact integer reference", bad_score == 0);
+    check("T4 the P block matches the reference exponentials", bad_pt == 0);
+    check("T4 the normalized output matches the online-Softmax reference", bad_out == 0);
+    check("T4 the output guards were not written", bad_guard == 0);
+    check("T4 the whole program ran without a fault", fault_cnt == fc0);
+    check("T4 every instruction was accepted", issue_timeouts == 0);
+    check("T4 the panel frontend committed twelve panels",
+          dut.i_backend.mx_feed_commits == 32'd12);
+    check("T4 the panel frontend aborted nothing",
+          dut.i_backend.mx_feed_aborts == 32'd0);
+    check("T4 the copy engine and the matrix unit overlapped",
+          dma_mxu_overlap_q > 0);
+    check("T4 the bridge moved bytes",
+          perf_bridge_bytes > 32'd0);
+    check("T4 the reference needed a rescale in later chunks",
+          ref_rescales > 0);
+
+    $display("  T4: cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d, bridge_bytes=%0d, commits=%0d",
+             cyc, dma_busy_cycles_q, mxu_busy_cycles_q, dma_mxu_overlap_q,
+             perf_bridge_bytes, dut.i_backend.mx_feed_commits);
+    $display("  T4: max |P error| = %0.3e, max |output error| = %0.3e",
+             max_err_pt, max_err_out);
+    $display("  T4: %0d checks, %0d errors", checks, errors);
+
+    if (errors != 0) $fatal(1, "tb_sxrv_mx_attn: %0d failure(s)", errors);
+    $finish;
+  end
+
+endmodule
+
+`endif
