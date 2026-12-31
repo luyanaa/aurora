@@ -3039,10 +3039,10 @@ uses a dedicated one-entry slot (`start_c`/`wr_c`/`finish_c`): one fixed
 `{valid, tag, count}` slot suffices because at most one SFU arithmetic
 operation is in flight per lane, so the generic third producer column and its
 extra allocator are avoided.  At sky130 host mapping (`sxrv_groupscore`,
-200 MHz, 5 000 ps ABC target) the dedicated slot costs **34.1 kGE/lane, 40 442
-cells and 414 FF**, against the 26.8 kGE/lane, 31 166 cells and 400 FF before
+200 MHz, 5 000 ps ABC target) the dedicated slot costs **34.1 kGE/lane, 20 221
+cells and 414 FF**, against the 26.8 kGE/lane, 15 583 cells and 400 FF before
 the shared-port work (+7.3 kGE, +27.2%, 14 FF); a first generic third-port
-implementation cost 37.1 kGE/lane (44 292 cells), so the one-entry slot saves
+implementation cost 37.1 kGE/lane (22 146 cells), so the one-entry slot saves
 3.0 kGE/lane.  The extra cost is the added readiness query port plus slot
 comparators and is the measured PPA price of concurrent PWL SFU + VFU
 cross-lane execution.

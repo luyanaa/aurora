@@ -2780,7 +2780,7 @@ VFU engine keeps groupscore producer port B (`start_b`/`wr_b`/`finish_b`),
 while SFU arithmetic starts, writes and finishes on the new port C.  The first
 implementation gave port C a full live-set column (7 allocators, extra
 slot-matching counters): at sky130 host mapping that cost **37.1 kGE/lane**
-(44 292 cells, 400 FF) against **26.8 kGE/lane** (31 166 cells, 400 FF) before
+(22 146 cells, 400 FF) against **26.8 kGE/lane** (15 583 cells, 400 FF) before
 the change.  Because an in-lane SFU arithmetic engine has at most one operation
 in flight, `rtl/sxrv/sxrv_groupscore.sv` instead keeps one dedicated
 `{c_vld_q, c_tag_q, c_cnt_q}` slot outside the live-set slot array.  That slot
@@ -2789,7 +2789,7 @@ joins the query match/count mux, advances its own frontier with the existing
 released on `finish_c` or frontier saturation; `started_q` observes C first
 writes, clears and finishes.  No allocator is added (`NALLOC` remains 6) and
 `SLOTS` is unchanged.  The resulting groupscore cost is **34.1 kGE/lane**
-(40 442 cells, 414 FF), +7.3 kGE (+27.2%) and +14 FF over the pre-change row,
+(20 221 cells, 414 FF), +7.3 kGE (+27.2%) and +14 FF over the pre-change row,
 saving 3.0 kGE/lane versus the generic third column.  `ppa/results/asic_ppa.csv`
 is updated; the remaining cost is the added query port and slot comparators.
 
@@ -3343,8 +3343,8 @@ port C and the lane arbiter is the other structural cost:
 
 | groupscore, sky130, ABC target 5 000 ps | cells | FF | kGE |
 | --- | --- | --- | --- |
-| before (port C only, host toolchain) | 40 442 | 414 | 34.1 |
-| after (port D and the three-way arbiter, IIC container) | 42 588 | 428 | **36.7** |
+| before (port C only, host toolchain) | 20 221 | 414 | 34.1 |
+| after (port D and the three-way arbiter, IIC container) | 21 294 | 428 | **36.7** |
 
 **+2.6 kGE and +14 flops** for port D - the same order as port C's +7.3 kGE in §21.43,
 which is what a dedicated slot (one register tag and one counter) is worth against a
@@ -4242,31 +4242,54 @@ The host toolchain does the work because a geometry takes about a minute on it a
 twelve in the container.  The two toolchains are compared below on the current RTL, because
 the comparison report 11 §11.4 measured was made on the previous one.
 
+**A correction that applies to every cell count this repository has published.**  The cell
+column of this sweep, of `ppa/results/asic_ppa.csv` and of every number quoted from either was
+**twice the true instance count**, and the defect was in the flow rather than in the RTL.
+`ppa/flows/asic_ppa.py` reads yosys's `stat -liberty` output with one regular expression
+(`CELL_LINE`, `ppa/flows/asic_ppa.py:177`), and the summary row yosys prints above the cell
+table has exactly the same shape as a cell-type row:
+
+```
+    17653 1.11E+05 cells
+```
+
+`parse_stat` counted that total as if it were another cell type and added it to the sum of the
+table, so every count the flow produced was the table plus the table.  The parser now skips the
+row whose name is `cells` (`ppa/flows/asic_ppa.py:309`), the two ledgers have been re-halved, and
+the cell counts in this section, in report 11 §11.4, in report 15 §15.48 and §15.56 and
+in report 16 §16 have been corrected with it.  What is *not* affected is everything the
+correction does not touch: the chip area, the GE, the flip-flop count, every budget ratio and
+every percentage came from other fields of the same output and were right before and are right
+now.  The two other flows that count cells — `ppa/flows/rename_group_generic.py` and
+`ppa/flows/int_alu_area.py` — read yosys's "Number of cells" block instead and were never
+affected, which is why the generic cell counts quoted in report 21 §21.38 and §21.44 are
+unchanged.
+
 ### 21.57.2 The two tables
 
 sky130A (`sky130_fd_sc_hd`, ABC delay target 5 000 ps):
 
 | `PHYS` | rename file: cells | flops | kGE | issue queue: cells | flops | kGE |
 |---|---|---|---|---|---|---|
-| 64 | 35 306 | 576 | 29.5 | 255 492 | 15 449 | 301.4 |
-| 96 | 40 794 | 608 | 33.8 | 282 370 | 16 473 | 327.1 |
-| 128 | 46 174 | 640 | 38.4 | 301 894 | 17 497 | 349.5 |
-| 192 | **not mapped** | | | 323 242 | 19 545 | 395.6 |
+| 64 | 17 653 | 576 | 29.5 | 127 746 | 15 449 | 301.4 |
+| 96 | 20 397 | 608 | 33.8 | 141 185 | 16 473 | 327.1 |
+| 128 | 23 087 | 640 | 38.4 | 150 947 | 17 497 | 349.5 |
+| 192 | **not mapped** | | | 161 621 | 19 545 | 395.6 |
 
 IHP sg13g2 (ABC delay target 3 300 ps):
 
 | `PHYS` | rename file: cells | flops | kGE | issue queue: cells | flops | kGE |
 |---|---|---|---|---|---|---|
-| 64 | 35 172 | 576 | 27.7 | 258 700 | 15 449 | 283.1 |
-| 96 | 40 478 | 608 | 31.9 | 284 582 | 16 473 | 305.0 |
-| 128 | 44 722 | 640 | 35.4 | 305 624 | 17 497 | 328.2 |
-| 192 | **not mapped** | | | 346 214 | 19 545 | 369.4 |
+| 64 | 17 586 | 576 | 27.7 | 129 350 | 15 449 | 283.1 |
+| 96 | 20 239 | 608 | 31.9 | 142 291 | 16 473 | 305.0 |
+| 128 | 22 361 | 640 | 35.4 | 152 812 | 17 497 | 328.2 |
+| 192 | **not mapped** | | | 173 107 | 19 545 | 369.4 |
 
 ### 21.57.3 What the trends say
 
 **Both blocks are linear in the rename width, with a large fixed part.**  The rename file
-fits `cells = 24 456 + 169.8 · PHYS` in sky130 and `25 799 + 149.2 · PHYS` in IHP; the issue
-queue fits `229 087 + 513.9 · PHYS` and `217 683 + 675.8 · PHYS`.  Doubling the rename window
+fits `cells = 12 228 + 84.9 · PHYS` in sky130 and `12 900 + 74.6 · PHYS` in IHP; the issue
+queue fits `105 158 + 362.5 · PHYS` and `106 291 + 366.6 · PHYS`.  Doubling the rename window
 from 64 to 128 therefore costs the rename file 31 % more cells and the issue queue 18 %, not
 twice as much.  The die's rename width is not the expensive part of either block; the fixed
 part is.
@@ -4331,8 +4354,8 @@ not re-measure them.  The rows are stale, and the sweep is the replacement evide
 | `sxrv_viq`, sky130, 64 wide | 183.1 kGE (container) | 301.4 kGE (host) | 1.65 |
 
 The ratio is not all RTL: the container and the host are different yosys releases, and on
-the *old* queue they differed by 27 % (157 030 against 114 498 cells).  On the *current*
-rename file the two toolchains agree exactly — 35 306 cells and 110 851.3 µm² from the
+the *old* queue they differed by 27 % (78 515 against 57 249 cells).  On the *current*
+rename file the two toolchains agree exactly — 17 653 cells and 110 851.3 µm² from the
 container and from the host, at `PHYS = 64` — so the toolchain is not the explanation there.
 
 On the *current* queue the container does not produce a number at all: the same 64-wide

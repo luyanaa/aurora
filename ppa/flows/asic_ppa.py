@@ -144,6 +144,41 @@ BLOCKS = {
     "int_mac_csa_wrap": (["rtl/sxrv/sxrv_int_mul_csa.sv",
                           "verif/formal/int_mac_csa_wrap.sv"], [],
                          "shared-CSA multiply-add candidate (fused tree, low result)"),
+    # Implementation-variant sweep: the SFU's two datapath options (path B PWL vs path A
+    # micro-sequencer), the shared coefficient ROM, the group-score block and the register
+    # file.  SFU_MODE=0/1 selects the lane datapath; REGS overrides the register count.
+    "sxrv_sfu_lane": (["rtl/sxrv/sxrv_sfu_lane.sv", "rtl/sxrv/sxrv_sfu_range.sv",
+                       "rtl/sxrv/sxrv_sfu_pwl.sv", "rtl/sxrv/sxrv_sfu_pkg.sv"], [],
+                      "one lane's SFU datapath: path B's PWL arithmetic or path A's micro-sequencer; "
+                      "the shared coefficient ROM and the shared FP macro are outside this top"),
+    # The wrapper above picks its implementation with the enum parameter SFU_MODE, which
+    # slang cannot override with an integer; the two implementations are separate module
+    # names in the same file, so each is measured directly as its own top.
+    "sxrv_sfu_lane_pwl": (["rtl/sxrv/sxrv_sfu_lane.sv", "rtl/sxrv/sxrv_sfu_range.sv",
+                            "rtl/sxrv/sxrv_sfu_pwl.sv", "rtl/sxrv/sxrv_sfu_pkg.sv"], [],
+                           "path B (PWL) of one lane's SFU: the table arithmetic, the range checks "
+                           "and the address generation; the shared coefficient ROM and the shared "
+                           "FP macro are outside this top"),
+    "sxrv_sfu_lane_micro": (["rtl/sxrv/sxrv_sfu_lane.sv", "rtl/sxrv/sxrv_sfu_range.sv",
+                              "rtl/sxrv/sxrv_sfu_pwl.sv", "rtl/sxrv/sxrv_sfu_pkg.sv"], [],
+                             "path A (micro-sequenced) of one lane's SFU: the sequencer, the range "
+                             "checks and the shared-FP-macro interface; the FP macro itself is "
+                             "outside this top"),
+    "sxrv_sfu_coeff": (["rtl/sxrv/sxrv_sfu_coeff.sv", "rtl/sxrv/sxrv_sfu_pkg.sv"], [],
+                       "the shared coefficient ROM, 3456 entries of 64 bit; a memory macro in any "
+                       "real implementation"),
+    "sxrv_vrf": (["rtl/sxrv/sxrv_vrf.sv"], [],
+                 "one lane's register file as standard cells; a real implementation is an SRAM macro"),
+    # The matrix unit, for the concurrency estimate: the operand buffers, the tile map, the
+    # compute array and the accumulator pool, without the stream engine that feeds it.
+    "sxrv_mxu": (["rtl/sxrv/sxrv_mxu.sv", "rtl/sxrv/sxrv_mx_pkg.sv",
+                  "rtl/sxrv/sxrv_mx_operand.sv", "rtl/sxrv/sxrv_mx_tilemap.sv",
+                  "rtl/sxrv/sxrv_mx_block.sv", "rtl/sxrv/sxrv_mx_pe.sv",
+                  "rtl/sxrv/sxrv_mx_acc.sv", "rtl/sxrv/sxrv_mx_acc_pool.sv",
+                  "rtl/sxrv/sxrv_mx_group.sv", "rtl/sxrv/sxrv_mx_bridge.sv",
+                  "rtl/sxrv/sxrv_pkg.sv"], [],
+                 "the matrix unit: the operand buffers, the tile map, the compute array and the "
+                 "accumulator pool, without the DMA engine that feeds it"),
 }
 
 STAT_AREA = re.compile(r"Chip area for module '\\?(\w+)':\s+([0-9.]+)")
@@ -186,8 +221,14 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
     # much of the frontier is its query count, how much of the memory unit is its beat buffer - gets
     # an area answer without editing the RTL. A run with overrides is an experiment and says so in
     # the report; the committed CSV keeps the default-geometry rows.
-    g = "".join(f" -G {p}" for p in (params or []))
+    g = "".join(f" -G {p}" for p in (params or []) if p)
     lib = lib_path(pdk, toolchain)
+    # The netlist is named after the point it belongs to, so two parameter points of the same
+    # block do not overwrite each other's netlist: the geometry sweep measures PHYS=64..192 of
+    # one block, and the timing flow maps the same points again.
+    tag = ""
+    if params:
+        tag = "_" + "_".join(p.replace("=", "") for p in params if p)
     return "\n".join([
         # --allow-use-before-declare: three files in the RTL declare an identifier below its first
         # use, which Verilator accepts and SystemVerilog does not. Two of them (the lane and the FP
@@ -206,9 +247,25 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
         "setundef -zero",
         "opt_clean -purge",
         f"stat -liberty {lib}",
-        f"write_verilog -noattr -noexpr build/ppa/{top}_{pdk['nand2'].split('__')[0]}.v",
+        f"write_verilog -noattr -noexpr build/ppa/{netlist_name(top, params[0] if params else None, pdk)}",
         "",
     ])
+
+
+def netlist_name(top: str, param: str | None, pdk: dict | str) -> str:
+    """The file name of the mapped netlist for one (block, parameter, PDK) point.
+
+    Both the area flow and the timing flow need to agree on this, and both need the
+    parameter point in the name: one block is mapped at several geometries, and the
+    netlists of two points of the same block would otherwise overwrite each other.
+    """
+    if isinstance(pdk, str):
+        pdk = PDKS[pdk]
+    tag = ""
+    if param:
+        tag = "_" + param.replace("=", "")
+    lib = pdk["nand2"].split("__")[0]
+    return f"{top}{tag}_{lib}.v"
 
 
 def nand2_area(pdk: dict, measure: bool = True, toolchain: str = "docker") -> float:
@@ -255,6 +312,12 @@ def parse_stat(text: str) -> dict:
         if not m:
             continue
         n, name = int(m.group(1)), m.group(2)
+        # yosys's cell table is preceded by a summary line ("17653 1.11E+05 cells")
+        # that has the same shape as a cell row.  It is a total, not a cell type,
+        # and counting it doubled the cell count of every row this flow has ever
+        # written.
+        if name == "cells":
+            continue
         cells += n
         if re.search(r"(df|dlat|latch)", name):   # dfxtp, edfxtp, dfrtp, dlxtp, ...
             dff += n
@@ -277,6 +340,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-merge", action="store_true",
                     help="do not write this run's rows into results/asic_ppa.csv (use with --param: an "
                          "override is an experiment, and the committed CSV keeps the default geometry)")
+    ap.add_argument("--log-dir", metavar="PATH", default=None,
+                    help="where the per-point logs go (default ppa/logs). A run that measures the "
+                         "same block and parameter as an earlier one overwrites that run's log, so "
+                         "a second flow that needs the first one's log has to write somewhere else")
     ap.add_argument("--csv", metavar="PATH", default=None,
                     help="write this run's rows to PATH as a CSV with the parameter overrides in a "
                          "'param' column. A geometry sweep has one row per parameter point, and the "
@@ -291,7 +358,8 @@ def main(argv: list[str] | None = None) -> int:
     pdks = args.pdk or list(PDKS)
     blocks = args.block or list(BLOCKS)
     BUILD.mkdir(parents=True, exist_ok=True)
-    LOGS.mkdir(parents=True, exist_ok=True)
+    log_dir = pathlib.Path(args.log_dir) if args.log_dir else LOGS
+    log_dir.mkdir(parents=True, exist_ok=True)
     RESULTS.mkdir(parents=True, exist_ok=True)
 
     rows = []
@@ -308,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
             tag = ""
             if args.param:
                 tag = "_" + "_".join(p.replace("=", "") for p in args.param)
-            log = LOGS / f"asic_{pname}_{top}{tag}.{toolchain}.log"
+            log = log_dir / f"asic_{pname}_{top}{tag}.{toolchain}.log"
             if args.from_logs:
                 if not log.exists():
                     print(f"  {top}: no log for {pname}; skipped", flush=True)

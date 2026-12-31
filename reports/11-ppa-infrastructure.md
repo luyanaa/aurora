@@ -94,13 +94,31 @@ absolute µm² is not.
 
 | Block | Cells | Flops | mm² | kGE | Nearest budget row | Budget | Measured ÷ budget |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `sxrv_rat` | 20 542 | 704 | 0.077 | **20.5** | `sxrv/rename_file` | 22 | 0.93 |
-| `sxrv_viq` | 119 496 | 8 100 | 0.547 | **145.8** | `sxrv/viq_array` | 95 | 1.53 |
-| `sxrv_sequencer` (rat + viq + dispatch) | 124 062 | 8 474 | 0.559 | **148.8** | rename + viq + dispatcher | 145 | 1.03 |
-| `sxrv_l2tlb` | 57 820 | 5 268 | 0.308 | **82.1** | `sxrv/shared_l2tlb` | 260 | 0.32 |
-| `sxrv_vtype_cache` | 2 360 | 342 | 0.015 | **4.0** | integration row, not yet in RTL | — | — |
-| `sxrv_macrofusion` | 84 | 0 | 0.0003 | **0.1** | integration row, not yet in RTL | — | — |
-| `sxrv_store_gate` | 64 | 8 | 0.0004 | **0.1** | integration row, not yet in RTL | — | — |
+| `sxrv_rat` | 10 271 | 704 | 0.077 | **20.5** | `sxrv/rename_file` | 22 | 0.93 |
+| `sxrv_viq` | 59 748 | 8 100 | 0.547 | **145.8** | `sxrv/viq_array` | 95 | 1.53 |
+| `sxrv_sequencer` (rat + viq + dispatch) | 62 031 | 8 474 | 0.559 | **148.8** | rename + viq + dispatcher | 145 | 1.03 |
+| `sxrv_l2tlb` | 28 910 | 5 268 | 0.308 | **82.1** | `sxrv/shared_l2tlb` | 260 | 0.32 |
+| `sxrv_vtype_cache` | 1 180 | 342 | 0.015 | **4.0** | integration row, not yet in RTL | — | — |
+| `sxrv_macrofusion` | 42 | 0 | 0.0003 | **0.1** | integration row, not yet in RTL | — | — |
+| `sxrv_store_gate` | 32 | 8 | 0.0004 | **0.1** | integration row, not yet in RTL | — | — |
+
+**A correction to the cell column, and to nothing else in the table.**  The cell counts above
+were **twice the true instance count**, and the reason was in the flow rather than in the RTL.
+`ppa/flows/asic_ppa.py` reads yosys's `stat -liberty` output with one regular expression, and the
+summary row yosys prints above the cell table has exactly the same shape as a cell-type row:
+
+```
+    17653 1.11E+05 cells
+```
+
+The parser counted that total as if it were another cell type and then added it to the sum of the
+table, so every count the flow has ever written was the table plus the table.  The parser now
+skips the row whose name is `cells` (`ppa/flows/asic_ppa.py:309`) and the ledger has been
+re-halved.  The area, the flop count, the kGE and every ratio in the table came from other fields
+of the same output and were never affected, so only the absolute instance counts move, and each of
+them moves by exactly a factor of two.  The two other flows that count cells —
+`ppa/flows/rename_group_generic.py` and `ppa/flows/int_alu_area.py` — read yosys's "Number of
+cells" block instead and were never affected.
 
 Four readings, in order of confidence:
 
@@ -135,8 +153,8 @@ reading is "the row was written for a more complete block than exists today": th
 carry forward is the measured one for what is written, with the arbiter and merge logic
 counted separately when it is built.
 
-`macrofusion` and `store_gate` at ~0.1 kGE deserve a warning rather than a table row: 84 and
-64 cells are the *matcher* and the *comparator*, not the integration. Their budget rows cover
+`macrofusion` and `store_gate` at ~0.1 kGE deserve a warning rather than a table row: 42 and
+32 cells are the *matcher* and the *comparator*, not the integration. Their budget rows cover
 the CVA6-side wiring that does not exist in this tree yet, so the flow deliberately reports no
 ratio for them (`budget_row` is empty) instead of a number that looks like a 250× saving.
 `ppa/tools/check_results.py` prints the same table and only flags a ratio when the comparison

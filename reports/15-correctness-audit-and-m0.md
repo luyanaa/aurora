@@ -3806,9 +3806,19 @@ Two failures came out first, and both are worth recording because they are failu
 
 | variant | cells | flops | kGE |
 | --- | --- | --- | --- |
-| `fb7eaad^` — 4-bit incarnation tag, 64-bit vl comparison | 166 594 | 8 381 | **189.8** |
-| `fb7eaad` — 12-bit transaction id, wrap guard | 176 756 | 8 585 | **198.5** |
-| `fb7eaad` + saturated 12-bit vl key | 157 030 | 8 777 | **183.1** |
+| `fb7eaad^` — 4-bit incarnation tag, 64-bit vl comparison | 83 297 | 8 381 | **189.8** |
+| `fb7eaad` — 12-bit transaction id, wrap guard | 88 378 | 8 585 | **198.5** |
+| `fb7eaad` + saturated 12-bit vl key | 78 515 | 8 777 | **183.1** |
+
+**Correction to the cell column.**  Every cell count in this report that came from
+`ppa/flows/asic_ppa.py` was **twice the true instance count**: the flow's parser counted yosys's
+"17653 1.11E+05 cells" summary row as if it were a cell type and added it to the sum of the
+cell table, so every count it produced was the table plus the table.  The parser now skips that
+row, the ledger has been re-halved, and the cell counts in this report have been halved with it.
+The area, the flop counts, the kGE, the budget ratios and every percentage were read from other
+fields of the same output and are unaffected.  The generic cell counts in §15.47 and §15.48
+come from `ppa/flows/rename_group_generic.py`, which reads a different part of yosys's output and
+was never affected.
 
 The transaction id costs **+8.7 kGE** and 204 flops. Sixteen extra bits per entry is 192 flops, worth
 about one kGE; the rest is the wrap guard's sixteen 16-bit comparators and the wider muxing of the
@@ -3819,7 +3829,7 @@ hypothesis and the hypothesis was *wrong in its size*: the chaining test compare
 consumer's `vl`, it runs for every pair in the queue, and `vl` is 64 bits wide — 256 pairs of 52-bit
 comparators, which by arithmetic should have been most of the block. Substituting a saturated 12-bit
 key (`sxrv_pkg::sxrv_vl_key`; 2048 is VLMAX at SEW 8, so anything above it clamps to the same register
-and is the same length for the purpose) returns **15.4 kGE and 19 726 cells** — 7.8% of the block, not
+and is the same length for the purpose) returns **15.4 kGE and 9 863 cells** — 7.8% of the block, not
 the 30% the arithmetic suggested. The estimate was wrong because a synthesis tool does not build a
 64-bit equality where the high bits are provably constant, and the entry's `vl` is bounded by the
 configuration register it came from. Worth doing, worth measuring, and not the answer it looked like.
@@ -3831,8 +3841,8 @@ Net: the queue is **6.7 kGE smaller** than before this turn despite the wider ta
 | top | cells | flops | kGE |
 | --- | --- | --- | --- |
 | `sxrv_rat` | — | — | 20.5 |
-| `sxrv_viq` standalone | 157 030 | 8 777 | 183.1 |
-| `sxrv_sequencer` (rat + viq + dispatcher) | 162 496 | 9 167 | **184.1** |
+| `sxrv_viq` standalone | 78 515 | 8 777 | 183.1 |
+| `sxrv_sequencer` (rat + viq + dispatcher) | 81 248 | 9 167 | **184.1** |
 
 The sequencer contains the register file and the queue, so it must cost at least their sum, and
 20.5 + 183.1 is 203.6. It measures 184.1. The 19.5 kGE difference is not an error: `synth -flatten`
@@ -4514,13 +4524,13 @@ The last row is the one this section fixes, and it is the one worth fixing first
 
 ```
 sky130: NAND2 = 3.7536 um2, ABC target 5000 ps
-  sxrv_groupscore: 53636 cells, 448 FF, 169709.0 um2 = 45212 GE = 45.2 kGE
+  sxrv_groupscore: 26818 cells, 448 FF, 169709.0 um2 = 45212 GE = 45.2 kGE
 ```
 
 Sky130, 130 nm, a 200 MHz ABC target, one lane's frontier without the register file it gates, and
 **448 flip-flops** - which is the point of the number. The element-readiness scoreboard is
 `NQ` queries over `ELEMS_PER_LANE` granules at up to `ELEMS_PER_LANE` outstanding steps, and its cost
-is 53 636 mapped cells for those 448 bits of state: 120 cells per bit of state. It is almost all
+is 26 818 mapped cells for those 448 bits of state: 60 cells per bit of state. It is almost all
 comparison and priority logic.
 
 Against the ledger:
@@ -4593,7 +4603,7 @@ other tool-readiness defect in this RTL:
 
 ```
 sxrv_hblsu, sky130, 130 nm, 200 MHz ABC target
-86 538 cells, 17 255 FF, 690 105.6 um2 = 183 852 GE = 183.9 kGE
+43 269 cells, 17 255 FF, 690 105.6 um2 = 183 852 GE = 183.9 kGE
 ```
 
 | block | measured (sky130) | budget row | ratio |
@@ -4675,8 +4685,8 @@ is its `NQ` parameter:
 
 | `NQ` | cells | area (µm²) | kGE | against the 46 kGE lane row |
 | --- | --- | --- | --- | --- |
-| 5 (default) | 53 636 | 169 709 | 45.2 | 0.98 |
-| 3 | 52 608 | 163 263 | **43.5** | **0.95** |
+| 5 (default) | 26 818 | 169 709 | 45.2 | 0.98 |
+| 3 | 26 304 | 163 263 | **43.5** | **0.95** |
 
 Two queries out of five cost **1.7 kGE**, which is 3.7% of the frontier and 0.4% of the execution
 ledger. So the tracking logic is not several comparators expensive because it runs several queries; it
@@ -4693,8 +4703,8 @@ be claimed:
 
 | `sxrv_hblsu` | cells | FF | kGE |
 | --- | --- | --- | --- |
-| `ST_FIFO = BEATS` = 32 (default) | 86 538 | 17 255 | 183.9 |
-| `ST_FIFO = 8` (`--param ST_FIFO=8`) | 55 428 | 9 031 | **105.6** |
+| `ST_FIFO = BEATS` = 32 (default) | 43 269 | 17 255 | 183.9 |
+| `ST_FIFO = 8` (`--param ST_FIFO=8`) | 27 714 | 9 031 | **105.6** |
 
 So **78.3 kGE - 43% of the memory unit - is the depth of the write beat buffer**, and 8 224 of its
 17 255 flip-flops. That is the lever §15.57.3 hypothesised and could not price; it is now priced, and it
@@ -4728,8 +4738,8 @@ every time, because the beat arrays `opt_mem_priority` holds are half the size:
 
 | `sxrv_hblsu` | cells | FF | kGE |
 | --- | --- | --- | --- |
-| `LANES = 2` (`--param LANES=2`) | 47 770 | 8 725 | **97.2** |
-| `LANES = 4` (default) | 86 538 | 17 255 | 183.9 |
+| `LANES = 2` (`--param LANES=2`) | 23 885 | 8 725 | **97.2** |
+| `LANES = 4` (default) | 43 269 | 17 255 | 183.9 |
 
 That is 1.89x the area for twice the lanes, so the unit is very nearly linear in lane count with a small
 fixed cost - the useful thing to know before choosing a lane count for an area-constrained point, which
@@ -4885,9 +4895,9 @@ parameter instead of a coincidence.
 
 | depth | cells | FF | kGE | store `vl=128`, latency 4 |
 | --- | --- | --- | --- | --- |
-| 2 | 69 834 | 13 151 | **144.9** | 60 cycles |
-| 4 (default) | 86 724 | 17 255 | **183.7** | 56 cycles |
-| 8 | 116 596 | 25 455 | **261.8** | 56 cycles |
+| 2 | 34 917 | 13 151 | **144.9** | 60 cycles |
+| 4 (default) | 43 362 | 17 255 | **183.7** | 56 cycles |
+| 8 | 58 298 | 25 455 | **261.8** | 56 cycles |
 
 The arithmetic closes: a beat of depth is `LANES x EPB x ELEM_BITS = 4 x 8 x 64 = 2 048` bits, and the
 measured differences are 4 104 FF for two beats and 8 200 FF for four - the same buffer plus eight
@@ -4929,11 +4939,11 @@ minutes per point and needs no RTL change:
 
 | `PHYS` | cells | FF | kGE |
 | --- | --- | --- | --- |
-| 24 | 19 952 | 168 | **17.1** |
-| 64 (default) | 53 636 | 448 | **45.2** |
-| 192 | 161 148 | 1 344 | **135.4** |
+| 24 | 9 976 | 168 | **17.1** |
+| 64 (default) | 26 818 | 448 | **45.2** |
+| 192 | 80 574 | 1 344 | **135.4** |
 
-Linear to three significant figures: **0.705 kGE, 840 cells and 7 flip-flops per tracked register**
+Linear to three significant figures: **0.705 kGE, 420 cells and 7 flip-flops per tracked register**
 (17.1 -> 45.2 is 0.703 kGE per register, 45.2 -> 135.4 is 0.705). The 64-register point reproduces the
 committed `ppa/results/asic_ppa.csv` row cell for cell, which is the control that the parameter's default
 is the machine that ships.
@@ -4948,12 +4958,12 @@ arithmetic was off by a factor of three in the direction that made the target ma
 
 **What that does to item 2.** Item 2's criteria were "granularity 2 at least 8 kGE below 45.2,
 granularity 4 at least 14 below". At 45.2 kGE the whole per-register `step` chain - ten steps of a 7-bit
-compare-and-increment, 840 cells per register - is 53 636 cells. A mask-accumulate frontier *adds* state
+compare-and-increment, 420 cells per register - is 26 818 cells. A mask-accumulate frontier *adds* state
 (§15.59.1: 8 bits per register at granularity 2, 9 at 4) and replaces that compare with a
 pending-mask update plus a group compare, so the 8 kGE saving it was asked for is a claim about relative
 cell counts that the sweep above does not support: the saving would have to come out of a chain that is
-already 840 cells per register wide, while the alternative below removes 640 of those cells per register
-outright.
+already 420 cells per register wide, while the alternative below removes 40 of the 64 entries
+outright - 12 165 cells, 45 % of the block.
 
 **The axis that dominates it.** If cost is 0.705 kGE per tracked register, then *how many registers are
 tracked* is worth more than *how finely each one is tracked*, and unlike granularity it costs no chaining
@@ -5009,8 +5019,8 @@ seven ports x 24 tag comparators and one count select each, not 64 x 24 of anyth
 
 | | cells | FF | kGE |
 | --- | --- | --- | --- |
-| one entry per register (`NSLOT = PHYS`) | 53 636 | 448 | 45.2 |
-| live set, 24 entries | **29 306** | **400** | **25.6** |
+| one entry per register (`NSLOT = PHYS`) | 26 818 | 448 | 45.2 |
+| live set, 24 entries | **14 653** | **400** | **25.6** |
 
 **19.6 kGE, 43% of the block**, against a criterion of 12 kGE: met with 7.6 kGE to spare. The flip-flop
 count closes arithmetically as well - 64 `started` bits plus 24 entries of (1 valid + 6 tag + 7 count) =
