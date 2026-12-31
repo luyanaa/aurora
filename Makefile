@@ -121,7 +121,7 @@ SOC_DEFS   ?=
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
-        soc-prog-irq soc-irq soc-prog-order soc-order \
+        soc-prog-irq soc-irq soc-prog-order soc-order sim-cvxif-wb \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 sim-mx-attn \
         sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
@@ -546,6 +546,32 @@ sim-mx-attn:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mx_attn --Mdir $(BUILD)/obj_mx_attn \
 	  -o sim_mx_attn $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_mx_attn.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_mx_attn/sim_mx_attn
+
+# The CV-X-IF write-back collision bench (overlay/patches/0010).  It instantiates the
+# *patched* CVA6 cvxif_fu, so it needs a materialised tree: `soc-target` applies every
+# overlay patch to $(CVA6_TREE) and is the step that produces it.  The collision is the
+# one CVA6's single X_WB port cannot express - a rejected issue and a returning result in
+# the same cycle - so the bench drives the patched module directly with CVA6's own packed
+# result typedefs.
+sim-cvxif-wb: soc-target
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) -DSXRV_CVXIF \
+	  +incdir+rtl/sxrv +incdir+$(CVA6_TREE)/core/include \
+	  -Ideps/cva6/vendor/pulp-platform/obi/include \
+	  -Ideps/cva6/vendor/pulp-platform/common_cells/include \
+	  -Ideps/cva6/vendor/pulp-platform/axi/include \
+	  -Ideps/cva6/core/cvfpu/src \
+	  --top-module tb_sxrv_cvxif_wb --Mdir $(BUILD)/obj_cvxif_wb -o sim_cvxif_wb \
+	  deps/cva6/core/cvfpu/src/common_cells/src/cf_math_pkg.sv \
+	  deps/cva6/vendor/pulp-platform/obi/src/obi_pkg.sv \
+	  deps/cva6/core/include/config_pkg.sv \
+	  deps/cva6/config/target/cv32a60x/rtl_cfg_pkg.sv \
+	  deps/cva6/core/include/riscv_pkg.sv deps/cva6/core/cvfpu/src/fpnew_pkg.sv \
+	  deps/cva6/vendor/pulp-platform/axi/src/axi_pkg.sv \
+	  deps/cva6/core/include/ariane_pkg.sv \
+	  deps/cva6/core/include/build_config_pkg.sv \
+	  $(CVA6_TREE)/core/cvxif_fu.sv verif/tb_sxrv_cvxif_wb.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_cvxif_wb/sim_cvxif_wb
 
 # The VRF -> matrix operand bypass: `vmpanel.v` moves a vector register into an operand panel
 # without touching memory at all, and the bench proves it by watching the AXI buses and the
