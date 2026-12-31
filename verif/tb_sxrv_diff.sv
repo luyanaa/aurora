@@ -3612,6 +3612,7 @@ module tb_sxrv_diff;
         localparam logic [31:0] WR_OLD64  = 32'h8000_7000;
         localparam logic [31:0] WR_OUT64  = 32'h8000_7800;
         localparam logic [31:0] WR_SEED64 = 32'h8000_8000;
+        localparam logic [31:0] WR_V0SAVE = 32'h8000_9000;
         logic [63:0] ru, rv, got64;
         logic [31:0] wv, exp32, got32;
         logic [15:0] ev;
@@ -3789,6 +3790,43 @@ module tb_sxrv_diff;
         check("targeted: vfwredusum SEW16 LMUL2 promotes to FP32 and preserves tail",
               bad == 0);
 
+        // (D2) vfwredusum.vs SEW16->FP32 LMUL2 with the seed register being v0
+        // (vs1 = 0).  This is the exact encoding the custom FP8 BF16 conversion
+        // used to steal, so it is the functional proof that the standard
+        // vfwredusum.vs is what funct6 0x31 means now.  v0 is a legal seed even
+        // though it is also the mask register, so its mask content is saved and
+        // restored around the case.
+        vset_config(64'd256, 8'hD8); // SEW64 LMUL1, one whole register
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd0, 5'd10), 64'(WR_V0SAVE),
+                   64'd0, unused_k, lok_k);
+        vset_config(64'd1, 8'hD0); // SEW32 LMUL1
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd0, 5'd10), 64'(WR_SEED),
+                   64'd0, unused_k, lok_k);
+        vset_config(64'd1100, 8'hC9); // SEW16 LMUL2 ta,ma
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_16, 5'd4, 5'd10), 64'(WR_S16),
+                   64'd0, unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WR_OLD32),
+                   64'd0, unused_k, lok_k);
+        vset_config(64'd1100, 8'h09); // SEW16 LMUL2 vta=0 vma=0
+        issue_word(enc_vop(6'h31, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd0),
+                   64'd0, 64'd0, unused_k, lok_k);
+        vset_config(64'd512, 8'hD0);
+        issue_word(enc_vstw(sxrv_pkg::WIDTH_32, 5'd2, 5'd10), 64'(WR_OUT32),
+                   64'd0, unused_k, lok_k);
+        bad = 0;
+        exp32 = sxrv_pkg::sxrv_real_to_f32(827.5);
+        for (k = 0; k < 512; k++) begin
+          rd32(WR_OUT32 + 4*k, got32);
+          wv = (k == 0) ? exp32 : (32'hA500_0000 + 32'(k));
+          if (got32 !== wv) bad++;
+        end
+        check("targeted: vfwredusum with the seed in v0 reduces and preserves the tail",
+              bad == 0);
+        vset_config(64'd256, 8'hD8); // put the mask register back
+        issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd0, 5'd10), 64'(WR_V0SAVE),
+                   64'd0, unused_k, lok_k);
+
         // (E) vfwredosum.vs SEW32->FP64 LMUL2, VL=600 crossing the source
         // register; ordered FP64 scalar result and 64-bit old-tail preservation.
         for (k = 0; k < 600; k++)
@@ -3806,7 +3844,7 @@ module tb_sxrv_diff;
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(WR_SEED64), 64'd0,
                    unused_k, lok_k);
         vset_config(64'd600, 8'h11);
-        issue_word(enc_vop(6'h33, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
+        issue_word(enc_vop(6'h32, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
                    64'd0, 64'd0, unused_k, lok_k);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(WR_OUT64), 64'd0,
@@ -3825,7 +3863,7 @@ module tb_sxrv_diff;
         vset_config(64'd4, 8'h19); // SEW64 LMUL2
         issue_expect_fault(enc_vop(6'h30, sxrv_pkg::F3_OPIVV, 5'd2, 5'd4, 5'd6),
                            "SEW64 integer widening reduction");
-        issue_expect_fault(enc_vop(6'h33, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
+        issue_expect_fault(enc_vop(6'h32, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
                            "SEW64 FP widening reduction");
         vset_config(64'd600, 8'h11);
         csr_write(sxrv_pkg::CSR_VSTART, 64'd1);
@@ -3896,7 +3934,7 @@ module tb_sxrv_diff;
         check("targeted: LMUL2 SEW16 vf8cvtw.f16 crosses passes and preserves old tail",
               bad_cf == 0);
 
-        // (2) LMUL2 SEW16 vf8cvtw.bf16 (funct6 0x31, vs1=0) stays on the
+        // (2) LMUL2 SEW16 vf8cvtw.bf16 (its own reserved funct6) stays on the
         // conversion route rather than the widening FP reduction, VL=1050.
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
@@ -3919,7 +3957,7 @@ module tb_sxrv_diff;
           ram_tb_addr = CF_OUT + 32'(k); #1;
           if (ram_tb_rdata !== cfexp) bad_cf++;
         end
-        check("targeted: LMUL2 SEW16 vf8cvtw.bf16 keeps conversion 0x31 semantics",
+        check("targeted: LMUL2 SEW16 vf8cvtw.bf16 keeps its conversion semantics",
               bad_cf == 0);
 
         // (3) LMUL2 SEW16 vf8cvtn.f16: two wide source registers -> one narrow

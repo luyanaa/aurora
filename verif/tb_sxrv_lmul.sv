@@ -32,6 +32,13 @@ module tb_sxrv_lmul;
     return {f6, 1'b1, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
   endfunction
 
+  // Is this funct6 one of the codes RVV 1.0 leaves reserved in the OPFVV map?
+  // A custom instruction may only live there: reusing an allocated code would
+  // give a standard instruction the wrong meaning.
+  function automatic logic opfvv_reserved(input logic [5:0] f6);
+    return ((f6 >= 6'h33) && (f6 <= 6'h37)) || (f6 == 6'h3E) || (f6 == 6'h3F);
+  endfunction
+
   function automatic logic [31:0] enc_vnclip_wi(input logic [4:0] vd, input logic [4:0] vs2,
                                                input logic [4:0] imm);
     return {sxrv_pkg::F6_VNCLIP, 1'b1, vs2, imm, sxrv_pkg::F3_OPIVI, vd,
@@ -282,7 +289,7 @@ module tb_sxrv_lmul;
       logic [63:0] vf = vt(3'b010, 3'b111);
       logic [31:0] opi, opf, conv31, wide31;
       opi   = enc_vop(6'h30, F3_OPIVV, 5'd5, 5'd2, 5'd7);
-      opf   = enc_vop(6'h33, F3_OPFVV, 5'd5, 5'd2, 5'd7);
+      opf   = enc_vop(6'h32, F3_OPFVV, 5'd5, 5'd2, 5'd7);
       check("widening int reduction groups are dest1/src2=2/src1=1",
             sxrv_instr_group_ok(opi, v2) &&
             (sxrv_instr_groups(opi, v2).dst_n == 4'd1) &&
@@ -303,15 +310,22 @@ module tb_sxrv_lmul;
             (sxrv_instr_groups(opf, v2).src2_n == 4'd2) &&
             (sxrv_instr_groups(opf, v2).src1_n == 4'd1) &&
             sxrv_cross_op(opf) == XOP_RED_FP && sxrv_is_widening_red(opf));
-      // The custom FP8 BF16 conversion keeps OPFVV funct6 0x31 with vm=1 and
-      // vs1=0; masked or nonzero-seed forms are the standard widening FP sum.
+      // The FP8 conversion group lives in reserved OPFVV funct6 space, so the
+      // standard widening FP sum reductions keep their standard codes: 0x31 is
+      // vfwredusum.vs whatever the seed register is, and 0x32 is vfwredosum.vs.
       conv31 = enc_vop(6'h31, F3_OPFVV, 5'd2, 5'd1, 5'd0);
       wide31 = enc_vop(6'h31, F3_OPFVV, 5'd2, 5'd1, 5'd5);
-      check("OPFVV 0x31 vm=1 vs1=0 stays as FP8 conversion route",
-            sxrv_decode(conv31).op == OP_VSFU && sxrv_cross_op(conv31) == XOP_NONE);
+      check("OPFVV 0x31 vm=1 vs1=0 is the standard widening FP sum, not a conversion",
+            sxrv_decode(conv31).op == OP_VALU &&
+            sxrv_cross_op(conv31) == XOP_RED_FP && sxrv_is_widening_red(conv31) &&
+            !sxrv_is_fp8cvt(conv31));
       check("OPFVV 0x31 nonzero seed routes to widening FP reduction",
             sxrv_decode(wide31).op == OP_VALU &&
-            sxrv_cross_op(wide31) == XOP_RED_FP && sxrv_is_widening_red(wide31));
+            sxrv_cross_op(wide31) == XOP_RED_FP && sxrv_is_widening_red(wide31) &&
+            !sxrv_is_fp8cvt(wide31));
+      check("OPFVV 0x30 and 0x32 are not FP8 conversions",
+            !sxrv_is_fp8cvt(enc_vop(6'h30, F3_OPFVV, 5'd2, 5'd1, 5'd0)) &&
+            !sxrv_is_fp8cvt(enc_vop(6'h32, F3_OPFVV, 5'd2, 5'd1, 5'd0)));
     end
 
     // FP8 conversion group sizing, alignment and overlap for LMUL>1 and
@@ -377,13 +391,18 @@ module tb_sxrv_lmul;
             (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd2, 5'd0), vf_16).dst_n == 4'd1) &&
             (sxrv_instr_groups(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0), vf_32).src2_n == 4'd1));
       opbf = enc_vop(F6_VF8CVTW_BF16, F3_OPFVV, 5'd4, 5'd2, 5'd0);
-      opred = enc_vop(F6_VF8CVTW_BF16, F3_OPFVV, 5'd4, 5'd2, 5'd5);
-      check("BF16 widen 0x31 vs1=0 is FP8 conversion; nonzero vs1 is reduction",
+      opred = enc_vop(6'h31, F3_OPFVV, 5'd4, 5'd2, 5'd5);
+      check("BF16 widen at its reserved code is an FP8 conversion; 0x31 is the reduction",
             sxrv_is_fp8cvt(opbf) && sxrv_is_fp8cvt_widen(opbf) &&
             sxrv_instr_group_ok(opbf, v2_16) &&
             (sxrv_instr_groups(opbf, v2_16).dst_n == 4'd2) &&
             (sxrv_instr_groups(opbf, v2_16).src2_n == 4'd1) &&
-            !sxrv_is_fp8cvt(opred) && sxrv_is_widening_red(opred));
+            !sxrv_is_fp8cvt(opred) && sxrv_is_widening_red(opred) &&
+            sxrv_cross_op(opred) == XOP_RED_FP);
+      check("FP8 group uses only reserved OPFVV funct6 codes",
+            opfvv_reserved(F6_VF8CVTW_F16) && opfvv_reserved(F6_VF8CVTW_BF16) &&
+            opfvv_reserved(F6_VF8CVTW_F32) && opfvv_reserved(F6_VF8CVTN_F32) &&
+            opfvv_reserved(F6_VF8CVTN_F16) && opfvv_reserved(F6_VF8CVTN_BF16));
     end
 
     // Indexed load/store group sizing: data group LMUL, offset group EMUL =

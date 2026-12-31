@@ -563,9 +563,9 @@ module tb_sxrv_fp8cvt;
           string oname;
           bit is_bf;
           case (o)
-            0: begin fo = 6'h30; wout = 2; oname = "f16"; is_bf = 1'b0; end
-            1: begin fo = 6'h31; wout = 2; oname = "bf16"; is_bf = 1'b1; end
-            default: begin fo = 6'h32; wout = 4; oname = "f32"; is_bf = 1'b0; end
+            0: begin fo = sxrv_pkg::F6_VF8CVTW_F16; wout = 2; oname = "f16"; is_bf = 1'b0; end
+            1: begin fo = sxrv_pkg::F6_VF8CVTW_BF16; wout = 2; oname = "bf16"; is_bf = 1'b1; end
+            default: begin fo = sxrv_pkg::F6_VF8CVTW_F32; wout = 4; oname = "f32"; is_bf = 1'b0; end
           endcase
           for (int unsigned i = 0; i < 256; i++) src_bytes[i] = 8'(i);
           for (int unsigned i = 0; i < 256; i++) begin
@@ -673,7 +673,7 @@ module tb_sxrv_fp8cvt;
           poke_src(src_a, NF*4);
           raw_load(5'd1, src_a, (NF*4 + 7)/8);
           clear_flags();
-          issue(enc_cvt(6'h34, 1'b1, 5'd2, 5'd1), 64'(invs_v), 64'(NF),
+          issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1), 64'(invs_v), 64'(NF),
                 vt(32, 1'b1, e5));
           wait_idle();
           check($sformatf("B narrow f32 %s inv=%s no fault",
@@ -726,7 +726,7 @@ module tb_sxrv_fp8cvt;
         poke_src(src_a, 4);
         raw_load(5'd1, src_a, 1);
         clear_flags();
-        issue(enc_cvt(6'h34, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd1, vt(32, 1'b1, e5));
+        issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd1, vt(32, 1'b1, e5));
         wait_idle();
         check($sformatf("B flags NaN-only %s is NV (0x10)",
                         e5 ? "e5m2" : "e4m3"), fflags == 5'h10);
@@ -737,7 +737,7 @@ module tb_sxrv_fp8cvt;
         poke_src(src_a, 4);
         raw_load(5'd1, src_a, 1);
         clear_flags();
-        issue(enc_cvt(6'h34, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd1, vt(32, 1'b1, e5));
+        issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd1, vt(32, 1'b1, e5));
         wait_idle();
         check($sformatf("B flags saturation-only %s is NX (0x01)",
                         e5 ? "e5m2" : "e4m3"), fflags == 5'h01);
@@ -748,7 +748,7 @@ module tb_sxrv_fp8cvt;
         poke_src(src_a, 4);
         raw_load(5'd1, src_a, 1);
         clear_flags();
-        issue(enc_cvt(6'h34, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd1, vt(32, 1'b1, e5));
+        issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd1, vt(32, 1'b1, e5));
         wait_idle();
         check($sformatf("B flags exact %s is 0",
                         e5 ? "e5m2" : "e4m3"), fflags == 5'h00);
@@ -795,7 +795,7 @@ module tb_sxrv_fp8cvt;
           poke_src(src_a, NH*2);
           raw_load(5'd1, src_a, (NH*2 + 7)/8);
           clear_flags();
-          issue(enc_cvt(6'h35, 1'b1, 5'd2, 5'd1), 64'(invs_v), 64'(NH),
+          issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_F16, 1'b1, 5'd2, 5'd1), 64'(invs_v), 64'(NH),
                 vt(16, 1'b1, e5));
           wait_idle();
           check($sformatf("B narrow f16 %s inv=%s no fault",
@@ -850,7 +850,7 @@ module tb_sxrv_fp8cvt;
             poke_src(src_a, NH*2);
             raw_load(5'd1, src_a, (NH*2 + 7)/8);
             clear_flags();
-            issue(enc_cvt(6'h36, 1'b1, 5'd2, 5'd1), 64'(invs_v), 64'(NH),
+            issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_BF16, 1'b1, 5'd2, 5'd1), 64'(invs_v), 64'(NH),
                   vt(16, 1'b1, e5));
             wait_idle();
             check($sformatf("B narrow bf16 %s inv=%s no fault",
@@ -875,21 +875,21 @@ module tb_sxrv_fp8cvt;
     begin : cap_fault
       logic [31:0] bad;
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h30, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'd0, 64'd513, vt(16, 1'b1, 1'b0));
       wait_idle();
       check("C widen f16 vl=513 faults cause 2 tval=instr",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad));
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h31, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_BF16, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'd0, 64'd513, vt(16, 1'b1, 1'b1));
       wait_idle();
       check("C widen bf16 vl=513 faults cause 2 tval=instr",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad));
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h32, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'd0, 64'd257, vt(32, 1'b1, 1'b0));
       wait_idle();
       check("C widen f32 vl=257 faults cause 2 tval=instr",
@@ -897,14 +897,14 @@ module tb_sxrv_fp8cvt;
             (last_fault_tval[31:0] === bad));
       // narrowing beyond input capacity is likewise refused
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h34, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'h3F800000, 64'd257, vt(32, 1'b1, 1'b0));
       wait_idle();
       check("C narrow f32 vl=257 faults cause 2 tval=instr",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad));
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h35, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTN_F16, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'h3F800000, 64'd513, vt(16, 1'b1, 1'b0));
       wait_idle();
       check("C narrow f16 vl=513 faults cause 2 tval=instr",
@@ -919,7 +919,7 @@ module tb_sxrv_fp8cvt;
       logic [31:0] bad;
       // vm=0 (masked) with destination v0 overlaps the mask source and faults.
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h30, 1'b0, 5'd0, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b0, 5'd0, 5'd1);
       issue(bad, 64'd0, 64'd8, vt(16, 1'b1, 1'b0));
       wait_idle();
       check("D masked vd=v0 fault cause 2 tval=instr",
@@ -927,7 +927,7 @@ module tb_sxrv_fp8cvt;
             (last_fault_tval[31:0] === bad));
       // vs1 != 0
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h30, 1'b1, 5'd2, 5'd1, 5'd5);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b1, 5'd2, 5'd1, 5'd5);
       issue(bad, 64'd0, 64'd8, vt(16, 1'b1, 1'b0));
       wait_idle();
       check("D vs1!=0 fault cause 2 tval=instr",
@@ -936,7 +936,7 @@ module tb_sxrv_fp8cvt;
       // wrong SEW pairings
       // widen f16 with SEW32
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h30, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'd0, 64'd8, vt(32, 1'b1, 1'b0));
       wait_idle();
       check("D widen f16 at SEW32 faults",
@@ -944,7 +944,7 @@ module tb_sxrv_fp8cvt;
             (last_fault_tval[31:0] === bad));
       // widen bf16 with SEW32
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h31, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_BF16, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'd0, 64'd8, vt(32, 1'b1, 1'b0));
       wait_idle();
       check("D widen bf16 at SEW32 faults",
@@ -952,7 +952,7 @@ module tb_sxrv_fp8cvt;
             (last_fault_tval[31:0] === bad));
       // widen f32 with SEW16
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h32, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'd0, 64'd8, vt(16, 1'b1, 1'b0));
       wait_idle();
       check("D widen f32 at SEW16 faults",
@@ -960,7 +960,7 @@ module tb_sxrv_fp8cvt;
             (last_fault_tval[31:0] === bad));
       // narrow f32 with SEW16
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h34, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'h3F800000, 64'd8, vt(16, 1'b1, 1'b0));
       wait_idle();
       check("D narrow f32 at SEW16 faults",
@@ -968,7 +968,7 @@ module tb_sxrv_fp8cvt;
             (last_fault_tval[31:0] === bad));
       // narrow f16 with SEW32
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h35, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTN_F16, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'h3F800000, 64'd8, vt(32, 1'b1, 1'b0));
       wait_idle();
       check("D narrow f16 at SEW32 faults",
@@ -976,7 +976,7 @@ module tb_sxrv_fp8cvt;
             (last_fault_tval[31:0] === bad));
       // narrow bf16 with SEW32
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h36, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTN_BF16, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'h3F800000, 64'd8, vt(32, 1'b1, 1'b0));
       wait_idle();
       check("D narrow bf16 at SEW32 faults",
@@ -984,7 +984,7 @@ module tb_sxrv_fp8cvt;
             (last_fault_tval[31:0] === bad));
       // widen f16 at SEW64
       fc0 = fault_cnt;
-      bad = enc_cvt(6'h30, 1'b1, 5'd2, 5'd1);
+      bad = enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b1, 5'd2, 5'd1);
       issue(bad, 64'd0, 64'd8, vt(64, 1'b1, 1'b0));
       wait_idle();
       check("D widen f16 at SEW64 faults",
@@ -1032,9 +1032,9 @@ module tb_sxrv_fp8cvt;
         fc0 = fault_cnt;
         // narrow v2 <- v1 (f32 -> fp8), then widen v3 <- v2 (fp8 -> f32)
         // back-to-back with no fence: both have vl=16, same vtype SEW32.
-        issue(enc_cvt(6'h34, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd16,
+        issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd16,
               vt(32, 1'b1, e5));
-        issue(enc_cvt(6'h32, 1'b1, 5'd3, 5'd2), 64'd0, 64'd16,
+        issue(enc_cvt(sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd3, 5'd2), 64'd0, 64'd16,
               vt(32, 1'b1, e5));
         wait_idle();
         check($sformatf("E narrow->widen chain %s no fault", e5 ? "e5m2" : "e4m3"),
@@ -1077,9 +1077,9 @@ module tb_sxrv_fp8cvt;
         raw_load(5'd1, src_a, 2);
         fc0 = fault_cnt;
         // widen v2 <- v1, then widen v3 <- v2, same vl=16, no fence
-        issue(enc_cvt(6'h30, 1'b1, 5'd2, 5'd1), 64'd0, 64'd16,
+        issue(enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b1, 5'd2, 5'd1), 64'd0, 64'd16,
               vt(16, 1'b1, e5));
-        issue(enc_cvt(6'h30, 1'b1, 5'd3, 5'd2), 64'd0, 64'd16,
+        issue(enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b1, 5'd3, 5'd2), 64'd0, 64'd16,
               vt(16, 1'b1, e5));
         wait_idle();
         check($sformatf("E widen->widen chain %s no fault", e5 ? "e5m2" : "e4m3"),
@@ -1109,7 +1109,7 @@ module tb_sxrv_fp8cvt;
       // bytes 22,23 remain 0
       poke_src(src_a, 11);
       raw_load(5'd1, src_a, 2);
-      issue(enc_cvt(6'h30, 1'b1, 5'd2, 5'd1), 64'd0, 64'd11, vt(16, 1'b1, 1'b0));
+      issue(enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b1, 5'd2, 5'd1), 64'd0, 64'd11, vt(16, 1'b1, 1'b0));
       wait_idle();
       raw_store(5'd2, dst_a, 3);
       check_exp("F layout widen f16 vl=11 flat bytes + zero tail", dst_a, 24);
@@ -1129,7 +1129,7 @@ module tb_sxrv_fp8cvt;
       alloc_region(32, dst_a);
       poke_src(src_a, 5);
       raw_load(5'd1, src_a, 1);
-      issue(enc_cvt(6'h32, 1'b1, 5'd2, 5'd1), 64'd0, 64'd5, vt(32, 1'b1, 1'b0));
+      issue(enc_cvt(sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd2, 5'd1), 64'd0, 64'd5, vt(32, 1'b1, 1'b0));
       wait_idle();
       raw_store(5'd2, dst_a, 3);
       check_exp("F layout widen f32 vl=5 flat bytes + zero tail", dst_a, 24);
@@ -1146,7 +1146,7 @@ module tb_sxrv_fp8cvt;
       alloc_region(16, dst_a);
       poke_src(src_a, 11*4);
       raw_load(5'd1, src_a, (11*4 + 7)/8); // 6 input granules
-      issue(enc_cvt(6'h34, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd11,
+      issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd11,
             vt(32, 1'b1, 1'b0));
       wait_idle();
       raw_store(5'd2, dst_a, 2);
@@ -1184,7 +1184,7 @@ module tb_sxrv_fp8cvt;
       raw_load(5'd2, aux_a, NG);     // old destination mapping of v2
       raw_load(5'd1, src_a, 2);      // source FP8 bytes
       fc0 = fault_cnt;
-      issue(enc_cvt(6'h30, 1'b1, 5'd2, 5'd1), 64'd0, 64'd11,
+      issue(enc_cvt(sxrv_pkg::F6_VF8CVTW_F16, 1'b1, 5'd2, 5'd1), 64'd0, 64'd11,
             vt(16, 1'b0, 1'b0));     // vta=0
       wait_idle();
       check("F tail widen f16 vta=0 no fault", fault_cnt == fc0);
@@ -1215,7 +1215,7 @@ module tb_sxrv_fp8cvt;
       raw_load(5'd2, aux_a, NG);
       raw_load(5'd1, src_a, 6);
       fc0 = fault_cnt;
-      issue(enc_cvt(6'h34, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd11,
+      issue(enc_cvt(sxrv_pkg::F6_VF8CVTN_F32, 1'b1, 5'd2, 5'd1), 64'h3F800000, 64'd11,
             vt(32, 1'b0, 1'b0));     // vta=0
       wait_idle();
       check("F tail narrow f32 vta=0 no fault", fault_cnt == fc0);

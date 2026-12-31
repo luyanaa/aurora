@@ -405,7 +405,7 @@ module sxrv_perm #(
     endcase
     case (instr_q[31:26])
       6'h01, 6'h31: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDUSUM;
-      6'h03, 6'h33: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDOSUM;
+      6'h03, 6'h32: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDOSUM;
       6'h05: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDMIN;
       6'h07: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDMAX;
       default: red_op_fp_c = sxrv_sfu_pkg::SFU_RED_FREDUSUM;
