@@ -3838,3 +3838,101 @@ head dimension of eight and a value dimension of eight.  The wider geometries (h
 32/64/128, sequence length 128/512/2048, more than one K block per query, a causal mask) are
 not yet in the bench, and the numbers above are therefore a structural result and not a
 throughput claim.
+
+## 21.54 The causal mask, and what the four engines actually did
+
+The bench runs the kernel twice over the same data: once with every key visible, once with
+the causal mask.  The second run is not a copy of the first, and the bench checks that it is
+not.
+
+### 21.54.1 The mask is built by the hardware
+
+The mask is not in the data.  A comparison writes the packed predicate into `v0` and a masked
+move replaces the score with `-inf` where the predicate is set; the score tile therefore
+carries the mask as a property of the run rather than as a property of the input.
+
+`-inf` is the sentinel the kernel already depends on, and both of its properties are needed
+here:
+
+* the order-preserving key transform of `21.53.2` maps `0xFF800000` to `0x007FFFFF`, the
+  smallest key of all, so a masked score cannot become a query's running maximum;
+* `exp(-inf - m)` is the SFU's flushed zero (`rtl/sxrv/sxrv_sfu_range.sv:196-216`), so a
+  masked score contributes nothing to the denominator.
+
+The predicate is `position < key`, where the position is the query's place in the sequence.
+The queries are the last eight positions of a 24-key sequence, so query *q* sits at position
+`16 + q` and the masked keys are the ones beyond it: 7 + 6 + … + 0 = **28** of the 192 score
+entries.
+
+Two facts about this core had to be established before the mask could be written:
+
+* the compare is `vmsltu.vv` (`funct6 = 0x1A`, `OPIVV`), which writes the packed predicate
+  into the instruction's `vd`, and the sequencer tracks that destination as architectural `v0`
+  (`rtl/sxrv/sxrv_sequencer.sv:554`), so the compare and the masked move have a real
+  read-after-write dependency on the mask register;
+* the masked move reads its source from **`vs1`**, not `vs2`: `vmv.v.v vd, vsN` assembles to
+  `funct6 = 0x17` with `vs1 = vsN` and `vs2 = 0` (the encoding is checked against the
+  assembler by `make tc-encodings`, `verif/toolchain/rvv_encodings.S`), the lane reads `vs1`
+  for the move and does not read `vs2` at all (`rtl/sxrv/sxrv_int_alu.sv:457`,
+  `rtl/sxrv/sxrv_lane.sv:609-610`).  This deviates from RVV 1.0, which puts the source of
+  `vmv.v.v` in `vs2`, and it is the kind of deviation that a bench would silently get wrong.
+
+The mask is rebuilt for the second half of the half-tile, whose keys are four higher, and a
+fence separates the compare from the move and the two halves from each other.
+
+### 21.54.2 The checks that make the second run worth something
+
+A masked run that was accidentally a copy of the plain one would pass every numerical check.
+Three checks close that hole:
+
+* the plain run must have **no** masked score at all (`masked_seen[0] == 0`);
+* the causal run must have exactly `NQ × (NQ − 1) / 2 = 28` of them, and each one must be
+  *exactly* `0xFF800000` — not a large negative number, because the maximum reads it as a
+  key and the SFU reads it as a zero;
+* the two runs' outputs must differ.
+
+The numerical checks are then run against a reference that masks the same entries the same
+way, so the score tile, the probability block, the running sum and the output are all
+compared in the causal phase as well.  The two phases write to different memory blocks, so
+the second one cannot overwrite the first one's evidence.
+
+### 21.54.3 The four engines, measured
+
+One busy counter per engine would say little: the vector unit is busy for nearly the whole
+program, so its number is nearly the cycle count.  The measurement is the six pairwise
+overlaps and the all-four overlap.
+
+```
+T4: cycles=238376, dma_busy=540, mxu_busy=14008, overlap=104, bridge_bytes=50176, commits=24
+T4: engine busy cycles: dma=540 mxu=14008 sfu=993 rvv=234364
+T4: pairwise overlap cycles: dma*mxu=104 dma*sfu=0 dma*rvv=0 mxu*sfu=0 mxu*rvv=13186
+    sfu*rvv=971, all four=0
+T4: max |P error| = 2.235e-08, max |output error| = 2.073e-05
+T4: causal max |P error| = 2.235e-08, max |output error| = 2.073e-05
+T4: per-query chunk-max spread = 4.0, 163.0, 307.0
+T4: AXI beats read=164 write=48, in the P/panel region read=0 write=0
+T4: 36 checks, 0 errors
+```
+
+The result is a scheduling fact rather than an accident.  The panel fetch runs while the
+program waits for the panel to be READY, and that wait is exactly the window in which the
+vector unit has nothing to do — so the copy engine and the vector unit **never** overlap
+(`dma*rvv = 0`), and the copy engine overlaps only the matrix unit (104 cycles), never the
+SFU.  The two engines that do share the machine with the vector unit are the matrix unit
+(13 186 cycles) and the SFU (971 cycles).  All four engines are never busy at once.
+
+This is the honest answer to "four-engine utilisation": the machine does not run four
+engines at once on this program, and the reason is the panel handshake, not the absence of
+concurrency in the hardware.  A program that keeps the operand buffer fed from a different
+source would have a different overlap map.
+
+### 21.54.4 Boundaries
+
+The bench's geometry is still the small one: 24 keys in three chunks of eight, eight queries,
+a head dimension of eight and a value dimension of eight.  The causal phase doubles the
+program, so it doubles the cycles; the 238 376 cycles above are for both phases.
+
+The mask is applied to the score tile *after* the matrix unit has produced it, so the
+masked entries have already been computed.  A masked score still costs its dot product.  That
+is what the hardware can do without a masked matrix unit, and it is why the mask is a
+correctness feature here and not a performance one.
