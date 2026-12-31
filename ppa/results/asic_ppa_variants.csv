@@ -17,3 +17,7 @@ sxrv_groupscore,sky130,,200.0,21282,428,137702.1,3.7536,36685,36.7,host,sxrv/lan
 sxrv_groupscore,ihp-sg13g2,,303.0,24143,428,252594.2,7.2576,34804,34.8,host,sxrv/lane_datapath_per_lane,"the element-readiness frontier alone, which is part of the lane-datapath row it is compared with, so the ratio is a lower bound",ok
 sxrv_vrf,sky130,REGS=8,200.0,0,0,0.0,3.7536,0,0.0,host,,one lane's register file as standard cells; a real implementation is an SRAM macro,failed
 sxrv_vrf,ihp-sg13g2,REGS=8,303.0,0,0,0.0,7.2576,0,0.0,host,,one lane's register file as standard cells; a real implementation is an SRAM macro,failed
+sxrv_vrf,sky130,,200.0,0,0,0.0,3.7536,0,0.0,host,,one lane's register file as standard cells; a real implementation is an SRAM macro,failed
+sxrv_vrf,ihp-sg13g2,,303.0,0,0,0.0,7.2576,0,0.0,host,,one lane's register file as standard cells; a real implementation is an SRAM macro,failed
+sxrv_mxu,sky130,,200.0,0,0,0.0,3.7536,0,0.0,host,,"the matrix unit: the operand buffers, the tile map, the compute array and the accumulator pool, without the DMA engine that feeds it",failed
+sxrv_mxu,ihp-sg13g2,,303.0,0,0,0.0,7.2576,0,0.0,host,,"the matrix unit: the operand buffers, the tile map, the compute array and the accumulator pool, without the DMA engine that feeds it",failed

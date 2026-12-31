@@ -45,7 +45,8 @@ import asic_ppa  # noqa: E402  (the flow is a sibling script, not an installed p
 # row with `status = failed`, and the row is kept - but a measurement of them has to be
 # capped, because "the mapper does not finish" is only a statement about a run that was
 # stopped.  The cap is the caller's `timeout` wrapper (this repository's sweep used
-# 1 800 s); the flow itself has no time limit of its own.
+# 1 200 s for the full register file and 1 800 s for the reduced one); the flow itself
+# has no time limit of its own.
 POINTS = (
     ("sxrv_sfu_lane_pwl", "sky130", None),
     ("sxrv_sfu_lane_pwl", "ihp-sg13g2", None),

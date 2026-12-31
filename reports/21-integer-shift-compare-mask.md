@@ -4408,7 +4408,14 @@ are untouched.  Each point writes its own log under `ppa/logs/`, and
 `ppa/flows/asic_ppa_variants.py` re-parses those logs into
 `ppa/results/asic_ppa_variants.csv` with the override in a `param` column, for the same
 reason the geometry sweep has its own file: a sweep is an experiment, and the ledger keeps
-the rows the rest of the repository quotes.  The rows are:
+the rows the rest of the repository quotes.
+
+The points that do not map are rows too, with `status = failed` and zero cells: the
+coefficient ROM, the register file at both geometries and the matrix unit all appear in
+the table as failures.  "The mapper does not finish" is only a statement about a run that
+was stopped, so the caps are part of the evidence and are recorded with it - 1 800 s for
+the coefficient ROM and the reduced register file, 1 200 s for the full register file,
+and 5 400 s for the matrix unit in sky130.  The rows are:
 
 | block | what it is | point |
 |---|---|---|
@@ -4554,10 +4561,10 @@ its own ALU, and the price of that separation is the port arbitration.
 The vector register file is the largest single structure in the machine and the only one
 the block flow cannot measure: at the baseline geometry one lane holds 64 registers of
 32 elements of 64 bits - 128 kbit, 16 KiB - behind four read ports and an eight-way bank
-hash (`rtl/sxrv/sxrv_pkg.sv:421-445`), and the mapper does not finish it.  Two attempts
-are in the record: the default geometry and `REGS=8` (16 kbit) both ran for 1 800 s
-without reaching the mapper's output, on sky130 and on IHP, and both are rows with
-`status = failed` in the variant table.  `ppa/flows/vrf_area.py` measures the same RTL at
+hash (`rtl/sxrv/sxrv_pkg.sv:421-445`), and the mapper does not finish it.  Four attempts
+are in the record and none of them reached the mapper's output: the default geometry
+(128 kbit) capped at 1 200 s on sky130 and on IHP, and `REGS=8` (16 kbit) capped at
+1 800 s on both.  All four are rows with `status = failed` in the variant table.  `ppa/flows/vrf_area.py` measures the same RTL at
 geometries small enough to map and fits the result
 (`ppa/results/vrf_area_sky130.csv`):
 
@@ -4647,8 +4654,9 @@ which the matrix engine is also busy carry its load on top of it.
 **The matrix engine's own capacitance is not in that number, and the reason is worth
 stating.**  The matrix unit (`sxrv_mxu`: the operand buffers, the tile map, the compute
 array and the accumulator pool) is one of the largest blocks in the machine and it does
-not map: the sky130 run spent 5 400 s in yosys's SAT-based resource-sharing pass and was
-stopped there, before ABC ever saw the design, and the operand buffers and the
+not map on either library: the sky130 run spent 5 400 s and reached yosys's SAT-based
+resource-sharing pass, and the IHP run was stopped in the checking pass after 1 800 s;
+neither produced a netlist, so ABC never saw the design.  The operand buffers and the
 accumulator pool are memories in any real implementation - a few kilobit of operand
 buffer that does not map is the same problem as the vector register file's, one level
 down.  So the concurrency estimate above is the vector engine's half, measured; the
@@ -4666,8 +4674,8 @@ lanes (§21.58.2) and the integer pipe (§21.58.3), both of which are mapped and
 again.
 
 **The matrix engine's area and capacitance are not measured.**  `sxrv_mxu` does not
-finish mapping (§21.58.6), and the accumulator pool and the operand buffers are memories
-that a target flow would implement as macros.  The concurrency estimate is the vector
+finish mapping on either library (§21.58.6), and the accumulator pool and the operand
+buffers are memories that a target flow would implement as macros.  The concurrency estimate is the vector
 engine's half.
 
 **No power flow exists.**  There is no SAIF or VCD in `ppa/`, no `report_power` anywhere
