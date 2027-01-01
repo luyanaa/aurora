@@ -65,7 +65,15 @@
 `define SXRV_VRF_SV
 
 module sxrv_vrf #(
-    parameter int unsigned BANKS     = sxrv_pkg::VRF_BANKS,
+    // Storage implementation.  0: the behavioural flop array (1R1W in one cycle, the
+    // default and the model the functional tests use).  1: BANKS 1RW SRAMs, one read
+    // or one write per bank per cycle.  2: BANKS 1R1W SRAMs, one read and one write
+    // per bank per cycle on independent ports.  The SRAM geometries are the two the
+    // review asked for, selected with `SXRV_VRF_MEM_IMPL` / `SXRV_VRF_BANKS` in the
+    // package or explicitly on the instance.  MEM_IMPL comes before BANKS so the
+    // default bank count follows it when only MEM_IMPL is overridden.
+    parameter int unsigned MEM_IMPL  = sxrv_pkg::VRF_MEM_IMPL,
+    parameter int unsigned BANKS     = (MEM_IMPL == 2) ? 4 : sxrv_pkg::VRF_BANKS,
     parameter int unsigned REGS      = sxrv_pkg::VRF_REGS,
     // The slice a lane holds is a fixed number of bits (sxrv_pkg::VRF_REG_BITS); ELEMS is that
     // capacity at ELEM_BITS, so the two parameters are the same statement in two units and the
@@ -147,10 +155,10 @@ module sxrv_vrf #(
   localparam int unsigned EPW_W         = $clog2(EPW);
 
   // -----------------------------------------------------------------------------
-  // Storage: WORDS_BANK 128-bit words per bank. Two-state in simulation; the
-  // testbench writes before it reads, so no initialisation cost is carried here.
+  // Storage: WORDS_BANK 128-bit words per bank. The flop array is two-state in
+  // simulation; the testbench writes before it reads, so no initialisation cost is
+  // carried here.  MEM_IMPL = 1/2 replace it with the SRAM bank wrappers below.
   // -----------------------------------------------------------------------------
-  logic [WORD_BITS-1:0] mem [BANKS][WORDS_BANK];
 
   // -----------------------------------------------------------------------------
   // Element -> geometry
@@ -226,20 +234,17 @@ module sxrv_vrf #(
 
   assign rd_gnt_o = rd_gnt;
 
+  // Valid and sub-word land one cycle after the request on every implementation.
+  // The data is registered at that same edge: by the flop array directly, and by
+  // the SRAM macro whose output is selected with the bank the read addressed.
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
       rd_valid_o <= '0;
-      rd_data_o  <= '0;
       rd_sub_o   <= '0;
     end else begin
-      // One register stage, no more: valid, data and the sub-word all land on the cycle after
-      // the request. The word is selected with the address of the cycle being served, not with
-      // a registered copy, which at this edge would still hold the previous read's word.
       for (int unsigned p = 0; p < RD_PORTS; p++) begin
         rd_valid_o[p] <= rd_gnt[p];
         rd_sub_o[p]   <= rd_sub[p];
-        if (rd_gnt[p])
-          rd_data_o[p] <= mem[rd_bank[p]][rd_off[p]];
       end
     end
   end
@@ -263,9 +268,42 @@ module sxrv_vrf #(
 
   always_comb decode_addr(wr0_reg_i, wr0_elem_i, w0_bank, w0_off, w0_sub);
   always_comb decode_addr(wr2_reg_i, wr2_elem_i, w2_bank, w2_off, w2_sub);
+  // The fill window's address decode is a continuous assign rather than an always_comb
+  // calling the void function: the arbitration block below reads w1_bank, and Verilator's
+  // always_comb dependency tracking otherwise reports a phantom circular dependency
+  // between the decode and the consumers of its outputs.
+  function automatic logic [BANK_BITS+OFF_BITS+EPW_W-1:0] decode_packed(
+      input logic [REG_W-1:0]  reg_i,
+      input logic [ELEM_W-1:0] elem_i
+  );
+    logic [BANK_BITS-1:0] b;
+    logic [OFF_BITS-1:0]  o;
+    logic [EPW_W-1:0]     s;
+    begin
+      decode_addr(reg_i, elem_i, b, o, s);
+      return {b, o, s};
+    end
+  endfunction
   for (genvar fw = 0; fw < FILL_WORDS; fw++) begin : gen_w1_addr
-    always_comb decode_addr(wr1_reg_i, $clog2(ELEMS)'(int'(wr1_elem_i) + fw * EPW),
-                            w1_bank[fw], w1_off[fw], w1_sub[fw]);
+    wire [BANK_BITS+OFF_BITS+EPW_W-1:0] d =
+        decode_packed(wr1_reg_i, $clog2(ELEMS)'(int'(wr1_elem_i) + fw * EPW));
+    assign w1_bank[fw] = d[EPW_W+OFF_BITS +: BANK_BITS];
+    assign w1_off[fw]  = d[EPW_W +: OFF_BITS];
+    assign w1_sub[fw]  = d[0 +: EPW_W];
+  end
+
+  // A 1RW bank serves one access per cycle: a read granted on a bank denies every
+  // write to that bank in the same cycle.  The denial is a function of the granted
+  // reads only, never of a write enable, so the ready path stays acyclic.  For the
+  // flop and 1R1W implementations no bank is read-busy and the rule below reduces to
+  // the original write arbitration.
+  logic [BANKS-1:0] bank_rd_busy;
+  always_comb begin
+    bank_rd_busy = '0;
+    if (MEM_IMPL == 1) begin
+      for (int unsigned p = 0; p < RD_PORTS; p++)
+        if (rd_gnt[p]) bank_rd_busy[rd_bank[p]] = 1'b1;
+    end
   end
 
   // Fixed priority, not mutual exclusion, for the same reason as the read side: the
@@ -273,19 +311,26 @@ module sxrv_vrf #(
   // reach wr0_ready through the other port's arbitration and Verilator would report an
   // UNOPTFLAT loop (in silicon, a combinational path back to its own input).
   logic w1_hits_w0, w1_hits_w2, w2_hits_w0;
+  logic w1_rd_busy;
   always_comb begin
     w1_hits_w0 = 1'b0;
     w1_hits_w2 = 1'b0;
+    w1_rd_busy = 1'b0;
     for (int unsigned fw = 0; fw < FILL_WORDS; fw++) begin
       if (w1_bank[fw] == w0_bank) w1_hits_w0 = 1'b1;
       if (w1_bank[fw] == w2_bank) w1_hits_w2 = 1'b1;
+      if (bank_rd_busy[w1_bank[fw]]) w1_rd_busy = 1'b1;
     end
     w2_hits_w0 = (w2_bank == w0_bank);
   end
-  assign wr1_ready_o = 1'b1;
-  assign wr2_ready_o = !(wr1_en_i && w1_hits_w2);
-  assign wr0_ready_o = !((wr1_en_i && w1_hits_w0) ||
-                         (wr2_en_i && w2_hits_w0));
+  assign wr1_ready_o = !w1_rd_busy;
+  // A write that is itself denied does not block a lower-priority write to another
+  // bank.  Only a fill that actually fires (or is the sole reason its bank is taken)
+  // suppresses the others; the read-busy term covers the shared bank independently.
+  assign wr2_ready_o = !(wr1_en_i && wr1_ready_o && w1_hits_w2) && !bank_rd_busy[w2_bank];
+  assign wr0_ready_o = !((wr1_en_i && wr1_ready_o && w1_hits_w0) ||
+                         (wr2_en_i && wr2_ready_o && w2_hits_w0)) &&
+                       !bank_rd_busy[w0_bank];
 
   logic wr0_fire, wr1_fire, wr2_fire;
   assign wr0_fire = wr0_en_i && wr0_ready_o;
@@ -307,25 +352,154 @@ module sxrv_vrf #(
   localparam int unsigned BE_W   = ELEM_BITS / 8;
   localparam int unsigned W_BE_W = WORD_BITS / 8;
 
-  // Per byte, because a partial granule is exactly what a narrower element produces. Two writes
-  // to one bank in one cycle are still excluded above, so the loops cannot collide.
-  //
-  // The memory port writes the whole window: byte b of wr1_be_i is byte b of the window, so a caller
-  // strobes the granules it owns and leaves the rest. Only wr0 has a sub-word offset, because only
-  // wr0 writes one granule by address rather than a window by position.
-  always_ff @(posedge clk_i) begin
-    if (wr1_fire)
-      for (int unsigned fw = 0; fw < FILL_WORDS; fw++)
-        for (int unsigned b = 0; b < W_BE_W; b++)
-          if (wr1_be_i[fw*W_BE_W + b])
-            mem[w1_bank[fw]][w1_off[fw]][b * 8 +: 8] <= wr1_data_i[fw*WORD_BITS + b*8 +: 8];
-    if (wr0_fire)
-      for (int unsigned b = 0; b < BE_W; b++)
-        if (wr0_be_i[b]) mem[w0_bank][w0_off][w0_sub * ELEM_BITS + b * 8 +: 8] <= wr0_data_i[b*8 +: 8];
-    if (wr2_fire)
-      for (int unsigned b = 0; b < BE_W; b++)
-        if (wr2_be_i[b]) mem[w2_bank][w2_off][w2_sub * ELEM_BITS + b * 8 +: 8] <= wr2_data_i[b*8 +: 8];
-  end
+  // -----------------------------------------------------------------------------
+  // Storage and read-data return, per implementation.
+  // Per byte, because a partial granule is exactly what a narrower element produces.
+  // Two writes to one bank in one cycle are still excluded above, so the loops cannot
+  // collide.  The memory port writes the whole window: byte b of wr1_be_i is byte b
+  // of the window, so a caller strobes the granules it owns and leaves the rest.  Only
+  // wr0 has a sub-word offset, because only wr0 writes one granule by address rather
+  // than a window by position.
+  // -----------------------------------------------------------------------------
+  generate
+    if (MEM_IMPL == 0) begin : gen_mem_flop
+      logic [WORD_BITS-1:0] mem [BANKS][WORDS_BANK];
+
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          rd_data_o <= '0;
+        end else begin
+          for (int unsigned p = 0; p < RD_PORTS; p++)
+            if (rd_gnt[p])
+              rd_data_o[p] <= mem[rd_bank[p]][rd_off[p]];
+        end
+      end
+
+      always_ff @(posedge clk_i) begin
+        if (wr1_fire)
+          for (int unsigned fw = 0; fw < FILL_WORDS; fw++)
+            for (int unsigned b = 0; b < W_BE_W; b++)
+              if (wr1_be_i[fw*W_BE_W + b])
+                mem[w1_bank[fw]][w1_off[fw]][b * 8 +: 8] <= wr1_data_i[fw*WORD_BITS + b*8 +: 8];
+        if (wr0_fire)
+          for (int unsigned b = 0; b < BE_W; b++)
+            if (wr0_be_i[b])
+              mem[w0_bank][w0_off][w0_sub * ELEM_BITS + b * 8 +: 8] <= wr0_data_i[b*8 +: 8];
+        if (wr2_fire)
+          for (int unsigned b = 0; b < BE_W; b++)
+            if (wr2_be_i[b])
+              mem[w2_bank][w2_off][w2_sub * ELEM_BITS + b * 8 +: 8] <= wr2_data_i[b*8 +: 8];
+      end
+    end else begin : gen_mem_sram
+      // One access descriptor per bank, built from the granted read and the firing
+      // writes the arbitration above already resolved.  A bank's write is masked per
+      // bit, expanded from the byte strobes; the data outside the strobed bytes is
+      // don't-care and left zero.
+      logic [BANKS-1:0]                bank_rd_en;
+      logic [BANKS-1:0][OFF_BITS-1:0]  bank_rd_off;
+      logic [BANKS-1:0]                bank_wr_en;
+      logic [BANKS-1:0][OFF_BITS-1:0]  bank_wr_off;
+      logic [BANKS-1:0][WORD_BITS-1:0] bank_wr_data;
+      logic [BANKS-1:0][WORD_BITS-1:0] bank_wr_mask;
+      logic [BANKS-1:0][WORD_BITS-1:0] bank_rdata;
+      logic [BANK_BITS-1:0]            rd_bank_q [RD_PORTS];
+
+      always_comb begin
+        for (int unsigned b = 0; b < BANKS; b++) begin
+          bank_rd_en[b]   = 1'b0;
+          bank_rd_off[b]  = '0;
+          for (int unsigned p = 0; p < RD_PORTS; p++)
+            if (rd_gnt[p] && (rd_bank[p] == BANK_BITS'(b))) begin
+              bank_rd_en[b]  = 1'b1;
+              bank_rd_off[b] = rd_off[p];
+            end
+          bank_wr_en[b]   = 1'b0;
+          bank_wr_off[b]  = '0;
+          bank_wr_data[b] = '0;
+          bank_wr_mask[b] = '0;
+          if (wr1_fire) begin
+            for (int unsigned fw = 0; fw < FILL_WORDS; fw++)
+              if (w1_bank[fw] == BANK_BITS'(b)) begin
+                bank_wr_en[b]   = 1'b1;
+                bank_wr_off[b]  = w1_off[fw];
+                bank_wr_data[b] = wr1_data_i[fw*WORD_BITS +: WORD_BITS];
+                for (int unsigned bb = 0; bb < W_BE_W; bb++)
+                  if (wr1_be_i[fw*W_BE_W + bb])
+                    bank_wr_mask[b][bb*8 +: 8] = 8'hff;
+              end
+          end
+          if (wr2_fire && (w2_bank == BANK_BITS'(b))) begin
+            bank_wr_en[b]  = 1'b1;
+            bank_wr_off[b] = w2_off;
+            for (int unsigned bb = 0; bb < BE_W; bb++) begin
+              if (wr2_be_i[bb]) begin
+                bank_wr_data[b][w2_sub * ELEM_BITS + bb*8 +: 8] = wr2_data_i[bb*8 +: 8];
+                bank_wr_mask[b][w2_sub * ELEM_BITS + bb*8 +: 8] = 8'hff;
+              end
+            end
+          end
+          if (wr0_fire && (w0_bank == BANK_BITS'(b))) begin
+            bank_wr_en[b]  = 1'b1;
+            bank_wr_off[b] = w0_off;
+            for (int unsigned bb = 0; bb < BE_W; bb++) begin
+              if (wr0_be_i[bb]) begin
+                bank_wr_data[b][w0_sub * ELEM_BITS + bb*8 +: 8] = wr0_data_i[bb*8 +: 8];
+                bank_wr_mask[b][w0_sub * ELEM_BITS + bb*8 +: 8] = 8'hff;
+              end
+            end
+          end
+        end
+      end
+
+      // The macro output is registered at the request edge.  Selecting it with the
+      // bank the port addressed in that cycle gives the same one-cycle latency the
+      // flop array has.
+      always_ff @(posedge clk_i or negedge rst_ni) begin
+        if (!rst_ni) begin
+          for (int unsigned p = 0; p < RD_PORTS; p++)
+            rd_bank_q[p] <= '0;
+        end else begin
+          for (int unsigned p = 0; p < RD_PORTS; p++)
+            rd_bank_q[p] <= rd_bank[p];
+        end
+      end
+      always_comb begin
+        for (int unsigned p = 0; p < RD_PORTS; p++)
+          rd_data_o[p] = bank_rdata[rd_bank_q[p]];
+      end
+
+      for (genvar b = 0; b < BANKS; b++) begin : gen_bank
+        if (MEM_IMPL == 1) begin : gen_1rw
+          sxrv_sram_1rw #(
+              .DEPTH (WORDS_BANK),
+              .WIDTH (WORD_BITS)
+          ) u_sram (
+              .clk_i   (clk_i),
+              .en_i    (bank_rd_en[b] || bank_wr_en[b]),
+              .we_i    (bank_wr_en[b] && !bank_rd_en[b]),
+              .addr_i  (bank_rd_en[b] ? bank_rd_off[b] : bank_wr_off[b]),
+              .wdata_i (bank_wr_data[b]),
+              .wmask_i (bank_wr_mask[b]),
+              .rdata_o (bank_rdata[b])
+          );
+        end else begin : gen_1r1w
+          sxrv_sram_1r1w #(
+              .DEPTH (WORDS_BANK),
+              .WIDTH (WORD_BITS)
+          ) u_sram (
+              .clk_i     (clk_i),
+              .rd_en_i   (bank_rd_en[b]),
+              .rd_addr_i (bank_rd_off[b]),
+              .rd_data_o (bank_rdata[b]),
+              .wr_en_i   (bank_wr_en[b]),
+              .wr_addr_i (bank_wr_off[b]),
+              .wr_data_i (bank_wr_data[b]),
+              .wr_mask_i (bank_wr_mask[b])
+          );
+        end
+      end
+    end
+  endgenerate
 
   // -----------------------------------------------------------------------------
   // Structural checks: the layout only works if these divide exactly.
@@ -348,6 +522,14 @@ module sxrv_vrf #(
     if (ELEM_BITS > sxrv_pkg::ELEN_MAX)
       $fatal(1, "sxrv_vrf: ELEM_BITS %0d exceeds the architectural maximum %0d",
              ELEM_BITS, sxrv_pkg::ELEN_MAX);
+    if (MEM_IMPL > 2)
+      $fatal(1, "sxrv_vrf: MEM_IMPL %0d is not one of the three implementations", MEM_IMPL);
+    if (MEM_IMPL == 1 && (WORDS_BANK != 128 || BANKS != 8))
+      $fatal(1, "sxrv_vrf: 1RW SRAM needs 8 banks of 128 words (got %0d of %0d)",
+             BANKS, WORDS_BANK);
+    if (MEM_IMPL == 2 && (WORDS_BANK != 256 || BANKS != 4))
+      $fatal(1, "sxrv_vrf: 1R1W SRAM needs 4 banks of 256 words (got %0d of %0d)",
+             BANKS, WORDS_BANK);
   end
 
   // A wide write lands at the bottom of its window, so an address inside the window would write the

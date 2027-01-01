@@ -5414,14 +5414,20 @@ each one is named with the reason.
    pipelines; the assertions in `sxrv_lane` are the tripwire for that change, and the
    FIFO would then need an owner tag on the return path instead of relying on
    acceptance order (§21.52).
-4. **The vector functional unit.**  `sxrv_vfu` does not elaborate - the elaborator's
-   unroll limit is exhausted inside `sxrv_sfu_reduce.sv`, and `sxrv_cvt.sv` carries a
-   `$error` that slang refuses for synthesis - so the execution unit is not measured,
-   and the lane's row is not the whole unit's.
-5. **The register file.**  `sxrv_vrf` maps at no geometry the flow can measure (128
-   kbit and REGS=8 both time out on both libraries); it is bounded at 20.35 kGE per
-   kbit of flops, about 2 600 kGE per lane, against a budget row that assumes an SRAM
-   macro.  The banking question is therefore still open.
+4. **The vector functional unit.**  `sxrv_vfu` elaborates now, with the three macro
+   boundaries black-boxed (`sxrv_fp_macro`, `sxrv_vrf`, `sxrv_sfu_coeff`): the
+   `sxrv_sfu_reduce.sv` loops are bounded and the debug `$error` blocks in
+   `sxrv_cvt.sv` / `sxrv_vfu.sv` are guarded by `ifndef SXRV_SYNTH`, and slang +
+   `hierarchy` completes in 55.5 s (`vfu_elab_test3.log`).  Full standard-cell
+   synthesis of the unit is still pending, so the execution unit's own area and
+   timing are not measured and the lane's row is not the whole unit's.
+5. **The register file.**  The flop-array geometry does not map in the flow (128
+   kbit and REGS=8 both time out on both libraries), which is the reason the SRAM
+   path exists.  Both SRAM-bank configurations now pass the functional bench and
+   map as standard-cell wrappers with the macro boundary black-boxed, and the
+   8-bank 1RW geometry is selected on measured read-conflict and lane-issue
+   numbers (§21.62).  What remains open is target-node macro timing, a timable path
+   through the macro pins, and the macro Verilog simulation.
 6. **The SFU's coefficient ROM.**  `sxrv_sfu_coeff` - 3 456 x 64 bits - does not map in
    1 800 s on either library, so path A's area is path A's *lane*, not path A.
 7. **Any path through the lane's black boxes.**  The FP macro and the register file are
@@ -5434,3 +5440,180 @@ each one is named with the reason.
    the PPA work above is two open PDKs with the target node still unmeasured; the
    remaining RVV ISA gaps are listed in their own sections and are not in this round's
    scope.
+
+
+## 21.62 SRAM-backed register file: two bank geometries measured and one selected
+
+The P0 physical request was a P64 register file backed by SRAM macros with two
+synthesizable configurations - 8 lanes x 8 banks x 1RW and 8 lanes x 4 banks x 1R1W if
+the target macro supports it - selected from operand-collector, bank-conflict and
+writeback measurements rather than from a capacity ratio.  The RTL now carries both
+behind one port list: `sxrv_vrf` has a `MEM_IMPL` parameter (0 flop array, 1 1RW SRAM,
+2 1R1W SRAM), with package selection through `SXRV_VRF_MEM_IMPL` / `VRF_BANKS`, and
+the memory wrappers live in `rtl/sxrv/sxrv_sram.sv`.  `sxrv_sram_1rw` is one 128 x 128
+bit bank (8 banks per lane, one read or one write per bank per cycle);
+`sxrv_sram_1r1w` is one 256 x 128 bit bank (4 banks per lane, independent read and
+write ports per bank).
+
+### 21.62.1 Functional checks across the three memories
+
+`make sim-vrf-config` (rc 0, **208 / 0**, `vrf_config_sim.log`) puts the flop array,
+the 8-bank 1RW SRAM and the 4-bank 1R1W SRAM behind the same ports and runs the same
+checks on all three before measuring any conflicts:
+
+* writes of two granules of one 128-bit word with full byte strobes, then full-word
+  readback: catches a byte-strobe or sub-word-address mistake in either SRAM mapping;
+* a fill window with per-granule strobes (full granule, low four bytes, upper two bytes)
+  and a readback of the expected merged words: the fill port's 8-granule window is the
+  one place where the window width and bank count interact;
+* a same-cycle read and write to one bank: on the flop array and the 1R1W memory both
+  are accepted and the read returns the old word; the 1RW memory denies the write
+  (`rd_gnt = 1`, `wr0_ready = 0`), the bench retries the write, and the final read
+  sees the new word on every configuration;
+* `make sim-geo` still passes at the three element widths (6 / 0 geometry) and the
+  read-port hash bench passes 6 / 0 `tb_sxrv_vrf_banks`.
+
+The lane itself was run under each configuration: `tb_sxrv_lane` is 166 / 0 with the
+default flop array, 166 / 0 with `-DSXRV_VRF_MEM_IMPL=1` and 166 / 0 with
+`-DSXRV_VRF_MEM_IMPL=2`.  The two issue-rate checks are bounded by the bank count:
+the 8-bank configuration keeps the original one-element-per-cycle bound, while the
+4-bank configuration admits up to the three cycles per element that its read
+arbitration can need; all result-correctness checks are unchanged.
+
+### 21.62.2 Conflict, writeback and fill-denial measurements
+
+The same three-operand read stream walks eight register triples x 32 elements (256
+elements, 768 granted reads) through each memory.  Mode 0 is read-only; mode 1 adds a
+continuous writeback request every cycle; mode 2 additionally adds a continuous fill
+window every cycle.  The stream holds a port's request until granted, as the lane's
+operand collector does, so fixed-priority arbitration cannot starve a port across
+elements.
+
+| memory | mode | cycles | read-conflict cycles | read grants | wr0 denied | wr1 denied |
+|---|---|---|---|---|---|---|
+| flop, 8 banks | 0 | 256 | 0 | 768 | 0 | 0 |
+| flop, 8 banks | 1 | 256 | 0 | 768 | 0 | 0 |
+| flop, 8 banks | 2 | 256 | 0 | 768 | 120 | 0 |
+| 1RW, 8 banks | 0 | 256 | 0 | 768 | 0 | 0 |
+| 1RW, 8 banks | 1 | 256 | 0 | 768 | 4 | 0 |
+| 1RW, 8 banks | 2 | 256 | 0 | 768 | 19 | 230 |
+| 1R1W, 4 banks | 0 | 480 | 224 | 768 | 0 | 0 |
+| 1R1W, 4 banks | 1 | 480 | 224 | 768 | 0 | 0 |
+| 1R1W, 4 banks | 2 | 480 | 224 | 768 | 480 | 0 |
+
+The table separates the three effects the review named:
+
+* **Read conflicts.**  The 8-bank 1RW serves all three operands in one cycle on every
+  element of the stream (0 conflict cycles, 256 cycles).  The 4-bank 1R1W cannot:
+  224 of its 480 cycles have at least one ungranted read port and the stream takes
+  480 cycles instead of 256.  Banks, not port direction, decide the element rate.
+* **Writeback under read pressure.**  With no fill, the 1RW denies a writeback in 4 of
+  256 cycles on a read bank; with a fill competing too, 19 cycles.  The flop array
+  denies 120 cycles under the same continuous fill (fill has priority) and the 4-bank
+  1R1W denies 480/480 because a 4-word fill window spans all four banks on every cycle.
+* **Fill under read pressure.**  The 1RW fill is denied in 230 of 256 cycles when a
+  read owns its bank; the 1R1W fill is never denied because its write port is
+  independent, but its fill also consumes a bank in the write-arbitration comparison.
+
+The lane-level cost matches the stream: with the 8-bank flop or 8-bank 1RW, the 32-
+element FP64 FMA is 37 cycles (1.15 per element) and the 64-element packed FP32 FMA
+40 cycles (0.62 per element).  With the 4-bank 1R1W both are 69 cycles (2.15 and 1.07
+per element) - the three-operand conflict roughly doubles the issue cost.  The
+selection is therefore the **8-bank 1RW SRAM**.  It costs a slightly larger macro
+area than 1R1W and 16.2 kGE versus 7.5 kGE of surrounding standard-cell logic, but
+it preserves the one-element-per-cycle issue rate and has no read conflicts on the
+measured streams.
+
+### 21.62.3 Area of the two SRAM-backed configurations
+
+The IHP sg13g2 macro library reports:
+
+| macro | LEF / Liberty area (um2) | macros per lane | per-lane macro area | macro kGE at 7.2576 um2/NAND2 |
+|---|---|---|---|---|
+| `RM_IHPSG13_1P_64x64_c2_bm_bist` | 50 489.1328 | 32 (8 banks x 4) | 1 615 652.2 um2 (1.616 mm2) | 222.6 |
+| `RM_IHPSG13_2P_256x32_c2_bm_bist` | 96 266.6251 | 16 (4 banks x 4) | 1 540 266.0 um2 (1.540 mm2) | 212.2 |
+
+`asic_ppa.py` maps `sxrv_vrf` with the SRAM wrappers black-boxed (their real module
+headers are read from `sxrv_sram.sv`, the file is dropped from the read), so the
+standard-cell part is a measurement and the array area is the macro row above, not a
+silent omission:
+
+| configuration | cells | FFs | std-cell area (um2) | std-cell kGE | total per lane incl. macros | total area per lane |
+|---|---|---|---|---|---|---|
+| 1RW, 8 banks | 8 712 | 20 | 117 319.1 | 16.2 | 238.8 kGE | 1.733 mm2 |
+| 1R1W, 4 banks | 4 208 | 16 | 54 664.2 | 7.5 | 219.8 kGE | 1.595 mm2 |
+
+Both are below the 2 600 kGE per lane bounded from the flop-array fit (20.35 kGE/kbit
+x 128 kbit).  The macro area is the IHP library's area and the standard-cell area is
+an IHP mapper-target number; neither is a target-node sign-off number, and no timing
+through the SRAM macro pins is claimed (§21.59.5).
+
+### 21.62.4 Boundaries
+
+* The macro instances under `SXRV_SRAM_IHP` wire the same ports to the IHP 1P/2P
+  macros, but the functional and conflict runs above use the behavioural wrappers;
+  macro-model simulation and macro-pin timing remain open.
+* The SRAM wrappers are black boxes in the standard-cell mapping, so the 16.2 / 7.5
+  kGE is the register file's arbitration, address decode and byte-strobe logic only.
+* The 1R1W configuration is kept, tested and mapped; it is not selected for the P64
+  default.  It remains the configuration for a target macro that cannot provide a
+  1RW bank depth/width pair.
+
+
+## 21.63 High-fanout ranking, repair and placed timing on IHP sg13g2
+
+The review's PPA list asked for the path from a mapped netlist to a placement-aware timing
+number: rank high-fanout nets, check the transition and capacitance limits, insert buffers
+and resize gates (`repair_design`), estimate parasitics after an initial placement, and
+compare timing before and after the repair.  `ppa/flows/asic_ppa_repair.py` (target
+`make ppa-repair`, table `ppa/results/asic_ppa_repair.csv`, logs under `ppa/logs/repair/`)
+runs that sequence for one (block, PDK, parameter) point.
+
+### 21.63.1 The sequence, and what each stage measures
+
+* **Mapping and netlist.**  The point is mapped by the host Yosys with the same
+  `read_slang` + `synth -flatten` + ABC `-D <mapper target>` sequence as `asic_ppa.py`.  An
+  existing mapped point is reused only when its `.point.json` sidecar agrees on block, PDK,
+  parameter and `rtl_commit`; otherwise it is re-mapped.  The `simple_lhs` transform writes
+  a structural Verilog netlist whose instances the fanout ranker can parse.
+* **High-fanout ranking.**  Every net is ranked by load pin count and the sum of its loads'
+  Liberty input-pin capacitance (`<stem>.fanout.txt`).  A net whose driver is an instance
+  output is also flagged as internal, so a primary-input clock (`clk_i`) and an internal
+  logic net can be read separately.
+* **Pre-repair STA.**  OpenROAD (IIC image, 26Q4) reads the IHP sg13g2 LEF/Liberty and the
+  structural netlist, creates the `clk_i` clock at `3.3 ns` (the IHP mapper's ABC target),
+  sets `set_wire_load_model -name Zero`, and reports the worst slack, the worst path with
+  level/capacitance/fanout fields, `report_check_types -max_capacitance -violators`, and
+  `report_check_types -max_slew -violators`.  The stage is bracketed by
+  `STAGE_PRE_BEGIN/END` in the log.
+* **Repair.**  `repair_design -max_utilization 0.55` inserts buffer trees and resizes
+  gates on the violating nets.  Its own log lines give buffers inserted / nets touched and
+  instances resized.  A post-repair STA repeats the same checks (`STAGE_POST_*`).
+* **Placement and parasitics.**  `initialize_floorplan -utilization 55 -aspect_ratio 1.0`,
+  `make_tracks`, `place_pins` on Metal3/Metal4, `global_placement -density 0.65`,
+  `detailed_placement`, then `set_wire_rc` on the signal/clock layers and
+  `estimate_parasitics -placement`.  The placed STA (`STAGE_PLACED_*`) is therefore a
+  placement-parasitic estimate, not routed extraction.  Every open item here is IHP
+  sg13g2 with the mapper's target period; none of these numbers is a target-node frequency.
+
+### 21.63.2 The first repaired point: `sxrv_groupscore`
+
+| measure | pre-repair | post-repair | placed (parasitics estimated) |
+|---|---|---|---|
+| WNS (ns) | -22.239 | -21.852 | -27.553 |
+| max-capacitance violators | 4 | 2 | 39 |
+| max-slew violators | 118 | 0 | 351 |
+| worst capacitance (pF) | 0.542 | 0.542 | 0.852 |
+| worst slew (ns) | 2.796 | - | 3.420 |
+| reported path levels | 154 | 175 | 156 |
+| reported path arrival (ns) | 25.539 | 25.152 | 30.853 |
+
+The high-fanout ranker put `clk_i` first (428 loads, 1.185 pF) and the internal net
+`_02060_` next among internal nets (100 loads).  Repair inserted **272 buffers in 927
+nets** and resized **1 instance**.  The climb in reported path-level count after repair
+(154 -> 175) is the inserted buffer levels appearing in the reported path; the WNS moved
+only 0.387 ns, so for this block the repair reduced slews and capacitance violations but
+did not remove the logic-depth bottleneck.  Placement then added estimated wire load
+(0.852 pF / 3.42 ns slew, 39 cap and 351 slew violators) and made WNS 5.31 ns worse than
+the pre-repair number.  Floorplan: 684.43 x 684.43 um (468 444.4 um2), detailed-placement
+utilization 55.4 %.

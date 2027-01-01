@@ -116,7 +116,7 @@ def main(argv: list[str] | None = None) -> int:
                       f"RD_PORTS={ports}", f"FILL_GRANS={fill}",
                       f"DRAIN_PORT={0 if ports == 1 else 3}"]
             script = BUILD / f"vrf_{name}_{args.pdk}.ys"
-            script.write_text(yosys_script("sxrv_vrf", ["rtl/sxrv/sxrv_vrf.sv"], pdk, delay,
+            script.write_text(yosys_script("sxrv_vrf", ["rtl/sxrv/sxrv_vrf.sv", "rtl/sxrv/sxrv_sram.sv"], pdk, delay,
                                            toolchain, params))
             out = run_in_container(f"yosys -s {script.relative_to(ROOT)} 2>&1 | "
                                    f"tee {log.relative_to(ROOT)}", check=False,

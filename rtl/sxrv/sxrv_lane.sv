@@ -954,6 +954,7 @@ module sxrv_lane #(
 
   sxrv_vrf #(
       .BANKS     (sxrv_pkg::VRF_BANKS),
+      .MEM_IMPL  (sxrv_pkg::VRF_MEM_IMPL),
       .REGS      (REGS),
       .ELEMS     (ELEMS),
       .ELEM_BITS (EBITS),

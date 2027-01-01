@@ -869,7 +869,6 @@ module sxrv_holsu #(
         fill_elem_o[l] = elem_gran_of(cf_elem_q, epg_shift_q);
         fill_data_o[l] = cf_data_q[l];
         fill_be_o[l]   = elem_be_mask(elem_slot_of(cf_elem_q, epg_shift_q), sew_bits_q);
-        g_buf_take[l]  = 1'b0;
       end else begin
         fill_en_o[l]   = g_buf_vld[l];
         fill_reg_o[l]  = dreg_cur;
@@ -879,8 +878,18 @@ module sxrv_holsu #(
                                     sew_bits_q);
         fill_be_o[l]   = elem_be_mask(elem_slot_of(g_buf_elem[l], epg_shift_q),
                                       sew_bits_q);
-        g_buf_take[l]  = g_buf_vld[l] && fill_ready_i[l];
       end
+    end
+  end
+
+  // The buffer pop is the only part of the fill path that reads fill_ready_i.  Keep it out of
+  // the fill-outputs block: those outputs do not depend on ready, and putting the read in the
+  // same always_comb makes Verilator track a block-level dependency from the VRF's ready back
+  // into the fill address decode (UNOPTFLAT on a 1RW VRF in sxrv_core).
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      if (cf_fill_phase) g_buf_take[l] = 1'b0;
+      else g_buf_take[l] = g_buf_vld[l] && fill_ready_i[l];
     end
   end
 

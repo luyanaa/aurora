@@ -207,6 +207,16 @@
 // `make check` fails when it is stale.
 `include "sxrv_config.svh"
 
+// Register-file implementation selection. 0 is the behavioural flop array that the
+// functional tests use; 1 replaces each of the eight 128 x 128 banks with a single-port
+// SRAM, and 2 replaces the four 256 x 128 banks with a 1R1W SRAM.  The bank count follows
+// the geometry because the bank hash has to stay a bijection: eight banks of 128 words and
+// four banks of 256 words hold the same 16 KiB per lane, and each bank is one macro.
+// Override with `-DSXRV_VRF_MEM_IMPL=n` for the SRAM-bank runs; default stays 0.
+`ifndef SXRV_VRF_MEM_IMPL
+`define SXRV_VRF_MEM_IMPL 0
+`endif
+
 package sxrv_pkg;
 
   // ---------------------------------------------------------------------------
@@ -428,7 +438,8 @@ package sxrv_pkg;
   // one read and one write per bank per cycle. At the specification geometry
   // (32 registers x 32 elements x 64 bits) that is 8 x 1 KB; at the Phase 1 rename
   // point (PHYS 64) it is the same eight banks at 2 KB each.
-  parameter int unsigned VRF_BANKS      = 8;
+  parameter int unsigned VRF_MEM_IMPL   = `SXRV_VRF_MEM_IMPL;
+  parameter int unsigned VRF_BANKS      = (VRF_MEM_IMPL == 2) ? 4 : 8;
   parameter int unsigned VRF_WORD_BITS  = 128;
   // Granules one write of the memory port carries: a whole bus beat, eight elements at SEW 64, four
   // 128-bit words. This is the number reports/15 section 15.50 measured the port against - the bus

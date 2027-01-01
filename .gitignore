@@ -20,6 +20,7 @@ __pycache__/
 # PPA raw logs (results are committed, logs are not)
 ppa/logs/*.log
 ppa/logs/timing/
+ppa/logs/repair/
 
 # Regression run logs (results are committed, raw logs are not)
 regression/logs/*.log

@@ -22,6 +22,13 @@ module tb_sxrv_lane;
 
   localparam int unsigned REGS  = sxrv_pkg::VRF_REGS;
   localparam int unsigned ELEMS = sxrv_pkg::ELEMS_PER_LANE;
+  // The issue-rate checks assume the register file can serve three operands in one cycle
+  // and still sustain one element per cycle.  With the 4-bank 1R1W SRAM configuration
+  // (`SXRV_VRF_MEM_IMPL=2`) a three-operand read can need up to three cycles for one
+  // element; the functional checks are unchanged and the cycle bound scales with the
+  // bank count.  The default 8-bank configuration keeps the strict bound.
+  localparam int unsigned VRF_BANKS = sxrv_pkg::VRF_BANKS;
+  localparam int unsigned ISSUE_BOUND = (VRF_BANKS < 8) ? (3 * ELEMS + 8) : (ELEMS + 8);
 
   logic         clk = 1'b0;
   logic         rst_n = 1'b0;
@@ -776,8 +783,10 @@ module tb_sxrv_lane;
       // arithmetic, and sxrv_fp_fma decouples fpnew's combinational result through a small output
       // FIFO (it used to hold one result, which cost three cycles per operation and, at 3.03
       // cycles per element, made the correctly rounded path look slower than the model).
-      check("L14 a 32-element FP64 FMA costs one cycle per element",
-            last_cycles <= (ELEMS + 8));
+      check((VRF_BANKS < 8)
+                ? "L14 a 32-element FP64 FMA stays inside the 4-bank issue bound"
+                : "L14 a 32-element FP64 FMA costs one cycle per element",
+            last_cycles <= ISSUE_BOUND);
       drain_read(R_C, ELEMS - 1, got);
       check("L14 last element is a*b+c", got === f64((1.0 + 0.5 * (ELEMS - 1)) * 2.0
                                                     + 0.25 * (ELEMS - 1)));
@@ -946,8 +955,10 @@ module tb_sxrv_lane;
       comp0 = perf_compute;
       epg_shift = 2'd1;
       run(enc(sxrv_pkg::F6_VFMA, sxrv_pkg::F3_OPFVV, R_C, R_A, R_B), R_A, R_B, R_C, 2*ELEMS);
-      check("L20 a 64-element packed FP32 FMA costs half a cycle per element",
-            last_cycles <= (ELEMS + 8));
+      check((VRF_BANKS < 8)
+                ? "L20 a 64-element packed FP32 FMA stays inside the 4-bank issue bound"
+                : "L20 a 64-element packed FP32 FMA costs half a cycle per element",
+            last_cycles <= ISSUE_BOUND);
       check("L20 both halves of every granule were computed",
             (perf_compute - comp0) == 32'(2*ELEMS));
       drain_read(R_C, 31, got);

@@ -173,7 +173,7 @@ BLOCKS = {
     "sxrv_sfu_coeff": (["rtl/sxrv/sxrv_sfu_coeff.sv", "rtl/sxrv/sxrv_sfu_pkg.sv"], [],
                        "the shared coefficient ROM, 3456 entries of 64 bit; a memory macro in any "
                        "real implementation"),
-    "sxrv_vrf": (["rtl/sxrv/sxrv_vrf.sv"], [],
+    "sxrv_vrf": (["rtl/sxrv/sxrv_vrf.sv", "rtl/sxrv/sxrv_sram.sv"], [],
                  "one lane's register file as standard cells; a real implementation is an SRAM macro"),
     # The matrix unit, for the concurrency estimate: the operand buffers, the tile map, the
     # compute array and the accumulator pool, without the stream engine that feeds it.
@@ -196,6 +196,7 @@ BLOCKS = {
     # `sxrv_sfu_coeff` - the 3456 x 64-bit coefficient ROM - is instantiated by `sxrv_vfu`, not
     # by the lane, so it does not appear in this block's scope.
     "sxrv_lane": (["rtl/sxrv/sxrv_lane.sv", "rtl/sxrv/sxrv_vrf.sv",
+                   "rtl/sxrv/sxrv_sram.sv",
                    "rtl/sxrv/sxrv_groupscore.sv", "rtl/sxrv/sxrv_elem_policy.sv",
                    "rtl/sxrv/sxrv_sfu_pkg.sv", "rtl/sxrv/sxrv_sfu_lane.sv",
                    "rtl/sxrv/sxrv_sfu_range.sv", "rtl/sxrv/sxrv_sfu_pwl.sv",
@@ -214,6 +215,11 @@ BLOCKS = {
 # never drift away from the RTL it stands in for.
 BLACKBOX_MODULES = {
     "sxrv_lane": ["sxrv_fp_macro", "sxrv_vrf"],
+    # The register file's SRAM-bank configurations (`MEM_IMPL` = 1 or 2) instantiate the
+    # bank wrappers; they are compiled macros on a target node, so the std-cell mapping
+    # keeps the real interface and excludes the array.  Macro area is added separately
+    # from the target library (reports/21 section 21.62).
+    "sxrv_vrf": ["sxrv_sram_1rw", "sxrv_sram_1r1w"],
 }
 
 STAT_AREA = re.compile(r"Chip area for module '\\?(\w+)':\s+([0-9.]+)")
@@ -327,12 +333,28 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
         "setundef -zero",
         "opt_clean -purge",
         f"stat -liberty {lib}",
-        f"write_verilog -noattr -noexpr {netlist_dir}/{netlist_name(top, params[0] if params else None, pdk)}",
+        f"write_verilog -noattr -noexpr {netlist_dir}/{netlist_name(top, params, pdk)}",
         "",
     ])
 
 
-def netlist_name(top: str, param: str | None, pdk: dict | str) -> str:
+def param_tag(param: str | list[str] | None) -> str:
+    """Filename suffix for a parameter point: `PHYS=128` -> `PHYS128`; a list is joined."""
+    if not param:
+        return ""
+    items = [param] if isinstance(param, str) else list(param)
+    return "_".join(p.replace("=", "") for p in items if p)
+
+
+def param_key(param: str | list[str] | None) -> str:
+    """Sidecar value of a parameter point; a list is stored comma-separated."""
+    if not param:
+        return ""
+    items = [param] if isinstance(param, str) else list(param)
+    return ",".join(p for p in items if p)
+
+
+def netlist_name(top: str, param: str | list[str] | None, pdk: dict | str) -> str:
     """The file name of the mapped netlist for one (block, parameter, PDK) point.
 
     Both the area flow and the timing flow need to agree on this, and both need the
@@ -341,9 +363,8 @@ def netlist_name(top: str, param: str | None, pdk: dict | str) -> str:
     """
     if isinstance(pdk, str):
         pdk = PDKS[pdk]
-    tag = ""
-    if param:
-        tag = "_" + param.replace("=", "")
+    tag = param_tag(param)
+    tag = ("_" + tag) if tag else ""
     lib = pdk["nand2"].split("__")[0]
     return f"{top}{tag}_{lib}.v"
 
@@ -506,6 +527,13 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{pname}: NAND2 = {n2:.4f} µm², ABC target {delay} ps", flush=True)
         for top in blocks:
             sources, budget_rows, caveat = BLOCKS[top]
+            if top == "sxrv_vrf" and args.param:
+                impl = next((p.split("=", 1)[1] for p in args.param
+                             if p.startswith("MEM_IMPL=")), None)
+                if impl in ("1", "2"):
+                    caveat = ("SRAM banks black-boxed: the row is the standard-cell "
+                              "arbitration/decode/byte-strobe logic only; the macro area is "
+                              "reported separately (reports/21 section 21.62)")
             budget_row = "+".join(budget_rows)
             # A block whose parts are macros on a target node is measured with those parts
             # blackboxed: the stub is generated from the real module's header and the real
@@ -549,9 +577,9 @@ def main(argv: list[str] | None = None) -> int:
                   f"{st['area_um2']:.1f} µm² = {ge:.0f} GE = {kge:.1f} kGE", flush=True)
             # The netlist of this point, with a sidecar that says which point it is.
             netlist = pathlib.Path(args.netlist_dir) / netlist_name(
-                top, args.param[0] if args.param else None, pdk)
+                top, args.param, pdk)
             if netlist.exists():
-                write_point_meta(netlist, top, pname, args.param[0] if args.param else None,
+                write_point_meta(netlist, top, pname, param_key(args.param),
                                  st["cells"], st["dff_cells"], st["area_um2"], toolchain)
             rows.append({"block": top, "pdk": pname, "clock_mhz": round(1e6 / delay, 1),
                          "cells": st["cells"], "dff_cells": st["dff_cells"],

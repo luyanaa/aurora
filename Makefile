@@ -11,6 +11,7 @@
 #   make generator regenerate the RTL header and reports/generated/*
 #   make gen-check fail if the generated files are stale or an anchor drifts
 #   make ppa-*     PPA flows in the IIC-OSIC-TOOLS / OpenXC7 containers (needs docker)
+#   make ppa-repair buffer insertion, sizing and placed STA (host Yosys + IIC OpenROAD)
 #   make check     all of the above except the ppa-* targets
 
 VERILATOR ?= verilator
@@ -38,7 +39,7 @@ PER  := $(PKG) rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_macrofusion.sv \
 SFU  := rtl/sxrv/sxrv_sfu_pkg.sv rtl/sxrv/sxrv_sfu_coeff.sv \
         rtl/sxrv/sxrv_sfu_range.sv rtl/sxrv/sxrv_sfu_pwl.sv \
         rtl/sxrv/sxrv_sfu_lane.sv rtl/sxrv/sxrv_sfu.sv rtl/sxrv/sxrv_sfu_reduce.sv
-EXEC := $(PKG) $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_adder.sv \
+EXEC := $(PKG) $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_sram.sv rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_adder.sv \
         rtl/sxrv/sxrv_int_alu.sv rtl/sxrv/sxrv_int_pipe.sv rtl/sxrv/sxrv_int_shift.sv rtl/sxrv/sxrv_int_mul.sv \
         rtl/sxrv/sxrv_int_mul_csa.sv rtl/sxrv/sxrv_int_fixed.sv rtl/sxrv/sxrv_int_div.sv \
         rtl/sxrv/sxrv_elem_policy.sv \
@@ -76,7 +77,7 @@ DMAX := $(DMA) rtl/sxrv/sxrv_dma_axi.sv
 PACK := $(PKG) rtl/sxrv/sxrv_dma_pack.sv
 CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_sequencer.sv \
-        $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_groupscore.sv \
+        $(SFU) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_sram.sv rtl/sxrv/sxrv_groupscore.sv \
         rtl/sxrv/sxrv_fp_macro.sv rtl/sxrv/sxrv_int_adder.sv rtl/sxrv/sxrv_int_alu.sv \
         rtl/sxrv/sxrv_int_pipe.sv rtl/sxrv/sxrv_int_shift.sv rtl/sxrv/sxrv_int_mul.sv \
         rtl/sxrv/sxrv_int_mul_csa.sv rtl/sxrv/sxrv_int_fixed.sv rtl/sxrv/sxrv_int_div.sv \
@@ -118,7 +119,7 @@ SIM_ARGS  ?=
 # Example: make soc-build SOC_DEFS=-DSXRV_ST_FIFO=2
 SOC_DEFS   ?=
 
-.PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim sim-sfu sim-sfu-core-micro sim-sfu-micro-fpu sim-sfu-core-micro-fpu sfu-gen-check deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
+.PHONY: all lint sim sim-geo sim-vrf-config sim-diff sim-fpu sim-shim sim-sfu sim-sfu-core-micro sim-sfu-micro-fpu sim-sfu-core-micro-fpu sfu-gen-check deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
         tc-encodings enc-manifest enc-gen-check sim-enc-manifest spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
@@ -427,12 +428,22 @@ sim-xl:
 sim-geo:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_geometry --Mdir $(BUILD)/obj_geo \
-	  -o sim_geo $(PKG) rtl/sxrv/sxrv_vrf.sv verif/tb_sxrv_vrf_geometry.sv
+	  -o sim_geo $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_sram.sv verif/tb_sxrv_vrf_geometry.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_geo/sim_geo
 	@echo "banks: the read-port hash, which the element-width walk cannot see"
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_banks --Mdir $(BUILD)/obj_banks \
-	  -o sim_banks $(PKG) rtl/sxrv/sxrv_vrf.sv verif/tb_sxrv_vrf_banks.sv
+	  -o sim_banks $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_sram.sv verif/tb_sxrv_vrf_banks.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_banks/sim_banks
+
+# Three register-file memories behind one port list: the flop array, the 8 x 128x128
+# 1RW SRAM and the 4 x 256x128 1R1W SRAM.  The same functional checks run on all
+# three and the read-conflict/writeback/fill-denial numbers are the selection evidence
+# for the two SRAM bank geometries (reports/21 section 21.62).
+sim-vrf-config:
+	@mkdir -p $(BUILD)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_vrf_config --Mdir $(BUILD)/obj_vrf_cfg \
+	  -o sim_vrf_cfg $(PKG) rtl/sxrv/sxrv_vrf.sv rtl/sxrv/sxrv_sram.sv verif/tb_sxrv_vrf_config.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_vrf_cfg/sim_vrf_cfg
 
 # The matrix unit, three benches in the order the datapath is built: the fused dot product
 # against exact integer arithmetic, the accumulator tile's row and column mapping and its banks,
@@ -835,6 +846,13 @@ ppa-timing:
 # shared-CSA multiplier, the group-score block and the register file at a reduced count.
 ppa-variants:
 	$(PYTHON) ppa/flows/asic_ppa_variants.py --csv ppa/results/asic_ppa_variants.csv
+
+# Repair and placement-aware timing: maps each block with the host Yosys (reusing an
+# existing point when its sidecar matches), ranks high-fanout nets, runs OpenROAD
+# repair_design (buffer insertion + gate sizing), then placed timing.  Needs the IIC
+# container for OpenROAD; the table is ppa/results/asic_ppa_repair.csv.
+ppa-repair:
+	$(PYTHON) ppa/flows/asic_ppa_repair.py
 
 # CVA6 regression: runs the upstream core itself, not just our anchors inside it.
 regress-cva6:
