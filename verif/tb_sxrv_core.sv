@@ -1297,6 +1297,14 @@ module tb_sxrv_core #(
     return {subop, vm, vs2, 5'b0, sxrv_pkg::C0_VSFU, vd, sxrv_pkg::OPC_CUSTOM0};
   endfunction
 
+  // FP8 conversion group: custom-2, funct3 = 001, sub-op in bits [31:26], operand
+  // in vs2, vm in bit 25, reserved-zero vs1 in [19:15].
+  function automatic logic [31:0] enc_fp8cvt(input logic [5:0] subop, input logic vm,
+                                             input logic [4:0] vd, input logic [4:0] vs2,
+                                             input logic [4:0] vs1 = 5'd0);
+    return {subop, vm, vs2, vs1, sxrv_pkg::C2_FP8CVT, vd, sxrv_pkg::OPC_CUSTOM2};
+  endfunction
+
   // ---------------------------------------------------------------------------------
   // Memory helpers: the testbench owns the RAM model through its own tasks
   // ---------------------------------------------------------------------------------
@@ -4521,8 +4529,7 @@ module tb_sxrv_core #(
             (last_fault_tval[31:0] === bad_instr));
       // Masked FP8 conversions are legal now, but their destination may not
       // overlap the mask register v0; that overlap is a precise fault.
-      bad_instr = {sxrv_pkg::F6_VF8CVTW_F32, 1'b0, 5'd2, 5'd0,
-                   sxrv_pkg::F3_OPFVV, 5'd0, sxrv_pkg::OPC_OP_V};
+      bad_instr = enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F32, 1'b0, 5'd0, 5'd2);
       fc0 = fault_cnt;
       issue(bad_instr, 8'd211, 64'd0, 64'd256, 64'h10);
       wait_idle(4000);
@@ -4539,12 +4546,11 @@ module tb_sxrv_core #(
       check("T33b SEW=64 vsfu faults precisely",
             (fault_cnt == fc0 + 1) && (last_fault_cause == 4'd2) &&
             (last_fault_tval[31:0] === bad_instr));
-      // LMUL = 2 conversion (OP-V/OPFVV funct6 0x32) with a misaligned
+      // LMUL = 2 conversion (custom-2 funct3=001) with a misaligned
       // destination group (vd=5 needs alignment to two registers): illegal
       // register-group encodings still fault precisely now that legal LMUL>1
       // conversions execute.
-      bad_instr = {sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd2, 5'd0,
-                   sxrv_pkg::F3_OPFVV, 5'd5, sxrv_pkg::OPC_OP_V};
+      bad_instr = enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd5, 5'd2);
       fc0 = fault_cnt;
       issue(bad_instr, 8'd213, 64'd0, 64'd256, 64'h11);
       wait_idle(4000);
@@ -7467,7 +7473,7 @@ module tb_sxrv_core #(
       localparam logic [63:0] VT8  = 64'h0000_0000_0000_00C0; // e8  m1 ta,ma
       localparam logic [63:0] VT64 = 64'h0000_0000_0000_0018; // e64 m1 ta,ma
       localparam logic [31:0] CVT_OP = {sxrv_pkg::F6_VF8CVTW_F32, 1'b1, 5'd1, 5'd0,
-                                        sxrv_pkg::F3_OPFVV, 5'd8, sxrv_pkg::OPC_OP_V};
+                                        sxrv_pkg::C2_FP8CVT, 5'd8, sxrv_pkg::OPC_CUSTOM2};
       int unsigned fc0, ov0;
       logic [7:0] idn;
       logic ok;

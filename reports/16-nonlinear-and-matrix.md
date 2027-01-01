@@ -2892,6 +2892,14 @@ widths, full-capacity 1024-element SEW8 vectors, masked `vma = 0/1` behaviour
 per slot, and the strict width-mismatch fault matrix including `vle64` under
 SEW 8.
 
+> **Correction (report 21, §21.50).** The OP-V/OPFVV placement described in this
+> paragraph was later found to collide with standard RVV OPFVV instructions (`0x30` is
+> `vfwadd.vv`, `0x32` is `vfwsub.vv`, and `0x33/0x34/0x36/0x3E` are standard widening
+> FP instructions). The conversion group now lives in custom-2 (`0x5B`), funct3
+> `001`, sub-op `[31:26]` = `0x00..0x05`; the old `6'h30/31/32` and `6'h34/35/36`
+> sub-op numbers no longer name conversions. The arithmetic and scaling description
+> below is unchanged.
+
 **FP8 conversion group (`vf8cvtw`/`vf8cvtn`, SX-RV extension).** FP8 vectors
 live in SEW-8 containers — there is no new data type, only a conversion
 instruction group on the OP-V/OPFVV free funct6 slots that makes SEW-8 data

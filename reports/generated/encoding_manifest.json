@@ -1,0 +1,7745 @@
+{
+  "generated_by": "scripts/gen_encoding_manifest.py",
+  "provenance": {
+    "project": "riscv/riscv-opcodes",
+    "commit": "a97ddb2afb310d34f681ef0e41845a4130b5decb",
+    "source_url": "https://github.com/riscv/riscv-opcodes",
+    "license": "BSD-3-Clause (see verif/opcodes/LICENSE.riscv-opcodes)",
+    "files": [
+      "rv_a.opcodes",
+      "rv_c.opcodes",
+      "rv_d.opcodes",
+      "rv_f.opcodes",
+      "rv_i.opcodes",
+      "rv_m.opcodes",
+      "rv_system.opcodes",
+      "rv_v.opcodes",
+      "rv_zba.opcodes",
+      "rv_zbb.opcodes",
+      "rv_zbc.opcodes",
+      "rv_zbs.opcodes",
+      "rv_zfh.opcodes",
+      "rv_zfhmin.opcodes",
+      "rv_zicsr.opcodes",
+      "rv_zifencei.opcodes",
+      "rv_zvbb.opcodes",
+      "rv_zvbc.opcodes",
+      "rv_zvfbfmin.opcodes",
+      "rv_zvfbfwma.opcodes",
+      "rv_zvkg.opcodes",
+      "rv_zvkn.opcodes",
+      "rv_zvkned.opcodes",
+      "rv_zvknha.opcodes",
+      "rv_zvknhb.opcodes",
+      "rv_zvks.opcodes",
+      "rv_zvksed.opcodes",
+      "rv_zvksh.opcodes"
+    ]
+  },
+  "standard_count": 613,
+  "custom_count": 37,
+  "custom_major_opcodes": [
+    "0x0B",
+    "0x2B",
+    "0x5B"
+  ],
+  "opfvv_funct6_map": {
+    "00": [
+      "vfadd.vv"
+    ],
+    "01": [
+      "vfredusum.vs"
+    ],
+    "02": [
+      "vfsub.vv"
+    ],
+    "03": [
+      "vfredosum.vs"
+    ],
+    "04": [
+      "vfmin.vv"
+    ],
+    "05": [
+      "vfredmin.vs"
+    ],
+    "06": [
+      "vfmax.vv"
+    ],
+    "07": [
+      "vfredmax.vs"
+    ],
+    "08": [
+      "vfsgnj.vv"
+    ],
+    "09": [
+      "vfsgnjn.vv"
+    ],
+    "0A": [
+      "vfsgnjx.vv"
+    ],
+    "10": [
+      "vfmv.f.s"
+    ],
+    "12": [
+      "vfcvt.xu.f.v",
+      "vfcvt.x.f.v",
+      "vfcvt.f.xu.v",
+      "vfcvt.f.x.v",
+      "vfcvt.rtz.xu.f.v",
+      "vfcvt.rtz.x.f.v",
+      "vfwcvt.xu.f.v",
+      "vfwcvt.x.f.v",
+      "vfwcvt.f.xu.v",
+      "vfwcvt.f.x.v",
+      "vfwcvt.f.f.v",
+      "vfwcvt.rtz.xu.f.v",
+      "vfwcvt.rtz.x.f.v",
+      "vfncvt.xu.f.w",
+      "vfncvt.x.f.w",
+      "vfncvt.f.xu.w",
+      "vfncvt.f.x.w",
+      "vfncvt.f.f.w",
+      "vfncvt.rod.f.f.w",
+      "vfncvt.rtz.xu.f.w",
+      "vfncvt.rtz.x.f.w",
+      "vfncvtbf16.f.f.w",
+      "vfwcvtbf16.f.f.v"
+    ],
+    "13": [
+      "vfsqrt.v",
+      "vfrsqrt7.v",
+      "vfrec7.v",
+      "vfclass.v"
+    ],
+    "18": [
+      "vmfeq.vv"
+    ],
+    "19": [
+      "vmfle.vv"
+    ],
+    "1B": [
+      "vmflt.vv"
+    ],
+    "1C": [
+      "vmfne.vv"
+    ],
+    "20": [
+      "vfdiv.vv"
+    ],
+    "24": [
+      "vfmul.vv"
+    ],
+    "28": [
+      "vfmadd.vv"
+    ],
+    "29": [
+      "vfnmadd.vv"
+    ],
+    "2A": [
+      "vfmsub.vv"
+    ],
+    "2B": [
+      "vfnmsub.vv"
+    ],
+    "2C": [
+      "vfmacc.vv"
+    ],
+    "2D": [
+      "vfnmacc.vv"
+    ],
+    "2E": [
+      "vfmsac.vv"
+    ],
+    "2F": [
+      "vfnmsac.vv"
+    ],
+    "30": [
+      "vfwadd.vv"
+    ],
+    "31": [
+      "vfwredusum.vs"
+    ],
+    "32": [
+      "vfwsub.vv"
+    ],
+    "33": [
+      "vfwredosum.vs"
+    ],
+    "34": [
+      "vfwadd.wv"
+    ],
+    "36": [
+      "vfwsub.wv"
+    ],
+    "38": [
+      "vfwmul.vv"
+    ],
+    "3B": [
+      "vfwmaccbf16.vv"
+    ],
+    "3C": [
+      "vfwmacc.vv"
+    ],
+    "3D": [
+      "vfwnmacc.vv"
+    ],
+    "3E": [
+      "vfwmsac.vv"
+    ],
+    "3F": [
+      "vfwnmsac.vv"
+    ]
+  },
+  "conflicts": [],
+  "historical_negative_control": {
+    "old_opfvv_funct6": {
+      "0x33": "vf8cvtw.f16",
+      "0x34": "vf8cvtw.bf16",
+      "0x35": "vf8cvtw.f32",
+      "0x36": "vf8cvtn.f32",
+      "0x37": "vf8cvtn.f16",
+      "0x3E": "vf8cvtn.bf16"
+    },
+    "old_opfvv_intersections": [
+      {
+        "old": "vf8cvtw.f16",
+        "old_funct6": "0x33",
+        "standard": "vfwredosum.vs"
+      },
+      {
+        "old": "vf8cvtw.bf16",
+        "old_funct6": "0x34",
+        "standard": "vfwadd.wv"
+      },
+      {
+        "old": "vf8cvtn.f32",
+        "old_funct6": "0x36",
+        "standard": "vfwsub.wv"
+      },
+      {
+        "old": "vf8cvtn.bf16",
+        "old_funct6": "0x3E",
+        "standard": "vfwmsac.vv"
+      }
+    ]
+  },
+  "standard": [
+    {
+      "name": "lr.w",
+      "mask": "0xF9F0707F",
+      "match": "0x1000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "sc.w",
+      "mask": "0xF800707F",
+      "match": "0x1800202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amoswap.w",
+      "mask": "0xF800707F",
+      "match": "0x0800202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amoadd.w",
+      "mask": "0xF800707F",
+      "match": "0x0000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amoxor.w",
+      "mask": "0xF800707F",
+      "match": "0x2000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amoand.w",
+      "mask": "0xF800707F",
+      "match": "0x6000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amoor.w",
+      "mask": "0xF800707F",
+      "match": "0x4000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amomin.w",
+      "mask": "0xF800707F",
+      "match": "0x8000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amomax.w",
+      "mask": "0xF800707F",
+      "match": "0xA000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amominu.w",
+      "mask": "0xF800707F",
+      "match": "0xC000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "amomaxu.w",
+      "mask": "0xF800707F",
+      "match": "0xE000202F",
+      "source": "rv_a.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2",
+        "aq",
+        "rl"
+      ]
+    },
+    {
+      "name": "c.addi4spn",
+      "mask": "0x0000E003",
+      "match": "0x00000000",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_p",
+        "c_nzuimm10"
+      ]
+    },
+    {
+      "name": "c.lw",
+      "mask": "0x0000E003",
+      "match": "0x00004000",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_p",
+        "rs1_p",
+        "c_uimm7lo",
+        "c_uimm7hi"
+      ]
+    },
+    {
+      "name": "c.sw",
+      "mask": "0x0000E003",
+      "match": "0x0000C000",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rs1_p",
+        "rs2_p",
+        "c_uimm7lo",
+        "c_uimm7hi"
+      ]
+    },
+    {
+      "name": "c.nop",
+      "mask": "0x0000EF83",
+      "match": "0x00000001",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "c_nzimm6hi",
+        "c_nzimm6lo"
+      ]
+    },
+    {
+      "name": "c.addi",
+      "mask": "0x0000E003",
+      "match": "0x00000001",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_rs1_n0",
+        "c_nzimm6lo",
+        "c_nzimm6hi"
+      ]
+    },
+    {
+      "name": "c.li",
+      "mask": "0x0000E003",
+      "match": "0x00004001",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_n0",
+        "c_imm6lo",
+        "c_imm6hi"
+      ]
+    },
+    {
+      "name": "c.addi16sp",
+      "mask": "0x0000EF83",
+      "match": "0x00006101",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "c_nzimm10hi",
+        "c_nzimm10lo"
+      ]
+    },
+    {
+      "name": "c.lui",
+      "mask": "0x0000E003",
+      "match": "0x00006001",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_n2",
+        "c_nzimm18hi",
+        "c_nzimm18lo"
+      ]
+    },
+    {
+      "name": "c.andi",
+      "mask": "0x0000EC03",
+      "match": "0x00008801",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_rs1_p",
+        "c_imm6hi",
+        "c_imm6lo"
+      ]
+    },
+    {
+      "name": "c.sub",
+      "mask": "0x0000FC63",
+      "match": "0x00008C01",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_rs1_p",
+        "rs2_p"
+      ]
+    },
+    {
+      "name": "c.xor",
+      "mask": "0x0000FC63",
+      "match": "0x00008C21",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_rs1_p",
+        "rs2_p"
+      ]
+    },
+    {
+      "name": "c.or",
+      "mask": "0x0000FC63",
+      "match": "0x00008C41",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_rs1_p",
+        "rs2_p"
+      ]
+    },
+    {
+      "name": "c.and",
+      "mask": "0x0000FC63",
+      "match": "0x00008C61",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_rs1_p",
+        "rs2_p"
+      ]
+    },
+    {
+      "name": "c.j",
+      "mask": "0x0000E003",
+      "match": "0x0000A001",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "c_imm12"
+      ]
+    },
+    {
+      "name": "c.beqz",
+      "mask": "0x0000E003",
+      "match": "0x0000C001",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rs1_p",
+        "c_bimm9lo",
+        "c_bimm9hi"
+      ]
+    },
+    {
+      "name": "c.bnez",
+      "mask": "0x0000E003",
+      "match": "0x0000E001",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rs1_p",
+        "c_bimm9lo",
+        "c_bimm9hi"
+      ]
+    },
+    {
+      "name": "c.lwsp",
+      "mask": "0x0000E003",
+      "match": "0x00004002",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_n0",
+        "c_uimm8sphi",
+        "c_uimm8splo"
+      ]
+    },
+    {
+      "name": "c.jr",
+      "mask": "0x0000F07F",
+      "match": "0x00008002",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rs1_n0"
+      ]
+    },
+    {
+      "name": "c.mv",
+      "mask": "0x0000F003",
+      "match": "0x00008002",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_n0",
+        "c_rs2_n0"
+      ]
+    },
+    {
+      "name": "c.ebreak",
+      "mask": "0x0000FFFF",
+      "match": "0x00009002",
+      "source": "rv_c.opcodes"
+    },
+    {
+      "name": "c.jalr",
+      "mask": "0x0000F07F",
+      "match": "0x00009002",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "c_rs1_n0"
+      ]
+    },
+    {
+      "name": "c.add",
+      "mask": "0x0000F003",
+      "match": "0x00009002",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "rd_rs1_n0",
+        "c_rs2_n0"
+      ]
+    },
+    {
+      "name": "c.swsp",
+      "mask": "0x0000E003",
+      "match": "0x0000C002",
+      "source": "rv_c.opcodes",
+      "fields": [
+        "c_rs2",
+        "c_uimm8sp_s"
+      ]
+    },
+    {
+      "name": "fld",
+      "mask": "0x0000707F",
+      "match": "0x00003007",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "fsd",
+      "mask": "0x0000707F",
+      "match": "0x00003027",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "imm12hi",
+        "rs1",
+        "fs2",
+        "imm12lo"
+      ]
+    },
+    {
+      "name": "fmadd.d",
+      "mask": "0x0600007F",
+      "match": "0x02000043",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmsub.d",
+      "mask": "0x0600007F",
+      "match": "0x02000047",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fnmsub.d",
+      "mask": "0x0600007F",
+      "match": "0x0200004B",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fnmadd.d",
+      "mask": "0x0600007F",
+      "match": "0x0200004F",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fadd.d",
+      "mask": "0xFE00007F",
+      "match": "0x02000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsub.d",
+      "mask": "0xFE00007F",
+      "match": "0x0A000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmul.d",
+      "mask": "0xFE00007F",
+      "match": "0x12000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fdiv.d",
+      "mask": "0xFE00007F",
+      "match": "0x1A000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsqrt.d",
+      "mask": "0xFFF0007F",
+      "match": "0x5A000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsgnj.d",
+      "mask": "0xFE00707F",
+      "match": "0x22000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fsgnjn.d",
+      "mask": "0xFE00707F",
+      "match": "0x22001053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fsgnjx.d",
+      "mask": "0xFE00707F",
+      "match": "0x22002053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fmin.d",
+      "mask": "0xFE00707F",
+      "match": "0x2A000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fmax.d",
+      "mask": "0xFE00707F",
+      "match": "0x2A001053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fcvt.s.d",
+      "mask": "0xFFF0007F",
+      "match": "0x40100053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.d.s",
+      "mask": "0xFFF0007F",
+      "match": "0x42000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "feq.d",
+      "mask": "0xFE00707F",
+      "match": "0xA2002053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "flt.d",
+      "mask": "0xFE00707F",
+      "match": "0xA2001053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fle.d",
+      "mask": "0xFE00707F",
+      "match": "0xA2000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fclass.d",
+      "mask": "0xFFF0707F",
+      "match": "0xE2001053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "rd",
+        "fs1"
+      ]
+    },
+    {
+      "name": "fcvt.w.d",
+      "mask": "0xFFF0007F",
+      "match": "0xC2000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.wu.d",
+      "mask": "0xFFF0007F",
+      "match": "0xC2100053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.d.w",
+      "mask": "0xFFF0007F",
+      "match": "0xD2000053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.d.wu",
+      "mask": "0xFFF0007F",
+      "match": "0xD2100053",
+      "source": "rv_d.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "flw",
+      "mask": "0x0000707F",
+      "match": "0x00002007",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "fsw",
+      "mask": "0x0000707F",
+      "match": "0x00002027",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "imm12hi",
+        "rs1",
+        "fs2",
+        "imm12lo"
+      ]
+    },
+    {
+      "name": "fmadd.s",
+      "mask": "0x0600007F",
+      "match": "0x00000043",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmsub.s",
+      "mask": "0x0600007F",
+      "match": "0x00000047",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fnmsub.s",
+      "mask": "0x0600007F",
+      "match": "0x0000004B",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fnmadd.s",
+      "mask": "0x0600007F",
+      "match": "0x0000004F",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fadd.s",
+      "mask": "0xFE00007F",
+      "match": "0x00000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsub.s",
+      "mask": "0xFE00007F",
+      "match": "0x08000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmul.s",
+      "mask": "0xFE00007F",
+      "match": "0x10000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fdiv.s",
+      "mask": "0xFE00007F",
+      "match": "0x18000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsqrt.s",
+      "mask": "0xFFF0007F",
+      "match": "0x58000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsgnj.s",
+      "mask": "0xFE00707F",
+      "match": "0x20000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fsgnjn.s",
+      "mask": "0xFE00707F",
+      "match": "0x20001053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fsgnjx.s",
+      "mask": "0xFE00707F",
+      "match": "0x20002053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fmin.s",
+      "mask": "0xFE00707F",
+      "match": "0x28000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fmax.s",
+      "mask": "0xFE00707F",
+      "match": "0x28001053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fcvt.w.s",
+      "mask": "0xFFF0007F",
+      "match": "0xC0000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.wu.s",
+      "mask": "0xFFF0007F",
+      "match": "0xC0100053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmv.x.w",
+      "mask": "0xFFF0707F",
+      "match": "0xE0000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "rd",
+        "fs1"
+      ]
+    },
+    {
+      "name": "feq.s",
+      "mask": "0xFE00707F",
+      "match": "0xA0002053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "flt.s",
+      "mask": "0xFE00707F",
+      "match": "0xA0001053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fle.s",
+      "mask": "0xFE00707F",
+      "match": "0xA0000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fclass.s",
+      "mask": "0xFFF0707F",
+      "match": "0xE0001053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "rd",
+        "fs1"
+      ]
+    },
+    {
+      "name": "fcvt.s.w",
+      "mask": "0xFFF0007F",
+      "match": "0xD0000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.s.wu",
+      "mask": "0xFFF0007F",
+      "match": "0xD0100053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmv.w.x",
+      "mask": "0xFFF0707F",
+      "match": "0xF0000053",
+      "source": "rv_f.opcodes",
+      "fields": [
+        "fd",
+        "rs1"
+      ]
+    },
+    {
+      "name": "lui",
+      "mask": "0x0000007F",
+      "match": "0x00000037",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "imm20"
+      ]
+    },
+    {
+      "name": "auipc",
+      "mask": "0x0000007F",
+      "match": "0x00000017",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "imm20"
+      ]
+    },
+    {
+      "name": "jal",
+      "mask": "0x0000007F",
+      "match": "0x0000006F",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "jimm20"
+      ]
+    },
+    {
+      "name": "jalr",
+      "mask": "0x0000707F",
+      "match": "0x00000067",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "beq",
+      "mask": "0x0000707F",
+      "match": "0x00000063",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "bimm12hi",
+        "rs1",
+        "rs2",
+        "bimm12lo"
+      ]
+    },
+    {
+      "name": "bne",
+      "mask": "0x0000707F",
+      "match": "0x00001063",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "bimm12hi",
+        "rs1",
+        "rs2",
+        "bimm12lo"
+      ]
+    },
+    {
+      "name": "blt",
+      "mask": "0x0000707F",
+      "match": "0x00004063",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "bimm12hi",
+        "rs1",
+        "rs2",
+        "bimm12lo"
+      ]
+    },
+    {
+      "name": "bge",
+      "mask": "0x0000707F",
+      "match": "0x00005063",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "bimm12hi",
+        "rs1",
+        "rs2",
+        "bimm12lo"
+      ]
+    },
+    {
+      "name": "bltu",
+      "mask": "0x0000707F",
+      "match": "0x00006063",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "bimm12hi",
+        "rs1",
+        "rs2",
+        "bimm12lo"
+      ]
+    },
+    {
+      "name": "bgeu",
+      "mask": "0x0000707F",
+      "match": "0x00007063",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "bimm12hi",
+        "rs1",
+        "rs2",
+        "bimm12lo"
+      ]
+    },
+    {
+      "name": "lb",
+      "mask": "0x0000707F",
+      "match": "0x00000003",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "lh",
+      "mask": "0x0000707F",
+      "match": "0x00001003",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "lw",
+      "mask": "0x0000707F",
+      "match": "0x00002003",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "lbu",
+      "mask": "0x0000707F",
+      "match": "0x00004003",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "lhu",
+      "mask": "0x0000707F",
+      "match": "0x00005003",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "sb",
+      "mask": "0x0000707F",
+      "match": "0x00000023",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "imm12hi",
+        "rs1",
+        "rs2",
+        "imm12lo"
+      ]
+    },
+    {
+      "name": "sh",
+      "mask": "0x0000707F",
+      "match": "0x00001023",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "imm12hi",
+        "rs1",
+        "rs2",
+        "imm12lo"
+      ]
+    },
+    {
+      "name": "sw",
+      "mask": "0x0000707F",
+      "match": "0x00002023",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "imm12hi",
+        "rs1",
+        "rs2",
+        "imm12lo"
+      ]
+    },
+    {
+      "name": "addi",
+      "mask": "0x0000707F",
+      "match": "0x00000013",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "slti",
+      "mask": "0x0000707F",
+      "match": "0x00002013",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "sltiu",
+      "mask": "0x0000707F",
+      "match": "0x00003013",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "xori",
+      "mask": "0x0000707F",
+      "match": "0x00004013",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "ori",
+      "mask": "0x0000707F",
+      "match": "0x00006013",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "andi",
+      "mask": "0x0000707F",
+      "match": "0x00007013",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "add",
+      "mask": "0xFE00707F",
+      "match": "0x00000033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "sub",
+      "mask": "0xFE00707F",
+      "match": "0x40000033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "sll",
+      "mask": "0xFE00707F",
+      "match": "0x00001033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "slt",
+      "mask": "0xFE00707F",
+      "match": "0x00002033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "sltu",
+      "mask": "0xFE00707F",
+      "match": "0x00003033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "xor",
+      "mask": "0xFE00707F",
+      "match": "0x00004033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "srl",
+      "mask": "0xFE00707F",
+      "match": "0x00005033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "sra",
+      "mask": "0xFE00707F",
+      "match": "0x40005033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "or",
+      "mask": "0xFE00707F",
+      "match": "0x00006033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "and",
+      "mask": "0xFE00707F",
+      "match": "0x00007033",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "fence",
+      "mask": "0x0000707F",
+      "match": "0x0000000F",
+      "source": "rv_i.opcodes",
+      "fields": [
+        "fm",
+        "pred",
+        "succ",
+        "rs1",
+        "rd"
+      ]
+    },
+    {
+      "name": "ecall",
+      "mask": "0xFFFFFFFF",
+      "match": "0x00000073",
+      "source": "rv_i.opcodes"
+    },
+    {
+      "name": "ebreak",
+      "mask": "0xFFFFFFFF",
+      "match": "0x00100073",
+      "source": "rv_i.opcodes"
+    },
+    {
+      "name": "mul",
+      "mask": "0xFE00707F",
+      "match": "0x02000033",
+      "source": "rv_m.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "mulh",
+      "mask": "0xFE00707F",
+      "match": "0x02001033",
+      "source": "rv_m.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "mulhsu",
+      "mask": "0xFE00707F",
+      "match": "0x02002033",
+      "source": "rv_m.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "mulhu",
+      "mask": "0xFE00707F",
+      "match": "0x02003033",
+      "source": "rv_m.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "div",
+      "mask": "0xFE00707F",
+      "match": "0x02004033",
+      "source": "rv_m.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "divu",
+      "mask": "0xFE00707F",
+      "match": "0x02005033",
+      "source": "rv_m.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "rem",
+      "mask": "0xFE00707F",
+      "match": "0x02006033",
+      "source": "rv_m.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "remu",
+      "mask": "0xFE00707F",
+      "match": "0x02007033",
+      "source": "rv_m.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "mret",
+      "mask": "0xFFFFFFFF",
+      "match": "0x30200073",
+      "source": "rv_system.opcodes"
+    },
+    {
+      "name": "wfi",
+      "mask": "0xFFFFFFFF",
+      "match": "0x10500073",
+      "source": "rv_system.opcodes"
+    },
+    {
+      "name": "vsetivli",
+      "mask": "0xC000707F",
+      "match": "0xC0007057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "zimm10",
+        "zimm5",
+        "rd"
+      ]
+    },
+    {
+      "name": "vsetvli",
+      "mask": "0x8000707F",
+      "match": "0x00007057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "zimm11",
+        "rs1",
+        "rd"
+      ]
+    },
+    {
+      "name": "vsetvl",
+      "mask": "0xFE00707F",
+      "match": "0x80007057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs2",
+        "rs1",
+        "rd"
+      ]
+    },
+    {
+      "name": "vlm.v",
+      "mask": "0xFFF0707F",
+      "match": "0x02B00007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsm.v",
+      "mask": "0xFFF0707F",
+      "match": "0x02B00027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vle8.v",
+      "mask": "0x1DF0707F",
+      "match": "0x00000007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vle16.v",
+      "mask": "0x1DF0707F",
+      "match": "0x00005007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vle32.v",
+      "mask": "0x1DF0707F",
+      "match": "0x00006007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vle64.v",
+      "mask": "0x1DF0707F",
+      "match": "0x00007007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vse8.v",
+      "mask": "0x1DF0707F",
+      "match": "0x00000027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vse16.v",
+      "mask": "0x1DF0707F",
+      "match": "0x00005027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vse32.v",
+      "mask": "0x1DF0707F",
+      "match": "0x00006027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vse64.v",
+      "mask": "0x1DF0707F",
+      "match": "0x00007027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vluxei8.v",
+      "mask": "0x1C00707F",
+      "match": "0x04000007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vluxei16.v",
+      "mask": "0x1C00707F",
+      "match": "0x04005007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vluxei32.v",
+      "mask": "0x1C00707F",
+      "match": "0x04006007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vluxei64.v",
+      "mask": "0x1C00707F",
+      "match": "0x04007007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsuxei8.v",
+      "mask": "0x1C00707F",
+      "match": "0x04000027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsuxei16.v",
+      "mask": "0x1C00707F",
+      "match": "0x04005027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsuxei32.v",
+      "mask": "0x1C00707F",
+      "match": "0x04006027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsuxei64.v",
+      "mask": "0x1C00707F",
+      "match": "0x04007027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vlse8.v",
+      "mask": "0x1C00707F",
+      "match": "0x08000007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vlse16.v",
+      "mask": "0x1C00707F",
+      "match": "0x08005007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vlse32.v",
+      "mask": "0x1C00707F",
+      "match": "0x08006007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vlse64.v",
+      "mask": "0x1C00707F",
+      "match": "0x08007007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsse8.v",
+      "mask": "0x1C00707F",
+      "match": "0x08000027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsse16.v",
+      "mask": "0x1C00707F",
+      "match": "0x08005027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsse32.v",
+      "mask": "0x1C00707F",
+      "match": "0x08006027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsse64.v",
+      "mask": "0x1C00707F",
+      "match": "0x08007027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vloxei8.v",
+      "mask": "0x1C00707F",
+      "match": "0x0C000007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vloxei16.v",
+      "mask": "0x1C00707F",
+      "match": "0x0C005007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vloxei32.v",
+      "mask": "0x1C00707F",
+      "match": "0x0C006007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vloxei64.v",
+      "mask": "0x1C00707F",
+      "match": "0x0C007007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsoxei8.v",
+      "mask": "0x1C00707F",
+      "match": "0x0C000027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsoxei16.v",
+      "mask": "0x1C00707F",
+      "match": "0x0C005027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsoxei32.v",
+      "mask": "0x1C00707F",
+      "match": "0x0C006027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vsoxei64.v",
+      "mask": "0x1C00707F",
+      "match": "0x0C007027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "vs2",
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vle8ff.v",
+      "mask": "0x1DF0707F",
+      "match": "0x01000007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vle16ff.v",
+      "mask": "0x1DF0707F",
+      "match": "0x01005007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vle32ff.v",
+      "mask": "0x1DF0707F",
+      "match": "0x01006007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vle64ff.v",
+      "mask": "0x1DF0707F",
+      "match": "0x01007007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "nf",
+        "vm",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl1re8.v",
+      "mask": "0xFFF0707F",
+      "match": "0x02800007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl1re16.v",
+      "mask": "0xFFF0707F",
+      "match": "0x02805007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl1re32.v",
+      "mask": "0xFFF0707F",
+      "match": "0x02806007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl1re64.v",
+      "mask": "0xFFF0707F",
+      "match": "0x02807007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl2re8.v",
+      "mask": "0xFFF0707F",
+      "match": "0x22800007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl2re16.v",
+      "mask": "0xFFF0707F",
+      "match": "0x22805007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl2re32.v",
+      "mask": "0xFFF0707F",
+      "match": "0x22806007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl2re64.v",
+      "mask": "0xFFF0707F",
+      "match": "0x22807007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl4re8.v",
+      "mask": "0xFFF0707F",
+      "match": "0x62800007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl4re16.v",
+      "mask": "0xFFF0707F",
+      "match": "0x62805007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl4re32.v",
+      "mask": "0xFFF0707F",
+      "match": "0x62806007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl4re64.v",
+      "mask": "0xFFF0707F",
+      "match": "0x62807007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl8re8.v",
+      "mask": "0xFFF0707F",
+      "match": "0xE2800007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl8re16.v",
+      "mask": "0xFFF0707F",
+      "match": "0xE2805007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl8re32.v",
+      "mask": "0xFFF0707F",
+      "match": "0xE2806007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vl8re64.v",
+      "mask": "0xFFF0707F",
+      "match": "0xE2807007",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vs1r.v",
+      "mask": "0xFFF0707F",
+      "match": "0x02800027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vs2r.v",
+      "mask": "0xFFF0707F",
+      "match": "0x22800027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vs4r.v",
+      "mask": "0xFFF0707F",
+      "match": "0x62800027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vs8r.v",
+      "mask": "0xFFF0707F",
+      "match": "0xE2800027",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vs3"
+      ]
+    },
+    {
+      "name": "vfadd.vf",
+      "mask": "0xFC00707F",
+      "match": "0x00005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsub.vf",
+      "mask": "0xFC00707F",
+      "match": "0x08005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmin.vf",
+      "mask": "0xFC00707F",
+      "match": "0x10005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmax.vf",
+      "mask": "0xFC00707F",
+      "match": "0x18005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsgnj.vf",
+      "mask": "0xFC00707F",
+      "match": "0x20005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsgnjn.vf",
+      "mask": "0xFC00707F",
+      "match": "0x24005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsgnjx.vf",
+      "mask": "0xFC00707F",
+      "match": "0x28005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfslide1up.vf",
+      "mask": "0xFC00707F",
+      "match": "0x38005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfslide1down.vf",
+      "mask": "0xFC00707F",
+      "match": "0x3C005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmv.s.f",
+      "mask": "0xFFF0707F",
+      "match": "0x42005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmerge.vfm",
+      "mask": "0xFE00707F",
+      "match": "0x5C005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmv.v.f",
+      "mask": "0xFFF0707F",
+      "match": "0x5E005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmfeq.vf",
+      "mask": "0xFC00707F",
+      "match": "0x60005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmfle.vf",
+      "mask": "0xFC00707F",
+      "match": "0x64005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmflt.vf",
+      "mask": "0xFC00707F",
+      "match": "0x6C005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmfne.vf",
+      "mask": "0xFC00707F",
+      "match": "0x70005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmfgt.vf",
+      "mask": "0xFC00707F",
+      "match": "0x74005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmfge.vf",
+      "mask": "0xFC00707F",
+      "match": "0x7C005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfdiv.vf",
+      "mask": "0xFC00707F",
+      "match": "0x80005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfrdiv.vf",
+      "mask": "0xFC00707F",
+      "match": "0x84005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmul.vf",
+      "mask": "0xFC00707F",
+      "match": "0x90005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfrsub.vf",
+      "mask": "0xFC00707F",
+      "match": "0x9C005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmadd.vf",
+      "mask": "0xFC00707F",
+      "match": "0xA0005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfnmadd.vf",
+      "mask": "0xFC00707F",
+      "match": "0xA4005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmsub.vf",
+      "mask": "0xFC00707F",
+      "match": "0xA8005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfnmsub.vf",
+      "mask": "0xFC00707F",
+      "match": "0xAC005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmacc.vf",
+      "mask": "0xFC00707F",
+      "match": "0xB0005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfnmacc.vf",
+      "mask": "0xFC00707F",
+      "match": "0xB4005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmsac.vf",
+      "mask": "0xFC00707F",
+      "match": "0xB8005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfnmsac.vf",
+      "mask": "0xFC00707F",
+      "match": "0xBC005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwadd.vf",
+      "mask": "0xFC00707F",
+      "match": "0xC0005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwsub.vf",
+      "mask": "0xFC00707F",
+      "match": "0xC8005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwadd.wf",
+      "mask": "0xFC00707F",
+      "match": "0xD0005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwsub.wf",
+      "mask": "0xFC00707F",
+      "match": "0xD8005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwmul.vf",
+      "mask": "0xFC00707F",
+      "match": "0xE0005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwmacc.vf",
+      "mask": "0xFC00707F",
+      "match": "0xF0005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwnmacc.vf",
+      "mask": "0xFC00707F",
+      "match": "0xF4005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwmsac.vf",
+      "mask": "0xFC00707F",
+      "match": "0xF8005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwnmsac.vf",
+      "mask": "0xFC00707F",
+      "match": "0xFC005057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0x00001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfredusum.vs",
+      "mask": "0xFC00707F",
+      "match": "0x04001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsub.vv",
+      "mask": "0xFC00707F",
+      "match": "0x08001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfredosum.vs",
+      "mask": "0xFC00707F",
+      "match": "0x0C001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmin.vv",
+      "mask": "0xFC00707F",
+      "match": "0x10001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfredmin.vs",
+      "mask": "0xFC00707F",
+      "match": "0x14001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmax.vv",
+      "mask": "0xFC00707F",
+      "match": "0x18001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfredmax.vs",
+      "mask": "0xFC00707F",
+      "match": "0x1C001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsgnj.vv",
+      "mask": "0xFC00707F",
+      "match": "0x20001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsgnjn.vv",
+      "mask": "0xFC00707F",
+      "match": "0x24001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsgnjx.vv",
+      "mask": "0xFC00707F",
+      "match": "0x28001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmv.f.s",
+      "mask": "0xFE0FF07F",
+      "match": "0x42001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rd"
+      ]
+    },
+    {
+      "name": "vmfeq.vv",
+      "mask": "0xFC00707F",
+      "match": "0x60001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmfle.vv",
+      "mask": "0xFC00707F",
+      "match": "0x64001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmflt.vv",
+      "mask": "0xFC00707F",
+      "match": "0x6C001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmfne.vv",
+      "mask": "0xFC00707F",
+      "match": "0x70001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfdiv.vv",
+      "mask": "0xFC00707F",
+      "match": "0x80001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmul.vv",
+      "mask": "0xFC00707F",
+      "match": "0x90001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0xA0001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfnmadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0xA4001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmsub.vv",
+      "mask": "0xFC00707F",
+      "match": "0xA8001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfnmsub.vv",
+      "mask": "0xFC00707F",
+      "match": "0xAC001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmacc.vv",
+      "mask": "0xFC00707F",
+      "match": "0xB0001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfnmacc.vv",
+      "mask": "0xFC00707F",
+      "match": "0xB4001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfmsac.vv",
+      "mask": "0xFC00707F",
+      "match": "0xB8001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfnmsac.vv",
+      "mask": "0xFC00707F",
+      "match": "0xBC001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfcvt.xu.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfcvt.x.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48009057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfcvt.f.xu.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48011057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfcvt.f.x.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48019057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfcvt.rtz.xu.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48031057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfcvt.rtz.x.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48039057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwcvt.xu.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48041057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwcvt.x.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48049057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwcvt.f.xu.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48051057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwcvt.f.x.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48059057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwcvt.f.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48061057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwcvt.rtz.xu.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48071057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwcvt.rtz.x.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48079057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvt.xu.f.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x48081057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvt.x.f.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x48089057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvt.f.xu.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x48091057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvt.f.x.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x48099057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvt.f.f.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x480A1057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvt.rod.f.f.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x480A9057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvt.rtz.xu.f.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x480B1057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvt.rtz.x.f.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x480B9057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfsqrt.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x4C001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfrsqrt7.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x4C021057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfrec7.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x4C029057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfclass.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x4C081057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0xC0001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwredusum.vs",
+      "mask": "0xFC00707F",
+      "match": "0xC4001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwsub.vv",
+      "mask": "0xFC00707F",
+      "match": "0xC8001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwredosum.vs",
+      "mask": "0xFC00707F",
+      "match": "0xCC001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwadd.wv",
+      "mask": "0xFC00707F",
+      "match": "0xD0001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwsub.wv",
+      "mask": "0xFC00707F",
+      "match": "0xD8001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwmul.vv",
+      "mask": "0xFC00707F",
+      "match": "0xE0001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwmacc.vv",
+      "mask": "0xFC00707F",
+      "match": "0xF0001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwnmacc.vv",
+      "mask": "0xFC00707F",
+      "match": "0xF4001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwmsac.vv",
+      "mask": "0xFC00707F",
+      "match": "0xF8001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwnmsac.vv",
+      "mask": "0xFC00707F",
+      "match": "0xFC001057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vadd.vx",
+      "mask": "0xFC00707F",
+      "match": "0x00004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsub.vx",
+      "mask": "0xFC00707F",
+      "match": "0x08004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrsub.vx",
+      "mask": "0xFC00707F",
+      "match": "0x0C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vminu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x10004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmin.vx",
+      "mask": "0xFC00707F",
+      "match": "0x14004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmaxu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x18004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmax.vx",
+      "mask": "0xFC00707F",
+      "match": "0x1C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vand.vx",
+      "mask": "0xFC00707F",
+      "match": "0x24004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vor.vx",
+      "mask": "0xFC00707F",
+      "match": "0x28004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vxor.vx",
+      "mask": "0xFC00707F",
+      "match": "0x2C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrgather.vx",
+      "mask": "0xFC00707F",
+      "match": "0x30004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vslideup.vx",
+      "mask": "0xFC00707F",
+      "match": "0x38004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vslidedown.vx",
+      "mask": "0xFC00707F",
+      "match": "0x3C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vadc.vxm",
+      "mask": "0xFE00707F",
+      "match": "0x40004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmadc.vxm",
+      "mask": "0xFE00707F",
+      "match": "0x44004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmadc.vx",
+      "mask": "0xFE00707F",
+      "match": "0x46004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsbc.vxm",
+      "mask": "0xFE00707F",
+      "match": "0x48004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsbc.vxm",
+      "mask": "0xFE00707F",
+      "match": "0x4C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsbc.vx",
+      "mask": "0xFE00707F",
+      "match": "0x4E004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmerge.vxm",
+      "mask": "0xFE00707F",
+      "match": "0x5C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv.v.x",
+      "mask": "0xFFF0707F",
+      "match": "0x5E004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmseq.vx",
+      "mask": "0xFC00707F",
+      "match": "0x60004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsne.vx",
+      "mask": "0xFC00707F",
+      "match": "0x64004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsltu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x68004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmslt.vx",
+      "mask": "0xFC00707F",
+      "match": "0x6C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsleu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x70004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsle.vx",
+      "mask": "0xFC00707F",
+      "match": "0x74004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsgtu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x78004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsgt.vx",
+      "mask": "0xFC00707F",
+      "match": "0x7C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsaddu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x80004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsadd.vx",
+      "mask": "0xFC00707F",
+      "match": "0x84004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssubu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x88004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssub.vx",
+      "mask": "0xFC00707F",
+      "match": "0x8C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsll.vx",
+      "mask": "0xFC00707F",
+      "match": "0x94004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsmul.vx",
+      "mask": "0xFC00707F",
+      "match": "0x9C004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsrl.vx",
+      "mask": "0xFC00707F",
+      "match": "0xA0004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsra.vx",
+      "mask": "0xFC00707F",
+      "match": "0xA4004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssrl.vx",
+      "mask": "0xFC00707F",
+      "match": "0xA8004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssra.vx",
+      "mask": "0xFC00707F",
+      "match": "0xAC004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnsrl.wx",
+      "mask": "0xFC00707F",
+      "match": "0xB0004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnsra.wx",
+      "mask": "0xFC00707F",
+      "match": "0xB4004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnclipu.wx",
+      "mask": "0xFC00707F",
+      "match": "0xB8004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnclip.wx",
+      "mask": "0xFC00707F",
+      "match": "0xBC004057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0x00000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsub.vv",
+      "mask": "0xFC00707F",
+      "match": "0x08000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vminu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x10000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmin.vv",
+      "mask": "0xFC00707F",
+      "match": "0x14000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmaxu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x18000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmax.vv",
+      "mask": "0xFC00707F",
+      "match": "0x1C000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vand.vv",
+      "mask": "0xFC00707F",
+      "match": "0x24000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vor.vv",
+      "mask": "0xFC00707F",
+      "match": "0x28000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vxor.vv",
+      "mask": "0xFC00707F",
+      "match": "0x2C000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrgather.vv",
+      "mask": "0xFC00707F",
+      "match": "0x30000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrgatherei16.vv",
+      "mask": "0xFC00707F",
+      "match": "0x38000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vadc.vvm",
+      "mask": "0xFE00707F",
+      "match": "0x40000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmadc.vvm",
+      "mask": "0xFE00707F",
+      "match": "0x44000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmadc.vv",
+      "mask": "0xFE00707F",
+      "match": "0x46000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsbc.vvm",
+      "mask": "0xFE00707F",
+      "match": "0x48000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsbc.vvm",
+      "mask": "0xFE00707F",
+      "match": "0x4C000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsbc.vv",
+      "mask": "0xFE00707F",
+      "match": "0x4E000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmerge.vvm",
+      "mask": "0xFE00707F",
+      "match": "0x5C000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv.v.v",
+      "mask": "0xFFF0707F",
+      "match": "0x5E000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmseq.vv",
+      "mask": "0xFC00707F",
+      "match": "0x60000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsne.vv",
+      "mask": "0xFC00707F",
+      "match": "0x64000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsltu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x68000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmslt.vv",
+      "mask": "0xFC00707F",
+      "match": "0x6C000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsleu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x70000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsle.vv",
+      "mask": "0xFC00707F",
+      "match": "0x74000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsaddu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x80000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0x84000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssubu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x88000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssub.vv",
+      "mask": "0xFC00707F",
+      "match": "0x8C000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsll.vv",
+      "mask": "0xFC00707F",
+      "match": "0x94000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsmul.vv",
+      "mask": "0xFC00707F",
+      "match": "0x9C000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsrl.vv",
+      "mask": "0xFC00707F",
+      "match": "0xA0000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsra.vv",
+      "mask": "0xFC00707F",
+      "match": "0xA4000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssrl.vv",
+      "mask": "0xFC00707F",
+      "match": "0xA8000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssra.vv",
+      "mask": "0xFC00707F",
+      "match": "0xAC000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnsrl.wv",
+      "mask": "0xFC00707F",
+      "match": "0xB0000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnsra.wv",
+      "mask": "0xFC00707F",
+      "match": "0xB4000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnclipu.wv",
+      "mask": "0xFC00707F",
+      "match": "0xB8000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnclip.wv",
+      "mask": "0xFC00707F",
+      "match": "0xBC000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwredsumu.vs",
+      "mask": "0xFC00707F",
+      "match": "0xC0000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwredsum.vs",
+      "mask": "0xFC00707F",
+      "match": "0xC4000057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vadd.vi",
+      "mask": "0xFC00707F",
+      "match": "0x00003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrsub.vi",
+      "mask": "0xFC00707F",
+      "match": "0x0C003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vand.vi",
+      "mask": "0xFC00707F",
+      "match": "0x24003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vor.vi",
+      "mask": "0xFC00707F",
+      "match": "0x28003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vxor.vi",
+      "mask": "0xFC00707F",
+      "match": "0x2C003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrgather.vi",
+      "mask": "0xFC00707F",
+      "match": "0x30003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vslideup.vi",
+      "mask": "0xFC00707F",
+      "match": "0x38003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vslidedown.vi",
+      "mask": "0xFC00707F",
+      "match": "0x3C003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vadc.vim",
+      "mask": "0xFE00707F",
+      "match": "0x40003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmadc.vim",
+      "mask": "0xFE00707F",
+      "match": "0x44003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmadc.vi",
+      "mask": "0xFE00707F",
+      "match": "0x46003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmerge.vim",
+      "mask": "0xFE00707F",
+      "match": "0x5C003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv.v.i",
+      "mask": "0xFFF0707F",
+      "match": "0x5E003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmseq.vi",
+      "mask": "0xFC00707F",
+      "match": "0x60003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsne.vi",
+      "mask": "0xFC00707F",
+      "match": "0x64003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsleu.vi",
+      "mask": "0xFC00707F",
+      "match": "0x70003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsle.vi",
+      "mask": "0xFC00707F",
+      "match": "0x74003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsgtu.vi",
+      "mask": "0xFC00707F",
+      "match": "0x78003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsgt.vi",
+      "mask": "0xFC00707F",
+      "match": "0x7C003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsaddu.vi",
+      "mask": "0xFC00707F",
+      "match": "0x80003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsadd.vi",
+      "mask": "0xFC00707F",
+      "match": "0x84003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "simm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsll.vi",
+      "mask": "0xFC00707F",
+      "match": "0x94003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv1r.v",
+      "mask": "0xFE0FF07F",
+      "match": "0x9E003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv2r.v",
+      "mask": "0xFE0FF07F",
+      "match": "0x9E00B057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv4r.v",
+      "mask": "0xFE0FF07F",
+      "match": "0x9E01B057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv8r.v",
+      "mask": "0xFE0FF07F",
+      "match": "0x9E03B057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsrl.vi",
+      "mask": "0xFC00707F",
+      "match": "0xA0003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsra.vi",
+      "mask": "0xFC00707F",
+      "match": "0xA4003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssrl.vi",
+      "mask": "0xFC00707F",
+      "match": "0xA8003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vssra.vi",
+      "mask": "0xFC00707F",
+      "match": "0xAC003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnsrl.wi",
+      "mask": "0xFC00707F",
+      "match": "0xB0003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnsra.wi",
+      "mask": "0xFC00707F",
+      "match": "0xB4003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnclipu.wi",
+      "mask": "0xFC00707F",
+      "match": "0xB8003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnclip.wi",
+      "mask": "0xFC00707F",
+      "match": "0xBC003057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vredsum.vs",
+      "mask": "0xFC00707F",
+      "match": "0x00002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vredand.vs",
+      "mask": "0xFC00707F",
+      "match": "0x04002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vredor.vs",
+      "mask": "0xFC00707F",
+      "match": "0x08002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vredxor.vs",
+      "mask": "0xFC00707F",
+      "match": "0x0C002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vredminu.vs",
+      "mask": "0xFC00707F",
+      "match": "0x10002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vredmin.vs",
+      "mask": "0xFC00707F",
+      "match": "0x14002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vredmaxu.vs",
+      "mask": "0xFC00707F",
+      "match": "0x18002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vredmax.vs",
+      "mask": "0xFC00707F",
+      "match": "0x1C002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaaddu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x20002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0x24002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vasubu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x28002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vasub.vv",
+      "mask": "0xFC00707F",
+      "match": "0x2C002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv.x.s",
+      "mask": "0xFE0FF07F",
+      "match": "0x42002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "rd"
+      ]
+    },
+    {
+      "name": "vzext.vf8",
+      "mask": "0xFC0FF07F",
+      "match": "0x48012057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsext.vf8",
+      "mask": "0xFC0FF07F",
+      "match": "0x4801A057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vzext.vf4",
+      "mask": "0xFC0FF07F",
+      "match": "0x48022057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsext.vf4",
+      "mask": "0xFC0FF07F",
+      "match": "0x4802A057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vzext.vf2",
+      "mask": "0xFC0FF07F",
+      "match": "0x48032057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsext.vf2",
+      "mask": "0xFC0FF07F",
+      "match": "0x4803A057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vcompress.vm",
+      "mask": "0xFE00707F",
+      "match": "0x5E002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmandn.mm",
+      "mask": "0xFE00707F",
+      "match": "0x62002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmand.mm",
+      "mask": "0xFE00707F",
+      "match": "0x66002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmor.mm",
+      "mask": "0xFE00707F",
+      "match": "0x6A002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmxor.mm",
+      "mask": "0xFE00707F",
+      "match": "0x6E002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmorn.mm",
+      "mask": "0xFE00707F",
+      "match": "0x72002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmnand.mm",
+      "mask": "0xFE00707F",
+      "match": "0x76002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmnor.mm",
+      "mask": "0xFE00707F",
+      "match": "0x7A002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmxnor.mm",
+      "mask": "0xFE00707F",
+      "match": "0x7E002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsbf.m",
+      "mask": "0xFC0FF07F",
+      "match": "0x5000A057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsof.m",
+      "mask": "0xFC0FF07F",
+      "match": "0x50012057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmsif.m",
+      "mask": "0xFC0FF07F",
+      "match": "0x5001A057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "viota.m",
+      "mask": "0xFC0FF07F",
+      "match": "0x50082057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vid.v",
+      "mask": "0xFDFFF07F",
+      "match": "0x5008A057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vd"
+      ]
+    },
+    {
+      "name": "vcpop.m",
+      "mask": "0xFC0FF07F",
+      "match": "0x40082057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rd"
+      ]
+    },
+    {
+      "name": "vfirst.m",
+      "mask": "0xFC0FF07F",
+      "match": "0x4008A057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rd"
+      ]
+    },
+    {
+      "name": "vdivu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x80002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vdiv.vv",
+      "mask": "0xFC00707F",
+      "match": "0x84002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vremu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x88002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrem.vv",
+      "mask": "0xFC00707F",
+      "match": "0x8C002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmulhu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x90002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmul.vv",
+      "mask": "0xFC00707F",
+      "match": "0x94002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmulhsu.vv",
+      "mask": "0xFC00707F",
+      "match": "0x98002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmulh.vv",
+      "mask": "0xFC00707F",
+      "match": "0x9C002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0xA4002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnmsub.vv",
+      "mask": "0xFC00707F",
+      "match": "0xAC002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmacc.vv",
+      "mask": "0xFC00707F",
+      "match": "0xB4002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnmsac.vv",
+      "mask": "0xFC00707F",
+      "match": "0xBC002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwaddu.vv",
+      "mask": "0xFC00707F",
+      "match": "0xC0002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwadd.vv",
+      "mask": "0xFC00707F",
+      "match": "0xC4002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsubu.vv",
+      "mask": "0xFC00707F",
+      "match": "0xC8002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsub.vv",
+      "mask": "0xFC00707F",
+      "match": "0xCC002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwaddu.wv",
+      "mask": "0xFC00707F",
+      "match": "0xD0002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwadd.wv",
+      "mask": "0xFC00707F",
+      "match": "0xD4002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsubu.wv",
+      "mask": "0xFC00707F",
+      "match": "0xD8002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsub.wv",
+      "mask": "0xFC00707F",
+      "match": "0xDC002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmulu.vv",
+      "mask": "0xFC00707F",
+      "match": "0xE0002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmulsu.vv",
+      "mask": "0xFC00707F",
+      "match": "0xE8002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmul.vv",
+      "mask": "0xFC00707F",
+      "match": "0xEC002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmaccu.vv",
+      "mask": "0xFC00707F",
+      "match": "0xF0002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmacc.vv",
+      "mask": "0xFC00707F",
+      "match": "0xF4002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmaccsu.vv",
+      "mask": "0xFC00707F",
+      "match": "0xFC002057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaaddu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x20006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaadd.vx",
+      "mask": "0xFC00707F",
+      "match": "0x24006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vasubu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x28006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vasub.vx",
+      "mask": "0xFC00707F",
+      "match": "0x2C006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmv.s.x",
+      "mask": "0xFFF0707F",
+      "match": "0x42006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vslide1up.vx",
+      "mask": "0xFC00707F",
+      "match": "0x38006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vslide1down.vx",
+      "mask": "0xFC00707F",
+      "match": "0x3C006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vdivu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x80006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vdiv.vx",
+      "mask": "0xFC00707F",
+      "match": "0x84006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vremu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x88006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrem.vx",
+      "mask": "0xFC00707F",
+      "match": "0x8C006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmulhu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x90006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmul.vx",
+      "mask": "0xFC00707F",
+      "match": "0x94006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmulhsu.vx",
+      "mask": "0xFC00707F",
+      "match": "0x98006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmulh.vx",
+      "mask": "0xFC00707F",
+      "match": "0x9C006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmadd.vx",
+      "mask": "0xFC00707F",
+      "match": "0xA4006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnmsub.vx",
+      "mask": "0xFC00707F",
+      "match": "0xAC006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vmacc.vx",
+      "mask": "0xFC00707F",
+      "match": "0xB4006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vnmsac.vx",
+      "mask": "0xFC00707F",
+      "match": "0xBC006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwaddu.vx",
+      "mask": "0xFC00707F",
+      "match": "0xC0006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwadd.vx",
+      "mask": "0xFC00707F",
+      "match": "0xC4006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsubu.vx",
+      "mask": "0xFC00707F",
+      "match": "0xC8006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsub.vx",
+      "mask": "0xFC00707F",
+      "match": "0xCC006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwaddu.wx",
+      "mask": "0xFC00707F",
+      "match": "0xD0006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwadd.wx",
+      "mask": "0xFC00707F",
+      "match": "0xD4006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsubu.wx",
+      "mask": "0xFC00707F",
+      "match": "0xD8006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsub.wx",
+      "mask": "0xFC00707F",
+      "match": "0xDC006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmulu.vx",
+      "mask": "0xFC00707F",
+      "match": "0xE0006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmulsu.vx",
+      "mask": "0xFC00707F",
+      "match": "0xE8006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmul.vx",
+      "mask": "0xFC00707F",
+      "match": "0xEC006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmaccu.vx",
+      "mask": "0xFC00707F",
+      "match": "0xF0006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmacc.vx",
+      "mask": "0xFC00707F",
+      "match": "0xF4006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmaccus.vx",
+      "mask": "0xFC00707F",
+      "match": "0xF8006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwmaccsu.vx",
+      "mask": "0xFC00707F",
+      "match": "0xFC006057",
+      "source": "rv_v.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "sh1add",
+      "mask": "0xFE00707F",
+      "match": "0x20002033",
+      "source": "rv_zba.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "sh2add",
+      "mask": "0xFE00707F",
+      "match": "0x20004033",
+      "source": "rv_zba.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "sh3add",
+      "mask": "0xFE00707F",
+      "match": "0x20006033",
+      "source": "rv_zba.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "andn",
+      "mask": "0xFE00707F",
+      "match": "0x40007033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "orn",
+      "mask": "0xFE00707F",
+      "match": "0x40006033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "xnor",
+      "mask": "0xFE00707F",
+      "match": "0x40004033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "clz",
+      "mask": "0xFFF0707F",
+      "match": "0x60001013",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1"
+      ]
+    },
+    {
+      "name": "ctz",
+      "mask": "0xFFF0707F",
+      "match": "0x60101013",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1"
+      ]
+    },
+    {
+      "name": "cpop",
+      "mask": "0xFFF0707F",
+      "match": "0x60201013",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1"
+      ]
+    },
+    {
+      "name": "max",
+      "mask": "0xFE00707F",
+      "match": "0x0A006033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "maxu",
+      "mask": "0xFE00707F",
+      "match": "0x0A007033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "min",
+      "mask": "0xFE00707F",
+      "match": "0x0A004033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "minu",
+      "mask": "0xFE00707F",
+      "match": "0x0A005033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "sext.b",
+      "mask": "0xFFF0707F",
+      "match": "0x60401013",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1"
+      ]
+    },
+    {
+      "name": "sext.h",
+      "mask": "0xFFF0707F",
+      "match": "0x60501013",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1"
+      ]
+    },
+    {
+      "name": "rol",
+      "mask": "0xFE00707F",
+      "match": "0x60001033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "ror",
+      "mask": "0xFE00707F",
+      "match": "0x60005033",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "orc.b",
+      "mask": "0xFFF0707F",
+      "match": "0x28705013",
+      "source": "rv_zbb.opcodes",
+      "fields": [
+        "rd",
+        "rs1"
+      ]
+    },
+    {
+      "name": "clmul",
+      "mask": "0xFE00707F",
+      "match": "0x0A001033",
+      "source": "rv_zbc.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "clmulr",
+      "mask": "0xFE00707F",
+      "match": "0x0A002033",
+      "source": "rv_zbc.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "clmulh",
+      "mask": "0xFE00707F",
+      "match": "0x0A003033",
+      "source": "rv_zbc.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "bclr",
+      "mask": "0xFE00707F",
+      "match": "0x48001033",
+      "source": "rv_zbs.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "bext",
+      "mask": "0xFE00707F",
+      "match": "0x48005033",
+      "source": "rv_zbs.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "binv",
+      "mask": "0xFE00707F",
+      "match": "0x68001033",
+      "source": "rv_zbs.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "bset",
+      "mask": "0xFE00707F",
+      "match": "0x28001033",
+      "source": "rv_zbs.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "rs2"
+      ]
+    },
+    {
+      "name": "fmadd.h",
+      "mask": "0x0600007F",
+      "match": "0x04000043",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmsub.h",
+      "mask": "0x0600007F",
+      "match": "0x04000047",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fnmsub.h",
+      "mask": "0x0600007F",
+      "match": "0x0400004B",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fnmadd.h",
+      "mask": "0x0600007F",
+      "match": "0x0400004F",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "fs3",
+        "rm"
+      ]
+    },
+    {
+      "name": "fadd.h",
+      "mask": "0xFE00007F",
+      "match": "0x04000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsub.h",
+      "mask": "0xFE00007F",
+      "match": "0x0C000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmul.h",
+      "mask": "0xFE00007F",
+      "match": "0x14000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fdiv.h",
+      "mask": "0xFE00007F",
+      "match": "0x1C000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsqrt.h",
+      "mask": "0xFFF0007F",
+      "match": "0x5C000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fsgnj.h",
+      "mask": "0xFE00707F",
+      "match": "0x24000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fsgnjn.h",
+      "mask": "0xFE00707F",
+      "match": "0x24001053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fsgnjx.h",
+      "mask": "0xFE00707F",
+      "match": "0x24002053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fmin.h",
+      "mask": "0xFE00707F",
+      "match": "0x2C000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fmax.h",
+      "mask": "0xFE00707F",
+      "match": "0x2C001053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "feq.h",
+      "mask": "0xFE00707F",
+      "match": "0xA4002053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "flt.h",
+      "mask": "0xFE00707F",
+      "match": "0xA4001053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fle.h",
+      "mask": "0xFE00707F",
+      "match": "0xA4000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "fs2"
+      ]
+    },
+    {
+      "name": "fclass.h",
+      "mask": "0xFFF0707F",
+      "match": "0xE4001053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "rd",
+        "fs1"
+      ]
+    },
+    {
+      "name": "fcvt.w.h",
+      "mask": "0xFFF0007F",
+      "match": "0xC4000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.wu.h",
+      "mask": "0xFFF0007F",
+      "match": "0xC4100053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "rd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.h.w",
+      "mask": "0xFFF0007F",
+      "match": "0xD4000053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.h.wu",
+      "mask": "0xFFF0007F",
+      "match": "0xD4100053",
+      "source": "rv_zfh.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "flh",
+      "mask": "0x0000707F",
+      "match": "0x00001007",
+      "source": "rv_zfhmin.opcodes",
+      "fields": [
+        "fd",
+        "rs1",
+        "imm12"
+      ]
+    },
+    {
+      "name": "fsh",
+      "mask": "0x0000707F",
+      "match": "0x00001027",
+      "source": "rv_zfhmin.opcodes",
+      "fields": [
+        "imm12hi",
+        "rs1",
+        "fs2",
+        "imm12lo"
+      ]
+    },
+    {
+      "name": "fcvt.s.h",
+      "mask": "0xFFF0007F",
+      "match": "0x40200053",
+      "source": "rv_zfhmin.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fcvt.h.s",
+      "mask": "0xFFF0007F",
+      "match": "0x44000053",
+      "source": "rv_zfhmin.opcodes",
+      "fields": [
+        "fd",
+        "fs1",
+        "rm"
+      ]
+    },
+    {
+      "name": "fmv.x.h",
+      "mask": "0xFFF0707F",
+      "match": "0xE4000053",
+      "source": "rv_zfhmin.opcodes",
+      "fields": [
+        "rd",
+        "fs1"
+      ]
+    },
+    {
+      "name": "fmv.h.x",
+      "mask": "0xFFF0707F",
+      "match": "0xF4000053",
+      "source": "rv_zfhmin.opcodes",
+      "fields": [
+        "fd",
+        "rs1"
+      ]
+    },
+    {
+      "name": "csrrw",
+      "mask": "0x0000707F",
+      "match": "0x00001073",
+      "source": "rv_zicsr.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "csr"
+      ]
+    },
+    {
+      "name": "csrrs",
+      "mask": "0x0000707F",
+      "match": "0x00002073",
+      "source": "rv_zicsr.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "csr"
+      ]
+    },
+    {
+      "name": "csrrc",
+      "mask": "0x0000707F",
+      "match": "0x00003073",
+      "source": "rv_zicsr.opcodes",
+      "fields": [
+        "rd",
+        "rs1",
+        "csr"
+      ]
+    },
+    {
+      "name": "csrrwi",
+      "mask": "0x0000707F",
+      "match": "0x00005073",
+      "source": "rv_zicsr.opcodes",
+      "fields": [
+        "rd",
+        "csr",
+        "zimm5"
+      ]
+    },
+    {
+      "name": "csrrsi",
+      "mask": "0x0000707F",
+      "match": "0x00006073",
+      "source": "rv_zicsr.opcodes",
+      "fields": [
+        "rd",
+        "csr",
+        "zimm5"
+      ]
+    },
+    {
+      "name": "csrrci",
+      "mask": "0x0000707F",
+      "match": "0x00007073",
+      "source": "rv_zicsr.opcodes",
+      "fields": [
+        "rd",
+        "csr",
+        "zimm5"
+      ]
+    },
+    {
+      "name": "fence.i",
+      "mask": "0x0000707F",
+      "match": "0x0000100F",
+      "source": "rv_zifencei.opcodes",
+      "fields": [
+        "imm12",
+        "rs1",
+        "rd"
+      ]
+    },
+    {
+      "name": "vandn.vv",
+      "mask": "0xFC00707F",
+      "match": "0x04000057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vandn.vx",
+      "mask": "0xFC00707F",
+      "match": "0x04004057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vbrev.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48052057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vbrev8.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48042057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrev8.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x4804A057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vclz.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48062057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vctz.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x4806A057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vcpop.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48072057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrol.vv",
+      "mask": "0xFC00707F",
+      "match": "0x54000057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrol.vx",
+      "mask": "0xFC00707F",
+      "match": "0x54004057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vror.vv",
+      "mask": "0xFC00707F",
+      "match": "0x50000057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vror.vx",
+      "mask": "0xFC00707F",
+      "match": "0x50004057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vror.vi",
+      "mask": "0xF800707F",
+      "match": "0x50003057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "zimm6hi",
+        "vm",
+        "vs2",
+        "zimm6lo",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsll.vv",
+      "mask": "0xFC00707F",
+      "match": "0xD4000057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsll.vx",
+      "mask": "0xFC00707F",
+      "match": "0xD4004057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vwsll.vi",
+      "mask": "0xFC00707F",
+      "match": "0xD4003057",
+      "source": "rv_zvbb.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vclmul.vv",
+      "mask": "0xFC00707F",
+      "match": "0x30002057",
+      "source": "rv_zvbc.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vclmul.vx",
+      "mask": "0xFC00707F",
+      "match": "0x30006057",
+      "source": "rv_zvbc.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vclmulh.vv",
+      "mask": "0xFC00707F",
+      "match": "0x34002057",
+      "source": "rv_zvbc.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vclmulh.vx",
+      "mask": "0xFC00707F",
+      "match": "0x34006057",
+      "source": "rv_zvbc.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "rs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfncvtbf16.f.f.w",
+      "mask": "0xFC0FF07F",
+      "match": "0x480E9057",
+      "source": "rv_zvfbfmin.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwcvtbf16.f.f.v",
+      "mask": "0xFC0FF07F",
+      "match": "0x48069057",
+      "source": "rv_zvfbfmin.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwmaccbf16.vv",
+      "mask": "0xFC00707F",
+      "match": "0xEC001057",
+      "source": "rv_zvfbfwma.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vfwmaccbf16.vf",
+      "mask": "0xFC00707F",
+      "match": "0xEC005057",
+      "source": "rv_zvfbfwma.opcodes",
+      "fields": [
+        "vm",
+        "vs2",
+        "fs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vgmul.vv",
+      "mask": "0xFE0FF07F",
+      "match": "0xA208A077",
+      "source": "rv_zvkg.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vghsh.vv",
+      "mask": "0xFE00707F",
+      "match": "0xB2002077",
+      "source": "rv_zvkg.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesdf.vv",
+      "mask": "0xFE0FF07F",
+      "match": "0xA200A077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesdf.vs",
+      "mask": "0xFE0FF07F",
+      "match": "0xA600A077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesdm.vv",
+      "mask": "0xFE0FF07F",
+      "match": "0xA2002077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesdm.vs",
+      "mask": "0xFE0FF07F",
+      "match": "0xA6002077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesef.vv",
+      "mask": "0xFE0FF07F",
+      "match": "0xA201A077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesef.vs",
+      "mask": "0xFE0FF07F",
+      "match": "0xA601A077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesem.vv",
+      "mask": "0xFE0FF07F",
+      "match": "0xA2012077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesem.vs",
+      "mask": "0xFE0FF07F",
+      "match": "0xA6012077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaesz.vs",
+      "mask": "0xFE0FF07F",
+      "match": "0xA603A077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaeskf1.vi",
+      "mask": "0xFE00707F",
+      "match": "0x8A002077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vaeskf2.vi",
+      "mask": "0xFE00707F",
+      "match": "0xAA002077",
+      "source": "rv_zvkned.opcodes",
+      "fields": [
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsha2ms.vv",
+      "mask": "0xFE00707F",
+      "match": "0xB6002077",
+      "source": "rv_zvknha.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsha2ch.vv",
+      "mask": "0xFE00707F",
+      "match": "0xBA002077",
+      "source": "rv_zvknha.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsha2cl.vv",
+      "mask": "0xFE00707F",
+      "match": "0xBE002077",
+      "source": "rv_zvknha.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsm4k.vi",
+      "mask": "0xFE00707F",
+      "match": "0x86002077",
+      "source": "rv_zvksed.opcodes",
+      "fields": [
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsm4r.vv",
+      "mask": "0xFE0FF07F",
+      "match": "0xA2082077",
+      "source": "rv_zvksed.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsm4r.vs",
+      "mask": "0xFE0FF07F",
+      "match": "0xA6082077",
+      "source": "rv_zvksed.opcodes",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsm3c.vi",
+      "mask": "0xFE00707F",
+      "match": "0xAE002077",
+      "source": "rv_zvksh.opcodes",
+      "fields": [
+        "vs2",
+        "zimm5",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsm3me.vv",
+      "mask": "0xFE00707F",
+      "match": "0x82002077",
+      "source": "rv_zvksh.opcodes",
+      "fields": [
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    }
+  ],
+  "sx_custom": [
+    {
+      "name": "vrec.vv",
+      "mask": "0xFC00707F",
+      "match": "0x0000000B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VREC",
+      "fu": "FU_VFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vrec.vf",
+      "mask": "0xFC00707F",
+      "match": "0x0400000B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VREC",
+      "fu": "FU_VFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vscan",
+      "mask": "0xFC00707F",
+      "match": "0x0000100B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSCAN",
+      "fu": "FU_VFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vexpand",
+      "mask": "0xFC00707F",
+      "match": "0x0000200B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VEXPAND",
+      "fu": "FU_PERM",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vbrev",
+      "mask": "0xFC00707F",
+      "match": "0x0000300B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VBREV",
+      "fu": "FU_VFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.exp",
+      "mask": "0xFC00707F",
+      "match": "0x0000400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.exp2",
+      "mask": "0xFC00707F",
+      "match": "0x0400400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.log2",
+      "mask": "0xFC00707F",
+      "match": "0x0800400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.rcp",
+      "mask": "0xFC00707F",
+      "match": "0x0C00400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.rsqrt",
+      "mask": "0xFC00707F",
+      "match": "0x1000400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.sin",
+      "mask": "0xFC00707F",
+      "match": "0x1400400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.cos",
+      "mask": "0xFC00707F",
+      "match": "0x1800400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.tanh",
+      "mask": "0xFC00707F",
+      "match": "0x1C00400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.cosh",
+      "mask": "0xFC00707F",
+      "match": "0x2000400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.sigmoid",
+      "mask": "0xFC00707F",
+      "match": "0x2400400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.silu",
+      "mask": "0xFC00707F",
+      "match": "0x2800400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.gelu",
+      "mask": "0xFC00707F",
+      "match": "0x2C00400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.tbl_sel",
+      "mask": "0xFC00707F",
+      "match": "0x3000400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsfu.tbl_load",
+      "mask": "0xFC00707F",
+      "match": "0x3400400B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vld.acc",
+      "mask": "0xFC00707F",
+      "match": "0x0000500B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VLD_ACC",
+      "fu": "FU_HBLSU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "vst.acc",
+      "mask": "0xFC00707F",
+      "match": "0x0000600B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VST_ACC",
+      "fu": "FU_HBLSU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vs1",
+        "vd"
+      ]
+    },
+    {
+      "name": "fence.v",
+      "mask": "0xFC00707F",
+      "match": "0x0000700B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_FENCE_V"
+    },
+    {
+      "name": "vmmacc.k32",
+      "mask": "0xFC00707F",
+      "match": "0x0000002B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VMMACC",
+      "fu": "FU_MXU",
+      "fields": [
+        "vm",
+        "fmt",
+        "k",
+        "tile"
+      ]
+    },
+    {
+      "name": "dma.2d",
+      "mask": "0xFC00707F",
+      "match": "0x0000102B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_DMA2D",
+      "fu": "FU_DMA",
+      "fields": [
+        "fields"
+      ]
+    },
+    {
+      "name": "dma.wait",
+      "mask": "0xFC00707F",
+      "match": "0x0000202B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_DMA_WAIT",
+      "fields": [
+        "tag"
+      ]
+    },
+    {
+      "name": "vrgather.acc",
+      "mask": "0xFC00707F",
+      "match": "0x0000302B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VGATHER",
+      "fu": "FU_HOLSU",
+      "fields": [
+        "vd",
+        "vs2",
+        "rs1"
+      ]
+    },
+    {
+      "name": "vmread.v",
+      "mask": "0xFC00707F",
+      "match": "0x0000402B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VMREAD",
+      "fu": "FU_MXU",
+      "fields": [
+        "vreg",
+        "acc",
+        "half"
+      ]
+    },
+    {
+      "name": "vmwrite.v",
+      "mask": "0xFC00707F",
+      "match": "0x0000502B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VMWRITE",
+      "fu": "FU_MXU",
+      "fields": [
+        "vreg",
+        "acc",
+        "half"
+      ]
+    },
+    {
+      "name": "vmzero.m",
+      "mask": "0xFC00707F",
+      "match": "0x0000602B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VMZERO",
+      "fu": "FU_MXU",
+      "fields": [
+        "acc",
+        "half"
+      ]
+    },
+    {
+      "name": "vmflush.m",
+      "mask": "0xFC00707F",
+      "match": "0x0000702B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VMFLUSH",
+      "fu": "FU_MXU",
+      "fields": [
+        "acc",
+        "half"
+      ]
+    },
+    {
+      "name": "vmpanel.v",
+      "mask": "0xFFCFF07F",
+      "match": "0x0000005B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VMPANEL",
+      "fu": "FU_MXU",
+      "fields": [
+        "vreg",
+        "opnd",
+        "panel"
+      ]
+    },
+    {
+      "name": "vf8cvtw.f16",
+      "mask": "0xFC0FF07F",
+      "match": "0x0000105B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vf8cvtw.bf16",
+      "mask": "0xFC0FF07F",
+      "match": "0x0400105B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vf8cvtw.f32",
+      "mask": "0xFC0FF07F",
+      "match": "0x0800105B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vf8cvtn.f32",
+      "mask": "0xFC0FF07F",
+      "match": "0x0C00105B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vf8cvtn.f16",
+      "mask": "0xFC0FF07F",
+      "match": "0x1000105B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vf8cvtn.bf16",
+      "mask": "0xFC0FF07F",
+      "match": "0x1400105B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VSFU",
+      "fu": "FU_SFU",
+      "fields": [
+        "vm",
+        "vs2",
+        "vd"
+      ]
+    }
+  ]
+}

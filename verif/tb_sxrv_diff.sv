@@ -616,6 +616,21 @@ module tb_sxrv_diff;
     return {f6, 1'b0, vs2, vs1, sxrv_pkg::F3_OPIVV, vd, sxrv_pkg::OPC_OP_V};
   endfunction
 
+  // FP8 conversion group: custom-2 (0x5B), funct3 = C2_FP8CVT, sub-op in bits [31:26].
+  function automatic logic [31:0] enc_fp8cvt(input logic [5:0] sub,
+                                             input logic [4:0] vd,
+                                             input logic [4:0] vs2,
+                                             input logic [4:0] vs1);
+    return {sub, 1'b1, vs2, vs1, sxrv_pkg::C2_FP8CVT, vd, sxrv_pkg::OPC_CUSTOM2};
+  endfunction
+
+  function automatic logic [31:0] enc_fp8cvt_vm(input logic [5:0] sub, input logic vm,
+                                                input logic [4:0] vd,
+                                                input logic [4:0] vs2,
+                                                input logic [4:0] vs1);
+    return {sub, vm, vs2, vs1, sxrv_pkg::C2_FP8CVT, vd, sxrv_pkg::OPC_CUSTOM2};
+  endfunction
+
   // Matrix-stream instructions: the bit-31-set custom-1 family used by the matrix stream.
   function automatic logic [31:0] enc_mxstart(input logic [2:0] tag, input logic [4:0] rs1);
     return {1'b1, tag, 2'b00, 1'b0, 5'b0, rs1, sxrv_pkg::C1_DMA2D, 5'b0,
@@ -2108,8 +2123,8 @@ module tb_sxrv_diff;
           begin
             logic [31:0] bad_cvt;
             vset_config(64'd64, 8'h10);
-            bad_cvt = {sxrv_pkg::F6_VF8CVTW_F32, 1'b0, 5'd2, 5'd0,
-                       sxrv_pkg::F3_OPFVV, 5'd0, sxrv_pkg::OPC_OP_V};
+            bad_cvt = enc_fp8cvt_vm(sxrv_pkg::F6_VF8CVTW_F32, 1'b0,
+                                    5'd0, 5'd2, 5'd0);
             issue_expect_fault(bad_cvt, "masked FP8 conversion with destination v0");
           end
 
@@ -3844,7 +3859,7 @@ module tb_sxrv_diff;
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(WR_SEED64), 64'd0,
                    unused_k, lok_k);
         vset_config(64'd600, 8'h11);
-        issue_word(enc_vop(6'h32, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
+        issue_word(enc_vop(6'h33, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
                    64'd0, 64'd0, unused_k, lok_k);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(WR_OUT64), 64'd0,
@@ -3863,7 +3878,7 @@ module tb_sxrv_diff;
         vset_config(64'd4, 8'h19); // SEW64 LMUL2
         issue_expect_fault(enc_vop(6'h30, sxrv_pkg::F3_OPIVV, 5'd2, 5'd4, 5'd6),
                            "SEW64 integer widening reduction");
-        issue_expect_fault(enc_vop(6'h32, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
+        issue_expect_fault(enc_vop(6'h33, sxrv_pkg::F3_OPFVV, 5'd2, 5'd4, 5'd6),
                            "SEW64 FP widening reduction");
         vset_config(64'd600, 8'h11);
         csr_write(sxrv_pkg::CSR_VSTART, 64'd1);
@@ -3911,7 +3926,7 @@ module tb_sxrv_diff;
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd1499, 8'h09); // SEW16 LMUL2 vta=0 vma=0
-        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F16,
                            5'd6, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -3934,14 +3949,14 @@ module tb_sxrv_diff;
         check("targeted: LMUL2 SEW16 vf8cvtw.f16 crosses passes and preserves old tail",
               bad_cf == 0);
 
-        // (2) LMUL2 SEW16 vf8cvtw.bf16 (its own reserved funct6) stays on the
+        // (2) LMUL2 SEW16 vf8cvtw.bf16 (its own custom-2 sub-op) stays on the
         // conversion route rather than the widening FP reduction, VL=1050.
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd1050, 8'h09);
-        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_BF16, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_BF16,
                            5'd6, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -3975,7 +3990,7 @@ module tb_sxrv_diff;
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd5, 5'd10), 64'(CF_SRC + 2048), 64'd0, unused_cf, lok_cf);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd1300, 8'h09);
-        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTN_F16, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt(sxrv_pkg::F6_VF8CVTN_F16,
                            5'd2, 5'd4, 5'd0), 64'h3F80_0000, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -4013,7 +4028,7 @@ module tb_sxrv_diff;
           issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(8 + q), 5'd10),
                      64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd1199, 8'h12); // SEW32 LMUL4 vta=0 vma=0
-        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F32, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F32,
                            5'd8, 5'd4, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         for (q = 0; q < 4; q++)
@@ -4052,7 +4067,7 @@ module tb_sxrv_diff;
                      64'(CF_SRC + 2048*q), 64'd0, unused_cf, lok_cf);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd1399, 8'h12);
-        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTN_F32, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt(sxrv_pkg::F6_VF8CVTN_F32,
                            5'd2, 5'd4, 5'd0), 64'h3F80_0000, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -4083,7 +4098,7 @@ module tb_sxrv_diff;
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd99, 8'h17); // SEW32 LMUL=1/2 vta=0 vma=0
-        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F32, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F32,
                            5'd4, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -4113,7 +4128,7 @@ module tb_sxrv_diff;
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd5, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
         vset_config(64'd1100, 8'hC9); // SEW16 LMUL2 ta,ma
-        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F16,
                            5'd4, 5'd5, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -4148,7 +4163,7 @@ module tb_sxrv_diff;
           issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'(8 + q), 5'd10),
                      64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd1500, 8'h0B); // SEW16 LMUL8 vta=0 vma=0
-        issue_word(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F16,
                            5'd8, 5'd4, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         for (q = 0; q < 8; q++)
@@ -4196,7 +4211,7 @@ module tb_sxrv_diff;
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd96, 8'h10); // SEW32 LMUL1 vta=0 vma=0
         csr_write(sxrv_pkg::CSR_VSTART, 64'd5);
-        issue_word(enc_vop_vm(sxrv_pkg::F6_VF8CVTW_F32, 1'b0, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt_vm(sxrv_pkg::F6_VF8CVTW_F32, 1'b0,
                               5'd4, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         csr_write(sxrv_pkg::CSR_VSTART, 64'd0);
         vset_config(64'd256, 8'hD8);
@@ -4237,7 +4252,7 @@ module tb_sxrv_diff;
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
         vset_config(64'd19, 8'hC8); // SEW16 LMUL1 vta=1 vma=1
-        issue_word(enc_vop_vm(sxrv_pkg::F6_VF8CVTW_F16, 1'b0, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt_vm(sxrv_pkg::F6_VF8CVTW_F16, 1'b0,
                               5'd4, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd4, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -4284,7 +4299,7 @@ module tb_sxrv_diff;
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd1, 5'd10), 64'(CF_SRC), 64'd0, unused_cf, lok_cf);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd13, 8'h10); // SEW32 LMUL1 vta=0 vma=0
-        issue_word(enc_vop_vm(sxrv_pkg::F6_VF8CVTN_F32, 1'b0, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt_vm(sxrv_pkg::F6_VF8CVTN_F32, 1'b0,
                               5'd2, 5'd1, 5'd0), 64'h3F80_0000, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd2, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -4332,7 +4347,7 @@ module tb_sxrv_diff;
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         issue_word(enc_vldw(sxrv_pkg::WIDTH_64, 5'd7, 5'd10), 64'(CF_OLD), 64'd0, unused_cf, lok_cf);
         vset_config(64'd1500, 8'h09); // SEW16 LMUL2 vta=0 vma=0
-        issue_word(enc_vop_vm(sxrv_pkg::F6_VF8CVTW_F16, 1'b0, sxrv_pkg::F3_OPFVV,
+        issue_word(enc_fp8cvt_vm(sxrv_pkg::F6_VF8CVTW_F16, 1'b0,
                               5'd6, 5'd2, 5'd0), 64'd0, 64'd0, unused_cf, lok_cf);
         vset_config(64'd256, 8'hD8);
         issue_word(enc_vstw(sxrv_pkg::WIDTH_64, 5'd6, 5'd10), 64'(CF_OUT), 64'd0, unused_cf, lok_cf);
@@ -4358,15 +4373,15 @@ module tb_sxrv_diff;
 
         // (13) Reserved conversion group encodings fault precisely.
         vset_config(64'd64, 8'hC9); // SEW16 LMUL2
-        issue_expect_fault(enc_vop(sxrv_pkg::F6_VF8CVTW_F16, sxrv_pkg::F3_OPFVV,
-                                   5'd4, 5'd4, 5'd0),
+        issue_expect_fault(enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F16,
+                           5'd4, 5'd4, 5'd0),
                            "LMUL2 widening conversion low-half source overlap");
-        issue_expect_fault(enc_vop(sxrv_pkg::F6_VF8CVTN_F16, sxrv_pkg::F3_OPFVV,
-                                   5'd5, 5'd4, 5'd0),
+        issue_expect_fault(enc_fp8cvt(sxrv_pkg::F6_VF8CVTN_F16,
+                           5'd5, 5'd4, 5'd0),
                            "LMUL2 narrowing conversion high-half dest overlap");
         vset_config(64'd64, 8'hD2); // SEW32 LMUL4
-        issue_expect_fault(enc_vop(sxrv_pkg::F6_VF8CVTW_F32, sxrv_pkg::F3_OPFVV,
-                                   5'd6, 5'd4, 5'd0),
+        issue_expect_fault(enc_fp8cvt(sxrv_pkg::F6_VF8CVTW_F32,
+                           5'd6, 5'd4, 5'd0),
                            "LMUL4 widening conversion misaligned destination");
         vset_config(64'd64, 8'hD0);
       end

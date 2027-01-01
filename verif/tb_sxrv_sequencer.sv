@@ -757,8 +757,14 @@ module tb_sxrv_sequencer;
             sxrv_is_mem(OP_VMPANEL) && sxrv_is_acc(OP_VMPANEL) &&
             sxrv_needs_commit(OP_VMPANEL) && !sxrv_uses_vrf_sources(OP_VMPANEL) &&
             sxrv_reads_vd(enc_vmpanel(5'd12, 1'b0, 1'b1), 1'b1, '0, 1'b1));
-      d = sxrv_decode({10'd0, 1'b0, 1'b0, 5'd0, 3'd1, 5'd0, sxrv_pkg::OPC_CUSTOM2});
-      check("T0 custom-2 with funct3 = 001 is not decoded", !d.valid);
+      d = sxrv_decode({sxrv_pkg::F6_VF8CVTW_F16, 1'b0, 5'd0, 5'd0,
+                       sxrv_pkg::C2_FP8CVT, 5'd0, sxrv_pkg::OPC_CUSTOM2});
+      check("T0 custom-2 funct3 = 001 with an FP8 sub-op is the SFU conversion group",
+            d.valid && (d.op == OP_VSFU) && (d.fu == FU_SFU) && d.uses_mask &&
+            d.writes_vreg && sxrv_is_fp8cvt({sxrv_pkg::F6_VF8CVTW_F16, 1'b0, 5'd0, 5'd0,
+                                              sxrv_pkg::C2_FP8CVT, 5'd0, sxrv_pkg::OPC_CUSTOM2}));
+      d = sxrv_decode({10'd0, 1'b0, 1'b0, 5'd0, 3'd2, 5'd0, sxrv_pkg::OPC_CUSTOM2});
+      check("T0 custom-2 with an unassigned funct3 is not decoded", !d.valid);
       check("T0 an all-zero word is not a vector instruction", !sxrv_decode(32'h0).valid);
 
       // ------------------------------------------------------------ reads_vd
@@ -796,7 +802,7 @@ module tb_sxrv_sequencer;
       check("T0 unmasked vsfu decodes without the mask flag",
             d.valid && (d.op == sxrv_pkg::OP_VSFU) && !d.uses_mask);
       w = {sxrv_pkg::F6_VF8CVTW_F32, 1'b0, 5'd2, 5'd0,
-           sxrv_pkg::F3_OPFVV, 5'd4, sxrv_pkg::OPC_OP_V};
+           sxrv_pkg::C2_FP8CVT, 5'd4, sxrv_pkg::OPC_CUSTOM2};
       d = sxrv_decode(w);
       check("T0 masked FP8 conversion decodes with a v0 mask dependency",
             d.valid && (d.op == sxrv_pkg::OP_VSFU) && d.uses_mask);

@@ -408,10 +408,12 @@ module tb_sxrv_fp8cvt;
     end
   endfunction
 
-  function automatic logic [31:0] enc_cvt(input logic [5:0] f6, input logic vm,
+  // FP8 conversion group encodings are custom-2 (0x5B), funct3 = C2_FP8CVT,
+  // with the conversion sub-op in bits [31:26]. Nothing here lives in OP-V.
+  function automatic logic [31:0] enc_cvt(input logic [5:0] sub, input logic vm,
                                            input logic [4:0] vd, input logic [4:0] vs2,
                                            input logic [4:0] vs1 = 5'd0);
-    return {f6, vm, vs2, vs1, sxrv_pkg::F3_OPFVV, vd, sxrv_pkg::OPC_OP_V};
+    return {sub, vm, vs2, vs1, sxrv_pkg::C2_FP8CVT, vd, sxrv_pkg::OPC_CUSTOM2};
   endfunction
 
   function automatic logic [31:0] enc_vld64(input logic [4:0] vd, input logic [4:0] rs1);

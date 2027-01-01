@@ -3605,44 +3605,130 @@ Together with §21.47 the three fault families now have one shape: a cause, a `t
 `vstart` that names the faulting element, delivered on the completion channel the sequencer
 already understands.
 
-## 21.50 The FP8 conversion group moves into the reserved funct6 space
+## 21.50 The FP8 conversion group leaves OP-V for custom-2
 
-### 21.50.1 The conflict
+### 21.50.1 What the first fix got wrong
 
-The custom FP8 conversion instructions were encoded at OPFVV funct6 `0x30`, `0x31`, `0x32` and
-`0x33`.  RVV 1.0 gives those four codes to `vfmaccbf16.vv` (`0x30`), `vfwredusum.vs` (`0x31`)
-and `vfwredosum.vs` (`0x32`), with `0x33` in the reserved widening-float group.  The decode
-table could not tell the two apart: a program that used the *standard* widening float sum
-reduction had its own encoding shadowed by the custom conversion, so the standard instruction
-was unreachable and the custom one was reachable under the standard's name.  The predicate
-`sxrv_is_fp8cvt` was not a membership test in a reserved space any more, it was a test that
-answered "yes" for two standard instructions.
+The first revision of this section moved the FP8 conversions within OPFVV to funct6
+`0x33..0x37` and `0x3E`, and described those positions as the space the standard leaves
+reserved.  The table it relied on was itself wrong:
 
-This is the kind of defect that no differential bench against a *custom* instruction set can
-find, because the custom side was consistent with itself.
+* `0x30` is **`vfwadd.vv`**, not `vfmaccbf16.vv`; the BF16 widening FMA is
+  `vfwmaccbf16.vv` at funct6 `0x3B` (`rv_zvfbfwma`).
+* `0x31` is `vfwredusum.vs` (this one was correct).
+* `0x32` is **`vfwsub.vv`**, not `vfwredosum.vs`; the ordered widening sum reduction is
+  `vfwredosum.vs` at `0x33`.
+* `0x33` is `vfwredosum.vs`, `0x34` is `vfwadd.wv`, `0x36` is `vfwsub.wv`, and `0x3E` is
+  `vfwmsac.vv`.
+* Of the six codes the conversion group actually occupied (`0x33/0x34/0x35/0x36/0x37/0x3E`),
+  only `0x35` (`vf8cvtw.f32`) and `0x37` (`vf8cvtn.f16`) were unallocated in the independent
+  tables; the other four collided with standard instructions.
 
-### 21.50.2 The new encoding
+The decoder's OPFVV branch was keyed on those funct6 values before the SFU checked `vs1`, so
+four standard words (`vfwredosum.vs`, `vfwadd.wv`, `vfwsub.wv`, `vfwmsac.vv`) were routed to
+`OP_VSFU`/`FU_SFU` instead of the VFU, and the old `F6_VFWREDOSUM = 0x32` made ordered
+reduction decode as `vfwsub.vv`.  The 103/0 result on `tb_sxrv_fp8cvt` was therefore only the
+custom side agreeing with itself; it could not see the collision.
 
-The conversion group now sits entirely inside the space the standard leaves reserved:
+### 21.50.2 The encoding now
 
-| funct6 | Instruction | Group |
+The conversion group has left OP-V entirely.  It is an SX instruction in custom-2 (`0x5B`),
+funct3 `C2_FP8CVT = 3'b001`; the sub-op is in `[31:26]`, `vm` is bit 25, `vs2` is `[24:20]`,
+`vs1` is a reserved-zero field `[19:15]`, and `vd` is `[11:7]`:
+
+| opcode | funct3 | sub-op `[31:26]` | instruction |
+| --- | --- | --- | --- |
+| `0x5B` custom-2 | `001` | `000000` (`0x00`) | `vf8cvtw.f16` |
+| `0x5B` custom-2 | `001` | `000001` (`0x01`) | `vf8cvtw.bf16` |
+| `0x5B` custom-2 | `001` | `000010` (`0x02`) | `vf8cvtw.f32` |
+| `0x5B` custom-2 | `001` | `000011` (`0x03`) | `vf8cvtn.f32` |
+| `0x5B` custom-2 | `001` | `000100` (`0x04`) | `vf8cvtn.f16` |
+| `0x5B` custom-2 | `001` | `000101` (`0x05`) | `vf8cvtn.bf16` |
+
+The `F6_VF8C*` names are kept, with values `0x00..0x05`; bit positions of `vm`, `vs2`, `vs1`
+and `vd` are unchanged from the old OP-V word, so the test encoders changed only their opcode
+and funct3.  `sxrv_decode` has no OP-V/OPFVV conversion branch; `sxrv_is_fp8cvt` and
+`sxrv_is_fp8cvt_widen` require opcode `0x5B`, funct3 `001` and sub-op `0..5`;
+`sfu_op_from_instr` maps that custom-2 sub-op to the CVT operation and the SFU validates
+`vs1 == 0`, SEW pairing and the widening cap.
+
+OPFVV keeps the standard map, and `F6_VFWREDOSUM` is now `0x33` (`F6_VFWREDUSUM` remains
+`0x31`).  `sxrv_perm` decodes ordered FP reduction at `6'h33`; `sxrv_cross_op` classifies
+`0x31` and `0x33` as `XOP_RED_FP` and `0x32` as `XOP_NONE`; `sxrv_is_widening_red` tests
+`0x31` or `0x33`.  The complete OPFVV funct6 map from the vendored standard tables is:
+
+| funct6 | standard instruction | disposition in this core |
 | --- | --- | --- |
-| `0x33` | `vf8cvtw.f16` | OPFVV, SFU |
-| `0x34` | `vf8cvtw.bf16` | OPFVV, SFU |
-| `0x35` | `vf8cvtw.f32` | OPFVV, SFU |
-| `0x36` | `vf8cvtn.f32` | OPFVV, SFU |
-| `0x37` | `vf8cvtn.f16` | OPFVV, SFU |
-| `0x3E` | `vf8cvtn.bf16` | OPFVV, SFU |
+| `0x30` | `vfwadd.vv` | legal, faults at VFU |
+| `0x31` | `vfwredusum.vs` | PERM reduction (unordered widening) |
+| `0x32` | `vfwsub.vv` | legal, faults at VFU |
+| `0x33` | `vfwredosum.vs` | PERM reduction (ordered widening) |
+| `0x34` | `vfwadd.wv` | legal, faults at VFU |
+| `0x36` | `vfwsub.wv` | legal, faults at VFU |
+| `0x38` | `vfwmul.vv` | legal, faults at VFU |
+| `0x3B` | `vfwmaccbf16.vv` | legal, faults at VFU |
+| `0x3C` | `vfwmacc.vv` | legal, faults at VFU |
+| `0x3D` | `vfwnmacc.vv` | legal, faults at VFU |
+| `0x3E` | `vfwmsac.vv` | legal, faults at VFU |
+| `0x3F` | `vfwnmsac.vv` | legal, faults at VFU |
 
-and `0x30`, `0x31` and `0x32` keep their standard meanings, which the decode table now
-states explicitly.  `sxrv_is_fp8cvt` is a pure funct6 membership test again.
+`0x35`, `0x37`, `0x39` and `0x3A` have no standard entry in the vendored tables; none of them
+is used by this core either.
 
-### 21.50.3 The verification
+### 21.50.3 The independent manifest and conflict test
 
-The benches follow the new encoding, and the differential bench grows a `vfwredusum.vs` case so
-that the *standard* instruction is covered by a random test rather than by a decode
-assertion: `sim-lmul` 106/0, `sim-fp8cvt` 103/0 and `sim-diff` 190/0 (was 189 — the new case
-is the nineteenth-to-twentieth check).
+The standard mask/match data is not written by this project.  `verif/opcodes/` holds unmodified
+copies of 28 extension tables from `riscv/riscv-opcodes` at commit
+`a97ddb2afb310d34f681ef0e41845a4130b5decb` (provenance and SHA-256 in
+`verif/opcodes/PROVENANCE.md` and `SHA256SUMS`, BSD-3-Clause licence copied alongside).  The
+vendored set covers the scalar ISA the toolchain emits plus `rv_v` and the vector
+sub-extensions (`rv_zvbb/bc/vfbfmin/vfbfwma/zvkg/zvkn/zvkned/zvknha/zvknhb/zvks/zvksed/zvksh`).
+
+`verif/opcodes/sxrv_custom.opcodes` lists all 37 SX custom instructions in the three custom
+major opcodes (`0x0B`, `0x2B`, `0x5B`) with their mask/match and the op/FU the decoder must
+produce.  `scripts/gen_encoding_manifest.py` parses both sources and writes
+`reports/generated/encoding_manifest.json` and the generated bench
+`verif/tb_sxrv_encoding_manifest.sv`.
+
+The manifest has **613 standard entries** and **37 SX custom entries**; the intersection of
+every custom mask/match with every standard mask/match (22 681 pairs) is empty.  As a negative
+control, the generator also replays the old OPFVV placement against the same independent data
+and asserts that it finds the four collisions — `vf8cvtw.f16`/`vfwredosum.vs`,
+`vf8cvtw.bf16`/`vfwadd.wv`, `vf8cvtn.f32`/`vfwsub.wv`, `vf8cvtn.bf16`/`vfwmsac.vv` — so a
+checker that could not see the defect would fail the generator.
+
+The generated bench (`tb_sxrv_encoding_manifest`, **668 checks, 0 errors**) closes five
+assertions:
+
+1. no intersection between any of the 37 custom and 613 standard mask/match pairs;
+2. every one of the 37 custom entries decodes to the op/FU named in its source line;
+3. for every standard entry, both representative words (all free bits 0 and all 1) never
+   satisfy `sxrv_is_fp8cvt` and never decode to `OP_VSFU`;
+4. no OP-V word over all `64 funct6 x 8 funct3` combinations (512 words) is an FP8 conversion
+   or routes to `OP_VSFU`;
+5. the twelve standard OPFVV positions above decode to `OP_VALU`, route
+   `0x31/0x33` to `XOP_RED_FP` and the rest to `XOP_NONE`, and none of the four old collision
+   positions is an FP8 conversion.
+
+### 21.50.4 Verification
+
+* `make enc-gen-check` — rc 0, generator matches the committed manifest and generated bench
+  (`PASS encoding manifest and conflict test match their generator`).
+* `make sim-enc-manifest` — rc 0, **668 / 0** (`/tmp/opencode/verify/enc_manifest.log`).
+* `make sim-fp8cvt` — rc 0, **103 / 0** (`sim-fp8cvt.log`).
+* `make sim-lmul` — rc 0, **108 / 0** (`sim-lmul.log`); adds direct decode assertions that
+  OPFVV `0x31` (masked or with a nonzero seed) and `0x33` are the standard widening FP
+  reductions, `0x32` is `vfwsub.vv` and not a reduction, and `0x30/0x32/0x34/0x36/0x3E` are
+  never FP8 conversions.
+* `make sim-diff` — rc 0, **190 / 0** (`sim_diff.log`); its targeted `vfwredusum.vs`
+  (including seed in `v0`) and `vfwredosum.vs` cases now use the standard funct6 `0x31/0x33`.
+* regression after the change: `make sim` **353 / 0** sequencer (one check updated from
+  "custom-2 funct3 001 undecoded" to "custom-2 funct3 001 with an FP8 sub-op is the SFU
+  conversion group"; unassigned funct3 `010` remains undecoded), **925 / 0** core,
+  **407 / 0** HBLSU at each of the three store-FIFO depths; `make sim-sfu` clean,
+  `make sim-sfu-core-micro` **919 / 0**; `make lint` rc 0; `make tc-encodings` 103/103;
+  `make soc-build` rc 0 and `make soc-trap` 21/0, `make soc-irq` 41/0, `make soc-order`
+  18/0 twice.
 
 ## 21.51 Non-finite detection in the attention bench
 
@@ -5041,13 +5127,20 @@ compare against are committed, so every number here can be re-derived from the c
 | CV-X-IF reject and result write-back in the same cycle | `make sim-cvxif-wb` | 0 | 30 / 0 | `sim-cvxif-wb.log` |
 | HBLSU store prestart, and a non-OKAY BRESP | `make sim` (tb_sxrv_hblsu at ST_FIFO 4, 2 and 8) | 0 | 407 / 0 at each depth | `sim.log` |
 | HOLSU misalignment, bus error and fault restart | `make sim` (tb_sxrv_holsu) | 0 | 132 / 0 | `sim.log` |
-| FP8's custom encoding against the standard's funct6 space | `make sim-fp8cvt` | 0 | 103 / 0 | `sim-fp8cvt.log` |
+| FP8 conversion in custom-2; manifest disjoint from the independent standard tables | `make enc-gen-check; make sim-enc-manifest` | 0 | 668 / 0 (37 custom x 613 standard, 0 intersections) | `enc_manifest.log` |
+| FP8 conversion group end-to-end on the custom-2 encoding | `make sim-fp8cvt` | 0 | 103 / 0 | `sim-fp8cvt.log` |
 | Attention NaN detection | `make sim-mx-attn` | 0 | 36 / 0 | `sim-mx-attn.log` |
 | FP owner ordering, mixed precision, back-pressure, and a late result after a flush | `make sim-fp-owner` | 0 | 93 / 0 | `sim-fp-owner.log` |
 
-Three of these carry a negative control, which is what makes the positive result worth
+Four of these carry a negative control, which is what makes the positive result worth
 something:
 
+* **The encoding conflict checker.**  `make enc-gen-check` replays the old OPFVV placement
+  (`0x33/0x34/0x35/0x36/0x37/0x3E`) against the same vendored `riscv-opcodes` data and
+  requires it to find four standard collisions — `vfwredosum.vs`, `vfwadd.wv`,
+  `vfwsub.wv`, `vfwmsac.vv` — before accepting the empty intersection of the current custom
+  list (§21.50.3).  The old placement failed the actual decoder on those four codes; a
+  checker that did not report them would not be a conflict test.
 * **The commit ordering.**  On the unfixed tree the same bench fails with 4 errors and
   exit 134; on the fixed tree it is 18 / 0 (§21.47).  The bench's own evidence is a
   counter, not a comment: `order: trap_cycle=4390 vadd_retired_before_trap=0
@@ -5064,13 +5157,17 @@ something:
   hardware's own arithmetic and shows it degenerating: `negative control: low query
   l = 0.000e+00, zero denominators = 6` (§21.53).
 
-The same round's regression, so that the seven rows above are read against a machine
-that is otherwise quiet: `make sim` gives the sequencer 352 / 0, the peripheral unit
+The same round's regression, so that the eight rows above are read against a machine
+that is otherwise quiet: `make sim` gives the sequencer 353 / 0, the peripheral unit
 66 / 0, the lane 166 / 0, the group-score block 101 / 0, the page-table walker 46 / 0,
-the translator 35 / 0, the mask unit 27 / 0, the address-range unit 40 / 0 and the core
-703 / 0 and 925 / 0; `make sim-lmul` 106 / 0; `make sim-diff` 190 / 0 against Spike's
-committed goldens over two iterations at VLMAX 256; and, on the SoC side,
-`make soc-trap` 21 / 0 and `make soc-irq` 41 / 0.
+the translator 35 / 0, the mask unit 27 / 0, the address-range unit 40 / 0, the HBLSU
+407 / 0 at each of `st_fifo = 4 / 2 / 8`, the HOLSU 132 / 0, and the core 703 / 0 and
+925 / 0; `make sim-lmul` 108 / 0; `make sim-diff` 190 / 0 against Spike's committed
+goldens over two iterations at VLMAX 256; `make sim-sfu` clean (SFU math 3 / 0, lane
+12 / 0, micro 19 / 0, reduce 23 / 0); `make sim-sfu-core-micro` 919 / 0; `make lint`
+rc 0; `make tc-encodings` 103 / 103; `make soc-build` rc 0 (after the RTL edit, so the
+`sim_soc` binary is current with `soc-trap`/`soc-irq`/`soc-order`); and, on the SoC
+side, `make soc-trap` 21 / 0, `make soc-irq` 41 / 0 and `make soc-order` 18 / 0 twice.
 
 ### 21.61.2 P1: tensor milestone 5
 
@@ -5145,7 +5242,7 @@ each one is named with the reason.
    1 800 s on either library, so path A's area is path A's *lane*, not path A.
 7. **Any path through the lane's black boxes.**  The FP macro and the register file are
    black boxes (§21.60), so a path that begins or ends at a macro pin is not timed.
-8. **The review's wider judgement.**  The seven P0 rows close the review's P0 list and
+8. **The review's wider judgement.**  The eight P0 rows close the review's P0 list and
    the eleven P1 rows close its P1 list, but the review's own table - "Linux 可用的精确
    异常" (Linux-usable precise exceptions), "完整 RVV ISA 合规" (full RVV ISA
    compliance) and "ASIC PPA 收敛" (ASIC PPA convergence) - is not closed by them.

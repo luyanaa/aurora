@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: SHL-2.0
 //
 // FP8 conversion engine: the flat byte-stream transform shared by the six
-// OP-V/OPFVV conversion instructions (widen FP8 -> f16/bf16/f32, narrow
+// custom-2 FP8 conversion instructions (widen FP8 -> f16/bf16/f32, narrow
 // f32/f16/bf16 -> FP8).
 //
 // Geometry.  The whole vector register is a flat byte stream: input element i

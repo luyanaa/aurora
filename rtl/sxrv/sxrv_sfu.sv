@@ -238,10 +238,10 @@ module sxrv_sfu #(
   end
   assign lmul_valid_f = (sxrv_pkg::sxrv_vtype_lmul8(disp_req_i.vtype) != 7'd0);
   assign lmul_regs_f  = sxrv_pkg::sxrv_vtype_lmul_regs(disp_req_i.vtype);
-  // All supported SFU operations, including FP8 conversions, execute over the
-  // full legal LMUL range; the sequencer has already applied the per-width
-  // register-group alignment/range/overlap rules, and the conversion pass loop
-  // below selects one destination register at a time.
+  // All supported SFU operations, including the custom-2 FP8 conversion group,
+  // execute over the full legal LMUL range; the sequencer has already applied the
+  // per-width register-group alignment/range/overlap rules, and the conversion
+  // pass loop below selects one destination register at a time.
   assign lmul_ok   = lmul_valid_f;
   // Arithmetic primitives and FP8 conversions accept masked and unmasked forms;
   // the table-directory operations keep the unmasked-only gate.

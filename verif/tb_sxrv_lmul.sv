@@ -32,11 +32,11 @@ module tb_sxrv_lmul;
     return {f6, 1'b1, vs2, vs1, f3, vd, sxrv_pkg::OPC_OP_V};
   endfunction
 
-  // Is this funct6 one of the codes RVV 1.0 leaves reserved in the OPFVV map?
-  // A custom instruction may only live there: reusing an allocated code would
-  // give a standard instruction the wrong meaning.
-  function automatic logic opfvv_reserved(input logic [5:0] f6);
-    return ((f6 >= 6'h33) && (f6 <= 6'h37)) || (f6 == 6'h3E) || (f6 == 6'h3F);
+  // FP8 conversion group encoding: custom-2 (0x5B), funct3 = 001, sub-op in [31:26].
+  function automatic logic [31:0] enc_fp8cvt(input logic [5:0] sub,
+                                             input logic [4:0] vd, input logic [4:0] vs2,
+                                             input logic [4:0] vs1);
+    return {sub, 1'b1, vs2, vs1, sxrv_pkg::C2_FP8CVT, vd, sxrv_pkg::OPC_CUSTOM2};
   endfunction
 
   function automatic logic [31:0] enc_vnclip_wi(input logic [4:0] vd, input logic [4:0] vs2,
@@ -289,7 +289,7 @@ module tb_sxrv_lmul;
       logic [63:0] vf = vt(3'b010, 3'b111);
       logic [31:0] opi, opf, conv31, wide31;
       opi   = enc_vop(6'h30, F3_OPIVV, 5'd5, 5'd2, 5'd7);
-      opf   = enc_vop(6'h32, F3_OPFVV, 5'd5, 5'd2, 5'd7);
+      opf   = enc_vop(6'h33, F3_OPFVV, 5'd5, 5'd2, 5'd7);
       check("widening int reduction groups are dest1/src2=2/src1=1",
             sxrv_instr_group_ok(opi, v2) &&
             (sxrv_instr_groups(opi, v2).dst_n == 4'd1) &&
@@ -310,9 +310,10 @@ module tb_sxrv_lmul;
             (sxrv_instr_groups(opf, v2).src2_n == 4'd2) &&
             (sxrv_instr_groups(opf, v2).src1_n == 4'd1) &&
             sxrv_cross_op(opf) == XOP_RED_FP && sxrv_is_widening_red(opf));
-      // The FP8 conversion group lives in reserved OPFVV funct6 space, so the
-      // standard widening FP sum reductions keep their standard codes: 0x31 is
-      // vfwredusum.vs whatever the seed register is, and 0x32 is vfwredosum.vs.
+      // The FP8 conversion group is custom-2, so the standard widening FP sum
+      // reductions keep their standard codes: 0x31 is vfwredusum.vs whatever the
+      // seed register is, and 0x33 is vfwredosum.vs.  0x32 is vfwsub.vv, not a
+      // reduction, and none of the standard OPFVV words is a conversion.
       conv31 = enc_vop(6'h31, F3_OPFVV, 5'd2, 5'd1, 5'd0);
       wide31 = enc_vop(6'h31, F3_OPFVV, 5'd2, 5'd1, 5'd5);
       check("OPFVV 0x31 vm=1 vs1=0 is the standard widening FP sum, not a conversion",
@@ -323,9 +324,22 @@ module tb_sxrv_lmul;
             sxrv_decode(wide31).op == OP_VALU &&
             sxrv_cross_op(wide31) == XOP_RED_FP && sxrv_is_widening_red(wide31) &&
             !sxrv_is_fp8cvt(wide31));
-      check("OPFVV 0x30 and 0x32 are not FP8 conversions",
+      check("OPFVV 0x33 is ordered widening FP reduction, not an FP8 conversion",
+            sxrv_decode(enc_vop(6'h33, F3_OPFVV, 5'd2, 5'd1, 5'd0)).op == OP_VALU &&
+            sxrv_cross_op(enc_vop(6'h33, F3_OPFVV, 5'd2, 5'd1, 5'd0)) == XOP_RED_FP &&
+            sxrv_is_widening_red(enc_vop(6'h33, F3_OPFVV, 5'd2, 5'd1, 5'd0)) &&
+            !sxrv_is_fp8cvt(enc_vop(6'h33, F3_OPFVV, 5'd2, 5'd1, 5'd0)));
+      check("OPFVV 0x32 is vfwsub, neither reduction nor FP8 conversion",
+            !sxrv_is_fp8cvt(enc_vop(6'h32, F3_OPFVV, 5'd2, 5'd1, 5'd0)) &&
+            (sxrv_cross_op(enc_vop(6'h32, F3_OPFVV, 5'd2, 5'd1, 5'd0)) == XOP_NONE) &&
+            !sxrv_is_widening_red(enc_vop(6'h32, F3_OPFVV, 5'd2, 5'd1, 5'd0)) &&
+            sxrv_decode(enc_vop(6'h32, F3_OPFVV, 5'd2, 5'd1, 5'd0)).op == OP_VALU);
+      check("OPFVV standard words are never FP8 conversions",
             !sxrv_is_fp8cvt(enc_vop(6'h30, F3_OPFVV, 5'd2, 5'd1, 5'd0)) &&
-            !sxrv_is_fp8cvt(enc_vop(6'h32, F3_OPFVV, 5'd2, 5'd1, 5'd0)));
+            !sxrv_is_fp8cvt(enc_vop(6'h32, F3_OPFVV, 5'd2, 5'd1, 5'd0)) &&
+            !sxrv_is_fp8cvt(enc_vop(6'h34, F3_OPFVV, 5'd2, 5'd1, 5'd0)) &&
+            !sxrv_is_fp8cvt(enc_vop(6'h36, F3_OPFVV, 5'd2, 5'd1, 5'd0)) &&
+            !sxrv_is_fp8cvt(enc_vop(6'h3e, F3_OPFVV, 5'd2, 5'd1, 5'd0)));
     end
 
     // FP8 conversion group sizing, alignment and overlap for LMUL>1 and
@@ -338,71 +352,71 @@ module tb_sxrv_lmul;
       logic [63:0] vf_16 = vt(3'b001, 3'b111); // SEW16 LMUL1/2
       logic [63:0] vf_32 = vt(3'b010, 3'b111); // SEW32 LMUL1/2
       logic [31:0] opw, opn, opbf, opred;
-      opw = enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd2, 5'd0);
+      opw = enc_fp8cvt(F6_VF8CVTW_F16, 5'd4, 5'd2, 5'd0);
       check("FP8 widen LMUL2 SEW16 groups dst2/src1 and legal disjoint",
             sxrv_instr_group_ok(opw, v2_16) && sxrv_is_fp8cvt(opw) &&
             sxrv_is_fp8cvt_widen(opw) && (sxrv_decode(opw).op == OP_VSFU) &&
             (sxrv_instr_groups(opw, v2_16).dst_n == 4'd2) &&
             (sxrv_instr_groups(opw, v2_16).src2_n == 4'd1));
       check("FP8 widen LMUL2 SEW16 high-part source overlap legal, low rejected",
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd5, 5'd0), v2_16) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd4, 5'd0), v2_16));
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F16, 5'd4, 5'd5, 5'd0), v2_16) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F16, 5'd4, 5'd4, 5'd0), v2_16));
       check("FP8 widen LMUL2 SEW32 source EMUL<1 forbids overlap",
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd1, 5'd0), v2_32) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd5, 5'd0), v2_32));
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F32, 5'd4, 5'd1, 5'd0), v2_32) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F32, 5'd4, 5'd5, 5'd0), v2_32));
       check("FP8 widen LMUL4 SEW32 groups dst4/src1 and high-part overlap",
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd7, 5'd0), v4_32) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0), v4_32) &&
-            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd7, 5'd0), v4_32).dst_n == 4'd4) &&
-            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F32, F3_OPFVV, 5'd4, 5'd7, 5'd0), v4_32).src2_n == 4'd1));
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F32, 5'd4, 5'd7, 5'd0), v4_32) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F32, 5'd4, 5'd4, 5'd0), v4_32) &&
+            (sxrv_instr_groups(enc_fp8cvt(F6_VF8CVTW_F32, 5'd4, 5'd7, 5'd0), v4_32).dst_n == 4'd4) &&
+            (sxrv_instr_groups(enc_fp8cvt(F6_VF8CVTW_F32, 5'd4, 5'd7, 5'd0), v4_32).src2_n == 4'd1));
       check("FP8 widen LMUL8 SEW16 groups dst8/src4 and high-part overlap",
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd12, 5'd0), v8_16) &&
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd16, 5'd0), v8_16) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd8, 5'd0), v8_16) &&
-            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd12, 5'd0), v8_16).dst_n == 4'd8) &&
-            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd8, 5'd12, 5'd0), v8_16).src2_n == 4'd4));
-      opn = enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd4, 5'd4, 5'd0);
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F16, 5'd8, 5'd12, 5'd0), v8_16) &&
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F16, 5'd8, 5'd16, 5'd0), v8_16) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F16, 5'd8, 5'd8, 5'd0), v8_16) &&
+            (sxrv_instr_groups(enc_fp8cvt(F6_VF8CVTW_F16, 5'd8, 5'd12, 5'd0), v8_16).dst_n == 4'd8) &&
+            (sxrv_instr_groups(enc_fp8cvt(F6_VF8CVTW_F16, 5'd8, 5'd12, 5'd0), v8_16).src2_n == 4'd4));
+      opn = enc_fp8cvt(F6_VF8CVTN_F16, 5'd4, 5'd4, 5'd0);
       check("FP8 narrow LMUL2 SEW16 groups dst1/src2 and low overlap only",
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd2, 5'd4, 5'd0), v2_16) &&
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F16, 5'd2, 5'd4, 5'd0), v2_16) &&
             sxrv_instr_group_ok(opn, v2_16) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd5, 5'd4, 5'd0), v2_16) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd2, 5'd3, 5'd0), v2_16) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F16, 5'd5, 5'd4, 5'd0), v2_16) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F16, 5'd2, 5'd3, 5'd0), v2_16) &&
             (sxrv_instr_groups(opn, v2_16).dst_n == 4'd1) &&
             (sxrv_instr_groups(opn, v2_16).src2_n == 4'd2));
-      opn = enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0);
+      opn = enc_fp8cvt(F6_VF8CVTN_F32, 5'd4, 5'd4, 5'd0);
       check("FP8 narrow LMUL4 SEW32 groups dst1/src4 and low overlap only",
             sxrv_instr_group_ok(opn, v4_32) &&
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd2, 5'd4, 5'd0), v4_32) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd5, 5'd4, 5'd0), v4_32) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd2, 5'd2, 5'd0), v4_32) &&
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F32, 5'd2, 5'd4, 5'd0), v4_32) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F32, 5'd5, 5'd4, 5'd0), v4_32) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F32, 5'd2, 5'd2, 5'd0), v4_32) &&
             (sxrv_instr_groups(opn, v4_32).dst_n == 4'd1) &&
             (sxrv_instr_groups(opn, v4_32).src2_n == 4'd4));
-      opn = enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd8, 5'd8, 5'd0);
+      opn = enc_fp8cvt(F6_VF8CVTN_F16, 5'd8, 5'd8, 5'd0);
       check("FP8 narrow LMUL8 SEW16 groups dst4/src8 and low overlap only",
             sxrv_instr_group_ok(opn, v8_16) &&
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd4, 5'd8, 5'd0), v8_16) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F16, F3_OPFVV, 5'd12, 5'd8, 5'd0), v8_16) &&
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F16, 5'd4, 5'd8, 5'd0), v8_16) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F16, 5'd12, 5'd8, 5'd0), v8_16) &&
             (sxrv_instr_groups(opn, v8_16).dst_n == 4'd4) &&
             (sxrv_instr_groups(opn, v8_16).src2_n == 4'd8));
       check("FP8 fractional LMUL1/2 widen forbids overlap, narrow low overlap legal",
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd2, 5'd0), vf_16) &&
-            !sxrv_instr_group_ok(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd4, 5'd0), vf_16) &&
-            sxrv_instr_group_ok(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0), vf_32) &&
-            (sxrv_instr_groups(enc_vop(F6_VF8CVTW_F16, F3_OPFVV, 5'd4, 5'd2, 5'd0), vf_16).dst_n == 4'd1) &&
-            (sxrv_instr_groups(enc_vop(F6_VF8CVTN_F32, F3_OPFVV, 5'd4, 5'd4, 5'd0), vf_32).src2_n == 4'd1));
-      opbf = enc_vop(F6_VF8CVTW_BF16, F3_OPFVV, 5'd4, 5'd2, 5'd0);
-      opred = enc_vop(6'h31, F3_OPFVV, 5'd4, 5'd2, 5'd5);
-      check("BF16 widen at its reserved code is an FP8 conversion; 0x31 is the reduction",
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F16, 5'd4, 5'd2, 5'd0), vf_16) &&
+            !sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTW_F16, 5'd4, 5'd4, 5'd0), vf_16) &&
+            sxrv_instr_group_ok(enc_fp8cvt(F6_VF8CVTN_F32, 5'd4, 5'd4, 5'd0), vf_32) &&
+            (sxrv_instr_groups(enc_fp8cvt(F6_VF8CVTW_F16, 5'd4, 5'd2, 5'd0), vf_16).dst_n == 4'd1) &&
+            (sxrv_instr_groups(enc_fp8cvt(F6_VF8CVTN_F32, 5'd4, 5'd4, 5'd0), vf_32).src2_n == 4'd1));
+      opbf = enc_fp8cvt(F6_VF8CVTW_BF16, 5'd4, 5'd2, 5'd0);
+      opred = enc_vop(6'h33, F3_OPFVV, 5'd4, 5'd2, 5'd5);
+      check("BF16 widen in custom-2 is an FP8 conversion; OPFVV 0x33 is the reduction",
             sxrv_is_fp8cvt(opbf) && sxrv_is_fp8cvt_widen(opbf) &&
             sxrv_instr_group_ok(opbf, v2_16) &&
             (sxrv_instr_groups(opbf, v2_16).dst_n == 4'd2) &&
             (sxrv_instr_groups(opbf, v2_16).src2_n == 4'd1) &&
             !sxrv_is_fp8cvt(opred) && sxrv_is_widening_red(opred) &&
             sxrv_cross_op(opred) == XOP_RED_FP);
-      check("FP8 group uses only reserved OPFVV funct6 codes",
-            opfvv_reserved(F6_VF8CVTW_F16) && opfvv_reserved(F6_VF8CVTW_BF16) &&
-            opfvv_reserved(F6_VF8CVTW_F32) && opfvv_reserved(F6_VF8CVTN_F32) &&
-            opfvv_reserved(F6_VF8CVTN_F16) && opfvv_reserved(F6_VF8CVTN_BF16));
+      check("FP8 group is custom-2 funct3=001, outside every OP-V opcode",
+            (enc_fp8cvt(F6_VF8CVTW_F16, 5'd4, 5'd2, 5'd0) & 32'h7F) == OPC_CUSTOM2 &&
+            (enc_fp8cvt(F6_VF8CVTW_F16, 5'd4, 5'd2, 5'd0) & 32'h7000) ==
+              (32'(C2_FP8CVT) << 12));
     end
 
     // Indexed load/store group sizing: data group LMUL, offset group EMUL =

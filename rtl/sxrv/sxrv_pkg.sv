@@ -15,7 +15,9 @@
 //   2. the standard vector-configuration encodings (OP-V funct3 = 111), decoded and
 //      retired as a no-op until the vector CSR file exists;
 //   3. the SX extensions, moved wholesale into custom-0 (0x0B), custom-1 (0x2B) and
-//      custom-2 (0x5B, added for vmpanel.v once both earlier funct3 spaces were full).
+//      custom-2 (0x5B, added for vmpanel.v once both earlier funct3 spaces were full;
+//      the FP8 conversion group lives there too, funct3 = 001). No SX custom
+//      instruction uses any bit position in OP-V, load-FP or store-FP.
 //
 // The previous revision used OP-V funct3 = 111 as a private space for vadd/vfadd/
 // vfmacc. In RVV 1.0 that is the vector-configuration encoding (vsetvli/vsetivli/
@@ -71,13 +73,7 @@
 // | 0x57 OP-V      | 001 OPFVV     | 101100                        | vfmacc.vv    | OP_VALU   | VFU   |
 // | 0x57 OP-V      | 001 OPFVV     | 100000                        | vfdiv.vv     | OP_VALU*  | VFU   |
 // | 0x57 OP-V      | 001 OPFVV     | 110001                        | vfwredusum.vs| OP_VALU   | PERM  |
-// | 0x57 OP-V      | 001 OPFVV     | 110010                        | vfwredosum.vs| OP_VALU   | PERM  |
-// | 0x57 OP-V      | 001 OPFVV     | 110011                        | vf8cvtw.f16  | OP_VSFU   | SFU   |
-// | 0x57 OP-V      | 001 OPFVV     | 110100                        | vf8cvtw.bf16 | OP_VSFU   | SFU   |
-// | 0x57 OP-V      | 001 OPFVV     | 110101                        | vf8cvtw.f32  | OP_VSFU   | SFU   |
-// | 0x57 OP-V      | 001 OPFVV     | 110110                        | vf8cvtn.f32  | OP_VSFU   | SFU   |
-// | 0x57 OP-V      | 001 OPFVV     | 110111                        | vf8cvtn.f16  | OP_VSFU   | SFU   |
-// | 0x57 OP-V      | 001 OPFVV     | 111110                        | vf8cvtn.bf16 | OP_VSFU   | SFU   |
+// | 0x57 OP-V      | 001 OPFVV     | 110011                        | vfwredosum.vs| OP_VALU   | PERM  |
 // | 0x57 OP-V      | 111           | bit 31 = 0                    | vsetvli      | OP_VSETVL | -     |
 // | 0x57 OP-V      | 111           | bits [31:30] = 11             | vsetivli     | OP_VSETVL | -     |
 // | 0x57 OP-V      | 111           | bits [31:25] = 1000000        | vsetvl       | OP_VSETVL | -     |
@@ -98,6 +94,13 @@
 // | 0x2B custom-1  | 110           | acc=[17:15], half=[20] reserved 0| vmzero.m     | OP_VMZERO | MXU/bridge |
 // | 0x2B custom-1  | 111           | acc=[17:15], half=[20] reserved 0| vmflush.m    | OP_VMFLUSH| MXU/bridge |
 // | 0x5B custom-2  | 000           | vreg=[11:7], opnd=[21], panel=[20] | vmpanel.v | OP_VMPANEL| MXU/feed |
+// | 0x5B custom-2  | 001           | subop=[31:26] 0..5, vm=[25], vs2=[24:20], vs1=0, vd=[11:7] | vf8cvtw/vf8cvtn | OP_VSFU | SFU |
+// | 0x5B custom-2  | 001           | subop 000000                  | vf8cvtw.f16  | OP_VSFU   | SFU   |
+// | 0x5B custom-2  | 001           | subop 000001                  | vf8cvtw.bf16 | OP_VSFU   | SFU   |
+// | 0x5B custom-2  | 001           | subop 000010                  | vf8cvtw.f32  | OP_VSFU   | SFU   |
+// | 0x5B custom-2  | 001           | subop 000011                  | vf8cvtn.f32  | OP_VSFU   | SFU   |
+// | 0x5B custom-2  | 001           | subop 000100                  | vf8cvtn.f16  | OP_VSFU   | SFU   |
+// | 0x5B custom-2  | 001           | subop 000101                  | vf8cvtn.bf16 | OP_VSFU   | SFU   |
 //
 //   * vfdiv decodes so that it is *recognised* (a legal RVV instruction, not an
 //     illegal one) and faults at the VFU, which has no divide datapath.
@@ -128,6 +131,10 @@
 //     inst[20], the same bit vmmacc calls its panel. inst[19:15], inst[14:12] (funct3) and
 //     inst[31:22] are reserved and must be zero; the MXU checks them and faults with cause 2
 //     rather than computing a different panel than the one the instruction named.
+//   * the FP8 conversion group also lives in custom-2 (0x5B), funct3 = 001: sub-op in
+//     bits [31:26] (0..5), vm in bit 25, source vs2 in [24:20], reserved-zero vs1 in
+//     [19:15], destination vd in [11:7]. It leaves OP-V entirely, so the standard OPFVV
+//     instructions at 0x30..0x3F keep their standard meaning.
 //
 // ---------------------------------------------------------------------------
 // Legal-with-fault versus illegal, and why
@@ -149,12 +156,15 @@
 //   * OP-V, funct3 = 111: the three configuration instructions decode; the remainder of
 //     that encoding space (bit 31 = 1 with bits [29:25] != 00000, or bits [31:30] = 10)
 //     is *not* an RVV instruction and stays valid = 0.
-//   * the FP8 conversion group shares the OPFVV funct6 map with the standard, so it may
-//     only use codes the standard leaves reserved: it sits at 0x33..0x37 and 0x3E, and
-//     the widening floating-point sum reductions keep their standard places (0x31
-//     vfwredusum.vs, 0x32 vfwredosum.vs).  0x30 is vfmaccbf16.vv: a legal RVV
-//     encoding this implementation does not execute, so it decodes valid and faults
-//     at the VFU, exactly like vfdiv.vv does.
+//   * the FP8 conversion group is *not* in OP-V at all. It is the SX extension in
+//     custom-2 (0x5B), funct3 = 001, with its sub-opcode in bits [31:26]. OPFVV
+//     keeps its standard RVV 1.0 map: 0x30 vfwadd.vv, 0x31 vfwredusum.vs,
+//     0x32 vfwsub.vv, 0x33 vfwredosum.vs, 0x34 vfwadd.wv, 0x36 vfwsub.wv,
+//     0x38 vfwmul.vv, 0x3c vfwmacc.vv, 0x3d vfwnmacc.vv, 0x3e vfwmsac.vv,
+//     0x3f vfwnmsac.vv. The two widening FP sum reductions keep their standard
+//     places (0x31 unordered, 0x33 ordered) and are executed by PERM; every other
+//     OPFVV word is a legal RVV encoding that decodes valid and faults at the VFU
+//     when this implementation does not execute it, exactly like vfdiv.vv does.
 //   * load/store: only width = 111, nf = 000, mew = 0, vm = 1 and mop = 00/01 is
 //     decoded. Segment forms (nf != 0), mew = 1, the other widths,
 //     whole-register/mask/fault-only-first lumop values and mop = 11 (indexed-ordered)
@@ -526,7 +536,7 @@ package sxrv_pkg;
   localparam logic [6:0] OPC_OP_V     = 7'b1010111;   // 0x57
   localparam logic [6:0] OPC_CUSTOM0  = 7'b0001011;   // 0x0B: SX vector operations
   localparam logic [6:0] OPC_CUSTOM1  = 7'b0101011;   // 0x2B: matrix and DMA
-  localparam logic [6:0] OPC_CUSTOM2  = 7'b1011011;   // 0x5B: matrix operand fill from the VRF
+  localparam logic [6:0] OPC_CUSTOM2  = 7'b1011011;   // 0x5B: vmpanel and the FP8 conversion group
   localparam logic [6:0] OPC_SYSTEM   = 7'b1110011;   // 0x73: CSR instructions (vector CSRs)
 
   // Vector CSR addresses (RVV 1.0).  The unprivileged group 0x008..0x00F and the
@@ -692,34 +702,31 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VFMACC    = 6'h2C;        // OPFVV: vd = vs2 * vs1 + vd, fused
   localparam logic [5:0] F6_VFMUL     = 6'h24;        // OPFVV: vd = vs2 * vs1
   localparam logic [5:0] F6_VFDIV     = 6'h20;        // OPFVV: no datapath, faults
-  // FP8 conversion group (SX-RV extension; OPFVV, vm = 1 required).  The element
-  // width in vtype is the *wide* side: vf8cvtw widens FP8 bytes (SEW 8 container)
-  // into vtype's width, vf8cvtn narrows vtype's width into FP8 bytes.  vtype[8]
-  // (altfmt) selects the FP8 variant for both directions: 0 = E4M3, 1 = E5M2; the
-  // instruction encoding selects the target 16-bit format (FP16 vs BF16) where
-  // both exist.  Positions are lane-wise flat-index: output element i occupies the
-  // same flat position as input element i (measured in each width's own granule
-  // layout), which the lane-blocked VRF represents exactly.
+  // FP8 conversion group (SX-RV extension in custom-2 0x5B, funct3 = C2_FP8CVT).
+  // The element width in vtype is the *wide* side: vf8cvtw widens FP8 bytes (SEW 8
+  // container) into vtype's width, vf8cvtn narrows vtype's width into FP8 bytes.
+  // vtype[8] (altfmt) selects the FP8 variant for both directions: 0 = E4M3,
+  // 1 = E5M2; the instruction encoding selects the target 16-bit format (FP16 vs
+  // BF16) where both exist. Positions are lane-wise flat-index: output element i
+  // occupies the same flat position as input element i (measured in each width's
+  // own granule layout), which the lane-blocked VRF represents exactly.
   //
-  // Encoding space.  The whole group lives in the part of the OPFVV funct6 map that
-  // RVV 1.0 leaves *reserved*: 0x33..0x37 and 0x3E (0x3F stays free).  A standard
-  // encoding may not be reused for a custom instruction, because a program that
-  // uses the standard encoding has to get the standard instruction - not a
-  // conversion, and not a silent wrong answer.  That rule is what the earlier
-  // placement broke: the group used to sit at 0x30..0x36, where 0x30 is
-  // vfmaccbf16.vv, 0x31 is vfwredusum.vs and 0x32 is vfwredosum.vs.  With the
-  // group in reserved space all three keep their standard meaning, and the
-  // widening floating-point sum reductions are decoded from their standard
-  // places (0x31 unordered, 0x32 ordered) instead of from a custom code.
-  localparam logic [5:0] F6_VF8CVTW_F16  = 6'h33;     // FP8 -> FP16
-  localparam logic [5:0] F6_VF8CVTW_BF16 = 6'h34;     // FP8 -> BF16
-  localparam logic [5:0] F6_VF8CVTW_F32  = 6'h35;     // FP8 -> FP32
-  localparam logic [5:0] F6_VF8CVTN_F32  = 6'h36;     // FP32 -> FP8, x*inv_scale rs1 + RNE + satfinite
-  localparam logic [5:0] F6_VF8CVTN_F16  = 6'h37;     // FP16 -> FP8, same scaling contract
-  localparam logic [5:0] F6_VF8CVTN_BF16 = 6'h3E;     // BF16 -> FP8, same scaling contract
+  // Encoding space.  The whole group is a custom opcode, not an OP-V encoding:
+  // opcode = custom-2 (0x5B), funct3 = 001, sub-op in bits [31:26], vm in bit 25,
+  // source vs2 in [24:20], reserved-zero vs1 in [19:15], destination vd in [11:7].
+  // No bit position of OP-V, load-FP or store-FP is used, so every standard RVV
+  // encoding keeps its standard meaning.  The earlier placements broke that rule:
+  // 0x33/0x34/0x36/0x3E are vfwredosum.vs/vfwadd.wv/vfwsub.wv/vfwmsac.vv in the
+  // standard OPFVV map, and 0x32 is vfwsub.vv, not vfwredosum.vs.
+  localparam logic [5:0] F6_VF8CVTW_F16  = 6'h00;     // FP8 -> FP16 (custom-2 sub-opcode)
+  localparam logic [5:0] F6_VF8CVTW_BF16 = 6'h01;     // FP8 -> BF16
+  localparam logic [5:0] F6_VF8CVTW_F32  = 6'h02;     // FP8 -> FP32
+  localparam logic [5:0] F6_VF8CVTN_F32  = 6'h03;     // FP32 -> FP8, x*inv_scale rs1 + RNE + satfinite
+  localparam logic [5:0] F6_VF8CVTN_F16  = 6'h04;     // FP16 -> FP8, same scaling contract
+  localparam logic [5:0] F6_VF8CVTN_BF16 = 6'h05;     // BF16 -> FP8, same scaling contract
   // Standard widening floating-point sum reductions, in their standard places.
   localparam logic [5:0] F6_VFWREDUSUM   = 6'h31;     // OPFVV: vfwredusum.vs (unordered)
-  localparam logic [5:0] F6_VFWREDOSUM   = 6'h32;     // OPFVV: vfwredosum.vs (ordered)
+  localparam logic [5:0] F6_VFWREDOSUM   = 6'h33;     // OPFVV: vfwredosum.vs (ordered)
 
   // Sub-opcodes inside the custom spaces. funct6 is only a sub-opcode where the map
   // needs one; elsewhere the custom forms use 000000.
@@ -748,9 +755,11 @@ package sxrv_pkg;
   localparam logic [2:0] C1_VMZERO    = 3'd6;         // VMRB: allocate a zeroed accumulator version
   localparam logic [2:0] C1_VMFLUSH   = 3'd7;         // VMRB: materialize the committed accumulator
 
-  // custom-2 (0x5B) funct3. Only the base form exists; other funct3 values stay undecoded
-  // so the core reports them as illegal instead of routing them to a unit that would guess.
+  // custom-2 (0x5B) funct3. 000 is the VRF -> operand-panel transfer, 001 is the
+  // SX FP8 conversion group. Other funct3 values stay undecoded so the core reports
+  // them as illegal instead of routing them to a unit that would guess.
   localparam logic [2:0] C2_VMPANEL   = 3'd0;         // VRF image -> operand panel
+  localparam logic [2:0] C2_FP8CVT    = 3'd1;         // FP8 conversion group
 
   // ---------------------------------------------------------------------------
   // Names kept only for consumers that are in flight elsewhere
@@ -1015,10 +1024,10 @@ package sxrv_pkg;
   } cross_op_e;
 
   // Widening integer reductions: OPIVV funct6 0x30 (unsigned) / 0x31 (signed).
-  // Widening floating-point sum reductions: OPFVV 0x31 (unordered) / 0x32 (ordered),
+  // Widening floating-point sum reductions: OPFVV 0x31 (unordered) / 0x33 (ordered),
   // which are the standard places for vfwredusum.vs and vfwredosum.vs.  The FP8
-  // conversion group sits in reserved funct6 space, so no encoding here has to be
-  // carved out for it.
+  // conversion group is in custom-2 (0x5B), not OP-V, so no standard encoding has
+  // to be carved out for it.
   function automatic logic sxrv_is_widening_red(input logic [31:0] instr);
     logic [2:0] f3;
     logic [5:0] f6;
@@ -1231,21 +1240,6 @@ package sxrv_pkg;
             // No unit: see the retirement note in the header. writes_vreg stays 0, so no
             // vector register is renamed; wb = 1 means the *scalar* rd is written with vl
             // when the instruction retires.
-          end else if ((f3 == F3_OPFVV) &&
-                       ((f6 == F6_VF8CVTW_F16) || (f6 == F6_VF8CVTW_BF16) ||
-                        (f6 == F6_VF8CVTW_F32) || (f6 == F6_VF8CVTN_F32) ||
-                        (f6 == F6_VF8CVTN_F16) || (f6 == F6_VF8CVTN_BF16))) begin
-            // FP8 conversion group: OP-V/OPFVV, routed to the SFU controller
-            // (legal-with-fault: vm, SEW pairing, vs1=0 and the widening cap
-            // are checked there).  The source is vs2 (pr_src2) and the
-            // destination vd; vs1 is a reserved zero field.  Alias vs1 to vs2
-            // for the queue's RAW check, the same way custom-0 vsfu does.
-            d.valid       = 1'b1;
-            d.op          = OP_VSFU;
-            d.fu          = FU_SFU;
-            d.writes_vreg = 1'b1;
-            d.uses_mask   = !instr[25];
-            d.vs1         = instr[24:20];
           end else begin
             // Arithmetic: the seven formats. Every funct6 in them is a well-formed RVV
             // 1.0 encoding and the VFU is the unit that knows which ones it can execute,
@@ -1423,12 +1417,13 @@ package sxrv_pkg;
           endcase
         end
         // ---------------------------------------------------------------- custom-2
-        // The VRF -> operand-panel transfer. funct3 = 000 is the only form; the operand,
-        // panel and vreg fields are re-read from the instruction word by `sxrv_mxu` (like
-        // vmmacc's immediate shape), so the decode carries none of them and zeroes vs1/vs2
-        // to keep the queue from inventing VRF dependencies on reserved bits. The source
-        // register stays in vd: writes_vreg = 0 means it is a read, and sxrv_reads_vd
-        // makes the queue look up its old mapping for pr_old_g.
+        // funct3 = 000 is the VRF -> operand-panel transfer; funct3 = 001 is the SX
+        // FP8 conversion group.  vmpanel's operand, panel and vreg fields are re-read
+        // from the instruction word by `sxrv_mxu` (like vmmacc's immediate shape), so
+        // the decode carries none of them and zeroes vs1/vs2 to keep the queue from
+        // inventing VRF dependencies on reserved bits. The source register stays in vd:
+        // writes_vreg = 0 means it is a read, and sxrv_reads_vd makes the queue look up
+        // its old mapping for pr_old_g.
         OPC_CUSTOM2: begin
           case (f3)
             C2_VMPANEL: begin
@@ -1438,6 +1433,19 @@ package sxrv_pkg;
               d.writes_vreg = 1'b0;
               d.vs1         = '0;
               d.vs2         = '0;
+            end
+            C2_FP8CVT: begin
+              // FP8 conversion group: custom-2 funct3 = 001, sub-op in [31:26],
+              // vm in bit 25, source vs2, destination vd; vs1 is a reserved zero
+              // field (checked by the SFU together with the sub-op, SEW pairing
+              // and widening cap).  Alias vs1 to vs2 for the queue's RAW check,
+              // the same way custom-0 vsfu does.
+              d.valid       = 1'b1;
+              d.op          = OP_VSFU;
+              d.fu          = FU_SFU;
+              d.writes_vreg = 1'b1;
+              d.uses_mask   = !instr[25];
+              d.vs1         = instr[24:20];
             end
             default: ;
           endcase
@@ -2099,16 +2107,17 @@ package sxrv_pkg;
     end
   endfunction
 
-  // FP8 conversion group (SX-RV extension): OP-V / OPFVV funct6 0x33..0x37 and
-  // 0x3E.  The whole group is recognised by its funct6 alone now, so the
-  // encoding no longer depends on vm or on the vs1 field: the vs1 == 0 and the
-  // SEW-pairing rules are checked by the SFU, which is the unit that faults.
+  // FP8 conversion group (SX-RV extension): custom-2 (0x5B), funct3 = 001,
+  // sub-op in bits [31:26].  The whole group is recognised by opcode, funct3 and
+  // sub-op alone now, so the encoding no longer depends on vm or on the vs1 field:
+  // the vs1 == 0 and the SEW-pairing rules are checked by the SFU, which is the
+  // unit that faults.
   function automatic logic sxrv_is_fp8cvt(input logic [31:0] instr);
-    logic [5:0] f6;
+    logic [5:0] sub;
     begin
-      if ((instr[6:0] != OPC_OP_V) || (instr[14:12] != F3_OPFVV)) return 1'b0;
-      f6 = instr[31:26];
-      case (f6)
+      if ((instr[6:0] != OPC_CUSTOM2) || (instr[14:12] != C2_FP8CVT)) return 1'b0;
+      sub = instr[31:26];
+      case (sub)
         F6_VF8CVTW_F16, F6_VF8CVTW_BF16, F6_VF8CVTW_F32,
         F6_VF8CVTN_F32, F6_VF8CVTN_F16, F6_VF8CVTN_BF16: return 1'b1;
         default: return 1'b0;
@@ -2117,12 +2126,12 @@ package sxrv_pkg;
   endfunction
 
   function automatic logic sxrv_is_fp8cvt_widen(input logic [31:0] instr);
-    logic [5:0] f6;
+    logic [5:0] sub;
     begin
       if (!sxrv_is_fp8cvt(instr)) return 1'b0;
-      f6 = instr[31:26];
-      return (f6 == F6_VF8CVTW_F16) || (f6 == F6_VF8CVTW_BF16) ||
-             (f6 == F6_VF8CVTW_F32);
+      sub = instr[31:26];
+      return (sub == F6_VF8CVTW_F16) || (sub == F6_VF8CVTW_BF16) ||
+             (sub == F6_VF8CVTW_F32);
     end
   endfunction
 

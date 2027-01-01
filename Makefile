@@ -119,7 +119,7 @@ SIM_ARGS  ?=
 SOC_DEFS   ?=
 
 .PHONY: all lint sim sim-geo sim-diff sim-fpu sim-shim sim-sfu sim-sfu-core-micro sim-sfu-micro-fpu sim-sfu-core-micro-fpu sfu-gen-check deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
-        tc-encodings spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
+        tc-encodings enc-manifest enc-gen-check sim-enc-manifest spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
@@ -823,7 +823,7 @@ regress-cva6-prepare:
 # The integer leaves' own benches and proofs are in `check`: they are cheap and they are the
 # only checks that look at the adder's three structures or at the ALU per width. The
 # end-to-end integer run (sim-int-core) is not, because `sim` and `sim-diff` already cover it.
-check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sim-fp8cvt sfu-gen-check area anchors overlay gen-check tc-encodings \
+check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack sim-sfu sim-sfu-core-micro sim-fp8cvt sfu-gen-check enc-gen-check sim-enc-manifest area anchors overlay gen-check tc-encodings \
       sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-mul-csa sim-int-narrow sim-int-widen sim-int-pipe sim-int-div sim-lmul sim-perm sim-mask-cache formal-int-adder formal-int-alu
 
 # The decode table's encodings come from the RISC-V assembler, not from this repository:
@@ -831,6 +831,30 @@ check: lint drivers sim sim-geo sim-diff sim-mx sim-dma sim-dma-axi sim-dma-pack
 # cleanly when no RISC-V assembler is installed, so `make check` still works without one.
 tc-encodings:
 	@./scripts/check_toolchain_encodings.sh
+
+# The encoding manifest is generated from the vendored riscv-opcodes extension tables
+# (verif/opcodes/, pinned in PROVENANCE.md) and verif/opcodes/sxrv_custom.opcodes.
+# The generated testbench checks the intersection of every custom mask/match with every
+# standard mask/match and checks the RTL decoder does not route standard words to the
+# SX FP8 conversion path. `enc-gen-check` fails if either generated file is stale.
+enc-manifest:
+	@python3 scripts/gen_encoding_manifest.py
+
+enc-gen-check:
+	@mkdir -p $(TMPDIR)
+	@tmp=$$(mktemp -d) || exit 1; \
+	 SXRV_ENC_MANIFEST_OUT=$$tmp/encoding_manifest.json \
+	 SXRV_ENC_TB_OUT=$$tmp/tb_sxrv_encoding_manifest.sv \
+	 python3 scripts/gen_encoding_manifest.py >/dev/null || { rm -rf $$tmp; exit 1; }; \
+	 cmp -s $$tmp/encoding_manifest.json reports/generated/encoding_manifest.json || { echo "STALE reports/generated/encoding_manifest.json - run make enc-manifest"; rm -rf $$tmp; exit 1; }; \
+	 cmp -s $$tmp/tb_sxrv_encoding_manifest.sv verif/tb_sxrv_encoding_manifest.sv || { echo "STALE verif/tb_sxrv_encoding_manifest.sv - run make enc-manifest"; rm -rf $$tmp; exit 1; }; \
+	 rm -rf $$tmp; echo "PASS encoding manifest and conflict test match their generator"
+
+sim-enc-manifest:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_encoding_manifest --Mdir $(BUILD)/obj_enc_manifest \
+	  -o sim_enc_manifest $(PKG) verif/tb_sxrv_encoding_manifest.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_enc_manifest/sim_enc_manifest
 
 # ---------------------------------------------------------------------------------------
 # The SoC: CVA6 with the overlay applied, our RV64 target, the SX-RV backend, one memory.

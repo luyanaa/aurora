@@ -28,11 +28,12 @@ package sxrv_sfu_pkg;
   // -------------------------------------------------------------------------
   // Sub-operation encoding (custom-0 funct6, matching reports/16 table)
   // -------------------------------------------------------------------------
-  // FP8 conversion sub-operations.  These are decoded from OP-V / OPFVV
-  // (funct6 0x30..0x36) in sxrv_pkg and arrive here with op = OP_VSFU like
-  // the custom-0 vsfu sub-operations.  They are mode-independent and are
-  // implemented by the VFU's conversion engine (sxrv_cvt); the SFU controller
-  // validates the encoding and sequences completion.
+  // FP8 conversion sub-operations.  These are decoded from custom-2 (0x5B),
+  // funct3 = 001, sub-op in bits [31:26] (0..5) in sxrv_pkg and arrive here with
+  // op = OP_VSFU like the custom-0 vsfu sub-operations.  They are mode-independent
+  // and are implemented by the VFU's conversion engine (sxrv_cvt); the SFU
+  // controller validates the encoding and sequences completion.  No OP-V encoding
+  // maps to these sub-operations.
   typedef enum logic [4:0] {
     SFU_EXP       = 5'd0,
     SFU_EXP2      = 5'd1,
@@ -136,19 +137,19 @@ package sxrv_sfu_pkg;
   // Instruction / decoding helpers
   // -------------------------------------------------------------------------
   function automatic sfu_op_e sfu_op_from_instr(input logic [31:0] instr);
-    // The FP8 conversion group is OP-V / OPFVV with funct6 0x33..0x37 and 0x3E
-    // and arrives with op = OP_VSFU.  Only OP-V OPFVV encodings map here; a
-    // custom-0 vsfu word with the same funct6 bits stays NONE (fault).  The
-    // codes are the ones RVV 1.0 leaves reserved in the OPFVV map, so no
-    // standard instruction is shadowed by a conversion.
-    if ((instr[6:0] == 7'h57) && (instr[14:12] == 3'b001)) begin
+    // The FP8 conversion group is custom-2 (0x5B), funct3 = 001, sub-op in
+    // bits [31:26] (0..5), and arrives with op = OP_VSFU.  The custom-0 vsfu
+    // sub-operations use the same bit positions under opcode 0x0B/funct3 100,
+    // so the opcode/funct3 test separates the two maps; anything else stays
+    // NONE and faults.  No OP-V encoding maps to a conversion.
+    if ((instr[6:0] == 7'h5B) && (instr[14:12] == 3'b001)) begin
       case (instr[31:26])
-        6'h33:   return SFU_CVTW_F16;
-        6'h34:   return SFU_CVTW_BF16;
-        6'h35:   return SFU_CVTW_F32;
-        6'h36:   return SFU_CVTN_F32;
-        6'h37:   return SFU_CVTN_F16;
-        6'h3E:   return SFU_CVTN_BF16;
+        6'h00:   return SFU_CVTW_F16;
+        6'h01:   return SFU_CVTW_BF16;
+        6'h02:   return SFU_CVTW_F32;
+        6'h03:   return SFU_CVTN_F32;
+        6'h04:   return SFU_CVTN_F16;
+        6'h05:   return SFU_CVTN_BF16;
         default: return SFU_NONE;
       endcase
     end
