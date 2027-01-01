@@ -207,6 +207,13 @@ module sxrv_backend #(
     output logic [31:0]                 perf_tail_cycles_o,
     output logic [31:0]                 perf_reduce_cycles_o,
     output logic [31:0]                 perf_perm_cycles_o,
+    output logic [31:0]                 perf_seg_reduce_cycles_o,
+    output logic [31:0]                 perf_seg_broadcast_cycles_o,
+    output logic [31:0]                 perf_layout_gather_cycles_o,
+    output logic [31:0]                 perf_layout_slide_cycles_o,
+    output logic [31:0]                 perf_old_vd_fetch_cycles_o,
+    output logic [31:0]                 perf_perm_source_wait_o,
+    output logic [31:0]                 perf_perm_writeback_wait_o,
     output logic [31:0]                 perf_sfu_wait_cycles_o,
     output logic [31:0]                 perf_mxu_wait_rvv_o
 );
@@ -247,6 +254,8 @@ module sxrv_backend #(
 
   logic [31:0] vfu_done, vfu_elems, vfu_compute, vfu_stall;
   logic [31:0] vfu_issued_granules, vfu_masked, vfu_tail, vfu_reduce, vfu_perm;
+  logic [31:0] vfu_seg_reduce, vfu_seg_broadcast, vfu_layout_gather;
+  logic [31:0] vfu_layout_slide, vfu_old_vd_fetch, vfu_source_wait, vfu_writeback_wait;
   logic        vfu_busy;
 
   // Distributed SFU sideband (controller <-> VFU/lanes).
@@ -687,6 +696,13 @@ module sxrv_backend #(
       .perf_tail_cycles_o(vfu_tail),
       .perf_reduce_cycles_o(vfu_reduce),
       .perf_perm_cycles_o(vfu_perm),
+      .perf_seg_reduce_cycles_o(vfu_seg_reduce),
+      .perf_seg_broadcast_cycles_o(vfu_seg_broadcast),
+      .perf_layout_gather_cycles_o(vfu_layout_gather),
+      .perf_layout_slide_cycles_o(vfu_layout_slide),
+      .perf_old_vd_fetch_cycles_o(vfu_old_vd_fetch),
+      .perf_perm_source_wait_o(vfu_source_wait),
+      .perf_perm_writeback_wait_o(vfu_writeback_wait),
       .perf_mask_ops_o(perf_mask_ops_o),
       .perf_mask_hits_o(perf_mask_hits_o),
       .perf_mask_windows_o(perf_mask_windows_o),
@@ -1805,6 +1821,13 @@ module sxrv_backend #(
   assign perf_tail_cycles_o     = vfu_tail;
   assign perf_reduce_cycles_o   = vfu_reduce;
   assign perf_perm_cycles_o     = vfu_perm;
+  assign perf_seg_reduce_cycles_o    = vfu_seg_reduce;
+  assign perf_seg_broadcast_cycles_o = vfu_seg_broadcast;
+  assign perf_layout_gather_cycles_o = vfu_layout_gather;
+  assign perf_layout_slide_cycles_o  = vfu_layout_slide;
+  assign perf_old_vd_fetch_cycles_o  = vfu_old_vd_fetch;
+  assign perf_perm_source_wait_o     = vfu_source_wait;
+  assign perf_perm_writeback_wait_o  = vfu_writeback_wait;
   assign perf_sfu_wait_cycles_o = sfu_perf_wait;
   assign perf_mxu_wait_rvv_o    = mxu_wait_rvv_perf;
 

@@ -42,6 +42,11 @@ module tb_sxrv_perm;
   logic [N-1:0][EB/8-1:0] wr_be;
   logic busy, done;
   logic [4:0] flags;
+  logic [31:0] perf_seg_reduce, perf_seg_broadcast;
+  logic [31:0] perf_layout_gather, perf_layout_slide;
+  logic [31:0] perf_old_vd_fetch, perf_source_wait, perf_writeback_wait;
+  logic [3:0] wr_delay = 4'd0;
+  logic [31:0] m0, m1, m2, m3, m4;
 
   logic [63:0] mem [0:R-1][0:N-1][0:E-1];
   int unsigned cur_wr_reg;
@@ -49,13 +54,16 @@ module tb_sxrv_perm;
   logic [N-1:0][EB-1:0] rd_data_q;
 
   assign rd_accept = rd_en;
-  assign wr_accept = wr_en;
+  assign wr_accept = wr_en & {N{wr_delay == 4'd0}};
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       rd_valid_q <= '0;
       rd_data_q  <= '0;
+      wr_delay   <= 4'd0;
     end else begin
+      if ((|wr_en) && (wr_delay != 4'd0))
+        wr_delay <= wr_delay - 4'd1;
       rd_valid_q <= rd_en;
       for (int unsigned l = 0; l < N; l++)
         if (rd_en[l]) rd_data_q[l] <= mem[rd_reg[l]][l][rd_elem[l]];
@@ -83,7 +91,14 @@ module tb_sxrv_perm;
       .rd_accept_i(rd_accept), .rd_valid_i(rd_valid), .rd_data_i(rd_data),
       .wr_en_o(wr_en), .wr_elem_o(wr_elem), .wr_data_o(wr_data),
       .wr_be_o(wr_be), .wr_accept_i(wr_accept),
-      .busy_o(busy), .done_o(done), .flags_o(flags)
+      .busy_o(busy), .done_o(done), .flags_o(flags),
+      .perf_seg_reduce_o(perf_seg_reduce),
+      .perf_seg_broadcast_o(perf_seg_broadcast),
+      .perf_layout_gather_o(perf_layout_gather),
+      .perf_layout_slide_o(perf_layout_slide),
+      .perf_old_vd_fetch_o(perf_old_vd_fetch),
+      .perf_source_wait_o(perf_source_wait),
+      .perf_writeback_wait_o(perf_writeback_wait)
   );
 
   int unsigned checks = 0, errors = 0;
@@ -488,6 +503,7 @@ module tb_sxrv_perm;
       for (i = 0; i < 8; i++) set_elem(g_s1, 1, i, 32, 32'(idxs[i]));
     end
     for (i = 0; i < 16; i++) set_old_elem(g_old, 1, i, 32, 32'h7777_0000 + i);
+    m0 = perf_layout_gather; m1 = perf_source_wait; m2 = perf_old_vd_fetch;
     w = enc_vop(6'h0c, F3_OPIVV, 5'd2, 5'd1, 5'd0); // vrgather.vv vd=v2, vs2=v1(src2=1), vs1=v0(src1=0)
     // Actual encoding uses bits24:20=vs2, bits19:15=vs1; our groups assign src2/ src1 manually
     vt = vt_of(SE32, LM1, 1'b0, 1'b1);
@@ -503,6 +519,9 @@ module tb_sxrv_perm;
       end
       for (i = 8; i < 16; i++) if (get_elem(g_dst, 1, i) !== (64'h7777_0000 + i)) bad++;
       chk("vrgather.vv gathers, zeroes out-of-range and preserves tail", bad == 0);
+      chk("gather and old-vd-fetch attribution counters increment",
+          (perf_layout_gather > m0) && (perf_old_vd_fetch > m2) &&
+          (perf_source_wait > m1));
     end
 
     // vrgather.vx scalar index
@@ -527,6 +546,7 @@ module tb_sxrv_perm;
     for (i = 0; i < 8; i++) set_elem(g_s2, 1, i, 32, 32'hE000_0000 + i);
     for (i = 0; i < 16; i++) set_old_elem(g_old, 1, i, 32, 32'h4444_0000 + i);
     // vslideup.vx v2, v1, a0 offset 3; vm=1 f3=OPIVX f6=0x0e
+    m0 = perf_layout_slide; m1 = perf_source_wait; m2 = perf_old_vd_fetch;
     w = enc_vop(6'h0e, F3_OPIVX, 5'd2, 5'd1, 5'd0);
     vt = vt_of(SE32, LM1, 1'b0, 1'b1);
     run_engine(w, vt, 64'd9, 16'd0, 64'd3, 0);
@@ -538,6 +558,8 @@ module tb_sxrv_perm;
       end
       for (i = 9; i < 16; i++) if (get_elem(g_dst, 1, i) !== (64'h4444_0000 + i)) bad++;
       chk("vslideup.vx unchanged below offset, computes above, preserves tail", bad == 0);
+      chk("slide, source-wait and old-vd-fetch counters increment on vslideup",
+          (perf_layout_slide > m0) && (perf_source_wait > m1) && (perf_old_vd_fetch > m2));
     end
 
     // vslidedown.vi offset 3
@@ -959,6 +981,7 @@ module tb_sxrv_perm;
                (e < 8) ? ((e == 5) ? 32'h305 : (32'h100 + e))
                        : ((e == 10) ? 32'h412 : (32'h200 + e - 8)));
     end
+    m0 = perf_seg_reduce; m1 = perf_seg_broadcast; m2 = perf_source_wait;
     w = enc_seg(F6_SEGMAXU, 5'd2, 5'd1);
     vt = vt_of(SE32, LM1, 1'b1, 1'b1);
     run_engine(w, vt, 64'd16, 16'd0, 64'd0, 0);
@@ -974,6 +997,9 @@ module tb_sxrv_perm;
         end
       end
       chk("segmented maxu broadcasts each segment maximum across its 8 elements", bad == 0);
+      chk("segmented reduce/broadcast counters split the two phases",
+          (perf_seg_reduce > m0) && (perf_seg_broadcast > m1) &&
+          (perf_source_wait > m2) && (perf_seg_reduce != perf_seg_broadcast));
     end
 
     // Same op with VL = 8: the second segment is tail and must be agnostic ones.
@@ -1022,6 +1048,22 @@ module tb_sxrv_perm;
         end
       chk("segmented FP32 sum broadcasts 36.0 across each 8-element segment", bad == 0);
     end
+
+    // Force write acceptance to slip by three cycles and verify the wait counter.
+    clear_mem();
+    make_group(g_s1, 0, 1);
+    make_group(g_s2, 1, 1);
+    make_group(g_dst, 2, 1);
+    make_group(g_old, 3, 1);
+    src1_g = g_s1; src2_g = g_s2; dst_g = g_dst; old_g = g_old;
+    for (int unsigned e = 0; e < 16; e++) set_elem(g_s2, 1, e, 32, 32'(e + 1));
+    m0 = perf_writeback_wait;
+    wr_delay = 4'd3;
+    w = enc_seg(F6_SEGMAXU, 5'd2, 5'd1);
+    vt = vt_of(SE32, LM1, 1'b1, 1'b1);
+    run_engine(w, vt, 64'd16, 16'd0, 64'd0, 0);
+    chk("perm writeback wait counts three stalled write cycles",
+        (perf_writeback_wait == (m0 + 32'd3)));
 
     $display("");
     $display("perm: checks=%0d errors=%0d", checks, errors);

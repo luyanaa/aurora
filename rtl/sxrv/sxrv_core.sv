@@ -212,6 +212,13 @@ module sxrv_core #(
     output logic [31:0]                 perf_tail_cycles_o,
     output logic [31:0]                 perf_reduce_cycles_o,
     output logic [31:0]                 perf_perm_cycles_o,
+    output logic [31:0]                 perf_seg_reduce_cycles_o,
+    output logic [31:0]                 perf_seg_broadcast_cycles_o,
+    output logic [31:0]                 perf_layout_gather_cycles_o,
+    output logic [31:0]                 perf_layout_slide_cycles_o,
+    output logic [31:0]                 perf_old_vd_fetch_cycles_o,
+    output logic [31:0]                 perf_perm_source_wait_o,
+    output logic [31:0]                 perf_perm_writeback_wait_o,
     output logic [31:0]                 perf_viq_raw_stall_o,
     output logic [31:0]                 perf_sfu_wait_cycles_o,
     output logic [31:0]                 perf_mxu_wait_rvv_o
@@ -498,6 +505,13 @@ module sxrv_core #(
       .perf_tail_cycles_o(perf_tail_cycles_o),
       .perf_reduce_cycles_o(perf_reduce_cycles_o),
       .perf_perm_cycles_o(perf_perm_cycles_o),
+      .perf_seg_reduce_cycles_o(perf_seg_reduce_cycles_o),
+      .perf_seg_broadcast_cycles_o(perf_seg_broadcast_cycles_o),
+      .perf_layout_gather_cycles_o(perf_layout_gather_cycles_o),
+      .perf_layout_slide_cycles_o(perf_layout_slide_cycles_o),
+      .perf_old_vd_fetch_cycles_o(perf_old_vd_fetch_cycles_o),
+      .perf_perm_source_wait_o(perf_perm_source_wait_o),
+      .perf_perm_writeback_wait_o(perf_perm_writeback_wait_o),
       .perf_sfu_wait_cycles_o(perf_sfu_wait_cycles_o),
       .perf_mxu_wait_rvv_o(perf_mxu_wait_rvv_o)
   );

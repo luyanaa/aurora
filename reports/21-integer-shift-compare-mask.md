@@ -5371,13 +5371,13 @@ and, on the SoC side, `make soc-trap` 21 / 0, `make soc-irq` 41 / 0, `make soc-o
 | VRF → Matrix operand bypass | `make sim-mx-v2p` | 0 | 31 / 0 | `sim-mx-v2p.log` |
 | QK^T over several K blocks — **partial** | `make sim-mx-attn SIM_ARGS="+HD=128"` | 0 | 36 / 0; 16 K blocks, 204 panel-pair commits at HD 128; **only `NQ = 8`, `NDV = 8`** | `attn_hd128.log` |
 | multiple value tiles / multiple resident output accumulators — **partial** | `make sim-mx-attn SIM_ARGS="+NKEY=24 +NVT=2"`; `SIM_ARGS="+NKEY=24 +NVT=4"`; `SIM_ARGS="+HD=128 +NKEY=2048 +NVT=2"` | 0 | 36 / 0 at each; NVT=2 `nvt=2 ndv=16`, 326 544 cycles, 36 panel commits (24 at NVT=1), AXI `read=218 write=64`; NVT=4 `nvt=4 ndv=32`, 502 704 cycles, 60 commits, AXI `read=326 write=96`; P/panel region beats 0 / 0; max P error 2.235e-08 and max output error 2.073e-05 identical to NVT=1; NVT=2 also at HD 128 / NKEY 24: 36 / 0, 333 738 cycles (216 commits), AXI `read=1838 write=64`, vector attribution identical to HD 8; joint HD 128 × NKEY 2048 NVT=2: 36 / 0, 15 556 701 cycles (18 432 commits), `dma=522240 mxu=1318658 sfu=90528 rvv=14598483`, AXI `read=156674 write=2088`, P/panel region 0 / 0, max P / output errors identical to the joint NVT=1 baseline (1.384e-87 / 1.353e-19, 0 / 6.077e-09), attribution `active=639500 granules=4269568 masked=16356 tail=7031149 perm=13579730 bank=2988856 raw=14613073 sfu_wait=90528 mxu_wait_rvv=176640`; still **partial** because NVT=4 joint is not measured and value dimension 64/128 is not supported (`NVT_MAX=4`) | `attn_mvt2_n24.log`, `attn_mvt4_n24.log`, `attn_mvt2_hd128_n24.log`, `attn_mvt2_hd128_nkey2048.log` |
-| segmented reduce + broadcast in custom-2 (`vsegmaxu.v`, `vsegsumf.v`) | `make sim-perm`; `make enc-gen-check; make sim-enc-manifest` | 0 | `sim-perm`: 36 / 0 (segment maximum broadcast 0x305 / 0x412, VL=8 tail agnostic ones, FP32 sum 36.0 broadcast); manifest 670 / 0, 39 custom x 613 standard, 0 intersections | `sim_perm_seg.log`, `enc_seg.log` |
+| segmented reduce + broadcast in custom-2 (`vsegmaxu.v`, `vsegsumf.v`) | `make sim-perm`; `make enc-gen-check; make sim-enc-manifest` | 0 | `sim-perm`: 40 / 0 (32 engine cases including segment maximum broadcast 0x305 / 0x412, VL=8 tail agnostic ones, FP32 sum 36.0 broadcast, plus the 8 split-counter cases); manifest 670 / 0, 39 custom x 613 standard, 0 intersections | `sim_perm_counters.log`, `enc_seg.log` |
 | segmented Softmax on the query-major `+SEG=1` path — **partial** | `make sim-mx-attn SIM_ARGS="+NKEY=24 +SEG=1"`; `SIM_ARGS="+NKEY=24 +HD=128 +SEG=1"`; `SIM_ARGS="+NKEY=128 +SEG=1"`; `SIM_ARGS="+HD=128 +NKEY=2048 +SEG=1"` | 0 | 36 / 0 at all four; 186 935 cycles vs 238 567 baseline (HD 8), 194 129 vs 245 712 (HD 128), 490 846 vs 862 809 (128 keys); joint HD 128 × NKEY 2048: 6 716 652 vs 12 997 495 cycles (-48.3 %), `dma=506880 mxu=1402866 sfu=51023 rvv=5861611`, 17 408 commits, AXI `read=152066 write=2072` with P/panel 0 / 0, max errors identical to baseline, attribution `active=746668 granules=2434048 masked=16356 tail=3461897 reduce=0 perm=5312974 bank=1371645 raw=5812071 sfu_wait=51023 mxu_wait_rvv=324096`; still `NQ = 8, NDV = 8`; 512-key segmented and segmented+NVT=2 joint not measured; layout conversion inside `perm_cycles`, `reduce_cycles=0` | `attn_seg_nkey24.log`, `attn_seg_hd128_n24.log`, `attn_seg_nkey128.log`, `attn_seg_hd128_nkey2048.log` |
 | fence-removal pipelining probe — **partial** | `make sim-mx-attn SIM_ARGS="+NKEY=24 +SEG=1 +PIPE=1"` | 0 | 36 / 0; 187 046 cycles vs 186 935 with the explicit fences, `perm_cycles=174038` unchanged, `viq_raw_stall=167656` vs `166669`, `sfu_wait_cycles=620` vs `538`; no gain, so the fences stay the default and no cross-chunk pipeline schedule is claimed | `attn_seg_pipe_nkey24.log` |
 | head dimension 32 / 64 / 128 | `make sim-mx-attn SIM_ARGS="+HD=32"` / `"+HD=64"` / `"+HD=128"` | 0 | 36 / 0 at each | `attn_hd32.log`, `attn_hd64.log`, `attn_hd128.log` |
 | sequence length 128 / 512 / 2 048 | `make sim-mx-attn SIM_ARGS="+NKEY=128"` / `"+NKEY=512"` / `"+NKEY=2048"` | 0 | 36 / 0 at each | `attn_nkey128.log`, `attn_nkey512.log`, `attn_nkey2048.log` |
 | the joint HD 128 × NKEY 2048 stress | `make sim-mx-attn SIM_ARGS="+HD=128 +NKEY=2048"` | 0 | 36 / 0; 12 997 495 cycles, `dma=506880 mxu=1255732 sfu=84340 rvv=12133790`, AXI `read=152066 write=2072` with zero in the P/panel region, max P error 1.384e-87 (plain) / 1.353e-19 (causal), max output error 0 (plain) / 6.077e-09 (causal); attribution `rvv_active_elem=606732 rvv_issued_granules=4004352 rvv_masked_elem=16356 rvv_tail_cycles=6246659 reduce_cycles=0 perm_cycles=11226522 vrf_bank_stall=2465421 viq_raw_stall=12104208 sfu_wait_cycles=84340 mxu_wait_rvv=176640`; still `NQ = 8`, `NDV = 8` | `attn_hd128_nkey2048.log` |
-| RVV busy-cycle attribution (10 counters) | `make sim-mx-attn` | 0 | 36 / 0; `rvv_active_elem=7628 rvv_issued_granules=53504 rvv_masked_elem=164 rvv_tail_cycles=85476 reduce_cycles=0 perm_cycles=222034 vrf_bank_stall=34289 viq_raw_stall=231046 sfu_wait_cycles=993 mxu_wait_rvv=2070` | `sim-mx-attn.log` |
+| RVV busy-cycle attribution (split counters, §21.68) | `make sim-mx-attn` | 0 | 36 / 0; `rvv_active_elem=7628 rvv_issued_granules=53504 rvv_masked_elem=164 rvv_tail_cycles=85476 reduce_cycles=0 perm_cycles=222034 vrf_bank_stall=34289 viq_raw_stall=231046 sfu_wait_cycles=993 mxu_wait_rvv=2070 seg_reduce_cycles=0 seg_broadcast_cycles=0 layout_gather_cycles=80266 layout_slide_cycles=123316 old_vd_fetch_cycles=53250 perm_source_wait=5888 perm_writeback_wait=0` | `attn_base_counters_n24.log` |
 | the causal mask | `make sim-mx-attn` | 0 | 36 / 0 - the -inf sentinel exactly where the mask says, and exactly NQ(NQ-1)/2 masked scores | `sim-mx-attn.log` |
 | FP8, TF32 and BF16 score-error statistics (**score pass only; not full FP8/BF16 attention**) | `make sim-mx-attn SIM_ARGS="+FMT=1"` | 0 | 9 / 0 | `attn_fmt.log` |
 | zero AXI traffic for the intermediate P block | `make sim-mx-attn` and `make sim-mx-v2p` | 0 | `read=164 write=48` on the buses, `in the P/panel region read=0 write=0` | both |
@@ -5398,8 +5398,9 @@ The partial rows are deliberately marked, and the distinction is the review's ow
 * **The segmented mode is measured on 24, 128 and the joint 2 048-key geometry.**  The
   segmented group is implemented and unit-checked (§21.67), and the `+SEG=1` Attention path
   passes 36 / 0 at NKEY 24 (HD 8 and HD 128), NKEY 128 (HD 8) and the joint HD 128 × NKEY
-  2048 geometry (6 716 652 cycles); the 512-key segmented row, a joint segmented + NVT=2
-  run, and a separately isolated layout-conversion counter are not in this evidence.
+  2048 geometry (6 716 652 cycles); a split layout/segmented attribution now exists (§21.68:
+  NKEY 24 `seg_reduce=2208 seg_broadcast=3744 layout_gather=82666 layout_slide=54644`), while
+  the 512-key segmented row and a joint segmented + NVT=2 run are not in this evidence.
 * **`+FMT=1` is a separate score-pass measurement, not full FP8/BF16 attention.**  It runs
   the matrix score pass in each format and measures the score error; the Softmax and P×V
   pass above it remain the binary32 path.  A full mixed-precision attention chain has not
@@ -6213,12 +6214,15 @@ measured busy-cycle overlap of the frame rather than a pipelined schedule for th
   segmented + NVT=2 row is measured.
 * **Segmented geometry is measured at 24 keys (HD 8 and HD 128), 128 keys (HD 8) and the
   joint HD 128 × NKEY 2048 geometry.**  The 512-key segmented row and a joint segmented +
-  NVT=2 run are not in this section, and the layout-conversion gathers are counted inside
-  `perm_cycles`, not isolated.  The segmented format is SEW 32, LMUL 1, `vta = 1`,
+  NVT=2 run are not in this section.  §21.68 adds split counters so layout gathers, slides,
+  old-vd fetches, segmented reduce and broadcast no longer hide inside one `perm_cycles`
+  aggregate.  The segmented format is SEW 32, LMUL 1, `vta = 1`,
   unmasked and whole 8-element segments only; other configurations fault in the unit.
-* **`reduce_cycles` does not count the segmented op.**  The classification places
-  `XOP_SEGRED` in the permute group, so the 10-counter attribution still reports
-  `reduce_cycles = 0`; the measured effect is seen in the `perm_cycles` and granule counts.
+* **`reduce_cycles` does not count the segmented op; the split counters do (§21.68).**
+  `XOP_SEGRED` still classifies in the permute group, so `reduce_cycles = 0` and
+  `perm_cycles` remains the inclusive engine-active total; `seg_reduce_cycles` and
+  `seg_broadcast_cycles` now report the segmented work separately (2 208 / 3 744 at
+  NKEY 24).
 * **Active elements are not throughput.**  The segmented path does 0.0543 active elements
   per VFU busy cycle at 24 keys, 0.1007 at 128 keys and 0.1274 at the joint 2048-key
   geometry; a 512-element SEW-32 register still holds 64 segments, and this measurement
@@ -6226,3 +6230,54 @@ measured busy-cycle overlap of the frame rather than a pipelined schedule for th
 * **No cross-chunk pipeline.**  Removing four explicit causal-mask barriers gave no gain
   and is disabled by default; overlapping the next chunk's matrix pass with the current
   segment reduction would need the tile-map/slot discipline changed, and is not done here.
+
+## 21.68 Split permute, layout and segmented cycle counters
+
+The §21.67 boundary listed one aggregate, `perm_cycles`, as the whole attribution of the
+permute engine: segmented reduce/broadcast, layout gathers, slides and the old-value fetch
+all incremented the same number, so a change to the layout conversion could not be told
+from a change to the reduction. `sxrv_perm` now exports seven state-cycle counters beside
+`perm_cycles` (reset only by `rst_ni`, suppressed in the cycles where `flush_i` is high):
+
+| counter | engine state(s) charged |
+|---|---|
+| `seg_reduce_cycles` | segmented reduce sub-op (`XOP_SEGRED` / `F6_SEGMAXU`, `F6_SEGSUMF`) |
+| `seg_broadcast_cycles` | segmented broadcast sub-op |
+| `layout_gather_cycles` | gather/permute state of the layout conversion (`vrgather` class) |
+| `layout_slide_cycles` | slide state (`vslideup`/`vslidedown`) |
+| `old_vd_fetch_cycles` | old-destination VRF fetch inside the read states |
+| `perm_source_wait` | cycles the engine waits for a VRF source operand |
+| `perm_writeback_wait` | cycles the engine waits for a VRF write-back window |
+
+The counters are state-cycle attribution, not a partition: `old_vd_fetch_cycles` and
+`perm_source_wait` are subsets of the read states already charged to gather/slide/segmented
+cycles, so their sum can exceed `perm_cycles`.  The port comments in `sxrv_perm.sv` record
+that overlap; the bench (`verif/tb_sxrv_perm.sv`, now **40 / 0**, `make sim-perm`) checks
+each counter advances in its own state, stays suppressed on flush, and that the
+write-back-wait counter responds to an injected write window stall.
+
+**Measured split attribution** (Attention, `NKEY=24`, `HD=8`, 36 / 0 at each):
+
+| counter | baseline (`+SEG=0`) | query-major `+SEG=1` | log |
+|---|---:|---:|---|
+| total cycles | 238 567 | 186 935 | `attn_base_counters_n24.log`, `attn_seg_counters_n24.log` |
+| `reduce_cycles` | 0 | 0 | |
+| `perm_cycles` (inclusive) | 222 034 | 174 038 | |
+| `seg_reduce_cycles` | 0 | 2 208 | |
+| `seg_broadcast_cycles` | 0 | 3 744 | |
+| `layout_gather_cycles` | 80 266 | 82 666 | |
+| `layout_slide_cycles` | 123 316 | 54 644 | |
+| `old_vd_fetch_cycles` | 53 250 | 39 938 | |
+| `perm_source_wait` | 5 888 | 6 208 | |
+| `perm_writeback_wait` | 0 | 0 | |
+| `vrf_bank_stall` | 34 529 | 24 468 | |
+| `viq_raw_stall` | 231 078 | 166 669 | |
+
+The split confirms the §21.67 reading: the query-major segmented path removes 68 672 slide
+cycles (`layout_slide` 123 316 -> 54 644) and adds 5 952 segmented cycles
+(`seg_reduce + seg_broadcast`), for a net permute-engine change of 48 996 cycles; the
+gather counter is 2 400 cycles higher (82 666 vs 80 266) rather than lower, so the
+remaining layout gather work is now a separately observable target for the Tile Layout
+Unit rather than being folded into the segmented result.  `make lint` is rc 0
+(`lint_counters.log`); the segmented/unsegmented U-mode check and focused unit benches are
+unchanged by the plumbing.

@@ -385,6 +385,9 @@ module tb_sxrv_mx_attn;
   logic [31:0]      perf_bridge_copy_cycles, perf_bridge_lsu_conflict, perf_bridge_bytes;
   logic [31:0]      perf_issued_granules, perf_masked_elem, perf_tail_cycles;
   logic [31:0]      perf_reduce_cycles, perf_perm_cycles, perf_viq_raw_stall;
+  logic [31:0]      perf_seg_reduce_cycles, perf_seg_broadcast_cycles;
+  logic [31:0]      perf_layout_gather_cycles, perf_layout_slide_cycles;
+  logic [31:0]      perf_old_vd_fetch_cycles, perf_perm_source_wait, perf_perm_writeback_wait;
   logic [31:0]      perf_sfu_wait_cycles, perf_mxu_wait_rvv;
   logic [sxrv_pkg::DMA_TAGS-1:0] dma_done, dma_fault;
   logic             tb_flush = 1'b0;
@@ -549,6 +552,13 @@ module tb_sxrv_mx_attn;
       .perf_tail_cycles_o    (perf_tail_cycles),
       .perf_reduce_cycles_o  (perf_reduce_cycles),
       .perf_perm_cycles_o    (perf_perm_cycles),
+      .perf_seg_reduce_cycles_o(perf_seg_reduce_cycles),
+      .perf_seg_broadcast_cycles_o(perf_seg_broadcast_cycles),
+      .perf_layout_gather_cycles_o(perf_layout_gather_cycles),
+      .perf_layout_slide_cycles_o(perf_layout_slide_cycles),
+      .perf_old_vd_fetch_cycles_o(perf_old_vd_fetch_cycles),
+      .perf_perm_source_wait_o(perf_perm_source_wait),
+      .perf_perm_writeback_wait_o(perf_perm_writeback_wait),
       .perf_viq_raw_stall_o  (perf_viq_raw_stall),
       .perf_sfu_wait_cycles_o(perf_sfu_wait_cycles),
       .perf_mxu_wait_rvv_o   (perf_mxu_wait_rvv)
@@ -2633,6 +2643,11 @@ module tb_sxrv_mx_attn;
              perf_reduce_cycles, perf_perm_cycles, perf_stall, perf_viq_raw_stall);
     $display("  T4: attribution: sfu_wait_cycles=%0d mxu_wait_rvv=%0d",
              perf_sfu_wait_cycles, perf_mxu_wait_rvv);
+    $display("  T4: attribution: seg_reduce_cycles=%0d seg_broadcast_cycles=%0d layout_gather_cycles=%0d layout_slide_cycles=%0d",
+             perf_seg_reduce_cycles, perf_seg_broadcast_cycles,
+             perf_layout_gather_cycles, perf_layout_slide_cycles);
+    $display("  T4: attribution: old_vd_fetch_cycles=%0d perm_source_wait=%0d perm_writeback_wait=%0d",
+             perf_old_vd_fetch_cycles, perf_perm_source_wait, perf_perm_writeback_wait);
     $display("  T4: per-query chunk-max spread = %0.1f, %0.1f, %0.1f",
              ref_spread[0], ref_spread[1], ref_spread[2]);
     $display("  T4: the sequence is %0d keys in %0d chunks of %0d", nkey, nch, NCHUNK);

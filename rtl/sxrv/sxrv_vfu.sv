@@ -145,6 +145,14 @@ module sxrv_vfu #(
     output logic [31:0]             perf_tail_cycles_o,    // lane cycles on wholly-tail granules
     output logic [31:0]             perf_reduce_cycles_o,  // VFU busy cycles in reduction operations
     output logic [31:0]             perf_perm_cycles_o,    // VFU busy cycles in permutation operations
+    // Split cross-lane engine attribution (engine-active state cycles unless noted).
+    output logic [31:0]             perf_seg_reduce_cycles_o,
+    output logic [31:0]             perf_seg_broadcast_cycles_o,
+    output logic [31:0]             perf_layout_gather_cycles_o, // active gather engine cycles
+    output logic [31:0]             perf_layout_slide_cycles_o,  // active slide engine cycles
+    output logic [31:0]             perf_old_vd_fetch_cycles_o,  // engine cycles fetching old destination
+    output logic [31:0]             perf_perm_source_wait_o,     // engine cycles waiting for non-old source reads
+    output logic [31:0]             perf_perm_writeback_wait_o,  // write states stalled without wr_accept
     // Mask prefetch/cache counters: ops needing v0, cache hits, drain windows requested,
     // cycles with the prefetch path busy, and invalidations (free/reuse/exception).
     output logic [31:0]             perf_mask_ops_o,
@@ -287,6 +295,10 @@ module sxrv_vfu #(
   logic                                  perm_op_q, perm_restart_q;
   logic                                  perm_done, perm_eng_busy;
   logic [4:0]                            perm_flags;
+  logic [31:0]                           perm_perf_seg_reduce, perm_perf_seg_broadcast;
+  logic [31:0]                           perm_perf_layout_gather, perm_perf_layout_slide;
+  logic [31:0]                           perm_perf_old_vd_fetch, perm_perf_source_wait;
+  logic [31:0]                           perm_perf_writeback_wait;
   logic                                  start_perm, perm_start_disp, perm_start_next;
   logic                                  perm_active_lane;
   logic [sxrv_pkg::PR_BITS-1:0]          perm_dst_pass;
@@ -1092,7 +1104,14 @@ module sxrv_vfu #(
       .wr_accept_i (perm_wr_accept),
       .busy_o      (perm_eng_busy),
       .done_o      (perm_done),
-      .flags_o     (perm_flags)
+      .flags_o     (perm_flags),
+      .perf_seg_reduce_o    (perm_perf_seg_reduce),
+      .perf_seg_broadcast_o (perm_perf_seg_broadcast),
+      .perf_layout_gather_o (perm_perf_layout_gather),
+      .perf_layout_slide_o  (perm_perf_layout_slide),
+      .perf_old_vd_fetch_o  (perm_perf_old_vd_fetch),
+      .perf_source_wait_o   (perm_perf_source_wait),
+      .perf_writeback_wait_o(perm_perf_writeback_wait)
   );
 
   // Cross-lane engine channel mux (priority perm > narrow > widen). The conversion keeps
@@ -1700,6 +1719,13 @@ module sxrv_vfu #(
   end
   assign perf_reduce_cycles_o = reduce_cycles_q;
   assign perf_perm_cycles_o   = perm_cycles_q;
+  assign perf_seg_reduce_cycles_o    = perm_perf_seg_reduce;
+  assign perf_seg_broadcast_cycles_o = perm_perf_seg_broadcast;
+  assign perf_layout_gather_cycles_o = perm_perf_layout_gather;
+  assign perf_layout_slide_cycles_o  = perm_perf_layout_slide;
+  assign perf_old_vd_fetch_cycles_o  = perm_perf_old_vd_fetch;
+  assign perf_perm_source_wait_o     = perm_perf_source_wait;
+  assign perf_perm_writeback_wait_o  = perm_perf_writeback_wait;
 
   // ---------------------------------------------------------------------------
   // Simulation checks

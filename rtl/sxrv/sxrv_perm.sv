@@ -77,7 +77,23 @@ module sxrv_perm #(
     input  logic [N_LANES-1:0]                     wr_accept_i,
     output logic                                   busy_o,
     output logic                                   done_o,
-    output logic [4:0]                             flags_o
+    output logic [4:0]                             flags_o,
+    // Performance attribution: split the cross-lane engine into operation phases.
+    // These are engine-active state cycles (not VFU dispatch/retire cycles):
+    //   seg reduce   - segment read/compare/FP-add states for XOP_SEGRED
+    //   seg broadcast- segment broadcast write state (plus tail segment setup) for XOP_SEGRED
+    //   layout gather- active cycles of vrgather.vv/vx/ei16
+    //   layout slide - active cycles of vslideup/vslidedown/vslide1up/vslide1down
+    //   old vd fetch - ST_READ_REQ/WAIT cycles reading the preserved old destination
+    //   source wait  - ST_READ_REQ/WAIT cycles waiting for any non-old source fetch
+    //   writeback wait- write states stalled because wr_accept was not granted
+    output logic [31:0]                            perf_seg_reduce_o,
+    output logic [31:0]                            perf_seg_broadcast_o,
+    output logic [31:0]                            perf_layout_gather_o,
+    output logic [31:0]                            perf_layout_slide_o,
+    output logic [31:0]                            perf_old_vd_fetch_o,
+    output logic [31:0]                            perf_source_wait_o,
+    output logic [31:0]                            perf_writeback_wait_o
 );
 
   import sxrv_pkg::*;
@@ -330,6 +346,9 @@ module sxrv_perm #(
   logic          seg_fp_valid_o;
   logic [63:0]   seg_fp_result_o;
   logic [4:0]    seg_fp_status_o;
+  logic [31:0]   perf_seg_reduce_q, perf_seg_broadcast_q;
+  logic [31:0]   perf_layout_gather_q, perf_layout_slide_q;
+  logic [31:0]   perf_old_vd_fetch_q, perf_source_wait_q, perf_writeback_wait_q;
 
   // ---------------------------------------------------------------------------
   // Geometry and combinational helpers from the latched configuration
@@ -569,6 +588,66 @@ module sxrv_perm #(
   assign busy_o  = (state_q != ST_IDLE);
   assign done_o  = (state_q == ST_DONE) && !flush_i;
   assign flags_o = red_flags_q | seg_status_q;
+
+  // ---------------------------------------------------------------------------
+  // Performance attribution counters
+  // ---------------------------------------------------------------------------
+  // The counters accumulate from reset; a flush suppresses the increment on the
+  // flush cycle but preserves the already-collected totals, matching the VFU's
+  // reduce/permute busy-cycle counters.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      perf_seg_reduce_q    <= '0;
+      perf_seg_broadcast_q <= '0;
+      perf_layout_gather_q <= '0;
+      perf_layout_slide_q  <= '0;
+      perf_old_vd_fetch_q  <= '0;
+      perf_source_wait_q   <= '0;
+      perf_writeback_wait_q <= '0;
+    end else if (!flush_i) begin
+      if (op_q == XOP_SEGRED) begin
+        if (state_q == ST_SEG_WR) begin
+          perf_seg_broadcast_q <= perf_seg_broadcast_q + 32'd1;
+        end else if (state_q == ST_SEG_START) begin
+          if (seg_q < seg_total_c) begin
+            if ((64'(seg_q) * 64'd8) >= vl_q)
+              perf_seg_broadcast_q <= perf_seg_broadcast_q + 32'd1;
+            else
+              perf_seg_reduce_q <= perf_seg_reduce_q + 32'd1;
+          end
+        end else if ((state_q == ST_READ_REQ) || (state_q == ST_READ_WAIT) ||
+                     (state_q == ST_READ_HANDLE) || (state_q == ST_SEG_FP_REQ) ||
+                     (state_q == ST_SEG_FP_WAIT)) begin
+          perf_seg_reduce_q <= perf_seg_reduce_q + 32'd1;
+        end
+      end
+      if (((state_q == ST_READ_REQ) || (state_q == ST_READ_WAIT)) &&
+          (rd_kind_q == RK_OLD))
+        perf_old_vd_fetch_q <= perf_old_vd_fetch_q + 32'd1;
+      if (((state_q == ST_READ_REQ) || (state_q == ST_READ_WAIT)) &&
+          (rd_kind_q != RK_OLD))
+        perf_source_wait_q <= perf_source_wait_q + 32'd1;
+      if (((state_q == ST_WRITE) || (state_q == ST_SEG_WR)) &&
+          !wr_accept_i[wr_lane_c])
+        perf_writeback_wait_q <= perf_writeback_wait_q + 32'd1;
+      if ((state_q != ST_IDLE) &&
+          ((op_q == XOP_VRGATHER_VV) || (op_q == XOP_VRGATHER_SCAL) ||
+           (op_q == XOP_VRGATHEREI16)))
+        perf_layout_gather_q <= perf_layout_gather_q + 32'd1;
+      if ((state_q != ST_IDLE) &&
+          ((op_q == XOP_VSLIDEUP) || (op_q == XOP_VSLIDEDOWN) ||
+           (op_q == XOP_VSLIDE1UP) || (op_q == XOP_VSLIDE1DOWN)))
+        perf_layout_slide_q <= perf_layout_slide_q + 32'd1;
+    end
+  end
+
+  assign perf_seg_reduce_o    = perf_seg_reduce_q;
+  assign perf_seg_broadcast_o = perf_seg_broadcast_q;
+  assign perf_layout_gather_o = perf_layout_gather_q;
+  assign perf_layout_slide_o  = perf_layout_slide_q;
+  assign perf_old_vd_fetch_o  = perf_old_vd_fetch_q;
+  assign perf_source_wait_o   = perf_source_wait_q;
+  assign perf_writeback_wait_o = perf_writeback_wait_q;
 
   // ---------------------------------------------------------------------------
   // Engine FSM
