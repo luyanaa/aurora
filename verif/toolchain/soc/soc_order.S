@@ -20,10 +20,11 @@
 #
 # Sv39 page tables map only the text page and the flag page.  The scalar load at
 # BAD_ADDR (page 4) therefore walks root -> L1 -> L0 and faults at the zero leaf.
-# The vector unit has no translation port, so its load from OLD_ADDR (page 2)
-# and store to WIT_ADDR/ST_ADDR use the same addresses as physical ones, which
-# is the Phase 1 SoC property.  `+lat=128` makes each page-table walk read slow
-# enough that the younger vector instructions complete first.
+# The shared translation fabric translates the vector path as well; OLD_ADDR
+# (page 2), WIT_ADDR (page 3) and ST_ADDR (page 5) are identity-mapped so the
+# vector instructions reach those physical pages, while BAD_ADDR (page 4) stays
+# an unmapped leaf for the scalar load fault.  `+lat=128` makes each page-table
+# walk read slow enough that the younger vector instructions complete first.
 
 .option norvc
 .section .text
@@ -88,6 +89,15 @@ _start:
     sd      t0, 0(s0)
     li      t0, (0x80001 << 10) | 0xCF
     sd      t0, 8(s0)
+    # Pages the vector instructions and their trap witness use: OLD data (page 2),
+    # witness (page 3), younger store target (page 5). The shared translation fabric
+    # now translates the vector path too, so these must be mapped; page 4 stays unmapped.
+    li      t0, (0x80002 << 10) | 0xCF
+    sd      t0, 16(s0)
+    li      t0, (0x80003 << 10) | 0xCF
+    sd      t0, 24(s0)
+    li      t0, (0x80005 << 10) | 0xCF
+    sd      t0, 40(s0)
 
     # The hardware walker reads memory, not the write-back D$. Please flush.
     fence   rw, rw

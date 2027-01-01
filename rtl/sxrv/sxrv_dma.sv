@@ -3,6 +3,12 @@
 //
 // The 2D DMA: a descriptor-driven copy engine for the matrix path.
 //
+// Address policy (reports/21 section 21.69.5): descriptor and row addresses are physical.
+// DMA traffic bypasses the scalar/vector translation fabric and takes no satp/ASID/sfence
+// context; software supplies identity-mapped or explicit physical buffers. A future
+// virtually addressed DMA consumer needs its own context register and the backend's idle
+// translation port 0 rather than borrowing the scalar core's authority.
+//
 // Why a unit of its own. The MXU's operands arrive as 128 B panels, and a row-major matrix does
 // not contain them: A's panel for k-word s is `A[0..M-1][s]`, which is a stride-`K` gather. The
 // project has measured what gathering costs (`reports/15`, the indexed path: narrow transactions,

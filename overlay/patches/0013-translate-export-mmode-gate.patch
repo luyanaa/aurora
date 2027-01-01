@@ -1,0 +1,29 @@
+# 0013 -- core/cva6_pipeline.sv: gate the exported data-translation enable by effective privilege
+#
+# csr_regfile's en_ld_st_translation_o (non-RVH) is the registered en_ld_st_translation_q, which
+# lags one cycle behind priv_lvl on a trap into M-mode. While priv_lvl_o is already M, the exported
+# sxrv_translate_o still reads 1 from the U/S cycle, violating the invariant "translation is never
+# on for an access whose effective privilege is M" for exactly the cycle the scalar CSR updates.
+# Gate the export with the effective data privilege (ld_st_priv_lvl_csr_ex, MPRV/MPP applied), so a
+# legal M-mode exception entry cannot present translation on to the vector memory path; MPRV with
+# MPP != M keeps translation on. The assertion/bench invariant is unchanged.
+#
+# Wrapped in SXRV_CVXIF already by the surrounding 0005 block; applies after 0012.
+diff --git a/core/cva6_pipeline.sv b/core/cva6_pipeline.sv
+--- a/core/cva6_pipeline.sv
++++ b/core/cva6_pipeline.sv
+@@ -1641,7 +1641,13 @@
+   // ---------------------------------------------------------------------------------
+   assign sxrv_priv_o      = priv_lvl;
+   assign sxrv_data_priv_o = ld_st_priv_lvl_csr_ex;
+-  assign sxrv_translate_o = en_ld_st_translation_csr_ex;
++  // en_ld_st_translation_csr_ex is csr_regfile's registered en_ld_st_translation_q. On the
++  // cycle a trap raises the privilege to M its q register still holds the U/S value until the
++  // next edge, while ld_st_priv_lvl_csr_ex already reads M. Gate the export with the same
++  // effective data privilege the invariant is stated over; MPRV with MPP != M keeps translation
++  // on because ld_st_priv_lvl then is MPP, not M.
++  assign sxrv_translate_o = en_ld_st_translation_csr_ex &&
++                            (ld_st_priv_lvl_csr_ex != riscv::PRIV_LVL_M);
+   assign sxrv_satp_ppn_o  = satp_ppn_csr_ex;
+   assign sxrv_asid_o      = asid_csr_ex;
+   assign sxrv_sum_o       = sum_csr_ex;

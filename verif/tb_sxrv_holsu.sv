@@ -349,9 +349,28 @@ module tb_holsu_env #(
   logic              ptw_req_valid;
   logic [VPN_W-1:0]  ptw_req_vpn;
   logic              ptw_req_ready;
+  logic              ptw_req_store;
   logic              ptw_rsp_valid;
   logic [PPN_W-1:0]  ptw_rsp_ppn;
+  logic [1:0]        ptw_rsp_size;
   logic              ptw_rsp_fault;
+  logic [3:0]        ptw_rsp_cause;
+  logic              xlat_en;
+  logic [8:0]        xlat_asid;
+  logic [1:0]        xlat_priv;
+  logic              xlat_sum;
+  logic              xlat_mxr;
+  logic              tlb_flush;
+
+  // The bench's translation context: off in bypass mode, S-mode with SUM/MXR clear in
+  // the translated environments. The shared-L2-TLB context (ASID/priv/SUM/MXR) is not
+  // exercised here; it is what the backend passes through and the SoC tests check.
+  assign xlat_en   = !BYPASS;
+  assign xlat_asid = 9'd0;
+  assign xlat_priv = 2'b01;
+  assign xlat_sum  = 1'b0;
+  assign xlat_mxr  = 1'b0;
+  assign tlb_flush = 1'b0;
 
   sxrv_holsu #(
       .LANES      (LANES),
@@ -396,7 +415,16 @@ module tb_holsu_env #(
       .ptw_req_ready_i(ptw_req_ready),
       .ptw_rsp_valid_i(ptw_rsp_valid),
       .ptw_rsp_ppn_i  (ptw_rsp_ppn),
+      .ptw_rsp_size_i (ptw_rsp_size),
       .ptw_rsp_fault_i(ptw_rsp_fault),
+      .ptw_rsp_cause_i(ptw_rsp_cause),
+      .xlat_en_i      (xlat_en),
+      .xlat_asid_i    (xlat_asid),
+      .xlat_priv_i    (xlat_priv),
+      .xlat_sum_i     (xlat_sum),
+      .xlat_mxr_i     (xlat_mxr),
+      .tlb_flush_i    (tlb_flush),
+      .ptw_req_store_o(ptw_req_store),
       .axi_arid_o     (arid),
       .axi_araddr_o   (araddr),
       .axi_arlen_o    (arlen),
@@ -553,6 +581,7 @@ module tb_holsu_env #(
 
   logic              ptw_stall;        // test-controlled back-pressure on the request port
   logic [VPN_W-1:0]  wf_vpn [WF_DEPTH];
+  logic              wf_store [WF_DEPTH];
   int unsigned       wf_tmr [WF_DEPTH];
   int unsigned       wf_rd, wf_wr, wf_n;
 
@@ -582,12 +611,16 @@ module tb_holsu_env #(
       assign ptw_req_ready = 1'b0;
       assign ptw_rsp_valid = 1'b0;
       assign ptw_rsp_ppn   = '0;
+      assign ptw_rsp_size  = 2'b00;
       assign ptw_rsp_fault = 1'b0;
+      assign ptw_rsp_cause = 4'd0;
     end else begin : gen_walker
       assign ptw_req_ready = !ptw_stall && (wf_n != WF_DEPTH);
       assign ptw_rsp_valid = (wf_n != 0) && (wf_tmr[wf_rd] == 1);
       assign ptw_rsp_ppn   = pt_lookup_ppn(wf_vpn[wf_rd]);
+      assign ptw_rsp_size  = 2'b00;
       assign ptw_rsp_fault = pt_lookup_fault(wf_vpn[wf_rd]);
+      assign ptw_rsp_cause = ptw_rsp_fault ? (wf_store[wf_rd] ? 4'd15 : 4'd13) : 4'd0;
     end
   endgenerate
 
@@ -612,8 +645,9 @@ module tb_holsu_env #(
       ptw_log_n     <= 0;
     end else begin
       if (ptw_push) begin
-        wf_vpn[wf_wr] <= ptw_req_vpn;
-        wf_tmr[wf_wr] <= WALK_LAT;
+        wf_vpn[wf_wr]   <= ptw_req_vpn;
+        wf_store[wf_wr] <= ptw_req_store;
+        wf_tmr[wf_wr]   <= WALK_LAT;
         wf_wr         <= (wf_wr + 1) % WF_DEPTH;
         ptw_requests  <= ptw_requests + 1;
         if (ptw_log_n < 256) begin
@@ -2384,8 +2418,8 @@ module tb_holsu_env #(
     n0 = ptw_requests;
     aw0 = mon_aw_cnt;
     run_prepared(4'd7, 1'b1, ok);
-    check("translated LMUL2 scatter completes once and reuses warm translations",
-          ok && !done_snap.fault && (ptw_requests == n0));
+    check("translated LMUL2 scatter completes once and walks its own store context",
+          ok && !done_snap.fault && ((ptw_requests - n0) == 2));
     check("translated LMUL2 scatter issues exactly VL=200 writes", (mon_aw_cnt - aw0) == 200);
     bad = 0;
     for (int unsigned k = 0; k < VL_ELEMS; k++) begin
@@ -2611,7 +2645,10 @@ module tb_holsu_env #(
            1'b0, sxrv_pkg::XID_W'(0), ok);
     check("a read-only translation still serves a gather", ok && !done_snap.fault);
 
-    // Same page, opposite direction: the entry is already resident and its perms say no.
+    // Same page, opposite direction: the direction is part of the vTLB entry's access
+    // context (in the real core the shared L2 TLB re-checks the permission for each
+    // access), so the store misses once, the walker fills a read-only entry for the store
+    // context, and the resulting hit denies it.
     build_data_vec(DREG_S, 1'b1);
     n0 = ptw_requests;
     run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_G), 5'(DREG_S)), AREG_G,
@@ -2622,7 +2659,15 @@ module tb_holsu_env #(
           done_snap.cause == 4'd15);
     check("the protection fault reports the denied element's virtual address",
           done_snap.tval == {32'h0, elem_va(2, 0)});
-    check("a denied hit asks for no page walk", ptw_requests == n0);
+    check("the opposite-direction lookup walks once under its own context",
+          ptw_requests == n0 + 1);
+    // The store-context entry is now resident: the next scatter hits it and is denied
+    // without another walk.
+    n0 = ptw_requests;
+    run_op(enc_indexed(sxrv_pkg::OPC_STORE_FP, 5'(DECOY), 5'(AREG_G), 5'(DREG_S)), AREG_G,
+           DREG_S, DECOY, 1'b1, 4'd3, ok);
+    check("a denied hit raises a protection fault without a page walk",
+          ok && done_snap.fault && (done_snap.cause == 4'd15) && (ptw_requests == n0));
     cmp_mem(2, 1'b0, bad, checked);
     check("a denied scatter writes nothing",
           (bad == 0) && (checked == VL_ELEMS));

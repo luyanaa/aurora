@@ -55,6 +55,10 @@ module sxrv_soc_axi_port #(
     parameter int unsigned ADDR_W = 64,
     parameter logic [63:0] BASE   = 64'h0000_0000_8000_0000,
     parameter int unsigned WORDS  = 1 << 21,
+    // Device window: writes here are side effects, not array stores, and are counted so a
+    // restart/prestart test can prove no beat was repeated. Disabled when DEV_LIMIT == 0.
+    parameter logic [63:0] DEV_BASE = 64'h0,
+    parameter logic [63:0] DEV_LIMIT = 64'h0,
     parameter int unsigned PORT    = 0,
     // How many reads the port will hold at once, and how long the first beat of each takes. One
     // slot with no latency is the model every kernel number before reports/15 section 15.75 was
@@ -116,7 +120,12 @@ module sxrv_soc_axi_port #(
     output logic [ADDR_W-1:0]       wr_win_o,
     output logic [DATA_W-1:0]       wr_data_o,
     output logic [DATA_W/8-1:0]     wr_strb_o,
-    input  logic                    wr_grant_i
+    input  logic                    wr_grant_i,
+    // Device side-effect accounting: a write in the device window does not touch the array
+    // and increments these counters once per accepted beat / burst.
+    output logic                    wr_dev_o,
+    output logic [31:0]             dev_beats_o,
+    output logic [31:0]             dev_bursts_o
 );
 
   localparam int unsigned BUS_BYTES = DATA_W / 8;
@@ -132,6 +141,14 @@ module sxrv_soc_axi_port #(
   // than aliased into a plausible-looking wrong byte.
   function automatic bit in_range(input logic [ADDR_W-1:0] a);
     return (a >= BASE) && (window(a) < BASE + ADDR_W'(WORDS * 8));
+  endfunction
+
+  function automatic bit in_dev(input logic [ADDR_W-1:0] a);
+    return (DEV_LIMIT != 64'h0) && (a >= DEV_BASE) && (a < DEV_LIMIT);
+  endfunction
+
+  function automatic bit in_any(input logic [ADDR_W-1:0] a);
+    return in_range(a) || in_dev(a);
   endfunction
 
   // ---------------------------------------------------------------------------
@@ -244,7 +261,7 @@ module sxrv_soc_axi_port #(
           sl_len[slot]  <= ar_len;
           sl_size[slot] <= ar_size;
           sl_beat[slot] <= 8'd0;
-          sl_resp[slot] <= (in_range(ar_addr) && ar_burst == 2'b01) ? 2'b00 : 2'b10;
+          sl_resp[slot] <= (in_any(ar_addr) && ar_burst == 2'b01) ? 2'b00 : 2'b10;
           sl_wait[slot] <= lat_i;
         end
       end
@@ -357,6 +374,7 @@ module sxrv_soc_axi_port #(
 
   assign wr_req_o  = aw_have && !wq_empty;
   assign wr_fire_o = wr_req_o && wr_grant_i;
+  assign wr_dev_o  = in_dev(aw_addr_q);
   assign wr_win_o  = window(aw_addr_q);
   assign wr_data_o = w_data_q;
   assign wr_strb_o = w_strb_q;
@@ -416,7 +434,7 @@ module sxrv_soc_axi_port #(
       if (b_push) begin
         b_id_q[(int'(b_rd) + int'(b_cnt)) % B_SLOTS]   <= aw_id_q;
         b_resp_q[(int'(b_rd) + int'(b_cnt)) % B_SLOTS] <=
-          (in_range(aw_addr_q) &&
+          (in_any(aw_addr_q) &&
            ((aw_len_q == 8'd0) ? 1'b1 : (aw_burst_q == 2'b01))) ? 2'b00 : 2'b10;
       end
       if (b_valid && b_ready) b_rd <= BIDX_W'((int'(b_rd) + 1) % B_SLOTS);
@@ -460,6 +478,20 @@ module sxrv_soc_axi_port #(
     end
   end
 
+  // Device side-effect counters. `aw_new` accepts an address phase; `wr_fire_o && wr_dev_o` is
+  // one accepted write beat into the device window.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      dev_beats_o  <= 32'd0;
+      dev_bursts_o <= 32'd0;
+    end else begin
+      if (aw_new && in_dev(aw_addr))
+        dev_bursts_o <= dev_bursts_o + 32'd1;
+      if (wr_fire_o && wr_dev_o)
+        dev_beats_o <= dev_beats_o + 32'd1;
+    end
+  end
+
   // Both sides of the handshake are checked here rather than trusted: a model that quietly drops
   // the wrong beat is harder to debug than one that stops.
   // synopsys translate_off
@@ -485,10 +517,10 @@ module sxrv_soc_axi_port #(
   // visible rather than silent. Both cases below are things the two masters never do.
   // synopsys translate_off
   always_ff @(posedge clk_i) begin
-    if (rst_ni && ar_valid && ar_ready && !in_range(ar_addr)) begin
+    if (rst_ni && ar_valid && ar_ready && !in_any(ar_addr)) begin
       $display("[port %0d] read outside the array: %016h", PORT, ar_addr);
     end
-    if (rst_ni && aw_valid && aw_ready && !in_range(aw_addr)) begin
+    if (rst_ni && aw_valid && aw_ready && !in_any(aw_addr)) begin
       $display("[port %0d] write outside the array: %016h", PORT, aw_addr);
     end
   end
@@ -507,6 +539,9 @@ module sxrv_soc_mem #(
     parameter int unsigned ADDR_W    = 64,
     parameter logic [63:0] BASE      = 64'h0000_0000_8000_0000,
     parameter int unsigned WORDS     = 1 << 21,
+    // Device window shared by both ports (see sxrv_soc_axi_port).
+    parameter logic [63:0] DEV_BASE  = 64'h0000_0000_7000_0000,
+    parameter logic [63:0] DEV_LIMIT = 64'h0000_0000_7000_1000,
     // Read slots per port. One is the zero-latency model every kernel number before reports/15
     // section 15.75 was measured with; the sweep builds the same design with more.
     parameter int unsigned P0_RD_SLOTS = 1,
@@ -587,10 +622,13 @@ module sxrv_soc_mem #(
     // testbench that pokes a Verilated array through a hierarchical path depends on the
     // simulator's internals.
     input  logic                   pre_we_i,
-    input  logic [ADDR_W-1:0]      pre_addr_i,
+    input  logic [63:0]            pre_addr_i,
     input  logic [63:0]            pre_data_i,
     input  logic [ADDR_W-1:0]      peek_addr_i,
-    output logic [63:0]            peek_data_o
+    output logic [63:0]            peek_data_o,
+    // Device side-effect counters summed over both ports.
+    output logic [31:0]            dev_wr_beats_o,
+    output logic [31:0]            dev_wr_bursts_o
 );
 
   localparam int unsigned WORDS_PER_BEAT_0 = P0_DATA_W / 64;
@@ -629,9 +667,15 @@ module sxrv_soc_mem #(
     assign p1_rd_data[64*w +: 64] = word_at(p1_rd_win + ADDR_W'(8*w));
   end
 
+  logic              p0_wr_dev, p1_wr_dev;
+  logic [31:0]       p0_dev_beats, p1_dev_beats, p0_dev_bursts, p1_dev_bursts;
+  assign dev_wr_beats_o  = p0_dev_beats + p1_dev_beats;
+  assign dev_wr_bursts_o = p0_dev_bursts + p1_dev_bursts;
+
   sxrv_soc_axi_port #(
       .DATA_W(P0_DATA_W), .ID_W(P0_ID_W), .ADDR_W(ADDR_W),
-      .BASE(BASE), .WORDS(WORDS), .PORT(0), .RD_SLOTS(P0_RD_SLOTS)
+      .BASE(BASE), .WORDS(WORDS), .DEV_BASE(DEV_BASE), .DEV_LIMIT(DEV_LIMIT),
+      .PORT(0), .RD_SLOTS(P0_RD_SLOTS)
   ) i_port0 (
       .clk_i(clk_i), .rst_ni(rst_ni), .lat_i(lat_i), .osd_i(osd_i), .bslots_i(bslots_i),
       .ar_id(p0_ar_id), .ar_addr(p0_ar_addr), .ar_len(p0_ar_len), .ar_size(p0_ar_size),
@@ -645,12 +689,14 @@ module sxrv_soc_mem #(
       .b_id(p0_b_id), .b_resp(p0_b_resp), .b_valid(p0_b_valid), .b_ready(p0_b_ready),
       .rd_win_o(p0_rd_win), .rd_win_data_i(p0_rd_data),
       .wr_fire_o(p0_wr_fire), .wr_req_o(p0_wr_req), .wr_win_o(p0_wr_win),
-      .wr_data_o(p0_wr_data), .wr_strb_o(p0_wr_strb), .wr_grant_i(p0_wr_grant)
+      .wr_data_o(p0_wr_data), .wr_strb_o(p0_wr_strb), .wr_grant_i(p0_wr_grant),
+      .wr_dev_o(p0_wr_dev), .dev_beats_o(p0_dev_beats), .dev_bursts_o(p0_dev_bursts)
   );
 
   sxrv_soc_axi_port #(
       .DATA_W(P1_DATA_W), .ID_W(P1_ID_W), .ADDR_W(ADDR_W),
-      .BASE(BASE), .WORDS(WORDS), .PORT(1), .RD_SLOTS(P1_RD_SLOTS)
+      .BASE(BASE), .WORDS(WORDS), .DEV_BASE(DEV_BASE), .DEV_LIMIT(DEV_LIMIT),
+      .PORT(1), .RD_SLOTS(P1_RD_SLOTS)
   ) i_port1 (
       .clk_i(clk_i), .rst_ni(rst_ni), .lat_i(lat_i), .osd_i(osd_i), .bslots_i(bslots_i),
       .ar_id(p1_ar_id), .ar_addr(p1_ar_addr), .ar_len(p1_ar_len), .ar_size(p1_ar_size),
@@ -664,7 +710,8 @@ module sxrv_soc_mem #(
       .b_id(p1_b_id), .b_resp(p1_b_resp), .b_valid(p1_b_valid), .b_ready(p1_b_ready),
       .rd_win_o(p1_rd_win), .rd_win_data_i(p1_rd_data),
       .wr_fire_o(p1_wr_fire), .wr_req_o(p1_wr_req), .wr_win_o(p1_wr_win),
-      .wr_data_o(p1_wr_data), .wr_strb_o(p1_wr_strb), .wr_grant_i(p1_wr_grant)
+      .wr_data_o(p1_wr_data), .wr_strb_o(p1_wr_strb), .wr_grant_i(p1_wr_grant),
+      .wr_dev_o(p1_wr_dev), .dev_beats_o(p1_dev_beats), .dev_bursts_o(p1_dev_bursts)
   );
 
   // One array write port, granted in turn between the ports that are asking for it. The first
@@ -692,12 +739,12 @@ module sxrv_soc_mem #(
   always_ff @(posedge clk_i) begin
     if (pre_we_i) begin
       words[int'((pre_addr_i - BASE) >> 3)] <= pre_data_i;
-    end else if (p0_wr_fire) begin
+    end else if (p0_wr_fire && !p0_wr_dev) begin
       for (int unsigned b = 0; b < P0_DATA_W/8; b++) begin
         if (p0_wr_strb[b]) words[int'((p0_wr_win - BASE) >> 3) + (b / 8)][8*(b % 8) +: 8]
             <= p0_wr_data[8*b +: 8];
       end
-    end else if (p1_wr_fire) begin
+    end else if (p1_wr_fire && !p1_wr_dev) begin
       for (int unsigned b = 0; b < P1_DATA_W/8; b++) begin
         if (p1_wr_strb[b]) words[int'((p1_wr_win - BASE) >> 3) + (b / 8)][8*(b % 8) +: 8]
             <= p1_wr_data[8*b +: 8];

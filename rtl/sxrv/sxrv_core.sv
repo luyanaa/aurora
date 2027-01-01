@@ -49,6 +49,13 @@ module sxrv_core #(
     // same composition as the die. AXI_DATA_W is the streaming feed's row beat width.
     parameter int unsigned MX_N       = 8,
     parameter int unsigned MX_EPW     = 4,
+    // Translation enable, passed through to the backend. Off, the standalone core keeps the
+    // physically-addressed Phase-2 behaviour for every existing testbench. On, the xlat ports
+    // below are the CVA6 authority and the shared L2 TLB / PTW fabric is elaborated.
+    parameter bit          XLAT_EN    = 1'b0,
+    // Non-idempotent physical region, passed through to the backend/HBLSU.
+    parameter logic [63:0] NONIDEM_BASE  = 64'h0,
+    parameter logic [63:0] NONIDEM_LIMIT = 64'h0,
     // Where a vector operation's vl comes from. The Phase 1 bring-up shape is the side band:
     // the core takes vl_i/vtype_i from its boundary, which is what the CVA6 overlay supplies
     // and what the core testbench drives per program. Set this to 1'b0 to run the core on the
@@ -66,6 +73,19 @@ module sxrv_core #(
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
+    // ------------------------------------------------------------- translation authority
+    input  logic                        xlat_en_i,
+    input  logic [8:0]                  xlat_asid_i,
+    input  logic [1:0]                  xlat_priv_i,
+    input  logic                        xlat_sum_i,
+    input  logic                        xlat_mxr_i,
+    input  logic [43:0]                 xlat_satp_ppn_i,
+    input  logic                        xlat_mode_sv39_i,
+    input  logic                        sfence_valid_i,
+    input  logic [8:0]                  sfence_asid_i,
+    input  logic                        sfence_all_asids_i,
+    input  logic                        sfence_vaddr_i,
+    input  logic [63:0]                 sfence_page_i,
     // ------------------------------------------------------------- CV-X-IF issue
     input  logic                        issue_valid_i,
     output logic                        issue_ready_o,
@@ -391,10 +411,25 @@ module sxrv_core #(
       .NUM_FU     (NUM_FU),
       .MX_N       (MX_N),
       .MX_EPW     (MX_EPW),
-      .SFU_MODE   (SFU_MODE)
+      .SFU_MODE   (SFU_MODE),
+      .XLAT_EN    (XLAT_EN),
+      .NONIDEM_BASE (NONIDEM_BASE),
+      .NONIDEM_LIMIT(NONIDEM_LIMIT)
   ) i_backend (
       .clk_i             (clk_i),
       .rst_ni            (rst_ni),
+      .xlat_en_i         (xlat_en_i),
+      .xlat_asid_i       (xlat_asid_i),
+      .xlat_priv_i       (xlat_priv_i),
+      .xlat_sum_i        (xlat_sum_i),
+      .xlat_mxr_i        (xlat_mxr_i),
+      .xlat_satp_ppn_i   (xlat_satp_ppn_i),
+      .xlat_mode_sv39_i  (xlat_mode_sv39_i),
+      .sfence_valid_i    (sfence_valid_i),
+      .sfence_asid_i     (sfence_asid_i),
+      .sfence_all_asids_i(sfence_all_asids_i),
+      .sfence_vaddr_i    (sfence_vaddr_i),
+      .sfence_page_i     (sfence_page_i),
       .disp_valid_i      (disp_valid),
       .disp_ready_o      (disp_ready),
       .disp_req_i        (disp_req),

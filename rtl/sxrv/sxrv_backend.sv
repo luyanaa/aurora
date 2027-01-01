@@ -47,6 +47,15 @@ module sxrv_backend #(
     // the only way to price the depth is to build the same kernel at several of them (reports/15
     // section 15.88). LANES*HOLSU_OUTSTANDING is the unit's whole credit pool.
     parameter int unsigned HOLSU_OUTSTANDING = 4,
+    // Translation enable. Off, the backend is the physically-addressed Phase-2 master and
+    // HOLSU keeps its BYPASS form. On, the shared L2 TLB, the Sv39 PTW and HOLSU's vTLB are
+    // elaborated and fed from the CVA6 authority ports below.
+    parameter bit          XLAT_EN  = 1'b0,
+    // Non-idempotent physical region (device / MMIO) handed to the HBLSU. Disabled with zero
+    // limit; the SoC declares its device window and the predicate is evaluated on the physical
+    // address the HBLSU carries, not on the untranslated virtual address.
+    parameter logic [63:0] NONIDEM_BASE  = 64'h0,
+    parameter logic [63:0] NONIDEM_LIMIT = 64'h0,
     parameter int unsigned DISP_PORTS = sxrv_pkg::DISP_PORTS,
     parameter int unsigned NUM_FU     = sxrv_pkg::NUM_FU,
     // The matrix unit's tile, rows and columns. 8 here and 32 in the die: a 32 x 32 array is
@@ -65,6 +74,25 @@ module sxrv_backend #(
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
+    // ------------------------------------------------------------- translation authority
+    // Supplied by the scalar core (CVA6 overlay patch 0005); read only, never re-derived here.
+    // xlat_en_i is the effective data-access translation bit (MPRV/M-mode resolved),
+    // xlat_priv_i is the effective data privilege, and xlat_asid_i is the low 9 bits of the
+    // 16-bit satp.ASID the implementation's translation cache carries.
+    input  logic                        xlat_en_i,
+    input  logic [8:0]                  xlat_asid_i,
+    input  logic [1:0]                  xlat_priv_i,
+    input  logic                        xlat_sum_i,
+    input  logic                        xlat_mxr_i,
+    input  logic [43:0]                 xlat_satp_ppn_i,
+    input  logic                        xlat_mode_sv39_i,
+    // sfence.vma is a whole-cache pulse from the scalar core; the selective fields are here so
+    // the cache's own selective matching is wired and testable, tied to all-ASID from CVA6.
+    input  logic                        sfence_valid_i,
+    input  logic [8:0]                  sfence_asid_i,
+    input  logic                        sfence_all_asids_i,
+    input  logic                        sfence_vaddr_i,
+    input  logic [63:0]                 sfence_page_i,
     // ------------------------------------------------------------- dispatch side
     input  logic [DISP_PORTS-1:0]       disp_valid_i,
     output logic [DISP_PORTS-1:0]       disp_ready_o,
@@ -967,7 +995,59 @@ module sxrv_backend #(
   logic [8:0]  hb_xlk_asid;
   logic        hb_xlk_is_store;
   logic        hb_xlk_ack;
+  logic        hb_xlk_ready;
+  // Per-source AR handshakes and the RID-filtered R channel for the units, declared before the
+  // unit instantiations that consume them.
+  logic hb_axi_arready, holsu_axi_arready;
+  logic unit_rvalid;
   /* verilator lint_on UNUSEDSIGNAL */
+
+  // ---------------------------------------------------------------- translation fabric
+  // The shared L2 TLB's port 1 is HBLSU's two-page lookup; port 2 is HOLSU's page-walk request
+  // through the adapter described in sxrv_holsu's header; port 0 (scalar miss path) is tied off
+  // in this SoC composition because the scalar core has its own DTLB and walks its own tables.
+  // When XLAT_EN is 0 the fabric is not elaborated and the units see the physical behaviour.
+  logic [2:0]             l2_req_valid;
+  logic [2:0]             l2_req_ready;
+  logic [2:0][63:0]       l2_req_vaddr;
+  logic [2:0][8:0]        l2_req_asid;
+  logic [2:0][1:0]        l2_req_priv;
+  logic [2:0]             l2_req_is_store;
+  logic [2:0]             l2_req_sum;
+  logic [2:0]             l2_req_mxr;
+  logic [2:0]             l2_rsp_valid;
+  logic [2:0]             l2_rsp_ack;
+  logic [2:0][43:0]       l2_rsp_ppn;
+  logic [2:0][1:0]        l2_rsp_size;
+  logic [2:0]             l2_rsp_fault;
+  logic [2:0][3:0]        l2_rsp_cause;
+
+  logic                   holsu_ptw_req_ready;
+  logic                   holsu_ptw_store;
+  logic                   holsu_ptw_rsp_valid;
+  logic [43:0]            holsu_ptw_rsp_ppn;
+  logic [1:0]             holsu_ptw_rsp_size;
+  logic                   holsu_ptw_rsp_fault;
+  logic [3:0]             holsu_ptw_rsp_cause;
+
+  // PTW's PTE read port. It is the fourth AR source and a distinct RID on the shared R channel.
+  logic                   ptw_req_valid, ptw_req_ready;
+  logic [63:0]            ptw_req_vaddr, ptw_rsp_vaddr;
+  logic [8:0]             ptw_req_asid, ptw_rsp_asid;
+  logic                   ptw_rsp_valid, ptw_rsp_fault;
+  logic [43:0]            ptw_rsp_ppn;
+  logic [2:0]             ptw_rsp_perm;
+  logic                   ptw_rsp_u, ptw_rsp_g, ptw_rsp_a, ptw_rsp_d;
+  logic [1:0]             ptw_rsp_size;
+  sxrv_pkg::sxrv_fclass_t ptw_rsp_fclass;
+  logic                   ptw_mem_valid, ptw_mem_ready;
+  logic [63:0]            ptw_mem_addr;
+  logic                   ptw_mem_rvalid;
+  logic [63:0]            ptw_mem_rdata;
+  logic [1:0]             ptw_mem_rresp;
+  logic                   ptw_busy;
+  logic [31:0]            ptw_perf_walks, ptw_perf_pte, ptw_perf_faults;
+  logic [31:0]            ptw_perf_refused, ptw_perf_flush;
 
   // ---------------------------------------------------------------------------
   // FU_HBLSU: unit-stride load and store
@@ -981,7 +1061,9 @@ module sxrv_backend #(
       .ELEM_BITS   (EBITS),
       // Beats of store buffer per lane, from the package so the depth sweep is a command-line
       // define rather than an edit (reports/15 section 15.82).
-      .ST_FIFO     (sxrv_pkg::ST_FIFO_BEATS)
+      .ST_FIFO     (sxrv_pkg::ST_FIFO_BEATS),
+      .NONIDEM_BASE (NONIDEM_BASE),
+      .NONIDEM_LIMIT(NONIDEM_LIMIT)
   ) i_hblsu (
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
@@ -994,18 +1076,18 @@ module sxrv_backend #(
       // `xlat_en_i` from the effective privilege and `satp`, which is the wiring the CVA6 overlay
       // already exports. Until then the unit presents physical addresses, exactly as it did before
       // it could translate, and the port answers nothing.
-      .xlat_en_i    (1'b0),
-      .xlat_asid_i  (9'd0),
+      .xlat_en_i    (XLAT_EN ? xlat_en_i : 1'b0),
+      .xlat_asid_i  (XLAT_EN ? xlat_asid_i : 9'd0),
       .xlk_valid_o  (hb_xlk_valid),
-      .xlk_ready_i  (1'b0),
+      .xlk_ready_i  (hb_xlk_ready),
       .xlk_vaddr_o  (hb_xlk_vaddr),
       .xlk_asid_o   (hb_xlk_asid),
       .xlk_is_store_o(hb_xlk_is_store),
-      .xlk_rsp_valid_i(1'b0),
+      .xlk_rsp_valid_i(l2_rsp_valid[1]),
       .xlk_rsp_ack_o(hb_xlk_ack),
-      .xlk_rsp_ppn_i(44'd0),
-      .xlk_rsp_size_i(2'd0),
-      .xlk_rsp_cause_i(4'd0),
+      .xlk_rsp_ppn_i(l2_rsp_ppn[1]),
+      .xlk_rsp_size_i(l2_rsp_size[1]),
+      .xlk_rsp_cause_i(l2_rsp_cause[1]),
       .req_valid_i  (unit_valid[int'(sxrv_pkg::FU_HBLSU)]),
       .req_ready_o  (hblsu_ready),
       .req_i        (unit_req[int'(sxrv_pkg::FU_HBLSU)]),
@@ -1030,12 +1112,12 @@ module sxrv_backend #(
       .axi_arsize_o (hb_axi_arsize),
       .axi_arburst_o(hb_axi_arburst),
       .axi_arvalid_o(hb_axi_arvalid),
-      .axi_arready_i(axi_arready_i),
+      .axi_arready_i(hb_axi_arready),
       .axi_rid_i    (axi_rid_i),
       .axi_rdata_i  (axi_rdata_i),
       .axi_rresp_i  (axi_rresp_i),
       .axi_rlast_i  (axi_rlast_i),
-      .axi_rvalid_i (axi_rvalid_i),
+      .axi_rvalid_i (unit_rvalid),
       .axi_rready_o (hb_axi_rready),
       .axi_awid_o   (hb_axi_awid),
       .axi_awaddr_o (hb_axi_awaddr),
@@ -1071,7 +1153,7 @@ module sxrv_backend #(
       .AXI_ID_W   (AXI_ID_W),
       .ELEM_BITS  (EBITS),
       .OUTSTANDING(HOLSU_OUTSTANDING),
-      .BYPASS     (1'b1)
+      .BYPASS     (XLAT_EN ? 1'b0 : 1'b1)
   ) i_holsu (
       .clk_i         (clk_i),
       .rst_ni        (rst_ni),
@@ -1098,22 +1180,31 @@ module sxrv_backend #(
       .drain_ready_i (lane_drain_ready),
       .ptw_req_valid_o(holsu_ptw_req_valid),
       .ptw_req_vpn_o  (holsu_ptw_req_vpn),
-      .ptw_req_ready_i(1'b0),
-      .ptw_rsp_valid_i(1'b0),
-      .ptw_rsp_ppn_i  ('0),
-      .ptw_rsp_fault_i(1'b0),
+      .ptw_req_ready_i(holsu_ptw_req_ready),
+      .ptw_req_store_o(holsu_ptw_store),
+      .ptw_rsp_valid_i(holsu_ptw_rsp_valid),
+      .ptw_rsp_ppn_i  (holsu_ptw_rsp_ppn),
+      .ptw_rsp_size_i (holsu_ptw_rsp_size),
+      .ptw_rsp_fault_i(holsu_ptw_rsp_fault),
+      .ptw_rsp_cause_i(holsu_ptw_rsp_cause),
+      .xlat_en_i     (XLAT_EN ? xlat_en_i : 1'b0),
+      .xlat_asid_i   (XLAT_EN ? xlat_asid_i : 9'd0),
+      .xlat_priv_i   (xlat_priv_i),
+      .xlat_sum_i    (xlat_sum_i),
+      .xlat_mxr_i    (xlat_mxr_i),
+      .tlb_flush_i   (XLAT_EN ? sfence_valid_i : 1'b0),
       .axi_arid_o    (holsu_axi_arid),
       .axi_araddr_o  (holsu_axi_araddr),
       .axi_arlen_o   (holsu_axi_arlen),
       .axi_arsize_o  (holsu_axi_arsize),
       .axi_arburst_o (holsu_axi_arburst),
       .axi_arvalid_o (holsu_axi_arvalid),
-      .axi_arready_i (axi_arready_i),
+      .axi_arready_i (holsu_axi_arready),
       .axi_rid_i     (axi_rid_i),
       .axi_rdata_i   (axi_rdata_i),
       .axi_rresp_i   (axi_rresp_i),
       .axi_rlast_i   (axi_rlast_i),
-      .axi_rvalid_i  (axi_rvalid_i),
+      .axi_rvalid_i  (unit_rvalid),
       .axi_rready_o  (holsu_axi_rready),
       .axi_awid_o    (holsu_axi_awid),
       .axi_awaddr_o  (holsu_axi_awaddr),
@@ -1133,6 +1224,176 @@ module sxrv_backend #(
       .axi_bready_o  (holsu_axi_bready)
   );
 
+  // ---------------------------------------------------------------------------
+  // Translation fabric: shared L2 TLB and the one Sv39 walker
+  // ---------------------------------------------------------------------------
+  // Port 1 is HBLSU, port 2 is HOLSU through the walk-request adapter, port 0 is idle.
+  // DMA and Matrix descriptor/row addresses are a physical path by policy: they bypass this
+  // fabric and take no satp/ASID/sfence context, so port 0 stays tied off until a future
+  // virtually addressed DMA/matrix consumer owns a context (reports/21 section 21.69.5). The
+  // TLB returns per-port cause and page size; HBLSU's two-page translator consumes them
+  // directly, HOLSU reconstructs the full VA from its VPN request and gets the same cause
+  // and size an access would need. Responses are consumed in the cycle they are asserted:
+  // HBLSU acks only while waiting on its own response, HOLSU is always in P_WAIT when a
+  // walk it requested is answered.
+  assign l2_req_valid[0]    = 1'b0;
+  assign l2_req_vaddr[0]    = '0;
+  assign l2_req_asid[0]     = '0;
+  assign l2_req_priv[0]     = '0;
+  assign l2_req_is_store[0] = 1'b0;
+  assign l2_req_sum[0]      = 1'b0;
+  assign l2_req_mxr[0]      = 1'b0;
+  assign l2_rsp_ack[0]      = 1'b0;
+
+  assign l2_req_valid[1]    = hb_xlk_valid;
+  assign l2_req_vaddr[1]    = hb_xlk_vaddr;
+  assign l2_req_asid[1]     = hb_xlk_asid;
+  assign l2_req_priv[1]     = xlat_priv_i;
+  assign l2_req_is_store[1] = hb_xlk_is_store;
+  assign l2_req_sum[1]      = xlat_sum_i;
+  assign l2_req_mxr[1]      = xlat_mxr_i;
+  assign l2_rsp_ack[1]      = hb_xlk_ack;
+  assign hb_xlk_ready       = l2_req_ready[1];
+
+  assign l2_req_valid[2]    = holsu_ptw_req_valid;
+  assign l2_req_vaddr[2]    = {holsu_ptw_req_vpn, 12'b0};
+  assign l2_req_asid[2]     = xlat_asid_i;
+  assign l2_req_priv[2]     = xlat_priv_i;
+  assign l2_req_is_store[2] = holsu_ptw_store;
+  assign l2_req_sum[2]      = xlat_sum_i;
+  assign l2_req_mxr[2]      = xlat_mxr_i;
+  assign holsu_ptw_req_ready = l2_req_ready[2];
+  assign holsu_ptw_rsp_valid = l2_rsp_valid[2];
+  assign holsu_ptw_rsp_ppn   = l2_rsp_ppn[2];
+  assign holsu_ptw_rsp_size  = l2_rsp_size[2];
+  assign holsu_ptw_rsp_fault = l2_rsp_fault[2];
+  assign holsu_ptw_rsp_cause = l2_rsp_cause[2];
+  assign l2_rsp_ack[2]       = l2_rsp_valid[2];
+
+  generate
+    if (XLAT_EN) begin : gen_xlat
+      logic l2_ptw_valid, l2_ptw_ready;
+      logic [63:0] l2_ptw_vaddr;
+      logic [8:0]  l2_ptw_asid;
+      logic ptw_flush;
+      logic [2:0] l2_pending;
+      logic [31:0] l2_perf_hit, l2_perf_miss, l2_perf_fill;
+      logic [31:0] l2_perf_fault, l2_perf_sfence, l2_perf_mreq;
+
+      assign ptw_flush = kill || sfence_valid_i;
+
+      sxrv_l2tlb i_l2tlb (
+          .clk_i             (clk_i),
+          .rst_ni            (rst_ni),
+          .flush_i           (kill),
+          .req_valid_i       (l2_req_valid),
+          .req_ready_o       (l2_req_ready),
+          .req_vaddr_i       (l2_req_vaddr),
+          .req_asid_i        (l2_req_asid),
+          .req_priv_i        (l2_req_priv),
+          .req_is_store_i    (l2_req_is_store),
+          .req_sum_i         (l2_req_sum),
+          .req_mxr_i         (l2_req_mxr),
+          .rsp_valid_o       (l2_rsp_valid),
+          .rsp_ack_i         (l2_rsp_ack),
+          .rsp_ppn_o         (l2_rsp_ppn),
+          .rsp_size_o        (l2_rsp_size),
+          .rsp_fault_o       (l2_rsp_fault),
+          .rsp_cause_o       (l2_rsp_cause),
+          .ptw_valid_o       (l2_ptw_valid),
+          .ptw_ready_i       (l2_ptw_ready),
+          .ptw_vaddr_o       (l2_ptw_vaddr),
+          .ptw_asid_o        (l2_ptw_asid),
+          .ptw_rsp_valid_i   (ptw_rsp_valid),
+          .ptw_rsp_ppn_i     (ptw_rsp_ppn),
+          .ptw_rsp_perm_i    (ptw_rsp_perm),
+          .ptw_rsp_u_i       (ptw_rsp_u),
+          .ptw_rsp_g_i       (ptw_rsp_g),
+          .ptw_rsp_a_i       (ptw_rsp_a),
+          .ptw_rsp_d_i       (ptw_rsp_d),
+          .ptw_rsp_size_i    (ptw_rsp_size),
+          .ptw_rsp_fault_i   (ptw_rsp_fault),
+          .ptw_rsp_fclass_i  (ptw_rsp_fclass),
+          .sfence_valid_i    (sfence_valid_i),
+          .sfence_asid_i     (sfence_asid_i),
+          .sfence_all_asids_i(sfence_all_asids_i),
+          .sfence_vaddr_i    (sfence_vaddr_i),
+          .sfence_page_i     (sfence_page_i),
+          .pending_o         (l2_pending),
+          .perf_hit_o        (l2_perf_hit),
+          .perf_miss_o       (l2_perf_miss),
+          .perf_fill_o       (l2_perf_fill),
+          .perf_fault_o      (l2_perf_fault),
+          .perf_sfence_o     (l2_perf_sfence),
+          .perf_m_req_o      (l2_perf_mreq)
+      );
+
+      sxrv_ptw i_ptw (
+          .clk_i          (clk_i),
+          .rst_ni         (rst_ni),
+          .flush_i        (ptw_flush),
+          .satp_ppn_i     (xlat_satp_ppn_i),
+          .mode_sv39_i    (xlat_mode_sv39_i),
+          .req_valid_i    (l2_ptw_valid),
+          .req_ready_o    (l2_ptw_ready),
+          .req_vaddr_i    (l2_ptw_vaddr),
+          .req_asid_i     (l2_ptw_asid),
+          .rsp_valid_o    (ptw_rsp_valid),
+          .rsp_ready_i    (1'b1),
+          .rsp_ppn_o      (ptw_rsp_ppn),
+          .rsp_perm_o     (ptw_rsp_perm),
+          .rsp_u_o        (ptw_rsp_u),
+          .rsp_g_o        (ptw_rsp_g),
+          .rsp_a_o        (ptw_rsp_a),
+          .rsp_d_o        (ptw_rsp_d),
+          .rsp_size_o     (ptw_rsp_size),
+          .rsp_fault_o    (ptw_rsp_fault),
+          .rsp_fclass_o   (ptw_rsp_fclass),
+          .rsp_vaddr_o    (ptw_rsp_vaddr),
+          .rsp_asid_o     (ptw_rsp_asid),
+          .mem_valid_o    (ptw_mem_valid),
+          .mem_ready_i    (ptw_mem_ready),
+          .mem_addr_o     (ptw_mem_addr),
+          .mem_rvalid_i   (ptw_mem_rvalid),
+          .mem_rdata_i    (ptw_mem_rdata),
+          .mem_rresp_i    (ptw_mem_rresp),
+          .busy_o         (ptw_busy),
+          .perf_walks_o   (ptw_perf_walks),
+          .perf_pte_o     (ptw_perf_pte),
+          .perf_faults_o  (ptw_perf_faults),
+          .perf_refused_o (ptw_perf_refused),
+          .perf_flush_o   (ptw_perf_flush)
+      );
+    end else begin : gen_no_xlat
+      assign l2_req_ready       = '0;
+      assign l2_rsp_valid       = '0;
+      assign l2_rsp_ppn         = '0;
+      assign l2_rsp_size        = '0;
+      assign l2_rsp_fault       = '0;
+      assign l2_rsp_cause       = '0;
+      assign ptw_rsp_valid      = 1'b0;
+      assign ptw_rsp_ppn        = '0;
+      assign ptw_rsp_perm       = '0;
+      assign ptw_rsp_u          = 1'b0;
+      assign ptw_rsp_g          = 1'b0;
+      assign ptw_rsp_a          = 1'b0;
+      assign ptw_rsp_d          = 1'b0;
+      assign ptw_rsp_size       = '0;
+      assign ptw_rsp_fault      = 1'b0;
+      assign ptw_rsp_fclass     = sxrv_pkg::SXRV_FC_NONE;
+      assign ptw_rsp_vaddr      = '0;
+      assign ptw_rsp_asid       = '0;
+      assign ptw_mem_valid      = 1'b0;
+      assign ptw_mem_addr       = '0;
+      assign ptw_busy           = 1'b0;
+      assign ptw_perf_walks     = '0;
+      assign ptw_perf_pte       = '0;
+      assign ptw_perf_faults    = '0;
+      assign ptw_perf_refused   = '0;
+      assign ptw_perf_flush     = '0;
+    end
+  endgenerate
+
   // The two memory units share the backend's single AXI4 master. Dispatch serialisation above
   // guarantees that only one of them is ever live, so the master is a mux and not an arbiter:
   // the unit that is busy owns the channel, and ownership cannot change with beats in flight
@@ -1141,17 +1402,171 @@ module sxrv_backend #(
   // unit never asserts a ready.
   logic mem_sel_sfu;
   localparam logic [2:0] DESC_ARSIZE = 3'($clog2(AXI_DATA_W / 8));
+  // The dedicated PTE-read RID. HBLSU/HOLSU carry a lane index on the low bits of RID, so the
+  // PTW's ID must be one no lane can produce; all-ones is outside the LANES range (LANES <= 8).
+  localparam logic [AXI_ID_W-1:0] PTW_RID = {AXI_ID_W{1'b1}};
+  localparam int unsigned BUS_WORDS = AXI_DATA_W / 64;
 
   assign mem_sel_sfu   = sfu_tbl_busy;
   assign mem_sel_holsu = holsu_busy && !mem_sel_sfu;
 
-  assign axi_arid_o    = mem_sel_sfu ? '0               : (mem_sel_holsu ? holsu_axi_arid    : hb_axi_arid);
-  assign axi_araddr_o  = mem_sel_sfu ? sfu_desc_araddr : (mem_sel_holsu ? holsu_axi_araddr  : hb_axi_araddr);
-  assign axi_arlen_o   = mem_sel_sfu ? 8'd0            : (mem_sel_holsu ? holsu_axi_arlen   : hb_axi_arlen);
-  assign axi_arsize_o  = mem_sel_sfu ? DESC_ARSIZE     : (mem_sel_holsu ? holsu_axi_arsize  : hb_axi_arsize);
-  assign axi_arburst_o = mem_sel_sfu ? 2'b01           : (mem_sel_holsu ? holsu_axi_arburst : hb_axi_arburst);
-  assign axi_arvalid_o = mem_sel_sfu ? sfu_desc_arvalid : (mem_sel_holsu ? holsu_axi_arvalid : hb_axi_arvalid);
-  assign axi_rready_o  = mem_sel_sfu ? sfu_desc_rready : (mem_sel_holsu ? holsu_axi_rready  : hb_axi_rready);
+  // ---------------------------------------------------------------- AR arbiter
+  // The translation walker can need a PTE read while a memory unit has its own AR traffic in
+  // flight, so the AR channel is an arbiter and not a mux. A source that presents VALID and is
+  // not accepted holds the channel until its handshake, as AXI requires the address to stay
+  // stable; between handshakes PTW goes first because a unit blocked on translation cannot make
+  // progress otherwise. Write channels stay the old mux: only HBLSU/HOLSU/SFU write, and their
+  // dispatch gates keep them mutually exclusive.
+  typedef enum logic [1:0] {AR_HB = 2'd0, AR_HOLSU = 2'd1, AR_SFU = 2'd2, AR_PTW = 2'd3} ar_owner_e;
+  ar_owner_e ar_sel, ar_owner_q;
+  logic      ar_lock_q;
+  logic      sfu_ar_valid, hb_ar_valid_s, holsu_ar_valid_s;
+  logic      ar_sel_valid;
+
+  assign sfu_ar_valid   = sfu_desc_arvalid;
+  assign hb_ar_valid_s  = hb_axi_arvalid;
+  assign holsu_ar_valid_s = holsu_axi_arvalid;
+
+  always_comb begin
+    ar_sel = AR_HB;
+    if (ar_lock_q) begin
+      ar_sel = ar_owner_q;
+    end else if (ptw_mem_valid && XLAT_EN) begin
+      ar_sel = AR_PTW;
+    end else if (mem_sel_sfu) begin
+      ar_sel = AR_SFU;
+    end else if (mem_sel_holsu) begin
+      ar_sel = AR_HOLSU;
+    end else begin
+      ar_sel = AR_HB;
+    end
+    unique case (ar_sel)
+      AR_HB:    ar_sel_valid = hb_ar_valid_s;
+      AR_HOLSU: ar_sel_valid = holsu_ar_valid_s;
+      AR_SFU:   ar_sel_valid = sfu_ar_valid;
+      default:  ar_sel_valid = ptw_mem_valid;
+    endcase
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ar_lock_q  <= 1'b0;
+      ar_owner_q <= AR_HB;
+    end else if (kill) begin
+      ar_lock_q <= 1'b0;
+    end else if (ar_sel_valid) begin
+      if (axi_arready_i) begin
+        ar_lock_q <= 1'b0;
+      end else if (!ar_lock_q) begin
+        ar_lock_q  <= 1'b1;
+        ar_owner_q <= ar_sel;
+      end
+    end else if (ar_lock_q) begin
+      // The locked source dropped its request (a unit flushed): release the channel.
+      ar_lock_q <= 1'b0;
+    end
+  end
+
+  logic [AXI_ID_W-1:0] ar_id_m;
+  logic [31:0]         ar_addr_m;
+  logic [7:0]          ar_len_m;
+  logic [2:0]          ar_size_m;
+  logic [1:0]          ar_burst_m;
+  logic                ar_valid_m;
+
+  always_comb begin
+    unique case (ar_sel)
+      AR_PTW: begin
+        ar_id_m    = PTW_RID;
+        ar_addr_m  = 32'(ptw_mem_addr);
+        ar_len_m   = 8'd0;
+        ar_size_m  = 3'd3;          // one 8-byte PTE
+        ar_burst_m = 2'b01;
+        ar_valid_m = ptw_mem_valid && XLAT_EN;
+      end
+      AR_SFU: begin
+        ar_id_m    = '0;
+        ar_addr_m  = sfu_desc_araddr;
+        ar_len_m   = 8'd0;
+        ar_size_m  = DESC_ARSIZE;
+        ar_burst_m = 2'b01;
+        ar_valid_m = sfu_ar_valid;
+      end
+      AR_HOLSU: begin
+        ar_id_m    = holsu_axi_arid;
+        ar_addr_m  = holsu_axi_araddr;
+        ar_len_m   = holsu_axi_arlen;
+        ar_size_m  = holsu_axi_arsize;
+        ar_burst_m = holsu_axi_arburst;
+        ar_valid_m = holsu_ar_valid_s;
+      end
+      default: begin
+        ar_id_m    = hb_axi_arid;
+        ar_addr_m  = hb_axi_araddr;
+        ar_len_m   = hb_axi_arlen;
+        ar_size_m  = hb_axi_arsize;
+        ar_burst_m = hb_axi_arburst;
+        ar_valid_m = hb_ar_valid_s;
+      end
+    endcase
+  end
+
+  assign axi_arid_o    = ar_id_m;
+  assign axi_araddr_o  = ar_addr_m;
+  assign axi_arlen_o   = ar_len_m;
+  assign axi_arsize_o  = ar_size_m;
+  assign axi_arburst_o = ar_burst_m;
+  assign axi_arvalid_o = ar_valid_m;
+
+  assign hb_axi_arready    = axi_arready_i && (ar_sel == AR_HB);
+  assign holsu_axi_arready = axi_arready_i && (ar_sel == AR_HOLSU);
+  assign sfu_desc_arready  = axi_arready_i && (ar_sel == AR_SFU);
+  assign ptw_mem_ready     = axi_arready_i && (ar_sel == AR_PTW) && XLAT_EN;
+
+  // ---------------------------------------------------------------- R channel demux
+  // One PTE read outstanding at a time; its response is selected from the aligned bus window by
+  // the accepted PTE address's word index (the SoC memory returns the whole 64-byte window even
+  // for a narrow read, and a standard slave puts the narrow word in that same lane). The memory
+  // units never see the PTW's RID beat, so RID 15 cannot be mistaken for lane 7/3 data.
+  logic ptw_out_q;
+  logic [31:0] ptw_addr_q;
+  logic [63:0] ptw_beat_word;
+  logic ptw_rbeat;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      ptw_out_q  <= 1'b0;
+      ptw_addr_q <= '0;
+    end else begin
+      if (ptw_mem_valid && ptw_mem_ready) begin
+        ptw_out_q  <= 1'b1;
+        ptw_addr_q <= 32'(ptw_mem_addr);
+      end else if (ptw_rbeat) begin
+        ptw_out_q  <= 1'b0;
+      end
+    end
+  end
+
+  logic [2:0] ptw_word_sel;
+  always_comb begin
+    // Word inside the beat. BUS_WORDS is a power of two (512-bit bus -> 8), so this is the low
+    // address bits that select a 64-bit word in the aligned bus window.
+    ptw_word_sel = (BUS_WORDS > 1) ? 3'((ptw_addr_q >> 3) & (BUS_WORDS - 1)) : 3'd0;
+    ptw_beat_word = '0;
+    for (int unsigned w = 0; w < BUS_WORDS; w++)
+      if (ptw_word_sel == 3'(w)) ptw_beat_word = axi_rdata_i[64*w +: 64];
+  end
+
+  assign ptw_rbeat     = ptw_out_q && axi_rvalid_i && (axi_rid_i == PTW_RID);
+  assign ptw_mem_rvalid = ptw_rbeat;
+  assign ptw_mem_rdata  = ptw_beat_word;
+  assign ptw_mem_rresp  = axi_rresp_i;
+  assign unit_rvalid    = axi_rvalid_i && (axi_rid_i != PTW_RID);
+
+  assign axi_rready_o  = ptw_rbeat ? 1'b1 :
+                         (mem_sel_sfu ? sfu_desc_rready :
+                          (mem_sel_holsu ? holsu_axi_rready : hb_axi_rready));
+
   assign axi_awid_o    = mem_sel_sfu ? '0               : (mem_sel_holsu ? holsu_axi_awid    : hb_axi_awid);
   assign axi_awaddr_o  = mem_sel_sfu ? 32'd0           : (mem_sel_holsu ? holsu_axi_awaddr  : hb_axi_awaddr);
   assign axi_awlen_o   = mem_sel_sfu ? 8'd0            : (mem_sel_holsu ? holsu_axi_awlen   : hb_axi_awlen);
@@ -1164,8 +1579,7 @@ module sxrv_backend #(
   assign axi_wvalid_o  = mem_sel_sfu ? 1'b0            : (mem_sel_holsu ? holsu_axi_wvalid  : hb_axi_wvalid);
   assign axi_bready_o  = mem_sel_sfu ? 1'b0            : (mem_sel_holsu ? holsu_axi_bready  : hb_axi_bready);
 
-  assign sfu_desc_arready = mem_sel_sfu ? axi_arready_i : 1'b0;
-  assign sfu_desc_rvalid  = mem_sel_sfu ? axi_rvalid_i  : 1'b0;
+  assign sfu_desc_rvalid  = mem_sel_sfu && unit_rvalid;
   assign sfu_desc_rdata   = axi_rdata_i[63:0];
   assign sfu_desc_rresp   = axi_rresp_i;
   assign sfu_desc_rlast   = axi_rlast_i;

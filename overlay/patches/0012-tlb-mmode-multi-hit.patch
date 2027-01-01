@@ -1,0 +1,28 @@
+diff --git a/core/cva6_mmu/cva6_tlb.sv b/core/cva6_mmu/cva6_tlb.sv
+index c44b10e49..570c59b59 100644
+--- a/core/cva6_mmu/cva6_tlb.sv
++++ b/core/cva6_mmu/cva6_tlb.sv
+@@ -547,11 +547,23 @@ module cva6_tlb
+     return count;
+   endfunction
+ 
++`ifdef SXRV_CVXIF
++  // With S-stage translation disabled (machine mode) match_asid is don't-care for every
++  // entry, so two ASID-tagged entries for the same VPN - a legal state after switching satp
++  // without sfence.vma - both match the lookup VPN. The lookup is not used when translation
++  // is off; keep the one-hit invariant for translated lookups only.
++  assert property (@(posedge clk_i) (countSetBits(lu_hit) <= 1 || !s_st_enbl_i))
++  else begin
++    $error("More then one hit in TLB!");
++    $stop();
++  end
++`else
+   assert property (@(posedge clk_i) (countSetBits(lu_hit) <= 1))
+   else begin
+     $error("More then one hit in TLB!");
+     $stop();
+   end
++`endif
+   assert property (@(posedge clk_i) (countSetBits(replace_en) <= 1))
+   else begin
+     $error("More then one TLB entry selected for next replace!");

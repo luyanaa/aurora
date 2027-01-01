@@ -93,11 +93,12 @@ _start:
     # fault", plus the control that makes the rest of the run mean something.
     #
     # A page table that maps the program's own 4 KiB text page and the flag page, and nothing
-    # table. Then one scalar load and one scalar store are aimed at array pages that are *not*
-    # mapped, and both must fault. The vector loop that follows uses the same unmapped addresses
-    # for A, B and C: if the array comes out right, the vector path did not consult the table.
-    # Both halves are needed - a machine that ignores `satp` entirely passes the second and fails
-    # the first, and a machine that translates everything passes the first and fails the second.
+    # of the arrays. One scalar load and one scalar store are aimed at unmapped array pages and
+    # both must fault; then a vector load of unmapped page 3 must also raise a page fault through
+    # the shared translation fabric. After that the S-mode program maps the array pages and runs
+    # the vector loop through translated addresses. A machine that ignores `satp` fails the scalar
+    # controls; a machine that translates scalars but bypasses vector translation fails the vector
+    # control; a machine that faults everything fails to finish the loop.
     #
     # PMP first. The specification denies an S-mode access that matches no PMP entry, so a machine
     # with PMP entries that are all zero would report an access fault here for every access and the
@@ -127,7 +128,8 @@ _start:
     slli    t0, t0, 10
     ori     t0, t0, 0x01
     sd      t0, 0(s0)                   # index 0
-    # Two 4 KiB leaves: page 0 is the text, page 1 is DONE, FAIL and SSTAT. Arrays are pages 2, 4
+    # Two 4 KiB leaves: page 0 is the text, page 1 is DONE, FAIL and SSTAT. Page 10 is the L0
+    # table itself (S-mode rewrites entries 2, 4 and 6 after the controls). Arrays are pages 2, 4
     # and 6, and SCRATCH is page 9, so the scalar sentinel below must move out of SCRATCH's way.
     # V | R | W | X | A | D. The A and D bits are not optional here: this core does not update them
     # in hardware, it raises a page fault when A is clear and a store page fault when D is clear. A
@@ -138,6 +140,10 @@ _start:
     sd      t0, 0(s0)
     li      t0, (0x80001 << 10) | 0xCF
     sd      t0, 8(s0)
+    # Page 10 is PT_L0 at 0x8000A000: S-mode reads and writes its own L0 page after the scalar
+    # controls to install the array leaves, so the page must be mapped for S-mode stores.
+    li      t0, (0x8000A << 10) | 0xC7
+    sd      t0, (10 * 8)(s0)
     # The D-cache is write-back and the hardware page-table walker reads memory, not the cache, so
     # the entries written above are invisible to it until the cache is flushed. `fence.i` is the
     # flush in this configuration (`DcacheFlushOnFenceI`, report 15 section 15.90 measured that it
@@ -184,6 +190,7 @@ s_entry:
     li      s1, 0                       # traps taken
     li      s2, 0                       # first cause
     li      s3, 0                       # second cause
+    li      s4, 0                       # third cause
     li      t0, A_ADDR
     ld      t1, 0(t0)                   # must fault: cause 13, load page fault
     li      t0, C_ADDR
@@ -194,11 +201,43 @@ s_entry:
     bne     s2, t5, fail_smode
     li      t5, 15
     bne     s3, t5, fail_smode
+    # Vector translation control: an unmapped page (page 3) accessed by a vector load must
+    # raise a load page fault through the shared translation fabric; the handler logs it and
+    # skips the instruction. Page 3 never gets mapped, so the fault is not a stale translation.
+    li      t5, 8
+    vsetvli t6, t5, e64, m1, ta, ma
+    li      t0, 0x80003000
+    vle64.v v4, (t0)                    # must fault: cause 13
+    li      t5, 3
+    bne     s1, t5, fail_smode
+    li      t5, 13
+    bne     s4, t5, fail_smode
+    # Now map the array pages 2..7 (S-mode U=0 RWAD leaves): each 8 KiB array covers two 4 KiB
+    # pages (A pages 2+3, B pages 4+5, C pages 6+7), so the vector loop runs entirely through the
+    # translated path rather than the old physical bypass.
+    li      s0, PT_L0
+    li      t0, (0x80002 << 10) | 0xC7
+    sd      t0, (2 * 8)(s0)
+    li      t0, (0x80003 << 10) | 0xC7
+    sd      t0, (3 * 8)(s0)
+    li      t0, (0x80004 << 10) | 0xC7
+    sd      t0, (4 * 8)(s0)
+    li      t0, (0x80005 << 10) | 0xC7
+    sd      t0, (5 * 8)(s0)
+    li      t0, (0x80006 << 10) | 0xC7
+    sd      t0, (6 * 8)(s0)
+    li      t0, (0x80007 << 10) | 0xC7
+    sd      t0, (7 * 8)(s0)
+    fence   rw, rw
+    fence.i
+    sfence.vma
     li      t0, SSTAT
     slli    t1, s2, 8
     slli    t2, s3, 16
+    slli    t3, s4, 24
     or      t1, t1, t2
-    ori     t1, t1, 2
+    or      t1, t1, t3
+    ori     t1, t1, 3
     sd      t1, 0(t0)
     j       stream_body
 fail_smode:
@@ -263,32 +302,46 @@ fail:
 3:  j       3b
 
 #ifdef SMODE
-# The supervisor handler. Only the two page faults the controls ask for are expected; anything else
-# is a failure, because a machine that traps with a different cause is not the machine under test.
+# The supervisor handler. Only the three page faults the controls ask for are expected; anything
+# Otherwise it is a failure, because a machine that traps with a different cause is not
+# the machine under test. The handler uses s4-s7 only: the streaming loop keeps its pointers and vl in t0-t6, so a
+# trap taken inside the loop must not clobber them (the old handler reused t5, the vsetvli result,
+# and a vector fault turned the next pointer increment into an out-of-range address).
 # `sepc += 4` skips the faulting access - every instruction in this image is 4 bytes, `.option
 # norvc` at the top of the file - and `sret` resumes in S-mode where the fault was taken.
     .balign 4
 s_trap:
-    csrr    t6, scause
-    li      t5, 13
-    beq     t6, t5, 1f
-    li      t5, 15
-    beq     t6, t5, 1f
-    slli    a0, t6, 32
+    csrr    s5, scause
+    li      s7, 13
+    beq     s5, s7, 1f
+    li      s7, 15
+    beq     s5, s7, 1f
+    slli    a0, s5, 32
     ori     a0, a0, FAIL_TRAP
     j       fail
 1:
     addi    s1, s1, 1
-    li      t5, 1
-    bne     s1, t5, 2f
-    mv      s2, t6
-    j       3f
+    li      s7, 1
+    bne     s1, s7, 2f
+    mv      s2, s5
+    j       4f
 2:
-    mv      s3, t6
+    li      s7, 2
+    bne     s1, s7, 3f
+    mv      s3, s5
+    j       4f
 3:
-    csrr    t5, sepc
-    addi    t5, t5, 4
-    csrw    sepc, t5
+    li      s7, 3
+    bne     s1, s7, 5f
+    mv      s4, s5
+    j       4f
+5:
+    li      a0, FAIL_TRAP
+    j       fail
+4:
+    csrr    s6, sepc
+    addi    s6, s6, 4
+    csrw    sepc, s6
     sret
 # The machine-mode handler: reached only by a trap that was not delegated. It records the cause in
 # the top half of the failure word and stops, because resuming from an exception this image did not

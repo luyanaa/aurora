@@ -65,7 +65,7 @@ module sxrv_ptw #(
     output logic              rsp_valid_o,
     input  logic              rsp_ready_i,
     output logic [PPN_W-1:0]  rsp_ppn_o,
-    output logic [2:0]        rsp_perm_o,      // {R, W, X}
+    output logic [2:0]        rsp_perm_o,      // {X, W, R} (bit0 R, bit1 W, bit2 X)
     output logic              rsp_u_o,
     output logic              rsp_g_o,
     output logic              rsp_a_o,
@@ -352,6 +352,9 @@ module sxrv_ptw #(
       unique case (state)
         S_IDLE: begin
           if (take_req) begin
+            if ($test$plusargs("xlat_trace"))
+              $display("PTW start va=%016h asid=%0d satp_ppn=%0h mode=%0d",
+                       req_vaddr_i, req_asid_i, satp_ppn_i, mode_sv39_i);
             vaddr_q     <= req_vaddr_i;
             asid_q      <= req_asid_i;
             level_q     <= 2'd2;
@@ -375,7 +378,7 @@ module sxrv_ptw #(
           if (!flush_now) begin
             if (leaf_taken) begin
               rsp_ppn_q   <= ppn_leaf;
-              rsp_perm_q  <= {p_r, p_w, p_x};
+              rsp_perm_q  <= {p_x, p_w, p_r};
               rsp_u_q     <= p_u;
               rsp_g_q     <= p_g | g_acc_q;
               rsp_a_q     <= p_a;
@@ -419,6 +422,15 @@ module sxrv_ptw #(
   assign req_ready_o = (state == S_IDLE) & mode_sv39_i;
   assign mem_valid_o = (state == S_REQ);
   assign mem_addr_o  = pte_addr;
+  always_ff @(posedge clk_i) begin
+    if (mem_valid_o && mem_ready_i && $test$plusargs("xlat_trace"))
+      $display("PTW REQ addr=%016h level=%0d", pte_addr, level_q);
+    if (state == S_WAIT && mem_rvalid_i && $test$plusargs("xlat_trace"))
+      $display("PTW RSP data=%016h resp=%0d", mem_rdata_i, mem_rresp_i);
+    if (state == S_DECIDE && $test$plusargs("xlat_trace"))
+      $display("PTW DEC level=%0d pte=%016h bad=%0d leaf=%0d ptr=%0d ppn=%0h",
+               level_q, pte_q, pte_bad, is_leaf, is_pointer, p_ppn);
+  end
   // A drain is not busy in the sense the caller cares about (it will produce no answer), but it
   // is not idle either: a second request must not be accepted until the old read is gone.
   assign busy_o      = (state != S_IDLE);

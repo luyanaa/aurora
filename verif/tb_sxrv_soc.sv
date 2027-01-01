@@ -88,7 +88,9 @@ module tb_sxrv_soc;
   // traps the program took, then the first and second `scause`. The control is that the two faults
   // the matrix requires - a load page fault (13) and a store page fault (15) - are what happened.
   localparam logic [63:0] SSTAT_ADDR = 64'h0000_0000_8000_1010;
-  localparam logic [63:0] SSTAT_EXPECT = 64'h0000_0000_0000_0F0D_02;
+  // SSTAT now packs three traps (causes 13, 15 and 13 from the vector translation control)
+  // in bits 31:8 and the trap count in bits 7:0.
+  localparam logic [63:0] SSTAT_EXPECT = 64'h0000_0000_0D0F_0D03;
   // The vector-state image's status and result windows.
   localparam logic [63:0] VSV_ADDR = 64'h0000_0000_8000_1020;
   localparam logic [63:0] VS_OUT    = 64'h0000_0000_8000_3400;
@@ -127,8 +129,8 @@ module tb_sxrv_soc;
   localparam logic [63:0] ORDER_BAD  = 64'h0000_0000_8000_4000;
   localparam logic [63:0] ORDER_PASS = 64'h4F52_4445_525F_4F4B;
   // The Linux-shaped recovery kernel (soc_urecov.S): S-mode handler walks the page
-  // table on a U-mode load/store page fault, and recovers a U-mode vector access fault
-  // at vstart=128 from the faulting base.
+  // table on a U-mode load/store page fault, and recovers a U-mode vector page fault
+  // at vstart=128 (Sv39 cause 13 at tval=0x81000000) from the faulting base.
   localparam logic [63:0] UREC_STAT        = 64'h0000_0000_8000_1010;
   localparam logic [63:0] UREC_TLOG        = 64'h0000_0000_8000_5000;
   localparam logic [63:0] UREC_OLD         = 64'h0000_0000_8000_2000;
@@ -138,6 +140,34 @@ module tb_sxrv_soc;
   localparam logic [63:0] UREC_OUT         = 64'h0000_0000_8000_6000;
   localparam logic [63:0] UREC_PT_L0       = 64'h0000_0000_8000_A000;
   localparam logic [63:0] UREC_PASS        = 64'h5552_4543_4F56_5F4B;
+  // The vector-translation integration kernel (soc_xlate.S): same VA/different ASID,
+  // supervisor-page faults, cross-page non-contiguous vector load/store, masked-off
+  // tail into an unmapped page, sfence.vma invalidation after a leaf rewrite, and a
+  // translated non-idempotent device-window store with prestart.
+  localparam logic [63:0] XL_STAT       = 64'h0000_0000_8000_1010;
+  localparam logic [63:0] XL_LOG        = 64'h0000_0000_8000_6000;
+  localparam logic [63:0] XL_PASS       = 64'h584C_4154_455F_4F4B;
+  localparam logic [63:0] XL_SHARED     = 64'h0000_0000_8002_0000;
+  localparam logic [63:0] XL_PA_A       = 64'h0000_0000_8001_2000;
+  localparam logic [63:0] XL_PA_B       = 64'h0000_0000_8001_3000;
+  localparam logic [63:0] XL_OUT_A1     = 64'h0000_0000_8008_0000;
+  localparam logic [63:0] XL_OUT_A2     = 64'h0000_0000_8008_1000;
+  localparam logic [63:0] XL_OUT_A3     = 64'h0000_0000_8008_2000;
+  localparam logic [63:0] XL_SLOAD      = 64'h0000_0000_8002_8000;
+  localparam logic [63:0] XL_SSTORE     = 64'h0000_0000_8002_9000;
+  localparam logic [63:0] XL_CROSS_L    = 64'h0000_0000_8004_0000;
+  localparam logic [63:0] XL_CROSS_R_PA = 64'h0000_0000_8004_8000;
+  localparam logic [63:0] XL_STORE_L_PA = 64'h0000_0000_8005_0000;
+  localparam logic [63:0] XL_STORE_R_PA = 64'h0000_0000_8005_8000;
+  localparam logic [63:0] XL_MASK_L     = 64'h0000_0000_8006_0000;
+  localparam logic [63:0] XL_MASK_SRC   = 64'h0000_0000_8006_2000;
+  localparam logic [63:0] XL_MASK_OUT   = 64'h0000_0000_8006_3000;
+  localparam logic [63:0] XL_REMAP      = 64'h0000_0000_8006_4000;
+  localparam logic [63:0] XL_PA_OLD     = 64'h0000_0000_8006_4000;
+  localparam logic [63:0] XL_PA_NEW     = 64'h0000_0000_8006_5000;
+  localparam logic [63:0] XL_OUT_RM1    = 64'h0000_0000_8008_3000;
+  localparam logic [63:0] XL_OUT_RM2    = 64'h0000_0000_8008_4000;
+  localparam logic [63:0] XL_DEV_SRC    = 64'h0000_0000_8006_9000;
   // The two result arrays the vector unit stores: A + B = 3 at DATA_ADDR + 0x800 and
   // A + 2B = 5 at DATA_ADDR + 0x200, eight elements each, written by vse64 and therefore in
   // memory with no cache in the way. These are what this testbench checks. A scalar copy of the
@@ -403,6 +433,11 @@ module tb_sxrv_soc;
   logic [1:0]            vec_rresp, vec_bresp;
   logic                  vec_rlast;
 
+  // Device / non-idempotent physical window shared with the memory model: writes in
+  // [0x7000_0000, 0x7000_1000) are side effects counted by the bench and serialized by the HBLSU.
+  localparam logic [63:0] DEV_BASE  = 64'h0000_0000_7000_0000;
+  localparam logic [63:0] DEV_LIMIT = 64'h0000_0000_7000_1000;
+
   // The gather's depth, from the command line so one binary per depth and no source edit: the unit's
   // own parameter defaults to 4, which is what the shipped design uses (reports/15 section 15.88).
 `ifndef SXRV_HOLSU_OUT
@@ -414,10 +449,44 @@ module tb_sxrv_soc;
       .REGS      (sxrv_pkg::VRF_REGS),
       .ELEMS     (sxrv_pkg::VL_ELEMS / LANES),
       .AXI_DATA_W(VEC_DW),
-      .AXI_ID_W  (VEC_ID_W)
+      .AXI_ID_W  (VEC_ID_W),
+      .XLAT_EN   (1'b1),
+      .NONIDEM_BASE (DEV_BASE),
+      .NONIDEM_LIMIT(DEV_LIMIT)
   ) i_vec (
       .clk_i             (clk),
       .rst_ni            (rst_n),
+`ifdef SXRV_CVXIF
+      // The scalar core's translation authority (overlay patch 0005). The vector side reads it:
+      // effective data privilege (MPRV applied), the translate bit, satp root/ASID, SUM, MXR and
+      // the whole-cache sfence pulse. CVA6 does not retain sfence operands, so every fence is
+      // applied as an all-ASID invalidation.
+      .xlat_en_i         (auth_translate),
+      .xlat_asid_i       (auth_asid[8:0]),
+      .xlat_priv_i       (auth_data_priv),
+      .xlat_sum_i        (auth_sum),
+      .xlat_mxr_i        (auth_mxr),
+      .xlat_satp_ppn_i   (auth_satp_ppn),
+      .xlat_mode_sv39_i  (auth_translate),
+      .sfence_valid_i    (auth_sfence),
+      .sfence_asid_i     (9'd0),
+      .sfence_all_asids_i(1'b1),
+      .sfence_vaddr_i    (1'b0),
+      .sfence_page_i     (64'd0),
+`else
+      .xlat_en_i         (1'b0),
+      .xlat_asid_i       (9'd0),
+      .xlat_priv_i       (2'b01),
+      .xlat_sum_i        (1'b0),
+      .xlat_mxr_i        (1'b0),
+      .xlat_satp_ppn_i   (44'd0),
+      .xlat_mode_sv39_i  (1'b0),
+      .sfence_valid_i    (1'b0),
+      .sfence_asid_i     (9'd0),
+      .sfence_all_asids_i(1'b0),
+      .sfence_vaddr_i    (1'b0),
+      .sfence_page_i     (64'd0),
+`endif
       .disp_valid_i      (vec_disp_valid),
       .disp_ready_o      (vec_disp_ready),
       .disp_req_i        (vec_disp_req),
@@ -540,6 +609,7 @@ module tb_sxrv_soc;
   logic                pre_we;
   logic [63:0]         pre_addr, pre_data;
   logic [63:0]         peek_addr, peek_data;
+  logic [31:0]         dev_wr_beats, dev_wr_bursts;
 
   // The memory model's two knobs: the latency from an accepted read to its first beat, and how many
   // reads each port holds. Both are run-time so that one build can measure a sweep; the defaults are
@@ -555,6 +625,8 @@ module tb_sxrv_soc;
       .P1_DATA_W(VEC_DW),
       .P1_ID_W  (VEC_ID_W),
       .ADDR_W   (64),
+      .DEV_BASE (DEV_BASE),
+      .DEV_LIMIT(DEV_LIMIT),
       .P0_RD_SLOTS(8),
       .P1_RD_SLOTS(8)
   ) i_mem (
@@ -628,7 +700,9 @@ module tb_sxrv_soc;
       .pre_addr_i  (pre_addr),
       .pre_data_i  (pre_data),
       .peek_addr_i (peek_addr),
-      .peek_data_o (peek_data)
+      .peek_data_o (peek_data),
+      .dev_wr_beats_o (dev_wr_beats),
+      .dev_wr_bursts_o(dev_wr_bursts)
   );
 
   // ---------------------------------------------------------------------------
@@ -686,6 +760,30 @@ module tb_sxrv_soc;
       end
     end
   end
+  // Device / non-idempotent store observations for the xlate kernel.
+  int unsigned xl_nonidem_aw;
+  int unsigned xl_nonidem_out_cyc;
+  int unsigned xl_nonidem_aw_pend_bad;
+  int unsigned xl_nonidem_aw_while_out;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      xl_nonidem_aw          <= 0;
+      xl_nonidem_out_cyc     <= 0;
+      xl_nonidem_aw_pend_bad <= 0;
+      xl_nonidem_aw_while_out <= 0;
+    end else begin
+      if (i_vec.i_hblsu.aw_fire && i_vec.i_hblsu.st_aw_nonidem)
+        xl_nonidem_aw <= xl_nonidem_aw + 1;
+      if (i_vec.i_hblsu.nonidem_out_q)
+        xl_nonidem_out_cyc <= xl_nonidem_out_cyc + 1;
+      if (i_vec.i_hblsu.aw_fire && i_vec.i_hblsu.st_aw_nonidem &&
+          (i_vec.i_hblsu.st_b_pend != '0))
+        xl_nonidem_aw_pend_bad <= xl_nonidem_aw_pend_bad + 1;
+      if (i_vec.i_hblsu.aw_fire && i_vec.i_hblsu.nonidem_out_q)
+        xl_nonidem_aw_while_out <= xl_nonidem_aw_while_out + 1;
+    end
+  end
+
   // ---------------------------------------------------------------------------
   // Where the cycles go, per operation class
   //
@@ -2038,6 +2136,57 @@ module tb_sxrv_soc;
     $display("filled urecov OLD/NEW and the unmapped-page sentinel");
   endtask
 
+  // The vector-translation integration kernel's inputs. Back-door writes happen before
+  // reset is released, so no dirty D$ line can hide them from the page walker or a
+  // vector load.
+  task automatic xlate_poke_word(input logic [63:0] addr, input logic [63:0] data);
+    @(negedge clk);
+    pre_we   = 1'b1;
+    pre_addr = addr;
+    pre_data = data;
+  endtask
+
+  task automatic fill_xlate_inputs();
+    // The shared VA's two physical pages carry different markers in every element.
+    for (int unsigned e = 0; e < 16; e++) begin
+      xlate_poke_word(XL_PA_A + 64'(e) * 64'd8, 64'hAAAA_0000_0000_0000 + 64'(e));
+      xlate_poke_word(XL_PA_B + 64'(e) * 64'd8, 64'hBBBB_0000_0000_0000 + 64'(e));
+    end
+    // The supervisor-page store target must stay untouched after its cause-15 trap.
+    xlate_poke_word(XL_SSTORE, 64'h1122_3344_5566_7788);
+    // Cross-page source: elements 0..7 in the first page's last 64 bytes, elements
+    // 8..15 at the non-contiguous second physical page's first 64 bytes.
+    for (int unsigned e = 0; e < 8; e++)
+      xlate_poke_word(XL_CROSS_L + 64'hFC0 + 64'(e) * 64'd8,
+                      64'hC000_0000_0000_0000 + 64'(e));
+    for (int unsigned e = 8; e < 16; e++)
+      xlate_poke_word(XL_CROSS_R_PA + 64'(e - 8) * 64'd8,
+                      64'hC000_0000_0000_0000 + 64'(e));
+    // Destination pages carry sentinels around the two beat positions that may change.
+    xlate_poke_word(XL_STORE_L_PA,           64'hEEEE_EEEE_EEEE_EEEE);
+    xlate_poke_word(XL_STORE_L_PA + 64'hFB8, 64'hEEEE_EEEE_EEEE_EEEE);
+    xlate_poke_word(XL_STORE_R_PA + 64'h100, 64'hEEEE_EEEE_EEEE_EEEE);
+    // Masked load: source of the compare lives in a mapped page; the selected page
+    // holds the eight values the masked read must fill, and the output page gets them.
+    for (int unsigned e = 0; e < 16; e++)
+      xlate_poke_word(XL_MASK_SRC + 64'(e) * 64'd8, 64'(e));
+    for (int unsigned e = 0; e < 8; e++)
+      xlate_poke_word(XL_MASK_L + 64'hFC0 + 64'(e) * 64'd8,
+                      64'hD000_0000_0000_0000 + 64'(e));
+    xlate_poke_word(XL_MASK_OUT + 64'h100, 64'hEEEE_EEEE_EEEE_EEEE);
+    // Remap test: OLD page and NEW page have different values in every element.
+    for (int unsigned e = 0; e < 4; e++) begin
+      xlate_poke_word(XL_PA_OLD + 64'(e) * 64'd8, 64'h0A00 + 64'(e));
+      xlate_poke_word(XL_PA_NEW + 64'(e) * 64'd8, 64'h0B00 + 64'(e));
+    end
+    // Device source: 256 elements across four lanes for the translated prestart store.
+    for (int unsigned e = 0; e < 256; e++)
+      xlate_poke_word(XL_DEV_SRC + 64'(e) * 64'd8, 64'h1000 + 64'(e));
+    @(negedge clk);
+    pre_we = 1'b0;
+    $display("filled xlate ASID/cross/mask/remap/device inputs");
+  endtask
+
   // ---------------------------------------------------------------------------------------------
   // What a line coalescer would buy on this index, computed from the index and nothing else
   //
@@ -2286,7 +2435,7 @@ module tb_sxrv_soc;
 
   // Linux-shaped recovery: U-mode scalar load and store page faults are delegated to
   // an S-mode handler that writes the leaf PTE, flushes the D$ and issues sfence.vma
-  // before returning to the same PC; a U-mode vector load access fault at vstart=128 is
+  // before returning to the same PC; a U-mode vector load page fault at vstart=128 is
   // recovered by the same handler changing the base. The bench checks the three-entry
   // trap log, both new PTEs, the probe store, the merged vector array and U-mode status.
   task automatic run_urecov_kernel();
@@ -2342,14 +2491,14 @@ module tb_sxrv_soc;
 
     peek_addr = UREC_TLOG + 64'd64;
     #1;
-    chk("urecov trap 2 is cause 5 (vector load access fault)", peek_data == 64'd5);
+    chk("urecov trap 2 is cause 13 (vector load page fault)", peek_data == 64'd13);
     peek_addr = UREC_TLOG + 64'd72;
     #1;
     chk("urecov trap 2 mepc is in the U-mode text page",
         (peek_data >= 64'h0000_0000_8000_0000) && (peek_data < 64'h0000_0000_8000_1000));
     peek_addr = UREC_TLOG + 64'd80;
     #1;
-    chk("urecov trap 2 tval is the end-of-memory beat",
+    chk("urecov trap 2 tval is the first element of the unmapped page",
         peek_data == 64'h0000_0000_8100_0000);
     peek_addr = UREC_TLOG + 64'd88;
     #1;
@@ -2393,6 +2542,164 @@ module tb_sxrv_soc;
       end
     end
     chk("the recovered vector load preserved prestart and loaded the new body", bad == 0);
+  endtask
+
+  // Vector-translation integration: checks every first-phase row at SoC level. The
+  // program's own controls are the trap log, the two ASID outputs, the non-contiguous
+  // page targets, the masked output, the remap outputs and the device counters.
+  task automatic run_xlate_kernel();
+    int unsigned i, bad;
+    logic [63:0] exp;
+    for (i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+    chk("the xlate kernel reached its trap loop", same_pc_count > 50);
+    for (i = 0; i < 4000000; i++) begin
+      @(negedge clk);
+      if (vec_empty && (vec_count == 5'd0)) break;
+    end
+    chk("the vector queue drained after the xlate kernel", vec_empty && (vec_count == 5'd0));
+
+    peek_addr = XL_STAT;
+    #1;
+    chk("the xlate kernel completed", peek_data == XL_PASS);
+    peek_addr = FAIL_ADDR;
+    #1;
+    chk("the xlate kernel reported no unexpected trap", peek_data == 64'd0);
+
+    // Exactly the two U-mode supervisor-page faults were logged.
+    peek_addr = XL_LOG;
+    #1;
+    chk("xlate trap 0 is cause 13 (U load from a supervisor page)", peek_data == 64'd13);
+    peek_addr = XL_LOG + 64'd8;
+    #1;
+    chk("xlate trap 0 epc is inside the U-mode text page",
+        (peek_data >= 64'h0000_0000_8000_0000) && (peek_data < 64'h0000_0000_8000_1000));
+    peek_addr = XL_LOG + 64'd16;
+    #1;
+    chk("xlate trap 0 tval is the supervisor-page load address", peek_data == XL_SLOAD);
+    peek_addr = XL_LOG + 64'd24;
+    #1;
+    chk("xlate trap 0 recorded vstart = 0", peek_data == 64'd0);
+
+    peek_addr = XL_LOG + 64'd32;
+    #1;
+    chk("xlate trap 1 is cause 15 (U store to a supervisor page)", peek_data == 64'd15);
+    peek_addr = XL_LOG + 64'd40;
+    #1;
+    chk("xlate trap 1 epc is inside the U-mode text page",
+        (peek_data >= 64'h0000_0000_8000_0000) && (peek_data < 64'h0000_0000_8000_1000));
+    peek_addr = XL_LOG + 64'd48;
+    #1;
+    chk("xlate trap 1 tval is the supervisor-page store address", peek_data == XL_SSTORE);
+    peek_addr = XL_LOG + 64'd56;
+    #1;
+    chk("xlate trap 1 recorded vstart = 0", peek_data == 64'd0);
+
+    peek_addr = XL_LOG + 64'd64;
+    #1;
+    chk("xlate logged exactly two traps (masked-off tail and cross-page loads did not fault)",
+        peek_data == 64'd0);
+
+    // The supervisor-page store target was not written.
+    peek_addr = XL_SSTORE;
+    #1;
+    chk("the U-mode faulting store left the supervisor page untouched",
+        peek_data == 64'h1122_3344_5566_7788);
+
+    // Same VA / different ASID: A, B, then A again. The last load proves the TLB did
+    // not return the ASID-2 entry cached under the same virtual address.
+    bad = 0;
+    for (int unsigned e = 0; e < 16; e++) begin
+      exp = 64'hAAAA_0000_0000_0000 + 64'(e);
+      peek_addr = XL_OUT_A1 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+      peek_addr = XL_OUT_A3 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+      exp = 64'hBBBB_0000_0000_0000 + 64'(e);
+      peek_addr = XL_OUT_A2 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+    end
+    chk("same VA with ASID 1/2/1 reads A/B/A from different physical pages", bad == 0);
+
+    // Cross-page vector load/store: both destination physical pages hold the values,
+    // and the untouched sentinels prove the pages were not spuriously addressed.
+    bad = 0;
+    for (int unsigned e = 0; e < 8; e++) begin
+      exp = 64'hC000_0000_0000_0000 + 64'(e);
+      peek_addr = XL_STORE_L_PA + 64'hFC0 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+    end
+    for (int unsigned e = 8; e < 16; e++) begin
+      exp = 64'hC000_0000_0000_0000 + 64'(e);
+      peek_addr = XL_STORE_R_PA + 64'(e - 8) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+    end
+    chk("cross-page vector load/store translated both pages to their non-contiguous PAs", bad == 0);
+    peek_addr = XL_STORE_L_PA;
+    #1;
+    chk("cross-page store left the first destination page head untouched",
+        peek_data == 64'hEEEE_EEEE_EEEE_EEEE);
+    peek_addr = XL_STORE_L_PA + 64'hFB8;
+    #1;
+    chk("cross-page store left the first destination page pre-beat sentinel untouched",
+        peek_data == 64'hEEEE_EEEE_EEEE_EEEE);
+    peek_addr = XL_STORE_R_PA + 64'h100;
+    #1;
+    chk("cross-page store left the second destination page tail sentinel untouched",
+        peek_data == 64'hEEEE_EEEE_EEEE_EEEE);
+
+    // Masked load over an unmapped second page: elements 0..7 are loaded, 8..15 are
+    // the agnostic fill and no translation exception was taken.
+    bad = 0;
+    for (int unsigned e = 0; e < 16; e++) begin
+      if (e < 8) exp = 64'hD000_0000_0000_0000 + 64'(e);
+      else       exp = 64'hFFFF_FFFF_FFFF_FFFF;
+      peek_addr = XL_MASK_OUT + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+    end
+    chk("masked-off elements into the unmapped page completed without fault", bad == 0);
+
+    // sfence.vma invalidation: vector and scalar paths both read OLD before and NEW after.
+    bad = 0;
+    for (int unsigned e = 0; e < 4; e++) begin
+      exp = 64'h0A00 + 64'(e);
+      peek_addr = XL_OUT_RM1 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+      exp = 64'h0B00 + 64'(e);
+      peek_addr = XL_OUT_RM2 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+    end
+    chk("the vector loads read OLD before the leaf rewrite and NEW after sfence.vma", bad == 0);
+    peek_addr = XL_OUT_RM1 + 64'h100;
+    #1;
+    exp = 64'h0A00;
+    chk("the scalar load cached OLD before the leaf rewrite", peek_data == exp);
+    peek_addr = XL_OUT_RM2 + 64'h100;
+    #1;
+    exp = 64'h0B00;
+    chk("the scalar load read NEW after the handler's sfence.vma", peek_data == exp);
+
+    // Translated non-idempotent device store of 256 elements with prestart = 8: one
+    // 512-bit beat (elements 0..7 of lane 0) is wholly below vstart and is trimmed;
+    // the four lane bursts serialize on the device's B responses.
+    chk("the translated device store trimmed the prestart beat: 31 beats in 4 lane bursts",
+        (dev_wr_beats == 32'd31) && (dev_wr_bursts == 32'd4));
+    chk("the HBLSU classified all four device bursts by their translated physical address",
+        xl_nonidem_aw == 4);
+    chk("the non-idempotent outstanding latch asserted during the device store",
+        xl_nonidem_out_cyc > 0);
+    chk("no non-idempotent address phase was accepted while a previous B was pending",
+        (xl_nonidem_aw_pend_bad == 0) && (xl_nonidem_aw_while_out == 0));
   endtask
 
   // Interrupt/fault ordering, speculative VIQ kill on trap, and older-vector
@@ -2813,9 +3120,10 @@ module tb_sxrv_soc;
         (kernel_name != "indep16") && (kernel_name != "smode") &&
         (kernel_name != "vs") && (kernel_name != "ctx") && (kernel_name != "trap") &&
         (kernel_name != "irq") && (kernel_name != "order") &&
-        (kernel_name != "ulen") && (kernel_name != "urecov")) begin
+        (kernel_name != "ulen") && (kernel_name != "urecov") &&
+        (kernel_name != "xlate")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, ulen, gather, chain, indep, smode, vs, ctx, trap, irq, order, urecov)",
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, ulen, gather, chain, indep, smode, vs, ctx, trap, irq, order, urecov, xlate)",
                kernel_name);
     end
 
@@ -2831,6 +3139,8 @@ module tb_sxrv_soc;
       fill_stream_inputs();
     if (kernel_name == "urecov")
       fill_urecov_inputs();
+    if (kernel_name == "xlate")
+      fill_xlate_inputs();
     if (kernel_name == "gather") begin
       fill_gather_inputs();
       report_gather_lines();
@@ -2848,6 +3158,8 @@ module tb_sxrv_soc;
       run_trap_kernel();
     end else if (kernel_name == "urecov") begin
       run_urecov_kernel();
+    end else if (kernel_name == "xlate") begin
+      run_xlate_kernel();
     end else if (kernel_name == "irq") begin
       run_irq_kernel();
     end else if (kernel_name == "order") begin
@@ -2858,18 +3170,17 @@ module tb_sxrv_soc;
       run_stream_kernel(1'b0, 1'b0);
     end else if (kernel_name == "smode") begin
       // Supervisor mode with Sv39 and a page table that maps the code and the flag page but not the
-      // arrays (reports/15 section 15.101's predecessor, 15.100). The program's own controls have
-      // already run by the time the array can be compared: it takes a load page fault on A and a
-      // store page fault on C through the *scalar* core, and then runs the vector loop on the same
-      // unmapped addresses. So the array comparison below is the witness - translation is live for
-      // the core and absent for the vector path - and SSTAT is the control that says the first half
-      // really happened rather than being skipped by a machine that faults on nothing.
+      // array pages. The program takes a load page fault on A and a store page fault on C through
+      // the scalar core, then a vector load page fault on unmapped page 3 through the shared
+      // translation fabric, then maps the array pages and runs the vector loop through translated
+      // addresses. The array comparison below witnesses the mapped loop, and SSTAT records all
+      // three faults so a machine that ignores either translation path fails the control.
       run_stream_kernel(1'b0, 1'b0);
       peek_addr = SSTAT_ADDR;
       #1;
       $display("smode: page faults as recorded by the program = %016h (expected %016h)",
                peek_data, SSTAT_EXPECT);
-      chk("the scalar controls faulted: 2 traps, load page fault then store page fault",
+      chk("the scalar and vector controls faulted: 3 traps, causes 13, 15, 13",
           peek_data == SSTAT_EXPECT);
     end else if ((kernel_name == "stream") || (kernel_name == "len") ||
                  (kernel_name == "ulen") || (kernel_name == "indep") ||
@@ -2970,13 +3281,23 @@ module tb_sxrv_soc;
       chk("authority: the ulen image never translates", auth_translate_cycles == 0);
     end
     if (kernel_name == "urecov") begin
-      // M->U, then U->S/S->U three times (two delegated page faults and one vector
-      // access fault), with translation live in U and S and sfence.vma issued by the
-      // handler on every demand PTE.
+      // M->U, then U->S/S->U three times (two delegated scalar page faults and one
+      // vector page fault), with translation live in U and S and sfence.vma issued by
+      // the handler on every demand PTE.
       chk("authority: the urecov image turns translation on", auth_translate_cycles > 0);
       chk("authority: the urecov image reaches U-mode and S-mode",
           auth_priv_log == "USUSUSU");
       chk("authority: the urecov handler issues sfence.vma", auth_sfence_pulses > 0);
+    end
+    if (kernel_name == "xlate") begin
+      // M setup enters U; four U-to-M traps (two commands and two supervisor-page
+      // faults) and a final remap command return to U each time.
+      chk("authority: the xlate image turns translation on", auth_translate_cycles > 0);
+      chk("authority: the xlate image alternates U and M for traps",
+          auth_priv_log == "UMUMUMUMUMU");
+      chk("authority: the xlate setup and handler issue sfence.vma", auth_sfence_pulses >= 2);
+      chk("authority: the xlate image ends on the first page-table root",
+          auth_satp_ppn == 44'h80070);
     end
     if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
         (kernel_name == "gather") || (kernel_name == "smoke")) begin

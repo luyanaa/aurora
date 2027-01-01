@@ -73,7 +73,7 @@ module sxrv_l2tlb #(
     output logic [ASID_W-1:0]     ptw_asid_o,
     input  logic                  ptw_rsp_valid_i,
     input  logic [PPN_W-1:0]      ptw_rsp_ppn_i,
-    input  logic [2:0]            ptw_rsp_perm_i,   // {R, W, X}
+    input  logic [2:0]            ptw_rsp_perm_i,   // bit0 R, bit1 W, bit2 X
     input  logic                  ptw_rsp_u_i,
     input  logic                  ptw_rsp_g_i,
     input  logic                  ptw_rsp_a_i,
@@ -134,6 +134,16 @@ module sxrv_l2tlb #(
   logic [2:0][1:0]       pend_priv;
   logic [2:0]            pend_sum, pend_mxr;
   logic [2:0]            rsp_valid;
+  // An all-ASID fence cancels the page currently under service as well as clearing the
+  // entries: the walker is flushed on the same event, so a page in flight must not leave
+  // the cache waiting for a response that was dropped. A selective fence keeps the walk.
+  logic                  clear_all;
+  logic                  cancel_work;
+  assign clear_all   = flush_i || (sfence_valid_i && sfence_all_asids_i);
+  // Any fence cancels a walk under service: a page filled after the fence's page-table stores
+  // could otherwise leave a pre-fence translation in the cache. A selective fence still only
+  // removes the entries it names.
+  assign cancel_work = flush_i || sfence_valid_i;
   logic [2:0][PPN_W-1:0] rsp_ppn;
   logic [2:0][1:0]       rsp_size;
   logic [2:0][3:0]       rsp_cause;
@@ -201,7 +211,12 @@ module sxrv_l2tlb #(
     end
   end
 
-  assign req_ready_o = ~pend & ~rsp_valid;
+  // No lookup is accepted in the cycle a fence or flush is applied: a hit produced in that
+  // cycle would be a translation the caller just asked to forget. Gating the ready output (and
+  // not only the state register) keeps the unit waiting instead of believing it was accepted.
+  logic fence_any;
+  assign fence_any   = sfence_valid_i || flush_i;
+  assign req_ready_o = ~pend & ~rsp_valid & {3{~fence_any}};
 
   // ---------------------------------------------------------------------------
   // Sv39 canonical form, checked before the lookup
@@ -258,7 +273,7 @@ module sxrv_l2tlb #(
       S_WAIT: if (ptw_rsp_valid_i) state_n = S_IDLE;
       default: state_n = S_IDLE;
     endcase
-    if (flush_i) state_n = S_IDLE;
+    if (cancel_work) state_n = S_IDLE;
   end
 
   // ---------------------------------------------------------------------------
@@ -314,6 +329,10 @@ module sxrv_l2tlb #(
       // Accept new lookups.
       for (int unsigned p = 0; p < 3; p++) begin
         if (accept[p]) begin
+          if ($test$plusargs("xlat_trace"))
+            $display("L2TLB accept p=%0d va=%016h asid=%0d priv=%0d st=%0d hit=%0d hc=%0d",
+                     p, req_vaddr_i[p], req_asid_i[p], req_priv_i[p], req_is_store_i[p],
+                     hit[p], hit_cause[p]);
           if (req_priv_i[p] == 2'b11) perf_m_req <= perf_m_req + 32'd1;
           if (noncanonical[p]) begin
             // A page fault of the access's own kind, and nothing is filled: the cache must not
@@ -354,6 +373,10 @@ module sxrv_l2tlb #(
       // Fill and answer every port waiting on this page (the merge path).
       if ((state == S_WAIT) && ptw_rsp_valid_i) begin
         fill_way = rr;
+        if ($test$plusargs("xlat_trace"))
+          $display("L2TLB fill pvaddr=%016h pasid=%0d fault=%0d ppn=%0h perl=%0d size=%0d",
+                   page_vaddr, page_asid, ptw_rsp_fault_i, ptw_rsp_ppn_i,
+                   ptw_rsp_perm_i, ptw_rsp_size_i);
         // A walk that *failed* fills nothing. It answers the ports waiting on the page - they are
         // owed their fault - but the entry must not be learned: a page with no valid PTE, or one
         // whose PTE the bus could not deliver, would otherwise become a cache hit for the next
@@ -394,13 +417,29 @@ module sxrv_l2tlb #(
       end
 
       // SFENCE.VMA. An ASID-specific fence leaves global entries alone; an all-ASID
-      // fence takes everything. Pending fills are dropped either way: their page may
-      // have been remapped while the walk was in flight.
-      if (sfence_valid_i || flush_i) begin
-        if (flush_i || sfence_all_asids_i) begin
+      // fence takes everything. A walk in flight is abandoned by any fence (its page may
+      // have been remapped while the walker was running), but a port that was waiting on
+      // that walk is still owed an answer or its LSU waits forever. The answer is the
+      // access's own page fault: its translation is no longer valid and the caller retries
+      // against the post-fence tables. A hard flush (trap/kill) abandons everything because
+      // the caller is being flushed by the same event and no answer is wanted.
+      if (flush_i) begin
+        ent_valid <= '0;
+        pend      <= '0;
+        rsp_valid <= '0;
+        perf_sfence <= perf_sfence + 32'd1;
+      end else if (sfence_valid_i) begin
+        for (int unsigned p = 0; p < 3; p++) begin
+          if (pend[p]) begin
+            rsp_valid[p] <= 1'b1;
+            rsp_ppn[p]   <= '0;
+            rsp_size[p]  <= 2'd0;
+            rsp_cause[p] <= pend_is_store[p] ? 4'd15 : 4'd13;
+          end
+        end
+        pend <= '0;
+        if (clear_all) begin
           ent_valid <= '0;
-          pend      <= '0;
-          rsp_valid <= '0;
         end else begin
           for (int unsigned w = 0; w < WAYS; w++) begin
             if (!ent_g[w] && (ent_asid[w] == sfence_asid_i)

@@ -2043,6 +2043,70 @@ module tb_hblsu_env #(
     check("a mask that clears the second page does not fault on it", ok);
     check("and no burst is issued for it", (meas_rbursts == 1) && (meas_rbeats == 2));
 
+    // ---- masked-off leading page. The only selected elements are 16..23, which live in the
+    // second page; page 0x2000 (the page of elements 0..15) is unmapped. A translation range
+    // taken from the operation's start instead of the mask-selected span would fault there.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_3000, 44'h0000_0000_000E, 2'b00, 4'd0);
+    for (int unsigned i = 0; i < 64; i++)
+      mem_poke_port(64'h0000_0000_0000_E000 + 64'(i), 8'(i));
+    fill_vreg(VREG_C, 64'hDEAD_0000_0000_0000, 64'd0);
+    mask_zero();
+    for (int unsigned e = 16; e < 24; e++) mask_bit(e, 1'b1);
+    run_op_x(1'b0, 64'h0000_0000_0000_2F80, VREG_C, 7, 1'b0, ok, 24, 1'b1, 0, 1'b1);
+    check("a mask that clears the first page does not fault on it", ok);
+    check("the leading cleared page is translated only for the selected span", xlk_n == 1);
+    check("a masked load with only second-page elements reads one beat",
+          (meas_rbursts == 1) && (meas_rbeats == 1));
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned g = 0; g < ELEMS; g++) begin
+        automatic int unsigned ge = l * ELEMS + g;
+        automatic logic [63:0] expv = 64'hFFFF_FFFF_FFFF_FFFF;
+        if ((ge >= 16) && (ge < 24))
+          for (int unsigned b = 0; b < 8; b++)
+            expv[b*8 +: 8] = 8'(8 * (ge - 16) + b);
+        if (vrf_mem[l][VREG_C][g] !== expv) bad = bad + 1;
+      end
+    check("a masked load selected only the mapped page's elements", bad == 0);
+
+    // ---- a selected element in an unmapped page faults at accept, naming the first selected
+    // element rather than the operation's base. Page 0x2000 is mapped and unused; the selected
+    // element 16 is at 0x3000 in the missing page.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_2000, 44'h0000_0000_000D, 2'b00, 4'd0);
+    mask_zero();
+    mask_bit(16, 1'b1);
+    mask_bit(17, 1'b1);
+    run_op_x(1'b0, 64'h0000_0000_0000_2F80, VREG_C, 8, 1'b1, ok, 24, 1'b1, 0, 1'b1);
+    check("a masked load into a missing selected page faults", ok);
+    check("the recall fault is cause 13", last_done.cause == 4'd13);
+    check("the masked fault names the first selected element's address",
+          last_done.tval == 64'h0000_0000_0000_3000);
+    check("the masked fault restart is the first selected element",
+          last_done.vstart == 16'd16);
+    check("nothing was addressed for the refused masked load", meas_rbursts == 0);
+
+    // ---- first selected page mapped, a later selected page missing: the mapped beat is
+    // transferred, then the fault names the first selected element of the missing beat.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_2000, 44'h0000_0000_000D, 2'b00, 4'd0);
+    for (int unsigned i = 0; i < 64; i++)
+      mem_poke_port(64'h0000_0000_0000_D000 + 64'(i), 8'(i + 1));
+    fill_vreg(VREG_C, 64'hDEAD_0000_0000_0000, 64'd0);
+    mask_zero();
+    for (int unsigned e = 0; e < 4; e++) mask_bit(e, 1'b1);
+    mask_bit(16, 1'b1);
+    mask_bit(17, 1'b1);
+    run_op_x(1'b0, 64'h0000_0000_0000_2F80, VREG_C, 9, 1'b1, ok, 24, 1'b1, 0, 1'b1);
+    check("a masked load spanning a mapped then a missing selected page faults", ok);
+    check("the late masked fault is cause 13", last_done.cause == 4'd13);
+    check("the late masked fault names the first selected element of the missing beat",
+          last_done.tval == 64'h0000_0000_0000_3000);
+    check("the late masked fault restart is that element", last_done.vstart == 16'd16);
+    check("the mapped beat was issued once before the fault",
+          (meas_rbursts == 1) && (meas_rbeats == 1));
+
     // ---- a superpage answers for both 4 KiB pages of a spanning operation, so one lookup replaces
     // two - and its virtual page-index bits [20:12] belong to the physical address, which is the
     // substitution a translator that concatenated only [11:0] would get wrong.
@@ -2057,6 +2121,124 @@ module tb_hblsu_env #(
     check("the page-index bits come from the virtual address, the page number from the mapping",
           (bad == 0) && (checked == 8 * VL_ELEMS));
     check("every burst of the superpage operation carries a physical address", axi_aw_bad == 0);
+
+    // ---- masked store trimming. The selected elements are 16..23 in the mapped page 0x3000;
+    // the operation's start page 0x2000 is missing. The beat span is trimmed to the selected
+    // beat, so only one address phase and one beat leave the unit.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_3000, 44'h0000_0000_000E, 2'b00, 4'd0);
+    for (int unsigned i = 0; i < 64; i++)
+      mem_poke_port(64'h0000_0000_0000_E000 + 64'(i), 8'hEE);
+    for (int unsigned i = 0; i < 64; i++)
+      mem_poke_port(64'h0000_0000_0000_2000 + 64'(i), 8'hEE);
+    fill_vreg(VREG_A, 64'h0000_0000_0001_4000, 64'd9);
+    mask_zero();
+    for (int unsigned e = 16; e < 24; e++) mask_bit(e, 1'b1);
+    run_op_x(1'b1, 64'h0000_0000_0000_2F80, VREG_A, 10, 1'b0, ok, 24, 1'b1, 0, 1'b1);
+    check("a masked store that clears the first page does not fault on it", ok);
+    check("the masked store trims its span to the selected beat",
+          (meas_wbursts == 1) && (meas_wbeats == 1) && (meas_bresps == 1));
+    check("the masked store asks for only the selected page", xlk_n == 1);
+    bad = 0;
+    for (int unsigned i = 0; i < 64; i++) begin
+      automatic logic [7:0] b, want;
+      want = 8'((64'h0000_0000_0001_4000 + 64'(16 + i / 8) * 64'd9) >> ((i % 8) * 8));
+      mem_peek_port(64'h0000_0000_0000_E000 + 64'(i), b);
+      if (b !== want) bad = bad + 1;
+    end
+    check("the trimmed masked store wrote only selected bytes physically", bad == 0);
+    bad = 0;
+    for (int unsigned i = 0; i < 64; i++) begin
+      automatic logic [7:0] b;
+      mem_peek_port(64'h0000_0000_0000_2000 + 64'(i), b);
+      if (b !== 8'hEE) bad = bad + 1;
+    end
+    check("the cleared first page was never written", bad == 0);
+
+    // ---- a selected element in a missing page on the store side: cause 15, precise tval and
+    // vstart, no address phase at all.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_2000, 44'h0000_0000_000D, 2'b00, 4'd0);
+    mask_zero();
+    mask_bit(16, 1'b1);
+    mask_bit(17, 1'b1);
+    run_op_x(1'b1, 64'h0000_0000_0000_2F80, VREG_A, 11, 1'b1, ok, 24, 1'b1, 0, 1'b1);
+    check("a masked store into a missing selected page faults", ok);
+    check("the recall store fault is cause 15", last_done.cause == 4'd15);
+    check("the masked store fault names the first selected element",
+          last_done.tval == 64'h0000_0000_0000_3000);
+    check("the masked store fault restart is that element", last_done.vstart == 16'd16);
+    check("a refused masked store issues no address phase", meas_wbursts == 0);
+
+    // ---- an all-zero mask translates nothing and faults on nothing, even with no mapping at all.
+    xmap_clear();
+    mask_zero();
+    run_op_x(1'b0, 64'h0000_0000_0000_F000, VREG_C, 12, 1'b0, ok, 24, 1'b1, 0, 1'b1);
+    check("an empty masked load to an unmapped page completes without a fault", ok);
+    check("an empty masked load translates nothing and moves nothing",
+          (xlk_n == 0) && (meas_rbursts == 0));
+    run_op_x(1'b1, 64'h0000_0000_0000_F000, VREG_A, 13, 1'b0, ok, 24, 1'b1, 0, 1'b1);
+    check("an empty masked store to an unmapped page completes without a fault", ok);
+    check("an empty masked store translates nothing and writes nothing",
+          (xlk_n == 0) && (meas_wbursts == 0));
+
+    // ---- LMUL = 2 masked store/load whose second register pass has no selected element: the
+    // mask phase hands over to translation only for the non-empty pass, and the empty pass moves
+    // no data and asks for no mapping. Page 0x3000 covers both passes so only the lookup count
+    // distinguishes a skipped pass from a mapped one.
+    xmap_clear();
+    xmap_set(0, 64'h0000_0000_0000_3000, 44'h0000_0000_000E, 2'b00, 4'd0);
+    for (int unsigned i = 0; i < 64; i++)
+      mem_poke_port(64'h0000_0000_0000_E000 + 64'(i), 8'hCC);
+    for (int unsigned i = 0; i < 128; i++)
+      mem_poke_port(64'h0000_0000_0000_E400 + 64'(i), 8'hEE);
+    fill_vreg(VREG_A, 64'h0000_0000_0002_4000, 64'd7);
+    fill_vreg(VREG_B, 64'h0000_0000_0002_8000, 64'd5);
+    mask_zero();
+    for (int unsigned e = 0; e < 8; e++) mask_bit(e, 1'b1);
+    run_op_x(1'b1, 64'h0000_0000_0000_3000, VREG_A, 14, 1'b0, ok, 256,
+             1'b1, 0, 1'b1, 2, VREG_B, 0);
+    check("LMUL2 masked store with an empty second pass completes", ok);
+    check("LMUL2 masked store translates only the non-empty pass",
+          (xlk_n == 1) && (meas_wbursts == 1) && (meas_wbeats == 1));
+    bad = 0;
+    for (int unsigned i = 0; i < 64; i++) begin
+      automatic logic [7:0] b, want;
+      want = 8'((64'h0000_0000_0002_4000 + 64'(i / 8) * 64'd7) >> ((i % 8) * 8));
+      mem_peek_port(64'h0000_0000_0000_E000 + 64'(i), b);
+      if (b !== want) bad = bad + 1;
+    end
+    check("LMUL2 masked store wrote the selected pass physically", bad == 0);
+    bad = 0;
+    for (int unsigned i = 0; i < 128; i++) begin
+      automatic logic [7:0] b;
+      mem_peek_port(64'h0000_0000_0000_E400 + 64'(i), b);
+      if (b !== 8'hEE) bad = bad + 1;
+    end
+    check("LMUL2 masked store left the empty pass untouched", bad == 0);
+
+    for (int unsigned i = 0; i < 64; i++)
+      mem_poke_port(64'h0000_0000_0000_E000 + 64'(i), 8'(i + 3));
+    fill_vreg(VREG_C, 64'hDEAD_0000_0000_0000, 64'd0);
+    fill_vreg(VREG_D, 64'hDEAD_0000_0000_0000, 64'd0);
+    run_op_x(1'b0, 64'h0000_0000_0000_3000, VREG_C, 15, 1'b0, ok, 256,
+             1'b1, 0, 1'b1, 2, VREG_D, 0);
+    check("LMUL2 masked load with an empty second pass completes", ok);
+    check("LMUL2 masked load translates only the non-empty pass",
+          (xlk_n == 1) && (meas_rbursts == 1) && (meas_rbeats == 1));
+    bad = 0;
+    for (int unsigned l = 0; l < LANES; l++)
+      for (int unsigned g = 0; g < ELEMS; g++) begin
+        automatic int unsigned ge = l * ELEMS + g;
+        automatic logic [63:0] expv = 64'hFFFF_FFFF_FFFF_FFFF;
+        if (ge < 8)
+          for (int unsigned b = 0; b < 8; b++)
+            expv[b*8 +: 8] = 8'(8 * ge + b + 3);
+        if (vrf_mem[l][VREG_C][g] !== expv) bad = bad + 1;
+        if (vrf_mem[l][VREG_D][g] !== 64'hFFFF_FFFF_FFFF_FFFF) bad = bad + 1;
+      end
+    check("LMUL2 masked load wrote selected elements and left the empty pass agnostic", bad == 0);
+
 
     // ---- vl = 0 moves nothing, so it translates nothing and cannot fault on a page it never
     // touches - even with nothing mapped anywhere.

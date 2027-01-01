@@ -6281,3 +6281,165 @@ remaining layout gather work is now a separately observable target for the Tile 
 Unit rather than being folded into the segmented result.  `make lint` is rc 0
 (`lint_counters.log`); the segmented/unsegmented U-mode check and focused unit benches are
 unchanged by the plumbing.
+
+## 21.69 Vector address translation, masked translation and non-idempotent stores
+
+Until this section the vector backend was an AXI master that used physical addresses:
+the scalar core translated, the vector and indexed units did not, and the U-mode vector
+recovery test in §21.66 recovered from a bus access error after the fact.  This section
+attaches HBLSU and HOLSU to a shared translation fabric inside `sxrv_backend` and enables
+the non-idempotent store rule that the HBLSU unit bench already checked.
+
+### 21.69.1 The shared fabric
+
+`sxrv_l2tlb` and `sxrv_ptw` are elaborated once in `sxrv_backend`, behind `XLAT_EN`
+(default `0`, so standalone vector benches keep their physical behaviour and elaborate no
+fabric).  The fabric has three request ports: port 0 is tied off for a future DMA
+consumer, port 1 is the HBLSU `xlk_*` request (VA, ASID, direction), and port 2 is the
+HOLSU request through a bridge adapter that reconstructs the full VA from HOLSU's 52-bit
+VPN request and supplies direction/context.  `XLAT_EN = 1` also sets HOLSU `BYPASS = 0`
+and connects the authority ports.  The SoC wires the authority from CVA6 overlay patch
+0005: `xlat_en_i = auth_translate`, `xlat_priv_i = auth_data_priv`, `xlat_sum_i =
+auth_sum`, `xlat_mxr_i = auth_mxr`, `xlat_satp_ppn_i = auth_satp_ppn`,
+`xlat_asid_i = auth_asid[8:0]`, `xlat_mode_sv39_i = auth_translate`, and
+`sfence_valid_i` from CVA6's global `sfence.vma` pulse.  Privilege/SUM/MXR/satp come from
+the scalar core's effective data-access view (MPRV/MPP applied); the vector units supply
+VA, ASID and load/store direction.  The permission packing is one convention at every
+consumer: bit 0 = R, bit 1 = W, bit 2 = X; `sxrv_ptw` drives `rsp_perm_o = {X, W, R}`.
+
+Two CVA6 overlay fixes were needed for the integration tests, both test-only:
+`0012-tlb-mmode-multi-hit.patch` gates the iTLB one-hit assertion while translation is
+off (`!s_st_enbl_i`, M-mode matching makes the ASID field don't-care so two legal
+ASID-tagged entries can both match); `0013-translate-export-mmode-gate.patch` gates the
+exported `sxrv_translate_o` with `ld_st_priv_lvl_csr_ex != M`, because the CSR file's
+registered translation enable lags one cycle behind the privilege change into an M-mode
+trap.  Both are applied by `soc-target`, and `scripts/apply_overlay.py --check` verifies
+all 13 patches with `deps/cva6` untouched.
+
+The backend AXI channels carry the PTW.  `PTW_RID` is all ones; AR is an arbiter with a
+lock and PTW priority when selected, with per-source `arready`; the R channel filters on
+RID so vector units never see a PTW beat, and the PTW selects its PTE word from the full
+bus window at `pte_addr[5:3]`.  A `flush_i` hard-clears TLB entries, pending requests and
+responses.  Any `sfence_valid_i` cancels an in-flight walk, stops new acceptance during
+the fence, preserves selective/global entry rules, and converts waiting `pend[p]` ports
+into load/store page-fault responses (13/15).  The backend also flushes the PTW on
+`kill || sfence_valid_i`.
+
+### 21.69.2 Masked-off elements and late translation faults
+
+The HBLSU now defers `xlat_start` until the predicate/mask has been resolved (`mk_done`,
+plus one defer cycle for a masked multi-pass restart), and translates only the
+mask-selected `[first_i, last_i]` span through `xl_mask_base_c` / `xl_mask_last_c` /
+`xl_mask_has_c`.  When the mask selects no element the translation is skipped entirely;
+a masked store trims its beat span to `st_mask_first_c` / `st_mask_end_c`; a fault is
+attributed to the first active element (`first_active_idx` / `first_active`), so an
+unmapped page beyond the last selected element cannot raise a translation exception.
+Unmasked/baseline traffic is unchanged.  A late translation fault (after some beats
+were issued) sets `err_xlat_q` / `err_cause_q` / `err_tval_q` / `err_vstart_q`, stops new
+AR/AW, waits for outstanding bursts to close, then completes cause 13/15; the existing
+prestart/`xl_first_q` and `pass_floor_global_c` vstart behaviour is retained.
+
+The focused HBLSU bench grew from 407 to **512 / 0** checks (`hblsu_run_m3.log`,
+`make sim-hblsu-restart` 47 / 0 in `hblsu_restart_final1.log`): masked leading page no
+fault, masked store trimming leading/trailing unmapped pages and physical bytes, selected
+missing page load/store cause 13/15 with precise tval/vstart, empty mask skips
+translation, and the LMUL2 masked second pass is empty and skipped.  Holsu translation
+context, flush, superpage folding and cause/size propagation are unit-checked at
+**133 / 0** (`holsu_run_m.log`), the peripheral bench at **66 / 0**
+(`per_run_m.log`), and `make lint` rc 0 (`lint_final1.log`).
+
+### 21.69.3 Non-idempotent stores in the backend and SoC
+
+Backend and core expose `NONIDEM_BASE` / `NONIDEM_LIMIT` to HBLSU; the HBLSU predicate
+tests the translated physical address when translation is on
+(`st_aw_nonidem = addr_nonidem(xl_map_on ? xl_paddr : st_aw_vaddr)`), holds
+`axi_awvalid_o` while a non-idempotent store has a B pending (`st_b_pend != 0`), and
+latches `nonidem_out_q` on `aw_fire`; the untranslated candidate gate stays as before.
+`sxrv_soc_mem` gained a device window (`DEV_BASE = 0x7000_0000`, `DEV_LIMIT =
+0x7000_1000`): device writes do not store into the RAM array, and the model counts
+`dev_beats_o` / `dev_bursts_o` (per port and aggregate).  `tb_sxrv_soc` defines the
+window, passes `NONIDEM_BASE`/`NONIDEM_LIMIT` to `i_vec` and `i_mem`, and monitors
+`i_vec.i_hblsu.aw_fire`, `st_aw_nonidem`, `st_b_pend` and `nonidem_out_q`
+hierarchically.
+
+### 21.69.4 The first-phase integration test
+
+`verif/toolchain/soc/soc_xlate.S` is a U-mode program under M-mode trap control.  Its
+Sv39 roots map a U code page and test result pages; two roots (`ASID 1` and `ASID 2`)
+map the same VA `0x8002_0000` to different PAs (`0x8001_2000` / `0x8001_3000`); a
+supervisor-only leaf covers VA `0x8002_8000` / `0x8002_9000`; two non-contiguous
+destination page pairs cover the cross-page store; pages `0x8006_0000`/`0x8006_2000`/
+`0x8006_3000` cover a masked load whose second page `0x8006_1000` is unmapped; page
+`0x8006_4000` is remapped by the handler's leaf rewrite plus `sfence.vma`; and VA
+`0x8006_8000` aliases the physical device window `0x7000_0000`.  The handler logs
+`{cause, epc, tval, vstart}` per trap and returns to U-mode.  The testbench fills the
+source pages at the physical addresses and checks results, trap log, authority and the
+device counters.
+
+| first-phase row | test | measured result |
+|---|---|---|
+| same VA, different ASID, different PA | U load A (ASID 1), switch root B (ASID 2) without sfence, load B, switch back to A, load A | A/B/A read `0xAAAA_...` / `0xBBBB_...` / `0xAAAA_...` from `0x8001_2000` / `0x8001_3000`; authority log `priv=UMUMUMUMUMU asid 1->2->1`, `sfence=2`, `satp_ppn=0x80070` |
+| U-mode access to a supervisor page | U loads VA `0x8002_8000`, stores VA `0x8002_9000` | trap log `cause=13 epc=0x80000324 tval=0x80028000 vstart=0` and `cause=15 epc=0x80000334 tval=0x80029000 vstart=0`; faulting store left `0x1122_3344_5566_7788` untouched |
+| cross-page vector load/store | 16×e64 load from VA `0x8004_0FC0` mapped to `0x8004_0000`/`0x8004_8000`; store to VA `0x8004_2FC0` mapped to `0x8005_0000`/`0x8005_8000` | both destination physical pages hold `0xC000_...` elements 0..7 at `+0xFC0` and 8..15 at tail page; page head/pre-beat/tail sentinels untouched |
+| mid-vector page-fault recovery | the aligned unmapped-tail recovery in `soc-urecov` (§21.66) plus `soc-xlate`'s mapped cross-page and masked-tail checks | `soc-urecov` 31 / 0: vector fault `id=3 tval=81000000`, `priv=USUSUSU translate_cycles=4917 sfence=3`, pre-start + body recovery checked.  `soc-xlate` records no third trap (only the two supervisor faults). |
+| masked-off elements must not fault | 16×e64 masked load from VA `0x8006_0FC0` with `vmsleu.vx` selecting values 0..7; page `0x8006_1000` unmapped | no translation exception; output elements 0..7 = `0xD000_...` + index, masked ones = agnostic all-ones; trap log entry 2 is cause 0 |
+| `sfence.vma` invalidates old translation | handler rewrites leaf of VA `0x8006_4000` (`PA 0x8006_4000 -> 0x8006_5000`) and executes `sfence.vma`; U re-reads via vector and scalar | vector reads OLD before / NEW after (`0x0A00+e` / `0x0B00+e`); scalar witness at `+0x100` also OLD then NEW |
+| prestart does not duplicate device side effects | U 256-element e64 translated device store to VA `0x8006_8000` with `vstart=8` (alias of `0x7000_0000`); 8 elements per 512-bit beat, four lanes | device model counted `dev_wr_beats=31`, `dev_wr_bursts=4` (first lane beat 0 wholly below vstart trimmed), HBLSU classified all four bursts by translated PA (`nonidem_aw=4`), `nonidem_out` active 39 cycles, `pend_bad=0`, `while_out=0` |
+
+`make soc-xlate` passes **37 / 0** (`soc_xlate_final1.log`): kernel completion
+`0x584C4154455F4F4B`, no unexpected trap (`FAIL_ADDR = 0`), exactly two trap entries
+(cause 13/15 supervisor pages, epcs in U text, tvals equal to the source addresses,
+vstart 0, entry 2 cause 0), all data checks, the authority summary, and the four
+device/non-idempotent checks.  Other
+SoC kernels were re-run on the same `soc-build` after the translation changes:
+`soc-sim` 25 / 0, `soc-stream` 11 / 0, `soc-satp` 11 / 0, `soc-smode` 13 / 0,
+`soc-urecov` 31 / 0 (4132-word golden; authority `priv=USUSUSU`,
+`translate_cycles=4917`, `sfence=3`, `satp_ppn=0x80000c`), `soc-order` 18 / 0
+(unmapped scalar page 4 stays a fault while mapped pages 2/3/5 let the vector path
+translate; trap_cycle 4959, no younger vector retire or beat before the trap),
+`soc-trap` 21 / 0, `soc-irq` 41 / 0, `soc-ctx` 12 / 0, `soc-vs` 12 / 0,
+`soc-dual` 12 / 0, `soc-pipe` 11 / 0, `soc-chain` 9 / 0, `soc-indep` 9 / 0,
+`soc-gather` 11 / 0, `soc-len` 9 / 0, `soc-ulen` 11 / 0.  `soc_order.S` and
+`soc_order_store.S` gained identity leaves for pages 2/3/5 (page 4 stays unmapped) and
+their goldens were regenerated; `soc_stream.S` -DSMODE and `soc_urecov.S` goldens were
+regenerated for the mapped-leaf changes.  `make soc-build` rc 0 (`soc_build_clean1.log`).
+
+### 21.69.5 DMA and Matrix virtual-address policy (defined separately)
+
+The DMA descriptor address (`dma.2d`/matrix-stream descriptor and its row bases) and the
+matrix unit's operand/destination addresses remain **physical** path addresses.  They are
+not attached to the scalar/vector translation fabric and do not consume `satp`/ASID/
+`sfence.vma`; the fabric's port 0 is explicitly tied off, and the DMA and matrix AXI
+masters bypass the TLB.  The policy is therefore: HBLSU loads/stores and HOLSU indexed
+transfers translate through the shared `sxrv_l2tlb`/`sxrv_ptw` under the scalar core's
+effective data privilege; DMA/Matrix traffic is issued with physical addresses chosen by
+software (identity-mapped buffers or explicit physical placement), and a future
+virtually-addressed DMA or matrix stream will need its own context register/port,
+which is the reason port 0 exists.  This is a defined policy, not an accidental
+omission: the translation diagram's four consumers are satisfied as scalar LSU (CVA6's
+own DTLB), HBLSU and HOLSU (shared L2 TLB/PTW), and DMA/Matrix (explicit physical
+context, tied off).
+
+### 21.69.6 Boundaries
+
+* **CVA6's `sfence.vma` is a global pulse**, not selective, so any fence clears all
+  entries in `sxrv_l2tlb` (coarser than the ISA, never wrong); the ASID isolation test
+  therefore switches roots without a fence and relies on the ASID tag match, not on
+  selective fence behaviour.
+* **ASID width**: CVA6 exports a 16-bit ASID, the shared TLB/HOLSU take the low 9 bits
+  (`xlat_asid_i = auth_asid[8:0]`).  Two distinct 16-bit ASIDs that share the low 9 bits
+  would alias; the bench uses ASID 1 and 2.
+* **Privilege changes and M-mode**: the one-cycle lag in the registered translation
+  enable is masked by overlay patch 0013; without it the export can be 1 for the first
+  M-mode cycle.  The patch is a CSR-export gate, not a vector-memory change.
+* **Superpages, MPRV, SUM/MXR** are wired through the context; only the four root/leaf
+  shapes above are exercised at SoC level.  The 512-key/long Linux context switch is
+  covered by `soc-ctx`/`soc-stream`/`soc-urecov` in their existing shapes, not by a real
+  Linux kernel.
+* **Device side effects**: the SoC device model counts AW bursts and W beats and
+  refuses RAM storage for the device window; it is not a model of a real peripheral's
+  non-idempotent state.  The HBLSU serialization check is hierarchical (`pend_bad=0`,
+  `while_out=0`) on the same cycles where `nonidem_aw=4`.
+* **No target-level timing/power** is claimed for the translation fabric; it is
+  elaborated and verified functionally, and the standalone benches elaborate it only
+  under `XLAT_EN`.

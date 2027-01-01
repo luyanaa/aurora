@@ -63,6 +63,15 @@ _start:
     sd      t0, 0(s0)
     li      t0, (0x80001 << 10) | 0xCF
     sd      t0, 8(s0)
+    # Pages the vector instructions and their trap witness use: OLD data (page 2),
+    # witness (page 3), younger store target (page 5). The shared translation fabric
+    # now translates the vector path too, so these must be mapped; page 4 stays unmapped.
+    li      t0, (0x80002 << 10) | 0xCF
+    sd      t0, 16(s0)
+    li      t0, (0x80003 << 10) | 0xCF
+    sd      t0, 24(s0)
+    li      t0, (0x80005 << 10) | 0xCF
+    sd      t0, 40(s0)
 
     fence   rw, rw
     fence.i

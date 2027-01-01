@@ -93,7 +93,8 @@ CORE := $(PKG) rtl/sxrv/sxrv_rat.sv rtl/sxrv/sxrv_viq.sv rtl/sxrv/sxrv_vcsr.sv \
         rtl/sxrv/sxrv_mx_tilemap.sv rtl/sxrv/sxrv_mx_block.sv \
         rtl/sxrv/sxrv_mx_bridge.sv rtl/sxrv/sxrv_mx_feed.sv rtl/sxrv/sxrv_mxu.sv \
         rtl/sxrv/sxrv_mx_group.sv rtl/sxrv/sxrv_mx_stream.sv \
-        rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
+        rtl/sxrv/sxrv_hblsu.sv rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_xlate.sv \
+        rtl/sxrv/sxrv_l2tlb.sv rtl/sxrv/sxrv_ptw.sv rtl/sxrv/sxrv_axi_ram.sv \
         rtl/sxrv/sxrv_dma.sv rtl/sxrv/sxrv_dma_axi.sv \
         rtl/sxrv/sxrv_backend.sv rtl/sxrv/sxrv_core.sv
 
@@ -123,7 +124,7 @@ SOC_DEFS   ?=
         tc-encodings enc-manifest enc-gen-check sim-enc-manifest sim-diff-random spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
-        soc-prog-ulen soc-ulen soc-prog-urecov soc-urecov \
+        soc-prog-ulen soc-ulen soc-prog-urecov soc-urecov soc-prog-xlate soc-xlate \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
         soc-prog-irq soc-irq soc-prog-order soc-order sim-cvxif-wb ppa-repair \
@@ -1222,6 +1223,16 @@ soc-prog-urecov:
 
 soc-urecov: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_urecov.hex +kernel=urecov +osd=4 +max_cycles=4000000
+
+# Vector-translation integration: same VA/different ASID, U-mode supervisor-page
+# faults, cross-page non-contiguous vector load/store, masked-off last page, sfence
+# invalidation after a leaf rewrite, and translated non-idempotent device store
+# with prestart. See verif/toolchain/soc/soc_xlate.S.
+soc-prog-xlate:
+	@./scripts/build_soc_prog.sh soc_xlate
+
+soc-xlate: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_xlate.hex +kernel=xlate +osd=4 +max_cycles=4000000
 
 # The per-retired-instruction differential (reports/15 section 15.85). `sim-diff` compares the array
 # a kernel leaves in memory; this compares the stream that produced it, every PC in order and every

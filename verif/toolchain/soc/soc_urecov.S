@@ -9,11 +9,12 @@
 #      The retried load reads the sentinel the testbench placed in that page.
 #   2. scalar store to an unmapped page (VA 0x80006F00) -> cause 15 (store page fault);
 #      the handler writes the leaf PTE for VPN0=6 and resumes; the store completes.
-#   3. vector load with base 0x80FFFC00 -> the last element's beat is the end of the
-#      SoC memory (0x81000000), a load access fault cause 5 with vstart = 128; the
-#      handler changes the base register to 0x80002400 and resumes at the same PC.
-#      The hardware continues at vstart=128, so elements 0..127 keep the OLD data and
-#      128..255 read NEW.
+#   3. vector load with base 0x80FFFC00 -> elements 0..127 live in a 2 MiB leaf that
+#      maps 0x80E00000..0x80FFFFFF; element 128 starts at 0x81000000, whose L1 entry
+#      is invalid, so it is a Sv39 load page fault (cause 13, tval=0x81000000) with
+#      vstart = 128.  The handler changes the base register to 0x80002400 and resumes
+#      at the same PC.  The hardware continues at vstart=128, so elements 0..127 keep
+#      the OLD data and 128..255 read NEW.
 #
 # The handler runs in S-mode from a separate 4 KiB page (0x80008000) with U=0; the
 # user text page (0x80000000) has U=1.  It flushes the write-back D$ and issues
@@ -82,6 +83,13 @@ _start:
     slli    t0, t0, 10
     ori     t0, t0, 0x01
     sd      t0, 0(s0)
+
+    # L1[7] is a 2 MiB leaf covering VA 0x80E00000..0x80FFFFFF (identity PA 0x80E00000),
+    # so the first 128 elements of the vector access at 0x80FFFC00 translate through a
+    # superpage and the fault falls on the next 4 KiB page at 0x81000000.
+    li      s0, PT_L1
+    li      t0, (0x80E00 << 10) | 0xD7
+    sd      t0, (7 * 8)(s0)
 
     # L0 leaves.  Page 0 (user text) U|R|W|X|A|D = 0xDF.  Pages 1 (flags) and 2 (OLD/NEW)
     # U|R|W|A|D = 0xD7.  Page 5 (trap log), page 8 (S handler text, U=0), page 10 (the L0
@@ -154,8 +162,9 @@ probe_load:
 probe_store:
     sd      a2, 0(a1)
 
-    # (3) vector load over the end of memory: cause 5, vstart = 128.  The handler sets
-    # a0 = BASE_NEW and returns; the retry resumes at element 128.
+    # (3) vector load over an unmapped page: Sv39 page fault cause 13 at tval=0x81000000,
+    # vstart = 128.  The handler sets a0 = BASE_NEW and returns; the retry resumes at
+    # element 128.
     li      a4, 256
     vsetvli a5, a4, e64, m1, ta, ma
     li      a1, OLD_ADDR
@@ -220,6 +229,10 @@ urecov_handler:
     j       s_fail
 
 handle_pf:
+    # The vector recovery trap is a page fault at the first element of the unmapped
+    # second page (0x81000000): rewrite the base instead of demand-mapping the page.
+    li      t4, 0x81000000
+    beq     t2, t4, handle_vfault
     # Map the faulting page with a 4 KiB leaf whose PPN is stval>>12 and U|R|W|A|D.
     # VPN0 is bits 20:12 of the faulting virtual address.
     srli    t4, t2, 12

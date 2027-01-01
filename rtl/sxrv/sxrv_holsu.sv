@@ -176,7 +176,24 @@ module sxrv_holsu #(
     input  logic                  ptw_req_ready_i,
     input  logic                  ptw_rsp_valid_i,
     input  logic [PPN_W-1:0]      ptw_rsp_ppn_i,
+    input  logic [1:0]            ptw_rsp_size_i,
     input  logic                  ptw_rsp_fault_i,
+    input  logic [3:0]            ptw_rsp_cause_i,
+    // Translation context supplied by the shared L2 TLB's owner. `xlat_en_i` is the
+    // CVA6-derived "this data access is translated" bit (already M-mode and MPRV
+    // aware); when it is low the unit is in its physical/bypass behaviour even though
+    // the vTLB logic is elaborated. `xlat_asid_i`, `xlat_priv_i`, `xlat_sum_i` and
+    // `xlat_mxr_i` are part of the vTLB entry tag together with the operation
+    // direction: a cached page only answers for the same ASID/privilege/SUM/MXR and
+    // load-vs-store context the shared TLB checked it for. `tlb_flush_i` drops the
+    // vTLB entries on an sfence or a satp root change without aborting an operation.
+    input  logic                  xlat_en_i,
+    input  logic [8:0]            xlat_asid_i,
+    input  logic [1:0]            xlat_priv_i,
+    input  logic                  xlat_sum_i,
+    input  logic                  xlat_mxr_i,
+    input  logic                  tlb_flush_i,
+    output logic                  ptw_req_store_o,
     // AXI4 master, one SEW-sized transaction per element
     output logic [AXI_ID_W-1:0]     axi_arid_o,
     output logic [31:0]             axi_araddr_o,
@@ -687,6 +704,7 @@ module sxrv_holsu #(
   logic [LANES-1:0]             xl_deny;     // a hit whose permissions forbid the access
   logic [LANES-1:0][63:0]       xl_deny_va;
   logic                         walk_fault;  // the walker answered with a page fault
+  logic [3:0]                   walk_fault_cause;
   logic [63:0]                  walk_fault_va;
   logic [15:0]                  walk_fault_elem;
   logic                         abort_req;
@@ -742,8 +760,10 @@ module sxrv_holsu #(
   // address is truncated: the simulation check at the TLB fill fails loudly when a walker
   // returns a PPN this master could not carry, instead of aliasing it silently.
   function automatic logic [31:0] phys_addr(input logic [63:0] va, input logic [PPN_W-1:0] ppn);
-    return BYPASS ? 32'(va) : 32'({ppn, va[11:0]});
+    return (BYPASS || !xlat_en_i) ? 32'(va) : 32'({ppn, va[11:0]});
   endfunction
+
+  assign ptw_req_store_o = BYPASS ? 1'b0 : op_store_q;
 
   logic [LANES-1:0][31:0] paddr_sel;
 
@@ -1071,7 +1091,11 @@ module sxrv_holsu #(
     fault_vstart_c = 16'd0;
     if (abort_req) begin
       fault_req      = 1'b1;
-      fault_cause_c  = op_store_q ? 4'd15 : 4'd13;
+      // A walker knows whether the page fault (13/15) or the PTE read erred (5/7);
+      // re-deriving the cause from the operation direction would erase that distinction.
+      fault_cause_c  = (walk_fault && (walk_fault_cause != 4'd0))
+                       ? walk_fault_cause
+                       : (op_store_q ? 4'd15 : 4'd13);
       fault_tval_c   = abort_va;
       fault_vstart_c = abort_elem;
     end else if (r_err_now) begin
@@ -1671,6 +1695,7 @@ module sxrv_holsu #(
       assign xl_deny     = '0;
       assign xl_deny_va  = '0;
       assign walk_fault    = 1'b0;
+      assign walk_fault_cause = 4'd0;
       assign walk_fault_va = '0;
       assign walk_fault_elem = '0;
       assign ptw_req_valid_o = 1'b0;
@@ -1678,13 +1703,43 @@ module sxrv_holsu #(
     end else begin : gen_vtlb
       logic [TLB_ENTRIES-1:0]            tlb_valid;
       logic [TLB_ENTRIES-1:0][VPN_W-1:0] tlb_vpn;
-      logic [TLB_ENTRIES-1:0][PPN_W-1:0] tlb_ppn;
+      logic [TLB_ENTRIES-1:0][PPN_W-1:0] tlb_ppn;      // leaf base PPN, sub-page bits cleared
+      logic [TLB_ENTRIES-1:0][1:0]       tlb_size;
       logic [TLB_ENTRIES-1:0][2:0]       tlb_perms;
+      // The access context the shared L2 TLB validated the page for: ASID, effective data
+      // privilege, SUM, MXR and the load/store direction. A hit must match all of it, or a
+      // read-only page cached for a load would answer a later store without asking the
+      // permission check again, and a U-mode access could reuse an S-mode fill.
+      localparam int unsigned CTX_W = 9 + 2 + 1 + 1 + 1;
+      logic [TLB_ENTRIES-1:0][CTX_W-1:0] tlb_ctx;
+      logic [CTX_W-1:0]                  ctx_cur;
+      logic [CTX_W-1:0]                  walk_ctx_q;
+      logic                              tlb_flush_pend;
+      assign ctx_cur = {xlat_asid_i, xlat_priv_i, xlat_sum_i, xlat_mxr_i, op_store_q};
       logic [TLB_IDX_W-1:0]              tlb_rr;
 
       logic [LANES-1:0]            hit;
       logic [LANES-1:0][PPN_W-1:0] hit_ppn;
       logic [LANES-1:0][2:0]       hit_perms;
+
+      // Superpage handling mirrors sxrv_xlate: the leaf's PPN carries no sub-page index,
+      // so a hit folds the address's own VPN bits into the physical page number. A 4 KiB
+      // leaf uses all 52 VPN bits; a 2 MiB leaf ignores the low 9 VPN bits and supplies
+      // those 9 PPN bits from the address; a 1 GiB leaf ignores the low 18 VPN bits.
+      function automatic logic [VPN_W-1:0] vpn_leaf_mask(input logic [1:0] size);
+        case (size)
+          2'b01:   vpn_leaf_mask = {VPN_W{1'b1}} << 9;
+          2'b10:   vpn_leaf_mask = {VPN_W{1'b1}} << 18;
+          default: vpn_leaf_mask = {VPN_W{1'b1}};
+        endcase
+      endfunction
+      function automatic logic [PPN_W-1:0] ppn_fold_mask(input logic [1:0] size);
+        case (size)
+          2'b01:   ppn_fold_mask = PPN_W'((1 << 9) - 1);
+          2'b10:   ppn_fold_mask = PPN_W'((1 << 18) - 1);
+          default: ppn_fold_mask = '0;
+        endcase
+      endfunction
 
       typedef enum logic [1:0] {P_IDLE, P_REQ, P_WAIT} ptw_state_e;
       ptw_state_e        ptw_state;
@@ -1704,9 +1759,12 @@ module sxrv_holsu #(
         hit_perms = '0;
         for (int unsigned l = 0; l < LANES; l++) begin
           for (int unsigned e = 0; e < TLB_ENTRIES; e++) begin
-            if (tlb_valid[e] && (tlb_vpn[e] == va_vpn[l])) begin
+            if (tlb_valid[e] &&
+                (((va_vpn[l] ^ tlb_vpn[e]) & vpn_leaf_mask(tlb_size[e])) == '0) &&
+                (tlb_ctx[e] == ctx_cur)) begin
               hit[l]       = 1'b1;
-              hit_ppn[l]   = tlb_ppn[e];
+              hit_ppn[l]   = tlb_ppn[e] |
+                             (PPN_W'(va_vpn[l]) & ppn_fold_mask(tlb_size[e]));
               hit_perms[l] = tlb_perms[e];
             end
           end
@@ -1715,9 +1773,10 @@ module sxrv_holsu #(
 
       always_comb begin
         for (int unsigned l = 0; l < LANES; l++) begin
-          xl_ok[l]         = hit[l] && ((hit_perms[l] & need_perm) == need_perm);
+          xl_ok[l]         = !xlat_en_i ||
+                             (hit[l] && ((hit_perms[l] & need_perm) == need_perm));
           xl_ppn[l]        = hit_ppn[l];
-          xl_deny[l]       = lane_run[l] && hit[l] &&
+          xl_deny[l]       = xlat_en_i && lane_run[l] && hit[l] &&
                              ((hit_perms[l] & need_perm) != need_perm) &&
                              ((lstate[l] == L_T) || (lstate[l] == L_W));
           xl_deny_va[l]    = va_sel[l];
@@ -1737,11 +1796,13 @@ module sxrv_holsu #(
           k = int'(i) - 1;
           if (xl_wait[LANE_W'(k)]) walk_lane = LANE_W'(k);
         end
+        if (!xlat_en_i) walk_start = 1'b0;
       end
 
       assign ptw_req_valid_o = (ptw_state == P_REQ);
       assign ptw_req_vpn_o   = walk_vpn_q;
       assign walk_fault      = (ptw_state == P_WAIT) && ptw_rsp_valid_i && ptw_rsp_fault_i;
+      assign walk_fault_cause = ptw_rsp_cause_i;
       assign walk_fault_va   = walk_va_q;
       assign walk_fault_elem = walk_elem_q;
 
@@ -1756,7 +1817,11 @@ module sxrv_holsu #(
           tlb_valid  <= '0;
           tlb_vpn    <= '0;
           tlb_ppn    <= '0;
+          tlb_size   <= '0;
           tlb_perms  <= '0;
+          tlb_ctx    <= '0;
+          walk_ctx_q <= '0;
+          tlb_flush_pend <= 1'b0;
           tlb_rr     <= '0;
         end else begin
           unique case (ptw_state)
@@ -1765,6 +1830,7 @@ module sxrv_holsu #(
                 // The address of the element that opens the walk is the one this unit
                 // reports if the walk faults: a byte address inside the failing page.
                 walk_vpn_q <= va_vpn[walk_lane];
+                walk_ctx_q <= ctx_cur;
                 walk_va_q  <= va_sel[walk_lane];
                 walk_elem_q <= 16'(int'(pass_q) * int'(pass_elems_q) +
                                    int'(walk_lane) * int'(lane_elems_q) +
@@ -1778,11 +1844,16 @@ module sxrv_holsu #(
             P_WAIT: begin
               if (ptw_rsp_valid_i) begin
                 ptw_state <= P_IDLE;
-                if (!ptw_rsp_fault_i) begin
+                if (!ptw_rsp_fault_i && !tlb_flush_pend) begin
                   tlb_valid[fill_idx] <= 1'b1;
                   tlb_vpn[fill_idx]   <= walk_vpn_q;
-                  tlb_ppn[fill_idx]   <= ptw_rsp_ppn_i;
+                  // The walker folds the walked address's sub-page bits into its PPN; the
+                  // base stored here clears them so the hit path can fold the *access's*
+                  // own bits for a superpage leaf.
+                  tlb_ppn[fill_idx]   <= ptw_rsp_ppn_i & ~ppn_fold_mask(ptw_rsp_size_i);
+                  tlb_size[fill_idx]  <= ptw_rsp_size_i;
                   tlb_perms[fill_idx] <= WALK_PERMS;
+                  tlb_ctx[fill_idx]   <= walk_ctx_q;
                   tlb_rr              <= TLB_IDX_W'((int'(fill_idx) + 1) % TLB_ENTRIES);
                 end
               end
@@ -1791,10 +1862,19 @@ module sxrv_holsu #(
           endcase
 
           // Flush drops translations as well as the walk, so an sfence on this unit and an
-          // sfence on sxrv_l2tlb mean the same thing.
+          // sfence on sxrv_l2tlb mean the same thing. `tlb_flush_i` is the sfence/satp event
+          // from the shared translation context: it clears the vTLB without aborting an
+          // operation, deferring the clear until the unit is idle if one is in flight.
           if (flush_i) begin
             ptw_state <= P_IDLE;
             tlb_valid <= '0;
+            tlb_flush_pend <= 1'b0;
+          end else if (tlb_flush_i) begin
+            if (!busy_q) tlb_valid <= '0;
+            else         tlb_flush_pend <= 1'b1;
+          end else if (tlb_flush_pend && !busy_q) begin
+            tlb_valid <= '0;
+            tlb_flush_pend <= 1'b0;
           end
         end
       end
