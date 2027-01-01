@@ -6443,3 +6443,68 @@ context, tied off).
 * **No target-level timing/power** is claimed for the translation fabric; it is
   elaborated and verified functionally, and the standalone benches elaborate it only
   under `XLAT_EN`.
+
+## 21.70 Tile Layout Unit: optional fixed `vmread` layouts
+
+The VMRB bridge now has an optional fixed layout conversion on `vmread.v`.  Instruction bits
+`[22:21]` (inside the existing custom-1 word, zero in the previous encoding) select the mode;
+the accumulator id, half selector and destination register keep their positions, so a zero
+layout field is bit-identical to the native operation and ordinary matrix traffic pays no
+new cost.  Values:
+
+| mode | field | operation | legality |
+|---|---|---|---|
+| native | 0 | existing half-tile row-major fill, zero-padded reduced geometry | all geometries |
+| 8 x 8 transpose | 1 | transpose every 8 x 8 block of the selected 16 x 32 half-tile in place | selected half divisible into 8 x 8 blocks (die 32 x 32 geometry) |
+| query-major pack | 2 | read the full 8 x 8 tile (both halves) and pack element `8q+k = C[k][q]` | 8 x 8 tile geometry, `half = 0` |
+| reserved | 3 | illegal instruction (cause 2) | — |
+
+The non-zero field is illegal on `vmwrite`, `vmzero` and `vmflush`; a geometry that cannot
+hold the requested layout is also a unit-level cause 2 fault with the instruction word as
+tval.  The implementation is static wiring in the bridge's fill stage: `layout_src()` maps
+the output linear word index to the staging-buffer source word (identity native, blocked
+transpose for mode 1, `c*RN+r` for mode 2), and the staging buffer is sized to the full tile
+only at the 8 x 8 geometry.  The query-major read raises the row-read limit from the half
+tile to all `RM` rows, fills 64 words into one destination register (one 8-window transfer
+instead of two half-tile transfers) and zero-pads the rest of the reduced register exactly
+as native does.  There is no generic `vrgather` or `vslide` in the path.
+
+`verif/tb_sxrv_vmrb.sv` adds B1b at the 32 x 32 geometry: half-0 and half-1 8 x 8 block
+transposes are checked word-for-word (and select the correct rows) with the same 16 row
+reads and 8 fill windows as native, `142 / 0`.  `verif/tb_sxrv_mxu.sv` adds the six
+legality cases (reserved mode, transpose pack at the 4 x 4 geometry, query-major with the
+wrong half, layout bits on the three non-read bridge forms) and passes `7 988 / 0`.
+`make enc-manifest` reports 613 standard entries, 39 SX custom entries, 0 intersections;
+`make sim-enc-manifest` passes `670 / 0`.  `make sim-mx` re-runs the bridge, tilemap, MXU
+and 32 x 32 benches (`142 / 0` for vmrb, `7 988 / 0` for mxu).  `make lint` is rc 0.
+
+### 21.70.1 Attention Softmax with query-major pack
+
+`verif/tb_sxrv_mx_attn.sv` gains `+LAY=0/1` (default 1 with `+SEG=1`).  At `+SEG=1 +LAY=1`
+the score read is one `vmread.v` layout-2 instruction into a single query-major register;
+the two half reads, the `vslideup` that joined them and the `vrgather` that transposed the
+key-major tile are removed, and the causal mask is built directly in the query-major index
+layout (element `8q+k` has key `k` and query `q`) before the same segmented Softmax and
+the value pass.  `+LAY=0` keeps the old path and reproduces the previous numbers exactly
+(186 935 cycles at NKEY 24, 490 846 at NKEY 128), which isolates the layout change.
+
+Measured (plain + causal phases together, 36 / 0 at each):
+
+| NKEY | path | cycles | `perm_cycles` | `layout_gather_cycles` | `layout_slide_cycles` | `seg_reduce` / `seg_broadcast` | bridge bytes | max P / output error |
+|---:|---|---:|---:|---:|---:|---:|---:|---|
+| 24 | `+SEG=1 +LAY=0` | 186 935 | 174 038 | 82 666 | 54 644 | 2 208 / 3 744 | 50 176 | 2.235e-08 / 2.073e-05 |
+| 24 | `+SEG=1 +LAY=1` | 159 685 | 146 942 | 68 446 | 41 768 | 2 208 / 3 744 | 37 888 | 2.235e-08 / 2.073e-05 |
+| 128 | `+SEG=1 +LAY=0` | 490 846 | 438 094 | 209 234 | 166 236 | 11 776 / 19 968 | 269 824 | 2.235e-08 / 2.073e-05 |
+| 128 | `+SEG=1 +LAY=1` | 342 627 | 291 918 | 131 730 | 97 564 | 11 776 / 19 968 | 204 288 | 2.235e-08 / 2.073e-05 |
+
+At NKEY 24 the layout pack removes 27 250 cycles (-14.6 %), 27 096 `perm_cycles` (-15.6 %),
+14 220 gather cycles (-17.2 %), 12 876 slide cycles (-23.6 %) and 12 288 bridge bytes
+(-24.5 %); the segmented reduce/broadcast attribution is unchanged.  At NKEY 128 it removes
+148 219 cycles (-30.2 %), 146 176 `perm_cycles` (-33.4 %), 77 504 gather cycles (-37.0 %),
+68 672 slide cycles (-41.3 %) and 65 536 bridge bytes (-24.3 %).  The remaining transpose
+of P back to key-major for the A1 panel is still a `vrgather` on the VRF-to-panel path and
+remains visible in `layout_gather_cycles`; a panel-side fixed transpose would be a separate
+layout mode and is not claimed here.  Both rows report the same maximum errors as the
+baseline and the same segmented counters, so the savings are layout work, not arithmetic.
+Logs: `attn_lay0b_n24.log`, `attn_lay1b_n24.log`, `attn_lay0_n128.log`,
+`attn_lay1_n128.log`.

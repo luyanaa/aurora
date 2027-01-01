@@ -61,6 +61,8 @@ module tb_sxrv_vmrb;
   mx_br_op_e          cmd_op;
   logic [2:0]         cmd_acc;
   logic               cmd_half;
+  mx_layout_e         cmd_layout;
+  mx_layout_e         next_layout;
   logic [REG_W-1:0]   cmd_vreg;
   logic [IDX_W-1:0]   cmd_idx;
   logic [XID_W-1:0]   cmd_xid;
@@ -119,6 +121,7 @@ module tb_sxrv_vmrb;
       .cmd_op_i          (cmd_op),
       .cmd_acc_id_i      (cmd_acc),
       .cmd_half_i        (cmd_half),
+      .cmd_layout_i      (cmd_layout),
       .cmd_vreg_i        (cmd_vreg),
       .cmd_idx_i         (cmd_idx),
       .cmd_xid_i         (cmd_xid),
@@ -330,6 +333,8 @@ module tb_sxrv_vmrb;
       cmd_op = MXBR_READ;
       cmd_acc = '0;
       cmd_half = 1'b0;
+      next_layout = MXLAY_NATIVE;
+      cmd_layout = MXLAY_NATIVE;
       cmd_vreg = '0;
       cmd_idx = '0;
       cmd_xid = '0;
@@ -366,6 +371,7 @@ module tb_sxrv_vmrb;
       cmd_op = op;
       cmd_acc = acc;
       cmd_half = half;
+      cmd_layout = next_layout;
       cmd_vreg = vreg;
       cmd_src_shadow = src_shadow;
       cmd_dst_slot = dst;
@@ -487,6 +493,54 @@ module tb_sxrv_vmrb;
       check("B1 vmread gearbox word order matches row-major half-tile", ok);
       check("B1 vmread never writes shadow or SRAM", !shadow_writes_seen && !sram_writes_seen);
       check("B1 vmread emits no flush notification", flush_done_count == 0);
+    end
+
+    // ---------------------------------------------------------------- B1b 8 x 8 transpose layout
+    begin
+      int unsigned cyc, rd0, fl0;
+      logic [31:0] exp;
+      bit ok;
+      int unsigned r, c, r2, c2;
+      rd0 = row_rd_count; fl0 = fill_beats;
+      for (int unsigned rr = 0; rr < RM; rr++)
+        for (int unsigned cc = 0; cc < RN; cc++)
+          src_mem[rr][cc] = 32'hA100_0000 + (rr * RN + cc);
+      for (int unsigned i = 0; i < HALF_WORDS; i++) vec_dst[i] = 32'hDEAD_BEEF;
+      next_layout = MXLAY_T8;
+      send_cmd(MXBR_READ, 3'd0, 1'b0, 6'd6, 1'b1, 2'd0, 4'd7, 16'h0111, cyc);
+      next_layout = MXLAY_NATIVE;
+      check("B1b T8 reads exactly the selected 16 rows", row_rd_count - rd0 == HALF_ROWS);
+      check("B1b T8 fills the whole register in 8 windows", fill_beats - fl0 == NWIN);
+      ok = 1'b1;
+      for (int unsigned i = 0; i < HALF_WORDS; i++) begin
+        r = i / RN; c = i % RN;
+        r2 = ((r / 8) * 8) + (c % 8);
+        c2 = ((c / 8) * 8) + (r % 8);
+        exp = 32'hA100_0000 + (r2 * RN + c2);
+        if (vec_dst[i] !== exp) begin
+          ok = 1'b0;
+          if (i < 4) $display("  B1b idx %0d got %h want %h", i, vec_dst[i], exp);
+        end
+      end
+      check("B1b T8 transposes every 8 x 8 block of the selected half", ok);
+      // Half 1: rows 16..31, transposed within each 8 x 8 block too.
+      for (int unsigned i = 0; i < HALF_WORDS; i++) vec_dst[i] = 32'hDEAD_BEEF;
+      next_layout = MXLAY_T8;
+      send_cmd(MXBR_READ, 3'd0, 1'b1, 6'd14, 1'b0, 2'd0, 4'd15, 16'h0112, cyc);
+      next_layout = MXLAY_NATIVE;
+      ok = 1'b1;
+      for (int unsigned i = 0; i < HALF_WORDS; i++) begin
+        r = i / RN; c = i % RN;
+        r2 = ((r / 8) * 8) + (c % 8);
+        c2 = ((c / 8) * 8) + (r % 8);
+        exp = 32'hA100_0000 + ((HALF_ROWS + r2) * RN + c2);
+        if (vec_dst[i] !== exp) begin
+          ok = 1'b0;
+          if (i < 4) $display("  B1b half1 idx %0d got %h want %h", i, vec_dst[i], exp);
+        end
+      end
+      check("B1b T8 half 1 selects rows 16..31 and transposes blocks", ok);
+      $display("B1b T8 cycles=%0d fill_beats=%0d", cyc, fill_beats - fl0);
     end
 
     // ---------------------------------------------------------------- B2 vmread half 1

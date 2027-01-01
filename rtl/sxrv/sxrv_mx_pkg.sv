@@ -270,6 +270,21 @@ package sxrv_mx_pkg;
     MXBR_FLUSH = 2'd3   // materialize the committed version to SRAM (vmflush.m)
   } mx_br_op_e;
 
+  // Optional fixed layout conversion for vmread.v (instruction bits [22:21]):
+  //   native  - existing row-major half-tile fill (encoding-compatible zero field)
+  //   t8      - every 8 x 8 block of the selected half-tile transposed in place
+  //   qpack8  - the full 8 x 8 tile read (both halves) and packed query-major:
+  //             element 8*q+k holds C[k][q].  Legal only at the 8 x 8 tile geometry
+  //             with half = 0.
+  // The conversion is a fixed permutation in the fill stage, not a generic gather:
+  // it is static wiring inside the bridge's staging window, and the native mode keeps
+  // its original word mapping and zero-padded reduced-geometry fill.
+  typedef enum logic [1:0] {
+    MXLAY_NATIVE = 2'd0,
+    MXLAY_T8     = 2'd1,
+    MXLAY_QPK8   = 2'd2
+  } mx_layout_e;
+
 endpackage
 
 `endif // SXRV_MX_PKG_SV

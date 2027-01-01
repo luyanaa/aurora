@@ -51,7 +51,7 @@ vmmacc.k32  31..26=0x00 14..12=0x0 6..0=0x2B  vm fmt k tile -> OP_VMMACC  FU_MXU
 dma.2d      31..26=0x00 14..12=0x1 6..0=0x2B  fields       -> OP_DMA2D   FU_DMA
 dma.wait    31..26=0x00 14..12=0x2 6..0=0x2B  tag          -> OP_DMA_WAIT
 vrgather.acc 31..26=0x00 14..12=0x3 6..0=0x2B  vd vs2 rs1   -> OP_VGATHER FU_HOLSU
-vmread.v    31..26=0x00 14..12=0x4 6..0=0x2B  vreg acc half -> OP_VMREAD  FU_MXU
+vmread.v    31..26=0x00 14..12=0x4 6..0=0x2B  vreg acc half layout -> OP_VMREAD  FU_MXU
 vmwrite.v   31..26=0x00 14..12=0x5 6..0=0x2B  vreg acc half -> OP_VMWRITE FU_MXU
 vmzero.m    31..26=0x00 14..12=0x6 6..0=0x2B  acc half     -> OP_VMZERO  FU_MXU
 vmflush.m   31..26=0x00 14..12=0x7 6..0=0x2B  acc half     -> OP_VMFLUSH FU_MXU

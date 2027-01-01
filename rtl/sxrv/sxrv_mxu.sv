@@ -369,6 +369,7 @@ module sxrv_mxu #(
   logic                store_q;
   logic [2:0]          acc_id_q;
   logic                zero_q;
+  mx_layout_e          layout_q;
   op_e                 op_q;
   logic                half_q;
   logic [REG_W-1:0]    vreg_q;
@@ -398,6 +399,7 @@ module sxrv_mxu #(
   logic        is_br_f;
   logic        is_br_cow_f;
   logic [2:0]  br_acc_f;
+  logic [1:0]  br_layout_f;
   mx_br_op_e   br_op_f;
   logic [REG_W-1:0] br_vreg_f;
   logic        is_v2p_f;
@@ -432,6 +434,21 @@ module sxrv_mxu #(
   assign is_br_f      = sxrv_pkg::sxrv_is_bridge(disp_req_i.op);
   assign is_br_cow_f  = (disp_req_i.op == OP_VMWRITE) || (disp_req_i.op == OP_VMZERO);
   assign br_acc_f     = disp_req_i.instr[17:15];
+  assign br_layout_f  = disp_req_i.instr[22:21];
+  // Fixed layout modes are a vmread.v option only. The native zero field is bit-identical
+  // to the original encoding; unknown modes, modes outside the tile geometry, and a
+  // query-major pack with half=1 are illegal instructions (cause 2) rather than silent
+  // aliases. T8 is available when the half-tile holds 8 x 8 blocks (32 x 32 die
+  // geometry); QPK8 is the 8 x 8 tile's full read.
+  localparam bit BR_T8_OK  = (((N / 2) % 8) == 0) && ((N % 8) == 0);
+  localparam bit BR_QPK8_OK = (N == 8);
+  logic br_layout_illegal_f;
+  assign br_layout_illegal_f =
+      ((br_layout_f != 2'd0) && (disp_req_i.op != OP_VMREAD)) ||
+      ((disp_req_i.op == OP_VMREAD) &&
+       ((br_layout_f == 2'd3) ||
+        ((br_layout_f == 2'd1) && !BR_T8_OK) ||
+        ((br_layout_f == 2'd2) && (!BR_QPK8_OK || disp_req_i.instr[20]))));
   assign br_op_f      = (disp_req_i.op == OP_VMREAD)  ? MXBR_READ  :
                         (disp_req_i.op == OP_VMWRITE) ? MXBR_WRITE :
                         (disp_req_i.op == OP_VMZERO)  ? MXBR_ZERO  : MXBR_FLUSH;
@@ -470,7 +487,7 @@ module sxrv_mxu #(
                             !vm_f || (zero_f && !tile_load_f) ||
                             disp_req_i.uses_mask;
   assign illegal_f = is_v2p_f ? v2p_illegal_f :
-                     is_br_f ? 1'b0 :
+                     is_br_f ? br_layout_illegal_f :
                      ((disp_req_i.op == OP_VMMACC) ? vmmacc_illegal_f : 1'b1);
 
   // vl is the column count of a matrix pass. A vl past the tile is the whole tile, and vl = 0 is the
@@ -1038,6 +1055,7 @@ module sxrv_mxu #(
       .cmd_op_i          (br_cmd_op),
       .cmd_acc_id_i      (acc_id_q),
       .cmd_half_i        (half_q),
+      .cmd_layout_i      (layout_q),
       .cmd_vreg_i        (vreg_q),
       .cmd_idx_i         (idx_q),
       .cmd_xid_i         (xid_q),
@@ -1241,6 +1259,7 @@ module sxrv_mxu #(
       zero_q       <= 1'b0;
       op_q         <= OP_NONE;
       half_q       <= 1'b0;
+      layout_q     <= MXLAY_NATIVE;
       vreg_q       <= '0;
       perf_q       <= '0;
       committed_q  <= 1'b0;
@@ -1314,6 +1333,7 @@ module sxrv_mxu #(
               zero_q   <= zero_f;
               op_q     <= disp_req_i.op;
               half_q   <= disp_req_i.instr[20];
+              layout_q <= mx_layout_e'(is_br_f ? br_layout_f : 2'd0);
               vreg_q   <= br_vreg_f;
               committed_q  <= 1'b0;
               evict_abort_q <= 1'b0;

@@ -61,6 +61,7 @@ module sxrv_mx_bridge #(
     input  sxrv_mx_pkg::mx_br_op_e      cmd_op_i,
     input  logic [2:0]                  cmd_acc_id_i,
     input  logic                        cmd_half_i,
+    input  sxrv_mx_pkg::mx_layout_e     cmd_layout_i,
     input  logic [$clog2(REGS)-1:0]     cmd_vreg_i,
     input  logic [sxrv_pkg::IDX_W-1:0]  cmd_idx_i,
     input  logic [sxrv_pkg::XID_W-1:0]  cmd_xid_i,
@@ -120,6 +121,10 @@ module sxrv_mx_bridge #(
 
   localparam int unsigned HALF_ROWS  = RM / 2;
   localparam int unsigned HALF_WORDS = HALF_ROWS * RN;
+  // The query-major pack reads both halves of an 8 x 8 tile in one operation, so the
+  // staging buffer is the full tile at that geometry and the half otherwise.
+  localparam bit          QPK8_GEOM  = (RM == 8) && (RN == 8);
+  localparam int unsigned STAGE_WORDS = QPK8_GEOM ? (RM * RN) : HALF_WORDS;
   localparam int unsigned WORDS_PER_LANE = 2 * ELEMS;             // SEW-32 words per lane
   localparam int unsigned WINDOW_WORDS   = 2 * sxrv_pkg::VRF_FILL_GRANS; // 16 words per 512b
   localparam int unsigned NWIN       = WORDS_PER_LANE / WINDOW_WORDS;
@@ -149,13 +154,14 @@ module sxrv_mx_bridge #(
   sxrv_mx_pkg::mx_br_op_e    op_q;
   logic [2:0]                acc_q;
   logic                      half_q;
+  mx_layout_e                layout_q;
   logic [REG_W-1:0]          vreg_q;
   logic [sxrv_pkg::IDX_W-1:0] idx_q;
   logic [sxrv_pkg::XID_W-1:0] xid_q;
   logic                      src_shadow_q;
   logic [SB-1:0]             dst_slot_q;
 
-  logic [31:0]               stage_q [0:HALF_WORDS-1];
+  logic [31:0]               stage_q [0:STAGE_WORDS-1];
   logic [WIN_W-1:0]          win_q;
   logic [ROW_W-1:0]          row_q;
   logic [CNT_W-1:0]          issued_q;
@@ -193,8 +199,15 @@ module sxrv_mx_bridge #(
     rd_base   = '0;
     wr_base   = '0;
     if (state_q == ST_RD_ROWS) begin
-      row_limit = CNT_W'(HALF_ROWS);
-      rd_base   = half_q ? ROW_W'(HALF_ROWS) : ROW_W'(0);
+      // A query-major pack reads the whole 8 x 8 tile (both halves) into the staging
+      // buffer; every other layout reads the selected half exactly as before.
+      if (layout_q == MXLAY_QPK8) begin
+        row_limit = CNT_W'(RM);
+        rd_base   = ROW_W'(0);
+      end else begin
+        row_limit = CNT_W'(HALF_ROWS);
+        rd_base   = half_q ? ROW_W'(HALF_ROWS) : ROW_W'(0);
+      end
     end else if (state_q == ST_CP_ROWS) begin
       // The half not selected by `half_q` is copied unchanged from the committed version.
       row_limit = CNT_W'(HALF_ROWS);
@@ -213,6 +226,39 @@ module sxrv_mx_bridge #(
   // returned row during that middle cycle. The last row is the one with no next request.
   assign last_capture  = pend_q && !issue_row &&
                          (captured_q == CNT_W'(int'(row_limit) - 1));
+
+  // ------------------------------------------------------------------ fixed layout permutation
+  // For a fill word at output linear position `o` (relative to the half/full staging
+  // tile), return the staging word it reads. Native is the identity. The 8 x 8 block
+  // transpose maps (r,c) to (r/8*8 + c%8, c/8*8 + r%8) inside each 8 x 8 block of the
+  // half tile; the query-major pack maps output row q, column k to source row k,
+  // column q of the full 8 x 8 tile. Both permutations are involutions, so the same
+  // map is its own inverse for the fill side.
+  function automatic int unsigned layout_src(input logic [1:0] lay,
+                                              input int unsigned o);
+    int unsigned r, c, r2, c2;
+    begin
+      r  = o / RN;
+      c  = o % RN;
+      r2 = ((r / 8) * 8) + (c % 8);
+      c2 = ((c / 8) * 8) + (r % 8);
+      if (lay == MXLAY_T8)
+        return r2 * RN + c2;
+      else if (lay == MXLAY_QPK8)
+        return c * RN + r;
+      else
+        return o;
+    end
+  endfunction
+
+  // Number of destination words this read actually carries (the rest of the destination
+  // register windows are zero-filled, exactly as native padding).
+  int unsigned fill_words_c;
+  always_comb begin
+    fill_words_c = HALF_WORDS;
+    if (layout_q == MXLAY_QPK8)
+      fill_words_c = RM * RN;
+  end
 
   // ------------------------------------------------------------------ drain window mask
   logic [LANES-1:0] drain_active;
@@ -234,6 +280,38 @@ module sxrv_mx_bridge #(
   end
   assign drain_any = |drain_active;
 
+  // ------------------------------------------------------------------ VRF fill outputs
+  // Kept in its own combinational block: the fill data path depends only on the transfer
+  // state, layout mode and staging buffer, while the row/drain outputs below also read the
+  // drain handshake. Splitting the two avoids a false combinational loop through the VRF
+  // readiness signals.
+  always_comb begin
+    int unsigned fill_o;
+    fill_en_o      = '0;
+    fill_reg_o     = vreg_q;
+    fill_elem_o    = '0;
+    fill_data_o    = '0;
+    fill_be_o      = '0;
+    fill_o         = 0;
+    if (!flush_i && (state_q == ST_FILL)) begin
+      fill_en_o    = fill_pending_q;
+      fill_reg_o   = vreg_q;
+      fill_elem_o  = ELEM_W'(int'(win_q) * sxrv_pkg::VRF_FILL_GRANS);
+      for (int unsigned l = 0; l < LANES; l++) begin
+        fill_be_o[l] = {FILL_BYTES{1'b1}};
+        for (int unsigned w = 0; w < WINDOW_WORDS; w++) begin
+          fill_o = int'(l) * int'(WORDS_PER_LANE) +
+                   int'(win_q) * int'(WINDOW_WORDS) + int'(w);
+          if (fill_o < fill_words_c)
+            fill_data_o[l][w * 32 +: 32] =
+              stage_q[layout_src(layout_q, fill_o)];
+          else
+            fill_data_o[l][w * 32 +: 32] = 32'd0;
+        end
+      end
+    end
+  end
+
   // ------------------------------------------------------------------ combinational outputs
   always_comb begin
     row_rd_en_o    = 1'b0;
@@ -244,11 +322,6 @@ module sxrv_mx_bridge #(
     row_wr_id_o    = acc_q;
     row_wr_idx_o   = '0;
     row_wr_data_o  = '0;
-    fill_en_o      = '0;
-    fill_reg_o     = vreg_q;
-    fill_elem_o    = '0;
-    fill_data_o    = '0;
-    fill_be_o      = '0;
     drain_en_o     = '0;
     drain_reg_o    = vreg_q;
     drain_elem_o   = '0;
@@ -291,25 +364,6 @@ module sxrv_mx_bridge #(
         row_wr_slot_o = dst_slot_q;
         row_wr_idx_o  = row_q;
         row_wr_data_o = '0;
-      end
-      // VRF fill: each pending lane is offered the current window until it accepts. A lane
-      // that has already accepted this window is masked off while the remaining lanes wait.
-      if (state_q == ST_FILL) begin
-        fill_en_o    = fill_pending_q;
-        fill_reg_o   = vreg_q;
-        fill_elem_o  = ELEM_W'(int'(win_q) * sxrv_pkg::VRF_FILL_GRANS);
-        for (int unsigned l = 0; l < LANES; l++) begin
-          fill_be_o[l] = {FILL_BYTES{1'b1}};
-          for (int unsigned w = 0; w < WINDOW_WORDS; w++) begin
-            if ((int'(l) * int'(WORDS_PER_LANE) +
-                 int'(win_q) * int'(WINDOW_WORDS) + int'(w)) < int'(HALF_WORDS))
-              fill_data_o[l][w * 32 +: 32] =
-                stage_q[int'(l) * int'(WORDS_PER_LANE) +
-                        int'(win_q) * int'(WINDOW_WORDS) + int'(w)];
-            else
-              fill_data_o[l][w * 32 +: 32] = 32'd0;
-          end
-        end
       end
       // VRF drain: only the windows that contain words of this half-tile are requested.
       if (state_q == ST_DRAIN) begin
@@ -388,6 +442,7 @@ module sxrv_mx_bridge #(
       op_q         <= MXBR_READ;
       acc_q        <= '0;
       half_q       <= 1'b0;
+      layout_q     <= MXLAY_NATIVE;
       vreg_q       <= '0;
       idx_q        <= '0;
       xid_q        <= '0;
@@ -402,7 +457,7 @@ module sxrv_mx_bridge #(
       dr_phase_q   <= 1'b0;
       done_valid_q <= 1'b0;
       fill_pending_q <= '0;
-      for (int unsigned i = 0; i < HALF_WORDS; i++) stage_q[i] <= 32'd0;
+      for (int unsigned i = 0; i < STAGE_WORDS; i++) stage_q[i] <= 32'd0;
     end else if (flush_i) begin
       state_q      <= ST_IDLE;
       done_valid_q <= 1'b0;
@@ -415,6 +470,7 @@ module sxrv_mx_bridge #(
         op_q         <= cmd_op_i;
         acc_q        <= cmd_acc_id_i;
         half_q       <= cmd_half_i;
+        layout_q     <= cmd_layout_i;
         vreg_q       <= cmd_vreg_i;
         idx_q        <= cmd_idx_i;
         xid_q        <= cmd_xid_i;

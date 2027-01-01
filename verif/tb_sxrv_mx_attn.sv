@@ -101,6 +101,7 @@ module tb_sxrv_mx_attn;
   int unsigned nch;
   int unsigned seg_mode;  // +SEG=1: query-major segmented reduce + broadcast softmax
   int unsigned pipe_mode; // +PIPE=1: drop redundant fences in pure-vector causal mask
+  int unsigned lay_mode;  // +LAY=0/1 (default 1 with SEG): query-major vmread layout pack
 
   // The score pass's input formats, in the matrix unit's own order
   // (rtl/sxrv/sxrv_mx_pkg.sv:72-78).  A word holds `fmt_epw(f)` elements, and the
@@ -265,6 +266,8 @@ module tb_sxrv_mx_attn;
       void'($value$plusargs("SEG=%d", seg_mode));
       pipe_mode = 0;
       void'($value$plusargs("PIPE=%d", pipe_mode));
+      lay_mode = 1;
+      void'($value$plusargs("LAY=%d", lay_mode));
       if ((nvt < 1) || (nvt > NVT_MAX))
         $fatal(1, "tb_sxrv_mx_attn: the value tile count must be 1..%0d, got %0d",
                NVT_MAX, nvt);
@@ -875,10 +878,17 @@ module tb_sxrv_mx_attn;
   endfunction
 
   // The VMRB bridge: funct3 in [14:12], the accumulator id in [17:15], the half-tile in
-  // bit 20 and the vector register in [11:7].
+  // bit 20, the fixed layout mode in [22:21] (0 native, 1 8x8 block transpose, 2
+  // query-major pack) and the vector register in [11:7].
+  function automatic logic [31:0] enc_bridge_l(input logic [2:0] f3, input logic [4:0] vreg,
+                                               input logic [2:0] acc, input logic half,
+                                               input logic [1:0] layout);
+    return {6'd0, 1'b0, 2'd0, layout, half, 2'd0, acc, f3, vreg, 7'h2B};
+  endfunction
+
   function automatic logic [31:0] enc_bridge(input logic [2:0] f3, input logic [4:0] vreg,
                                              input logic [2:0] acc, input logic half);
-    return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, f3, vreg, 7'h2B};
+    return enc_bridge_l(f3, vreg, acc, half, 2'd0);
   endfunction
 
   function automatic logic [31:0] enc_vld32(input logic [4:0] vd, input logic [4:0] rs1);
@@ -1419,11 +1429,19 @@ module tb_sxrv_mx_attn;
         wait_idle(200000);
       end
 
-      // ---- 3. read the score tile back: keys 0..3 and keys 4..7
-      issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC0, acc_sc, 1'b0),
-            64'd0, 64'(VL32), VTYPE32);
-      issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC1, acc_sc, 1'b1),
-            64'd0, 64'(VL32), VTYPE32);
+      // ---- 3. read the score tile back. In the layout path a single query-major pack
+      //          read replaces the two key-major half reads, the slide that joined them
+      //          and the gather that transposed them. The ordinary key-major path is the
+      //          encoding-compatible native mode and stays unchanged.
+      if ((seg_mode != 0) && (lay_mode != 0)) begin
+        issue(enc_bridge_l(sxrv_pkg::C1_VMREAD, R_T0, acc_sc, 1'b0, 2'd2),
+              64'd0, 64'(VL32), VTYPE32);
+      end else begin
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC0, acc_sc, 1'b0),
+              64'd0, 64'(VL32), VTYPE32);
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC1, acc_sc, 1'b1),
+              64'd0, 64'(VL32), VTYPE32);
+      end
       do_fence();
       wait_idle(200000);
 
@@ -1437,7 +1455,26 @@ module tb_sxrv_mx_attn;
       //           SFU's flushed zero, so it contributes nothing to the denominator.
       //           The tile is key major, so the key of element i is p*NCHUNK + i/8 and the
       //           query is i % 8; the two index vectors are already in the register file.
-      if (ph != 0) begin
+      if ((ph != 0) && (seg_mode != 0) && (lay_mode != 0)) begin
+        // Query-major mask: element 8q+k holds score[k][q], so key position is
+        // p*NCHUNK + (i % 8) and query position is (nkey - NQ) + (i / 8).
+        issue(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_T1, R_IDX_PROB, 5'd10),
+              64'(p * NCHUNK), 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_T2, R_IDX_O0, 5'd10),
+              64'(nkey - NQ), 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VMSLTU, sxrv_pkg::F3_OPIVV, 5'd0, R_T2, R_T1),
+              64'd0, 64'd64, VTYPE32);
+        if (pipe_mode == 0) begin
+          do_fence();
+          wait_idle(200000);
+        end
+        issue(enc_vop_masked(F6_VMV, sxrv_pkg::F3_OPIVV, R_T0, R_NINF),
+              64'd0, 64'd64, VTYPE32);
+        if (pipe_mode == 0) begin
+          do_fence();
+          wait_idle(200000);
+        end
+      end else if (ph != 0) begin
         // The key index of every element of the first half tile.
         issue(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_T0, R_IDX_O0, 5'd10),
               64'(p * NCHUNK), 64'd32, VTYPE32);
@@ -1480,10 +1517,16 @@ module tb_sxrv_mx_attn;
         end
       end
 
-      // ---- 4. copy the score tile out, for the exactness check
-      issue(enc_vst32(R_SC0, 5'd0), 64'(ph_dbg(ph) + p * 32'h100), 64'd32, VTYPE32);
-      issue(enc_vst32(R_SC1, 5'd0), 64'(ph_dbg(ph) + p * 32'h100 + 32'h80),
-            64'd32, VTYPE32);
+      // ---- 4. copy the score tile out, for the exactness check. The layout path stores
+      //          the one query-major 64-element register; the native path stores the two
+      //          key-major half registers at the same 256-byte chunk slot.
+      if ((seg_mode != 0) && (lay_mode != 0)) begin
+        issue(enc_vst32(R_T0, 5'd0), 64'(ph_dbg(ph) + p * 32'h100), 64'd64, VTYPE32);
+      end else begin
+        issue(enc_vst32(R_SC0, 5'd0), 64'(ph_dbg(ph) + p * 32'h100), 64'd32, VTYPE32);
+        issue(enc_vst32(R_SC1, 5'd0), 64'(ph_dbg(ph) + p * 32'h100 + 32'h80),
+              64'd32, VTYPE32);
+      end
       do_fence();
       wait_idle(200000);
 
@@ -1504,10 +1547,12 @@ module tb_sxrv_mx_attn;
         //          running sum l keep that broadcast layout, so exp(score - m) needs no
         //          gather, and the broadcast alpha is already in the output accumulator's
         //          query-major row layout. P is transposed back to key-major for the A1 panel.
-        issue(enc_vop(F6_VSLIDEUP, sxrv_pkg::F3_OPIVX, R_SC0, R_SC1, 5'd10),
-              64'd32, 64'd64, VTYPE32);
-        issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_T0, R_SC0, R_P),
-              64'd0, 64'd64, VTYPE32);
+        if ((seg_mode == 0) || (lay_mode == 0)) begin
+          issue(enc_vop(F6_VSLIDEUP, sxrv_pkg::F3_OPIVX, R_SC0, R_SC1, 5'd10),
+                64'd32, 64'd64, VTYPE32);
+          issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_T0, R_SC0, R_P),
+                64'd0, 64'd64, VTYPE32);
+        end
         // Order-preserving key transform of the query-major score tile (R_T1).
         issue(enc_vop(sxrv_pkg::F6_VSRA, sxrv_pkg::F3_OPIVX, R_T1, R_T0, 5'd10),
               64'd31, 64'd64, VTYPE32);
@@ -1830,12 +1875,16 @@ module tb_sxrv_mx_attn;
       max_err_score[ph] = 0.0;
       for (int unsigned p = 0; p < nch; p++)
         for (int unsigned k = 0; k < NCHUNK; k++) begin
-          // The tile is key major: a key's eight query scores are eight contiguous
-          // elements, and the half-tile holds four keys. The chunk holds eight keys,
-          // so the global key of row k of chunk p is p*NCHUNK + k.
-          addr = ph_dbg(ph) + p * 32'h100 + ((k < 4) ? 32'h0 : 32'h80) + (k % 4) * 32;
+          // The native tile is key major: a key's eight query scores are eight contiguous
+          // elements, and the half-tile holds four keys. The layout-pack tile is
+          // query-major: element 8q+k holds score[k][q], so query row q is contiguous.
+          addr = ((seg_mode != 0) && (lay_mode != 0))
+                 ? (ph_dbg(ph) + p * 32'h100 + k * 4)
+                 : (ph_dbg(ph) + p * 32'h100 + ((k < 4) ? 32'h0 : 32'h80) + (k % 4) * 32);
           for (int unsigned q = 0; q < NQ; q++) begin
-            pk32(addr + q * 4, got);
+            int unsigned qaddr;
+            qaddr = ((seg_mode != 0) && (lay_mode != 0)) ? addr + q * 32 : addr + q * 4;
+            pk32(qaddr, got);
             if (ref_masked[q][p * NCHUNK + k]) begin
               // A masked score is -inf, and it has to be *exactly* -inf: the sentinel is
               // what the per-query maximum has to read as the smallest key, and what the
@@ -2077,7 +2126,11 @@ module tb_sxrv_mx_attn;
   task automatic setup_phase(input int unsigned ph);
     begin
       int unsigned lvl;
+      int unsigned idx_lvl;
       lvl = (seg_mode != 0) ? 64 : 32;
+      // The query-major layout mask reads 64-element index vectors; the native path keeps
+      // the 32-element index builds it has always used.
+      idx_lvl = ((seg_mode != 0) && (lay_mode != 0)) ? 64 : 32;
       // A zero vector (vid minus vid), the -inf seed, and the running maximum as a
       // broadcast of the seed. The running sum starts at zero.
       issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_ZERO, 5'd0, 5'd17),
@@ -2095,7 +2148,7 @@ module tb_sxrv_mx_attn;
             64'd0, 64'(lvl), VTYPE32);
       // The -inf broadcast the causal mask writes into the masked-out scores.
       issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVV, R_NINF, R_SEED, R_ZERO),
-            64'd0, 64'd32, VTYPE32);
+            64'd0, 64'(idx_lvl), VTYPE32);
       // The running maximum in the key domain starts at key(-inf), which is the transform of
       // the float -inf the broadcast carries.
       issue(enc_vop(sxrv_pkg::F6_VSRA, sxrv_pkg::F3_OPIVX, R_KM, R_M, 5'd10),
@@ -2106,13 +2159,13 @@ module tb_sxrv_mx_attn;
             64'd0, 64'(lvl), VTYPE32);
       // Build the three gather index vectors once: i % 8, i / 8 and 4 + i / 8.
       issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_IDX_PROB, 5'd0, 5'd17),
-            64'd0, 64'd32, VTYPE32);
+            64'd0, 64'(idx_lvl), VTYPE32);
       issue(enc_vop(sxrv_pkg::F6_VAND, sxrv_pkg::F3_OPIVX, R_IDX_PROB, R_IDX_PROB, 5'd10),
-            64'd7, 64'd32, VTYPE32);
+            64'd7, 64'(idx_lvl), VTYPE32);
       issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_IDX_O0, 5'd0, 5'd17),
-            64'd0, 64'd32, VTYPE32);
+            64'd0, 64'(idx_lvl), VTYPE32);
       issue(enc_vop(sxrv_pkg::F6_VSRL, sxrv_pkg::F3_OPIVX, R_IDX_O0, R_IDX_O0, 5'd10),
-            64'd3, 64'd32, VTYPE32);
+            64'd3, 64'(idx_lvl), VTYPE32);
       issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_IDX_O1, 5'd0, 5'd17),
             64'd0, 64'd32, VTYPE32);
       issue(enc_vop(sxrv_pkg::F6_VSRL, sxrv_pkg::F3_OPIVX, R_IDX_O1, R_IDX_O1, 5'd10),

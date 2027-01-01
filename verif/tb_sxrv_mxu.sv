@@ -273,6 +273,27 @@ module tb_sxrv_mxu;
     return r;
   endfunction
 
+  // A VMRB bridge command that may carry a fixed layout mode in instr[22:21]. Used for the
+  // unit's legality checks: the layout field is a vmread-only option and the reduced tile
+  // geometry in this bench has neither an 8 x 8 half-plane nor an 8 x 8 full tile.
+  function automatic sxrv_pkg::disp_req_t mk_bridge(input sxrv_pkg::op_e op,
+                                                    input logic [2:0] f3,
+                                                    input logic [2:0] acc,
+                                                    input logic half,
+                                                    input logic [1:0] layout,
+                                                    input int unsigned idx);
+    sxrv_pkg::disp_req_t r;
+    r            = '0;
+    r.idx        = idx[IDX_W-1:0];
+    r.instr      = {6'd0, 1'b0, 2'd0, layout, half, 2'd0, acc, f3, 5'd0, 7'h2B};
+    r.fu         = sxrv_pkg::FU_MXU;
+    r.op         = op;
+    r.vl         = 64'(N);
+    r.xid        = XID_W'(16'hC0DE);
+    r.writes_vreg = (op == sxrv_pkg::OP_VMREAD);
+    return r;
+  endfunction
+
   function automatic sxrv_pkg::disp_req_t mk_req(input logic [4:0] k, input logic [2:0] fmt,
                                                   input logic vm, input logic [4:0] tile,
                                                   input logic [63:0] vl, input int unsigned idx,
@@ -791,6 +812,27 @@ module tb_sxrv_mxu;
     run_op("D7 vm=0",  mk_req(5'(KM), 3'(MXF_INT8), 1'b0, 5'd0, 64'(N), 11), 1'b1, 20, 0);
     run_op("D7 fmt=5", mk_req(5'(KM), 3'd5, 1'b1, 5'd0, 64'(N), 12), 1'b1, 20, 0);
     run_op("D7 fmt=7", mk_req(5'(KM), 3'd7, 1'b1, 5'd0, 64'(N), 13), 1'b1, 20, 0);
+    // Layout mode legality: the field is only legal on vmread, mode 3 is reserved, and at
+    // this reduced 4 x 4 geometry neither the block-transpose nor the query-major pack fits
+    // the tile. The pack also requires half = 0 because it reads the full tile.
+    run_op("D7 layout=3 vmread",
+           mk_bridge(sxrv_pkg::OP_VMREAD, sxrv_pkg::C1_VMREAD, 3'd0, 1'b0, 2'd3, 18),
+           1'b1, 20, 0);
+    run_op("D7 layout=1 T8 at 4x4 geometry",
+           mk_bridge(sxrv_pkg::OP_VMREAD, sxrv_pkg::C1_VMREAD, 3'd0, 1'b0, 2'd1, 19),
+           1'b1, 20, 0);
+    run_op("D7 layout=2 QPK8 at 4x4 geometry",
+           mk_bridge(sxrv_pkg::OP_VMREAD, sxrv_pkg::C1_VMREAD, 3'd0, 1'b0, 2'd2, 20),
+           1'b1, 20, 0);
+    run_op("D7 layout=2 QPK8 half=1",
+           mk_bridge(sxrv_pkg::OP_VMREAD, sxrv_pkg::C1_VMREAD, 3'd0, 1'b1, 2'd2, 21),
+           1'b1, 20, 0);
+    run_op("D7 layout=1 on vmwrite",
+           mk_bridge(sxrv_pkg::OP_VMWRITE, sxrv_pkg::C1_VMWRITE, 3'd0, 1'b0, 2'd1, 22),
+           1'b1, 20, 0);
+    run_op("D7 layout=1 on vmzero",
+           mk_bridge(sxrv_pkg::OP_VMZERO, sxrv_pkg::C1_VMZERO, 3'd0, 1'b0, 2'd1, 23),
+           1'b1, 20, 0);
     // The tile field is acc_id in bits 4:2 and the residency mode in bits 1:0, so tile = 4 is
     // acc_id 1 with load = 0 and store = 0. It used to be "not a mode"; now it is a legal reload
     // from acc 1's SRAM home (reports/16 section 16.19.4).

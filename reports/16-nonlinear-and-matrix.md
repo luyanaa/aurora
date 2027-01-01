@@ -509,8 +509,8 @@ remaining scope (illegal forms, table operations, reduction VRF/decode wiring).
 | `verif/tb_sxrv_mx_block.sv` | 964 | the pass, the accumulation, the tails, backpressure, residency, preserve copy, counters, 699 checks |
 | `verif/tb_sxrv_mx_operand.sv` | 602 | panel visibility, epochs, ping-pong, paired adjacent-step writes, release and kill, 39+ checks |
 | `verif/tb_sxrv_mx_tilemap.sv` | 987 | shadow lifetime, cold-store preservation, protocol precedence, 1024-operation stress, bridge pin/flush, 10 757 checks |
-| `verif/tb_sxrv_mxu.sv` | 1465 | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, VMRB control and counters, 7 952 checks |
-| `verif/tb_sxrv_vmrb.sv` | 943 | decode and the 32 x 32 bridge gearbox, COW half preservation, zero, flush, per-lane backpressure, kill, performance counters, 132 checks |
+| `verif/tb_sxrv_mxu.sv` | the FU contract, decode faults, kill, residency, eviction, store-retire windows, random differential, throughput, VMRB control and counters, fixed layout legality, 7 988 checks |
+| `verif/tb_sxrv_vmrb.sv` | decode and the 32 x 32 bridge gearbox, native and 8 x 8 transpose layouts, COW half preservation, zero, flush, per-lane backpressure, kill, performance counters, 142 checks |
 | `verif/tb_sxrv_mx_feed.sv` | 693 | the streaming frontend: row assembly, strict panel states, claim/active refusal, cancel, error abort, ping-pong, packed expansion, paired-step emission, 43 checks |
 
 `make sim-mx` runs all eight: **19 821 checks, 0 errors**. `make lint` adds the modules and a
@@ -2160,7 +2160,7 @@ VRF:
 
 | encoding (custom-1, funct6 = 000000, reserved bits zero) | funct3 | fields | instruction | operation |
 | --- | --- | --- | --- | --- |
-| 0x2B | 100 | vreg = [11:7], acc_id = [17:15], half = [20] | `vmread.v` | committed accumulator half-tile → VRF |
+| 0x2B | 100 | vreg = [11:7], acc_id = [17:15], half = [20], layout = [22:21] | `vmread.v` | committed accumulator half-tile or full 8 x 8 tile → VRF, optional fixed layout (0 native, 1 8 x 8 transpose, 2 query-major pack) |
 | 0x2B | 101 | vreg = [11:7], acc_id = [17:15], half = [20] | `vmwrite.v` | VRF source → COW working accumulator half |
 | 0x2B | 110 | acc_id = [17:15] | `vmzero.m` | allocate a zeroed accumulator working version |
 | 0x2B | 111 | acc_id = [17:15] | `vmflush.m` | materialize the committed accumulator into its SRAM home |
@@ -2183,6 +2183,13 @@ ELEN = 64). At 32 x 32 and eight lanes this is two rows per lane and four fill/d
 half-tile; at the four-lane simulation shape it is four rows per lane and eight beats. On the
 reduced simulation tile the remaining destination words are zero-filled so the whole destination
 register's readiness frontier is complete; at the die geometry no padding exists.
+
+The optional fixed layout field is described and measured in report 21 §21.70.  Its zero
+value is the original native mapping, so ordinary matrix operations keep the same encoding
+and gearbox; mode 1 transposes every 8 x 8 block inside the selected half-tile; mode 2 reads
+the full 8 x 8 tile (both halves, `half = 0`) and packs query-major element `8q+k = C[k][q]`.
+The permutation is static fill-stage wiring over the existing staging buffer, not a generic
+gather/slide, and it is legal only where the tile geometry admits it.
 
 ### 16.20.1 Lifetime, COW and the accumulator invariant
 
@@ -2223,7 +2230,7 @@ vs1/vs2 RAW dependencies while keeping `vmwrite`'s `reads_vd` dependency on its 
 
 ### 16.20.2 Verification
 
-* `verif/tb_sxrv_vmrb.sv` (132 checks) checks the decode map and predicates, then drives
+* `verif/tb_sxrv_vmrb.sv` (142 checks) checks the decode map and predicates, then drives
   `sxrv_mx_bridge` at the exact 32 x 32 geometry: half-0/half-1 `vmread` gearbox ordering, the
   8-window full-register fill, `vmwrite` partial-half COW preservation of the other half, full
   `vmzero`, `vmflush` SRAM materialization and SRAM no-op notification, fill/drain backpressure,
@@ -2236,7 +2243,7 @@ vs1/vs2 RAW dependencies while keeping `vmwrite`'s `reads_vd` dependency on its 
 * `tb_sxrv_mx_tilemap` adds T15 (pinned source is excluded from eviction victim selection) and T16
   (flush completion switches the map to clean SRAM and releases the shadow slot), for 10 757 checks.
 * `tb_sxrv_mxu` adds Z (vmzero allocation, pending kill rollback, retire publication, and the
-  bridge busy/byte/stall counters visible at the MXU) for 7 952 checks.
+  bridge busy/byte/stall counters visible at the MXU) for 7 988 checks.
 * `tb_sxrv_core` T12 exercises the full instruction path at the reduced 8 x 8 simulation geometry:
   `vmwrite` half-0 and half-1 with COW preservation, `vmread` with no AXI traffic, `vmzero` clearing
   both halves, `vmflush` moving the committed shadow to SRAM, retirement publication and the tile

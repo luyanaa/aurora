@@ -7610,7 +7610,8 @@
       "fields": [
         "vreg",
         "acc",
-        "half"
+        "half",
+        "layout"
       ]
     },
     {
