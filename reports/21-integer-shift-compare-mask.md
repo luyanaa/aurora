@@ -3605,6 +3605,63 @@ Together with §21.47 the three fault families now have one shape: a cause, a `t
 `vstart` that names the faulting element, delivered on the completion channel the sequencer
 already understands.
 
+### 21.49.3 What a store restart does to memory, and the non-idempotent case
+
+The store error above is a *precise* fault, but precision of the reported state is not the
+same as absence of side effects.  The ordinary bench's slave, `sxrv_axi_ram`, accepts one
+write burst at a time from AW through B, so its B response always arrives before the next
+AW can be issued; that shape cannot show what a restart does when later bursts are already
+on the wire or already written.
+
+`verif/sxrv_axi_ram_multi.sv` is a 16-slot write slave that accepts several AWs while
+their B responses are withheld, applies W beats in AW order, and returns B in FIFO order or
+newest-first (`b_reverse_i`) across the independent lane IDs.  It injects one error on a
+chosen ID and counts AWs, W beats, Bs, device-window W beats and the maximum pending burst
+count.  `verif/tb_sxrv_hblsu_restart.sv` puts two instances behind it: one with the unit's
+non-idempotent window disabled, one with `NONIDEM_BASE/LIMIT = 0x8000/0x8400` declared to
+both the unit and the slave.  The bench is **47 checks / 0 errors**, `make sim-hblsu-restart`,
+rc 0 (`hblsu_restart.log`).
+
+**RAM (idempotent), FIFO responses.**  Four lane bursts are accepted and all 16 W beats are
+written before any B returns: `MEAS ram-first aw=4 w=16 b=4 max_pending=4`.  A SLVERR on
+lane 1 completes as cause 7 with `tval = base + 256` and `vstart = 32`, and all four B
+responses drain (`aw=4 w=16 b=4`).  Restarting the store at the reported `vstart = 32`
+re-issues exactly `aw=3 w=12 b=3` — lanes 1..3, including lanes 2 and 3 whose data was
+already in RAM — and rewrites them byte-exact while leaving lane 0 untouched.  That
+repetition is harmless for RAM and is the measured restart cost.
+
+**RAM, reverse-order responses.**  All four bursts complete before any B; the slave returns
+them newest-first, with a DECERR on lane 2: `MEAS ram-ooo aw=4 w=16 b=4 ooo=3
+max_pending=4 vstart=64`.  The fault names lane 2 (`tval = base + 512`, `vstart = 64`),
+every burst quiesces, and a restart from `vstart = 64` sends `aw=2 w=8 b=2`.
+
+**Non-idempotent region.**  Bursts whose start address lies in `[NONIDEM_BASE,
+NONIDEM_LIMIT)` are serialized by the unit: a burst in the region may be admitted only with
+no B outstanding, and while one is outstanding no later address phase may start.  With all
+B responses withheld the slave sees `aw=1 w=4 max_pending=1` and, after 30 cycles, still
+no second AW.  A SLVERR on lane 1 then leaves lanes 2 and 3 **never issued**: the first
+attempt measures `aw=2 w=8 b=2 max_pending=1`, `dev_writes=8`, and memory at lanes 2..3 is
+still the poison value.  Restarting from `vstart = 32` sends `aw=3 w=12 b=3`, still at
+`max_pending=1`; the device window records `dev=12`, so the run's total device side effect
+is `20 = 16 unique beats + 4 beats of the faulting burst repeated` — the faulting burst's
+own W beats cannot be withheld (the error is only known at B), and no *later* burst is
+ever repeated.  The same unit's store to a RAM range outside the window is checked to keep
+`aw=4 max_pending=4` with `dev=0`, so the attribute is a real per-region restriction and
+not a unit-wide freeze.
+
+The limits of this evidence are part of the result:
+
+* Retrying the faulting burst necessarily repeats its own side effects: the slave cannot
+  know a beat is bad until it answers the burst, so the 4 repeated device beats above are
+  the floor for software `vstart` restart.
+* The region predicate currently tests the untranslated lane address; a per-lane translated
+  physical PMA lookup is not implemented.  The attribute is therefore a unit-level
+  parameter, and the backend/SoC instantiation leaves it disabled (`NONIDEM_LIMIT = 0`)
+  because the platform PMA map does not exist yet.
+* This closes the *write-ordering and side-effect* premise for a later Linux exception
+  recovery check; it is not itself a Linux-grade recovery result, which still needs the
+  privileged context, translated PMA attributes and a restarting handler.
+
 ## 21.50 The FP8 conversion group leaves OP-V for custom-2
 
 ### 21.50.1 What the first fix got wrong
@@ -5126,6 +5183,7 @@ compare against are committed, so every number here can be re-derived from the c
 | an older scalar's page fault may not be overtaken by a younger vector's retire or store | `make soc-order` | 0 | 18 / 0 (twice) | `soc-order.log` |
 | CV-X-IF reject and result write-back in the same cycle | `make sim-cvxif-wb` | 0 | 30 / 0 | `sim-cvxif-wb.log` |
 | HBLSU store prestart, and a non-OKAY BRESP | `make sim` (tb_sxrv_hblsu at ST_FIFO 4, 2 and 8) | 0 | 407 / 0 at each depth | `sim.log` |
+| HBLSU store restart: multi-outstanding, out-of-order BRESP, post-restart counts, non-idempotent serialization | `make sim-hblsu-restart` | 0 | 47 / 0 | `hblsu_restart.log` |
 | HOLSU misalignment, bus error and fault restart | `make sim` (tb_sxrv_holsu) | 0 | 132 / 0 | `sim.log` |
 | FP8 conversion in custom-2; manifest disjoint from the independent standard tables | `make enc-gen-check; make sim-enc-manifest` | 0 | 668 / 0 (37 custom x 613 standard, 0 intersections) | `enc_manifest.log` |
 | FP8 conversion group end-to-end on the custom-2 encoding | `make sim-fp8cvt` | 0 | 103 / 0 | `sim-fp8cvt.log` |

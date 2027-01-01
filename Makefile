@@ -126,7 +126,7 @@ SOC_DEFS   ?=
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
         soc-prog-irq soc-irq soc-prog-order soc-order sim-cvxif-wb \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group ppa-timing ppa-variants sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 sim-mx-attn \
-        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu \
+        sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu sim-hblsu-restart \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
 
 all: check
@@ -241,6 +241,7 @@ sim:
 	  -o sim_holsu $(PKG) rtl/sxrv/sxrv_holsu.sv rtl/sxrv/sxrv_axi_ram.sv \
 	  verif/tb_sxrv_holsu.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_holsu/sim_holsu
+	$(MAKE) sim-hblsu-restart
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_core --Mdir $(BUILD)/obj_core \
 	  -o sim_core $(CORE) verif/sxrv_soc_mem.sv verif/tb_sxrv_core.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_core/sim_core
@@ -255,6 +256,16 @@ sim:
 # The lane bench and the core bench are the end-to-end checks, and they exercise the ALU
 # through the policy.
 # ---------------------------------------------------------------------------------------
+# Store bus-error and restart semantics against a multi-outstanding write slave: RAM with several
+# outstanding bursts and out-of-order BRESP, and a non-idempotent device region serialized by the
+# unit's NONIDEM_BASE/LIMIT attribute. Every phase checks the transaction counts after restart.
+sim-hblsu-restart:
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_hblsu_restart --Mdir $(BUILD)/obj_hblsu_restart \
+	  -o sim_hblsu_restart $(MSK) rtl/sxrv/sxrv_hblsu.sv verif/sxrv_axi_ram_multi.sv \
+	  verif/tb_sxrv_hblsu_restart.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_hblsu_restart/sim_hblsu_restart
+
 sim-int-alu:
 	@mkdir -p $(BUILD) $(TMPDIR)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_int_alu --Mdir $(BUILD)/obj_int_alu \

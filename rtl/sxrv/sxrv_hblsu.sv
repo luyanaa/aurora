@@ -152,7 +152,17 @@ module sxrv_hblsu #(
     // the correction and measures the depth: at 8 of 16 the unit is 78.3 kGE / 8 224 FF against
     // 183.9 kGE at a full burst's worth.
     parameter int unsigned ST_FIFO    = BEATS,
-    parameter int unsigned ST_PTR_W   = $clog2(ST_FIFO)
+    parameter int unsigned ST_PTR_W   = $clog2(ST_FIFO),
+    // Non-idempotent physical region (MMIO / device / FIFO), [NONIDEM_BASE, NONIDEM_LIMIT).
+    // Disabled when NONIDEM_LIMIT == 0. A burst starting in this region is serialized: it may
+    // be issued only when no B response is outstanding, and no later address phase begins
+    // until its own B response has been accepted. That is the access restriction that keeps a
+    // precise store fault's restart from re-writing bursts beyond the faulting one for a
+    // device whose writes have side effects. Ordinary RAM keeps the multi-outstanding path.
+    // This is a unit-level PMA attribute for now; the SoC/backend instantiation leaves it
+    // disabled because the platform PMA map is not implemented.
+    parameter logic [63:0] NONIDEM_BASE  = 64'h0,
+    parameter logic [63:0] NONIDEM_LIMIT = 64'h0
 ) (
     input  logic clk_i,
     input  logic rst_ni,
@@ -1314,12 +1324,20 @@ module sxrv_hblsu #(
   logic [LANE_W-1:0]           w_rr;
   logic [BEAT_W-1:0]           w_beat;
   logic [LANE_W-1:0]           b_lane;
+  // A non-idempotent burst has been accepted and its B response is still pending. While it
+  // is set no new address phase starts, so no later burst can reach memory before the device
+  // has answered the serialized one.
+  logic                        nonidem_out_q;
 
   typedef enum logic [1:0] {W_IDLE, W_AW, W_DATA} w_state_e;
   w_state_e w_state;
 
   function automatic logic [ST_PTR_W-1:0] st_ptr_inc(input logic [ST_PTR_W-1:0] p);
     return ST_PTR_W'((int'(p) + 1) % ST_FIFO);
+  endfunction
+
+  function automatic logic addr_nonidem(input logic [63:0] a);
+    return (NONIDEM_LIMIT != 64'h0) && (a >= NONIDEM_BASE) && (a < NONIDEM_LIMIT);
   endfunction
 
   // Beat cursors start at the prestart boundary and beat counts are measured from it; the
@@ -1366,6 +1384,17 @@ module sxrv_hblsu #(
     end
   end
 
+  // Whether the next burst of each lane would start inside the configured non-idempotent
+  // region. The current address space here is the untranslated lane address; a platform PMA
+  // map, when one exists, replaces this predicate with the physical attribute.
+  logic [LANES-1:0] st_next_nonidem;
+  always_comb begin
+    for (int unsigned l = 0; l < LANES; l++) begin
+      st_next_nonidem[l] = addr_nonidem(base_q + 64'(l) * 64'(LANE_BYTES) +
+                                       64'(st_aw_beats[l]) * 64'(BUS_BYTES));
+    end
+  end
+
   // AW arbitration, same rotating shape as the AR arbiter: every lane needs exactly
   // one AW per operation.
   always_comb begin
@@ -1377,8 +1406,12 @@ module sxrv_hblsu #(
       // Same rule as the AR arbiter: a lane with zero beats has no address phase, so it
       // is not eligible and it also is not owed a B response (see st_lane_done). A bus
       // error stops new address phases; the offered one still completes on the wire.
+      // A non-idempotent burst is admitted only with no B outstanding, and while one is
+      // outstanding no later address phase (non-idempotent or not) may begin.
       if (st_active_q && st_go_q && !st_stop &&
-          (st_aw_beats[LANE_W'(k)] < op_beats[LANE_W'(k)])) begin
+          (st_aw_beats[LANE_W'(k)] < op_beats[LANE_W'(k)]) &&
+          !nonidem_out_q &&
+          (!st_next_nonidem[LANE_W'(k)] || (st_b_pend == '0))) begin
         w_gnt_any = 1'b1;
         w_gnt     = LANE_W'(k);
       end
@@ -2138,6 +2171,7 @@ module sxrv_hblsu #(
       w_lane     <= '0;
       w_rr       <= '0;
       w_beat     <= '0;
+      nonidem_out_q <= 1'b0;
     end else if (st_clr) begin
       st_aw_done  <= '0;
       st_b_pend   <= '0;
@@ -2154,6 +2188,7 @@ module sxrv_hblsu #(
       w_lane     <= '0;
       w_rr       <= '0;
       w_beat     <= '0;
+      nonidem_out_q <= 1'b0;
       // A store starts its beat cursors at the prestart boundary; the prestart beats below it
       // are never drained, addressed or written. A reset for a bus error completion leaves zero.
       for (int unsigned l = 0; l < LANES; l++) begin
@@ -2238,6 +2273,12 @@ module sxrv_hblsu #(
         end
         default: w_state <= W_IDLE;
       endcase
+      // Non-idempotent serialization: set when a burst in the region is accepted, cleared when
+      // its B response arrives. While set, the arbiter admits no new address phase.
+      if (aw_fire && st_next_nonidem[w_lane])
+        nonidem_out_q <= 1'b1;
+      else if (b_fire && nonidem_out_q)
+        nonidem_out_q <= 1'b0;
       // B bookkeeping: one response per AW, tagged by ID. Keeping the start beats of the two
       // bids a lane may have outstanding lets a non-OKAY response name its own burst, and the
       // combined push/pop update handles the same-cycle AW+B coincidence on one lane.
