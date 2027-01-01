@@ -203,7 +203,18 @@ module sxrv_core #(
     output logic [31:0]                 perf_mask_drain_mem_conflict_o,
     output logic [31:0]                 perf_mask_dispatch_stall_o,
     output logic [31:0]                 perf_engine_sfu_conflict_o,
-    output logic [31:0]                 perf_narrow_sfu_conflict_o
+    output logic [31:0]                 perf_narrow_sfu_conflict_o,
+    // Per-unit busy-cycle attribution for the Attention/RVV path. `rvv_active_elem`
+    // and `vrf_bank_stall` are the existing `perf_compute_o` and `perf_stall_o`
+    // counters; the outputs below add the original issue/policy/wait terms.
+    output logic [31:0]                 perf_issued_granules_o,
+    output logic [31:0]                 perf_masked_elem_o,
+    output logic [31:0]                 perf_tail_cycles_o,
+    output logic [31:0]                 perf_reduce_cycles_o,
+    output logic [31:0]                 perf_perm_cycles_o,
+    output logic [31:0]                 perf_viq_raw_stall_o,
+    output logic [31:0]                 perf_sfu_wait_cycles_o,
+    output logic [31:0]                 perf_mxu_wait_rvv_o
 );
 
   logic        viq_full;
@@ -351,7 +362,8 @@ module sxrv_core #(
       .perf_accept_o  (perf_accept_o),
       .perf_dispatch_o(perf_dispatch_o),
       .perf_dual_o    (perf_dual_o),
-      .perf_fence_stall_o (perf_fence_stall)
+      .perf_fence_stall_o (perf_fence_stall),
+      .perf_viq_raw_stall_o(perf_viq_raw_stall_o)
   );
 
   // ---------------------------------------------------------------------------
@@ -480,7 +492,14 @@ module sxrv_core #(
       .perf_mask_drain_mem_conflict_o(perf_mask_drain_mem_conflict_o),
       .perf_mask_dispatch_stall_o(perf_mask_dispatch_stall_o),
       .perf_engine_sfu_conflict_o(perf_engine_sfu_conflict_o),
-      .perf_narrow_sfu_conflict_o(perf_narrow_sfu_conflict_o)
+      .perf_narrow_sfu_conflict_o(perf_narrow_sfu_conflict_o),
+      .perf_issued_granules_o(perf_issued_granules_o),
+      .perf_masked_elem_o(perf_masked_elem_o),
+      .perf_tail_cycles_o(perf_tail_cycles_o),
+      .perf_reduce_cycles_o(perf_reduce_cycles_o),
+      .perf_perm_cycles_o(perf_perm_cycles_o),
+      .perf_sfu_wait_cycles_o(perf_sfu_wait_cycles_o),
+      .perf_mxu_wait_rvv_o(perf_mxu_wait_rvv_o)
   );
 
   assign viq_full_o         = viq_full;

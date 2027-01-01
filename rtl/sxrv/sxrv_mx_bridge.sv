@@ -674,7 +674,10 @@ module sxrv_mx_v2p #(
     // ------------------------------------------------------------------ completion
     output logic                        busy_o,
     output logic                        done_valid_o,
-    output logic                        done_fault_o
+    output logic                        done_fault_o,
+    // Attribution: cycles the VRF -> panel transfer waits for the lane drain port or
+    // the producer's readiness frontier (an MXU transfer waiting on RVV results).
+    output logic [31:0]                 wait_cycles_o
 );
 
   localparam int unsigned PANEL_WORDS = KM * N;
@@ -701,6 +704,7 @@ module sxrv_mx_v2p #(
   logic                         fill_open_q;
   logic                         done_valid_q;
   logic                         done_fault_q;
+  logic [31:0]                  wait_cycles_q;
   logic [PANEL_WORDS-1:0][31:0] stage_q;
 
   // ------------------------------------------------------------------ drain window
@@ -789,6 +793,14 @@ module sxrv_mx_v2p #(
   assign busy_o       = (state_q != V_IDLE) || done_valid_q;
   assign done_valid_o = done_valid_q;
   assign done_fault_o = done_fault_q;
+  assign wait_cycles_o = wait_cycles_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) wait_cycles_q <= '0;
+    else if (!flush_i && (state_q == V_DRAIN) && (win_lanes_c != '0) &&
+             ((!dr_phase_q && !req_ok_c) || (dr_phase_q && !resp_ok_c)))
+      wait_cycles_q <= wait_cycles_q + 32'd1;
+  end
 
   // ------------------------------------------------------------------ state
   always_ff @(posedge clk_i or negedge rst_ni) begin

@@ -3838,17 +3838,31 @@ holds on every path, including the ones a directed test would not reach.
 The new bench (`verif/tb_sxrv_fp_owner.sv`) drives the lane through mixed precisions and
 back-pressure, checks that the assertions hold, and checks the late-result behaviour: a
 result that arrives after a flush is dropped rather than delivered to a consumer that no
-longer exists.  **93 checks, 0 errors.**
+longer exists.  It is run twice, against the two implementations behind the same
+`sxrv_fp_macro` port list:
+
+* `make sim-fp-owner` — the behavioural `real` model, **93 checks, 0 errors**;
+* `make sim-fp-owner-fpu` — the real cvfpu/FPnew wrapper (`SXRV_USE_CVFPU`), **93 checks,
+  0 errors**; the scoreboard compares every returned result against the operands captured
+  at the oldest accepted launch, and the real wrapper returned all 145 lane launches and
+  100 Path A launches in acceptance order with the expected value and owner.
+
+The one timing difference the bench carries is documented in `flush_case`: the behavioural
+macro has latency 3, so there is a cycle with a queued owner and `valid_o` low; the cvfpu
+wrapper's result is valid in the cycle after acceptance, so that window does not exist and
+the "before return" flush lands on the valid result (the case F2 already exercises).  The
+bench waits on the queued owner (`!fp_own_empty`) rather than requiring `!valid_o`, which
+makes the flush kill the operation on both macros.
 
 ### 21.52.3 What the property is actually worth
 
-The macro model in the tree is in order by construction — a fixed-latency shift register with
-`LATENCY = 3` and `ready_o = 1` — so the ordering property is verified against the
-*behavioural* macro and not against a real `cvfpu`, which is not in this repository.  If a
-future macro allows different operation groups, precisions or latencies to complete out of
-order, the FIFO has to carry an owner tag on the return path instead of relying on order.
-The assertions are the tripwire for that change: they are what says the assumption still
-holds.
+The real cvfpu wrapper (`sxrv_fp_fma`) is built around one merged FPnew ADDMUL unit, so it
+returns accepted operations in order in the mixed precision/format tests above — the owner
+FIFO is verified against it and not only against the behavioural model.  The wrapper is not
+architecturally guaranteed to be in order forever (a future configuration with separate
+operation groups or internal pipelines could complete out of order), and the assertion
+tripwire stays in `sxrv_lane` for that change: the FIFO would then need an owner tag on the
+return path instead of relying on acceptance order.
 
 ## 21.53 A per-query maximum, and a probability block that never reaches memory
 
@@ -4080,6 +4094,76 @@ masked entries have already been computed.  A masked score still costs its dot p
 is what the hardware can do without a masked matrix unit, and it is why the mask is a
 correctness feature here and not a performance one.
 
+### 21.54.5 What the vector unit's busy time is spent on
+
+`perf_compute_o` said how many elements were computed and `perf_stall_o` said how often a
+bank read was denied; neither says what the vector unit does for the other 98 % of the run.
+The attribution counters below were added to the same path: the lane counts granules, masked
+elements and wholly-tail cycles from its policy map; the VFU counts its busy cycles by the
+cross-lane operation class; the VIQ counts cycles with an undispatched entry blocked by a RAW
+wait bitmap; the SFU counts its busy cycles; and the matrix unit counts bridge fill/drain and
+`vmpanel` drain cycles that wait on the VRF.  The two existing counters keep their meaning:
+`rvv_active_elem` is `perf_compute_o` and `vrf_bank_stall` is `perf_stall_o`.
+
+| counter | what one increment is | placement |
+|---|---|---|
+| `rvv_active_elem` | an element the lane actually computed (`pol_computed`, on `element_done`) | lane, summed over 8 lanes (existing `perf_compute_o`) |
+| `rvv_issued_granules` | a lane accepting a granule (`element_done`) | lane, summed over 8 lanes |
+| `rvv_masked_elem` | a slot the policy marked masked (`pol_masked`) on `element_done` | lane, summed over 8 lanes |
+| `rvv_tail_cycles` | a lane busy cycle with `pol_tail` set and no computed slot (`vta = 0`) | lane, summed over 8 lanes |
+| `reduce_cycles` | a VFU busy cycle whose instruction is `sxrv_is_reduction` | VFU |
+| `perm_cycles` | a VFU busy cycle whose instruction is `sxrv_is_permute` (any other cross-lane op) | VFU |
+| `vrf_bank_stall` | a lane cycle whose operand read was denied by the bank hash | lane, summed (existing `perf_stall_o`) |
+| `viq_raw_stall` | a cycle in which at least one live, undispatched VIQ entry has a non-zero wait bitmap | VIQ |
+| `sfu_wait_cycles` | an SFU busy cycle (operation in flight, lanes, mask fetch or table) | SFU |
+| `mxu_wait_rvv` | a bridge fill/drain cycle waiting on lane VRF readiness, or a `vmpanel` `V_DRAIN` cycle waiting on `drain_ready` / response | MXU bridge + `sxrv_mx_v2p` |
+
+The two sums across lanes are not divided by 8: `rvv_issued_granules` counts lane-granules,
+so at `SEW = 32` with 8 lanes a full-width vector granule counts eight times.  `viq_raw_stall`
+is a "cycles with at least one waiter" count and can overlap every other counter; it is not a
+partition of the cycle count.
+
+At the default 24-key, HD 8 run (both the plain and the causal phase, 238 518 cycles):
+
+```
+T4: attribution: rvv_active_elem=7628 rvv_issued_granules=53504 rvv_masked_elem=164 rvv_tail_cycles=85476
+T4: attribution: reduce_cycles=0 perm_cycles=222034 vrf_bank_stall=34289 viq_raw_stall=231046
+T4: attribution: sfu_wait_cycles=993 mxu_wait_rvv=2070
+```
+
+The numbers say where the vector busy time goes:
+
+* the VFU is busy 234 364 of the 238 518 cycles (98.3 %), but it computes only **7 628
+  elements**, 0.143 active elements per lane-granule and 0.0325 active elements per VFU busy
+  cycle.  The program spends its vector time walking short granules, not doing dense element
+  work;
+* **`perm_cycles` is 222 034, 94.7 % of the VFU busy time, while `reduce_cycles` is 0.**
+  The bench's per-query maximum and denominator reductions are not `vred*` instructions: they
+  are built from gather, slide and cross-lane permute sequences, and those are what the VFU
+  is doing.  This is the measured basis for the segmented reduction + broadcast proposal:
+  the cost the proposal removes is the permute sequence, not a missing reduction opcode;
+* **`rvv_tail_cycles` is 85 476 lane-cycles** (summed over lanes; this is a lane-cycle count
+  and can exceed the program's cycles because eight lanes count in parallel) — the
+  `vta = 0` old-`vd` merge path for tail granules.  `rvv_masked_elem` is 164, small here
+  because the causal run masks 28 score entries and the remaining masked moves traverse
+  only the active prefix;
+* **`vrf_bank_stall` is 34 289 cycles (14.4 % of the program)** — the operand collector's
+  bank hash loses that many cycles to denied reads, which is the number that will size the
+  SRAM banking choice;
+* **`viq_raw_stall` is 231 046 of 238 518 cycles (96.9 %)** — almost every cycle has an
+  undispatched vector instruction waiting for an older producer.  That is the expected shape
+  of a per-chunk chain of short vector operations, and it is a dependency-latency observation
+  rather than an issue-bandwidth shortage;
+* the SFU is busy for 993 cycles and all 993 are counted as `sfu_wait_cycles`; the matrix unit
+  is busy 14 126 cycles and `mxu_wait_rvv` is 2 070 of them (14.7 %), the part of the matrix
+  traffic that waits on vector results (the bridge relaying the score readback and `vmpanel`
+  waiting for the drain port).
+
+The HD 128, 24-key run has exactly the same attribution (`7628 / 53504 / 164 / 85476`,
+`0 / 222034`, `34289 / 231046`, `993`, `mxu_wait_rvv = 2070`): a longer head dimension adds
+copy-engine and matrix work, not vector Softmax work.  The vector attribution is a property
+of the 8 × 8 per-chunk Softmax, not of the head dimension.
+
 ## 21.55 A head dimension of more than eight, and what the narrow formats cost
 
 The bench's head dimension was eight, and eight is what one matrix pass covers.  Two things
@@ -4222,6 +4306,17 @@ value dimension of 32 is therefore either a parameter change (`MX_N = 32`, which
 tile 32 x 32 and needs a 2 KiB panel buffer) or several accumulators, one per eight-value
 slice, with the rescale and the normalization applied to each.
 
+**What is and is not verified.**  The K-block chain in §21.55.2 is verified at HD 128 (16 K
+blocks accumulating into one score accumulator) and the sequence-length chain in §21.56 is
+verified to 2 048 keys, but the query count is fixed at `NQ = 8` and the value dimension is
+fixed at `NDV = 8`.  Multiple value tiles — separate resident output accumulators for
+different eight-value slices, each with its own rescale/normalization — have **not** been
+demonstrated.  The ledger records both the K-block result and the "multiple K blocks /
+multiple value tiles" row as **partial**: K direction is exercised up to HD 128 with
+`NQ = 8, NDV = 8`; value direction is not exercised past one 8-column tile.  This is not a
+claim that a longer sequence or a wider head is a different register-residency problem from
+the one that was tested.
+
 The **sequence length** is a run-time argument of the bench (`+NKEY=`), and §21.56 takes it
 from twenty-four keys to two thousand and forty-eight.  The mechanism is the bridge's own
 `vmzero.m`: the zeroed acquire of `vmmacc` is unreachable (§21.55.5), but a zeroed
@@ -4292,13 +4387,17 @@ memory model's words would wrap, and a wrapped map is a bench that passes for th
 reason, so the bench refuses it:
 
 ```
-      if ((FDESC_BASE + (FMT_N * nkb + nch * nkb + nkb + nch + 4) * 64) > 32'h0010_0000)
-        $fatal(1, "tb_sxrv_mx_attn: the map for %0d keys needs more than the memory model's 1 MiB",
+      // 128 head dimension x 2048 keys needs roughly 3 MiB for the K blocks and
+      // descriptor tables, so the model carries 4 MiB (WORDS * 8 bytes).
+      if ((FDESC_BASE + (FMT_N * nkb + nch * nkb + nkb + nch + 4) * 64) > 32'h0040_0000)
+        $fatal(1, "tb_sxrv_mx_attn: the map for %0d keys needs more than the memory model's 4 MiB",
                nkey);
 ```
 
-The memory model was widened to 1 MiB (`WORDS = 131072`) for the same reason.  The check is
-on the *map*; the data regions sit below it.
+The memory model was widened to 4 MiB (`WORDS = 524288`) for the same reason: the 2048-key
+map with a head dimension of 8 needed less than 1 MiB, but the joint head-dimension 128 run
+needs about 3 MiB for its K blocks and descriptor tables.  The check is on the *map*; the
+data regions sit below it.
 
 ### 21.56.3 The measurements
 
@@ -5189,6 +5288,8 @@ compare against are committed, so every number here can be re-derived from the c
 | FP8 conversion group end-to-end on the custom-2 encoding | `make sim-fp8cvt` | 0 | 103 / 0 | `sim-fp8cvt.log` |
 | Attention NaN detection | `make sim-mx-attn` | 0 | 36 / 0 | `sim-mx-attn.log` |
 | FP owner ordering, mixed precision, back-pressure, and a late result after a flush | `make sim-fp-owner` | 0 | 93 / 0 | `sim-fp-owner.log` |
+| the same owner-FIFO bench against the real cvfpu/FPnew wrapper (`SXRV_USE_CVFPU`) | `make sim-fp-owner-fpu` | 0 | 93 / 0; 145 lane + 100 Path A launches returned in acceptance order | `sim-fp-owner-fpu.log` |
+| the real cvfpu through the core and the SFU micro-sequencer | `make sim-fpu`, `make sim-sfu-core-micro-fpu`, `make sim-sfu-micro-fpu` | pending | pending | `sim-fpu.log`, `sim-sfu-core-micro-fpu.log`, `sim-fpu-micro.log` |
 
 Four of these carry a negative control, which is what makes the positive result worth
 something:
@@ -5234,14 +5335,35 @@ side, `make soc-trap` 21 / 0, `make soc-irq` 41 / 0 and `make soc-order` 18 / 0 
 | per-query maximum and denominator | `make sim-mx-attn` | 0 | 36 / 0 | `sim-mx-attn.log` |
 | a wide dynamic range between queries | the same run | 0 | the per-query chunk-max spread is 4.0 / 163.0 / 307.0 | the same |
 | VRF → Matrix operand bypass | `make sim-mx-v2p` | 0 | 31 / 0 | `sim-mx-v2p.log` |
-| QK^T over several K blocks | `make sim-mx-attn SIM_ARGS="+HD=128"` | 0 | 36 / 0 | `attn_hd128.log` |
-| a resident accumulator over several value tiles | the same three head-dimension runs | 0 | one accumulator stays resident while the K blocks stream: 60 / 108 / 204 panel-pair commits at HD 32 / 64 / 128 | the same |
+| QK^T over several K blocks — **partial** | `make sim-mx-attn SIM_ARGS="+HD=128"` | 0 | 36 / 0; 16 K blocks, 204 panel-pair commits at HD 128; **only `NQ = 8`, `NDV = 8`** | `attn_hd128.log` |
+| multiple value tiles / multiple resident output accumulators — **partial** | not run | — | **not demonstrated**: `NDV = 8`, one 8-wide accumulator tile, `vmmacc` has no column offset, so a second value tile cannot be addressed | — |
 | head dimension 32 / 64 / 128 | `make sim-mx-attn SIM_ARGS="+HD=32"` / `"+HD=64"` / `"+HD=128"` | 0 | 36 / 0 at each | `attn_hd32.log`, `attn_hd64.log`, `attn_hd128.log` |
 | sequence length 128 / 512 / 2 048 | `make sim-mx-attn SIM_ARGS="+NKEY=128"` / `"+NKEY=512"` / `"+NKEY=2048"` | 0 | 36 / 0 at each | `attn_nkey128.log`, `attn_nkey512.log`, `attn_nkey2048.log` |
+| the joint HD 128 × NKEY 2048 stress | `make sim-mx-attn SIM_ARGS="+HD=128 +NKEY=2048"` | pending | pending | `attn_hd128_nkey2048.log` |
+| RVV busy-cycle attribution (10 counters) | `make sim-mx-attn` | 0 | 36 / 0; `rvv_active_elem=7628 rvv_issued_granules=53504 rvv_masked_elem=164 rvv_tail_cycles=85476 reduce_cycles=0 perm_cycles=222034 vrf_bank_stall=34289 viq_raw_stall=231046 sfu_wait_cycles=993 mxu_wait_rvv=2070` | `sim-mx-attn.log` |
 | the causal mask | `make sim-mx-attn` | 0 | 36 / 0 - the -inf sentinel exactly where the mask says, and exactly NQ(NQ-1)/2 masked scores | `sim-mx-attn.log` |
-| FP8, TF32 and BF16 error statistics | `make sim-mx-attn SIM_ARGS="+FMT=1"` | 0 | 9 / 0 | `attn_fmt.log` |
+| FP8, TF32 and BF16 score-error statistics (**score pass only; not full FP8/BF16 attention**) | `make sim-mx-attn SIM_ARGS="+FMT=1"` | 0 | 9 / 0 | `attn_fmt.log` |
 | zero AXI traffic for the intermediate P block | `make sim-mx-attn` and `make sim-mx-v2p` | 0 | `read=164 write=48` on the buses, `in the P/panel region read=0 write=0` | both |
 | DMA / MXU / RVV / SFU utilisation counters | `make sim-mx-attn` | 0 | `dma=540 mxu=14126 sfu=993 rvv=234364`, with the six pairwise overlaps | `sim-mx-attn.log` |
+
+Two rows are deliberately **partial**, and the distinction is the review's own:
+
+* **K direction and value direction are different register-residency questions.**  The K
+  blocks stream through one resident score accumulator; that is exercised from HD 8 to
+  HD 128.  The output side has only one resident accumulator and only eight value
+  columns (`NDV = 8`, `MX_N = 8`); several independent value tiles were not tested and
+  cannot be addressed by the current `vmmacc` encoding.  The K-block result is therefore
+  not evidence for a multiple-value-tile resident accumulator.
+* **`+FMT=1` is a separate score-pass measurement, not full FP8/BF16 attention.**  It runs
+  the matrix score pass in each format and measures the score error; the Softmax and P×V
+  pass above it remain the binary32 path.  A full mixed-precision attention chain has not
+  been run.
+* **VLEN utilisation is not throughput.**  A complete SEW-32 vector register holds 512
+  elements (`VLEN = 16 384` bit) and an 8-element per-query row is 1.56 % of it; per-chunk
+  Softmax is a sequence of short vector operations (reductions, broadcasts, gathers,
+  slides, mask updates, rescales, one per query, layout conversion).  The measured
+  utilisation is the attribution table of §21.54.5 — 7 628 active elements over 234 364 VFU
+  busy cycles, 0.0325 active elements per busy cycle — not a capacity ratio.
 
 What the rows rest on, in the runs' own numbers:
 
@@ -5283,11 +5405,15 @@ each one is named with the reason.
    after 5 400 s, and the IHP run was stopped in the checking pass after 1 800 s - so
    the matrix half of the concurrency estimate is a bound, and the matrix's own area
    is a row with `status = failed` in the variant table.
-3. **The real floating-point unit.**  There is no `cvfpu` in this build, so
-   `make sim-sfu-core-micro-fpu` is not runnable, and the FP owner's ordering is
-   verified against the behavioural macro model rather than against the unit that will
-   be there.  If a future `cvfpu` lets different operation groups return out of
-   order, the owner FIFO has to carry a tag rather than a position (§21.52).
+3. **The real floating-point unit's out-of-order possibility.**  The tree carries the
+   real `cvfpu` (`deps/cva6/core/cvfpu`), and the owner FIFO is verified against the
+   cvfpu/FPnew wrapper (`make sim-fp-owner-fpu`, 93 / 0): the wrapper is built around
+   one merged FPnew ADDMUL unit and returned all 145 lane launches and 100 Path A
+   launches in acceptance order.  The wrapper is not architecturally guaranteed to
+   stay in order if a future configuration splits operation groups or adds internal
+   pipelines; the assertions in `sxrv_lane` are the tripwire for that change, and the
+   FIFO would then need an owner tag on the return path instead of relying on
+   acceptance order (§21.52).
 4. **The vector functional unit.**  `sxrv_vfu` does not elaborate - the elaborator's
    unroll limit is exhausted inside `sxrv_sfu_reduce.sv`, and `sxrv_cvt.sv` carries a
    `$error` that slang refuses for synthesis - so the execution unit is not measured,

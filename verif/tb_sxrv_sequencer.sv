@@ -154,7 +154,8 @@ module tb_sxrv_sequencer;
       .perf_accept_o     (perf_accept),
       .perf_dispatch_o   (perf_dispatch),
       .perf_dual_o       (perf_dual),
-      .perf_fence_stall_o(perf_fence)
+      .perf_fence_stall_o(perf_fence),
+      .perf_viq_raw_stall_o()
   );
 
   // ---------------------------------------------------------------------------

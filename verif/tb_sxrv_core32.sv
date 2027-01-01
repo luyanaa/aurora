@@ -233,7 +233,15 @@ module tb_sxrv_core32;
       .perf_mask_drain_mem_conflict_o (),
       .perf_mask_dispatch_stall_o     (),
       .perf_engine_sfu_conflict_o     (),
-      .perf_narrow_sfu_conflict_o     ()
+      .perf_narrow_sfu_conflict_o     (),
+      .perf_issued_granules_o(),
+      .perf_masked_elem_o(),
+      .perf_tail_cycles_o(),
+      .perf_reduce_cycles_o(),
+      .perf_perm_cycles_o(),
+      .perf_viq_raw_stall_o(),
+      .perf_sfu_wait_cycles_o(),
+      .perf_mxu_wait_rvv_o()
   );
 
   // ------------------------------------------------------------------ optional random AXI backpressure

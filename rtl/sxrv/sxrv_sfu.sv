@@ -70,6 +70,9 @@ module sxrv_sfu #(
     input  logic [N_LANES-1:0][4:0] lane_flags_i,
     input  logic [4:0]              cvt_flags_i,
     output logic [31:0]             perf_done_o,
+    // Attribution: cycles an SFU operation is held in flight (waiting for its lanes,
+    // mask prefetch, or pass completion).
+    output logic [31:0]             perf_wait_cycles_o,
     // Mask prefetch through the shared lane drain window port.
     output logic                    mk_busy_o,
     output logic [N_LANES-1:0]      mk_drain_en_o,
@@ -126,6 +129,7 @@ module sxrv_sfu #(
   logic             fault_q;
   logic [N_LANES-1:0] lane_pending_q;
   logic [31:0]      perf_q;
+  logic [31:0]      wait_cycles_q;
   sfu_op_e          op_q;
   logic [63:0]      vl_q;
   logic [63:0]      vtype_q;
@@ -562,6 +566,7 @@ module sxrv_sfu #(
       done_valid_o   <= 1'b0;
       done_o         <= '0;
       perf_q         <= '0;
+      wait_cycles_q  <= '0;
       op_q           <= SFU_NONE;
       vl_q           <= '0;
       vtype_q        <= '0;
@@ -600,6 +605,7 @@ module sxrv_sfu #(
     end else begin
       done_valid_o <= 1'b0;
       done_o       <= '0;
+      if (!flush_i && busy_q) wait_cycles_q <= wait_cycles_q + 32'd1;
       if (flush_i) begin
         busy_q         <= 1'b0;
         noop_q         <= 1'b0;
@@ -757,6 +763,7 @@ module sxrv_sfu #(
   end
 
   assign perf_done_o = perf_q;
+  assign perf_wait_cycles_o = wait_cycles_q;
 
 endmodule
 

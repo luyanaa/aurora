@@ -132,6 +132,7 @@ module tb_sxrv_sfu_unit;
       .lane_flags_i (lane_flags),
       .cvt_flags_i  (cvt_flags),
       .perf_done_o  (perf_done),
+      .perf_wait_cycles_o(),
       .mk_busy_o    (mk_busy),
       .mk_drain_en_o (mk_drain_en),
       .mk_drain_reg_o(mk_drain_reg),

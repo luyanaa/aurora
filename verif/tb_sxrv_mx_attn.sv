@@ -278,8 +278,10 @@ module tb_sxrv_mx_attn;
       FDESC_BASE = FDBG_BASE + FMT_N * 32'h100;
       // The map has to fit in the memory model: a map that runs past the model's words
       // would wrap, and a wrapped map is a bench that passes for the wrong reason.
-      if ((FDESC_BASE + (FMT_N * nkb + nch * nkb + nkb + nch + 4) * 64) > 32'h0010_0000)
-        $fatal(1, "tb_sxrv_mx_attn: the map for %0d keys needs more than the memory model's 1 MiB",
+      // 128 head dimension x 2048 keys needs roughly 3 MiB for the K blocks and
+      // descriptor tables, so the model carries 4 MiB (WORDS * 8 bytes).
+      if ((FDESC_BASE + (FMT_N * nkb + nch * nkb + nkb + nch + 4) * 64) > 32'h0040_0000)
+        $fatal(1, "tb_sxrv_mx_attn: the map for %0d keys needs more than the memory model's 4 MiB",
                nkey);
     end
   endtask
@@ -349,6 +351,9 @@ module tb_sxrv_mx_attn;
   logic [31:0]      perf_fence_stall;
   logic [31:0]      perf_bridge_busy, perf_bridge_fill_stall, perf_bridge_drain_stall;
   logic [31:0]      perf_bridge_copy_cycles, perf_bridge_lsu_conflict, perf_bridge_bytes;
+  logic [31:0]      perf_issued_granules, perf_masked_elem, perf_tail_cycles;
+  logic [31:0]      perf_reduce_cycles, perf_perm_cycles, perf_viq_raw_stall;
+  logic [31:0]      perf_sfu_wait_cycles, perf_mxu_wait_rvv;
   logic [sxrv_pkg::DMA_TAGS-1:0] dma_done, dma_fault;
   logic             tb_flush = 1'b0;
   logic             result_ready = 1'b1;
@@ -506,7 +511,15 @@ module tb_sxrv_mx_attn;
       .perf_mask_drain_mem_conflict_o (),
       .perf_mask_dispatch_stall_o     (),
       .perf_engine_sfu_conflict_o     (),
-      .perf_narrow_sfu_conflict_o     ()
+      .perf_narrow_sfu_conflict_o     (),
+      .perf_issued_granules_o(perf_issued_granules),
+      .perf_masked_elem_o    (perf_masked_elem),
+      .perf_tail_cycles_o    (perf_tail_cycles),
+      .perf_reduce_cycles_o  (perf_reduce_cycles),
+      .perf_perm_cycles_o    (perf_perm_cycles),
+      .perf_viq_raw_stall_o  (perf_viq_raw_stall),
+      .perf_sfu_wait_cycles_o(perf_sfu_wait_cycles),
+      .perf_mxu_wait_rvv_o   (perf_mxu_wait_rvv)
   );
 
   // ------------------------------------------------------------------ shared vector/DMA memory
@@ -521,7 +534,7 @@ module tb_sxrv_mx_attn;
       .P1_ID_W  (AXI_ID),
       .ADDR_W   (32),
       .BASE     (64'h0),
-      .WORDS    (131072),
+      .WORDS    (524288),
       .P0_RD_SLOTS(4),
       .P1_RD_SLOTS(4)
   ) i_ram (
@@ -2438,6 +2451,12 @@ module tb_sxrv_mx_attn;
              max_err_pt[0], max_err_out[0]);
     $display("  T4: causal max |P error| = %0.3e, max |output error| = %0.3e",
              max_err_pt[1], max_err_out[1]);
+    $display("  T4: attribution: rvv_active_elem=%0d rvv_issued_granules=%0d rvv_masked_elem=%0d rvv_tail_cycles=%0d",
+             perf_compute, perf_issued_granules, perf_masked_elem, perf_tail_cycles);
+    $display("  T4: attribution: reduce_cycles=%0d perm_cycles=%0d vrf_bank_stall=%0d viq_raw_stall=%0d",
+             perf_reduce_cycles, perf_perm_cycles, perf_stall, perf_viq_raw_stall);
+    $display("  T4: attribution: sfu_wait_cycles=%0d mxu_wait_rvv=%0d",
+             perf_sfu_wait_cycles, perf_mxu_wait_rvv);
     $display("  T4: per-query chunk-max spread = %0.1f, %0.1f, %0.1f",
              ref_spread[0], ref_spread[1], ref_spread[2]);
     $display("  T4: the sequence is %0d keys in %0d chunks of %0d", nkey, nch, NCHUNK);

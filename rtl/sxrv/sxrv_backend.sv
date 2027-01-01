@@ -199,7 +199,16 @@ module sxrv_backend #(
     output logic [31:0]                 perf_mask_drain_mem_conflict_o,
     output logic [31:0]                 perf_mask_dispatch_stall_o,
     output logic [31:0]                 perf_engine_sfu_conflict_o,
-    output logic [31:0]                 perf_narrow_sfu_conflict_o
+    output logic [31:0]                 perf_narrow_sfu_conflict_o,
+    // Per-unit busy-cycle attribution (RVV granules/mask/tail, cross-lane engines,
+    // SFU occupancy, and MXU/VMRB transfers waiting on RVV).
+    output logic [31:0]                 perf_issued_granules_o,
+    output logic [31:0]                 perf_masked_elem_o,
+    output logic [31:0]                 perf_tail_cycles_o,
+    output logic [31:0]                 perf_reduce_cycles_o,
+    output logic [31:0]                 perf_perm_cycles_o,
+    output logic [31:0]                 perf_sfu_wait_cycles_o,
+    output logic [31:0]                 perf_mxu_wait_rvv_o
 );
 
   // Every fill and drain path in this file carries elements, and the lanes, both load/store
@@ -237,6 +246,7 @@ module sxrv_backend #(
   logic [N_LANES-1:0]                       lane_drain_win_ready;
 
   logic [31:0] vfu_done, vfu_elems, vfu_compute, vfu_stall;
+  logic [31:0] vfu_issued_granules, vfu_masked, vfu_tail, vfu_reduce, vfu_perm;
   logic        vfu_busy;
 
   // Distributed SFU sideband (controller <-> VFU/lanes).
@@ -262,6 +272,7 @@ module sxrv_backend #(
   logic [4:0]                   sfu_cvt_flags;
   logic                         sfu_busy;
   logic [31:0]                  sfu_perf_done;
+  logic [31:0]                  sfu_perf_wait;
   logic                         sfu_tbl_busy;
   logic                         sfu_desc_arvalid, sfu_desc_arready;
   logic [31:0]                  sfu_desc_araddr;
@@ -671,6 +682,11 @@ module sxrv_backend #(
       .perf_elems_o (vfu_elems),
       .perf_compute_o(vfu_compute),
       .perf_stall_o (vfu_stall),
+      .perf_issued_granules_o(vfu_issued_granules),
+      .perf_masked_elem_o(vfu_masked),
+      .perf_tail_cycles_o(vfu_tail),
+      .perf_reduce_cycles_o(vfu_reduce),
+      .perf_perm_cycles_o(vfu_perm),
       .perf_mask_ops_o(perf_mask_ops_o),
       .perf_mask_hits_o(perf_mask_hits_o),
       .perf_mask_windows_o(perf_mask_windows_o),
@@ -719,6 +735,7 @@ module sxrv_backend #(
       .lane_flags_i (sfu_lane_flags),
       .cvt_flags_i  (sfu_cvt_flags),
       .perf_done_o  (sfu_perf_done),
+      .perf_wait_cycles_o(sfu_perf_wait),
       .mk_busy_o    (sfu_mk_busy),
       .mk_drain_en_o (sfu_mk_drain_en),
       .mk_drain_reg_o(sfu_mk_drain_reg),
@@ -1250,6 +1267,7 @@ module sxrv_backend #(
   logic [31:0]                  mxu_bridge_copy_cycles_perf;
   logic [31:0]                  mxu_bridge_bytes_perf;
   /* verilator lint_on UNUSEDSIGNAL */
+  logic [31:0]                  mxu_wait_rvv_perf;
 
   for (genvar f = 0; f < NUM_FU; f++) begin : gen_reserved
     if (f == int'(sxrv_pkg::FU_SFU)) begin : gen_sfu
@@ -1363,7 +1381,8 @@ module sxrv_backend #(
           .perf_bridge_fill_stall_o(mxu_bridge_fill_stall_perf),
           .perf_bridge_drain_stall_o(mxu_bridge_drain_stall_perf),
           .perf_bridge_copy_cycles_o(mxu_bridge_copy_cycles_perf),
-          .perf_bridge_bytes_o(mxu_bridge_bytes_perf)
+          .perf_bridge_bytes_o(mxu_bridge_bytes_perf),
+          .perf_mxu_wait_rvv_o(mxu_wait_rvv_perf)
       );
     end else if (f == int'(sxrv_pkg::FU_DMA)) begin : gen_dma
       // The copy engine and its port. `dma.2d` is a *launch*: the instruction completes when the
@@ -1781,6 +1800,13 @@ module sxrv_backend #(
   assign perf_elem_o    = vfu_elems;
   assign perf_compute_o = vfu_compute;
   assign perf_stall_o   = vfu_stall;
+  assign perf_issued_granules_o = vfu_issued_granules;
+  assign perf_masked_elem_o     = vfu_masked;
+  assign perf_tail_cycles_o     = vfu_tail;
+  assign perf_reduce_cycles_o   = vfu_reduce;
+  assign perf_perm_cycles_o     = vfu_perm;
+  assign perf_sfu_wait_cycles_o = sfu_perf_wait;
+  assign perf_mxu_wait_rvv_o    = mxu_wait_rvv_perf;
 
   // ---------------------------------------------------------------------------
   // VMRB bridge / LSU conflict counter

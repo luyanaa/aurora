@@ -97,7 +97,10 @@ module sxrv_viq #(
     // A vector CSR instruction is in the queue: issue is held behind it so a CSR
     // read/write is ordered against every older vector instruction and its result
     // cannot race a younger instruction that would be captured before it retires.
-    output logic                    vcsr_pending_o
+    output logic                    vcsr_pending_o,
+    // Attribution: cycles with at least one live, undispatched entry blocked by a RAW
+    // wait-bitmap dependency.
+    output logic [31:0]             perf_raw_stall_o
 );
 
   localparam int unsigned IDX_W = $clog2(DEPTH);
@@ -198,6 +201,8 @@ module sxrv_viq #(
   logic [DEPTH-1:0]            entry_widen_c;
   logic [DEPTH-1:0][DEPTH-1:0] pair_chain_c;
   logic [DEPTH-1:0]            completed_now_c;
+  logic                        raw_block_any_c;
+  logic [31:0]                 raw_stall_q;
   logic [PHYS-1:0]             completed_bm_c;
   logic [DEPTH-1:0][PHYS-1:0]  wake_chain_c;
   logic [PHYS-1:0]             push_src_bm, push_dst_bm, push_wait_bm;
@@ -553,6 +558,21 @@ module sxrv_viq #(
       end
     end
   end
+
+  // RAW attribution: any live entry that has not yet dispatched and still carries a
+  // wait-bitmap dependency is waiting on an older producer. One cycle is counted once
+  // even when several entries wait.
+  always_comb begin
+    raw_block_any_c = 1'b0;
+    for (int unsigned i = 0; i < DEPTH; i++)
+      if (ent[i].valid && !completed[i] && !dispatched[i] && (|wait_bm_q[i]))
+        raw_block_any_c = 1'b1;
+  end
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) raw_stall_q <= '0;
+    else if (!flush_i && raw_block_any_c) raw_stall_q <= raw_stall_q + 32'd1;
+  end
+  assign perf_raw_stall_o = raw_stall_q;
 
   // ---------------------------------------------------------------------------
   // Two-port selection: oldest eligible, then oldest eligible in a different unit

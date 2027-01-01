@@ -8,17 +8,17 @@
 // in a 16-entry owner FIFO; a returned result is delivered to the owner at the FIFO head.
 // That is correct only if the macro returns results in launch order.
 //
-// THIS TREE HAS NO REAL CVFPU. deps/cvfpu is absent, so SXRV_USE_CVFPU is not defined and
-// the behavioural model in rtl/sxrv/sxrv_fp_macro.sv is what runs: a single fixed-latency
-// shift register (vld_q / res_q, LATENCY = 3, ready_o = 1). That macro is in order by
-// construction. This bench verifies the lane's owner discipline and the model's in-order
-// result transport against it; it cannot prove the future cvfpu/FPnew wrapper is in order.
-// If the macro ever returned a later launch's result first (different operation group,
-// precision or latency), the owner FIFO head would hand it to the wrong consumer: the
-// lane's result or Path A's micro-sequencer half would be numerically wrong and its flags
-// wrong, and a duplicated or dropped return would leave the FIFO head misaligned against
-// later launches. The scoreboard below compares every macro return against the operands
-// captured at the oldest accepted launch, so that failure would be caught here.
+// The tree carries the real cvfpu (deps/cva6/core/cvfpu) as well as the behavioural model
+// in rtl/sxrv/sxrv_fp_macro.sv (a fixed-latency shift register, LATENCY = 3, ready_o = 1).
+// `make sim-fp-owner` runs the behavioural model; `make sim-fp-owner-fpu` defines
+// SXRV_USE_CVFPU and runs the cvfpu/FPnew wrapper. The owner FIFO and the scoreboard are
+// the same in both builds.  If the macro ever returned a later launch's result first
+// (different operation group, precision or latency), the owner FIFO head would hand it to
+// the wrong consumer: the lane's result or Path A's micro-sequencer half would be
+// numerically wrong and its flags wrong, and a duplicated or dropped return would leave the
+// FIFO head misaligned against later launches. The scoreboard below compares every macro
+// return against the operands captured at the oldest accepted launch, so that failure
+// would be caught here.
 //
 // Option (a): the real sxrv_lane is instantiated in SFU_IMPL_MICRO mode so both consumers
 // exist in the same instance and share the real macro and owner FIFO. Mixed lane vector
@@ -324,7 +324,10 @@ module tb_sxrv_fp_owner;
       .flags_o      (op_flags),
       .perf_elem_o  (perf_elem),
       .perf_compute_o(perf_compute),
-      .perf_stall_o (perf_stall)
+      .perf_stall_o (perf_stall),
+      .perf_gran_o  (),
+      .perf_masked_o(),
+      .perf_tail_o  ()
   );
 
   // ---------------------------------------------------------------------------------
@@ -780,7 +783,14 @@ module tb_sxrv_fp_owner;
         if (hit_in_cycle)
           saw = dut.fp_macro_valid_o && !dut.fp_own_empty;
         else
-          saw = !dut.fp_own_empty && !dut.fp_macro_valid_o;
+          // A queued owner is the in-flight condition.  With the behavioural
+          // macro the latency is three cycles, so there is a window where the
+          // owner is queued and the result is not valid yet; with the real
+          // cvfpu wrapper the result is valid in the cycle after acceptance, so
+          // that window does not exist and the flush lands on the valid result
+          // (the same condition F2 exercises).  Requiring !valid here would
+          // make the test unfireable on the real macro.
+          saw = !dut.fp_own_empty;
       end
       if (!saw) begin
         errors++;

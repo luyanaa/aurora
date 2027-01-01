@@ -262,7 +262,10 @@ module sxrv_lane #(
     output logic [4:0]                   flags_o,       // flags of the last finished operation
     output logic [31:0]                  perf_elem_o,   // elements written, tail copies included
     output logic [31:0]                  perf_compute_o,// elements actually computed
-    output logic [31:0]                  perf_stall_o   // cycles lost to a denied bank read
+    output logic [31:0]                  perf_stall_o,  // cycles lost to a denied bank read
+    output logic [31:0]                  perf_gran_o,   // granules launched
+    output logic [31:0]                  perf_masked_o, // masked-off elements walked
+    output logic [31:0]                  perf_tail_o    // cycles spent on wholly-tail granules
 );
 
   localparam int unsigned EW = $clog2(ELEMS);         // granule index in this lane's slice
@@ -403,6 +406,7 @@ module sxrv_lane #(
   logic [EW-1:0]      hold_elem_q;
 
   logic [31:0]        perf_q, comp_q, stall_q;
+  logic [31:0]        gran_q, masked_q, tail_q;
 
   // FP exception flags of the operation in progress, sticky across its elements, and the copy
   // that survives the operation for the completion packet. RVV accumulates into the scalar
@@ -1539,6 +1543,7 @@ module sxrv_lane #(
   end
 
   logic [sxrv_pkg::MAX_EPG-1:0] pol_prestart, pol_active, pol_tail, pol_masked;
+  logic [3:0]                   n_slot_masked;
   logic [sxrv_pkg::MAX_EPG-1:0] pol_computed, pol_preserve, pol_agnostic, pol_write;
   logic [7:0]                   pol_byte_en, pol_comp_bytes, pol_agn_bytes;
 
@@ -1588,6 +1593,11 @@ module sxrv_lane #(
     n_slot_done = '0;
     for (int unsigned k = 0; k < sxrv_pkg::MAX_EPG; k++)
       n_slot_done = n_slot_done + {3'b0, slot_done[k]};
+  end
+  always_comb begin
+    n_slot_masked = '0;
+    for (int unsigned k = 0; k < sxrv_pkg::MAX_EPG; k++)
+      n_slot_masked = n_slot_masked + {3'b0, pol_masked[k]};
   end
 
   // The byte map is byte-granular: bit j of the map is the enable of *byte* j of the granule,
@@ -1946,7 +1956,7 @@ module sxrv_lane #(
   logic [3:0]         hold_cnt_d;
   logic [EBITS-1:0]   hold_data_d;
   logic [EW-1:0]      hold_elem_d;
-  logic [31:0]        perf_d, comp_d, stall_d;
+  logic [31:0]        perf_d, comp_d, stall_d, gran_d, masked_d, tail_d;
   logic               busy_d, done_d;
   // The last granule of the mask was taken through this lane's write port.  The global
   // mask_done_i covers the other physical lanes a multi-register destination spans.
@@ -1967,6 +1977,9 @@ module sxrv_lane #(
     perf_d       = perf_q;
     comp_d       = comp_q;
     stall_d      = stall_q;
+    gran_d       = gran_q;
+    masked_d     = masked_q;
+    tail_d       = tail_q;
     busy_d       = busy_o;
     done_d       = 1'b0;
     mk_byte_d    = mk_byte_q;
@@ -1989,6 +2002,18 @@ module sxrv_lane #(
     // A request that was denied costs a cycle and is counted. This is the number that says
     // how often the bank hash fails to serve three operands in one cycle.
     if (collect_q && |(req & ~rd_gnt[OP_PORTS-1:0])) stall_d = stall_q + 32'd1;
+
+    // Issue-side attribution. A granule is launched on the cycle the lane consumes it
+    // (`element_done`); the active/masked split comes from the same policy map the
+    // datapath uses, so a masked-off element is counted but never as computed. A
+    // wholly-tail granule on a `vta = 0` walk is the old-vd merge cost, and is counted
+    // as a cycle (a mixed granule that computes something is charged to compute).
+    if (element_done) begin
+      gran_d   = gran_q + 32'd1;
+      masked_d = masked_q + {28'd0, n_slot_masked};
+    end
+    if (busy_o && collect_q && (pol_tail != '0) && (pol_computed == '0))
+      tail_d = tail_q + 32'd1;
 
     // The write port retired one element.
     //
@@ -2102,6 +2127,9 @@ module sxrv_lane #(
       perf_q       <= '0;
       comp_q       <= '0;
       stall_q      <= '0;
+      gran_q       <= '0;
+      masked_q     <= '0;
+      tail_q       <= '0;
       busy_o       <= 1'b0;
       done_o       <= 1'b0;
       mk_byte_q    <= '0;
@@ -2226,6 +2254,9 @@ module sxrv_lane #(
         perf_q       <= perf_d;
         comp_q       <= comp_d;
         stall_q      <= stall_d;
+        gran_q       <= gran_d;
+        masked_q     <= masked_d;
+        tail_q       <= tail_d;
         busy_o       <= busy_d;
       end
     end
@@ -2283,6 +2314,9 @@ module sxrv_lane #(
   assign perf_elem_o    = perf_q;
   assign perf_compute_o = comp_q;
   assign perf_stall_o   = stall_q;
+  assign perf_gran_o    = gran_q;
+  assign perf_masked_o  = masked_q;
+  assign perf_tail_o    = tail_q;
 
   // -----------------------------------------------------------------------------
   // Simulation checks

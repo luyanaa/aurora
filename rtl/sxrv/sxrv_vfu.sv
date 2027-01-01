@@ -140,6 +140,11 @@ module sxrv_vfu #(
     output logic [31:0]             perf_elems_o,   // elements written by all lanes
     output logic [31:0]             perf_compute_o, // of those, elements actually computed
     output logic [31:0]             perf_stall_o,   // cycles lost to a denied bank read
+    output logic [31:0]             perf_issued_granules_o, // granules launched by the lanes
+    output logic [31:0]             perf_masked_elem_o,    // masked-off elements walked
+    output logic [31:0]             perf_tail_cycles_o,    // lane cycles on wholly-tail granules
+    output logic [31:0]             perf_reduce_cycles_o,  // VFU busy cycles in reduction operations
+    output logic [31:0]             perf_perm_cycles_o,    // VFU busy cycles in permutation operations
     // Mask prefetch/cache counters: ops needing v0, cache hits, drain windows requested,
     // cycles with the prefetch path busy, and invalidations (free/reuse/exception).
     output logic [31:0]             perf_mask_ops_o,
@@ -233,6 +238,10 @@ module sxrv_vfu #(
   logic [N_LANES-1:0][31:0]     lane_elems;
   logic [N_LANES-1:0][31:0]     lane_comp;
   logic [N_LANES-1:0][31:0]     lane_stall;
+  logic [N_LANES-1:0][31:0]     lane_gran;
+  logic [N_LANES-1:0][31:0]     lane_masked;
+  logic [N_LANES-1:0][31:0]     lane_tail;
+  logic [31:0]                  reduce_cycles_q, perm_cycles_q;
   logic                         vta, vma, altfmt_lane;
   logic                         writes_vreg_q;   // the operation produces a register
   logic [N_LANES-1:0][CW-1:0]   walk;
@@ -1243,7 +1252,10 @@ module sxrv_vfu #(
         .fill_finish_pr_i(fill_finish_pr_i),
         .perf_elem_o   (lane_elems[l]),
         .perf_compute_o(lane_comp[l]),
-        .perf_stall_o  (lane_stall[l])
+        .perf_stall_o  (lane_stall[l]),
+        .perf_gran_o   (lane_gran[l]),
+        .perf_masked_o (lane_masked[l]),
+        .perf_tail_o   (lane_tail[l])
     );
   end
 
@@ -1642,15 +1654,38 @@ module sxrv_vfu #(
   end
 `endif
   always_comb begin
-    perf_elems_o   = '0;
-    perf_compute_o = '0;
-    perf_stall_o   = '0;
+    perf_elems_o         = '0;
+    perf_compute_o       = '0;
+    perf_stall_o         = '0;
+    perf_issued_granules_o = '0;
+    perf_masked_elem_o   = '0;
+    perf_tail_cycles_o   = '0;
     for (int unsigned l = 0; l < N_LANES; l++) begin
-      perf_elems_o   += lane_elems[l];
-      perf_compute_o += lane_comp[l];
-      perf_stall_o   += lane_stall[l];
+      perf_elems_o         += lane_elems[l];
+      perf_compute_o       += lane_comp[l];
+      perf_stall_o         += lane_stall[l];
+      perf_issued_granules_o += lane_gran[l];
+      perf_masked_elem_o   += lane_masked[l];
+      perf_tail_cycles_o   += lane_tail[l];
     end
   end
+
+  // Cross-lane engine attribution: an operation classified as a reduction or a
+  // permutation holds the VFU busy from accept to completion, so counting those busy
+  // cycles separates the cross-lane engine's cost from the per-lane walk counters.
+  always_ff @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      reduce_cycles_q <= '0;
+      perm_cycles_q   <= '0;
+    end else if (!flush_i && busy_q && op_supported_q && !rm_fault_q) begin
+      if (sxrv_pkg::sxrv_is_reduction(instr_q))
+        reduce_cycles_q <= reduce_cycles_q + 32'd1;
+      if (sxrv_pkg::sxrv_is_permute(instr_q))
+        perm_cycles_q <= perm_cycles_q + 32'd1;
+    end
+  end
+  assign perf_reduce_cycles_o = reduce_cycles_q;
+  assign perf_perm_cycles_o   = perm_cycles_q;
 
   // ---------------------------------------------------------------------------
   // Simulation checks

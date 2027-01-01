@@ -90,7 +90,8 @@ module tb_sxrv_viq;
       .retire_flags_o, .retire_vxsat_o, .retire_fault_o, .retire_tval_o,
       .retire_cause_o, .retire_vstart_o,
       .commit_valid_o, .commit_idx_o, .commit_xid_o,
-      .empty_o, .full_o, .count_o, .barrier_o, .dual_dispatch_o, .vcsr_pending_o
+      .empty_o, .full_o, .count_o, .barrier_o, .dual_dispatch_o, .vcsr_pending_o,
+      .perf_raw_stall_o()
   );
 
   int unsigned checks = 0;

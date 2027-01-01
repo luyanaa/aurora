@@ -127,7 +127,7 @@ SOC_DEFS   ?=
         soc-prog-irq soc-irq soc-prog-order soc-order sim-cvxif-wb \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group ppa-timing ppa-variants sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 sim-mx-attn \
         sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu sim-hblsu-restart \
-        regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim
+        regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim sim-fp-owner-fpu
 
 all: check
 
@@ -723,6 +723,18 @@ sim-fp-owner:
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_fp_owner --Mdir $(BUILD)/obj_fp_owner \
 	  -o sim_fp_owner $(EXEC) verif/tb_sxrv_fp_owner.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_fp_owner/sim_fp_owner
+
+# The same owner-FIFO bench against the real cvfpu/FPnew wrapper rather than the
+# behavioural `real` model.  Kept outside `check` for the same reason `sim-fpu` is:
+# the FPnew sources add a few minutes to the Verilator build.
+sim-fp-owner-fpu:
+	@test -f $(CVFPU_DIR)/src/fpnew_top.sv || \
+	  { echo "cvfpu not initialised: run 'make deps-fpu'"; exit 2; }
+	@mkdir -p $(BUILD) $(TMPDIR)
+	$(VERILATOR) $(SIM_FLAGS) $(FPU_FLAGS) --top-module tb_sxrv_fp_owner \
+	  --Mdir $(BUILD)/obj_fp_owner_fpu -o sim_fp_owner_fpu \
+	  $(EXEC) verif/tb_sxrv_fp_owner.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_fp_owner_fpu/sim_fp_owner_fpu
 
 deps-fpu:
 	git -C deps/cva6 submodule update --init --recursive core/cvfpu

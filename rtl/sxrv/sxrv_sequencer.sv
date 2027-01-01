@@ -176,7 +176,8 @@ module sxrv_sequencer #(
     output logic [31:0]                 perf_accept_o,
     output logic [31:0]                 perf_dispatch_o,
     output logic [31:0]                 perf_dual_o,
-    output logic [31:0]                 perf_fence_stall_o
+    output logic [31:0]                 perf_fence_stall_o,
+    output logic [31:0]                 perf_viq_raw_stall_o
 );
 
   // ---------------------------------------------------------------------------
@@ -654,7 +655,8 @@ module sxrv_sequencer #(
       .count_o        (viq_count),
       .barrier_o      (barrier_int),
       .dual_dispatch_o(perf_dual_pulse),
-      .vcsr_pending_o (vcsr_pending)
+      .vcsr_pending_o (vcsr_pending),
+      .perf_raw_stall_o(perf_viq_raw_stall_o)
   );
 
   // ---------------------------------------------------------------------------

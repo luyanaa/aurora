@@ -308,6 +308,9 @@ module sxrv_mxu #(
     output logic [31:0]             perf_bridge_drain_stall_o,
     output logic [31:0]             perf_bridge_copy_cycles_o,
     output logic [31:0]             perf_bridge_bytes_o,
+    // Attribution: MXU/VMRB transfer cycles waiting on VRF readiness or lane drain/fill
+    // ports for vector data produced by RVV (bridge stalls plus the vmpanel drain wait).
+    output logic [31:0]             perf_mxu_wait_rvv_o,
     // Operand-panel lifecycle sideband for the streaming frontend: a pass claims a READY panel
     // on accept and releases it when its operand reads are over (or the pass is killed).
     output logic                    op_claim_valid_o,
@@ -663,6 +666,7 @@ module sxrv_mxu #(
   logic [31:0]        mx_fedp_active;
   logic [31:0]        mx_operand_stall;
   logic [31:0]        mx_retire_wait;
+  logic [31:0]        v2p_wait_cycles;
 
   // ------------------------------------------------------------------ the tile map
   // The accumulator state is two PE-local slots per block plus eight SRAM homes, and this is the
@@ -1120,7 +1124,8 @@ module sxrv_mxu #(
       .fill_open_o      (v2p_fill_open),
       .busy_o           (v2p_busy),
       .done_valid_o     (v2p_done_valid),
-      .done_fault_o     (v2p_done_fault)
+      .done_fault_o     (v2p_done_fault),
+      .wait_cycles_o    (v2p_wait_cycles)
   );
   assign br_drain_en_o   = (state_q == S_V2P) ? v2p_drain_en   : br_drain_en_int;
   assign br_drain_reg_o  = (state_q == S_V2P) ? v2p_drain_reg  : br_drain_reg_int;
@@ -1131,6 +1136,8 @@ module sxrv_mxu #(
   assign perf_bridge_drain_stall_o = br_perf_drain_stall;
   assign perf_bridge_copy_cycles_o = br_perf_copy_cycles;
   assign perf_bridge_bytes_o       = br_perf_bytes;
+  assign perf_mxu_wait_rvv_o       = br_perf_fill_stall + br_perf_drain_stall +
+                                     v2p_wait_cycles;
   assign perf_fedp_active_o   = mx_fedp_active;
   assign perf_operand_stall_o = mx_operand_stall;
   assign perf_retire_wait_o   = mx_retire_wait;

@@ -213,6 +213,7 @@ module tb_sxrv_mxu;
       .perf_bridge_drain_stall_o(perf_bridge_drain_stall),
       .perf_bridge_copy_cycles_o(perf_bridge_copy_cycles),
       .perf_bridge_bytes_o(perf_bridge_bytes),
+      .perf_mxu_wait_rvv_o(),
       .op_claim_valid_o(),
       .op_claim_panel_o(),
       .op_release_valid_o(),

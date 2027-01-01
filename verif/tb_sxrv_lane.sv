@@ -183,7 +183,10 @@ module tb_sxrv_lane;
       .flags_o       (op_flags),
       .perf_elem_o   (perf_elem),
       .perf_compute_o(perf_compute),
-      .perf_stall_o  (perf_stall)
+      .perf_stall_o  (perf_stall),
+      .perf_gran_o   (),
+      .perf_masked_o (),
+      .perf_tail_o   ()
   );
 
   // ---------------------------------------------------------------------------------
