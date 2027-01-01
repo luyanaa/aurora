@@ -117,6 +117,10 @@ module sxrv_perm #(
     ST_READ_WAIT,
     ST_READ_HANDLE,
     ST_WRITE,
+    ST_SEG_START,
+    ST_SEG_FP_REQ,
+    ST_SEG_FP_WAIT,
+    ST_SEG_WR,
     ST_DONE
   } state_e;
 
@@ -126,7 +130,8 @@ module sxrv_perm #(
     RK_GATHER_IDX,
     RK_PERM_DATA,
     RK_RED_SEED,
-    RK_RED_ELEM
+    RK_RED_ELEM,
+    RK_SEG_GRAN
   } rdkind_e;
 
   typedef struct packed {
@@ -312,6 +317,20 @@ module sxrv_perm #(
   logic [31:0]   comp_scan_q, comp_skip_q;
   logic          comp_ready_q;
 
+  // Segmented reduce + broadcast state.
+  logic [31:0]   seg_q, seg_g_q;
+  logic [31:0]   seg_acc_q;
+  logic [63:0]   seg_fpair_q;
+  logic [63:0]   seg_fp_a_q, seg_fp_b_q;
+  logic [2:0]    seg_fp_fmt_q;
+  logic          seg_final_q, seg_tail_q;
+  logic [4:0]    seg_status_q;
+  logic [31:0]   seg_total_c;
+  logic          seg_fp_ready_unused;
+  logic          seg_fp_valid_o;
+  logic [63:0]   seg_fp_result_o;
+  logic [4:0]    seg_fp_status_o;
+
   // ---------------------------------------------------------------------------
   // Geometry and combinational helpers from the latched configuration
   // ---------------------------------------------------------------------------
@@ -385,6 +404,7 @@ module sxrv_perm #(
     red_seed_ext_c  = is_fp_red_c ? {32'd0, red_seed_raw_q[31:0]}
                                   : red_extend(red_seed_raw_q, red_signed_c,
                                                dst_sew_shift_c);
+    seg_total_c = (32'(NG) * epg_num_c) / 32'd8;
   end
 
   // ---------------------------------------------------------------------------
@@ -484,6 +504,17 @@ module sxrv_perm #(
       .lane_valid_o(red_fp_vld_unused)
   );
 
+  // Segmented binary32 sum: one macro add per granule (packed fmt=2), then one scalar
+  // horizontal add (fmt=1).  The engine issues one operation at a time and waits for it.
+  sxrv_fp_macro #(.LATENCY(3)) u_seg_fp (
+      .clk_i(clk_i), .rst_ni(rst_ni), .flush_i(flush_i),
+      .valid_i(state_q == ST_SEG_FP_REQ), .ready_o(seg_fp_ready_unused),
+      .op_i(2'b00), .fmt_i(seg_fp_fmt_q), .rm_i(frm_q),
+      .a_i(seg_fp_a_q), .b_i(seg_fp_b_q), .c_i(64'd0),
+      .valid_o(seg_fp_valid_o), .ready_i(1'b1),
+      .result_o(seg_fp_result_o), .status_o(seg_fp_status_o)
+  );
+
   // Binary64 reduction accumulator: one shared macro add per active element.
   // max/min are integer-ordered bit comparisons with canonical NaN propagation.
   logic        fp64_valid_i, fp64_ready_o, fp64_valid_o;
@@ -526,7 +557,7 @@ module sxrv_perm #(
         rd_reg_o[req_lane_q]  = req_reg_q;
         rd_elem_o[req_lane_q] = req_elem_q;
       end
-      if (state_q == ST_WRITE) begin
+      if ((state_q == ST_WRITE) || (state_q == ST_SEG_WR)) begin
         wr_en_o[wr_lane_c]   = 1'b1;
         wr_elem_o[wr_lane_c] = wr_gran_c;
         wr_data_o[wr_lane_c] = gran_buf_q;
@@ -537,7 +568,7 @@ module sxrv_perm #(
 
   assign busy_o  = (state_q != ST_IDLE);
   assign done_o  = (state_q == ST_DONE) && !flush_i;
-  assign flags_o = red_flags_q;
+  assign flags_o = red_flags_q | seg_status_q;
 
   // ---------------------------------------------------------------------------
   // Engine FSM
@@ -587,6 +618,16 @@ module sxrv_perm #(
       comp_scan_q       <= '0;
       comp_skip_q       <= '0;
       comp_ready_q      <= 1'b0;
+      seg_q             <= '0;
+      seg_g_q           <= '0;
+      seg_acc_q         <= '0;
+      seg_fpair_q       <= '0;
+      seg_fp_a_q        <= '0;
+      seg_fp_b_q        <= '0;
+      seg_fp_fmt_q      <= 3'd1;
+      seg_final_q       <= 1'b0;
+      seg_tail_q        <= 1'b0;
+      seg_status_q      <= '0;
     end else if (flush_i) begin
       state_q <= ST_IDLE;
       red_dst_q <= 1'b0;
@@ -594,6 +635,10 @@ module sxrv_perm #(
       red_feed_valid_q <= 1'b0;
       red_feed_last_q <= 1'b0;
       comp_ready_q <= 1'b0;
+      seg_q <= '0;
+      seg_g_q <= '0;
+      seg_final_q <= 1'b0;
+      seg_tail_q <= 1'b0;
     end else begin
       case (state_q)
         ST_IDLE: begin
@@ -628,6 +673,16 @@ module sxrv_perm #(
             comp_scan_q      <= '0;
             comp_skip_q      <= '0;
             comp_ready_q     <= 1'b0;
+            seg_q            <= '0;
+            seg_g_q          <= '0;
+            seg_acc_q        <= '0;
+            seg_fpair_q      <= '0;
+            seg_fp_a_q       <= '0;
+            seg_fp_b_q       <= '0;
+            seg_fp_fmt_q     <= 3'd1;
+            seg_final_q      <= 1'b0;
+            seg_tail_q       <= 1'b0;
+            seg_status_q     <= '0;
             state_q          <= ST_INIT;
           end
         end
@@ -654,6 +709,11 @@ module sxrv_perm #(
             req_sub_q  <= 3'd0;
             rd_kind_q  <= RK_MASK;
             state_q    <= ST_READ_REQ;
+          end else if (op_q == XOP_SEGRED) begin
+            seg_q    <= 32'd0;
+            seg_g_q  <= 32'd0;
+            dg_q     <= 32'd0;
+            state_q  <= ST_SEG_START;
           end else begin
             dg_q    <= 32'd0;
             slot_q  <= 4'd0;
@@ -1107,6 +1167,39 @@ module sxrv_perm #(
                 state_q <= ST_SLOT;
               end
             end
+            RK_SEG_GRAN: begin
+              if (instr_q[31:26] == F6_SEGMAXU) begin
+                automatic logic [31:0] e0, e1, m;
+                e0 = rd_data_q[31:0];
+                e1 = rd_data_q[63:32];
+                m  = seg_acc_q;
+                if (e0 > m) m = e0;
+                if (e1 > m) m = e1;
+                seg_acc_q <= m;
+                if (seg_g_q == 32'd3) begin
+                  gran_buf_q <= {m, m};
+                  dg_q       <= seg_q * 32'd4;
+                  seg_g_q    <= 32'd0;
+                  state_q    <= ST_SEG_WR;
+                end else begin
+                  seg_g_q <= seg_g_q + 32'd1;
+                  dg_q    <= seg_q * 32'd4 + seg_g_q + 32'd1;
+                  req_lane_q <= LW'((seg_q * 32'd4 + seg_g_q + 32'd1) / 32'(ELEMS));
+                  req_elem_q <= EW'((seg_q * 32'd4 + seg_g_q + 32'd1) % 32'(ELEMS));
+                  req_reg_q  <= RW'(src2_g_q.r[0]);
+                  req_sub_q  <= 3'd0;
+                  rd_kind_q  <= RK_SEG_GRAN;
+                  state_q    <= ST_READ_REQ;
+                end
+              end else begin
+                // FP32 sum: add the two packed elements of this granule to the partial pair.
+                seg_fp_a_q   <= seg_fpair_q;
+                seg_fp_b_q   <= rd_data_q;
+                seg_fp_fmt_q <= 3'd2;
+                seg_final_q  <= 1'b0;
+                state_q      <= ST_SEG_FP_REQ;
+              end
+            end
             RK_RED_SEED: begin
               if (red_is_fp64_c) begin
                 red64_acc_q      <= get_elem(rd_data_q, dst_sew_shift_c, 3'd0);
@@ -1171,6 +1264,83 @@ module sxrv_perm #(
           end
         end
 
+        ST_SEG_START: begin
+          if (seg_q >= seg_total_c) begin
+            state_q <= ST_DONE;
+          end else begin
+            dg_q    <= seg_q * 32'd4;
+            seg_g_q <= 32'd0;
+            if ((64'(seg_q) * 64'd8) >= vl_q) begin
+              // Tail segment: agnostic ones for every element of the segment.
+              seg_tail_q <= 1'b1;
+              gran_buf_q <= 64'hFFFF_FFFF_FFFF_FFFF;
+              state_q    <= ST_SEG_WR;
+            end else begin
+              seg_tail_q <= 1'b0;
+              seg_acc_q  <= 32'd0;
+              seg_fpair_q <= 64'd0;
+              req_lane_q <= LW'((seg_q * 32'd4) / 32'(ELEMS));
+              req_elem_q <= EW'((seg_q * 32'd4) % 32'(ELEMS));
+              req_reg_q  <= RW'(src2_g_q.r[0]);
+              req_sub_q  <= 3'd0;
+              rd_kind_q  <= RK_SEG_GRAN;
+              state_q    <= ST_READ_REQ;
+            end
+          end
+        end
+
+        ST_SEG_FP_REQ: begin
+          state_q <= ST_SEG_FP_WAIT;
+        end
+
+        ST_SEG_FP_WAIT: begin
+          if (seg_fp_valid_o) begin
+            seg_status_q <= seg_status_q | seg_fp_status_o;
+            if (!seg_final_q) begin
+              seg_fpair_q <= seg_fp_result_o;
+              if (seg_g_q == 32'd3) begin
+                // Horizontal add of the two packed partial sums.
+                seg_fp_a_q   <= {32'd0, seg_fp_result_o[31:0]};
+                seg_fp_b_q   <= {32'd0, seg_fp_result_o[63:32]};
+                seg_fp_fmt_q <= 3'd1;
+                seg_final_q  <= 1'b1;
+                state_q      <= ST_SEG_FP_REQ;
+              end else begin
+                seg_g_q <= seg_g_q + 32'd1;
+                dg_q    <= seg_q * 32'd4 + seg_g_q + 32'd1;
+                req_lane_q <= LW'((seg_q * 32'd4 + seg_g_q + 32'd1) / 32'(ELEMS));
+                req_elem_q <= EW'((seg_q * 32'd4 + seg_g_q + 32'd1) % 32'(ELEMS));
+                req_reg_q  <= RW'(src2_g_q.r[0]);
+                req_sub_q  <= 3'd0;
+                rd_kind_q  <= RK_SEG_GRAN;
+                state_q    <= ST_READ_REQ;
+              end
+            end else begin
+              gran_buf_q <= {seg_fp_result_o[31:0], seg_fp_result_o[31:0]};
+              dg_q       <= seg_q * 32'd4;
+              seg_g_q    <= 32'd0;
+              state_q    <= ST_SEG_WR;
+            end
+          end
+        end
+
+        ST_SEG_WR: begin
+          if (wr_accept_i[wr_lane_c]) begin
+            if (seg_g_q == 32'd3) begin
+              if ((seg_q + 32'd1) >= seg_total_c) begin
+                state_q <= ST_DONE;
+              end else begin
+                seg_q   <= seg_q + 32'd1;
+                seg_g_q <= 32'd0;
+                state_q <= ST_SEG_START;
+              end
+            end else begin
+              seg_g_q <= seg_g_q + 32'd1;
+              dg_q    <= dg_q + 32'd1;
+            end
+          end
+        end
+
         ST_DONE: begin
           state_q <= ST_IDLE;
         end
@@ -1187,7 +1357,8 @@ module sxrv_perm #(
   assign unused_ok = &{1'b0, red_int_busy, red_fp_busy, mask_load_cnt_q,
                        dst_g_q.r, src_mask_q, red_int_flags_unused,
                        red_int_parts_unused, red_int_vld_unused,
-                       red_fp_parts_unused, red_fp_vld_unused, fp64_ready_o};
+                       red_fp_parts_unused, red_fp_vld_unused, fp64_ready_o,
+                       seg_fp_ready_unused, seg_tail_q, seg_fpair_q};
 
 endmodule
 

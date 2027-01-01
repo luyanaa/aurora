@@ -612,6 +612,20 @@ module sxrv_vfu #(
         sxrv_pkg::XOP_VSLIDEUP, sxrv_pkg::XOP_VSLIDEDOWN,
         sxrv_pkg::XOP_VSLIDE1UP, sxrv_pkg::XOP_VSLIDE1DOWN:
           cross_supported = 1'b1;
+        sxrv_pkg::XOP_SEGRED:
+          // Segmented reduce + broadcast: SEW 32, LMUL 1, unmasked (vm = 1), tail
+          // agnostic (vta = 1), reserved vs1 = 0, whole eight-element segments (vl is a
+          // multiple of 8).  Any other configuration faults precisely instead of running
+          // the engine with geometry it does not own.
+          cross_supported = (disp_req_i.vstart == 16'd0) &&
+                            (disp_req_i.vtype[5:3] == 3'b010) &&
+                            (disp_req_i.vtype[2:0] == 3'b000) &&
+                            (disp_req_i.vtype[6] == 1'b1) &&
+                            (disp_req_i.instr[25] == 1'b1) &&
+                            (disp_req_i.instr[19:15] == 5'd0) &&
+                            (disp_req_i.vl[2:0] == 3'b000) &&
+                            (disp_req_i.vl <=
+                             64'(N_LANES * ELEMS * EBITS / 32));
         default: cross_supported = 1'b0;
       endcase
     end

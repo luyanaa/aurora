@@ -251,6 +251,14 @@ module tb_sxrv_perm;
     return {f6, 1'b1, vs2, vs1, f3, vd, OPC_OP_V};
   endfunction
 
+  // Segmented reduce + broadcast: custom-2, funct3 = C2_SEGRED, sub-op in [31:26],
+  // vm = 1, source vs2 [24:20], reserved vs1 [19:15] = 0, destination vd [11:7].
+  function automatic logic [31:0] enc_seg(input logic [5:0] subop,
+                                          input logic [4:0] vd,
+                                          input logic [4:0] vs2);
+    return {subop, 1'b1, vs2, 5'd0, C2_SEGRED, vd, OPC_CUSTOM2};
+  endfunction
+
   // vtype helpers: bit layout [8]=altfmt [7]=vma [6]=vta [5:3]=vsew [2:0]=vlmul
   function automatic logic [63:0] vt_of(input logic [2:0] sew, input logic [2:0] lmul,
                                         input logic ta, input logic ma);
@@ -935,6 +943,85 @@ module tb_sxrv_perm;
     run_engine(w, vt, 64'd4, 16'd0, 64'd0, 0);
     chk("FP64 vfredmax.vs selects the maximum element",
         get_elem(g_dst, 0, 0) == 64'h4010_0000_0000_0000);
+
+    // ------------------------------------- segmented reduce + broadcast, SEW32
+    // Geometry here is 2 lanes x 4 granules x 2 elements = 16 elements, so an 8-element
+    // segment is one whole lane slice and the register has two segments.
+    clear_mem();
+    make_group(g_s1, 0, 1);
+    make_group(g_s2, 1, 1);
+    make_group(g_dst, 2, 1);
+    make_group(g_old, 3, 1);
+    src1_g = g_s1; src2_g = g_s2; dst_g = g_dst; old_g = g_old;
+    for (int unsigned e = 0; e < 16; e++) begin
+      // Segment 0 (e 0..7) peaks at 0x305; segment 1 (e 8..15) peaks at 0x412.
+      set_elem(g_s2, 1, e, 32,
+               (e < 8) ? ((e == 5) ? 32'h305 : (32'h100 + e))
+                       : ((e == 10) ? 32'h412 : (32'h200 + e - 8)));
+    end
+    w = enc_seg(F6_SEGMAXU, 5'd2, 5'd1);
+    vt = vt_of(SE32, LM1, 1'b1, 1'b1);
+    run_engine(w, vt, 64'd16, 16'd0, 64'd0, 0);
+    begin
+      int unsigned bad = 0;
+      logic [63:0] want;
+      for (int unsigned e = 0; e < 16; e++) begin
+        want = (e < 8) ? 64'h0000_0305 : 64'h0000_0412;
+        if (get_elem(g_dst, 1, e) !== want) begin
+          bad++;
+          if (bad < 4)
+            $display("  segmax e=%0d got=%h want=%h", e, get_elem(g_dst, 1, e), want);
+        end
+      end
+      chk("segmented maxu broadcasts each segment maximum across its 8 elements", bad == 0);
+    end
+
+    // Same op with VL = 8: the second segment is tail and must be agnostic ones.
+    clear_mem();
+    make_group(g_s1, 0, 1);
+    make_group(g_s2, 1, 1);
+    make_group(g_dst, 2, 1);
+    make_group(g_old, 3, 1);
+    src1_g = g_s1; src2_g = g_s2; dst_g = g_dst; old_g = g_old;
+    for (int unsigned e = 0; e < 8; e++)
+      set_elem(g_s2, 1, e, 32, (e == 6) ? 32'h7F : (32'h40 + e));
+    w = enc_seg(F6_SEGMAXU, 5'd2, 5'd1);
+    vt = vt_of(SE32, LM1, 1'b1, 1'b1);
+    run_engine(w, vt, 64'd8, 16'd0, 64'd0, 0);
+    begin
+      int unsigned bad = 0;
+      for (int unsigned e = 0; e < 8; e++)
+        if (get_elem(g_dst, 1, e) !== 64'h0000_007F) bad++;
+      for (int unsigned e = 8; e < 16; e++)
+        if (get_elem(g_dst, 1, e) !== 64'hFFFF_FFFF) bad++;
+      chk("segmented maxu applies tail-agnostic ones beyond VL", bad == 0);
+    end
+
+    // FP32 segment sum: exact integers, broadcast across each segment.
+    clear_mem();
+    make_group(g_s1, 0, 1);
+    make_group(g_s2, 1, 1);
+    make_group(g_dst, 2, 1);
+    make_group(g_old, 3, 1);
+    src1_g = g_s1; src2_g = g_s2; dst_g = g_dst; old_g = g_old;
+    for (int unsigned e = 0; e < 16; e++)
+      set_elem(g_s2, 1, e, 32,
+               sxrv_pkg::sxrv_real_to_f32(real'((e < 8) ? (e + 1) : (e - 7))));
+    w = enc_seg(F6_SEGSUMF, 5'd2, 5'd1);
+    vt = vt_of(SE32, LM1, 1'b1, 1'b1);
+    run_engine(w, vt, 64'd16, 16'd0, 64'd0, 0);
+    begin
+      int unsigned bad = 0;
+      logic [63:0] want;
+      want = {32'd0, sxrv_pkg::sxrv_real_to_f32(36.0)};
+      for (int unsigned e = 0; e < 16; e++)
+        if (get_elem(g_dst, 1, e) !== want) begin
+          bad++;
+          if (bad < 4)
+            $display("  segsumf e=%0d got=%h want=%h", e, get_elem(g_dst, 1, e), want);
+        end
+      chk("segmented FP32 sum broadcasts 36.0 across each 8-element segment", bad == 0);
+    end
 
     $display("");
     $display("perm: checks=%0d errors=%0d", checks, errors);

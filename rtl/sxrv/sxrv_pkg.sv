@@ -739,6 +739,13 @@ package sxrv_pkg;
   localparam logic [5:0] F6_VFWREDUSUM   = 6'h31;     // OPFVV: vfwredusum.vs (unordered)
   localparam logic [5:0] F6_VFWREDOSUM   = 6'h33;     // OPFVV: vfwredosum.vs (ordered)
 
+  // Segmented reduction group (SX-RV extension in custom-2 0x5B, funct3 = C2_SEGRED).
+  // A segment is eight contiguous SEW-32 elements; the reduction result is written back
+  // into every element of its own eight-element segment (broadcast within the segment).
+  // Sub-opcode in bits [31:26], vm = 1 fixed, source vs2, reserved-zero vs1, destination vd.
+  localparam logic [5:0] F6_SEGMAXU  = 6'h00;        // unsigned 32-bit max per segment
+  localparam logic [5:0] F6_SEGSUMF  = 6'h01;        // ordered binary32 sum per segment
+
   // Sub-opcodes inside the custom spaces. funct6 is only a sub-opcode where the map
   // needs one; elsewhere the custom forms use 000000.
   localparam logic [5:0] F6_CUSTOM    = 6'h00;        // the base form in 0x0B / 0x2B
@@ -771,6 +778,7 @@ package sxrv_pkg;
   // them as illegal instead of routing them to a unit that would guess.
   localparam logic [2:0] C2_VMPANEL   = 3'd0;         // VRF image -> operand panel
   localparam logic [2:0] C2_FP8CVT    = 3'd1;         // FP8 conversion group
+  localparam logic [2:0] C2_SEGRED    = 3'd2;         // segmented reduce + broadcast
 
   // ---------------------------------------------------------------------------
   // Names kept only for consumers that are in flight elsewhere
@@ -1031,7 +1039,8 @@ package sxrv_pkg;
     XOP_VSLIDE1DOWN   = 4'd9,
     XOP_VCOMPRESS     = 4'd10,
     XOP_VIOTA         = 4'd11,
-    XOP_VID           = 4'd12
+    XOP_VID           = 4'd12,
+    XOP_SEGRED        = 4'd13
   } cross_op_e;
 
   // Widening integer reductions: OPIVV funct6 0x30 (unsigned) / 0x31 (signed).
@@ -1061,6 +1070,13 @@ package sxrv_pkg;
     logic [4:0] sub;
     begin
       sxrv_cross_op = XOP_NONE;
+      // Segmented reduce + broadcast lives in custom-2, not OP-V.
+      if (instr[6:0] == OPC_CUSTOM2) begin
+        if ((instr[14:12] == C2_SEGRED) &&
+            ((instr[31:26] == F6_SEGMAXU) || (instr[31:26] == F6_SEGSUMF)))
+          return XOP_SEGRED;
+        return XOP_NONE;
+      end
       if (instr[6:0] != OPC_OP_V) return XOP_NONE;
       f3  = instr[14:12];
       f6  = instr[31:26];
@@ -1457,6 +1473,18 @@ package sxrv_pkg;
               d.writes_vreg = 1'b1;
               d.uses_mask   = !instr[25];
               d.vs1         = instr[24:20];
+            end
+            C2_SEGRED: begin
+              // Segmented reduce + broadcast: custom-2 funct3 = 010, sub-op in [31:26],
+              // vm in bit 25, source vs2, reserved-zero vs1, destination vd.  Only the
+              // two defined sub-ops are classified as XOP_SEGRED; the unit checks SEW,
+              // LMUL, vta, vm and reserved bits precisely and faults otherwise.
+              d.valid       = 1'b1;
+              d.op          = OP_VALU;
+              d.fu          = FU_VFU;
+              d.writes_vreg = 1'b1;
+              d.uses_mask   = !instr[25];
+              d.vs1         = 5'd0;
             end
             default: ;
           endcase

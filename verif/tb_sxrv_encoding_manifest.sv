@@ -14,7 +14,7 @@ module tb_sxrv_encoding_manifest;
   import sxrv_pkg::*;
 
   localparam int unsigned N_STD    = 613;
-  localparam int unsigned N_CUSTOM = 37;
+  localparam int unsigned N_CUSTOM = 39;
 
   logic [31:0] std_mask  [0:N_STD-1];
   logic [31:0] std_match [0:N_STD-1];
@@ -694,6 +694,8 @@ module tb_sxrv_encoding_manifest;
     cus_mask[34]  = 32'hFC0FF07F;  cus_match[34] = 32'h0C00105B;  cus_name[34] = "vf8cvtn.f32";
     cus_mask[35]  = 32'hFC0FF07F;  cus_match[35] = 32'h1000105B;  cus_name[35] = "vf8cvtn.f16";
     cus_mask[36]  = 32'hFC0FF07F;  cus_match[36] = 32'h1400105B;  cus_name[36] = "vf8cvtn.bf16";
+    cus_mask[37]  = 32'hFE0FF07F;  cus_match[37] = 32'h0200205B;  cus_name[37] = "vsegmaxu.v";
+    cus_mask[38]  = 32'hFE0FF07F;  cus_match[38] = 32'h0600205B;  cus_name[38] = "vsegsumf.v";
 
     // 1. Intersection: every SX custom mask/match against every standard mask/match.
     conflicts = 0;
@@ -784,6 +786,10 @@ module tb_sxrv_encoding_manifest;
           (sxrv_decode(32'h1000105B).valid) && (sxrv_decode(32'h1000105B).op == sxrv_pkg::OP_VSFU) && (sxrv_decode(32'h1000105B).fu == sxrv_pkg::FU_SFU));
     check("custom vf8cvtn.bf16 decodes to OP_VSFU/FU_SFU",
           (sxrv_decode(32'h1400105B).valid) && (sxrv_decode(32'h1400105B).op == sxrv_pkg::OP_VSFU) && (sxrv_decode(32'h1400105B).fu == sxrv_pkg::FU_SFU));
+    check("custom vsegmaxu.v decodes to OP_VALU/FU_VFU",
+          (sxrv_decode(32'h0200205B).valid) && (sxrv_decode(32'h0200205B).op == sxrv_pkg::OP_VALU) && (sxrv_decode(32'h0200205B).fu == sxrv_pkg::FU_VFU));
+    check("custom vsegsumf.v decodes to OP_VALU/FU_VFU",
+          (sxrv_decode(32'h0600205B).valid) && (sxrv_decode(32'h0600205B).op == sxrv_pkg::OP_VALU) && (sxrv_decode(32'h0600205B).fu == sxrv_pkg::FU_VFU));
 
     // 3. Every standard manifest entry's representative words (all free bits 0 and all 1)
     //    never decode as an SX FP8 conversion and never route to OP_VSFU.

@@ -70,3 +70,13 @@ vf8cvtw.f32    31..26=0x02 19..15=0 14..12=0x1 6..0=0x5B  vm vs2 vd -> OP_VSFU F
 vf8cvtn.f32    31..26=0x03 19..15=0 14..12=0x1 6..0=0x5B  vm vs2 vd -> OP_VSFU FU_SFU
 vf8cvtn.f16    31..26=0x04 19..15=0 14..12=0x1 6..0=0x5B  vm vs2 vd -> OP_VSFU FU_SFU
 vf8cvtn.bf16   31..26=0x05 19..15=0 14..12=0x1 6..0=0x5B  vm vs2 vd -> OP_VSFU FU_SFU
+
+# ---------------------------------------------------------------------------
+# custom-2 (0x5B): segmented reduce + broadcast (funct3 = 010)
+#
+# Sub-op is bits [31:26], vm = bit 25 = 1 (unmasked), source vs2 = [24:20],
+# reserved-zero vs1 = [19:15], vd = [11:7].  Segment = 8 contiguous SEW-32
+# elements; result is broadcast into every element of its own segment.
+# ---------------------------------------------------------------------------
+vsegmaxu.v      31..26=0x00 25=1 19..15=0 14..12=0x2 6..0=0x5B  vs2 vd -> OP_VALU FU_VFU
+vsegsumf.v      31..26=0x01 25=1 19..15=0 14..12=0x2 6..0=0x5B  vs2 vd -> OP_VALU FU_VFU

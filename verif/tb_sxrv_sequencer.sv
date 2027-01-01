@@ -764,7 +764,14 @@ module tb_sxrv_sequencer;
             d.valid && (d.op == OP_VSFU) && (d.fu == FU_SFU) && d.uses_mask &&
             d.writes_vreg && sxrv_is_fp8cvt({sxrv_pkg::F6_VF8CVTW_F16, 1'b0, 5'd0, 5'd0,
                                               sxrv_pkg::C2_FP8CVT, 5'd0, sxrv_pkg::OPC_CUSTOM2}));
-      d = sxrv_decode({10'd0, 1'b0, 1'b0, 5'd0, 3'd2, 5'd0, sxrv_pkg::OPC_CUSTOM2});
+      // Segmented reduce + broadcast group: custom-2 (0x5B), funct3 = 010. Its sub-ops
+      // are classified as XOP_SEGRED and the unit checks SEW/LMUL/vta/vm/vl precisely.
+      d = sxrv_decode({sxrv_pkg::F6_SEGMAXU, 1'b1, 5'd1, 5'd0,
+                       sxrv_pkg::C2_SEGRED, 5'd2, sxrv_pkg::OPC_CUSTOM2});
+      check("T0 custom-2 funct3 = 010 with a segmented sub-op is the VFU segmented group",
+            d.valid && (d.op == OP_VALU) && (d.fu == FU_VFU) && d.writes_vreg &&
+            !d.uses_mask && (d.vs1 == 5'd0));
+      d = sxrv_decode({10'd0, 1'b0, 1'b0, 5'd0, 3'd3, 5'd0, sxrv_pkg::OPC_CUSTOM2});
       check("T0 custom-2 with an unassigned funct3 is not decoded", !d.valid);
       check("T0 an all-zero word is not a vector instruction", !sxrv_decode(32'h0).valid);
 

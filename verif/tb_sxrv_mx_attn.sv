@@ -78,7 +78,16 @@ module tb_sxrv_mx_attn;
   // sequence length the milestone asks for.
   localparam int unsigned NKEY_MAX = 2048;
   localparam int unsigned NCH_MAX  = NKEY_MAX / NCHUNK;
-  localparam int unsigned NDV     = 8;   // value dimension
+  // One accumulator tile is 8 x 8: eight queries and eight value columns.  The number
+  // of independent value tiles is a run-time argument (`+NVT=`): each tile is its own
+  // accumulator id (0..nvt-1), its own V panel and its own output block, and the score
+  // accumulator uses id nvt.  Four tiles (NDV = 32) is the largest default this bench
+  // accepts because the memory model carries 4 MiB and the acc_id field is three bits.
+  localparam int unsigned VTILE   = 8;   // value columns in one accumulator tile
+  localparam int unsigned NVT_MAX = 4;   // value tiles supported (nvt <= 4; score id = nvt)
+  localparam int unsigned NDV_MAX = NVT_MAX * VTILE;
+  int unsigned nvt;                       // number of value tiles, from +NVT=
+  int unsigned ndv;                       // nvt * VTILE
   localparam int unsigned KMAX    = 8;   // the words one matrix pass consumes
 
   // The head dimension is a run-time parameter, because a matrix pass is eight words deep
@@ -90,6 +99,8 @@ module tb_sxrv_mx_attn;
   int unsigned nkb;
   int unsigned nkey;
   int unsigned nch;
+  int unsigned seg_mode;  // +SEG=1: query-major segmented reduce + broadcast softmax
+  int unsigned pipe_mode; // +PIPE=1: drop redundant fences in pure-vector causal mask
 
   // The score pass's input formats, in the matrix unit's own order
   // (rtl/sxrv/sxrv_mx_pkg.sv:72-78).  A word holds `fmt_epw(f)` elements, and the
@@ -172,15 +183,19 @@ module tb_sxrv_mx_attn;
   localparam logic [5:0] F6_VSLIDEUP   = 6'h0E; // OPIVX/OPIVI vd = vs2 shifted up
   localparam logic [5:0] F6_VMV        = 6'h17; // OPIVV vmv.v.v, and with vm = 0 a masked move
 
-  // Accumulator ids. The score tile needs a cold accumulator per chunk, so that each
-  // chunk's pass starts from the zeroed SRAM home; the output accumulator is its own and
-  // stays resident from the first chunk to the last. The causal phase runs after the plain
-  // one and needs its own ids, because the plain phase's score homes hold the flushed
-  // tiles and its output home holds the finished accumulator.
-  localparam int unsigned ACC_O    = 3'd3;
-  localparam int unsigned ACC_SC0  = 3'd0;
-  localparam int unsigned ACC_OC   = 3'd4;   // the causal phase's output accumulator
-  localparam int unsigned ACC_SCC0 = 3'd5;   // the causal phase's score accumulators
+  // Accumulator ids. Each output value tile owns one accumulator id (0..nvt-1); the score
+  // tile uses id nvt.  Four independent value tiles (NDV = 32) therefore own ids 0..3 and
+  // the score accumulator id 4, and the plain and causal phases reuse those ids: the end
+  // of each phase flushes every output tile to its SRAM home, and every chunk zeroes the
+  // score accumulator before its first K block.  `acc_id` is three bits, so the layout is
+  // legal for nvt <= 7; this bench bounds it at 4 by memory map and runtime.
+  function automatic logic [2:0] acc_out_id(input int unsigned t);
+    return 3'(t);
+  endfunction
+
+  function automatic logic [2:0] acc_score_id();
+    return 3'(nvt);
+  endfunction
 
   // Memory map. Every block is 64-byte aligned; every panel source row is 64 bytes apart,
   // because the copy engine reads whole beats and refuses a row that starts inside one.
@@ -227,6 +242,12 @@ module tb_sxrv_mx_attn;
     return FDESC_BASE + (FMT_N * nkb + f * nkb + b) * 64;
   endfunction
 
+  // One value descriptor per (chunk, value tile): B1 carries eight keys of V and the
+  // tile's eight columns live in its own 0x200 source block.
+  function automatic int unsigned db1(input int unsigned p, input int unsigned t);
+    return DESC_B1 + (p * nvt + t) * 64;
+  endfunction
+
   // The map, laid out in the order the program uses it. The head dimension decides how
   // much room the K region needs, and the K blocks decide how many descriptors there are:
   // one A descriptor per (chunk, K block), one B descriptor per K block, and one B
@@ -238,6 +259,16 @@ module tb_sxrv_mx_attn;
       void'($value$plusargs("HD=%d", hd));
       nkey = NKEY;
       void'($value$plusargs("NKEY=%d", nkey));
+      nvt = 1;
+      void'($value$plusargs("NVT=%d", nvt));
+      seg_mode = 0;
+      void'($value$plusargs("SEG=%d", seg_mode));
+      pipe_mode = 0;
+      void'($value$plusargs("PIPE=%d", pipe_mode));
+      if ((nvt < 1) || (nvt > NVT_MAX))
+        $fatal(1, "tb_sxrv_mx_attn: the value tile count must be 1..%0d, got %0d",
+               NVT_MAX, nvt);
+      ndv = nvt * VTILE;
       if ((hd == 0) || ((hd % KMAX) != 0))
         $fatal(1, "tb_sxrv_mx_attn: the head dimension must be a positive multiple of %0d, got %0d",
                KMAX, hd);
@@ -249,10 +280,10 @@ module tb_sxrv_mx_attn;
         $fatal(1, "tb_sxrv_mx_attn: the sequence length must be a multiple of %0d between %0d and %0d, got %0d",
                NCHUNK, 3 * NCHUNK, NKEY_MAX, nkey);
       nch = nkey / NCHUNK;
-      desc_slots = nch * nkb + nkb + nch + 4;
+      desc_slots = nch * nkb + nkb + nch * nvt + 4;
       Q_BASE     = 32'h0000_0200;
       CHUNK_STR  = hd * 64;
-      V_STR      = 32'h0000_0200;
+      V_STR      = nvt * 32'h0000_0200;
       K_BASE     = Q_BASE + hd * 64;
       V_BASE     = K_BASE + nch * CHUNK_STR;
       P_BASE     = V_BASE + nch * V_STR;
@@ -263,12 +294,12 @@ module tb_sxrv_mx_attn;
       DESC_B1    = DESC_BASE + (nch * nkb + nkb) * 64;
       DBG_BASE   = DESC_BASE + desc_slots * 64;
       OUT_BASE   = DBG_BASE + nch * 32'h100;
-      GUARD_BASE = OUT_BASE + 32'h400;
+      GUARD_BASE = OUT_BASE + nvt * 32'h200 + 32'h100;
       L_BASE     = GUARD_BASE + 32'h100;
       DIAG_BASE  = L_BASE + 32'h100;
       DBG2_BASE  = DIAG_BASE + 32'h200;
       OUT2_BASE  = DBG2_BASE + nch * 32'h100;
-      L2_BASE    = OUT2_BASE + 32'h400;
+      L2_BASE    = OUT2_BASE + nvt * 32'h200 + 32'h100;
       // The format phase's blocks.  A format's block is as long as the widest
       // format's, which is the TF32 one: one row per head dimension.
       FSTRIDE    = hd * 64;
@@ -298,6 +329,7 @@ module tb_sxrv_mx_attn;
   localparam int unsigned PS_B1 = 3;
 
   localparam logic [63:0] VTYPE32 = 64'h10;  // SEW32, LMUL1, vta = 0, vma = 0
+  localparam logic [63:0] VTYPE32_TA = 64'h50;  // SEW32, LMUL1, vta = 1 (segmented ops)
 
   logic clk = 1'b0;
   logic rst_n = 1'b0;
@@ -844,6 +876,13 @@ module tb_sxrv_mx_attn;
     return {10'd0, operand, panel, 5'd0, sxrv_pkg::C2_VMPANEL, vreg, sxrv_pkg::OPC_CUSTOM2};
   endfunction
 
+  // Segmented reduce + broadcast (custom-2, funct3 = C2_SEGRED): sub-op in [31:26],
+  // vm = 1, source vs2, reserved-zero vs1, destination vd.
+  function automatic logic [31:0] enc_seg(input logic [5:0] subop, input logic [4:0] vd,
+                                          input logic [4:0] vs2);
+    return {subop, 1'b1, vs2, 5'd0, sxrv_pkg::C2_SEGRED, vd, sxrv_pkg::OPC_CUSTOM2};
+  endfunction
+
   // RVV elementwise: the result is `vs2 op vs1`, which is RVV's own operand order.
   function automatic logic [31:0] enc_vop(input logic [5:0] f6, input logic [2:0] f3,
                                            input logic [4:0] vd, input logic [4:0] vs2,
@@ -1129,7 +1168,7 @@ module tb_sxrv_mx_attn;
   real ref_score [0:NQ-1][0:NKEY_MAX-1];          // [query][key]
   bit  ref_masked [0:NQ-1][0:NKEY_MAX-1];         // the key is beyond the query's position
   real ref_p     [0:NCH_MAX-1][0:NCHUNK-1][0:NQ-1]; // [chunk][key][query]
-  real ref_out   [0:NQ-1][0:NDV-1];
+  real ref_out   [0:NQ-1][0:NDV_MAX-1];
   real ref_l     [0:NQ-1];
   real ref_spread [0:NCH_MAX-1];                   // spread of per-query chunk maxima
   int unsigned ref_rescales;
@@ -1150,7 +1189,7 @@ module tb_sxrv_mx_attn;
     real lo, hi;
     real m_q [0:NQ-1];
     real pm_q [0:NQ-1];
-    real ov [0:NQ-1][0:NDV-1];
+    real ov [0:NQ-1][0:NDV_MAX-1];
     begin
       ref_rescales = 0;
       for (int unsigned q = 0; q < NQ; q++) begin
@@ -1170,7 +1209,7 @@ module tb_sxrv_mx_attn;
         end
         ref_l[q] = 0.0;
         m_q[q] = -1.0e30;
-        for (int unsigned dv = 0; dv < NDV; dv++) ov[q][dv] = 0.0;
+        for (int unsigned dv = 0; dv < ndv; dv++) ov[q][dv] = 0.0;
       end
       // One running maximum per query: the query's own maximum stays in its own lane.
       for (int unsigned p = 0; p < nch; p++) begin
@@ -1193,7 +1232,7 @@ module tb_sxrv_mx_attn;
           if (p != 0) begin
             alpha = $exp(m_q[q] - nm);
             if ((alpha < 0.999) || (alpha > 1.001)) ref_rescales++;
-            for (int unsigned dv = 0; dv < NDV; dv++) ov[q][dv] = ov[q][dv] * alpha;
+            for (int unsigned dv = 0; dv < ndv; dv++) ov[q][dv] = ov[q][dv] * alpha;
             ref_l[q] = ref_l[q] * alpha;
           end
           m_q[q] = nm;
@@ -1201,14 +1240,14 @@ module tb_sxrv_mx_attn;
             e = $exp(ref_score[q][p * NCHUNK + kk] - m_q[q]);
             pv = tf32_trunc(e);
             ref_p[p][kk][q] = e;
-            for (int unsigned dv = 0; dv < NDV; dv++)
+            for (int unsigned dv = 0; dv < ndv; dv++)
               ov[q][dv] = ov[q][dv] + pv * real'(v_val(p * NCHUNK + kk, dv));
             ref_l[q] = ref_l[q] + e;
           end
         end
       end
       for (int unsigned q = 0; q < NQ; q++)
-        for (int unsigned dv = 0; dv < NDV; dv++)
+        for (int unsigned dv = 0; dv < ndv; dv++)
           ref_out[q][dv] = ov[q][dv] / ref_l[q];
     end
   endtask
@@ -1240,7 +1279,7 @@ module tb_sxrv_mx_attn;
   task automatic negative_control(output bit degenerate);
     real pm, nm, alpha, m, e, pv;
     real l_sh [0:NQ-1];
-    real ov_sh [0:NQ-1][0:NDV-1];
+    real ov_sh [0:NQ-1][0:NDV_MAX-1];
     int unsigned low;
     begin
       low = NQ - 1;
@@ -1249,7 +1288,7 @@ module tb_sxrv_mx_attn;
       nc_low_chunk0_p = 0;
       for (int unsigned q = 0; q < NQ; q++) begin
         l_sh[q] = 0.0;
-        for (int unsigned dv = 0; dv < NDV; dv++) ov_sh[q][dv] = 0.0;
+        for (int unsigned dv = 0; dv < ndv; dv++) ov_sh[q][dv] = 0.0;
       end
       m = -1.0e30;
       for (int unsigned p = 0; p < nch; p++) begin
@@ -1263,7 +1302,7 @@ module tb_sxrv_mx_attn;
         if (p != 0) begin
           alpha = hw_exp(m - nm);
           for (int unsigned q = 0; q < NQ; q++) begin
-            for (int unsigned dv = 0; dv < NDV; dv++)
+            for (int unsigned dv = 0; dv < ndv; dv++)
               ov_sh[q][dv] = f32_round(ov_sh[q][dv] * alpha);
             l_sh[q] = f32_round(l_sh[q] * alpha);
           end
@@ -1279,7 +1318,7 @@ module tb_sxrv_mx_attn;
               else nc_low_nonzero_p++;
             end
             pv = tf32_trunc(e);
-            for (int unsigned dv = 0; dv < NDV; dv++)
+            for (int unsigned dv = 0; dv < ndv; dv++)
               ov_sh[q][dv] = f32_round(ov_sh[q][dv] +
                                        f32_round(pv * real'(v_val(p * NCHUNK + kk, dv))));
             l_sh[q] = f32_round(l_sh[q] + e);
@@ -1291,7 +1330,7 @@ module tb_sxrv_mx_attn;
       nc_l_low = l_sh[low];
       degenerate = (nc_low_nonzero_p == 0) && (nc_l_low == 0.0) &&
                    (nc_low_chunk0_p > 0) && (nc_zero_denom > 0);
-      for (int unsigned dv = 0; dv < NDV; dv++)
+      for (int unsigned dv = 0; dv < ndv; dv++)
         if (ov_sh[low][dv] != 0.0) degenerate = 1'b0;
       $display("  negative control: shared m = %0.1f, %0.1f, %0.1f; shared alpha = 1, %0.3e, %0.3e",
                nc_m[0], nc_m[1], nc_m[2], nc_alpha[1], nc_alpha[2]);
@@ -1318,7 +1357,6 @@ module tb_sxrv_mx_attn;
   //   * the value pass then takes the slot the first vmwrite released.
   task automatic run_chunk(input int unsigned p, input int unsigned ph);
     logic [2:0] acc_sc;
-    logic [2:0] acc_o;
     begin
       // One score accumulator per phase, reused by every chunk.  The accumulator's home
       // holds the previous chunk's tile, so a fresh chunk needs a zeroed base, and the
@@ -1327,8 +1365,7 @@ module tb_sxrv_mx_attn;
       // stale home.  Without it an accumulator id could be used once and never again -
       // eight ids would have capped the sequence at eight chunks - so the reuse is what
       // makes the sequence length a run-time argument rather than a local parameter.
-      acc_sc = (ph == 0) ? ACC_SC0 : ACC_SCC0;
-      acc_o  = (ph == 0) ? ACC_O : ACC_OC;
+      acc_sc = acc_score_id();
 
       // ---- 0. the zeroed base of this chunk's score tile.
       issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, acc_sc, 1'b0),
@@ -1389,26 +1426,36 @@ module tb_sxrv_mx_attn;
         // v0 = (position < key): the elements the mask discards.
         issue(enc_vop(sxrv_pkg::F6_VMSLTU, sxrv_pkg::F3_OPIVV, 5'd0, R_T2, R_T0),
               64'd0, 64'd32, VTYPE32);
-        do_fence();
-        wait_idle(200000);
+        if (pipe_mode == 0) begin
+          do_fence();
+          wait_idle(200000);
+        end
         // The masked move: -inf where the predicate is set, the score everywhere else.
         issue(enc_vop_masked(F6_VMV, sxrv_pkg::F3_OPIVV, R_SC0, R_NINF),
               64'd0, 64'd32, VTYPE32);
-        do_fence();
-        wait_idle(200000);
+        if (pipe_mode == 0) begin
+          do_fence();
+          wait_idle(200000);
+        end
         // The second half tile holds the keys four to seven, so its key index is four
-        // higher and the predicate has to be rebuilt. The fence between the two halves is
-        // what keeps the first half's move from reading the second half's predicate.
+        // higher and the predicate has to be rebuilt. Under PIPE the VIQ's RAW and
+        // renaming tracking replace the explicit barrier: the first move reads the old v0
+        // physical register and the second compare writes a newly renamed one, so the two
+        // halves can be issued back to back and overlap in the queue.
         issue(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_T0, R_IDX_O0, 5'd10),
               64'(p * NCHUNK + 4), 64'd32, VTYPE32);
         issue(enc_vop(sxrv_pkg::F6_VMSLTU, sxrv_pkg::F3_OPIVV, 5'd0, R_T2, R_T0),
               64'd0, 64'd32, VTYPE32);
-        do_fence();
-        wait_idle(200000);
+        if (pipe_mode == 0) begin
+          do_fence();
+          wait_idle(200000);
+        end
         issue(enc_vop_masked(F6_VMV, sxrv_pkg::F3_OPIVV, R_SC1, R_NINF),
               64'd0, 64'd32, VTYPE32);
-        do_fence();
-        wait_idle(200000);
+        if (pipe_mode == 0) begin
+          do_fence();
+          wait_idle(200000);
+        end
       end
 
       // ---- 4. copy the score tile out, for the exactness check
@@ -1425,6 +1472,73 @@ module tb_sxrv_mx_attn;
       do_fence();
       wait_idle(200000);
 
+      if (seg_mode) begin
+        // ---- 6s. Query-major segmented Softmax. The two key-major score halves are
+        //          joined into one 64-element tile (key k, query q at element 8k+q), then
+        //          transposed by one vrgather so element 8q+k holds score[k][q]. Now a
+        //          segment of eight contiguous elements is exactly one query's eight keys:
+        //          vsegmaxu and vsegsumf reduce each segment and broadcast its result over
+        //          the whole segment in one instruction each. The running maximum m and
+        //          running sum l keep that broadcast layout, so exp(score - m) needs no
+        //          gather, and the broadcast alpha is already in the output accumulator's
+        //          query-major row layout. P is transposed back to key-major for the A1 panel.
+        issue(enc_vop(F6_VSLIDEUP, sxrv_pkg::F3_OPIVX, R_SC0, R_SC1, 5'd10),
+              64'd32, 64'd64, VTYPE32);
+        issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_T0, R_SC0, R_P),
+              64'd0, 64'd64, VTYPE32);
+        // Order-preserving key transform of the query-major score tile (R_T1).
+        issue(enc_vop(sxrv_pkg::F6_VSRA, sxrv_pkg::F3_OPIVX, R_T1, R_T0, 5'd10),
+              64'd31, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VOR, sxrv_pkg::F3_OPIVX, R_T1, R_T1, 5'd10),
+              64'h0000_0000_8000_0000, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VXOR, sxrv_pkg::F3_OPIVV, R_T1, R_T0, R_T1),
+              64'd0, 64'd64, VTYPE32);
+        // Per-query chunk maximum, broadcast over its eight key elements (R_T2).
+        issue(enc_seg(sxrv_pkg::F6_SEGMAXU, R_T2, R_T1),
+              64'd0, 64'd64, VTYPE32_TA);
+        // Running maximum stays in the broadcast key domain.
+        issue(enc_vop(sxrv_pkg::F6_VMAXU, sxrv_pkg::F3_OPIVV, R_KM, R_KM, R_T2),
+              64'd0, 64'd64, VTYPE32);
+        // Map the running maximum back to binary32 into R_MNEW (broadcast per query).
+        issue(enc_vop(sxrv_pkg::F6_VSRA, sxrv_pkg::F3_OPIVX, R_MAX0, R_KM, 5'd10),
+              64'd31, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VRSUB, sxrv_pkg::F3_OPIVX, R_MAX0, R_MAX0, 5'd10),
+              64'h0000_0000_FFFF_FFFF, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VOR, sxrv_pkg::F3_OPIVX, R_MAX0, R_MAX0, 5'd10),
+              64'h0000_0000_8000_0000, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VXOR, sxrv_pkg::F3_OPIVV, R_MNEW, R_KM, R_MAX0),
+              64'd0, 64'd64, VTYPE32);
+        // Rescale factor exp(old maximum - new maximum), broadcast per query. The second
+        // half of alpha (queries 4..7) is shifted down once for rescaling O1.
+        if (p != 0) begin
+          issue(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, R_ALPHA, R_M, R_MNEW),
+                64'd0, 64'd64, VTYPE32);
+          issue(enc_vsfu(6'd0, R_ALPHA, R_ALPHA), 64'd0, 64'd64, VTYPE32);
+          issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_MAX1, R_ALPHA, 5'd10),
+                64'd32, 64'd32, VTYPE32);
+        end
+        // Running maximum becomes the new one.
+        issue(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVV, R_M, R_MNEW, R_ZERO),
+              64'd0, 64'd64, VTYPE32);
+        // Probabilities exp(score - maximum), query-major, over 64 elements.
+        issue(enc_vop(sxrv_pkg::F6_VFSUB, sxrv_pkg::F3_OPFVV, R_P0, R_T0, R_MNEW),
+              64'd0, 64'd64, VTYPE32);
+        issue(enc_vsfu(6'd0, R_P0, R_P0), 64'd0, 64'd64, VTYPE32);
+        // Per-query chunk sum, broadcast over its eight key elements (R_SUM).
+        issue(enc_seg(sxrv_pkg::F6_SEGSUMF, R_SUM, R_P0),
+              64'd0, 64'd64, VTYPE32_TA);
+        // Running sum in the broadcast layout.
+        if (p != 0)
+          issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_L, R_L, R_ALPHA),
+                64'd0, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VFADD, sxrv_pkg::F3_OPFVV, R_L, R_L, R_SUM),
+              64'd0, 64'd64, VTYPE32);
+        // Transpose P back to key-major (row key k = P[k][all queries]) into R_P1, the
+        // layout the A1 panel consumes.
+        issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_P1, R_P0, R_P),
+              64'd0, 64'd64, VTYPE32);
+        issue(enc_vmpanel(R_P1, 1'b0, 1'b1), 64'd0, 64'd64, VTYPE32);
+      end else begin
       // ---- 6. the per-query running maximum. There is no elementwise FP max in the ISA, so
       //         the scores are mapped to an order-preserving unsigned key,
       //           key = bits ^ ((bits >>>a 31) | 0x80000000),
@@ -1544,57 +1658,85 @@ module tb_sxrv_mx_attn;
       //          copied and never reach the AXI buses. The panel must be FREE, which it
       //          is: the previous chunk's value pass released it.
       issue(enc_vmpanel(R_P0, 1'b0, 1'b1), 64'd0, 64'd64, VTYPE32);
+      end
 
       // ---- 12. the value panel: B1 = V of this chunk. The copy is launched before the
       //          vector side rescales the accumulator, so the copy engine and the matrix
       //          unit run at the same time.
-      issue(enc_dma2d(5'd0), 64'(DESC_B1 + p * 64), 64'd0, 64'h0);
+      issue(enc_dma2d(5'd0), 64'(db1(p, 0)), 64'd0, 64'h0);
 
-      // ---- 12. rescale the resident accumulator by the per-query factors. The accumulator
-      //          is query major, so the alpha patterns are [a0 x8..a3 x8] for R_O0 and
-      //          [a4 x8..a7 x8] for R_O1: gathers with i/8 and 4 + i/8.
+      // ---- 12. rescale every resident output tile by the per-query factors. Each tile's
+      //          accumulator is query major, so the alpha patterns are [a0 x8..a3 x8] for
+      //          R_O0 and [a4 x8..a7 x8] for R_O1: gathers with i/8 and 4 + i/8. The
+      //          tiles are read, multiplied and written one at a time so the same two
+      //          vector registers serve every tile; the fences separate the reuse.
       if (p != 0) begin
-        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_O0, acc_o, 1'b0),
-              64'd0, 64'(VL32), VTYPE32);
-        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_O1, acc_o, 1'b1),
-              64'd0, 64'(VL32), VTYPE32);
-        do_fence();
-        issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_T0, R_ALPHA, R_IDX_O0),
-              64'd0, 64'd32, VTYPE32);
-        issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_T1, R_ALPHA, R_IDX_O1),
-              64'd0, 64'd32, VTYPE32);
-        issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_O0, R_O0, R_T0),
-              64'd0, 64'd32, VTYPE32);
-        issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_O1, R_O1, R_T1),
-              64'd0, 64'd32, VTYPE32);
-        do_fence();
-        issue(enc_bridge(sxrv_pkg::C1_VMWRITE, R_O0, acc_o, 1'b0),
-              64'd0, 64'(VL32), VTYPE32);
-        do_fence();
-        issue(enc_bridge(sxrv_pkg::C1_VMWRITE, R_O1, acc_o, 1'b1),
-              64'd0, 64'(VL32), VTYPE32);
-        do_fence();
+        for (int unsigned t = 0; t < nvt; t++) begin
+          issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_O0, acc_out_id(t), 1'b0),
+                64'd0, 64'(VL32), VTYPE32);
+          issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_O1, acc_out_id(t), 1'b1),
+                64'd0, 64'(VL32), VTYPE32);
+          do_fence();
+          if (seg_mode) begin
+            // Alpha is already broadcast per query, matching each accumulator half row
+            // layout; only the second half is shifted down by 32 elements.
+            issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_O0, R_O0, R_ALPHA),
+                  64'd0, 64'd32, VTYPE32);
+            issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_O1, R_O1, R_MAX1),
+                  64'd0, 64'd32, VTYPE32);
+          end else begin
+            issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_T0, R_ALPHA, R_IDX_O0),
+                  64'd0, 64'd32, VTYPE32);
+            issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_T1, R_ALPHA, R_IDX_O1),
+                  64'd0, 64'd32, VTYPE32);
+            issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_O0, R_O0, R_T0),
+                  64'd0, 64'd32, VTYPE32);
+            issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_O1, R_O1, R_T1),
+                  64'd0, 64'd32, VTYPE32);
+          end
+          do_fence();
+          issue(enc_bridge(sxrv_pkg::C1_VMWRITE, R_O0, acc_out_id(t), 1'b0),
+                64'd0, 64'(VL32), VTYPE32);
+          do_fence();
+          issue(enc_bridge(sxrv_pkg::C1_VMWRITE, R_O1, acc_out_id(t), 1'b1),
+                64'd0, 64'(VL32), VTYPE32);
+          do_fence();
+        end
       end
       wait_idle(200000);
 
-      // ---- 13. the panels have to be READY before the matrix unit will dispatch: A1
-      //          by the bypass, B1 by the copy engine.
-      issue(enc_dmawait(3'd3, 5'd0), 64'd0, 64'd0, 64'h0);
-      wait_panel(PS_A1, 3'd2);
-      wait_panel(PS_B1, 3'd2);
+      // ---- 13. the value passes, one per independent value tile. Each pass has its own
+      //          accumulator id and its own B1 panel source, while A1 is refilled with the
+      //          same probability block for each tile because a retired pass releases its
+      //          panel pair. The first tile's A1/B1 fills were launched before the rescale
+      //          so the copy engine overlaps that vector work; later tiles refill after the
+      //          previous pass has released its panels.
+      for (int unsigned t = 0; t < nvt; t++) begin
+        if (t != 0) begin
+          issue(enc_vmpanel(seg_mode ? R_P1 : R_P0, 1'b0, 1'b1), 64'd0, 64'd64, VTYPE32);
+          issue(enc_dma2d(5'd0), 64'(db1(p, t)), 64'd0, 64'h0);
+        end
+        issue(enc_dmawait(3'd3, 5'd0), 64'd0, 64'd0, 64'h0);
+        wait_panel(PS_A1, 3'd2);
+        wait_panel(PS_B1, 3'd2);
 
-      // The probabilities are in the operand panel now, and nowhere else: they never
-      // went to memory. The bench reads them out of the panel, which is the same
-      // words the matrix unit is about to multiply with.
-      for (int unsigned ss = 0; ss < NCHUNK; ss++)
-        for (int unsigned rr = 0; rr < NQ; rr++)
-          p_cap[p][ss * NQ + rr] =
-            dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_op_a.mem_q[1][ss][rr];
+        if (t == 0) begin
+          // The probabilities are in the operand panel now, and nowhere else: they never
+          // went to memory. The bench reads them out of the panel, which is the same
+          // words the matrix unit is about to multiply with.
+          for (int unsigned ss = 0; ss < NCHUNK; ss++)
+            for (int unsigned rr = 0; rr < NQ; rr++)
+              p_cap[p][ss * NQ + rr] =
+                dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_op_a.mem_q[1][ss][rr];
+        end
 
-      // ---- 14. the value pass: O[query][value] += P . V, into the resident accumulator
-      issue(enc_mmacc(5'd8, acc_o, 1'b0, 1'b1, 1'b1), 64'd0, 64'(MX), VTYPE32);
-      do_fence();
-      wait_idle(200000);
+        // ---- 14. the value pass: O[query][tile columns] += P . V_tile, into tile t's
+        //          accumulator. Every pass reads the same P and a different V panel.
+        issue(enc_mmacc(5'd8, acc_out_id(t), 1'b0, 1'b1, 1'b1),
+              64'd0, 64'(MX), VTYPE32);
+        do_fence();
+        wait_idle(200000);
+      end
     end
   endtask
 
@@ -1800,8 +1942,8 @@ module tb_sxrv_mx_attn;
       nf_out[ph] = 0;
       max_err_out[ph] = 0.0;
       for (int unsigned q = 0; q < NQ; q++)
-        for (int unsigned dv = 0; dv < NDV; dv++) begin
-          pk32(ph_out(ph) + q * 64 + dv * 4, got);
+        for (int unsigned dv = 0; dv < ndv; dv++) begin
+          pk32(ph_out(ph) + (dv / VTILE) * 32'h200 + q * 64 + (dv % VTILE) * 4, got);
           kind = f32_nonfinite(got[31:0]);
           if (kind != 0) begin
             flag_nonfinite(got[31:0], kind,
@@ -1829,25 +1971,26 @@ module tb_sxrv_mx_attn;
       bad_guard[ph] = 0;
       // The padding of every output row, and the guard words around the output block.
       // `pk32` returns a 32-bit half in the low word, so the sentinel is compared there.
-      for (int unsigned q = 0; q < NQ; q++)
-        for (int unsigned w = 8; w < 16; w++) begin
-          pk32(ph_out(ph) + q * 64 + w * 4, got);
-          if (got[31:0] !== 32'hDEAD_BEEF) begin
-            bad_guard[ph]++;
-            if (bad_guard[ph] <= 4)
-              $display("  guard out row %0d word %0d at %h got %h", q, w,
-                       ph_out(ph) + q * 64 + w * 4, got);
+      for (int unsigned t = 0; t < nvt; t++)
+        for (int unsigned q = 0; q < NQ; q++)
+          for (int unsigned w = 8; w < 16; w++) begin
+            pk32(ph_out(ph) + t * 32'h200 + q * 64 + w * 4, got);
+            if (got[31:0] !== 32'hDEAD_BEEF) begin
+              bad_guard[ph]++;
+              if (bad_guard[ph] <= 4)
+                $display("  guard tile %0d out row %0d word %0d at %h got %h", t, q, w,
+                         ph_out(ph) + t * 32'h200 + q * 64 + w * 4, got);
+            end
           end
-        end
       pk32(GUARD_BASE, got);
       if (got[31:0] !== 32'hDEAD_BEEF) begin
         bad_guard[ph]++;
         $display("  guard at %h got %h", GUARD_BASE, got);
       end
-      pk32(ph_out(ph) + 32'h200, got);
+      pk32(ph_out(ph) + nvt * 32'h200, got);
       if (got[31:0] !== 32'hDEAD_BEEF) begin
         bad_guard[ph]++;
-        $display("  guard at %h got %h", ph_out(ph) + 32'h200, got);
+        $display("  guard at %h got %h", ph_out(ph) + nvt * 32'h200, got);
       end
     end
   endtask
@@ -1910,35 +2053,35 @@ module tb_sxrv_mx_attn;
   // at zero, the three gather index vectors, and the -inf broadcast the causal mask
   // writes into the masked-out scores.
   task automatic setup_phase(input int unsigned ph);
-    logic [2:0] acc_o;
     begin
-      acc_o = (ph == 0) ? ACC_O : ACC_OC;
+      int unsigned lvl;
+      lvl = (seg_mode != 0) ? 64 : 32;
       // A zero vector (vid minus vid), the -inf seed, and the running maximum as a
       // broadcast of the seed. The running sum starts at zero.
       issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_ZERO, 5'd0, 5'd17),
-            64'd0, 64'd32, VTYPE32);
+            64'd0, 64'(lvl), VTYPE32);
       issue(enc_vop(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV, R_ZERO, R_ZERO, R_ZERO),
-            64'd0, 64'd32, VTYPE32);
+            64'd0, 64'(lvl), VTYPE32);
       issue(enc_vop(sxrv_pkg::F6_VSUB, sxrv_pkg::F3_OPIVV, R_L, R_ZERO, R_ZERO),
-            64'd0, 64'd8, VTYPE32);
+            64'd0, (seg_mode != 0) ? 64'd64 : 64'd8, VTYPE32);
       issue(enc_vld32(R_SEED, 5'd0), 64'(NEG_BASE), 64'd8, VTYPE32);
       // The broadcast of the seed's first element. The index vector is the zero vector
       // rather than a scratch register: the second run of the kernel finds the scratch
       // registers full of the first run's butterflies, and a gather with a stale index
       // would read the wrong element (or none at all).
       issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVV, R_M, R_SEED, R_ZERO),
-            64'd0, 64'd32, VTYPE32);
+            64'd0, 64'(lvl), VTYPE32);
       // The -inf broadcast the causal mask writes into the masked-out scores.
       issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVV, R_NINF, R_SEED, R_ZERO),
             64'd0, 64'd32, VTYPE32);
       // The running maximum in the key domain starts at key(-inf), which is the transform of
       // the float -inf the broadcast carries.
       issue(enc_vop(sxrv_pkg::F6_VSRA, sxrv_pkg::F3_OPIVX, R_KM, R_M, 5'd10),
-            64'd31, 64'd32, VTYPE32);
+            64'd31, 64'(lvl), VTYPE32);
       issue(enc_vop(sxrv_pkg::F6_VOR, sxrv_pkg::F3_OPIVX, R_KM, R_KM, 5'd10),
-            64'h0000_0000_8000_0000, 64'd32, VTYPE32);
+            64'h0000_0000_8000_0000, 64'(lvl), VTYPE32);
       issue(enc_vop(sxrv_pkg::F6_VXOR, sxrv_pkg::F3_OPIVV, R_KM, R_M, R_KM),
-            64'd0, 64'd32, VTYPE32);
+            64'd0, 64'(lvl), VTYPE32);
       // Build the three gather index vectors once: i % 8, i / 8 and 4 + i / 8.
       issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_IDX_PROB, 5'd0, 5'd17),
             64'd0, 64'd32, VTYPE32);
@@ -1954,63 +2097,94 @@ module tb_sxrv_mx_attn;
             64'd3, 64'd32, VTYPE32);
       issue(enc_vop(sxrv_pkg::F6_VADD, sxrv_pkg::F3_OPIVX, R_IDX_O1, R_IDX_O1, 5'd10),
             64'd4, 64'd32, VTYPE32);
+      if (seg_mode) begin
+        // Transpose index (in R_P): t(i) = (i % 8) * 8 + (i / 8), so an 8 x 8 key-major
+        // tile maps to query-major (and back, since the transpose is an involution).
+        issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_P, 5'd0, 5'd17),
+              64'd0, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VAND, sxrv_pkg::F3_OPIVX, R_P, R_P, 5'd10),
+              64'd7, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VSLL, sxrv_pkg::F3_OPIVX, R_P, R_P, 5'd10),
+              64'd3, 64'd64, VTYPE32);
+        issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_ROW, 5'd0, 5'd17),
+              64'd0, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VSRL, sxrv_pkg::F3_OPIVX, R_ROW, R_ROW, 5'd10),
+              64'd3, 64'd64, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VOR, sxrv_pkg::F3_OPIVV, R_P, R_P, R_ROW),
+              64'd0, 64'd64, VTYPE32);
+        // Compaction index (in R_ROW): 8 * i for i = 0..7, pulling the per-query value
+        // out of its broadcast segment.
+        issue(enc_vop(6'h14, sxrv_pkg::F3_OPMVV, R_ROW, 5'd0, 5'd17),
+              64'd0, 64'd8, VTYPE32);
+        issue(enc_vop(sxrv_pkg::F6_VSLL, sxrv_pkg::F3_OPIVX, R_ROW, R_ROW, 5'd10),
+              64'd3, 64'd8, VTYPE32);
+      end
       do_fence();
       wait_idle(200000);
 
-      // The output accumulator: a zeroed acquire, so the first chunk's value pass starts
-      // from zero and the accumulator stays resident from here to the end.
-      issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, acc_o, 1'b0),
-            64'd0, 64'(VL32), VTYPE32);
-      do_fence();
-      wait_idle(200000);
+      // One zeroed working version per output value tile, so each tile's first value
+      // pass starts from zero and its accumulator stays resident from here to the end.
+      for (int unsigned t = 0; t < nvt; t++) begin
+        issue(enc_bridge(sxrv_pkg::C1_VMZERO, 5'd0, acc_out_id(t), 1'b0),
+              64'd0, 64'(VL32), VTYPE32);
+        do_fence();
+        wait_idle(200000);
+      end
     end
   endtask
 
   // One run of the attention: the chunks, the denominator and the normalization.
   task automatic run_phase(input int unsigned ph);
-    logic [2:0] acc_o;
     begin
-      acc_o = (ph == 0) ? ACC_O : ACC_OC;
       for (int unsigned p = 0; p < nch; p++)
         run_chunk(p, ph);
 
       // ---------------------------------------------------------------- the denominator
       // Publish the running sum so the denominator is checked numerically, not only through
       // the final division.
-      issue(enc_vst32(R_L, 5'd0), 64'(ph_l(ph)), 64'd8, VTYPE32);
+      if (seg_mode)
+        issue(enc_vop(F6_VRGATHER_VV, sxrv_pkg::F3_OPIVV, R_SUM, R_L, R_ROW),
+              64'd0, 64'd8, VTYPE32);
+      issue(enc_vst32(seg_mode ? R_SUM : R_L, 5'd0), 64'(ph_l(ph)), 64'd8, VTYPE32);
       do_fence();
       wait_idle(200000);
 
       // ---------------------------------------------------------------- the normalization
-      // The output accumulator holds the unnormalized sum; the final division by the
+      // Each output accumulator tile holds the unnormalized sum; the final division by the
       // running sum is the only place a division happens, and it is the only place a
-      // per-query factor appears.
-      issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_F0, acc_o, 1'b0), 64'd0, 64'(VL32), VTYPE32);
-      issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_F1, acc_o, 1'b1), 64'd0, 64'(VL32), VTYPE32);
-      do_fence();
-      wait_idle(200000);
-      issue(enc_vsfu(6'd3, R_INV, R_L), 64'd0, 64'd8, VTYPE32);
+      // per-query factor appears. Every value tile is normalized independently.
+      issue(enc_vsfu(6'd3, R_INV, seg_mode ? R_SUM : R_L), 64'd0, 64'd8, VTYPE32);
+      for (int unsigned t = 0; t < nvt; t++) begin
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_F0, acc_out_id(t), 1'b0),
+              64'd0, 64'(VL32), VTYPE32);
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_F1, acc_out_id(t), 1'b1),
+              64'd0, 64'(VL32), VTYPE32);
+        do_fence();
+        wait_idle(200000);
 
-      // The eight output rows: each query's row of the accumulator, times its own factor.
-      for (int unsigned q = 0; q < NQ; q++) begin
-        issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_FROW, (q < 4) ? R_F0 : R_F1, 5'd10),
-              64'((q % 4) * 8), 64'd8, VTYPE32);
-        issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVX, R_FACT, R_INV, 5'd10),
-              64'(q), 64'd8, VTYPE32);
-        issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_FROW, R_FROW, R_FACT),
-              64'd0, 64'd8, VTYPE32);
-        issue(enc_vst32(R_FROW, 5'd0), 64'(ph_out(ph) + q * 64), 64'd8, VTYPE32);
+        // The eight output rows: each query's row of the accumulator, times its own factor.
+        for (int unsigned q = 0; q < NQ; q++) begin
+          issue(enc_vop(6'h0F, sxrv_pkg::F3_OPIVX, R_FROW, (q < 4) ? R_F0 : R_F1, 5'd10),
+                64'((q % 4) * 8), 64'd8, VTYPE32);
+          issue(enc_vop(6'h0C, sxrv_pkg::F3_OPIVX, R_FACT, R_INV, 5'd10),
+                64'(q), 64'd8, VTYPE32);
+          issue(enc_vop(sxrv_pkg::F6_VFMUL, sxrv_pkg::F3_OPFVV, R_FROW, R_FROW, R_FACT),
+                64'd0, 64'd8, VTYPE32);
+          issue(enc_vst32(R_FROW, 5'd0),
+                64'(ph_out(ph) + t * 32'h200 + q * 64), 64'd8, VTYPE32);
+        end
+        do_fence();
+        wait_idle(200000);
       end
-      do_fence();
-      wait_idle(200000);
 
-      // The output accumulator goes back to SRAM, which frees the shadow slot it held.
-      // There are only two shadow slots, and the next run of the kernel needs one for its
-      // own output accumulator and one for its score tile.
-      issue(enc_bridge(sxrv_pkg::C1_VMFLUSH, 5'd0, acc_o, 1'b0),
-            64'd0, 64'(VL32), VTYPE32);
-      do_fence();
-      wait_idle(200000);
+      // Every output accumulator goes back to SRAM, which frees the shadow slots and its
+      // independent home before the next phase reuses the ids.
+      for (int unsigned t = 0; t < nvt; t++) begin
+        issue(enc_bridge(sxrv_pkg::C1_VMFLUSH, 5'd0, acc_out_id(t), 1'b0),
+              64'd0, 64'(VL32), VTYPE32);
+        do_fence();
+        wait_idle(200000);
+      end
     end
   endtask
 
@@ -2180,8 +2354,9 @@ module tb_sxrv_mx_attn;
                  f32_of(k_val(p * NCHUNK + k, d)));
     for (int unsigned p = 0; p < nch; p++)
       for (int unsigned k = 0; k < NCHUNK; k++)
-        for (int unsigned dv = 0; dv < NDV; dv++)
-          poke32(V_BASE + p * V_STR + k * 64 + dv * 4,
+        for (int unsigned dv = 0; dv < ndv; dv++)
+          poke32(V_BASE + p * V_STR + (dv / VTILE) * 32'h200 + k * 64 +
+                 (dv % VTILE) * 4,
                  f32_of(v_val(p * NCHUNK + k, dv)));
 
     // The -inf seed of the maximum reductions.
@@ -2224,7 +2399,8 @@ module tb_sxrv_mx_attn;
       for (int unsigned b = 0; b < nkb; b++)
         make_desc(DESC_A0 + (p * nkb + b) * 64,
                   64'(K_BASE + p * CHUNK_STR + b * KMAX * 64), PAN_A0, 3'd0);
-      make_desc(DESC_B1 + p * 64, 64'(V_BASE + p * V_STR), PAN_B1, 3'd3);
+      for (int unsigned t = 0; t < nvt; t++)
+        make_desc(db1(p, t), 64'(V_BASE + p * V_STR + t * 32'h200), PAN_B1, 3'd3);
     end
     for (int unsigned b = 0; b < nkb; b++)
       make_desc(DESC_B0 + b * 64, 64'(Q_BASE + b * KMAX * 64), PAN_B0, 3'd1);
@@ -2251,10 +2427,10 @@ module tb_sxrv_mx_attn;
       end
     end
 
-    // The guards: the output block and the words around it.
-    for (int unsigned w = 0; w < 80; w++)
+    // The guards: every output tile's block and the words around them.
+    for (int unsigned w = 0; w < ((nvt * 32'h200 + 32'h100) / 8) + 1; w++)
       poke64(OUT_BASE + w * 8, 64'hDEAD_BEEF_DEAD_BEEF);
-    for (int unsigned w = 0; w < 80; w++)
+    for (int unsigned w = 0; w < ((nvt * 32'h200 + 32'h100) / 8) + 1; w++)
       poke64(OUT2_BASE + w * 8, 64'hDEAD_BEEF_DEAD_BEEF);
     poke64(GUARD_BASE, 64'hDEAD_BEEF_DEAD_BEEF);
 
@@ -2427,17 +2603,17 @@ module tb_sxrv_mx_attn;
     // the plain one and every other causal check would still pass.
     causal_differs = 0;
     for (int unsigned q = 0; q < NQ; q++)
-      for (int unsigned dv = 0; dv < NDV; dv++) begin
-        pk32(OUT_BASE + q * 64 + dv * 4, gotv);
-        pk32(OUT2_BASE + q * 64 + dv * 4, gotw);
+      for (int unsigned dv = 0; dv < ndv; dv++) begin
+        pk32(OUT_BASE + (dv / VTILE) * 32'h200 + q * 64 + (dv % VTILE) * 4, gotv);
+        pk32(OUT2_BASE + (dv / VTILE) * 32'h200 + q * 64 + (dv % VTILE) * 4, gotw);
         if (gotv[31:0] !== gotw[31:0]) causal_differs++;
       end
     check("T4 the causal mask changed the output", causal_differs > 0);
     check("T4 the plain run has no masked score", masked_seen[0] == 0);
     check("T4 the causal run masked exactly the scores beyond each query",
           masked_seen[1] == (NQ * (NQ - 1) / 2));
-    check("T4 the panel frontend committed one panel pair per K block and chunk",
-          dut.i_backend.mx_feed_commits == 32'(2 * nch * (2 * nkb + 2)));
+    check("T4 the panel frontend committed one panel pair per K block and value tile",
+          dut.i_backend.mx_feed_commits == 32'(2 * nch * (2 * nkb + 2 * nvt)));
 
     $display("  T4: cycles=%0d, dma_busy=%0d, mxu_busy=%0d, overlap=%0d, bridge_bytes=%0d, commits=%0d",
              cyc, dma_busy_cycles_q, mxu_busy_cycles_q, dma_mxu_overlap_q,
@@ -2460,6 +2636,7 @@ module tb_sxrv_mx_attn;
     $display("  T4: per-query chunk-max spread = %0.1f, %0.1f, %0.1f",
              ref_spread[0], ref_spread[1], ref_spread[2]);
     $display("  T4: the sequence is %0d keys in %0d chunks of %0d", nkey, nch, NCHUNK);
+    $display("  T4: geometry: nvt=%0d ndv=%0d NQ=%0d hd=%0d", nvt, ndv, NQ, hd);
     $display("  T4: AXI beats read=%0d write=%0d, in the P/panel region read=%0d write=%0d",
              axi_rd_all_q, axi_wr_all_q, axi_rd_watch_q, axi_wr_watch_q);
     $display("  T4: %0d checks, %0d errors", checks, errors);

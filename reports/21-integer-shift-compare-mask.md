@@ -3741,24 +3741,24 @@ copies of 28 extension tables from `riscv/riscv-opcodes` at commit
 vendored set covers the scalar ISA the toolchain emits plus `rv_v` and the vector
 sub-extensions (`rv_zvbb/bc/vfbfmin/vfbfwma/zvkg/zvkn/zvkned/zvknha/zvknhb/zvks/zvksed/zvksh`).
 
-`verif/opcodes/sxrv_custom.opcodes` lists all 37 SX custom instructions in the three custom
+`verif/opcodes/sxrv_custom.opcodes` lists all 39 SX custom instructions in the three custom
 major opcodes (`0x0B`, `0x2B`, `0x5B`) with their mask/match and the op/FU the decoder must
-produce.  `scripts/gen_encoding_manifest.py` parses both sources and writes
+produce; the last two are the segmented reduce+broadcast group added in §21.67.  `scripts/gen_encoding_manifest.py` parses both sources and writes
 `reports/generated/encoding_manifest.json` and the generated bench
 `verif/tb_sxrv_encoding_manifest.sv`.
 
-The manifest has **613 standard entries** and **37 SX custom entries**; the intersection of
-every custom mask/match with every standard mask/match (22 681 pairs) is empty.  As a negative
+The manifest has **613 standard entries** and **39 SX custom entries**; the intersection of
+every custom mask/match with every standard mask/match (23 907 pairs) is empty.  As a negative
 control, the generator also replays the old OPFVV placement against the same independent data
 and asserts that it finds the four collisions — `vf8cvtw.f16`/`vfwredosum.vs`,
 `vf8cvtw.bf16`/`vfwadd.wv`, `vf8cvtn.f32`/`vfwsub.wv`, `vf8cvtn.bf16`/`vfwmsac.vv` — so a
 checker that could not see the defect would fail the generator.
 
-The generated bench (`tb_sxrv_encoding_manifest`, **668 checks, 0 errors**) closes five
+The generated bench (`tb_sxrv_encoding_manifest`, **670 checks, 0 errors**) closes five
 assertions:
 
-1. no intersection between any of the 37 custom and 613 standard mask/match pairs;
-2. every one of the 37 custom entries decodes to the op/FU named in its source line;
+1. no intersection between any of the 39 custom and 613 standard mask/match pairs;
+2. every one of the 39 custom entries decodes to the op/FU named in its source line;
 3. for every standard entry, both representative words (all free bits 0 and all 1) never
    satisfy `sxrv_is_fp8cvt` and never decode to `OP_VSFU`;
 4. no OP-V word over all `64 funct6 x 8 funct3` combinations (512 words) is an FP8 conversion
@@ -3771,7 +3771,7 @@ assertions:
 
 * `make enc-gen-check` — rc 0, generator matches the committed manifest and generated bench
   (`PASS encoding manifest and conflict test match their generator`).
-* `make sim-enc-manifest` — rc 0, **668 / 0** (`/tmp/opencode/verify/enc_manifest.log`).
+* `make sim-enc-manifest` — rc 0, **670 / 0** (`/tmp/opencode/verify/enc_seg.log`).
 * `make sim-fp8cvt` — rc 0, **103 / 0** (`sim-fp8cvt.log`).
 * `make sim-lmul` — rc 0, **108 / 0** (`sim-lmul.log`); adds direct decode assertions that
   OPFVV `0x31` (masked or with a nonzero seed) and `0x33` are the standard widening FP
@@ -3779,9 +3779,10 @@ assertions:
   never FP8 conversions.
 * `make sim-diff` — rc 0, **190 / 0** (`sim_diff.log`); its targeted `vfwredusum.vs`
   (including seed in `v0`) and `vfwredosum.vs` cases now use the standard funct6 `0x31/0x33`.
-* regression after the change: `make sim` **353 / 0** sequencer (one check updated from
-  "custom-2 funct3 001 undecoded" to "custom-2 funct3 001 with an FP8 sub-op is the SFU
-  conversion group"; unassigned funct3 `010` remains undecoded), **925 / 0** core,
+* regression after the change: sequencer **354 / 0** (the decode check moved when custom-2
+  funct3 `001` became the SFU conversion group, then when funct3 `010` became the segmented
+  reduce+broadcast group with a new positive decode check; unassigned funct3 `011` remains
+  undecoded), **925 / 0** core,
   **407 / 0** HBLSU at each of the three store-FIFO depths; `make sim-sfu` clean,
   `make sim-sfu-core-micro` **919 / 0**; `make lint` rc 0; `make tc-encodings` 103/103;
   `make soc-build` rc 0 and `make soc-trap` 21/0, `make soc-irq` 41/0, `make soc-order`
@@ -4140,8 +4141,9 @@ The numbers say where the vector busy time goes:
 * **`perm_cycles` is 222 034, 94.7 % of the VFU busy time, while `reduce_cycles` is 0.**
   The bench's per-query maximum and denominator reductions are not `vred*` instructions: they
   are built from gather, slide and cross-lane permute sequences, and those are what the VFU
-  is doing.  This is the measured basis for the segmented reduction + broadcast proposal:
-  the cost the proposal removes is the permute sequence, not a missing reduction opcode;
+  is doing.  This is the measured basis for the segmented reduction + broadcast proposal, which is
+  now implemented and measured in §21.67: the cost it removes is the permute sequence, not
+  a missing reduction opcode;
 * **`rvv_tail_cycles` is 85 476 lane-cycles** (summed over lanes; this is a lane-cycle count
   and can exceed the program's cycles because eight lanes count in parallel) — the
   `vta = 0` old-`vd` merge path for tail granules.  `rvv_masked_elem` is 164, small here
@@ -4314,14 +4316,17 @@ slice, with the rescale and the normalization applied to each.
 
 **What is and is not verified.**  The K-block chain in §21.55.2 is verified at HD 128 (16 K
 blocks accumulating into one score accumulator) and the sequence-length chain in §21.56 is
-verified to 2 048 keys, but the query count is fixed at `NQ = 8` and the value dimension is
-fixed at `NDV = 8`.  Multiple value tiles — separate resident output accumulators for
-different eight-value slices, each with its own rescale/normalization — have **not** been
-demonstrated.  The ledger records both the K-block result and the "multiple K blocks /
-multiple value tiles" row as **partial**: K direction is exercised up to HD 128 with
-`NQ = 8, NDV = 8`; value direction is not exercised past one 8-column tile.  This is not a
-claim that a longer sequence or a wider head is a different register-residency problem from
-the one that was tested.
+verified to 2 048 keys, with the query count fixed at `NQ = 8`.  The value dimension is now a
+run-time argument (`+NVT=`, default 1; §21.67), so separate resident output accumulators for
+up to four eight-column slices (`NDV = 8..32`) were added after this section was written:
+the measured rows are NVT=2 at NKEY 24, HD 8 (326 544 cycles, 36/0) and HD 128 (333 738
+cycles, 36/0) and NVT=4 at NKEY 24, HD 8 (502 704 cycles, 36/0).  The 64/128-column cases
+are outside the three-bit accumulator-id field (eight ids, one of which is the score
+accumulator) and the four-MiB memory map bound used by the bench (`NVT_MAX = 4`).  The ledger records both the K-block result and
+the "multiple K blocks / multiple value tiles" row as **partial**: K direction is exercised
+up to HD 128 with `NQ = 8, NDV = 8`; value direction is exercised at NKEY 24 for
+NVT 2 at HD 8 and HD 128 and NVT 4 at HD 8, not yet at the joint HD 128 × NKEY 2048 geometry.  K-direction and value-
+direction residency are still different questions and neither row claims the other.
 
 The **sequence length** is a run-time argument of the bench (`+NKEY=`), and §21.56 takes it
 from twenty-four keys to two thousand and forty-eight.  The mechanism is the bridge's own
@@ -4407,6 +4412,9 @@ data regions sit below it.
 
 ### 21.56.3 The measurements
 
+The table is `NVT = 1` (`NDV = 8`, `NQ = 8`) at `HD = 8`; the `+NVT=` value-tile rows are in
+§21.67.
+
 | keys | chunks | panel commits | cycles | copy engine busy | matrix unit busy | vector unit busy | AXI read / write beats | P-region beats | checks |
 |---|---|---|---|---|---|---|---|---|---|
 | 24 | 3 | 24 | 238 518 | 540 | 14 126 | 234 364 | 164 / 48 | 0 / 0 | 36 / 0 |
@@ -4451,10 +4459,12 @@ score tile to memory after every chunk, twice, so that the bench can compare it 
 reference element by element.  A kernel that keeps the scores in the register file would not
 pay that, and the store is also why the write beats per key are about one rather than zero.
 
-The **value dimension** is still eight (§21.55.6), and the **head dimension** and the
-**sequence length** are independent run-time arguments: the map accounts for both, and a
-128-dimensional head over 2 048 keys is a run that costs both the K-block chain of §21.55.2 and
-the chunk chain of this section.
+The **value dimension** is a run-time argument too (`+NVT=1..4`, `NDV = 8 · NVT`, default 1;
+§21.67) and the **head dimension** and the **sequence length** are independent run-time
+arguments: the map accounts for all three, and a 128-dimensional head over 2 048 keys is a run
+that costs both the K-block chain of §21.55.2 and the chunk chain of this section.  The rows
+above are the one-tile (`NVT = 1`) measurements; NVT=2 is measured at NKEY 24, HD 8 and
+HD 128 and NVT=4 at NKEY 24, HD 8 (§21.67).
 
 The **zeroed acquire of `vmmacc` is still unreachable** (§21.55.5), and this section's
 mechanism is the workaround rather than the fix.  The fix is one bit — move the zeroed
@@ -5296,7 +5306,7 @@ compare against are committed, so every number here can be re-derived from the c
 | HBLSU store prestart, and a non-OKAY BRESP | `make sim` (tb_sxrv_hblsu at ST_FIFO 4, 2 and 8) | 0 | 407 / 0 at each depth | `sim.log` |
 | HBLSU store restart: multi-outstanding, out-of-order BRESP, post-restart counts, non-idempotent serialization | `make sim-hblsu-restart` | 0 | 47 / 0 | `hblsu_restart.log` |
 | HOLSU misalignment, bus error and fault restart | `make sim` (tb_sxrv_holsu) | 0 | 132 / 0 | `sim.log` |
-| FP8 conversion in custom-2; manifest disjoint from the independent standard tables | `make enc-gen-check; make sim-enc-manifest` | 0 | 668 / 0 (37 custom x 613 standard, 0 intersections) | `enc_manifest.log` |
+| FP8 conversion in custom-2; manifest disjoint from the independent standard tables | `make enc-gen-check; make sim-enc-manifest` | 0 | 670 / 0 (39 custom x 613 standard, 0 intersections) | `enc_seg.log` |
 | FP8 conversion group end-to-end on the custom-2 encoding | `make sim-fp8cvt` | 0 | 103 / 0 | `sim-fp8cvt.log` |
 | Attention NaN detection | `make sim-mx-attn` | 0 | 36 / 0 | `sim-mx-attn.log` |
 | FP owner ordering, mixed precision, back-pressure, and a late result after a flush | `make sim-fp-owner` | 0 | 93 / 0 | `sim-fp-owner.log` |
@@ -5349,7 +5359,10 @@ and, on the SoC side, `make soc-trap` 21 / 0, `make soc-irq` 41 / 0, `make soc-o
 | a wide dynamic range between queries | the same run | 0 | the per-query chunk-max spread is 4.0 / 163.0 / 307.0 | the same |
 | VRF → Matrix operand bypass | `make sim-mx-v2p` | 0 | 31 / 0 | `sim-mx-v2p.log` |
 | QK^T over several K blocks — **partial** | `make sim-mx-attn SIM_ARGS="+HD=128"` | 0 | 36 / 0; 16 K blocks, 204 panel-pair commits at HD 128; **only `NQ = 8`, `NDV = 8`** | `attn_hd128.log` |
-| multiple value tiles / multiple resident output accumulators — **partial** | not run | — | **not demonstrated**: `NDV = 8`, one 8-wide accumulator tile, `vmmacc` has no column offset, so a second value tile cannot be addressed | — |
+| multiple value tiles / multiple resident output accumulators — **partial** | `make sim-mx-attn SIM_ARGS="+NKEY=24 +NVT=2"`; `SIM_ARGS="+NKEY=24 +NVT=4"` | 0 | 36 / 0 at each; NVT=2 `nvt=2 ndv=16`, 326 544 cycles, 36 panel commits (24 at NVT=1), AXI `read=218 write=64`; NVT=4 `nvt=4 ndv=32`, 502 704 cycles, 60 commits, AXI `read=326 write=96`; P/panel region beats 0 / 0; max P error 2.235e-08 and max output error 2.073e-05 identical to NVT=1; NVT=2 also at HD 128 / NKEY 24: 36 / 0, 333 738 cycles (216 commits), AXI `read=1838 write=64`, vector attribution identical to HD 8; only NKEY 24 measured, the joint HD 128 × NKEY 2048 NVT=2 run is pending and value dimension 64/128 is not supported (`NVT_MAX=4`) | `attn_mvt2_n24.log`, `attn_mvt4_n24.log`, `attn_mvt2_hd128_n24.log` |
+| segmented reduce + broadcast in custom-2 (`vsegmaxu.v`, `vsegsumf.v`) | `make sim-perm`; `make enc-gen-check; make sim-enc-manifest` | 0 | `sim-perm`: 36 / 0 (segment maximum broadcast 0x305 / 0x412, VL=8 tail agnostic ones, FP32 sum 36.0 broadcast); manifest 670 / 0, 39 custom x 613 standard, 0 intersections | `sim_perm_seg.log`, `enc_seg.log` |
+| segmented Softmax on the query-major `+SEG=1` path — **partial** | `make sim-mx-attn SIM_ARGS="+NKEY=24 +SEG=1"`; `SIM_ARGS="+NKEY=24 +HD=128 +SEG=1"` | 0 | 36 / 0 at both; 186 935 cycles vs 238 567 baseline (HD 8), 194 129 vs 245 712 (HD 128); `perm_cycles=174038` vs `222034`, `rvv_issued_granules=37632` vs `53504`, `rvv_tail_cycles=57719` vs `85716`; max errors identical; still `NQ = 8, NDV = 8`; also `+NKEY=128 +SEG=1` 490 846 cycles vs 862 809 baseline; joint HD 128 × NKEY 2048 segmented row not yet measured | `attn_seg_nkey24.log`, `attn_seg_hd128_n24.log`, `attn_seg_nkey128.log` |
+| fence-removal pipelining probe — **partial** | `make sim-mx-attn SIM_ARGS="+NKEY=24 +SEG=1 +PIPE=1"` | 0 | 36 / 0; 187 046 cycles vs 186 935 with the explicit fences, `perm_cycles=174038` unchanged, `viq_raw_stall=167656` vs `166669`, `sfu_wait_cycles=620` vs `538`; no gain, so the fences stay the default and no cross-chunk pipeline schedule is claimed | `attn_seg_pipe_nkey24.log` |
 | head dimension 32 / 64 / 128 | `make sim-mx-attn SIM_ARGS="+HD=32"` / `"+HD=64"` / `"+HD=128"` | 0 | 36 / 0 at each | `attn_hd32.log`, `attn_hd64.log`, `attn_hd128.log` |
 | sequence length 128 / 512 / 2 048 | `make sim-mx-attn SIM_ARGS="+NKEY=128"` / `"+NKEY=512"` / `"+NKEY=2048"` | 0 | 36 / 0 at each | `attn_nkey128.log`, `attn_nkey512.log`, `attn_nkey2048.log` |
 | the joint HD 128 × NKEY 2048 stress | `make sim-mx-attn SIM_ARGS="+HD=128 +NKEY=2048"` | 0 | 36 / 0; 12 997 495 cycles, `dma=506880 mxu=1255732 sfu=84340 rvv=12133790`, AXI `read=152066 write=2072` with zero in the P/panel region, max P error 1.384e-87 (plain) / 1.353e-19 (causal), max output error 0 (plain) / 6.077e-09 (causal); attribution `rvv_active_elem=606732 rvv_issued_granules=4004352 rvv_masked_elem=16356 rvv_tail_cycles=6246659 reduce_cycles=0 perm_cycles=11226522 vrf_bank_stall=2465421 viq_raw_stall=12104208 sfu_wait_cycles=84340 mxu_wait_rvv=176640`; still `NQ = 8`, `NDV = 8` | `attn_hd128_nkey2048.log` |
@@ -5359,14 +5372,22 @@ and, on the SoC side, `make soc-trap` 21 / 0, `make soc-irq` 41 / 0, `make soc-o
 | zero AXI traffic for the intermediate P block | `make sim-mx-attn` and `make sim-mx-v2p` | 0 | `read=164 write=48` on the buses, `in the P/panel region read=0 write=0` | both |
 | DMA / MXU / RVV / SFU utilisation counters | `make sim-mx-attn` | 0 | `dma=540 mxu=14126 sfu=993 rvv=234364`, with the six pairwise overlaps | `sim-mx-attn.log` |
 
-Two rows are deliberately **partial**, and the distinction is the review's own:
+The partial rows are deliberately marked, and the distinction is the review's own:
 
 * **K direction and value direction are different register-residency questions.**  The K
   blocks stream through one resident score accumulator; that is exercised from HD 8 to
-  HD 128.  The output side has only one resident accumulator and only eight value
-  columns (`NDV = 8`, `MX_N = 8`); several independent value tiles were not tested and
-  cannot be addressed by the current `vmmacc` encoding.  The K-block result is therefore
-  not evidence for a multiple-value-tile resident accumulator.
+  HD 128.  The output side now has a run-time value-tile count (`+NVT=1..4`, `NDV = 8·NVT`,
+  each output tile its own accumulator id and each value pass its own B1 panel) and NVT=2
+  is measured at NKEY 24 / HD 8 and HD 128 and NVT=4 at NKEY 24 / HD 8 (§21.67); the K-block
+  and value-tile dimensions
+  are still independent, the joint HD 128 × NKEY 2048 NVT=2 run is not yet evidenced, and
+  the value dimension is capped at 32 by the three-bit accumulator id and the four-MiB
+  memory map (64/128 columns are not covered).  The K-block result is therefore not
+  evidence for a multiple-value-tile resident accumulator at that geometry.
+* **The segmented mode is measured on the short geometries only.**  The segmented group is
+  implemented and unit-checked (§21.67), and the `+SEG=1` Attention path passes 36 / 0 at
+  NKEY 24 for HD 8 and HD 128; a long-sequence or joint HD 128 × NKEY 2048 segmented row
+  and a separately isolated layout-conversion counter are not in this evidence.
 * **`+FMT=1` is a separate score-pass measurement, not full FP8/BF16 attention.**  It runs
   the matrix score pass in each format and measures the score error; the Softmax and P×V
   pass above it remain the binary32 path.  A full mixed-precision attention chain has not
@@ -5884,8 +5905,8 @@ What exists and what does not:
 | Linux context switch | `soc-vs` (359 lines) proves mstatus.VS/sstatus.VS ownership, VS=Off trapping, user-mode vector CSR access, vector register/CSR save-and-restore across a context-shaped sequence, and nonzero `vstart`; `soc-smode` reaches S-mode with Sv39 translation and `sfence.vma`; `soc-ctx` 12 / 0 runs two U-mode tasks (A vl=8, 16 iterations; B vl=4, 24 iterations) that yield through ecall, with an M-mode handler saving scalar a0..a5, resume PC, vl/vtype and v1..v4 and mrets to the other task; the stored arrays (A 16×A / 16×B over 8 elements; B 24×B / 24×A over 4 elements with words 4..7 untouched) prove per-task vector state and vl across the repeated switches; 9 510 cycles, 633 accepts, 424 dispatches, no faults | no OS scheduler or Linux kernel, no S-mode/sret task switch, no independent vtype restoration (the handler saves vtype but reissues a fixed e64,m1 `vsetvli`), no FP/CSR full-context switch, and no claim of a task switch under a real thread library |
 | exception recovery | `soc-trap` 21 / 0 and `soc-irq` 41 / 0 check precise traps with nonzero `vstart` re-execution through a handler and ordering against older/younger scalar exceptions; `soc-order` 18 / 0 checks that a younger vector retire/store cannot overtake an older scalar page fault; `soc-ctx` adds ecall trap handling that saves/restores vector state and scalar context and returns with `mret`; `sim-hblsu-restart` 47 / 0 covers store restart against idempotent RAM, out-of-order BRESP, intermediate errors and serialization of non-idempotent bursts; `soc-urecov` 31 / 0 adds a U-mode Sv39 demand-paging test where delegated scalar load/store page faults reach an S-mode handler that writes the leaf PTE, flushes the write-back D$, issues `sfence.vma` and re-executes, plus a U-mode vector load access fault recovered at `vstart=128` (§21.66) | the store-restart non-idempotent policy is unit-level and disabled in the backend/SoC; the vector backend remains an untranslated physical-address master, so the vector fault in `soc-urecov` is a bus end-of-memory access fault rather than a translated PTE fault; no Linux kernel, process model or user-level re-execution of arbitrary page mappings; no claim of Linux recovery |
 | user-mode long program | user-mode vector accesses exist in `soc-vs`; `soc-ctx` runs U-mode vector work across 40 task slices (16+24 iterations, 9 510 cycles, 633 accepts, 12 / 0) with ecall traps to a handler; `soc-len` runs 1K..64K elements in M-mode; `soc-ulen` 11 / 0 runs the same strip-mined kernel in U-mode (M-mode sets PMP, `mret` to the loop, `mstatus.MPP=U`), 1K elements at 1 418 cycles and 64K elements at 55 744 cycles, with the authority log `priv M -> U translate=0`, `auth_priv_log == "U"` (§21.66) | no OS preemption/time-slice test, no S-mode/sret user return, no user-mode Sv39 page-table fault recovery inside the long stream (the `soc-ulen` image runs Bare), and no claim of a Linux user program |
-| segmented reduction + broadcast | attribution (§21.54.5) measures the cost the proposal targets: 222 034 `perm_cycles` of 234 364 VFU busy cycles (94.7 %), 0 `reduce_cycles`, 7 628 active elements over 234 364 busy cycles, with the per-query max/sum built from gather/slide butterflies | no segmented reduction instruction or execution mode, no broadcast within an 8-element segment, and no bench; the current `8 x 8` Softmax still emits per-query short-granule operations (`perm_cycles` is the measured basis, not a claim that the mode exists) |
-| pipelined tensor scheduling | `sim-mx-attn` measures DMA/MXU/RVV/SFU busy cycles and the six overlaps; the K-block chain defers store to the last block; VRF read conflict and issue-rate are measured (§21.62) | no segmented Softmax scheduling across chunks, no overlap of segment reduction with the next chunk's matrix pass; the attention run's matrix/vector overlap is the frame's own counters, not a pipeline schedule for the new mode |
+| segmented reduction + broadcast | implemented in custom-2 (`C2_SEGRED`, `vsegmaxu.v` / `vsegsumf.v`), `sxrv_perm` FSM + FP macro, 670 / 0 manifest and 36 / 0 unit bench; query-major `+SEG=1` Attention Softmax passes 36 / 0 at NKEY 24 HD 8 and HD 128 with 186 935 / 194 129 cycles against 238 567 / 245 712 baseline, `perm_cycles` 174 038 against 222 034, granules 37 632 against 53 504 (§21.67) | 128 keys measured (490 846 vs 862 809 cycles, 36 / 0) but no 512/2 048-key or joint HD 128 × NKEY 2048 segmented row yet; the two layout-conversion `vrgather` operations are inside the same `perm_cycles` aggregate with no separate counter; active elements over VFU busy cycles are still low (9 932 / 182 843 = 0.054) and `reduce_cycles` stays 0 because segmented ops classify under `XOP_SEGRED`/permute |
+| pipelined tensor scheduling | `+PIPE=1` removes the four explicit fences around the causal-mask compare/masked-move pairs, relying on the VIQ RAW bitmap and renaming, and still passes 36 / 0 at NKEY 24 HD 8: 187 046 cycles against 186 935 with fences, `perm_cycles=174038` unchanged, `viq_raw_stall` 167 656 against 166 669 | no gain from removing those fences (111 cycles worse), so they remain the default; no cross-chunk pipeline schedule (the tile map's two shadow slots and one score accumulator id still serialise the chunk boundary), so matrix/vector overlap remains the frame's busy-cycle counters, not a schedule for the segmented mode |
 
 The next-round implementation for the tensor row is deliberately not half-built here:
 an 8 x 8 tile in the query-major layout has eight contiguous eight-element segments, so a
@@ -5973,3 +5994,185 @@ and 3 `sfence.vma` pulses.  Honest limitation: the vector backend is an untransl
 physical-address master (§15, `soc-smode`), so the vector fault here is an end-of-memory
 bus access fault recovered at `vstart=128` from the scalar base register, **not** a vector
 Sv39 page fault; and this is a hand-built kernel, not Linux.
+
+## 21.67 Segmented reduce + broadcast and multiple value tiles
+
+The P2 tensor row asked for a segmented reduction + broadcast execution mode and a
+pipelined schedule; the P1 rows asked for multiple independent value tiles and the RVV
+busy-cycle attribution.  This section records the two pieces now built and measured.  The
+attribution that motivated the segmented design is §21.54.5.
+
+### 21.67.1 Encoding and legality of the segmented group
+
+The segmented group lives in custom-2 (`0x5B`), funct3 = `C2_SEGRED` (`010`), not in the
+OP-V space.  Its two manifest entries are `vsegmaxu.v` and `vsegsumf.v` in
+`verif/opcodes/sxrv_custom.opcodes`; with them the manifest has **39 custom entries against
+613 standard entries, 0 intersections**, and the generated bench is **670 / 0**
+(`enc_seg.log`).  The sub-op is bits [31:26]: `F6_SEGMAXU = 6'h00` (unsigned 32-bit
+maximum per segment) and `F6_SEGSUMF = 6'h01` (ordered binary32 sum per segment).  Bit 25
+is fixed `vm = 1` (unmasked), source `vs2` is [24:20], reserved-zero `vs1` is [19:15], and
+`vd` is [11:7].  A segment is eight contiguous SEW-32 elements, and the reduced value is
+broadcast into every element of its own segment.
+
+`sxrv_cross_op` classifies only those two sub-ops as `XOP_SEGRED` (`OP_VALU` / `FU_VFU`).
+`sxrv_vfu` accepts the operation only for `vstart = 0`, SEW 32, LMUL 1, `vta = 1`,
+`vm = 1`, `vs1 = 0`, `vl` a multiple of 8 and `vl <= VLEN / SEW`; anything else faults
+precisely in the unit instead of running the engine on geometry it does not own.
+
+### 21.67.2 Execution in `sxrv_perm`
+
+`sxrv_perm` adds an FSM (`ST_SEG_START`, `ST_SEG_FP_REQ`, `ST_SEG_FP_WAIT`,
+`ST_SEG_WR`), a read kind `RK_SEG_GRAN`, and one shared `sxrv_fp_macro` instance `u_seg_fp`
+with `LATENCY = 3`.  One segment is four SEW-32 granules of two elements.  The maximum path
+compares the two 32-bit halves of each granule against a per-segment accumulator; the sum
+path issues one packed binary32 (`fmt = 2`) macro add per granule and then one scalar
+(`fmt = 1`) horizontal add of the two packed partial sums.  The result is written as
+`{r, r}` across all four granules, which is the broadcast over the segment's eight
+elements.  Segments whose start `seg * 8 >= vl` are tail segments and write the agnostic
+ones pattern into every remaining granule.  Macro status flags are ORed into `flags_o`.
+
+`make sim-perm` checks it on the unit bench's 2-lane x 4-granule x 2-element geometry
+(16 elements, two segments): segment 0 maximum `0x305` and segment 1 maximum `0x412` are
+broadcast across their eight elements, VL = 8 writes agnostic ones into the tail segment,
+and the FP32 sum of 1..8 is broadcast as 36.0.  Result: rc 0, **36 / 0**
+(`/tmp/opencode/verify/sim_perm_seg.log`).
+
+### 21.67.3 Segmented Softmax in the Attention bench
+
+`verif/tb_sxrv_mx_attn.sv` gains a query-major runtime path (`+SEG=1`).  The two key-major
+score halves `SC0` / `SC1` are joined with `vslideup.vx` offset 32 into one 64-element tile
+(element `8k + q` holds score `[k][q]`), then transposed once with `vrgather.vv` using
+`T(i) = (i % 8) * 8 + (i / 8)` so element `8q + k` holds score `[q][k]`.  That map is its
+own inverse, so the same index register transposes P back.  An order-preserving key
+transform (`vsra` / `vor` / `vxor`) feeds `vsegmaxu.v` and `vsegsumf.v` at VL = 64, SEW 32,
+`vta = 1`: each query is one 8-element segment, so one instruction produces each query's
+chunk maximum or chunk sum broadcast over its own eight elements.
+
+The running maximum and running sum stay in that broadcast layout, so `exp(score - m)`
+needs no per-query gather, and the broadcast alpha matches the output accumulator's
+query-major row layout directly (`vslidedown` by 32 for the second accumulator half).
+P is transposed back to key-major into `R_P1` for the `vmpanel` A1 path.  The denominator
+is compacted for storage with one gather at VL = 8 using index `8i`.  The layout work is
+therefore one slide up, one transpose in and one transpose out per chunk, plus the
+denominator gather in `run_phase`; all three gather/slide operations are inside the
+`perm_cycles` aggregate.  There is no separate layout-conversion counter in this build, so
+the measured net change below includes the layout work and does not isolate it.
+
+Measured at the default 24-key, HD 8 geometry (plain and causal phases together, 36 / 0):
+
+| path | cycles | VFU busy | `perm_cycles` | issued granules | active elements | tail cycles | bank stall | raw stall | SFU wait | max \|P error\| / output error |
+|---|---|---|---|---|---|---|---|---|---|---|
+| baseline (butterfly softmax) | 238 567 | 234 396 | 222 034 | 53 504 | 7 628 | 85 716 | 34 529 | 231 078 | 1 010 | 2.235e-08 / 2.073e-05 |
+| `+SEG=1` segmented softmax | 186 935 | 182 843 | 174 038 | 37 632 | 9 932 | 57 719 | 24 468 | 166 669 | 538 | 2.235e-08 / 2.073e-05 |
+| `+SEG=1 +PIPE=1` fence probe | 187 046 | 183 017 | 174 038 | 37 632 | 9 932 | 58 407 | 25 396 | 167 656 | 620 | 2.235e-08 / 2.073e-05 |
+
+The segmented path removes 21 632 cycles (-9.1 %) at this geometry, with a larger fall in
+the permute share: `perm_cycles` falls 47 996 (-21.6 %), issued granules 15 872 (-29.7 %),
+tail cycles 27 997 (-32.7 %), bank stalls 10 061 (-29.1 %) and raw waits 64 409 (-27.9 %).
+The active-element count rises from 7 628 to 9 932 because the segmented instructions walk
+their eight-element segments as active work; active elements per VFU busy cycle rises from
+0.0325 to 0.0543, still far from the vector register's capacity (a 512-element SEW-32
+register holds 64 such 8-element segments).  `reduce_cycles` stays 0 in both rows:
+`sxrv_is_reduction` classifies only `XOP_RED_INT` / `XOP_RED_FP`, so `XOP_SEGRED` is
+counted under `perm_cycles`; the 47 996-cycle drop in `perm_cycles` is the measured
+removal of the old butterfly permutes, not a new reduction counter reading.
+
+At HD 128, NKEY 24 the same path gives **194 129 cycles** against the 245 712 baseline
+(-21.0 %), `dma_busy = 5940`, `mxu_busy = 16426`, `sfu = 538`, `rvv = 182 843`, and the
+vector attribution is identical to the HD 8 segmented row (`9932 / 37632 / 164 / 57719`,
+`0 / 174038`, `24468 / 166669`, `538`, `mxu_wait_rvv = 3798`): the head dimension adds
+copy-engine and matrix work, while the per-chunk segmented Softmax work is unchanged.
+The maximum errors are identical to the HD 128 baseline: P 1.384e-87 plain / 4.876e-26
+causal, output 2.384e-07.  Logs: `attn_seg_nkey24.log`, `attn_seg_hd128_n24.log`.
+
+At 128 keys (HD 8) the segmented path is **490 846 cycles** against the 862 809 baseline
+(-43.1 %), with `dma_busy = 2880`, `mxu_busy = 82898`, `sfu = 3183`, `rvv = 474 571`
+against 846 030 baseline VFU busy (-43.9 %), 128 panel commits, AXI `read=866 write=152`
+with zero in the P/panel region, `rvv_active_elem=47788`, `rvv_issued_granules=160768`,
+`rvv_masked_elem=996`, `rvv_tail_cycles=232057`, `reduce_cycles=0`,
+`perm_cycles=438094`, `vrf_bank_stall=92845`, `viq_raw_stall=456711`,
+`sfu_wait_cycles=3183`, `mxu_wait_rvv=20256`, and the same maximum errors as the 128-key
+baseline (P 2.235e-08 / 1.201e-06, output 2.073e-05 / 3.936e-05).  Log:
+`attn_seg_nkey128.log`.  The marginal cost falls from 48 019 cycles per chunk in the
+24-to-128-key baseline to 23 378 cycles per chunk in the segmented path.
+
+### 21.67.4 Multiple value tiles
+
+The bench previously fixed `NDV = 8` and used one resident output accumulator.  It now
+takes a run-time `+NVT=` (default 1, range 1..4, `NDV = 8 * NVT`).  Each output value tile
+owns accumulator id `t` (`0..NVT-1`), its own `0x200`-byte V source block and output block
+and its own B1 descriptor per (chunk, tile); the score accumulator owns id `NVT`.
+`setup_phase` zeroes every output accumulator, `run_chunk` rescales, reads back and writes
+every tile in turn and runs one value pass per tile (refilling A1 from the same B1 because
+a retired pass releases its panel pair), and `run_phase` normalises and flushes each tile
+separately.  `NVT_MAX = 4` is the bench's four-MiB-memory-map and run-time bound; the 3-bit `acc_id`
+has eight ids and one is the score accumulator, so 64 columns (eight value tiles plus the
+score id) cannot be addressed without reworking the id layout.  The tile map's `NSLOT = 2`
+only keeps two shadow accumulators resident at once; larger tile sets evict and reload
+through the SRAM homes.
+
+Measured at NKEY 24, HD 8 (plain and causal, 36 / 0 at each):
+
+| NVT | NDV | cycles | panel commits | DMA busy | MXU busy | RVV busy | `perm_cycles` | granules | active | tail | bank stall | raw stall | AXI read / write | max P / output error |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 8 | 238 567 | 24 | 540 | 14 126 | 234 396 | 222 034 | 53 504 | 7 628 | 85 716 | 34 529 | 231 078 | 164 / 48 | 2.235e-08 / 2.073e-05 |
+| 2 | 16 | 326 544 | 36 | 720 | 14 814 | 320 474 | 306 338 | 59 648 | 8 012 | 98 351 | 41 069 | 317 406 | 218 / 64 | 2.235e-08 / 2.073e-05 |
+| 4 | 32 | 502 704 | 60 | 1 080 | 16 194 | 492 838 | 474 946 | 71 936 | 8 780 | 125 267 | 55 981 | 490 290 | 326 / 96 | 2.235e-08 / 2.073e-05 |
+
+The extra cost per value tile is linear: NVT 1 to 2 adds 87 977 cycles for 12 extra panel
+commits (7 331 cycles per commit), NVT 2 to 4 adds 176 160 for 24 commits (7 340 per
+commit).  The P/panel region is still empty on AXI at every NVT (`read=0 write=0` within
+the region in every row), every row checks the guard words 8..15 of each output row and
+the region after the last tile, and the maximum errors match the single-tile reference.
+The segmented and multi-tile paths also compose: `+NKEY=24 +SEG=1 +NVT=2` is 36 / 0 at
+**256 991 cycles**, 36 panel commits, `rvv_active_elem=10316`,
+`perm_cycles=240406`, `rvv_issued_granules=43776`, max errors 2.235e-08 / 2.073e-05
+(`attn_seg_nvt2_n24.log`).  Logs: `attn_mvt_default.log`, `attn_mvt2_n24.log`,
+`attn_mvt4_n24.log`.
+
+At HD 128, NKEY 24 the NVT=2 path gives **333 738 cycles**, 216 panel commits,
+`dma_busy = 6120`, `mxu_busy = 15708`, `sfu = 983`, `rvv = 320 474`, with the same vector
+attribution as the NVT=2 HD 8 row (`8012 / 59648 / 164 / 98351`, `0 / 306338`,
+`41069 / 317406`, `983`, `mxu_wait_rvv = 2070`), AXI `read=1838 write=64`, the same maximum
+errors (P 1.384e-87 / 4.876e-26, output 2.384e-07) and 36 / 0 (`attn_mvt2_hd128_n24.log`).
+The head dimension adds 7 194 cycles and 60 AXI reads to the HD 8 NVT=2 row, while the
+per-chunk vector work is unchanged.
+
+The joint HD 128 x NKEY 2048 multi-tile run (`+HD=128 +NKEY=2048 +NVT=2`) is not included
+in these rows; the measured joint row in §21.61.2 remains the NVT = 1 baseline.
+
+### 21.67.5 The fence-removal pipeline probe
+
+The bench serialises groups with explicit `do_fence()` / `wait_idle()` barriers.  One
+candidate for pipelining is to drop the barriers between the dependent pure-vector causal
+mask operations and rely on the VIQ's RAW dependency bitmap and renaming.  `+PIPE=1`
+removes the four barriers around the causal-mask compare/masked-move pairs and still
+passes 36 / 0, so the VIQ tracking is functionally sufficient there.  It does not improve
+performance: 187 046 cycles against 186 935 with the barriers, `perm_cycles` unchanged at
+174 038, `viq_raw_stall` 167 656 against 166 669, and SFU wait 620 against 538.  The
+default therefore keeps those barriers.  No cross-chunk pipeline schedule was implemented:
+the tile map's two shadow slots and the single score accumulator id still serialise the
+chunk boundary, so the matrix/vector overlap reported in §21.54.3 and §21.61.2 remains the
+measured busy-cycle overlap of the frame rather than a pipelined schedule for this mode.
+
+### 21.67.6 Boundaries
+
+* **Value-tile joint geometry is not yet measured.**  The NVT=2 / NVT=4 rows above are
+  NKEY 24 at HD 8 (and NVT=2 at HD 128).  The joint HD 128 x NKEY 2048 NVT=2 simulation
+  was still running when these small rows were recorded; the 64/128-column cases are
+  outside `NVT_MAX = 4`, and with `NSLOT = 2` more than two resident accumulators are
+  evicted to and reloaded from their SRAM homes; 64 columns needs eight value ids plus the
+  score id, which exceeds the 3-bit `acc_id` field (eight ids).
+* **Segmented geometry is measured at 24 keys (HD 8 and HD 128) and 128 keys (HD 8).**
+  No 512/2 048-key or joint HD 128 × NKEY 2048 segmented row is in this section, and the
+  layout-conversion gathers are counted inside `perm_cycles`, not isolated.  The segmented format is SEW 32, LMUL 1, `vta = 1`,
+  unmasked and whole 8-element segments only; other configurations fault in the unit.
+* **`reduce_cycles` does not count the segmented op.**  The classification places
+  `XOP_SEGRED` in the permute group, so the 10-counter attribution still reports
+  `reduce_cycles = 0`; the measured effect is seen in the `perm_cycles` and granule counts.
+* **Active elements are not throughput.**  Even with the segmented path the machine does
+  0.0543 active elements per VFU busy cycle; a 512-element SEW-32 register still holds 64
+  segments, and this measurement does not claim VLEN utilisation as throughput.
+* **No cross-chunk pipeline.**  Removing four explicit causal-mask barriers gave no gain
+  and is disabled by default; overlapping the next chunk's matrix pass with the current
+  segment reduction would need the tile-map/slot discipline changed, and is not done here.

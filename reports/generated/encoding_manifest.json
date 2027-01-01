@@ -37,7 +37,7 @@
     ]
   },
   "standard_count": 613,
-  "custom_count": 37,
+  "custom_count": 39,
   "custom_major_opcodes": [
     "0x0B",
     "0x2B",
@@ -7737,6 +7737,30 @@
       "fu": "FU_SFU",
       "fields": [
         "vm",
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsegmaxu.v",
+      "mask": "0xFE0FF07F",
+      "match": "0x0200205B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VALU",
+      "fu": "FU_VFU",
+      "fields": [
+        "vs2",
+        "vd"
+      ]
+    },
+    {
+      "name": "vsegsumf.v",
+      "mask": "0xFE0FF07F",
+      "match": "0x0600205B",
+      "source": "sxrv_custom.opcodes",
+      "op": "OP_VALU",
+      "fu": "FU_VFU",
+      "fields": [
         "vs2",
         "vd"
       ]
