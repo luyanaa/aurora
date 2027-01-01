@@ -177,6 +177,8 @@ module sxrv_cvxif_shim #(
   logic                      seq_res_pending;
   logic                      seq_issue_ready;
   logic                      issue_nonwriting;
+  logic                      issue_sources_valid;
+  logic                      issue_fire;
 
   assign seq_res_pending  = result_valid;                       // a result the core has not taken
   assign issue_nonwriting = !sxrv_pkg::sxrv_writes_scalar(issue_instr);
@@ -191,7 +193,16 @@ module sxrv_cvxif_shim #(
   // 0x8000_00a0 instead of 0x8000_2000 and tripped the HBLSU's own alignment assertion. So the
   // handshake waits for every source: ready low means "hold the instruction", which is exactly
   // what the core does with a coprocessor that is not ready.
-  assign issue_ready      = seq_issue_ready && (&issue_rs_valid);
+  // The gate must sit on the transaction offered to the sequencer as well as on the response.
+  // issue_ready only tells the core to wait; the sequencer's accept_fire is
+  // issue_valid_i && issue_ready_o && dec.valid, so leaving issue_valid_i ungated let it enqueue
+  // the same instruction every cycle a source (for example the ld feeding vsetvli's rs1) was
+  // forwarding, while the core, correctly seeing ready low, kept presenting it. Ten copies of a
+  // single vsetvli then filled the VIQ. Feed the sequencer only a transaction whose sources the
+  // core's register file has supplied, and derive the acknowledgement from that same event.
+  assign issue_sources_valid = &issue_rs_valid;
+  assign issue_ready         = seq_issue_ready && issue_sources_valid;
+  assign issue_fire          = issue_valid && issue_accept && issue_ready;
 
   // There used to be an issue_held_q here that latched on issue_accept and cleared only when the
   // master dropped issue_valid, and it was ORed into the sequencer's hold. It deadlocked the SoC:
@@ -211,8 +222,12 @@ module sxrv_cvxif_shim #(
       ack_valid_q <= 1'b0;
       ack_id_q    <= '0;
     end else if (ack_valid_q) begin
-      if (result_ready) ack_valid_q <= 1'b0;
-    end else if (issue_valid && issue_accept && issue_nonwriting) begin
+      // The sequencer result wins the single result port; a pending ack waits until no
+      // sequencer result is being offered. result_ready only retires the ack when it was
+      // actually the transaction on the port (the sequencer already consumed its own
+      // result when result_valid was high).
+      if (!result_valid && result_ready) ack_valid_q <= 1'b0;
+    end else if (issue_fire && issue_nonwriting) begin
       ack_valid_q <= 1'b1;
       ack_id_q    <= issue_id;
     end
@@ -243,7 +258,7 @@ module sxrv_cvxif_shim #(
   ) i_seq (
       .clk_i             (clk_i),
       .rst_ni            (rst_ni),
-      .issue_valid_i     (issue_valid),
+      .issue_valid_i     (issue_valid && issue_sources_valid),
       .issue_ready_o     (seq_issue_ready),
       .issue_instr_i     (issue_instr),
       .issue_id_i        (issue_id),
@@ -332,14 +347,19 @@ module sxrv_cvxif_shim #(
   assign cvxif_resp_o.issue_resp.writeback    = 1'b1;   // accepted ops may write rd
   assign cvxif_resp_o.issue_resp.register_read = '1;   // rs1/rs2 always read
   assign cvxif_resp_o.register_ready          = issue_ready;
-  // The acknowledgement wins the port: it belongs to an instruction that was accepted, and the
-  // sequencer's own result cannot be pending at the same time because issue_ready is gated on it.
-  assign cvxif_resp_o.result_valid            = ack_valid_q | result_valid;
+  // The sequencer result wins the single result port. issue_ready is gated on hold, but a
+  // retire result is only published once the commit head names its entry, so a younger
+  // non-writing accept (the ack latched one cycle after issue) can coincide with an older
+  // writing instruction's result. Selecting the result preserves its id/rd/we; the ack stays
+  // latched and is delivered on the next free cycle. Dropping the sequencer result instead
+  // leaves a writing vset* entry with valid=0 in the core scoreboard forever while the
+  // sequencer has already consumed its result_ready handshake.
+  assign cvxif_resp_o.result_valid            = result_valid | ack_valid_q;
   assign cvxif_resp_o.result.hartid           = cvxif_req_i.issue_req.hartid;
-  assign cvxif_resp_o.result.id               = ack_valid_q ? ack_id_q : result_id;
-  assign cvxif_resp_o.result.data             = ack_valid_q ? 64'h0    : result_data;
-  assign cvxif_resp_o.result.rd               = ack_valid_q ? 5'h0     : result_rd;
-  assign cvxif_resp_o.result.we               = ack_valid_q ? 1'b0     : result_we;
+  assign cvxif_resp_o.result.id               = result_valid ? result_id : ack_id_q;
+  assign cvxif_resp_o.result.data             = result_valid ? result_data : 64'h0;
+  assign cvxif_resp_o.result.rd               = result_valid ? result_rd : 5'h0;
+  assign cvxif_resp_o.result.we               = result_valid ? result_we : 1'b0;
 
 endmodule
 

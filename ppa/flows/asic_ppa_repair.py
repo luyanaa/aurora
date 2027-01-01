@@ -421,8 +421,13 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("OpenROAD flow needs the IIC image with OpenROAD (hpretl/iic-osic-tools)")
 
     pdks = args.pdk or ["ihp-sg13g2"]
+    # `sxrv_rat` is left out of the default list: its remap in this flow enters the
+    # standard ABC pass and did not return in 50 min on the host (the `--timeout` guard
+    # bounds only OpenROAD, not the synthesis step), so the measured points are named
+    # explicitly and a target run cannot stall on an unmapped block.  Pass `--block
+    # sxrv_rat` explicitly to retry it.
     blocks = args.block or ["sxrv_viq", "sxrv_groupscore", "sxrv_lane",
-                            "sxrv_sfu_lane_pwl", "sxrv_int_pipe", "sxrv_rat"]
+                            "sxrv_sfu_lane_pwl", "sxrv_int_pipe"]
     params = args.param or [None]
     BUILD.mkdir(parents=True, exist_ok=True)
     LOGS.mkdir(parents=True, exist_ok=True)

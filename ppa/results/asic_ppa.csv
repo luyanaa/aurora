@@ -24,3 +24,4 @@ sxrv_viq,sky130,200.0,78515,8777,687259.1,3.7536,183093,183.1,docker,sxrv/issue_
 sxrv_viq,sky130,200.0,57249,8100,558152.8,3.7536,148698,148.7,host,sxrv/issue_queue_and_dispatch,exact scope,ok
 sxrv_vtype_cache,sky130,200.0,1180,342,15145.8,3.7536,4035,4.0,docker,,"budget row covers the CVM/queue wiring, not this cache",ok
 sxrv_vtype_cache,sky130,200.0,1447,342,15264.6,3.7536,4067,4.1,host,,"budget row covers the CVM/queue wiring, not this cache",ok
+sxrv_mxu,ihp-sg13g2,303.0,724678,35282,9009555.9,7.2576,1241396,1241.4,host,,"the whole matrix unit mapped with the explicit no-share/fast-ABC flow (FAST_ABC_BLOCKS); operand buffers and the accumulator pool are mapped as standard-cell registers, not SRAM macros; area only, no timing run",ok

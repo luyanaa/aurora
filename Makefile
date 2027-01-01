@@ -1093,6 +1093,16 @@ soc-vs: soc-target soc-stale-check
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_vs.hex \
 	  +data=verif/toolchain/golden/soc_vs_data.hex +kernel=vs
 
+# User-mode vector context switch: two U-mode tasks with different vl and vector
+# state yield through ecall; the M-mode trap handler saves/restores scalar and
+# vector state and mrets back to the other task.
+soc-prog-ctx:
+	@./scripts/build_soc_prog.sh soc_ctx
+
+soc-ctx: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_ctx.hex \
+	  +data=verif/toolchain/golden/soc_ctx_data.hex +kernel=ctx
+
 # Precise vector access fault, nonzero-vstart re-execution through a trap
 # handler, and ordering against older/younger scalar exceptions.
 soc-prog-trap:

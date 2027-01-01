@@ -96,6 +96,12 @@ module tb_sxrv_soc;
   localparam logic [63:0] VS_OUT3   = 64'h0000_0000_8000_3480;
   localparam logic [63:0] VS_OUTP   = 64'h0000_0000_8000_34C0;
   localparam logic [63:0] VS_PASS   = 64'h0000_0056_535F_4F4B;
+  // The user-mode vector context-switch kernel (soc_ctx.S).
+  localparam logic [63:0] CTX_STAT  = 64'h0000_0000_8000_1020;
+  localparam logic [63:0] CTX_OUTA1 = 64'h0000_0000_8000_3400;
+  localparam logic [63:0] CTX_OUTA2 = 64'h0000_0000_8000_3440;
+  localparam logic [63:0] CTX_OUTB1 = 64'h0000_0000_8000_3480;
+  localparam logic [63:0] CTX_OUTB2 = 64'h0000_0000_8000_34C0;
   // The precise vector-fault / nonzero-vstart re-execution kernel.
   localparam logic [63:0] TRAP_TSTAT = 64'h0000_0000_8000_1010;
   localparam logic [63:0] TRAP_TLOG  = 64'h0000_0000_8000_1040;
@@ -510,7 +516,6 @@ module tb_sxrv_soc;
       .perf_tail_cycles_o(),
       .perf_reduce_cycles_o(),
       .perf_perm_cycles_o(),
-      .perf_viq_raw_stall_o(),
       .perf_sfu_wait_cycles_o(),
       .perf_mxu_wait_rvv_o()
   );
@@ -2119,6 +2124,60 @@ module tb_sxrv_soc;
     chk("the vs kernel reported no failure code", peek_data == 64'd0);
   endtask
 
+  // User-mode vector context switch: two U-mode tasks yield through ecall; the M-mode handler
+  // saves and restores scalar and vector state, including vl, and each task checks its own
+  // running output.  The arrays prove that the restored vector values and the restored vl
+  // (8 for task A, 4 for task B, leaving B's words 4..7 untouched) are what the tasks resumed with.
+  task automatic run_ctx_kernel();
+    int unsigned i, bad;
+    logic [63:0] exp;
+    for (i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+    chk("the ctx kernel reached its trap loop", same_pc_count > 50);
+    for (i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (vec_empty && (vec_count == 5'd0)) break;
+    end
+    chk("the vector queue drained after the ctx kernel", vec_empty && (vec_count == 5'd0));
+    peek_addr = CTX_STAT;
+    #1;
+    chk("the ctx kernel completed both tasks and the context switches", peek_data == VS_PASS);
+    bad = 0;
+    for (int unsigned e = 0; e < 8; e++) begin
+      exp = 64'd16 * (64'h10 + 64'(e));
+      peek_addr = CTX_OUTA1 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+      exp = 64'd16 * (64'h100 + 64'(e));
+      peek_addr = CTX_OUTA2 + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) bad++;
+      if (e < 4) begin
+        exp = 64'd24 * (64'h100 + 64'(e));
+        peek_addr = CTX_OUTB1 + 64'(e) * 64'd8;
+        #1;
+        if (peek_data !== exp) bad++;
+        exp = 64'd24 * (64'h10 + 64'(e));
+        peek_addr = CTX_OUTB2 + 64'(e) * 64'd8;
+        #1;
+        if (peek_data !== exp) bad++;
+      end else begin
+        peek_addr = CTX_OUTB1 + 64'(e) * 64'd8;
+        #1;
+        if (peek_data !== 64'd0) bad++;
+        peek_addr = CTX_OUTB2 + 64'(e) * 64'd8;
+        #1;
+        if (peek_data !== 64'd0) bad++;
+      end
+    end
+    chk("the ctx kernel stored the expected task A and task B arrays (vl restored)", bad == 0);
+    peek_addr = FAIL_ADDR;
+    #1;
+    chk("the ctx kernel reported no failure code", peek_data == 64'd0);
+  endtask
+
   // Precise vector-fault trap, nonzero-vstart re-execution and ordering against
   // scalar exceptions: the program records the four traps in its log, and the
   // testbench verifies the log order, the fault metadata and the final v1 array
@@ -2599,10 +2658,10 @@ module tb_sxrv_soc;
         (kernel_name != "pipe") && (kernel_name != "len") && (kernel_name != "gather") &&
         (kernel_name != "chain") && (kernel_name != "indep") &&
         (kernel_name != "indep16") && (kernel_name != "smode") &&
-        (kernel_name != "vs") && (kernel_name != "trap") && (kernel_name != "irq") &&
-        (kernel_name != "order")) begin
+        (kernel_name != "vs") && (kernel_name != "ctx") && (kernel_name != "trap") &&
+        (kernel_name != "irq") && (kernel_name != "order")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs, trap, irq, order)",
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs, ctx, trap, irq, order)",
                kernel_name);
     end
 
@@ -2627,6 +2686,8 @@ module tb_sxrv_soc;
       run_stream_kernel(1'b0, 1'b1);
     end else if (kernel_name == "vs") begin
       run_vs_kernel();
+    end else if (kernel_name == "ctx") begin
+      run_ctx_kernel();
     end else if (kernel_name == "trap") begin
       run_trap_kernel();
     end else if (kernel_name == "irq") begin

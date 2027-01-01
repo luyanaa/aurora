@@ -4162,7 +4162,13 @@ The numbers say where the vector busy time goes:
 The HD 128, 24-key run has exactly the same attribution (`7628 / 53504 / 164 / 85476`,
 `0 / 222034`, `34289 / 231046`, `993`, `mxu_wait_rvv = 2070`): a longer head dimension adds
 copy-engine and matrix work, not vector Softmax work.  The vector attribution is a property
-of the 8 × 8 per-chunk Softmax, not of the head dimension.
+of the 8 × 8 per-chunk Softmax, not of the head dimension.  The joint HD 128 × NKEY 2048
+stress (§21.61.2) is the same property at 256 chunks: `rvv_active_elem=606732`,
+`rvv_issued_granules=4004352`, `rvv_masked_elem=16356`, `rvv_tail_cycles=6246659`,
+`reduce_cycles=0`, `perm_cycles=11226522` (93.2 % of the 12 133 790 VFU busy cycles),
+`vrf_bank_stall=2465421`, `viq_raw_stall=12104208`, `sfu_wait_cycles=84340`,
+`mxu_wait_rvv=176640`; the 606 732 active elements over 12 133 790 busy cycles are 0.0500
+active elements per busy cycle, and the permute share is the same shape as at 24 keys.
 
 ## 21.55 A head dimension of more than eight, and what the narrow formats cost
 
@@ -4901,15 +4907,17 @@ because that library's supply is lower.
 
 **The matrix engine's own capacitance is not in that number, and the reason is worth
 stating.**  The matrix unit (`sxrv_mxu`: the operand buffers, the tile map, the compute
-array and the accumulator pool) is one of the largest blocks in the machine and it does
-not map on either library: the sky130 run spent 5 400 s and reached yosys's SAT-based
-resource-sharing pass, and the IHP run was stopped in the checking pass after 1 800 s;
-neither produced a netlist, so ABC never saw the design.  The operand buffers and the
-accumulator pool are memories in any real implementation - a few kilobit of operand
-buffer that does not map is the same problem as the vector register file's, one level
-down.  So the concurrency estimate above is the vector engine's half, measured; the
-matrix engine's half is a bound and not a number, and §21.58.7 states what would be
-needed to close it.
+array and the accumulator pool) is one of the largest blocks in the machine.  Its sky130
+run spent 5 400 s and reached yosys's SAT-based resource-sharing pass without producing a
+netlist; its first IHP run was stopped in the checking pass after 1 800 s.  An IHP run
+with `share` omitted and the structural ABC script (`FAST_ABC_BLOCKS`) completed in
+2 472.87 s: 724 678 cells, 35 282 FFs (1 728 422.8 um2 sequential), 9 009 555.9 um2 =
+1 241.4 kGE at 7.2576 um2/NAND2 (`ppa/results/asic_ppa.csv`).  The operand buffers and
+accumulator pool are mapped as standard-cell registers in that run, not SRAM macros, and
+no timing, repair, capacitance extraction or power analysis has been run on the
+724 678-cell netlist.  So the concurrency estimate above is still the vector engine's
+half, measured; the matrix engine's area is measured on IHP, its capacitance is not, and
+§21.58.7 states what would be needed to close it.
 
 ### 21.58.7 Boundaries
 
@@ -4925,10 +4933,13 @@ critical path the review asks for is therefore measured *for the mapped logic*, 
 target-node implementation with a real FP macro and a real SRAM would have to be measured
 again.
 
-**The matrix engine's area and capacitance are not measured.**  `sxrv_mxu` does not
-finish mapping on either library (§21.58.6), and the accumulator pool and the operand
-buffers are memories that a target flow would implement as macros.  The concurrency estimate is the vector
-engine's half.
+**The matrix engine's area is measured on IHP, its capacitance and timing are not.**
+`sxrv_mxu` maps only with the explicit no-share/fast-ABC flow on IHP sg13g2 (724 678
+cells, 35 282 FFs, 9 009 555.9 um2 = 1 241.4 kGE); sky130 did not map, and no timing,
+repair, STA or capacitance extraction has been run on the mapped netlist.  The
+accumulator pool and operand buffers are mapped as standard-cell registers in this run;
+a target flow would implement them as macros.  The concurrency estimate is therefore
+still the vector engine's half.
 
 **No power flow exists.**  There is no SAIF or VCD in `ppa/`, no `report_power` anywhere
 in the flow, and no switching-activity extraction.  The only power-shaped number this
@@ -5240,9 +5251,10 @@ therefore **0.466 mW per lane** in sky130 at 200 MHz and **0.427 mW** in IHP at 
 and the duty-cycle-weighted vector-side figure over the attention kernel is 0.456 mW
 at the measured 98 % vector duty.
 
-The matrix engine's half of that sum is still missing: `sxrv_mxu` does not map on either
-library (§21.58.6), so the concurrency estimate still has one measured term and one
-bounded one.
+The matrix engine's half of that sum is still missing: `sxrv_mxu`'s IHP area is measured
+now (1 241.4 kGE, §21.58.6/§21.61.3), but its capacitance is not (no timing or parasitic
+run on the 724 678-cell netlist), so the concurrency estimate still has one measured
+term and one bounded one.
 
 ### 21.60.5 Boundaries
 
@@ -5323,10 +5335,11 @@ the translator 35 / 0, the mask unit 27 / 0, the address-range unit 40 / 0, the 
 407 / 0 at each of `st_fifo = 4 / 2 / 8`, the HOLSU 132 / 0, and the core 703 / 0 and
 925 / 0; `make sim-lmul` 108 / 0; `make sim-diff` 190 / 0 against Spike's committed
 goldens over two iterations at VLMAX 256; `make sim-sfu` clean (SFU math 3 / 0, lane
-12 / 0, micro 19 / 0, reduce 23 / 0); `make sim-sfu-core-micro` 919 / 0; `make lint`
-rc 0; `make tc-encodings` 103 / 103; `make soc-build` rc 0 (after the RTL edit, so the
-`sim_soc` binary is current with `soc-trap`/`soc-irq`/`soc-order`); and, on the SoC
-side, `make soc-trap` 21 / 0, `make soc-irq` 41 / 0 and `make soc-order` 18 / 0 twice.
+12 / 0, micro 19 / 0, reduce 23 / 0); `make sim-sfu-core-micro` 919 / 0; `make sim-shim`
+83 / 0; `make lint` rc 0; `make tc-encodings` 103 / 103; `make soc-build` rc 0 (after
+the RTL edit, so the `sim_soc` binary is current with `soc-trap`/`soc-irq`/`soc-order`);
+and, on the SoC side, `make soc-trap` 21 / 0, `make soc-irq` 41 / 0, `make soc-order`
+18 / 0 twice and `make soc-ctx` 12 / 0 (9 510 cycles, 633 accepts, 424 dispatches).
 
 ### 21.61.2 P1: tensor milestone 5
 
@@ -5339,7 +5352,7 @@ side, `make soc-trap` 21 / 0, `make soc-irq` 41 / 0 and `make soc-order` 18 / 0 
 | multiple value tiles / multiple resident output accumulators — **partial** | not run | — | **not demonstrated**: `NDV = 8`, one 8-wide accumulator tile, `vmmacc` has no column offset, so a second value tile cannot be addressed | — |
 | head dimension 32 / 64 / 128 | `make sim-mx-attn SIM_ARGS="+HD=32"` / `"+HD=64"` / `"+HD=128"` | 0 | 36 / 0 at each | `attn_hd32.log`, `attn_hd64.log`, `attn_hd128.log` |
 | sequence length 128 / 512 / 2 048 | `make sim-mx-attn SIM_ARGS="+NKEY=128"` / `"+NKEY=512"` / `"+NKEY=2048"` | 0 | 36 / 0 at each | `attn_nkey128.log`, `attn_nkey512.log`, `attn_nkey2048.log` |
-| the joint HD 128 × NKEY 2048 stress | `make sim-mx-attn SIM_ARGS="+HD=128 +NKEY=2048"` | pending | pending | `attn_hd128_nkey2048.log` |
+| the joint HD 128 × NKEY 2048 stress | `make sim-mx-attn SIM_ARGS="+HD=128 +NKEY=2048"` | 0 | 36 / 0; 12 997 495 cycles, `dma=506880 mxu=1255732 sfu=84340 rvv=12133790`, AXI `read=152066 write=2072` with zero in the P/panel region, max P error 1.384e-87 (plain) / 1.353e-19 (causal), max output error 0 (plain) / 6.077e-09 (causal); attribution `rvv_active_elem=606732 rvv_issued_granules=4004352 rvv_masked_elem=16356 rvv_tail_cycles=6246659 reduce_cycles=0 perm_cycles=11226522 vrf_bank_stall=2465421 viq_raw_stall=12104208 sfu_wait_cycles=84340 mxu_wait_rvv=176640`; still `NQ = 8`, `NDV = 8` | `attn_hd128_nkey2048.log` |
 | RVV busy-cycle attribution (10 counters) | `make sim-mx-attn` | 0 | 36 / 0; `rvv_active_elem=7628 rvv_issued_granules=53504 rvv_masked_elem=164 rvv_tail_cycles=85476 reduce_cycles=0 perm_cycles=222034 vrf_bank_stall=34289 viq_raw_stall=231046 sfu_wait_cycles=993 mxu_wait_rvv=2070` | `sim-mx-attn.log` |
 | the causal mask | `make sim-mx-attn` | 0 | 36 / 0 - the -inf sentinel exactly where the mask says, and exactly NQ(NQ-1)/2 masked scores | `sim-mx-attn.log` |
 | FP8, TF32 and BF16 score-error statistics (**score pass only; not full FP8/BF16 attention**) | `make sim-mx-attn SIM_ARGS="+FMT=1"` | 0 | 9 / 0 | `attn_fmt.log` |
@@ -5387,7 +5400,15 @@ What the rows rest on, in the runs' own numbers:
   the matrix unit's busy time at the longest length.
 * **The longest run reproduces the committed numbers exactly.**  12 383 639 cycles,
   `dma=46080 mxu=1179444 sfu=84340 rvv=12133790`, AXI `read=13826 write=2072` with
-  zero in the P/panel region, `max |P error| = 2.235e-08`, 36 / 0, 5 591 s.
+  zero in the P/panel region, `max |P error| = 2.235e-08`, 36 / 0, 5 591 s.  The joint
+  HD 128 × NKEY 2 048 stress stretches that to 12 997 495 cycles: the head dimension
+  raises the copy engine to 506 880 and the matrix unit to 1 255 732 busy cycles while
+  the vector unit stays at 12 133 790 (the 8 × 8 per-chunk Softmax does not depend on
+  HD), AXI reads rise from 13 826 to 152 066 with still zero in the P/panel region, and
+  the attribution scales with the 256 chunks: `rvv_active_elem=606732`,
+  `perm_cycles=11226522`, `vrf_bank_stall=2465421`, `viq_raw_stall=12104208`,
+  `mxu_wait_rvv=176640`.  It is still one query tile (`NQ = 8`) and one value tile
+  (`NDV = 8`), and it ran 7 049 s.
 
 ### 21.61.3 What is not evidenced
 
@@ -5400,11 +5421,14 @@ each one is named with the reason.
    and IHP sg13g2 with the *mapper's own delay target* as the period: the slack numbers
    are not a frequency the design achieves, and the switched-capacitance numbers are an
    alpha = 1 bound on the load capacitance, not a power figure.
-2. **The matrix engine's area, capacitance and power.**  `sxrv_mxu` does not map on
-   either library - the sky130 run reached yosys's SAT-based resource-sharing pass
-   after 5 400 s, and the IHP run was stopped in the checking pass after 1 800 s - so
-   the matrix half of the concurrency estimate is a bound, and the matrix's own area
-   is a row with `status = failed` in the variant table.
+2. **The matrix engine's area, capacitance and power.**  `sxrv_mxu` maps on IHP SG13G2
+   only with the explicit no-share/fast-ABC flow: 724 678 cells, 35 282 FFs
+   (1 728 422.8 um2 sequential), 9 009 555.9 um2 = 1 241.4 kGE (7.2576 um2/NAND2), with
+   the operand buffers and accumulator pool mapped as standard-cell registers; the
+   sky130 run still does not finish mapping (5 400 s at the SAT share pass).  No timing,
+   repair, STA or capacitance extraction has been run on the 724 678-cell netlist and
+   there is no power model, so the matrix half of the concurrency estimate in §21.58.6
+   is a bound and no timing or power number is claimed for the matrix unit.
 3. **The real floating-point unit's out-of-order possibility.**  The tree carries the
    real `cvfpu` (`deps/cva6/core/cvfpu`), and the owner FIFO is verified against the
    cvfpu/FPnew wrapper (`make sim-fp-owner-fpu`, 93 / 0): the wrapper is built around
@@ -5419,8 +5443,10 @@ each one is named with the reason.
    `sxrv_sfu_reduce.sv` loops are bounded and the debug `$error` blocks in
    `sxrv_cvt.sv` / `sxrv_vfu.sv` are guarded by `ifndef SXRV_SYNTH`, and slang +
    `hierarchy` completes in 55.5 s (`vfu_elab_test3.log`).  Full standard-cell
-   synthesis of the unit is still pending, so the execution unit's own area and
-   timing are not measured and the lane's row is not the whole unit's.
+   synthesis of the unit is still pending: a no-share/fast-ABC probe on IHP sg13g2
+   completed the pass list down to `opt_expr` but was stopped by its 3 600 s guard
+   (`rc = 124`, peak 37 GB RSS, `vfu_ihp_fastabc.log`), so the execution unit's own
+   area and timing are not measured and the lane's row is not the whole unit's.
 5. **The register file.**  The flop-array geometry does not map in the flow (128
    kbit and REGS=8 both time out on both libraries), which is the reason the SRAM
    path exists.  Both SRAM-bank configurations now pass the functional bench and
@@ -5731,6 +5757,65 @@ placement utilization 55.2 %.
 
 
 
+### 21.63.5 The segmented integer pipeline point
+
+`sxrv_int_pipe` (segmented multiplier, 54 210 cells, 1 053 FF, 599 450.5 um2 = 82.6 kGE)
+has the clock as its largest load (1 053 loads, 2.917 pF) and its highest internal net
+`_034997_` at 384 loads (1.124 pF), a NOR3 reaching the multiplier/MAC control.
+
+| measure | pre-repair | post-repair | placed (parasitics estimated) |
+|---|---|---|---|
+| WNS (ns) | -19.731 | -16.974 | -20.253 |
+| max-capacitance violators | 39 | 15 | 244 |
+| max-slew violators | 9 682 | 930 | 6 182 |
+| worst capacitance (pF) | 1.339 | 0.756 | 1.213 |
+| worst slew (ns) | 15.899 | 5.525 | 7.458 |
+| reported path levels | 103 | 128 | 128 |
+| reported path arrival (ns) | 23.031 | 20.274 | 23.553 |
+
+`repair_design` inserted **859 buffers in 728 nets** and resized **10 instances**:
+slew violators fall from 9 682 to 930 (90 %) and worst capacitance from 1.339 to
+0.756 pF, while WNS moves 2.76 ns and the reported path arrival 2.76 ns.  Placement adds
+estimated wire load again: WNS -20.253 ns with 244 cap and 6 182 slew violators, 0.52 ns
+worse than the pre-repair zero-wire point.  Floorplan 1 053.5 x 1 053.5 um
+(1 109 872.8 um2), detailed placement utilization 55.2 %.
+
+### 21.63.6 The full lane point
+
+`sxrv_lane` is the block with the register file and FP arithmetic black-boxed (§21.60):
+after the SRAM-backed VRF geometry was selected (§21.62), the lane's mapped logic is
+118 654 cells, 4 198 FFs, 1 374 569.9 um2 = 189.4 kGE, mapped at `e3369ed`.  `clk_i` is
+again the largest load (4 198 loads, 11.627 pF); the highest internal net is `_030404_`
+with 398 loads (1.359 pF), followed by `_030409_` (377 loads, 1.140 pF) and `_030372_`
+(366 loads, 1.078 pF); the ranking is in
+`ppa/logs/repair/sxrv_lane_ihp-sg13g2.fanout.txt`.
+
+| measure | pre-repair | post-repair | placed (parasitics estimated) |
+|---|---|---|---|
+| WNS (ns) | -42.071 | -38.448 | -49.607 |
+| max-capacitance violators | 102 | 99 | 346 |
+| max-slew violators | 16 962 | 3 103 | 14 335 |
+| worst capacitance (pF) | 1.810 | 1.810 | 2.154 |
+| worst slew (ns) | 15.641 | 7.888 | 10.032 |
+| reported path levels | 289 | 291 | 296 |
+| reported path arrival (ns) | 45.371 | 41.748 | 52.907 |
+
+`repair_design` inserted **2 389 buffers in 2 888 nets** and resized **35 instances**:
+slew violators fall from 16 962 to 3 103 (82 %) and worst slew from 15.641 to 7.888 ns,
+while the worst capacitance on the reported path stays 1.810 pF and WNS moves 3.62 ns.
+Placement adds estimated wire load again: WNS -49.607 ns with 346 cap and 14 335 slew
+violators, 11.16 ns worse than pre-repair.  Floorplan 1 595.010 x 1 595.010 um
+(2 544 056.9 um2), detailed placement utilization 55.1 %.  The FP macro and VRF remain
+black boxes, so no path through them is timed (§21.60.5).
+
+The sixth point, `sxrv_rat`, is not in the table: remapping it in this flow entered the
+standard ABC pass and had not returned after 50 minutes (the `--timeout` guard bounds
+OpenROAD, not synthesis), so the default block list now names only the five measured
+points and no row or timing claim is written for `sxrv_rat`.
+
+
+
+
 ## 21.64 The random RVV differential against Spike
 
 `make sim-diff` proves the two committed kernels (SEW-64 STREAM triad and SEW-32 integer add)
@@ -5760,7 +5845,7 @@ sequence.  `scripts/gen_random_diff.py` fills that gap with a generated program 
    and runs only this section; four checks cover the loop shape, completion, queue drain
    and byte comparison.
 
-Measured after `44fb0e6` with the random-diff generator and testbench of this commit, with
+Measured at `e3369ed`, which added the random-diff generator and testbench, with
 `CROSS=/usr/bin/riscv64-linux-gnu-` and
 `SPIKE=/tmp/opencode/spike/spike` (the generator writes `build/rand_diff/seedN/`):
 
@@ -5796,9 +5881,9 @@ What exists and what does not:
 
 | P2 item | what is evidenced today | what is not |
 |---|---|---|
-| Linux context switch | `soc-vs` (359 lines) proves mstatus.VS/sstatus.VS ownership, VS=Off trapping, user-mode vector CSR access, vector register/CSR save-and-restore across a context-shaped sequence, and nonzero `vstart`; `soc-smode` reaches S-mode with Sv39 translation and `sfence.vma` | no two-task switch driven by a real trap return/schedule path, no verification that vector state and CSRs are preserved across `mret`/`sret` task switches while a vector instruction is in flight or drained |
-| exception recovery | `soc-trap` 21 / 0 and `soc-irq` 41 / 0 check precise traps with nonzero `vstart` re-execution through a handler and ordering against older/younger scalar exceptions; `soc-order` 18 / 0 checks that a younger vector retire/store cannot overtake an older scalar page fault; `sim-hblsu-restart` 47 / 0 covers store restart against idempotent RAM, out-of-order BRESP, intermediate errors and serialization of non-idempotent bursts | the store-restart non-idempotent policy is unit-level and disabled in the backend/SoC; no Linux-grade recovery test with a translated page-table-walking kernel, and no claim of Linux recovery until that is run |
-| user-mode long program | user-mode vector accesses exist in `soc-vs`; `soc-len` runs 1K..64K elements in M-mode | a long program executing in U-mode with traps and vector work is not run |
+| Linux context switch | `soc-vs` (359 lines) proves mstatus.VS/sstatus.VS ownership, VS=Off trapping, user-mode vector CSR access, vector register/CSR save-and-restore across a context-shaped sequence, and nonzero `vstart`; `soc-smode` reaches S-mode with Sv39 translation and `sfence.vma`; `soc-ctx` 12 / 0 runs two U-mode tasks (A vl=8, 16 iterations; B vl=4, 24 iterations) that yield through ecall, with an M-mode handler saving scalar a0..a5, resume PC, vl/vtype and v1..v4 and mrets to the other task; the stored arrays (A 16×A / 16×B over 8 elements; B 24×B / 24×A over 4 elements with words 4..7 untouched) prove per-task vector state and vl across the repeated switches; 9 510 cycles, 633 accepts, 424 dispatches, no faults | no OS scheduler or Linux kernel, no S-mode/sret task switch, no independent vtype restoration (the handler saves vtype but reissues a fixed e64,m1 `vsetvli`), no FP/CSR full-context switch, and no claim of a task switch under a real thread library |
+| exception recovery | `soc-trap` 21 / 0 and `soc-irq` 41 / 0 check precise traps with nonzero `vstart` re-execution through a handler and ordering against older/younger scalar exceptions; `soc-order` 18 / 0 checks that a younger vector retire/store cannot overtake an older scalar page fault; `soc-ctx` adds ecall trap handling that saves/restores vector state and scalar context and returns with `mret`; `sim-hblsu-restart` 47 / 0 covers store restart against idempotent RAM, out-of-order BRESP, intermediate errors and serialization of non-idempotent bursts | the store-restart non-idempotent policy is unit-level and disabled in the backend/SoC; no Linux-grade recovery test with a translated page-table-walking kernel, vector fault recovery in U-mode, or a claim of Linux recovery until that is run |
+| user-mode long program | user-mode vector accesses exist in `soc-vs`; `soc-ctx` runs U-mode vector work across 40 task slices (16+24 iterations, 9 510 cycles, 633 accepts, 12 / 0) with ecall traps to a handler; `soc-len` runs 1K..64K elements in M-mode | no single long U-mode stream over 1K..64K elements (the 64K run is M-mode), no U-mode vector fault recovery, no OS preemption/time-slice test |
 | segmented reduction + broadcast | attribution (§21.54.5) measures the cost the proposal targets: 222 034 `perm_cycles` of 234 364 VFU busy cycles (94.7 %), 0 `reduce_cycles`, 7 628 active elements over 234 364 busy cycles, with the per-query max/sum built from gather/slide butterflies | no segmented reduction instruction or execution mode, no broadcast within an 8-element segment, and no bench; the current `8 x 8` Softmax still emits per-query short-granule operations (`perm_cycles` is the measured basis, not a claim that the mode exists) |
 | pipelined tensor scheduling | `sim-mx-attn` measures DMA/MXU/RVV/SFU busy cycles and the six overlaps; the K-block chain defers store to the last block; VRF read conflict and issue-rate are measured (§21.62) | no segmented Softmax scheduling across chunks, no overlap of segment reduction with the next chunk's matrix pass; the attention run's matrix/vector overlap is the frame's own counters, not a pipeline schedule for the new mode |
 
