@@ -1,0 +1,3 @@
+block,pdk,param,clock_mhz,cells,dff_cells,area_um2,nand2_um2,ge,kge,tool,budget_row,caveat,status
+sxrv_vrf,ihp-sg13g2,MEM_IMPL=1,303.0,8712,20,117319.1,7.2576,16165,16.2,host,,SRAM banks black-boxed: the row is the standard-cell arbitration/decode/byte-strobe logic only; the macro area is reported separately (reports/21 section 21.62),ok
+sxrv_vrf,ihp-sg13g2,MEM_IMPL=2,303.0,4208,16,54664.2,7.2576,7532,7.5,host,,SRAM banks black-boxed: the row is the standard-cell arbitration/decode/byte-strobe logic only; the macro area is reported separately (reports/21 section 21.62),ok

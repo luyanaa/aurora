@@ -5437,9 +5437,11 @@ each one is named with the reason.
    异常" (Linux-usable precise exceptions), "完整 RVV ISA 合规" (full RVV ISA
    compliance) and "ASIC PPA 收敛" (ASIC PPA convergence) - is not closed by them.
    The trap and interrupt benches (21 / 0 and 41 / 0) touch the SoC's ordering, and
-   the PPA work above is two open PDKs with the target node still unmeasured; the
-   remaining RVV ISA gaps are listed in their own sections and are not in this round's
-   scope.
+   the PPA work above is two open PDKs with the target node still unmeasured; §21.63
+   now measures high-fanout ranking, `repair_design` buffering/sizing and
+   placement-parasitic STA on two IHP sg13g2 points, but neither meets the mapper
+   period and no target Liberty/SDC/wire model exists.  The remaining RVV ISA gaps
+   are listed in their own sections and are not in this round's scope.
 
 
 ## 21.62 SRAM-backed register file: two bank geometries measured and one selected
@@ -5515,14 +5517,15 @@ The table separates the three effects the review named:
   read owns its bank; the 1R1W fill is never denied because its write port is
   independent, but its fill also consumes a bank in the write-arbitration comparison.
 
-The lane-level cost matches the stream: with the 8-bank flop or 8-bank 1RW, the 32-
-element FP64 FMA is 37 cycles (1.15 per element) and the 64-element packed FP32 FMA
-40 cycles (0.62 per element).  With the 4-bank 1R1W both are 69 cycles (2.15 and 1.07
-per element) - the three-operand conflict roughly doubles the issue cost.  The
-selection is therefore the **8-bank 1RW SRAM**.  It costs a slightly larger macro
-area than 1R1W and 16.2 kGE versus 7.5 kGE of surrounding standard-cell logic, but
-it preserves the one-element-per-cycle issue rate and has no read conflicts on the
-measured streams.
+The lane-level cost matches the stream: with the 8-bank flop the 32-element FP64 FMA
+is 37 cycles (1.15 per element) and the 64-element packed FP32 FMA is also 37 cycles
+(0.57 per element); with the 8-bank 1RW they are 37 cycles (1.15) and 40 cycles
+(0.62).  With the 4-bank 1R1W both are 69 cycles (2.15 and 1.07 per element) - the
+three-operand conflict roughly doubles the issue cost.  The selection is therefore
+the **8-bank 1RW SRAM**.  It costs a slightly larger macro area than 1R1W and 16.2
+kGE versus 7.5 kGE of surrounding standard-cell logic, and its packed FP32 FMA costs
+3 extra cycles (40 versus 37 on flops), but it preserves the one-element-per-cycle
+issue rate and has no read conflicts on the measured streams.
 
 ### 21.62.3 Area of the two SRAM-backed configurations
 
@@ -5544,9 +5547,11 @@ silent omission:
 | 1R1W, 4 banks | 4 208 | 16 | 54 664.2 | 7.5 | 219.8 kGE | 1.595 mm2 |
 
 Both are below the 2 600 kGE per lane bounded from the flop-array fit (20.35 kGE/kbit
-x 128 kbit).  The macro area is the IHP library's area and the standard-cell area is
-an IHP mapper-target number; neither is a target-node sign-off number, and no timing
-through the SRAM macro pins is claimed (§21.59.5).
+x 128 kbit).  The experiment rows are in `ppa/results/asic_ppa_vrf_sram.csv` (mapped
+at `efeac25` with the macro wrappers black-boxed; the `caveat` column says the row is
+the surrounding standard-cell logic only).  The macro area is the IHP library's area
+and the standard-cell area is an IHP mapper-target number; neither is a target-node
+sign-off number, and no timing through the SRAM macro pins is claimed (§21.59.5).
 
 ### 21.62.4 Boundaries
 
@@ -5616,4 +5621,68 @@ only 0.387 ns, so for this block the repair reduced slews and capacitance violat
 did not remove the logic-depth bottleneck.  Placement then added estimated wire load
 (0.852 pF / 3.42 ns slew, 39 cap and 351 slew violators) and made WNS 5.31 ns worse than
 the pre-repair number.  Floorplan: 684.43 x 684.43 um (468 444.4 um2), detailed-placement
-utilization 55.4 %.
+utilization 55.4 %.  Like the VIQ point below, this netlist was mapped from the tree
+just before `efeac25`; the uncommitted files (the VRF/lane/HOLSU edits) are not
+instances in `sxrv_groupscore`.
+
+### 21.63.3 The VIQ P128 point, and what the high fanout was hiding
+
+`sxrv_viq` at `PHYS=128` was the path the review singled out: 17 529 sequential
+elements, a long combinational depth, and a load far beyond an ordinary standard-cell
+driver.  The point maps to 152 993 cells (17 529 FFs, 2 398 335.7 um2 = 330.5 kGE at
+7.2576 um2/NAND2).  Its netlist sidecar records `rtl_commit =
+5271a7c...-dirty`: the dirty files at mapping time were the VRF/lane/HOLSU work
+committed in `efeac25`, none of which is an instance inside `sxrv_viq` (only the
+package's unrelated VRF parameters changed).
+
+| measure | pre-repair | post-repair | placed (parasitics estimated) |
+|---|---|---|---|
+| WNS (ns) | -1 129.436 | -122.461 | -221.455 |
+| max-capacitance violators | 640 | 303 | 1 097 |
+| max-slew violators | 151 730 | 76 143 | 133 297 |
+| worst capacitance (pF) | 20.428 | 10.329 | 13.796 |
+| worst slew (ns) | 222.675 | 83.525 | 112.554 |
+| reported path levels | 75 | 99 | 86 |
+| reported path arrival (ns) | 1 132.736 | 125.761 | 224.755 |
+
+The high-fanout ranker (top five, then the internal logic nets):
+
+| rank | loads | load pF | driver | net |
+|---|---|---|---|---|
+| 1 | 17 529 | 48.551 | primary input | `clk_i` |
+| 2 | 10 848 | 55.182 | constant | `1'h1` |
+| 3 | 6 683 | 33.990 | primary input | `rst_ni` |
+| 4 | 6 338 | 18.327 | primary input | `flush_i` |
+| 5 | 3 040 | 13.762 | flop Q | `commit_idx_o[0]` |
+| 8 | 1 735 | 5.369 | internal gate | `_087550_` |
+| 9 | 1 731 | 5.258 | internal gate | `_087585_` |
+| 10 | 1 727 | 5.288 | internal gate | `_087560_` |
+
+`repair_design -max_utilization 0.55` inserted **4 834 buffers in 5 142 nets** and
+resized **481 instances**.  The effect on the two review measurements is large and
+specific:
+
+* the worst pin capacitance on the reported path falls from **20.428 pF to 10.329 pF**
+  and the worst slew from **222.675 ns to 83.525 ns**, and slew violators drop from
+  151 730 to 76 143 while capacitance violators drop from 640 to 303.  This is the
+  high-fanout network the review suspected: buffering and sizing does move it;
+* the WNS moves from **-1 129.436 ns to -122.461 ns**, about 1 007 ns, and the reported
+  path arrival from 1 132.736 ns to 125.761 ns, while the reported level count rises
+  from 75 to 99 because the inserted buffers add levels.  The block is still far
+  from meeting the 3.3 ns mapper period - this is a mapper-target STA on IHP sg13g2,
+  not a frequency claim - and the remaining delay is no longer just the single
+  20 pF load;
+* after floorplan (2 109.285 x 2 109.285 um = 4 449 083.2 um2, 55.1 % detailed
+  placement utilization), `set_wire_rc` + `estimate_parasitics -placement` adds
+  estimated wire load: WNS -221.455 ns, worst cap 13.796 pF and worst slew 112.554 ns,
+  with 1 097 cap and 133 297 slew violators.  The placement estimate is therefore
+  worse than the post-repair zero-wire estimate by about 99 ns; the pre-repair number
+  was taken with `set_wire_load_model -name Zero` to match the mapper's zero-wire
+  target, so these three columns are not mixed wire models.
+
+The number that answers "how much was high fanout?" is the pre-repair 20.428 pF on the
+reported path with 640 cap / 151 730 slew violations versus the pre-repair WNS: the
+path runs through 75 reported levels and 1 132.736 ns, and even after buffer insertion
+the post-repair zero-wire arrival is still 125.761 ns (224.755 ns with the placement
+parasitic estimate).  Buffering removed the extreme load, not the logic depth; further
+PPA work has to attack the logic, not only nets.
