@@ -120,12 +120,12 @@ SIM_ARGS  ?=
 SOC_DEFS   ?=
 
 .PHONY: all lint sim sim-geo sim-vrf-config sim-diff sim-fpu sim-shim sim-sfu sim-sfu-core-micro sim-sfu-micro-fpu sim-sfu-core-micro-fpu sfu-gen-check deps-fpu area anchors overlay drivers generator gen-test gen-check check clean \
-        tc-encodings enc-manifest enc-gen-check sim-enc-manifest spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
+        tc-encodings enc-manifest enc-gen-check sim-enc-manifest sim-diff-random spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
-        soc-prog-irq soc-irq soc-prog-order soc-order sim-cvxif-wb \
+        soc-prog-irq soc-irq soc-prog-order soc-order sim-cvxif-wb ppa-repair \
         ppa-pdks ppa-inventory ppa-asic ppa-fpga ppa-cores ppa-check ppa-vrf ppa-sfu ppa-rename-group ppa-timing ppa-variants sim-mx sim-dma sim-dma-axi sim-dma-pack dma-sweep mx-elab sim-core32 sim-mx-attn \
         sim-int-alu sim-int-adder sim-int-shift sim-int-mul sim-int-narrow sim-int-widen sim-int-pipe sim-int-mul-csa sim-int-div sim-lmul sim-perm sim-mask-cache sim-int-core formal-int-adder formal-int-alu ppa-int-alu sim-hblsu-restart \
         regress-cva6 regress-cva6-prepare soc-target soc-elab soc-prog soc-sim sim-fp-owner-fpu
@@ -610,7 +610,7 @@ sim-mx-v2p:
 # The differential run: a strip-mined STREAM triad produced by the toolchain, executed on the RTL
 # and compared byte for byte against what Spike computed. The goldens are committed, so this needs
 # neither the toolchain nor Spike to run; regenerating them does (`make spike-golden`).
-sim-diff:
+diff-build:
 	@test -f verif/toolchain/golden/triad_c.hex || \
 	  { echo "missing goldens: run 'make spike-golden'"; exit 2; }
 	@test -f verif/toolchain/golden/add32_c.hex || \
@@ -618,6 +618,8 @@ sim-diff:
 	@mkdir -p $(BUILD)
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_diff --Mdir $(BUILD)/obj_diff \
 	  -o sim_diff $(CORE) verif/tb_sxrv_diff.sv
+
+sim-diff: diff-build
 	./scripts/run_sim.sh ./$(BUILD)/obj_diff/sim_diff
 
 # Same two execution testbenches, this time against the real cvfpu FMA instead of the
@@ -1217,6 +1219,19 @@ soc-diff-stream: soc-target soc-stale-check
 spike-golden:
 	@./scripts/run_spike_golden.sh
 	@./scripts/run_spike_golden32.sh
+
+# Random RVV programs against Spike: scripts/gen_random_diff.py picks an element width and a
+# short op sequence from the seed, builds the program with the toolchain, runs it in Spike and
+# writes the loop body and Spike's answer; the diff testbench then executes that loop body in
+# the RTL and compares every byte of the answer array.  The +rand_only plusarg runs only this
+# section, so each seed is one small loop rather than the full directed bench.  Needs the
+# RISC-V toolchain, Spike and dtc; not part of `check`.
+RAND_SEEDS ?= 0 1 2 3
+sim-diff-random: diff-build
+	@for s in $(RAND_SEEDS); do \
+	  $(PYTHON) scripts/gen_random_diff.py --seed $$s --out-dir $(BUILD)/rand_diff/seed$$s || exit $$?; \
+	  ./scripts/run_sim.sh ./$(BUILD)/obj_diff/sim_diff +rand_only $$(cat $(BUILD)/rand_diff/seed$$s/args) || exit $$?; \
+	done
 
 clean:
 	rm -rf $(BUILD)

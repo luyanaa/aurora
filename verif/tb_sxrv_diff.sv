@@ -992,6 +992,11 @@ module tb_sxrv_diff;
   localparam int unsigned W32_WORDS = N / 2;
   logic [31:0] loop32 [0:7];
   logic [63:0] golden32 [0:W32_WORDS-1];
+  // The randomized differential section: file contents read at run time from the generator.
+  localparam int unsigned RND_MAX_WORDS = 512;
+  localparam int unsigned RND_MAX_LOOP  = 64;
+  logic [63:0] rnd_img  [0:RND_MAX_WORDS-1];
+  logic [31:0] rnd_words[0:RND_MAX_LOOP-1];
 
   initial begin
     for (int unsigned i = 0; i < LOOP_WORDS; i++) loop_words[i] = 32'h0;
@@ -1007,6 +1012,117 @@ module tb_sxrv_diff;
   // ---------------------------------------------------------------------------
   logic [63:0] vl, avl, p_a, p_b, p_c, got;
   int unsigned iter, bad;
+
+  // Randomized differential: a generated program against Spike.  The generator
+  // (scripts/gen_random_diff.py) emits an assembly program with random data and a random
+  // sequence of two to four vector operations, runs it in Spike, and writes the loop body's
+  // vector words plus the input arrays and Spike's answer to files.  This task reads those
+  // files at run time, so one compiled testbench runs any seed: it preloads A/B/C with the
+  // same bytes, executes the loop words through sxrv_core (the scalar pointer bookkeeping is
+  // the program's own: a1/a2/a3 advance by vl*element-size each strip), and compares C in
+  // memory against Spike's.  The vsetvli, loads, operations and store are the compiler's own
+  // encodings; nothing in the expected array is computed here.  Shared by the normal run
+  // (when +rand is given) and by +rand_only, which runs only this section so a seed costs one
+  // small loop rather than the full directed bench.
+  task automatic run_random_diff();
+    string rpa, rpb, rpc, rpg, rpl;
+    int unsigned rn, relem, rseed, rw, rimgw, riter, rbad, ri, wi;
+    logic [63:0] ravl, rpa_v, rpb_v, rpc_v, rvl, runused, rgot;
+    logic [31:0] rw_word;
+    logic [4:0] rrs1;
+    bit rok;
+
+    if (!$value$plusargs("rand_n=%d", rn)) rn = 0;
+    if (!$value$plusargs("rand_elem=%d", relem)) relem = 8;
+    if (!$value$plusargs("rand_seed=%d", rseed)) rseed = 0;
+    if (!$value$plusargs("rand_a=%s", rpa)) rpa = "";
+    if (!$value$plusargs("rand_b=%s", rpb)) rpb = "";
+    if (!$value$plusargs("rand_c=%s", rpc)) rpc = "";
+    if (!$value$plusargs("rand_gold=%s", rpg)) rpg = "";
+    if (!$value$plusargs("rand_loop=%s", rpl)) rpl = "";
+
+    for (ri = 0; ri < RND_MAX_LOOP; ri++) rnd_words[ri] = 32'h0;
+    if (rpl.len() != 0) $readmemh(rpl, rnd_words);
+    rw = 0;
+    for (ri = 0; ri < RND_MAX_LOOP; ri++) if (rnd_words[ri] != 32'h0) rw++;
+
+    check($sformatf("random seed %0d: loop file has a vsetvli first and a vector store last",
+                    rseed),
+          (rw >= 2) && sxrv_decode(rnd_words[0]).is_vsetvl &&
+          (sxrv_decode(rnd_words[rw-1]).op == OP_VST));
+
+    rimgw = (rn * relem) / 8;
+    for (ri = 0; ri < RND_MAX_WORDS; ri++) rnd_img[ri] = 64'h0;
+    if (rpa.len() != 0) $readmemh(rpa, rnd_img);
+    for (ri = 0; ri < rimgw; ri++) wr64(A_BASE + 32'(8*ri), rnd_img[ri]);
+    for (ri = 0; ri < RND_MAX_WORDS; ri++) rnd_img[ri] = 64'h0;
+    if (rpb.len() != 0) $readmemh(rpb, rnd_img);
+    for (ri = 0; ri < rimgw; ri++) wr64(B_BASE + 32'(8*ri), rnd_img[ri]);
+    for (ri = 0; ri < RND_MAX_WORDS; ri++) rnd_img[ri] = 64'h0;
+    if (rpc.len() != 0) $readmemh(rpc, rnd_img);
+    for (ri = 0; ri < rimgw; ri++) wr64(C_BASE + 32'(8*ri), rnd_img[ri]);
+
+    ravl  = 64'(rn);
+    rpa_v = 64'(A_BASE);
+    rpb_v = 64'(B_BASE);
+    rpc_v = 64'(C_BASE);
+    riter = 0;
+    rok   = 1'b0;
+    while ((ravl != 64'd0) && (riter < 64)) begin
+      issue_word(rnd_words[0], ravl, 64'd0, runused, rok);
+      rvl = last_result;
+      if (!rok || (rvl == 64'd0)) begin
+        $display("FAIL random seed %0d: vsetvli failed (ok=%0d vl=%0d)", rseed, rok, rvl);
+        errors = errors + 1;
+        break;
+      end
+      for (wi = 1; wi < rw; wi++) begin
+        rw_word = rnd_words[wi];
+        rrs1 = rw_word[19:15];
+        if ((sxrv_decode(rw_word).op == OP_VLD) ||
+            (sxrv_decode(rw_word).op == OP_VST)) begin
+          if (rrs1 == 5'd11)      issue_word(rw_word, rpa_v, 64'd0, runused, rok);
+          else if (rrs1 == 5'd12) issue_word(rw_word, rpb_v, 64'd0, runused, rok);
+          else if (rrs1 == 5'd13) issue_word(rw_word, rpc_v, 64'd0, runused, rok);
+          else begin
+            $display("FAIL random seed %0d: load/store word %08h uses unexpected rs1=%0d",
+                     rseed, rw_word, rrs1);
+            errors = errors + 1;
+            rok = 1'b0;
+          end
+        end else begin
+          issue_word(rw_word, 64'd0, 64'd0, runused, rok);
+        end
+        if (!rok) break;
+      end
+      if (!rok) break;
+      ravl  = ravl - rvl;
+      rpa_v = rpa_v + rvl * 64'(relem);
+      rpb_v = rpb_v + rvl * 64'(relem);
+      rpc_v = rpc_v + rvl * 64'(relem);
+      riter = riter + 1;
+    end
+    check($sformatf("random seed %0d: the strip-mined loop ran to completion", rseed),
+          (ravl == 64'd0) && rok);
+    check($sformatf("random seed %0d: the queue drained after the last store", rseed), empty);
+
+    for (ri = 0; ri < RND_MAX_WORDS; ri++) rnd_img[ri] = 64'h0;
+    if (rpg.len() != 0) $readmemh(rpg, rnd_img);
+    rbad = 0;
+    for (ri = 0; ri < rimgw; ri++) begin
+      rd64(C_BASE + 32'(ri * 8), rgot);
+      if (rgot !== rnd_img[ri]) begin
+        rbad = rbad + 1;
+        if (rbad <= 4)
+          $display("FAIL random seed %0d word %0d: RTL %016h, Spike %016h",
+                   rseed, ri, rgot, rnd_img[ri]);
+      end
+    end
+    check($sformatf("random seed %0d: all %0d memory words match Spike byte for byte",
+                    rseed, rimgw), rbad == 0);
+    $display("  random: seed=%0d n=%0d elem=%0d words=%0d iterations=%0d bad_words=%0d",
+             rseed, rn, relem, rw, riter, rbad);
+  endtask
 
   initial begin
     i_valid    = 1'b0;
@@ -1029,6 +1145,16 @@ module tb_sxrv_diff;
     repeat (6) @(posedge clk);
     rst_n = 1'b1;
     repeat (4) @(posedge clk);
+
+    // A random seed alone: skip the directed section so `make sim-diff-random` spends time
+    // in the generated loop, not in the thousands of checks that do not depend on the seed.
+    if ($test$plusargs("rand_only")) begin
+      run_random_diff();
+      $display("checks=%0d errors=%0d (random only)", checks, errors);
+      if (errors == 0) $display("PASS tb_sxrv_diff_rand");
+      else             $display("FAIL tb_sxrv_diff_rand");
+      $finish;
+    end
 
     // ---- the program's data, exactly as its fill loop would leave it -------------------
     // FP64 bit patterns, not integers. Writing 64'(i) here is the mistake that made the first
@@ -4900,6 +5026,9 @@ module tb_sxrv_diff;
       end
 
     end
+
+    // ---- the randomized differential: a generated program against Spike ----------------
+    if ($test$plusargs("rand")) run_random_diff();
 
     $display("---------------------------------------------");
     $display("checks=%0d errors=%0d (iterations=%0d, vlmax=%0d)", checks, errors, iter, VL_ELEMS);

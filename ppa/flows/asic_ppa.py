@@ -103,17 +103,19 @@ BLOCKS = {
     # `sxrv_lane` is measurable with its two macros black-boxed (see BLACKBOX_MODULES below):
     # the register file is an SRAM macro on a target node and the FP arithmetic is a vendor
     # cell, so black-boxing them is the honest boundary, and what is measured is the lane's
-    # own standard-cell logic.  Two execution-side blocks are still not measurable, for reasons
-    # that belong in the flow rather than in a silent absence:
+    # own standard-cell logic.  Two execution-side blocks needed flow work rather than a silent
+    # absence:
     #   * `sxrv_vfu` - the vector functional unit, the lane plus the permutation, mask, conversion
-    #     and FP8 units - does not elaborate: the elaborator's unroll limit is exhausted inside
-    #     the reduction unit (`sxrv_sfu_reduce.sv`) and `sxrv_cvt.sv` carries a `$error` that
-    #     slang refuses for synthesis.  It is nominally the same lane plus more logic, but it is
-    #     not measured here and no number is claimed for it.
-    #   * `sxrv_vrf` does elaborate, and ABC does not finish it: one lane's 16 KiB of registers with
-    #     its read muxes is past what two cores and 8 GiB will map in a sitting. That is the same
-    #     argument the budget row makes in the other direction - a register file wants an SRAM macro,
-    #     not flops - and it is left out rather than reported as an abandoned run.
+    #     and FP8 units - now elaborates: `sxrv_sfu_reduce.sv`'s loops are bounded and the debug
+    #     `$error` blocks in `sxrv_cvt.sv` / `sxrv_vfu.sv` are guarded by `ifndef SXRV_SYNTH`.
+    #     A full standard-cell mapping is still pending: with the three macro boundaries
+    #     (`sxrv_fp_macro`, `sxrv_vrf`, `sxrv_sfu_coeff`) black-boxed it grows past the flow's
+    #     one-hour budget in flatten/opt_expr on host memory, so no number is claimed for it here.
+    #   * `sxrv_vrf` does elaborate, and the flop array does not map: one lane's 16 KiB of
+    #     registers with its read muxes is past what the mapper finishes in a sitting. That is the
+    #     same argument the budget row makes in the other direction - a register file wants an
+    #     SRAM macro, not flops - and the SRAM-backed `MEM_IMPL=1/2` configurations are measured
+    #     with the macro wrappers black-boxed instead.
     # (`sxrv_hblsu` was a third: its ANSI port list referred to localparams declared below it,
     # which Verilator tolerates and slang does not.  The geometry moved into the parameter
     # list, where a port can see it, and the unit is measured below.)
@@ -184,7 +186,8 @@ BLOCKS = {
                   "rtl/sxrv/sxrv_mx_group.sv", "rtl/sxrv/sxrv_mx_bridge.sv",
                   "rtl/sxrv/sxrv_pkg.sv"], [],
                  "the matrix unit: the operand buffers, the tile map, the compute array and the "
-                 "accumulator pool, without the DMA engine that feeds it"),
+                 "accumulator pool, without the DMA engine that feeds it; mapped with the explicit "
+                 "no-share/fast-ABC flow (FAST_ABC_BLOCKS)"),
     # One lane's datapath, which could not be mapped before, for two reasons that are both facts
     # about a target node rather than about this flow:
     #   * `sxrv_fp_macro` is the behavioural FP model, written on `real`, which slang refuses to
@@ -221,6 +224,12 @@ BLACKBOX_MODULES = {
     # from the target library (reports/21 section 21.62).
     "sxrv_vrf": ["sxrv_sram_1rw", "sxrv_sram_1r1w"],
 }
+
+# Blocks whose size makes yosys `synth`'s SAT-based `share` pass and default ABC run
+# exceed the flow's wall-clock limit.  They use the explicit pass list from `synth` with
+# `share` omitted, and the fast ABC script (`&dch`/`&nf`) instead of the default script;
+# the mapped cell count and FF area are the same obligations as every other block.
+FAST_ABC_BLOCKS = {"sxrv_mxu"}
 
 STAT_AREA = re.compile(r"Chip area for module '\\?(\w+)':\s+([0-9.]+)")
 # yosys stat -liberty prints "   <count>   <area>   <cell>" per type, area in scientific
@@ -315,7 +324,7 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
     tag = ""
     if params:
         tag = "_" + "_".join(p.replace("=", "") for p in params if p)
-    return "\n".join([
+    read_block = [
         # --allow-use-before-declare: three files in the RTL declare an identifier below its first
         # use, which Verilator accepts and SystemVerilog does not. Two of them (the lane and the FP
         # macro) were cheap to fix and were fixed; the memory unit's are fifteen state signals
@@ -326,10 +335,28 @@ def yosys_script(top: str, sources: list[str], pdk: dict, delay_ps: int,
         f"rtl/sxrv/sxrv_pkg.sv rtl/sxrv/sxrv_int_pkg.sv "
         f"{reads}",
         f"hierarchy -top {top}",
-        f"synth -top {top} -flatten",
-        "memory_map",
+    ]
+    tail = [
         f"dfflibmap -liberty {lib}",
-        f"abc -liberty {lib} -D {delay_ps}",
+    ]
+    if top in FAST_ABC_BLOCKS:
+        # `synth`'s `share` pass is SAT-based and does not finish on these tops; the pass
+        # list below is `synth`'s own sequence with `share` omitted, and ABC uses the
+        # structural script instead of the delay-driven default.  `memory_map` follows
+        # `memory -nomap` the same way `synth` orders them.
+        body = [
+            "proc", "flatten", "opt_expr", "opt_clean", "opt -nodffe -nosdff", "fsm", "opt",
+            "wreduce", "peepopt", "opt_clean", "alumacc", "opt", "memory -nomap", "opt_clean",
+            "opt -fast -full", "memory_map", "opt -full", "techmap -map +/techmap.v", "opt -fast",
+        ]
+        tail = [
+            f"dfflibmap -liberty {lib}",
+            f"abc -liberty {lib} -D {delay_ps} -script \"+strash; &get -n; &dch -f; &nf {{D}}; &put\"",
+        ]
+    else:
+        body = [f"synth -top {top} -flatten", "memory_map"]
+        tail.append(f"abc -liberty {lib} -D {delay_ps}")
+    return "\n".join(read_block + body + tail + [
         "setundef -zero",
         "opt_clean -purge",
         f"stat -liberty {lib}",

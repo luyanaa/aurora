@@ -5440,8 +5440,23 @@ each one is named with the reason.
    the PPA work above is two open PDKs with the target node still unmeasured; §21.63
    now measures high-fanout ranking, `repair_design` buffering/sizing and
    placement-parasitic STA on two IHP sg13g2 points, but neither meets the mapper
-   period and no target Liberty/SDC/wire model exists.  The remaining RVV ISA gaps
-   are listed in their own sections and are not in this round's scope.
+   period and no target Liberty/SDC/wire model exists.  The random RVV differential
+   (§21.64) exercises eight generated programs across four element families against
+   Spike, which narrows the differential gap to a random subset; it does not close full
+   RVV ISA compliance.  The remaining RVV ISA gaps are listed in their own sections and
+   are not in this round's scope.
+
+
+### 21.61.4 P1: the random RVV differential
+
+| criterion | command | rc | checks | log |
+|---|---|---|---|---|
+| generated RVV programs across four element families against Spike | `CROSS=/usr/bin/riscv64-linux-gnu- SPIKE=/tmp/opencode/spike/spike make sim-diff-random RAND_SEEDS="0 1 2 3 4 5 6 7"` | 0 | 4 / 0 per seed, 8 seeds; every word of `C` matches Spike byte for byte | `rand_seed0.log` … `rand_seed7.log` |
+
+The generator, the four families, the strip-mining and the exactness of the floating
+comparison are described in §21.64.  The directed `make sim-diff` was re-run on the same
+tree and still passes 190 / 0.
+
 
 
 ## 21.62 SRAM-backed register file: two bank geometries measured and one selected
@@ -5686,3 +5701,112 @@ path runs through 75 reported levels and 1 132.736 ns, and even after buffer ins
 the post-repair zero-wire arrival is still 125.761 ns (224.755 ns with the placement
 parasitic estimate).  Buffering removed the extreme load, not the logic depth; further
 PPA work has to attack the logic, not only nets.
+
+
+### 21.63.4 The SFU lane PWL point: short path, long logic depth
+
+`sxrv_sfu_lane_pwl` is the smallest mapped point repaired so far (30 101 cells, 238 FF,
+315 810.3 um2 = 43.5 kGE).  Its top fanout is the clock (238 loads, 0.659 pF) followed by
+reset (238 loads, 1.211 pF); the highest internal net is `_01378_` with 173 loads (0.582 pF),
+an OR2 tree feeding a 173-pin control cone.
+
+| measure | pre-repair | post-repair | placed (parasitics estimated) |
+|---|---|---|---|
+| WNS (ns) | -39.840 | -37.351 | -47.541 |
+| max-capacitance violators | 7 | 4 | 9 |
+| max-slew violators | 588 | 89 | 290 |
+| worst capacitance (pF) | 0.705 | 0.425 | 0.876 |
+| worst slew (ns) | 3.435 | 2.533 | 3.076 |
+| reported path levels | 278 | 281 | 287 |
+| reported path arrival (ns) | 43.140 | 40.652 | 50.842 |
+
+`repair_design -max_utilization 0.55` inserted **533 buffers in 779 nets** and resized
+**3 instances**.  The fanout repair cuts slew violators from 588 to 89 and the worst pin
+capacitance roughly in half (0.705 -> 0.425 pF), and the WNS moves only 2.49 ns because
+the path is 278 logic levels deep rather than load-limited - the same shape as
+`sxrv_groupscore`, where the bottleneck is the combinational chain.  Placement adds its
+estimated wire load (0.876 pF / 3.076 ns, 9 cap and 290 slew violators) and makes WNS
+7.70 ns worse than pre-repair.  Floorplan 766.42 x 766.42 um (587 399.6 um2), detailed
+placement utilization 55.2 %.
+
+
+
+## 21.64 The random RVV differential against Spike
+
+`make sim-diff` proves the two committed kernels (SEW-64 STREAM triad and SEW-32 integer add)
+against Spike's answers, but two fixed programs do not exercise a random instruction
+sequence.  `scripts/gen_random_diff.py` fills that gap with a generated program per seed:
+
+1. The seed selects one of four element families: `e32` integer, `e32` binary32, `e64`
+   integer and `e64` binary64.  The data array values are arbitrary 32/64-bit integers for
+   the integer families, and small nonzero integers in `[-7, 7]` for the floating families
+   so every sum and product of the two-to-four-operation sequence is exact in binary32 and
+   binary64 and the comparison needs no tolerance.
+2. It emits an `m1` strip-mined loop whose fixed pointer registers are `a1/A`, `a2/B`,
+   `a3/C` at `0x80010000`, `0x80020000`, `0x80030000`; the loop loads all three arrays,
+   applies two to four randomly chosen supported lane operations (integer `vadd`, `vsub`,
+   `vand`, `vor`, `vxor`, `vmul`; FP `vfadd`, `vfsub`, `vfmul`, `vfmacc`, all `.vv`
+   unmasked), stores `v3`, and advances the pointers by `vl * element-size`.  The element
+   count is above Aurora's `vlmax` (256 at e64, 512 at e32) and not a multiple of 64, so
+   the RTL strip-mines at least two strips with a partial last strip while Spike's smaller
+   `vlmax` strip-mines differently.  The toolchain is the RISC-V GNU compiler, the
+   reference is Spike running the linked ELF and dumping `C` after it reaches `done`.
+3. The loop body's vector words (the `vsetvli`, three loads, the operations and the store)
+   are extracted from `objdump`; the testbench preloads the same bytes `A/B/C` through its
+   back door, issues those exact compiler encodings through `sxrv_core` with the program's
+   own scalar pointer bookkeeping, and compares every word of `C` in memory against
+   Spike's dump byte for byte.  Nothing in the expected array is computed in the bench.
+4. `scripts/run_sim.sh ./build/obj_diff/sim_diff +rand_only ...` skips the directed bench
+   and runs only this section; four checks cover the loop shape, completion, queue drain
+   and byte comparison.
+
+Measured after `44fb0e6` with the random-diff generator and testbench of this commit, with
+`CROSS=/usr/bin/riscv64-linux-gnu-` and
+`SPIKE=/tmp/opencode/spike/spike` (the generator writes `build/rand_diff/seedN/`):
+
+| seed | family | N | element bytes | operations (`v3` stored last) | strips (RTL) | checks | log |
+|---|---|---|---|---|---|---|---|
+| 0 | e32 int | 562 | 4 | `vmul.vv`, `vxor.vv`, `vor.vv` | 2 | 4 / 0 | `rand_seed0.log` |
+| 1 | e32 FP | 528 | 4 | `vfsub.vv`, `vfmacc.vv` | 2 | 4 / 0 | `rand_seed1.log` |
+| 2 | e64 int | 266 | 8 | `vxor.vv`, `vadd.vv`, `vxor.vv` | 2 | 4 / 0 | `rand_seed2.log` |
+| 3 | e64 FP | 273 | 8 | `vfsub.vv`, `vfsub.vv` | 2 | 4 / 0 | `rand_seed3.log` |
+| 4 | e32 int | 556 | 4 | `vand.vv`, `vxor.vv` | 2 | 4 / 0 | `rand_seed4.log` |
+| 5 | e32 FP | 588 | 4 | `vfsub.vv`, `vfmacc.vv`, `vfsub.vv`, `vfadd.vv` | 2 | 4 / 0 | `rand_seed5.log` |
+| 6 | e64 int | 274 | 8 | `vor.vv`, `vsub.vv`, `vor.vv`, `vxor.vv` | 2 | 4 / 0 | `rand_seed6.log` |
+| 7 | e64 FP | 317 | 8 | `vfmacc.vv`, `vfsub.vv`, `vfsub.vv` | 2 | 4 / 0 | `rand_seed7.log` |
+
+Every seed printed `bad_words=0` and matched every 64-bit image word of `C` (281, 264, 266,
+273, 278, 294, 274 and 317 words respectively); the generated assembly and linker map are
+in each `build/rand_diff/seedN/rand.S` and `rand.elf`, and the regenerable driver is
+`make sim-diff-random RAND_SEEDS="0 1 2 3 4 5 6 7"` (with `CROSS`/`SPIKE` set; it needs
+`dtc` on `PATH` because Spike shells out to it).  The directed `make sim-diff` suite was
+re-run on the same tree and still passes its 190 / 0 checks.
+
+This is a differential over the supported lane operations and exact values, not a full
+RVV ISA compliance test: it is masked-free, `m1`, e32/e64 only, two to four operations per
+strip, no `vsetvl` variants beyond `ta,ma`, no strided/gather or segment loads, and no FP16
+or BF16 lane.  The minimum RTL execution sequence for a seed ran two strips at both
+element widths, so the strip-mining pointer bookkeeping is exercised on both.
+
+
+## 21.65 P2 status: Linux recovery and the segmented tensor mode
+
+The review's P2 rows are next-round work, not closed by this round's P0/P1 evidence.
+What exists and what does not:
+
+| P2 item | what is evidenced today | what is not |
+|---|---|---|
+| Linux context switch | `soc-vs` (359 lines) proves mstatus.VS/sstatus.VS ownership, VS=Off trapping, user-mode vector CSR access, vector register/CSR save-and-restore across a context-shaped sequence, and nonzero `vstart`; `soc-smode` reaches S-mode with Sv39 translation and `sfence.vma` | no two-task switch driven by a real trap return/schedule path, no verification that vector state and CSRs are preserved across `mret`/`sret` task switches while a vector instruction is in flight or drained |
+| exception recovery | `soc-trap` 21 / 0 and `soc-irq` 41 / 0 check precise traps with nonzero `vstart` re-execution through a handler and ordering against older/younger scalar exceptions; `soc-order` 18 / 0 checks that a younger vector retire/store cannot overtake an older scalar page fault; `sim-hblsu-restart` 47 / 0 covers store restart against idempotent RAM, out-of-order BRESP, intermediate errors and serialization of non-idempotent bursts | the store-restart non-idempotent policy is unit-level and disabled in the backend/SoC; no Linux-grade recovery test with a translated page-table-walking kernel, and no claim of Linux recovery until that is run |
+| user-mode long program | user-mode vector accesses exist in `soc-vs`; `soc-len` runs 1K..64K elements in M-mode | a long program executing in U-mode with traps and vector work is not run |
+| segmented reduction + broadcast | attribution (§21.54.5) measures the cost the proposal targets: 222 034 `perm_cycles` of 234 364 VFU busy cycles (94.7 %), 0 `reduce_cycles`, 7 628 active elements over 234 364 busy cycles, with the per-query max/sum built from gather/slide butterflies | no segmented reduction instruction or execution mode, no broadcast within an 8-element segment, and no bench; the current `8 x 8` Softmax still emits per-query short-granule operations (`perm_cycles` is the measured basis, not a claim that the mode exists) |
+| pipelined tensor scheduling | `sim-mx-attn` measures DMA/MXU/RVV/SFU busy cycles and the six overlaps; the K-block chain defers store to the last block; VRF read conflict and issue-rate are measured (§21.62) | no segmented Softmax scheduling across chunks, no overlap of segment reduction with the next chunk's matrix pass; the attention run's matrix/vector overlap is the frame's own counters, not a pipeline schedule for the new mode |
+
+The next-round implementation for the tensor row is deliberately not half-built here:
+an 8 x 8 tile in the query-major layout has eight contiguous eight-element segments, so a
+segment reduce can run max and sum per segment across the 64 elements in one register
+and a segment broadcast can repeat each result across its own eight elements.  That
+replaces the per-query gather/slide chain whose 94.7 % permute share is the measurement
+above.  The layout conversion from the key-major panel order is part of that design and
+must be measured separately; no throughput number is claimed before it is built and
+benchmarked.
