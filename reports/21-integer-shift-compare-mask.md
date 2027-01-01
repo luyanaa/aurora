@@ -5289,7 +5289,7 @@ compare against are committed, so every number here can be re-derived from the c
 | Attention NaN detection | `make sim-mx-attn` | 0 | 36 / 0 | `sim-mx-attn.log` |
 | FP owner ordering, mixed precision, back-pressure, and a late result after a flush | `make sim-fp-owner` | 0 | 93 / 0 | `sim-fp-owner.log` |
 | the same owner-FIFO bench against the real cvfpu/FPnew wrapper (`SXRV_USE_CVFPU`) | `make sim-fp-owner-fpu` | 0 | 93 / 0; 145 lane + 100 Path A launches returned in acceptance order | `sim-fp-owner-fpu.log` |
-| the real cvfpu through the core and the SFU micro-sequencer | `make sim-fpu`, `make sim-sfu-core-micro-fpu`, `make sim-sfu-micro-fpu` | pending | pending | `sim-fpu.log`, `sim-sfu-core-micro-fpu.log`, `sim-fpu-micro.log` |
+| the real cvfpu through the lane, the core and the SFU path A | `make sim-fpu`, `make sim-sfu-core-micro-fpu`, `make sim-sfu-micro-fpu` | 0 | `make sim-fpu`: 62 / 0 (FPU macro), 169 / 0 (lane), 925 / 0 (core); `make sim-sfu-core-micro-fpu`: 919 / 0; `make sim-sfu-micro-fpu`: 19 / 0 (SFU micro) and 18 / 0 (FPU macro) | `sim_fpu_real.log`, `sfu_core_micro_fpu.log`, `sfu_micro_fpu.log` |
 
 Four of these carry a negative control, which is what makes the positive result worth
 something:

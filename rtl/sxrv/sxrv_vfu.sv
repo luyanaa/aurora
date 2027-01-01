@@ -1690,6 +1690,7 @@ module sxrv_vfu #(
   // ---------------------------------------------------------------------------
   // Simulation checks
   // ---------------------------------------------------------------------------
+`ifndef SXRV_SYNTH
   // synopsys translate_off
   always_ff @(posedge clk_i) begin
     if (rst_ni && !flush_i && done_valid_o && !fault_now) begin
@@ -1705,6 +1706,7 @@ module sxrv_vfu #(
                disp_req_i.op, disp_req_i.instr);
   end
   // synopsys translate_on
+`endif
 
 endmodule
 

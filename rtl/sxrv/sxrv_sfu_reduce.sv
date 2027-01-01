@@ -190,17 +190,21 @@ module sxrv_sfu_reduce #(
         msum = ma - mb;
         sres = sx;
         if (msum == 32'd0) return {fl, 32'h0};
-        while (!msum[31] && (e > 0)) begin
-          msum = msum << 1;
-          e = e - 1;
+        for (int unsigned k = 0; k < 32; k++) begin
+          if (!msum[31] && (e > 0)) begin
+            msum = msum << 1;
+            e = e - 1;
+          end
         end
       end else begin
         msum = mb - ma;
         sres = sy;
         if (msum == 32'd0) return {fl, 32'h0};
-        while (!msum[31] && (e > 0)) begin
-          msum = msum << 1;
-          e = e - 1;
+        for (int unsigned k = 0; k < 32; k++) begin
+          if (!msum[31] && (e > 0)) begin
+            msum = msum << 1;
+            e = e - 1;
+          end
         end
       end
 

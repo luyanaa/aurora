@@ -834,7 +834,7 @@ module tb_sxrv_fp_owner;
 `ifdef SXRV_USE_CVFPU
     $display("FP macro-cell: cvfpu (scoreboard reference is host double; fused results may differ)");
 `else
-    $display("FP macro-cell: behavioural (in-order fixed-latency model; the real cvfpu is absent)");
+    $display("FP macro-cell: behavioural (in-order fixed-latency model, built without SXRV_USE_CVFPU)");
 `endif
 
     repeat (4) @(posedge clk);

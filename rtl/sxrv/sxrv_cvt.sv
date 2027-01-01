@@ -572,8 +572,10 @@ module sxrv_cvt #(
           end else begin
             // Should be unreachable: gin_c covers every byte the active
             // elements need.  Do not hang the unit if it ever happens.
+`ifndef SXRV_SYNTH
             $error("sxrv_cvt: input byte underrun cnt=%0d need=%0d fetch=%0d gin=%0d vl=%0d",
                    in_cnt_q, needed_c, fetch_g_q, gin_c, vl_q);
+`endif
             state_q <= C_DONE;
           end
         end
