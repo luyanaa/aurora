@@ -123,6 +123,7 @@ SOC_DEFS   ?=
         tc-encodings enc-manifest enc-gen-check sim-enc-manifest sim-diff-random spike-golden soc-build soc-stream soc-dual soc-pipe soc-prog-stream soc-prog-dual \
         soc-prog-pipe soc-prog-pipe8 soc-pipe8 soc-prog-chain soc-chain soc-prog-indep soc-indep soc-prog-indep16 soc-indep16 \
         soc-prog-satp soc-satp soc-prog-smode soc-smode soc-lat soc-prog-len soc-len soc-len-short \
+        soc-prog-ulen soc-ulen soc-prog-urecov soc-urecov \
         soc-stale-check soc-diff soc-diff-stream \
         soc-prog-gather soc-gather soc-diff-gather soc-prog-vs soc-vs soc-prog-trap soc-trap \
         soc-prog-irq soc-irq soc-prog-order soc-order sim-cvxif-wb ppa-repair \
@@ -1199,6 +1200,28 @@ soc-len: soc-target soc-stale-check
 	  +abase=0x80020000 +bbase=0x80080000 +cbase=0x800E0000 +max_cycles=2000000
 	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_len64k.hex +kernel=len +n=65536  +osd=4 \
 	  +abase=0x80100000 +bbase=0x80200000 +cbase=0x80300000 +max_cycles=8000000
+
+# Long user-mode stream (P2): the same strip-mined loop as soc_len, built with -DUMODE so
+# M-mode sets PMP and mrets to U-mode at the loop entry.  Two lengths: the 1K default and the
+# 64K long image.  The bench checks the array, the U-mode privilege transition and no traps.
+soc-prog-ulen:
+	@SRC_NAME=soc_len SOC_CFLAGS="-DUMODE" ./scripts/build_soc_prog.sh soc_ulen1k
+	@SRC_NAME=soc_len SOC_CFLAGS="-DUMODE $(LEN_CFLAGS_64K)" ./scripts/build_soc_prog.sh soc_ulen64k
+
+soc-ulen: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_ulen1k.hex +kernel=ulen +n=1024 +osd=4 \
+	  +abase=0x80002000 +bbase=0x80004000 +cbase=0x80006000
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_ulen64k.hex +kernel=ulen +n=65536 +osd=4 \
+	  +abase=0x80100000 +bbase=0x80200000 +cbase=0x80300000 +max_cycles=8000000
+
+# Linux-shaped recovery (P2): U-mode scalar load/store page faults are delegated to an
+# S-mode handler that writes the leaf PTE, flushes the D$ and issues sfence.vma; a U-mode
+# vector load access fault at vstart=128 is recovered by the same handler changing the base.
+soc-prog-urecov:
+	@./scripts/build_soc_prog.sh soc_urecov
+
+soc-urecov: soc-target soc-stale-check
+	./$(SOC_BIN) +prog=verif/toolchain/golden/soc_urecov.hex +kernel=urecov +osd=4 +max_cycles=4000000
 
 # The per-retired-instruction differential (reports/15 section 15.85). `sim-diff` compares the array
 # a kernel leaves in memory; this compares the stream that produced it, every PC in order and every

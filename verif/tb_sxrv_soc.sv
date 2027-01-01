@@ -126,6 +126,18 @@ module tb_sxrv_soc;
   localparam logic [63:0] ORDER_ST   = 64'h0000_0000_8000_5000;
   localparam logic [63:0] ORDER_BAD  = 64'h0000_0000_8000_4000;
   localparam logic [63:0] ORDER_PASS = 64'h4F52_4445_525F_4F4B;
+  // The Linux-shaped recovery kernel (soc_urecov.S): S-mode handler walks the page
+  // table on a U-mode load/store page fault, and recovers a U-mode vector access fault
+  // at vstart=128 from the faulting base.
+  localparam logic [63:0] UREC_STAT        = 64'h0000_0000_8000_1010;
+  localparam logic [63:0] UREC_TLOG        = 64'h0000_0000_8000_5000;
+  localparam logic [63:0] UREC_OLD         = 64'h0000_0000_8000_2000;
+  localparam logic [63:0] UREC_NEW         = 64'h0000_0000_8000_2800;
+  localparam logic [63:0] UREC_PROBE_LOAD  = 64'h0000_0000_8000_4000;
+  localparam logic [63:0] UREC_PROBE_STORE = 64'h0000_0000_8000_6F00;
+  localparam logic [63:0] UREC_OUT         = 64'h0000_0000_8000_6000;
+  localparam logic [63:0] UREC_PT_L0       = 64'h0000_0000_8000_A000;
+  localparam logic [63:0] UREC_PASS        = 64'h5552_4543_4F56_5F4B;
   // The two result arrays the vector unit stores: A + B = 3 at DATA_ADDR + 0x800 and
   // A + 2B = 5 at DATA_ADDR + 0x200, eight elements each, written by vse64 and therefore in
   // memory with no cache in the way. These are what this testbench checks. A scalar copy of the
@@ -1996,6 +2008,36 @@ module tb_sxrv_soc;
     return (7 * e) % SN_ELEM;
   endfunction
 
+  // The Linux-shaped recovery kernel's inputs: OLD at 0x80002000 (256 binary64 values
+  // 0x1000+e), NEW at 0x80002800 (128 values 0x2000+e, which the retried vector load
+  // reads from element 128 at base 0x80002400), and the sentinel in the unmapped page
+  // that the scalar probe load must read after the handler maps it.
+  task automatic fill_urecov_inputs();
+    for (int unsigned e = 0; e < 256; e++) begin
+      @(negedge clk);
+      pre_we   = 1'b1;
+      pre_addr = UREC_OLD + 64'(e) * 64'd8;
+      pre_data = 64'h1000 + 64'(e);
+    end
+    for (int unsigned e = 0; e < 128; e++) begin
+      @(negedge clk);
+      pre_we   = 1'b1;
+      pre_addr = UREC_NEW + 64'(e) * 64'd8;
+      pre_data = 64'h2000 + 64'(e);
+    end
+    @(negedge clk);
+    pre_we   = 1'b1;
+    pre_addr = UREC_PROBE_LOAD;
+    pre_data = 64'h1234_5678_9ABC_DEF0;
+    @(negedge clk);
+    pre_we   = 1'b1;
+    pre_addr = UREC_PROBE_STORE;
+    pre_data = 64'h0;
+    @(negedge clk);
+    pre_we   = 1'b0;
+    $display("filled urecov OLD/NEW and the unmapped-page sentinel");
+  endtask
+
   // ---------------------------------------------------------------------------------------------
   // What a line coalescer would buy on this index, computed from the index and nothing else
   //
@@ -2240,6 +2282,117 @@ module tb_sxrv_soc;
       end
     end
     chk("the re-executed vector load preserved prestart and loaded the new body", bad == 0);
+  endtask
+
+  // Linux-shaped recovery: U-mode scalar load and store page faults are delegated to
+  // an S-mode handler that writes the leaf PTE, flushes the D$ and issues sfence.vma
+  // before returning to the same PC; a U-mode vector load access fault at vstart=128 is
+  // recovered by the same handler changing the base. The bench checks the three-entry
+  // trap log, both new PTEs, the probe store, the merged vector array and U-mode status.
+  task automatic run_urecov_kernel();
+    int unsigned i, bad;
+    logic [63:0] exp;
+    for (i = 0; i < max_cycles; i++) begin
+      @(negedge clk);
+      if (same_pc_count > 50) break;
+    end
+    chk("the urecov kernel reached its trap loop", same_pc_count > 50);
+    for (i = 0; i < 4000000; i++) begin
+      @(negedge clk);
+      if (vec_empty && (vec_count == 5'd0)) break;
+    end
+    chk("the vector queue drained after the urecov kernel", vec_empty && (vec_count == 5'd0));
+    peek_addr = UREC_STAT;
+    #1;
+    chk("the urecov kernel completed", peek_data == UREC_PASS);
+    peek_addr = FAIL_ADDR;
+    #1;
+    chk("the urecov kernel reported no failure code", peek_data == 64'd0);
+
+    // Trap log: three entries and no fourth.
+    peek_addr = UREC_TLOG;
+    #1;
+    chk("urecov trap 0 is cause 13 (load page fault)", peek_data == 64'd13);
+    peek_addr = UREC_TLOG + 64'd8;
+    #1;
+    chk("urecov trap 0 mepc is in the U-mode text page",
+        (peek_data >= 64'h0000_0000_8000_0000) && (peek_data < 64'h0000_0000_8000_1000));
+    peek_addr = UREC_TLOG + 64'd16;
+    #1;
+    chk("urecov trap 0 tval is the unmapped load address",
+        peek_data == UREC_PROBE_LOAD);
+    peek_addr = UREC_TLOG + 64'd24;
+    #1;
+    chk("urecov trap 0 recorded vstart = 0", peek_data == 64'd0);
+
+    peek_addr = UREC_TLOG + 64'd32;
+    #1;
+    chk("urecov trap 1 is cause 15 (store page fault)", peek_data == 64'd15);
+    peek_addr = UREC_TLOG + 64'd40;
+    #1;
+    chk("urecov trap 1 mepc is in the U-mode text page",
+        (peek_data >= 64'h0000_0000_8000_0000) && (peek_data < 64'h0000_0000_8000_1000));
+    peek_addr = UREC_TLOG + 64'd48;
+    #1;
+    chk("urecov trap 1 tval is the unmapped store address",
+        peek_data == UREC_PROBE_STORE);
+    peek_addr = UREC_TLOG + 64'd56;
+    #1;
+    chk("urecov trap 1 recorded vstart = 0", peek_data == 64'd0);
+
+    peek_addr = UREC_TLOG + 64'd64;
+    #1;
+    chk("urecov trap 2 is cause 5 (vector load access fault)", peek_data == 64'd5);
+    peek_addr = UREC_TLOG + 64'd72;
+    #1;
+    chk("urecov trap 2 mepc is in the U-mode text page",
+        (peek_data >= 64'h0000_0000_8000_0000) && (peek_data < 64'h0000_0000_8000_1000));
+    peek_addr = UREC_TLOG + 64'd80;
+    #1;
+    chk("urecov trap 2 tval is the end-of-memory beat",
+        peek_data == 64'h0000_0000_8100_0000);
+    peek_addr = UREC_TLOG + 64'd88;
+    #1;
+    chk("urecov trap 2 recorded vstart = 128", peek_data == 64'd128);
+    peek_addr = UREC_TLOG + 64'd96;
+    #1;
+    chk("urecov logged exactly three traps (fourth entry is zero)", peek_data == 64'd0);
+
+    // Both demand-mapped PTEs exist now, with PPN equal to the faulting page and U=1.
+    peek_addr = UREC_PT_L0 + 64'd32;   // VPN0 = 4
+    #1;
+    chk("urecov mapped page 4 with a U-mode RWXAD leaf",
+        peek_data == ((64'h80004 << 10) | 64'hD7));
+    peek_addr = UREC_PT_L0 + 64'd48;   // VPN0 = 6
+    #1;
+    chk("urecov mapped page 6 with a U-mode RWAD leaf",
+        peek_data == ((64'h80006 << 10) | 64'hD7));
+
+    // The retried scalar store landed in the freshly mapped page.
+    peek_addr = UREC_PROBE_STORE;
+    #1;
+    chk("urecov probe store completed after the page fault retry",
+        peek_data == 64'h55AA_55AA_55AA_55AA);
+
+    // Testbench's sentinel in page 4 is intact (the probe load read it).
+    peek_addr = UREC_PROBE_LOAD;
+    #1;
+    chk("urecov probe load page still holds the sentinel",
+        peek_data == 64'h1234_5678_9ABC_DEF0);
+
+    // The vector array: prestart elements 0..127 stay OLD, resumed 128..255 are NEW.
+    bad = 0;
+    for (int unsigned e = 0; e < 256; e++) begin
+      exp = (e < 128) ? (64'h1000 + 64'(e)) : (64'h2000 + 64'(e - 128));
+      peek_addr = UREC_OUT + 64'(e) * 64'd8;
+      #1;
+      if (peek_data !== exp) begin
+        if (bad == 0)
+          $display("  urecov OUT[%0d] = %016h, expected %016h", e, peek_data, exp);
+        bad++;
+      end
+    end
+    chk("the recovered vector load preserved prestart and loaded the new body", bad == 0);
   endtask
 
   // Interrupt/fault ordering, speculative VIQ kill on trap, and older-vector
@@ -2659,9 +2812,10 @@ module tb_sxrv_soc;
         (kernel_name != "chain") && (kernel_name != "indep") &&
         (kernel_name != "indep16") && (kernel_name != "smode") &&
         (kernel_name != "vs") && (kernel_name != "ctx") && (kernel_name != "trap") &&
-        (kernel_name != "irq") && (kernel_name != "order")) begin
+        (kernel_name != "irq") && (kernel_name != "order") &&
+        (kernel_name != "ulen") && (kernel_name != "urecov")) begin
       errors++;
-      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, gather, chain, indep, smode, vs, ctx, trap, irq, order)",
+      $display("  FAIL unknown kernel '%s' (smoke, stream, dual, pipe, len, ulen, gather, chain, indep, smode, vs, ctx, trap, irq, order, urecov)",
                kernel_name);
     end
 
@@ -2672,9 +2826,11 @@ module tb_sxrv_soc;
     preload(prog_hex, PROG_BASE);
     if (data_hex.len() != 0) preload(data_hex, DATA_ADDR);
     if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
-        (kernel_name == "len") || (kernel_name == "chain") || (kernel_name == "indep") ||
-        (kernel_name == "indep16") || (kernel_name == "smode"))
+        (kernel_name == "len") || (kernel_name == "ulen") || (kernel_name == "chain") ||
+        (kernel_name == "indep") || (kernel_name == "indep16") || (kernel_name == "smode"))
       fill_stream_inputs();
+    if (kernel_name == "urecov")
+      fill_urecov_inputs();
     if (kernel_name == "gather") begin
       fill_gather_inputs();
       report_gather_lines();
@@ -2690,6 +2846,8 @@ module tb_sxrv_soc;
       run_ctx_kernel();
     end else if (kernel_name == "trap") begin
       run_trap_kernel();
+    end else if (kernel_name == "urecov") begin
+      run_urecov_kernel();
     end else if (kernel_name == "irq") begin
       run_irq_kernel();
     end else if (kernel_name == "order") begin
@@ -2714,7 +2872,8 @@ module tb_sxrv_soc;
       chk("the scalar controls faulted: 2 traps, load page fault then store page fault",
           peek_data == SSTAT_EXPECT);
     end else if ((kernel_name == "stream") || (kernel_name == "len") ||
-                 (kernel_name == "indep") || (kernel_name == "indep16")) begin
+                 (kernel_name == "ulen") || (kernel_name == "indep") ||
+                 (kernel_name == "indep16")) begin
       // The loop kernel announces itself by reaching its own trap: there is no single result
       // element to poll, and polling one would race the analogue of eleven strips.
       run_stream_kernel(1'b0, 1'b0);
@@ -2804,6 +2963,21 @@ module tb_sxrv_soc;
       chk("authority: the smode image reaches S-mode", auth_priv_log != "");
       chk("authority: the smode image's sfence.vma reaches the port", auth_sfence_pulses > 0);
     end
+    if (kernel_name == "ulen") begin
+      // The long stream image mrets to U-mode with satp Bare, so it must show the M->U
+      // transition and never turn translation on.
+      chk("authority: the ulen image reaches U-mode", auth_priv_log == "U");
+      chk("authority: the ulen image never translates", auth_translate_cycles == 0);
+    end
+    if (kernel_name == "urecov") begin
+      // M->U, then U->S/S->U three times (two delegated page faults and one vector
+      // access fault), with translation live in U and S and sfence.vma issued by the
+      // handler on every demand PTE.
+      chk("authority: the urecov image turns translation on", auth_translate_cycles > 0);
+      chk("authority: the urecov image reaches U-mode and S-mode",
+          auth_priv_log == "USUSUSU");
+      chk("authority: the urecov handler issues sfence.vma", auth_sfence_pulses > 0);
+    end
     if ((kernel_name == "stream") || (kernel_name == "dual") || (kernel_name == "pipe") ||
         (kernel_name == "gather") || (kernel_name == "smoke")) begin
       // These run in M-mode with satp.Bare, so translation must stay off for the whole run and
@@ -2855,7 +3029,7 @@ module tb_sxrv_soc;
       $display("chain: frontier_refused=%0d of which_already_written=%0d holsu_out=%0d", refused,
                lost, `SXRV_HOLSU_OUT);
     end
-    if ((kernel_name == "stream") || (kernel_name == "len"))
+    if ((kernel_name == "stream") || (kernel_name == "len") || (kernel_name == "ulen"))
       $display("len: n=%0d cycles=%0d elements_per_cycle=%0d.%03d", SN_ELEM, cycles,
                cycles != 0 ? (sxrv_pkg::LANES * 0 + SN_ELEM) / cycles : 0,
                cycles != 0 ? ((SN_ELEM * 1000) / cycles) % 1000 : 0);

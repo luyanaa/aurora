@@ -87,6 +87,39 @@ _start:
     # used to need in a prelude of its own.
     li      t0, (3 << 13) | (3 << 9)
     csrs    mstatus, t0
+#ifdef UMODE
+    # Long user-mode stream: M-mode grants PMP permission for all memory, points mepc at the
+    # loop with MPP = U and mrets.  The same scalar sentinel and the same strip-mined loop then
+    # run with the privilege level at U for the whole kernel; any non-delegated trap is caught
+    # by u_trap and records (mcause << 32) | FAIL_TRAP_U before stopping.
+    li      t0, -1
+    csrw    pmpaddr0, t0
+    li      t0, 0x0F
+    csrw    pmpcfg0, t0
+    la      t0, u_trap
+    csrw    mtvec, t0
+    la      t0, umode_start
+    csrw    mepc, t0
+    csrr    t0, mstatus
+    li      t1, ~(3 << 11)
+    and     t0, t0, t1
+    csrw    mstatus, t0
+    mret
+    .balign 4
+u_trap:
+    csrr    t0, mcause
+    slli    t0, t0, 32
+    ori     t0, t0, 4
+    li      t1, FAIL_ADDR
+    sd      t0, 0(t1)
+    li      t1, DONE_ADDR
+    li      t2, DONE_MAGIC
+    sd      t2, 0(t1)
+    fence.i
+u_trap_spin:
+    j       u_trap_spin
+umode_start:
+#endif
     # A scalar sentinel first: if this fails, nothing after it is measuring the vector unit.
     li      t0, SCRATCH
     li      t1, 0x1234ABCD5678

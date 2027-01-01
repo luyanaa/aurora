@@ -5882,8 +5882,8 @@ What exists and what does not:
 | P2 item | what is evidenced today | what is not |
 |---|---|---|
 | Linux context switch | `soc-vs` (359 lines) proves mstatus.VS/sstatus.VS ownership, VS=Off trapping, user-mode vector CSR access, vector register/CSR save-and-restore across a context-shaped sequence, and nonzero `vstart`; `soc-smode` reaches S-mode with Sv39 translation and `sfence.vma`; `soc-ctx` 12 / 0 runs two U-mode tasks (A vl=8, 16 iterations; B vl=4, 24 iterations) that yield through ecall, with an M-mode handler saving scalar a0..a5, resume PC, vl/vtype and v1..v4 and mrets to the other task; the stored arrays (A 16×A / 16×B over 8 elements; B 24×B / 24×A over 4 elements with words 4..7 untouched) prove per-task vector state and vl across the repeated switches; 9 510 cycles, 633 accepts, 424 dispatches, no faults | no OS scheduler or Linux kernel, no S-mode/sret task switch, no independent vtype restoration (the handler saves vtype but reissues a fixed e64,m1 `vsetvli`), no FP/CSR full-context switch, and no claim of a task switch under a real thread library |
-| exception recovery | `soc-trap` 21 / 0 and `soc-irq` 41 / 0 check precise traps with nonzero `vstart` re-execution through a handler and ordering against older/younger scalar exceptions; `soc-order` 18 / 0 checks that a younger vector retire/store cannot overtake an older scalar page fault; `soc-ctx` adds ecall trap handling that saves/restores vector state and scalar context and returns with `mret`; `sim-hblsu-restart` 47 / 0 covers store restart against idempotent RAM, out-of-order BRESP, intermediate errors and serialization of non-idempotent bursts | the store-restart non-idempotent policy is unit-level and disabled in the backend/SoC; no Linux-grade recovery test with a translated page-table-walking kernel, vector fault recovery in U-mode, or a claim of Linux recovery until that is run |
-| user-mode long program | user-mode vector accesses exist in `soc-vs`; `soc-ctx` runs U-mode vector work across 40 task slices (16+24 iterations, 9 510 cycles, 633 accepts, 12 / 0) with ecall traps to a handler; `soc-len` runs 1K..64K elements in M-mode | no single long U-mode stream over 1K..64K elements (the 64K run is M-mode), no U-mode vector fault recovery, no OS preemption/time-slice test |
+| exception recovery | `soc-trap` 21 / 0 and `soc-irq` 41 / 0 check precise traps with nonzero `vstart` re-execution through a handler and ordering against older/younger scalar exceptions; `soc-order` 18 / 0 checks that a younger vector retire/store cannot overtake an older scalar page fault; `soc-ctx` adds ecall trap handling that saves/restores vector state and scalar context and returns with `mret`; `sim-hblsu-restart` 47 / 0 covers store restart against idempotent RAM, out-of-order BRESP, intermediate errors and serialization of non-idempotent bursts; `soc-urecov` 31 / 0 adds a U-mode Sv39 demand-paging test where delegated scalar load/store page faults reach an S-mode handler that writes the leaf PTE, flushes the write-back D$, issues `sfence.vma` and re-executes, plus a U-mode vector load access fault recovered at `vstart=128` (§21.66) | the store-restart non-idempotent policy is unit-level and disabled in the backend/SoC; the vector backend remains an untranslated physical-address master, so the vector fault in `soc-urecov` is a bus end-of-memory access fault rather than a translated PTE fault; no Linux kernel, process model or user-level re-execution of arbitrary page mappings; no claim of Linux recovery |
+| user-mode long program | user-mode vector accesses exist in `soc-vs`; `soc-ctx` runs U-mode vector work across 40 task slices (16+24 iterations, 9 510 cycles, 633 accepts, 12 / 0) with ecall traps to a handler; `soc-len` runs 1K..64K elements in M-mode; `soc-ulen` 11 / 0 runs the same strip-mined kernel in U-mode (M-mode sets PMP, `mret` to the loop, `mstatus.MPP=U`), 1K elements at 1 418 cycles and 64K elements at 55 744 cycles, with the authority log `priv M -> U translate=0`, `auth_priv_log == "U"` (§21.66) | no OS preemption/time-slice test, no S-mode/sret user return, no user-mode Sv39 page-table fault recovery inside the long stream (the `soc-ulen` image runs Bare), and no claim of a Linux user program |
 | segmented reduction + broadcast | attribution (§21.54.5) measures the cost the proposal targets: 222 034 `perm_cycles` of 234 364 VFU busy cycles (94.7 %), 0 `reduce_cycles`, 7 628 active elements over 234 364 busy cycles, with the per-query max/sum built from gather/slide butterflies | no segmented reduction instruction or execution mode, no broadcast within an 8-element segment, and no bench; the current `8 x 8` Softmax still emits per-query short-granule operations (`perm_cycles` is the measured basis, not a claim that the mode exists) |
 | pipelined tensor scheduling | `sim-mx-attn` measures DMA/MXU/RVV/SFU busy cycles and the six overlaps; the K-block chain defers store to the last block; VRF read conflict and issue-rate are measured (§21.62) | no segmented Softmax scheduling across chunks, no overlap of segment reduction with the next chunk's matrix pass; the attention run's matrix/vector overlap is the frame's own counters, not a pipeline schedule for the new mode |
 
@@ -5895,3 +5895,81 @@ replaces the per-query gather/slide chain whose 94.7 % permute share is the meas
 above.  The layout conversion from the key-major panel order is part of that design and
 must be measured separately; no throughput number is claimed before it is built and
 benchmarked.
+
+
+## 21.66 P2 Linux-shaped tests: U-mode long stream and page-table-walking recovery
+
+Both kernels are new assembly images under `verif/toolchain/soc/`, built by
+`scripts/build_soc_prog.sh` and driven by new `Makefile` targets.  The bench gains
+`run_urecov_kernel`, `fill_urecov_inputs`, and the `ulen` / `urecov` whitelist and
+dispatch entries in `verif/tb_sxrv_soc.sv`.
+
+**Long user-mode stream (`soc-ulen`).**  `soc_len.S` gains a `UMODE` preprocessor path:
+the M-mode prologue sets `pmpaddr0 = -1`, `pmpcfg0 = 0x0F`, points `mtvec` at a
+non-delegated-trap recorder, loads `mepc = umode_start`, clears `mstatus.MPP` and does
+`mret`.  With `-DUMODE` unset the image is still byte-identical to `soc_stream.hex`
+(checked by `make soc-prog-len`).  Two images are built: `soc_ulen1k` (1K elements,
+addresses `0x8000_2000/0x8000_4000/0x8000_6000`) and `soc_ulen64k` (`-DNSTRIP=256` over
+`0x8010_0000/0x8020_0000/0x8030_0000`).
+
+| program | elements | cycles | elements/cycle | checks | authority log | log |
+|---|---|---|---|---|---|---|
+| `soc_ulen1k` | 1 024 | 1 418 | 0.722 | 11 / 0 | `M -> U`, `translate=0`, `priv=U` | `/tmp/opencode/verify/soc_ulen1k.log` |
+| `soc_ulen64k` | 65 536 | 55 744 | 1.175 | 11 / 0 | `M -> U`, `translate=0`, `priv=U` | `/tmp/opencode/verify/soc_ulen64k.log` |
+
+Commands (`build/obj_soc/sim_soc` built by `make soc-build`, rc=0, Verilator 75.9 s):
+
+```
+./build/obj_soc/sim_soc +prog=verif/toolchain/golden/soc_ulen1k.hex +kernel=ulen +n=1024 +osd=4 \
+  +abase=0x80002000 +bbase=0x80004000 +cbase=0x80006000          # rc=0, checks=11 errors=0
+./build/obj_soc/sim_soc +prog=verif/toolchain/golden/soc_ulen64k.hex +kernel=ulen +n=65536 +osd=4 \
+  +abase=0x80100000 +bbase=0x80200000 +cbase=0x80300000 +max_cycles=8000000  # rc=0, checks=11 errors=0
+```
+
+The bench checks every C[i] == 3i in binary64, the trap-loop termination, vector-queue
+drain, `auth_priv_log == "U"` and `auth_translate_cycles == 0`.  This is a single long
+U-mode strip-mined program, not a Linux process: it runs in Bare translation, has no
+page table, no preemption and no scheduler.
+
+**Page-table-walking exception recovery (`soc-urecov`).**  `soc_urecov.S` builds Sv39
+identity page tables in M-mode (`PT_ROOT=0x8000_C000`, `PT_L1=0x8000_B000`,
+`PT_L0=0x8000_A000`), maps the user text page (0x8000_0000, U|R|W|X|A|D) and data/flag
+pages U=1, leaves pages 4 and 6 invalid, maps page 5 (trap log), page 8 (the S-mode
+handler, U=0) and page 10 (the L0 page itself, U=0) for S-mode access, delegates
+instruction/load/store access faults and all page faults (`medeleg` bits 1,5,7,12,13,15)
+to S-mode, sets `stvec` to `urecov_handler`, enables Sv39 in `satp`, sets `mstatus.SUM`,
+and `mret`s to U-mode.  Three U-mode faults then exercise the handler:
+
+1. scalar load from unmapped VA `0x8000_4000` (cause 13, load page fault): handler
+   computes VPN0 from `stval`, writes leaf `(PPN<<10)|0xD7` into `PT_L0`, flushes the D$
+   (`fence rw, rw` + `fence.i`), issues `sfence.vma` and `sret`; the retried load reads
+   the sentinel `0x1234_5678_9ABC_DEF0`;
+2. scalar store to unmapped VA `0x8000_6F00` (cause 15, store page fault): same path,
+   and the probe store lands `0x55AA_55AA_55AA_55AA` in the freshly mapped page;
+3. vector load with base `0x80FF_FC00` (VL=256, e64): its beat at element 128 is
+   `0x8100_0000`, one byte past the SoC memory, giving load access fault cause 5 with
+   `vstart=128`.  The S-mode handler records the trap, sets `a0 = 0x8000_2400` and
+   `sret`s; hardware resumes at element 128, so elements 0..127 keep the preloaded OLD
+   values `0x1000+e` and 128..255 read NEW `0x2000+e`.
+
+Measured (`./build/obj_soc/sim_soc +prog=verif/toolchain/golden/soc_urecov.hex
++kernel=urecov +osd=4 +max_cycles=4000000`, rc=0, log
+`/tmp/opencode/verify/soc_urecov.log`): `checks=31 errors=0`, 17 901 cycles, 12 accepts,
+4 dispatches, 1 fault.  Authority trace:
+
+```
+[13029] authority: satp.PPN=00008000c mprv=0 mpp=U sum=1 mxr=0
+[13068] authority: priv M -> U, translate=0 asid=0
+[13109] authority: priv U -> S, translate=1 asid=0
+...
+authority: priv=USUSUSU translate_cycles=4831 sfence=3 satp_ppn=00008000c mprv=0
+```
+
+The bench checks all three trap log entries (cause, mepc in the user text page, tval,
+vstart), the two demand-written PTEs, the probe store, the sentinel read, the 256-element
+merged vector array, the U-mode status word `0x5552_4543_4F56_5F4B` and the empty
+failure word.  The authority transition string is `USUSUSU` with 4 831 translated cycles
+and 3 `sfence.vma` pulses.  Honest limitation: the vector backend is an untranslated
+physical-address master (§15, `soc-smode`), so the vector fault here is an end-of-memory
+bus access fault recovered at `vstart=128` from the scalar base register, **not** a vector
+Sv39 page fault; and this is a hand-built kernel, not Linux.
