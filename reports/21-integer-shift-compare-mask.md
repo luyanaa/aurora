@@ -6523,33 +6523,50 @@ puts two register boundaries in the wakeup/selection loop:
 * **W1 --- ready registration.**  Per-entry `ready_q` captures that eligibility at the edge.  A
   wakeup therefore becomes visible to selection in the following cycle, and no completion or
   chain path reaches dispatch combinationally.
-* **S0 --- local oldest per group.**  Each group picks the oldest ready entry for port 0
-  (`grp_*`) and the oldest ready entry in a different function unit for port 1 (`grp1_*`).
-  Keeping the second local winner lets two ready operations sitting in the same four-entry group
-  occupy both ports.
-* **S1 --- global select.**  Port 0 takes the oldest group winner while avoiding the function
-  unit of a held port-1 request; port 1 takes the oldest group winner in a different function
-  unit, excluding a held port-0 function unit, a duplicate of the port-0 winner and a
-  writeback-WAR-blocked entry.  S1 builds the D0 request payload from the winning entries.
+* **S0 --- local oldest per group.**  Each group of `GROUP = 4` entries picks the oldest ready
+  entry from registered `ready_q` for port 0 (`grp_*`) and the oldest ready entry in a different
+  function unit for port 1 (`grp1_*`).  Keeping the second local winner lets two ready operations
+  sitting in the same four-entry group occupy both ports.  S0 excludes only entries already
+  reserved by the registered D0 state (`d0_reserved_c`); it does not depend on the current-cycle
+  S1 result.  The winners, their ages and their WAR flags are captured in the `s0_*_q` register
+  at the edge, which is the S0/S1 boundary.
+* **S1 --- global select.**  S1 reads the registered local winners (`s0_*_q`) and first
+  revalidates each candidate: it must still hold `ready_q`, `ent.valid`, not be completed,
+  dispatched or reserved by registered D0.  A candidate that entered D0 at the preceding edge
+  is therefore dropped, and the registered second local winner stands in for its group.  S1 then
+  picks port 0 (oldest group winner avoiding the function unit of a held port-1 request) and
+  port 1 (oldest group winner in a different function unit, excluding a held port-0 function
+  unit, the port-0 winner, and a writeback-WAR-blocked entry).  It compares the ages and WAR
+  flags captured with the S0 snapshot, which are still valid in S1: relative age order is
+  invariant as the head retires, and WAR blocks only clear as older memory operations retire.
+  S1 builds `sel_new_req` from the winning entries.
 * **D0 --- dispatch register.**  `d0_valid_q`, `d0_idx_q` and `d0_req_q` are registers; the
   unit-facing `disp_valid_o`, `disp_req_o` and `disp_fire_o` come from them.  Cancel is computed
-  in its own combinational block from the entry state, held/can separately, so a cancelled D0
-  slot cannot feed back into its own selection; flush/kill clears W1 and D0.
+  in its own combinational block from the entry state, `held`/`can` separately, so a cancelled
+  D0 slot cannot feed back into its own selection; flush/kill clears W1, S0 and D0.
 
-S0 and S1 remain combinational within the same cycle between the `ready_q` and `d0_q` register
-boundaries; there is no separately registered S1 stage and no superscalar wakeup bypass in this
-pass.  That keeps the state additions small and allowed the attention and short-vector programs
-to be measured before deciding whether another stage is worth its extra cycle.
+S0 and S1 now have an independent register boundary: `ready_q` (W1) feeds S0, `s0_*_q` is the
+registered S0 result, S1 is combinational between `s0_*_q` and `d0_req_q`, and `d0_*_q` is the
+D0 output.  There is no S1-to-S0 combinational path (the earlier version fed S0/D0 current-cycle
+state back into S0 and pushed the generic path to 307 levels); the only same-edge overlap is a
+candidate chosen into D0 while S0 had also captured it, resolved by S1 revalidation and the
+second local winner.  No superscalar wakeup bypass is added in this pass.  The extra dispatch
+stage costs the short-vector program 20 cycles (below); the attention baseline is measured in
+the same bench below.
 
 ### 21.71.1 Verification and measured latency
 
 `tb_sxrv_viq` is **27 / 0** after changing its expectations from same-cycle dispatch to an explicit
-budget: a completion releases the consumer through W1, S0/S1 and D0 within **4 cycles** (the bench
+budget: a completion releases the consumer through W1, S0, S1 and D0 within **4 cycles** (the bench
 waits for the offer and then the dispatched bit), and a chainable consumer reaches the unit within
 **6 cycles** without the producer completing.  `tb_sxrv_sequencer` is **354 checks, 0 errors,
-3 309 cycles**; its T3 dual-issue case waits 3 cycles for the D0 registers to fill and still sees a
+3 331 cycles** on the current RTL; the same bench with the previous VIQ (`ebeb323` selection,
+`/tmp/opencode/viq_ebeb323.sv`, all other RTL and the bench unchanged) is **354 / 0, 3 311
+cycles**, so the independent S0 register boundary costs **+20 cycles (+0.60 %)** on the
+short-vector suite.  Its T3 dual-issue case waits for the D0 registers to fill and still sees a
 dual-dispatch cycle, and T6 checks the chain's dispatch-time spacing against the HBLSU latency.
-`make lint` is rc 0.
+The T3 wait budget is 5 cycles in the current bench, which matches the extra registered S0
+stage.  `make lint` is rc 0.
 
 ### 21.71.2 Generic mapping of the selection slice
 
@@ -6558,36 +6575,52 @@ pipeline change (same read_slang/techmap/ltp flow as §21.44.3; logs
 `ppa/logs/rename_group_viq_ready_wrap_d4.log`, `..._d16.log`, `..._d16_p192.log`; table
 `ppa/results/rename_group_generic.csv`):
 
-| slice | cells (before -> after) | FFs (before -> after) | generic levels (before -> after) |
+| slice | pre-VIQ cells / FFs / levels | first pipeline (shared S0/S1) | final (independent S0 boundary) |
 |---|---:|---:|---:|
-| `viq_ready_wrap_d4` | 40 649 -> 51 412 | 3 221 -> 4 535 | 102 -> 143 |
-| `viq_ready_wrap_d16` | 173 122 -> 185 577 | 12 825 -> 14 157 | 174 -> 266 |
-| `viq_ready_wrap_d16_p192` | 306 914 -> 319 369 | 16 921 -> 18 253 | 174 -> 266 |
+| `viq_ready_wrap_d4` | 40 649 / 3 221 / 102 | 51 412 / 4 535 / 143 | 51 530 / 4 543 / **98** |
+| `viq_ready_wrap_d16` | 173 122 / 12 825 / 174 | 185 577 / 14 157 / 266 | 186 608 / 14 229 / **198** |
+| `viq_ready_wrap_d16_p192` | 306 914 / 16 921 / 174 | 319 369 / 18 253 / 266 | 320 400 / 18 325 / **198** |
 
-The RAT rows are unchanged (`sxrv_rat` 95 494 / 704 / 110).  The queue's state grows by the
-`ready_q` bitmap and D0 payload registers, and the generic longest path now runs from `head`
-through age ordering, group local oldest, global select and the D0 request payload: 266 generic
-levels at D16, because S0 and S1 share one cycle.  This is a structural host-mapping number, not
-a frequency claim (no target Liberty/SDC exists here); it says the pipeline did not shorten the
-selection combinational cone by itself.  Registering S0/S1 separately would cut that path at the
-cost of another dispatch cycle and another retirement/invalidation stage, and is left as the
-next step rather than claimed here.
+The RAT rows are unchanged (`sxrv_rat` 95 494 / 704 / 110).  An intermediate S0-registered
+version that still let current-cycle D0/S1 state feed S0 reached **307 levels** at D16 (logging
+in `/tmp/opencode/rename_group_s0reg.log`); removing that combinational feedback alone took it to
+229, and also registering the S0 candidate ages and WAR flags took it to the **198** listed here
+(logs `ppa/logs/rename_group_viq_ready_wrap_d4.log`, `..._d16.log`, `..._d16_p192.log`; table
+`ppa/results/rename_group_generic.csv`).  The D4 wrapper is now 4 levels below the pre-VIQ
+baseline; D16 recovered 68 of the 92 levels it rose above the 174-level baseline and remains
+24 levels above it.  The critical path at D16 runs from `mxstream_status_i` through `mx_ready_c`,
+`d0_cancel_c` and `disp_valid_o`/`disp_fire_o` into the cross-port function-unit exclusion and
+the selected-request payload at `d0_req_q`.  It no longer includes the old S1-to-S0 feedback nor
+a head-to-age rescan in S1.  This is a structural host-mapping number, not a frequency claim (no
+target Liberty/SDC exists here).
 
 ### 21.71.3 Measured program impact
 
-On the attention program at NKEY 24, HD 8, NQ 8, NVT 2 (plain + causal, 36 / 0; identity 8/8 map
-and unchanged geometry), the final RTL measures **326 920 cycles** against **326 544 cycles** at
-`0234aaa` (`attn_old_nvt2.log`), **+376 cycles (+0.115 %)**.  The same final run on the small 16/8
-map is also 326 920 cycles with `publish=44 evict=18 alloc_stall=18 recall=0`.  `mxu_busy` rises
-14 814 -> 15 640 (+826) while bridge bytes (75 776) and commits (36) are identical, so the delta
-is dispatch timing, not matrix work; the vector-side active/issued/mask counts are identical
-(8 012 / 59 648 / 164) and `viq_raw_stall` changes 317 406 -> 317 484.  The short-vector suite
-runs 3 309 cycles with the pipeline and the sequencer T3/T6 checks above; there is no
-short-vector baseline in the same bench shape recorded before the change, so the dispatch budgets
-(4 cycles completion-to-offer, 6 cycles chain) are the direct latency evidence.
+Both program measurements now use the same bench and the same fixed lane RTL (`sxrv_lane`
+drain/SFU port gating), with only `sxrv_viq.sv` swapped between `ebeb323` and the current RTL:
+
+* **Short vectors.**  `tb_sxrv_sequencer` is **354 / 0, 3 331 cycles** on the current RTL against
+  **354 / 0, 3 311 cycles** with the previous VIQ, **+20 cycles (+0.60 %)**.  This includes the
+  T3/T6 dispatch checks above and is the same-bench before/after baseline that the earlier
+  3 309-cycle entry lacked.
+* **Attention, small 16/8 map, NKEY 24, HD 8, NQ 8, NVT 8 (NDV 64, plain + causal).**  The
+  previous-VIQ binary runs **36 / 0, 855 530 cycles** with `mxu_busy=19 914`,
+  `bridge_bytes=229 376`, `commits=108`, `publish=140 evict=92 recall=8 alloc_stall=92`; the
+  current RTL runs **36 / 0, 856 126 cycles** with the same `mxu_busy`, bridge bytes, commits
+  and tile-map counters.  The delta is **+596 cycles (+0.070 %)**, and the unchanged MXU busy
+  count and identical engine/transition counts (`rvv_active_elem=10 316`,
+  `rvv_issued_granules=96 512`, `rvv_masked_elem=164`, `rvv_tail_cycles=174 265`) show it is
+  dispatch timing, not matrix work.  The vector-side attribution moves slightly with the extra
+  dispatch stage: `viq_raw_stall` 835 976 -> 836 296, `layout_gather_cycles` 438 106 -> 438 170,
+  `layout_slide_cycles` 355 604 -> 355 652, `perm_source_wait` 16 640 -> 16 752, `sfu_wait_cycles`
+  1 025 -> 1 009, `mxu_wait_rvv` 2 064 -> 2 058.  Both logs are the same bench shape:
+  `attn_baseline_oldviq_small_nvt8.log` and `attn_final_small_nvt8.log`.
+* The earlier `NVT=2` comparison against `0234aaa` in this section was made with the
+  pre-batching bench and without the fixed lane; it is superseded by the same-bench NVT8
+  baseline above.
 
 Accumulator logical/physical decoupling, NDV64/NDV128 and the tile-map spill/batching measurements
-are in [`16`](16-nonlinear-and-matrix.md) §16.26.  New logs:
-`attn_id8_8x8_nvt2_final.log`, `attn_id8_8x8_nvt4_final.log`, `attn_small_16x8_nvt8_final.log`,
-`attn_full_32x16_nvt16_final.log`, `viq_settled.log`, `seq_settled_run.log`,
-`rename_group_pipe.log`.
+are in [`16`](16-nonlinear-and-matrix.md) §16.26.  Current validation logs:
+`viq_final.log`, `seq_oldviq_bench_build.log`, `seq_oldviq_bench_run.log`, `seq_final_build.log`,
+`seq_final_run.log`, `attn_baseline_oldviq_small_nvt8.log`, `attn_final_small_nvt8.log`,
+`attn_final_full_nvt16.log`, `attn_final_small_nvt16.log`, `rename_group_s0reg2.log`.

@@ -944,10 +944,13 @@ module sxrv_lane #(
       rd_reg[P_DRN]  = $clog2(REGS)'(drain_reg_i);
       rd_elem[P_DRN] = EW'(drain_base + (OP_PORTS) * (WORD_BITS / EBITS));
     end
-    // Dedicated SFU read port: always presented (independent of drain/VFU).  The
-    // groupscore query port 5 gates it by source readiness; the bank arbiter gives
-    // drain first, then SFU, then the VFU ports, so a conflict simply retries.
-    rd_en[SFU_PORT]   = sfu_rd_en_m && !flush_i;
+    // Dedicated SFU read port: independent of the datapath, but held off while a drain owns the
+    // four datapath ports.  A drain beat reads all four words in one shot and has no retry
+    // handshake: if the SFU port were granted a bank that aliased one of those four words, that
+    // word's read would be denied and the HBLSU would advance past a beat whose data never
+    // arrived.  The SFU side has a retry handshake (accept is the grant), so yielding its
+    // request for the drain cycle costs it a retry rather than the store its beat.
+    rd_en[SFU_PORT]   = sfu_rd_en_m && !drain_en_i && !flush_i;
     rd_reg[SFU_PORT]  = sfu_rd_reg_m;
     rd_elem[SFU_PORT] = sfu_rd_elem_m;
   end

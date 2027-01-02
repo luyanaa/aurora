@@ -3340,33 +3340,70 @@ bench is **10 759 / 0**, and `make sim-mx` now runs both decoupled maps plus the
 
 `verif/tb_sxrv_mx_attn.sv` now takes 5-bit ids, `NVT` up to 16 and `NDV = 8 * NVT`; the two
 phases (plain + causal) are 36 / 0 each.  Geometry is NQ = 8, HD = 8, NKEY = 24, native layout,
-NKEY chunks in the plain path; all runs use the final RTL and `-O3` binaries.  `cycles` is plain +
-causal combined and tile-map counters are the final cumulative values.
+three NKEY chunks of 8 in the plain and causal paths; all runs use the final RTL and `-O3`
+binaries.  `cycles` is plain + causal combined and tile-map counters are the cumulative values.
 
-| logical / physical | NVT | NDV | cycles | `mxu_busy` | bridge bytes | commits | publish / evict / recall / alloc_stall | checks |
-|---|---:|---:|---:|---:|---:|---:|---|---|
-| 8 / 8 identity | 4 | 32 | 502 862 | 17 020 | 126 976 | 60 | 76 / 42 / 0 / 42 | 36 / 0 |
-| 16 / 8 small | 2 | 16 | 326 920 | 15 640 | 75 776 | 36 | 44 / 18 / 0 / 18 | 36 / 0 |
-| 16 / 8 small | 4 | 32 | 502 862 | 17 020 | 126 976 | 60 | 76 / 42 / 0 / 42 | 36 / 0 |
-| 16 / 8 small | 8 | 64 | 855 520 | 19 914 | 229 376 | 108 | 140 / 92 / 8 / 92 | 36 / 0 |
-| 32 / 16 full | 8 | 64 | 855 386 | 19 780 | 229 376 | 108 | 140 / 90 / 0 / 90 | 36 / 0 |
-| 32 / 16 full | 16 | 128 | 1 559 938 | 25 434 | 434 176 | 204 | 268 / 188 / 8 / 188 | 36 / 0 |
+Batching is explicit in the bench so the small map can reach NDV 128 without widening its
+physical pool or mechanically enlarging the matrix arrays:
+
+* `batch_size` defaults to `nvt` (one pass).  If `nvt + 1 > MX_NTILES` it picks the largest
+  divisor of `nvt` that leaves one logical id for the score accumulator (`b + 1 <= MX_NTILES`);
+  `+BATCH=` overrides it and is rejected with a fatal if it does not divide `nvt` or leaves no
+  legal score id (measured `+NVT=16 +BATCH=7` stops before simulation with the explicit
+  message).  `nbatches = nvt / batch_size`.  Small 16/8 with `NVT=16` therefore selects
+  `batch=8 nbatches=2`; the full 32/16 map keeps `batch=16 nbatches=1`.
+* Value tiles inside the active batch map to logical ids `0..batch_size-1` and the score
+  accumulator uses id `batch_size`; this is the old mapping when `batch_size == nvt`.  Each
+  batch pass reruns the chunk setup/zero, scores/softmax and value passes for its value tiles,
+  then flushes those value logical ids before the next batch reuses them.  Output, score, debug
+  and guard memory remain indexed by the global value tile `t = cur_batch_base + j`, and the
+  panel-commit check becomes `2 * nch * (nbatches * 2 * nkb + 2 * nvt)` because the score
+  passes are repeated per batch while the total value passes stay `2 * nvt`.
+
+Attention debugging also exposed an HBLSU-drain/SFU read-port conflict in `sxrv_lane`: a drain
+beat reads four words on the datapath ports 0..3 in one cycle and advances without a per-read
+retry, while the SFU port had higher bank priority on those ports.  A conflicting SFU read could
+deny one drain word and wedge the store.  `sxrv_lane` now holds off `rd_en[SFU_PORT]` while
+`drain_en_i` is active (the SFU side has an accept/retry handshake), fixing the deadlock.
+`tb_sxrv_lane` is **166 / 0** and `make lint` is rc 0 with this change; every attention run
+below is 36 / 0.
+
+| logical / physical | NVT | NDV | batch / passes | cycles | `mxu_busy` | bridge bytes | commits | publish / evict / recall / alloc_stall | checks |
+|---|---:|---:|---|---:|---:|---:|---:|---|---|
+| 16 / 8 small | 2 | 16 | 2 / 1 | 327 142 | 15 640 | 75 776 | 36 | 44 / 18 / 0 / 18 | 36 / 0 |
+| 8 / 8 identity | 2 | 16 | 2 / 1 | 327 142 | 15 640 | 75 776 | 36 | 44 / 18 / 0 / 18 | 36 / 0 |
+| 16 / 8 small | 4 | 32 | 4 / 1 | 503 212 | 17 020 | 126 976 | 60 | 76 / 42 / 0 / 42 | 36 / 0 |
+| 8 / 8 identity | 4 | 32 | 4 / 1 | 503 212 | 17 020 | 126 976 | 60 | 76 / 42 / 0 / 42 | 36 / 0 |
+| 16 / 8 small | 8 | 64 | 8 / 1 | 856 126 | 19 914 | 229 376 | 108 | 140 / 92 / 8 / 92 | 36 / 0 |
+| 32 / 16 full | 8 | 64 | 8 / 1 | 855 992 | 19 780 | 229 376 | 108 | 140 / 90 / 0 / 90 | 36 / 0 |
+| 16 / 8 small | 16 | 128 | 8 / 2 | 1 701 870 | 39 924 | 458 752 | 216 | 280 / 184 / 16 / 184 | 36 / 0 |
+| 32 / 16 full | 16 | 128 | 16 / 1 | 1 561 056 | 25 434 | 434 176 | 204 | 268 / 188 / 8 / 188 | 36 / 0 |
+
+Same-bench before/after baseline for the VIQ independent S0 stage on the small 16/8 map at NVT 8
+(NDV 64): the previous VIQ (`ebeb323`) with the current bench and fixed lane measures **36 / 0,
+855 530 cycles** against **856 126 cycles** on the final RTL, **+596 cycles (+0.070 %)**; the
+`mxu_busy` (19 914), bridge bytes (229 376), commits (108) and tile-map counters
+(140 / 92 / 8 / 92) are identical, so the delta is dispatch timing, not matrix work (see
+[`21`](21-integer-shift-compare-mask.md) §21.71.3).
 
 NDV64 (NVT = 8, nine live logical accumulators: eight value tiles plus the score tile) passes in
 both maps.  The small 16/8 map pays only two extra evictions, eight recalls and 134 cycles
-(+0.016 %) over the full 32/16 map at the same geometry; `mxu_busy` is 19 914 against 19 780.
-The full 32/16 map carries NDV128 (NVT = 16, 17 live values) at 36 / 0, with 268 publications,
-188 evictions, 8 recalls and 188 allocation-stall cycles over 1 559 938 cycles.
+(+0.0157 %) over the full 32/16 map at the same geometry; `mxu_busy` is 19 914 against 19 780.
+The full 32/16 map carries NDV128 (NVT = 16, 17 live values) in a single pass at 36 / 0, with
+268 publications, 188 evictions, 8 recalls and 188 allocation-stall cycles over 1 561 056
+cycles.  The maximum `|P error|` is 2.235e-08 and the maximum `|output error|` is 2.073e-05 in every run,
+matching the reference.
 
-The small 16/8 map does **not** support NDV128 as a single-pass attention program: it has 16
-logical ids and 10 resident slots (8 homes + 2 shadows), while the kernel needs 17 live values
-(16 value tiles + score).  In the 16/8 binary `+NVT=16` the setup phase stops at the 11th resident
-`vmzero`: `wait_idle` reports `timed out after 200000 cycles (busy=1 empty=0)` and the run was
-stopped (log `attn_small_16x8_nvt16_final.log`).  NDV128 on the small map needs either a batching
-schedule that releases/flushes a group of value tiles and reuses ids before the score pass, or a
-physical pool large enough to hold the extra home/shadow; it is a measured capacity boundary, not
-a silent wrong result.  The 16 logical ids also cannot name the 17th live value simultaneously,
-so batching alone must reuse/free an id or the score must move into a freed value tile.
+The small 16/8 map reaches **NDV128 at 36 / 0** with the two-pass schedule (`batch=8 nbatches=2`,
+geometry print confirmed): 17 live values cannot be named and held at once on 16 logical ids and
+10 resident slots (8 homes + 2 shadows), so the batch flushes and reuses its eight value ids
+around the score id.  It measures **1 701 870 cycles** against **1 561 056** for the full
+single-pass map, **+140 814 cycles (+9.02 %)**, because the score/softmax passes are recomputed
+for each batch (commits 216 against 204, bridge bytes 458 752 against 434 176, `mxu_busy` 39 924
+against 25 434, recalls 16 against 8, allocation stalls 184 against 188, evictions 184 against
+188).  This replaces the earlier capacity boundary (the single-pass `+NVT=16` run used to stop at
+the 11th resident `vmzero` with a `wait_idle` timeout); the batching schedule is a measured
+program-level solution rather than an enlarged physical pool.
 
 ### 16.26.4 MXU physical direction before enlarging the array
 
@@ -3398,8 +3435,8 @@ Array:
    widening the array.  Section 16.8.1's measured residency schedule already shows the tile loop
    is dominated by operand delivery and control, not by adding more rows.
 
-All verification logs for this section: `attn_id8_8x8_nvt4_final.log`,
-`attn_small_16x8_nvt2_final.log`, `attn_small_16x8_nvt4_final.log`,
-`attn_small_16x8_nvt8_final.log`, `attn_full_32x16_nvt8_final.log`,
-`attn_full_32x16_nvt16_final.log`, `attn_small_16x8_nvt16_final.log`, and
-`sim_mx_settled.log` / `viq_settled.log` / `seq_settled_run.log` / `lint_settled.log`.
+All verification logs for this section: `attn_final_id8_nvt2.log`,
+`attn_final_id8_nvt4.log`, `attn_final_small_nvt2.log`, `attn_final_small_nvt4.log`,
+`attn_final_small_nvt8.log`, `attn_final_full_nvt8.log`, `attn_final_full_nvt16.log`,
+`attn_final_small_nvt16.log`, `attn_baseline_oldviq_small_nvt8.log`, `tb_sxrv_lane`
+(`lane_final_run.log`) and `make lint` (`lint_final.log`).

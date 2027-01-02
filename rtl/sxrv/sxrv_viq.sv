@@ -217,12 +217,33 @@ module sxrv_viq #(
   logic                 d0_valid_q [PORTS];
   logic [IDX_W-1:0]     d0_idx_q [PORTS];
   sxrv_pkg::disp_req_t  d0_req_q [PORTS];
+  // S0 stage register: per-group local oldest winners (port-0 candidate and the
+  // different-function-unit second candidate) captured between S0 and S1.
+  logic                 s0_valid_q [NGRP];
+  logic [IDX_W-1:0]     s0_idx_q [NGRP];
+  logic                 s0_1_valid_q [NGRP];
+  logic [IDX_W-1:0]     s0_1_idx_q [NGRP];
+  // S0 also captures the candidate ages and WAR flags. Relative age order of live entries is
+  // invariant as the head retires, and WAR only clears, so S1 can compare with these registered
+  // values instead of rebuilding an age-ordered scan from the current head.
+  logic [CNT_W-1:0]     s0_age_q [NGRP];
+  logic [CNT_W-1:0]     s0_1_age_q [NGRP];
+  logic                 s0_war_q [NGRP];
+  logic                 s0_1_war_q [NGRP];
+  // S1's view of the registered S0 candidates after re-checking that each is still live.
+  logic                 s0p_valid_c [NGRP];
+  logic [IDX_W-1:0]     s0p_idx_c [NGRP];
+  logic [CNT_W-1:0]     s0p_age_c [NGRP];
+  logic                 s0s_valid_c [NGRP];
+  logic [IDX_W-1:0]     s0s_idx_c [NGRP];
+  logic [CNT_W-1:0]     s0s_age_c [NGRP];
   logic                 is_mx_start [DEPTH];
   logic                 is_mx_vmmacc [DEPTH];
   logic                 is_mx_wait [DEPTH];
   logic                 mx_older_start [DEPTH];
   logic                 mx_fault_c [DEPTH];
   logic                 mx_hold_c [DEPTH];
+  logic                 mx_ready_c [DEPTH];
   logic                 mx_panel_c [DEPTH];
   logic [3:0]           mx_cause_c [DEPTH];
   logic                 mxwait_head_complete, mxwait_head_fault;
@@ -438,6 +459,7 @@ module sxrv_viq #(
       end
       mx_fault_c[i] = 1'b0;
       mx_hold_c[i]  = 1'b0;
+      mx_ready_c[i] = 1'b0;
       mx_panel_c[i] = 1'b0;
       mx_cause_c[i] = 4'd2;
       if (is_mx_vmmacc[i]) begin
@@ -459,6 +481,7 @@ module sxrv_viq #(
           mx_hold_c[i] = 1'b1;
         end else begin
           mx_panel_c[i] = mxstream_status_i[ent[i].instr[30:28]].panel_id;
+          mx_ready_c[i] = 1'b1;
         end
       end
     end
@@ -516,7 +539,7 @@ module sxrv_viq #(
       if (ent[i].fault_imm) elig_c[i] = 1'b0;
       // A stream consumer neither jumps the stream sequence nor enters the MXU while its logical
       // A/B pair is still being produced; a stream fault completes at the head as a precise fault.
-      if (is_mx_vmmacc[i] && (mx_hold_c[i] || mx_fault_c[i])) elig_c[i] = 1'b0;
+      if (is_mx_vmmacc[i] && !mx_ready_c[i]) elig_c[i] = 1'b0;
       // Barrier: younger entries wait for the oldest live fence. Ages are unique within
       // the window [head, head+count), so this compares exactly - no wrap, no window
       // argument, and every fence in the queue is represented, not just the first.
@@ -594,7 +617,10 @@ module sxrv_viq #(
   // S0: each group of GROUP entries computes the local oldest ready entry for port 0
   // (`grp_*`) and the local oldest ready entry in a different function unit for port 1
   // (`grp1_*`). Keeping the second local winner is what lets two ready operations that happen
-  // to sit in the same slot group still dispatch on both ports in one cycle.
+  // to sit in the same slot group still dispatch on both ports in one cycle. The results are
+  // registered in `s0_*_q`; S1 reads that register, so S0 and S1 are separate stages. S0 only
+  // excludes entries already reserved by registered D0 state; a candidate selected into D0 at
+  // the same edge is revalidated and replaced by the second winner (or dropped) in S1 next cycle.
   always_comb begin
     for (int unsigned g = 0; g < NGRP; g++) begin
       logic             found0, found1;
@@ -654,8 +680,7 @@ module sxrv_viq #(
       if (d0_valid_q[p]) begin
         d0_cancel_c[p] = !ent[d0_idx_q[p]].valid || completed[d0_idx_q[p]] ||
                          dispatched[d0_idx_q[p]] ||
-                         (is_mx_vmmacc[d0_idx_q[p]] &&
-                          (mx_hold_c[d0_idx_q[p]] || mx_fault_c[d0_idx_q[p]]));
+                         (is_mx_vmmacc[d0_idx_q[p]] && !mx_ready_c[d0_idx_q[p]]);
       end
     end
   end
@@ -666,9 +691,32 @@ module sxrv_viq #(
     end
   end
 
-  // S1: global select from the per-group local winners into the D0 dispatch registers.
-  // For a group whose oldest entry is in the excluded function unit (the other port or a held
-  // request), the group's second local winner is its candidate; otherwise the oldest is.
+  // Re-validate the registered S0 candidates in the S1 cycle. Between the S0 capture and
+  // this cycle an entry can have been dispatched, completed, flushed or already sit in D0;
+  // only entries still live and not reserved by D0 are offered to global selection.
+  always_comb begin
+    for (int unsigned g = 0; g < NGRP; g++) begin
+      s0p_valid_c[g] = 1'b0;
+      s0p_idx_c[g]   = s0_idx_q[g];
+      s0p_age_c[g]   = s0_age_q[g];
+      if (s0_valid_q[g] && ready_q[s0_idx_q[g]] && ent[s0_idx_q[g]].valid &&
+          !dispatched[s0_idx_q[g]] && !completed[s0_idx_q[g]] &&
+          !d0_reserved_c[s0_idx_q[g]])
+        s0p_valid_c[g] = 1'b1;
+      s0s_valid_c[g] = 1'b0;
+      s0s_idx_c[g]   = s0_1_idx_q[g];
+      s0s_age_c[g]   = s0_1_age_q[g];
+      if (s0_1_valid_q[g] && ready_q[s0_1_idx_q[g]] && ent[s0_1_idx_q[g]].valid &&
+          !dispatched[s0_1_idx_q[g]] && !completed[s0_1_idx_q[g]] &&
+          !d0_reserved_c[s0_1_idx_q[g]])
+        s0s_valid_c[g] = 1'b1;
+    end
+  end
+
+  // S1: global select from the registered per-group local winners into the D0 dispatch
+  // registers. For a group whose oldest entry is in the excluded function unit (the other port
+  // or a held request), the group's second local winner is its candidate; otherwise the oldest
+  // is. If the registered oldest was re-validated away, the second local winner stands in.
   always_comb begin
     logic port0_any;
     logic port0_any_n;
@@ -680,6 +728,7 @@ module sxrv_viq #(
     logic             cand_valid0, cand_valid1;
     logic [IDX_W-1:0] cand_idx0, cand_idx1;
     logic [CNT_W-1:0] cand_age0, cand_age1;
+    logic             cand_war1;
     for (int unsigned p = 0; p < PORTS; p++) begin
       sel_new_valid[p] = 1'b0;
       sel_new_idx[p]   = '0;
@@ -691,19 +740,24 @@ module sxrv_viq #(
     found0 = 1'b0; best_age0 = '1; best_idx0 = '0;
     found1 = 1'b0; best_age1 = '1; best_idx1 = '0;
     cand_valid0 = 1'b0; cand_idx0 = '0; cand_age0 = '0;
-    cand_valid1 = 1'b0; cand_idx1 = '0; cand_age1 = '0;
+    cand_valid1 = 1'b0; cand_idx1 = '0; cand_age1 = '0; cand_war1 = 1'b0;
 
     // Port 0: oldest local winner, avoiding the function unit of a still-held port 1.
     if (d0_can_c[0]) begin
       found0 = 1'b0; best_age0 = '1; best_idx0 = '0;
       for (int unsigned g = 0; g < NGRP; g++) begin
-        cand_valid0 = grp_valid_c[g];
-        cand_idx0   = grp_idx_c[g];
-        cand_age0   = grp_age_c[g];
+        cand_valid0 = s0p_valid_c[g];
+        cand_idx0   = s0p_idx_c[g];
+        cand_age0   = s0p_age_c[g];
         if (cand_valid0 && d0_held_c[1] && (ent[cand_idx0].fu == d0_req_q[1].fu)) begin
-          cand_valid0 = grp1_valid_c[g];
-          cand_idx0   = grp1_idx_c[g];
-          cand_age0   = grp1_age_c[g];
+          cand_valid0 = s0s_valid_c[g] && (ent[s0s_idx_c[g]].fu != d0_req_q[1].fu);
+          cand_idx0   = s0s_idx_c[g];
+          cand_age0   = s0s_age_c[g];
+        end else if (!cand_valid0 && s0s_valid_c[g] &&
+                     !(d0_held_c[1] && (ent[s0s_idx_c[g]].fu == d0_req_q[1].fu))) begin
+          cand_valid0 = 1'b1;
+          cand_idx0   = s0s_idx_c[g];
+          cand_age0   = s0s_age_c[g];
         end
         if (cand_valid0 && (!found0 || (cand_age0 < best_age0))) begin
           found0    = 1'b1;
@@ -724,13 +778,22 @@ module sxrv_viq #(
     if (d0_can_c[1]) begin
       found1 = 1'b0; best_age1 = '1; best_idx1 = '0;
       for (int unsigned g = 0; g < NGRP; g++) begin
-        cand_valid1 = grp_valid_c[g];
-        cand_idx1   = grp_idx_c[g];
-        cand_age1   = grp_age_c[g];
+        cand_valid1 = s0p_valid_c[g];
+        cand_idx1   = s0p_idx_c[g];
+        cand_age1   = s0p_age_c[g];
+        cand_war1   = s0_war_q[g];
         if (cand_valid1 && port0_any_n && (ent[cand_idx1].fu == port0_fu_n)) begin
-          cand_valid1 = grp1_valid_c[g];
-          cand_idx1   = grp1_idx_c[g];
-          cand_age1   = grp1_age_c[g];
+          cand_valid1 = s0s_valid_c[g] &&
+                        !(port0_any_n && (ent[s0s_idx_c[g]].fu == port0_fu_n));
+          cand_idx1   = s0s_idx_c[g];
+          cand_age1   = s0s_age_c[g];
+          cand_war1   = s0_1_war_q[g];
+        end else if (!cand_valid1 && s0s_valid_c[g] &&
+                     !(port0_any_n && (ent[s0s_idx_c[g]].fu == port0_fu_n))) begin
+          cand_valid1 = 1'b1;
+          cand_idx1   = s0s_idx_c[g];
+          cand_age1   = s0s_age_c[g];
+          cand_war1   = s0_1_war_q[g];
         end
         if (cand_valid1 && (d0_held_c[0] && (ent[cand_idx1].fu == d0_req_q[0].fu))) begin
           cand_valid1 = 1'b0;
@@ -738,7 +801,7 @@ module sxrv_viq #(
         if (cand_valid1 && sel_new_valid[0] && (cand_idx1 == sel_new_idx[0])) begin
           cand_valid1 = 1'b0;
         end
-        if (cand_valid1 && port0_any_n && war_block_c[cand_idx1]) cand_valid1 = 1'b0;
+        if (cand_valid1 && port0_any_n && cand_war1) cand_valid1 = 1'b0;
         if (cand_valid1 && (!found1 || (cand_age1 < best_age1))) begin
           found1    = 1'b1;
           best_age1 = cand_age1;
@@ -858,6 +921,16 @@ module sxrv_viq #(
         d0_idx_q[p]   <= '0;
         d0_req_q[p]   <= '0;
       end
+      for (int unsigned g = 0; g < NGRP; g++) begin
+        s0_valid_q[g]   <= 1'b0;
+        s0_idx_q[g]     <= '0;
+        s0_age_q[g]     <= '0;
+        s0_war_q[g]     <= 1'b0;
+        s0_1_valid_q[g] <= 1'b0;
+        s0_1_idx_q[g]   <= '0;
+        s0_1_age_q[g]   <= '0;
+        s0_1_war_q[g]   <= 1'b0;
+      end
       for (int unsigned i = 0; i < DEPTH; i++) begin
         ent[i].valid   <= 1'b0;
         dispatched[i]  <= 1'b0;
@@ -888,6 +961,16 @@ module sxrv_viq #(
         d0_idx_q[p]   <= '0;
         d0_req_q[p]   <= '0;
       end
+      for (int unsigned g = 0; g < NGRP; g++) begin
+        s0_valid_q[g]   <= 1'b0;
+        s0_idx_q[g]     <= '0;
+        s0_age_q[g]     <= '0;
+        s0_war_q[g]     <= 1'b0;
+        s0_1_valid_q[g] <= 1'b0;
+        s0_1_idx_q[g]   <= '0;
+        s0_1_age_q[g]   <= '0;
+        s0_1_war_q[g]   <= 1'b0;
+      end
       for (int unsigned i = 0; i < DEPTH; i++) begin
         ent[i].valid  <= 1'b0;
         dispatched[i] <= 1'b0;
@@ -908,6 +991,18 @@ module sxrv_viq #(
       // current structural rules is captured once per edge into the per-entry ready bitmap.
       for (int unsigned i = 0; i < DEPTH; i++)
         ready_q[i] <= elig_c[i];
+      // S0 local-winner registration: the group winners selected from the current ready_q
+      // (already excluding entries entering D0 at this edge) become the S1 input.
+      for (int unsigned g = 0; g < NGRP; g++) begin
+        s0_valid_q[g]   <= grp_valid_c[g];
+        s0_idx_q[g]     <= grp_idx_c[g];
+        s0_age_q[g]     <= grp_age_c[g];
+        s0_war_q[g]     <= war_block_c[grp_idx_c[g]];
+        s0_1_valid_q[g] <= grp1_valid_c[g];
+        s0_1_idx_q[g]   <= grp1_idx_c[g];
+        s0_1_age_q[g]   <= grp1_age_c[g];
+        s0_1_war_q[g]   <= war_block_c[grp1_idx_c[g]];
+      end
       // Completion
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         // A stale completion (flushed instruction, slot reused) is dropped by matching

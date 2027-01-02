@@ -3,6 +3,6 @@ sxrv_rat,95494,704,110
 rat_lookup_alloc_wrap,37902,448,73
 rat_free_flush_wrap,72215,448,110
 group_overlap_wrap,1269,0,14
-viq_ready_wrap_d4,51412,4535,143
-viq_ready_wrap_d16,185577,14157,266
-viq_ready_wrap_d16_p192,319369,18253,266
+viq_ready_wrap_d4,51530,4543,98
+viq_ready_wrap_d16,186608,14229,198
+viq_ready_wrap_d16_p192,320400,18325,198
