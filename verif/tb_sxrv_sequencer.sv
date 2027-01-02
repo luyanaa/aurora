@@ -1355,7 +1355,9 @@ module tb_sxrv_sequencer;
     fu_hold[3] = 1'b1;  // hold the load unit
     issue(INSTR_VALU[1], 8'd2);
     issue(INSTR_VLD[0],  8'd3);
-    wait_cycles(2);
+    // The pipelined VIQ loads the two ready operations into the D0 dispatch registers over
+    // adjacent cycles; give the queue enough cycles to fill both ports before releasing holds.
+    wait_cycles(3);
     fu_hold[0] = 1'b0;
     fu_hold[3] = 1'b0;
     wait_cycles(6);

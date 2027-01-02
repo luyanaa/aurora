@@ -6508,3 +6508,86 @@ layout mode and is not claimed here.  Both rows report the same maximum errors a
 baseline and the same segmented counters, so the savings are layout work, not arithmetic.
 Logs: `attn_lay0b_n24.log`, `attn_lay1b_n24.log`, `attn_lay0_n128.log`,
 `attn_lay1_n128.log`.
+
+## 21.71 VIQ selection pipeline: W1 ready registration, grouped local oldest and D0 dispatch
+
+Section 21.44 replaced the quadratic group scan with dependency bitmaps, but ready selection and
+the dispatch output were still one combinational cone from the live queue state.  The queue now
+groups entries in blocks of `GROUP = 4` (`NGRP = DEPTH/GROUP`; four groups at `DEPTH = 16`) and
+puts two register boundaries in the wakeup/selection loop:
+
+* **W0 --- dependency bitmap.**  Completion/chain wakeups update the registered wait bitmap and
+  the next-wait bitmap (`wait_next_c`).  Eligibility is evaluated against the *next* bitmap and
+  the structural rules (fence/barrier, store/DMA head-only, memory issue order, matrix
+  accumulator order, mask/mxstream hold) in one combinational pass.
+* **W1 --- ready registration.**  Per-entry `ready_q` captures that eligibility at the edge.  A
+  wakeup therefore becomes visible to selection in the following cycle, and no completion or
+  chain path reaches dispatch combinationally.
+* **S0 --- local oldest per group.**  Each group picks the oldest ready entry for port 0
+  (`grp_*`) and the oldest ready entry in a different function unit for port 1 (`grp1_*`).
+  Keeping the second local winner lets two ready operations sitting in the same four-entry group
+  occupy both ports.
+* **S1 --- global select.**  Port 0 takes the oldest group winner while avoiding the function
+  unit of a held port-1 request; port 1 takes the oldest group winner in a different function
+  unit, excluding a held port-0 function unit, a duplicate of the port-0 winner and a
+  writeback-WAR-blocked entry.  S1 builds the D0 request payload from the winning entries.
+* **D0 --- dispatch register.**  `d0_valid_q`, `d0_idx_q` and `d0_req_q` are registers; the
+  unit-facing `disp_valid_o`, `disp_req_o` and `disp_fire_o` come from them.  Cancel is computed
+  in its own combinational block from the entry state, held/can separately, so a cancelled D0
+  slot cannot feed back into its own selection; flush/kill clears W1 and D0.
+
+S0 and S1 remain combinational within the same cycle between the `ready_q` and `d0_q` register
+boundaries; there is no separately registered S1 stage and no superscalar wakeup bypass in this
+pass.  That keeps the state additions small and allowed the attention and short-vector programs
+to be measured before deciding whether another stage is worth its extra cycle.
+
+### 21.71.1 Verification and measured latency
+
+`tb_sxrv_viq` is **27 / 0** after changing its expectations from same-cycle dispatch to an explicit
+budget: a completion releases the consumer through W1, S0/S1 and D0 within **4 cycles** (the bench
+waits for the offer and then the dispatched bit), and a chainable consumer reaches the unit within
+**6 cycles** without the producer completing.  `tb_sxrv_sequencer` is **354 checks, 0 errors,
+3 309 cycles**; its T3 dual-issue case waits 3 cycles for the D0 registers to fill and still sees a
+dual-dispatch cycle, and T6 checks the chain's dispatch-time spacing against the HBLSU latency.
+`make lint` is rc 0.
+
+### 21.71.2 Generic mapping of the selection slice
+
+`python3 ppa/flows/rename_group_generic.py` re-measured the host generic mapping after the
+pipeline change (same read_slang/techmap/ltp flow as §21.44.3; logs
+`ppa/logs/rename_group_viq_ready_wrap_d4.log`, `..._d16.log`, `..._d16_p192.log`; table
+`ppa/results/rename_group_generic.csv`):
+
+| slice | cells (before -> after) | FFs (before -> after) | generic levels (before -> after) |
+|---|---:|---:|---:|
+| `viq_ready_wrap_d4` | 40 649 -> 51 412 | 3 221 -> 4 535 | 102 -> 143 |
+| `viq_ready_wrap_d16` | 173 122 -> 185 577 | 12 825 -> 14 157 | 174 -> 266 |
+| `viq_ready_wrap_d16_p192` | 306 914 -> 319 369 | 16 921 -> 18 253 | 174 -> 266 |
+
+The RAT rows are unchanged (`sxrv_rat` 95 494 / 704 / 110).  The queue's state grows by the
+`ready_q` bitmap and D0 payload registers, and the generic longest path now runs from `head`
+through age ordering, group local oldest, global select and the D0 request payload: 266 generic
+levels at D16, because S0 and S1 share one cycle.  This is a structural host-mapping number, not
+a frequency claim (no target Liberty/SDC exists here); it says the pipeline did not shorten the
+selection combinational cone by itself.  Registering S0/S1 separately would cut that path at the
+cost of another dispatch cycle and another retirement/invalidation stage, and is left as the
+next step rather than claimed here.
+
+### 21.71.3 Measured program impact
+
+On the attention program at NKEY 24, HD 8, NQ 8, NVT 2 (plain + causal, 36 / 0; identity 8/8 map
+and unchanged geometry), the final RTL measures **326 920 cycles** against **326 544 cycles** at
+`0234aaa` (`attn_old_nvt2.log`), **+376 cycles (+0.115 %)**.  The same final run on the small 16/8
+map is also 326 920 cycles with `publish=44 evict=18 alloc_stall=18 recall=0`.  `mxu_busy` rises
+14 814 -> 15 640 (+826) while bridge bytes (75 776) and commits (36) are identical, so the delta
+is dispatch timing, not matrix work; the vector-side active/issued/mask counts are identical
+(8 012 / 59 648 / 164) and `viq_raw_stall` changes 317 406 -> 317 484.  The short-vector suite
+runs 3 309 cycles with the pipeline and the sequencer T3/T6 checks above; there is no
+short-vector baseline in the same bench shape recorded before the change, so the dispatch budgets
+(4 cycles completion-to-offer, 6 cycles chain) are the direct latency evidence.
+
+Accumulator logical/physical decoupling, NDV64/NDV128 and the tile-map spill/batching measurements
+are in [`16`](16-nonlinear-and-matrix.md) §16.26.  New logs:
+`attn_id8_8x8_nvt2_final.log`, `attn_id8_8x8_nvt4_final.log`, `attn_small_16x8_nvt8_final.log`,
+`attn_full_32x16_nvt16_final.log`, `viq_settled.log`, `seq_settled_run.log`,
+`rename_group_pipe.log`.

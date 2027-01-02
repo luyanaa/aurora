@@ -165,7 +165,12 @@ module sxrv_mxu #(
     // overridden by `sxrv_backend` so the bridge writes the same elements the lanes read.
     parameter int unsigned LANES = sxrv_pkg::SIM_LANES,
     parameter int unsigned ELEMS = sxrv_pkg::VL_ELEMS / LANES,
-    parameter int unsigned REGS  = sxrv_pkg::VRF_REGS
+    parameter int unsigned REGS  = sxrv_pkg::VRF_REGS,
+    // Logical accumulator ids (architectural) and physical SRAM home tiles. Logical ids are
+    // decoupled from the physical pool: the tile map maps each logical accumulator to a shadow
+    // slot or one of PHYS_TILES homes. The defaults preserve the legacy 8-id identity layout.
+    parameter int unsigned NTILES = 8,
+    parameter int unsigned PHYS_TILES = 8
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -244,9 +249,9 @@ module sxrv_mxu #(
     input  logic                    tile_rd_en_i,
     input  logic                    tile_rd_sel_i,
     input  logic [$clog2(N)-1:0]    tile_rd_idx_i,
-    // Which accumulator tile the readback names. Three bits because `acc_id` is three bits; the
-    // `.h`/`.v` path of `vld.acc` will carry the same field when it is routed (§16.8).
-    input  logic [2:0]              tile_rd_id_i,
+    // Which logical accumulator tile the readback names. The logical id is decoupled from the
+    // physical home pool; the `.h`/`.v` path of `vld.acc` carries the same field when routed.
+    input  logic [((NTILES > 1) ? $clog2(NTILES) : 1)-1:0] tile_rd_id_i,
     output logic [N-1:0][31:0]      tile_rd_data_o,
     // ------------------------------------------------------------------ VMRB bridge VRF port
     // The bridge uses the same per-lane fill/drain windows as the load/store units. The
@@ -330,6 +335,9 @@ module sxrv_mxu #(
   // pointer update rather than a copy (reports/16 section 16.19.2).
   localparam int unsigned NSLOT = 2;
   localparam int unsigned SB    = $clog2(NSLOT);
+  // Logical accumulator id width and physical home id width.
+  localparam int unsigned AID_W = $clog2(NTILES);
+  localparam int unsigned PID_W = $clog2(PHYS_TILES);
   localparam int unsigned REG_W = $clog2(REGS);
   localparam int unsigned ELEM_W = $clog2(ELEMS);
   localparam int unsigned FILL_BITS = sxrv_pkg::VRF_FILL_GRANS * sxrv_pkg::ELEN_BITS;
@@ -338,15 +346,16 @@ module sxrv_mxu #(
   // 8 steps - and silently truncate a kernel instead of faulting on it.
   localparam int unsigned KMAX  = 8;
 
-  typedef enum logic [2:0] {
-    S_IDLE         = 3'd0,
-    S_START        = 3'd1,   // ask the tile map where the base and destination are
-    S_EVICT        = 3'd2,   // drain a committed victim, then acknowledge the tile map
-    S_RUN          = 3'd3,   // load, k steps, store
-    S_REPORT       = 3'd4,   // one completion, fault or not
-    S_BRIDGE_START = 3'd5,   // VMRB allocation/map lookup before the bridge engine runs
-    S_BRIDGE       = 3'd6,   // VMRB transfer in flight
-    S_V2P          = 3'd7    // VRF -> operand panel transfer in flight (vmpanel.v)
+  typedef enum logic [3:0] {
+    S_IDLE         = 4'd0,
+    S_START        = 4'd1,   // ask the tile map where the base and destination are
+    S_EVICT        = 4'd2,   // drain a committed victim, then acknowledge the tile map
+    S_RUN          = 4'd3,   // load, k steps, store
+    S_REPORT       = 4'd4,   // one completion, fault or not
+    S_BRIDGE_START = 4'd5,   // VMRB allocation/map lookup before the bridge engine runs
+    S_BRIDGE       = 4'd6,   // VMRB transfer in flight
+    S_V2P          = 4'd7,   // VRF -> operand panel transfer in flight (vmpanel.v)
+    S_RECALL       = 4'd8    // copy an SRAM home into a shadow slot to free a home
   } state_e;
 
   state_e              state_q;
@@ -367,7 +376,8 @@ module sxrv_mxu #(
   logic [TB-1:0]       n_tail_q;
   logic                load_q;
   logic                store_q;
-  logic [2:0]          acc_id_q;
+  logic [AID_W-1:0]    acc_id_q;
+  logic                recall_ret_bridge_q;
   logic                zero_q;
   mx_layout_e          layout_q;
   op_e                 op_q;
@@ -390,7 +400,8 @@ module sxrv_mxu #(
   logic [4:0]  tile_f;
   logic        tile_load_f;
   logic        tile_store_f;
-  logic [2:0]  acc_id_f;
+  logic [4:0]  acc_id5_f;
+  logic [AID_W-1:0] acc_id_f;
   logic        zero_f;
   logic        vm_f;
   logic        illegal_f;
@@ -398,7 +409,8 @@ module sxrv_mxu #(
   logic [TB-1:0] n_tail_f;
   logic        is_br_f;
   logic        is_br_cow_f;
-  logic [2:0]  br_acc_f;
+  logic [4:0]  br_acc5_f;
+  logic [AID_W-1:0] br_acc_f;
   logic [1:0]  br_layout_f;
   mx_br_op_e   br_op_f;
   logic [REG_W-1:0] br_vreg_f;
@@ -424,16 +436,18 @@ module sxrv_mxu #(
   // replace and a bare clear is not a mode anything asked for.
   assign tile_load_f  = tile_f[0];
   assign tile_store_f = tile_f[1];
-  // The three bits above them are the accumulator tile's name, and `instr[12]` is the acquire-zero
-  // request. The two low bits keep their meaning from the first version of this decoder (`tile` was
-  // a four-value mode), so an encoding with `acc_id = 0` and `zero = 0` is bit-identical to what it
-  // was - which is what let this change land without touching a single existing test vector.
-  assign acc_id_f     = tile_f[4:2];
-  assign zero_f       = disp_req_i.instr[12];
+  // Five-bit logical accumulator id: the low three bits stay in tile[4:2] (inst[11:9]) and the
+  // upper two bits move into the free inst[27:26] field; the acquire-zero bit moves from inst[12]
+  // (which is funct3 bit0, so a legacy zero there would turn vmmacc into dma.2d) to inst[21].
+  // With acc < 8 and zero = 0 the encoding is bit-identical to the original.
+  assign acc_id5_f    = {disp_req_i.instr[27], disp_req_i.instr[26], tile_f[4:2]};
+  assign acc_id_f     = acc_id5_f[AID_W-1:0];
+  assign zero_f       = disp_req_i.instr[21];
 
   assign is_br_f      = sxrv_pkg::sxrv_is_bridge(disp_req_i.op);
   assign is_br_cow_f  = (disp_req_i.op == OP_VMWRITE) || (disp_req_i.op == OP_VMZERO);
-  assign br_acc_f     = disp_req_i.instr[17:15];
+  assign br_acc5_f    = {disp_req_i.instr[19:18], disp_req_i.instr[17:15]};
+  assign br_acc_f     = br_acc5_f[AID_W-1:0];
   assign br_layout_f  = disp_req_i.instr[22:21];
   // Fixed layout modes are a vmread.v option only. The native zero field is bit-identical
   // to the original encoding; unknown modes, modes outside the tile geometry, and a
@@ -443,7 +457,10 @@ module sxrv_mxu #(
   localparam bit BR_T8_OK  = (((N / 2) % 8) == 0) && ((N % 8) == 0);
   localparam bit BR_QPK8_OK = (N == 8);
   logic br_layout_illegal_f;
+  // 6-bit comparison: a 5-bit literal of 32 truncates to 0 and would reject every id when the
+  // logical map has all 32 entries.
   assign br_layout_illegal_f =
+      ({1'b0, br_acc5_f} >= 6'(NTILES)) ||
       ((br_layout_f != 2'd0) && (disp_req_i.op != OP_VMREAD)) ||
       ((disp_req_i.op == OP_VMREAD) &&
        ((br_layout_f == 2'd3) ||
@@ -485,6 +502,7 @@ module sxrv_mxu #(
   assign vmmacc_illegal_f = (k_f == 5'd0) || (k_f > 5'(KMAX)) ||
                             (fmt_f > 3'(MXF_INT8)) ||
                             !vm_f || (zero_f && !tile_load_f) ||
+                            ({1'b0, acc_id5_f} >= 6'(NTILES)) ||
                             disp_req_i.uses_mask;
   assign illegal_f = is_v2p_f ? v2p_illegal_f :
                      is_br_f ? br_layout_illegal_f :
@@ -662,8 +680,8 @@ module sxrv_mxu #(
 
   // ------------------------------------------------------------------ the block and its tile
   logic               acc_wr_en;
-  logic [2:0]         acc_wr_id;
-  logic [2:0]         acc_rd_id;
+  logic [PID_W-1:0]   acc_wr_id;
+  logic [PID_W-1:0]   acc_rd_id;
   logic [NB-1:0]      acc_wr_row;
   logic [N-1:0][31:0] acc_wr_data;
   logic               acc_rd_en;
@@ -701,13 +719,30 @@ module sxrv_mxu #(
   logic                tm_base_saved;
   logic                tm_auto_reload;
   logic                tm_evict_valid;
-  logic [2:0]          tm_evict_id;
+  logic [AID_W-1:0]    tm_evict_id;
+  logic [PID_W-1:0]    tm_evict_home;
   logic [SB-1:0]       tm_evict_slot;
   logic                tm_evict_ack;
   logic                tm_done_valid;
   logic                tm_pending;
   logic                tm_pin_valid;
-  logic [2:0]          tm_q_id;
+  logic [AID_W-1:0]    tm_q_id;
+  logic [PID_W-1:0]    tm_q_home;
+  logic                tm_q_home_valid;
+  logic [PID_W-1:0]    tm_start_home;
+  logic                tm_base_zero;
+  logic                tm_start_store;
+  logic                tm_recall_valid;
+  logic                tm_recall_busy;
+  logic [AID_W-1:0]    tm_recall_id;
+  logic [PID_W-1:0]    tm_recall_home;
+  logic [SB-1:0]       tm_recall_slot;
+  logic                tm_recall_ack;
+  logic                tm_flush_start_valid;
+  logic                tm_flush_start_ready;
+  logic [PID_W-1:0]    tm_flush_home;
+  logic                mx_start_recall;
+  logic                mx_recall_done;
   logic                tm_start_valid_i;
   logic                tm_start_load_i;
   logic                tm_start_store_i;
@@ -726,13 +761,13 @@ module sxrv_mxu #(
   logic [sxrv_pkg::XID_W-1:0] br_done_xid;
   mx_br_op_e           br_done_op;
   logic                br_flush_done_valid;
-  logic [2:0]          br_flush_done_id;
+  logic [AID_W-1:0]    br_flush_done_id;
   logic                br_row_rd_en;
   logic [NB-1:0]       br_row_rd_idx;
   logic                br_row_wr_en;
   logic                br_row_wr_sram;
   logic [SB-1:0]       br_row_wr_slot;
-  logic [2:0]          br_row_wr_id;
+  logic [PID_W-1:0]    br_row_wr_id;
   logic [NB-1:0]       br_row_wr_idx;
   logic [N-1:0][31:0]  br_row_wr_data;
   logic [31:0]         br_perf_busy_cycles;
@@ -756,10 +791,15 @@ module sxrv_mxu #(
   // than left as open pins.
   /* verilator lint_off UNUSEDSIGNAL */
   logic                tm_pending_ready_sink;
-  logic [2:0]          tm_pending_id_sink;
+  logic [AID_W-1:0]    tm_pending_id_sink;
   logic [31:0]         tm_publish_sink;
   logic [31:0]         tm_rollback_sink;
   logic [31:0]         tm_evict_sink;
+  logic [31:0]         tm_reload_sink;
+  logic [31:0]         tm_recall_sink;
+  logic [31:0]         tm_alloc_stall_sink;
+  logic [AID_W-1:0]    tm_recall_id_sink;
+  logic [PID_W-1:0]    tm_evict_home_sink_ok; // evict_home is consumed below
   /* verilator lint_on UNUSEDSIGNAL */
 
   // A start is offered only while the pass is waiting for an allocation and not being killed.
@@ -770,6 +810,7 @@ module sxrv_mxu #(
   assign tm_start_valid_i = !flush_i &&
       ((state_q == S_START) || fast_start_c ||
        ((state_q == S_BRIDGE_START) && is_br_cow_op_q && br_cmd_ready));
+  assign tm_start_valid   = tm_start_valid_i;
   assign tm_start_load_i  = (state_q == S_START) ? load_q
                           : fast_start_c ? tile_load_f
                           : (state_q == S_BRIDGE_START) ? (op_q == OP_VMWRITE) : 1'b0;
@@ -778,7 +819,6 @@ module sxrv_mxu #(
   assign tm_start_zero_i  = (state_q == S_START) ? zero_q
                           : fast_start_c ? zero_f
                           : (state_q == S_BRIDGE_START) ? (op_q == OP_VMZERO) : 1'b0;
-  assign tm_start_valid   = tm_start_valid_i;
   // The normal pass launches on the tile map's acceptance; the eviction spill launches on the
   // tile map's request, and keeps `start_valid_i` asserted so the map latches the same victim on
   // this edge. The two are mutually exclusive: `start_ready_o` and `want_evict` disagree by
@@ -786,8 +826,15 @@ module sxrv_mxu #(
   // block; a bridge COW start leaves the block idle for row-level writes.
   assign mx_start_norm  = ((state_q == S_START) || fast_start_c) &&
                           tm_start_valid && tm_start_ready;
-  assign mx_start_spill = tm_start_valid && !tm_start_ready && tm_evict_valid;
-  assign mx_start       = mx_start_norm || mx_start_spill;
+  assign mx_start_spill = ((state_q == S_START) || fast_start_c ||
+                           ((state_q == S_BRIDGE_START) && is_br_cow_op_q)) &&
+                          tm_start_valid && !tm_start_ready && tm_evict_valid;
+  // Recall runs the block copy engine with no arithmetic; the map has a committed SRAM home
+  // that must move to a shadow so a waiting start or flush can allocate a home.
+  assign mx_start_recall = !flush_i && tm_recall_valid && !tm_recall_busy && !mx_busy &&
+                           ((state_q == S_START) ||
+                            ((state_q == S_BRIDGE_START) && (op_q == OP_VMFLUSH)));
+  assign mx_start       = mx_start_norm || mx_start_spill || mx_start_recall;
   // The eviction write-back is done when the block returns idle; hold the ack for exactly one
   // cycle in S_EVICT so the map clears its request and the FSM can retry the waiting pass.
   assign tm_evict_ack = (state_q == S_EVICT) && !mx_busy;
@@ -806,33 +853,43 @@ module sxrv_mxu #(
                         ((state_q == S_BRIDGE_START) || (state_q == S_BRIDGE) ||
                          ((state_q == S_EVICT) && is_br_op_q));
 
-  // Bridge command launch: COW start launches on the tile-map accept edge; a bridge read or
-  // flush does not allocate a pending version and launches as soon as the bridge engine is idle.
+  // Bridge command launch: COW start launches on the tile-map accept edge; a bridge read
+  // launches as soon as the bridge engine is idle; a flush first asks the tile map to reserve
+  // (or reuse) the physical SRAM home and launches on the accept edge. A flush of a shadow with
+  // no free home is handed to the map's recall protocol before the bridge starts.
+  assign tm_flush_start_valid = !flush_i && (state_q == S_BRIDGE_START) &&
+                                (op_q == OP_VMFLUSH) && br_cmd_ready;
+  logic [PID_W-1:0] br_cmd_home;
   always_comb begin
     br_cmd_valid      = 1'b0;
     br_cmd_op         = MXBR_READ;
     br_cmd_src_shadow = 1'b0;
+    br_cmd_home       = '0;
     if (!flush_i && (state_q == S_BRIDGE_START)) begin
       case (op_q)
         OP_VMREAD: begin
           br_cmd_op         = MXBR_READ;
           br_cmd_valid      = br_cmd_ready;
           br_cmd_src_shadow = (tm_q_map.loc != MXLOC_SRAM);
+          br_cmd_home       = tm_q_home;
         end
         OP_VMFLUSH: begin
           br_cmd_op         = MXBR_FLUSH;
-          br_cmd_valid      = br_cmd_ready;
+          br_cmd_valid      = tm_flush_start_ready;
           br_cmd_src_shadow = (tm_q_map.loc != MXLOC_SRAM);
+          br_cmd_home       = tm_flush_home;
         end
         OP_VMWRITE: begin
           br_cmd_op         = MXBR_WRITE;
           br_cmd_valid      = tm_start_valid && tm_start_ready;
           br_cmd_src_shadow = tm_base_shadow;
+          br_cmd_home       = tm_start_home;
         end
         OP_VMZERO: begin
           br_cmd_op         = MXBR_ZERO;
           br_cmd_valid      = tm_start_valid && tm_start_ready;
           br_cmd_src_shadow = 1'b0;
+          br_cmd_home       = tm_start_home;
         end
         default: ;
       endcase
@@ -840,52 +897,71 @@ module sxrv_mxu #(
   end
 
   sxrv_mx_tilemap #(
-      .NTILES(8),
-      .NSLOT (NSLOT)
+      .NTILES    (NTILES),
+      .PHYS_TILES(PHYS_TILES),
+      .NSLOT     (NSLOT)
   ) i_tilemap (
-      .clk_i         (clk_i),
-      .rst_ni        (rst_ni),
-      .kill_i        (flush_i),
-      .pin_valid_i   (tm_pin_valid),
-      .pin_id_i      (acc_id_q),
-      .flush_done_i  (br_flush_done_valid && !flush_i),
-      .flush_done_id_i(br_flush_done_id),
-      .q_id_i        (tm_q_id),
-      .q_map_o       (tm_q_map),
-      .start_valid_i (tm_start_valid),
-      .start_ready_o (tm_start_ready),
-      .start_id_i    (fast_start_c ? acc_id_f : acc_id_q),
-      .start_load_i  (tm_start_load_i),
-      .start_store_i (tm_start_store_i),
-      .start_zero_i  (tm_start_zero_i),
-      .start_idx_i   (fast_start_c ? disp_req_i.idx : idx_q),
-      .start_xid_i   (fast_start_c ? disp_req_i.xid : xid_q),
-      .base_shadow_o (tm_base_shadow),
-      .base_slot_o   (tm_base_slot),
-      .dst_slot_o    (tm_dst_slot),
-      .preserve_base_o(tm_preserve_base),
-      .base_saved_i  (tm_base_saved),
-      .auto_reload_o (tm_auto_reload),
-      .evict_valid_o (tm_evict_valid),
-      .evict_busy_o  (tm_evict_busy),
-      .evict_id_o    (tm_evict_id),
-      .evict_slot_o  (tm_evict_slot),
-      .evict_ack_i   (tm_evict_ack),
-      .done_valid_i  (tm_done_valid),
-      .done_idx_i    (idx_q),
-      .done_xid_i    (xid_q),
-      .commit_valid_i(ret_commit_valid_i),
-      .commit_idx_i  (ret_commit_idx_i),
-      .commit_xid_i  (ret_commit_xid_i),
-      .pending_o     (tm_pending),
-      .pending_ready_o(tm_pending_ready_sink),
-      .pending_id_o  (tm_pending_id_sink),
-      .perf_publish_o(tm_publish_sink),
-      .perf_rollback_o(tm_rollback_sink),
-      .perf_evict_o  (tm_evict_sink),
-      .perf_reload_o (perf_reload_o)
+      .clk_i           (clk_i),
+      .rst_ni          (rst_ni),
+      .kill_i          (flush_i),
+      .pin_valid_i     (tm_pin_valid),
+      .pin_id_i        (acc_id_q),
+      .flush_done_i    (br_flush_done_valid && !flush_i),
+      .flush_done_id_i (br_flush_done_id),
+      .q_id_i          (tm_q_id),
+      .q_map_o         (tm_q_map),
+      .q_home_o        (tm_q_home),
+      .q_home_valid_o  (tm_q_home_valid),
+      .start_valid_i   (tm_start_valid),
+      .start_ready_o   (tm_start_ready),
+      .start_id_i      (fast_start_c ? acc_id_f : acc_id_q),
+      .start_load_i    (tm_start_load_i),
+      .start_store_i   (tm_start_store_i),
+      .start_zero_i    (tm_start_zero_i),
+      .start_idx_i     (fast_start_c ? disp_req_i.idx : idx_q),
+      .start_xid_i     (fast_start_c ? disp_req_i.xid : xid_q),
+      .base_shadow_o   (tm_base_shadow),
+      .base_slot_o     (tm_base_slot),
+      .dst_slot_o      (tm_dst_slot),
+      .preserve_base_o (tm_preserve_base),
+      .start_home_o    (tm_start_home),
+      .base_saved_i    (tm_base_saved),
+      .base_zero_o     (tm_base_zero),
+      .auto_reload_o   (tm_auto_reload),
+      .store_eff_o     (tm_start_store),
+      .evict_valid_o   (tm_evict_valid),
+      .evict_busy_o    (tm_evict_busy),
+      .evict_id_o      (tm_evict_id),
+      .evict_home_o    (tm_evict_home),
+      .evict_slot_o    (tm_evict_slot),
+      .evict_ack_i     (tm_evict_ack),
+      .recall_valid_o  (tm_recall_valid),
+      .recall_busy_o   (tm_recall_busy),
+      .recall_id_o     (tm_recall_id),
+      .recall_home_o   (tm_recall_home),
+      .recall_slot_o   (tm_recall_slot),
+      .recall_ack_i    (tm_recall_ack),
+      .flush_start_valid_i(tm_flush_start_valid),
+      .flush_start_ready_o(tm_flush_start_ready),
+      .flush_start_id_i(acc_id_q),
+      .flush_home_o    (tm_flush_home),
+      .done_valid_i    (tm_done_valid),
+      .done_idx_i      (idx_q),
+      .done_xid_i      (xid_q),
+      .commit_valid_i  (ret_commit_valid_i),
+      .commit_idx_i    (ret_commit_idx_i),
+      .commit_xid_i    (ret_commit_xid_i),
+      .pending_o       (tm_pending),
+      .pending_ready_o (tm_pending_ready_sink),
+      .pending_id_o    (tm_pending_id_sink),
+      .perf_publish_o  (tm_publish_sink),
+      .perf_rollback_o (tm_rollback_sink),
+      .perf_evict_o    (tm_evict_sink),
+      .perf_reload_o   (tm_reload_sink),
+      .perf_recall_o   (tm_recall_sink),
+      .perf_alloc_stall_o(tm_alloc_stall_sink)
   );
-
+  assign tm_recall_ack = (state_q == S_RECALL) && mx_recall_done && !mx_busy;
   // The block's control muxes. A normal pass takes its base/destination from the tile map and its
   // load from either the instruction or the map's auto-reload. A spill overrides every arithmetic
   // control: it writes the victim's committed slot back to its SRAM home and runs no k steps.
@@ -894,25 +970,34 @@ module sxrv_mxu #(
   logic               mx_zero_c;
   logic               mx_base_shadow_c;
   logic               mx_preserve_c;
-  logic [2:0]         mx_acc_id_c;
+  logic [PID_W-1:0]   mx_home_id_c;
+  logic               mx_recall_c;
+  logic               mx_base_zero_c;
+  logic               mx_store_eff;
   logic               mx_spill_c;
   logic [SB-1:0]      mx_src_slot_c;
   logic [3:0]         mx_k_c;
 
   assign mx_load_c        = mx_start_spill ? 1'b0
+                          : mx_start_recall ? 1'b0
                           : fast_start_c ? (tile_load_f || tm_auto_reload)
                           : (load_q || tm_auto_reload);
-  assign mx_store_c       = mx_start_spill ? 1'b0
-                          : fast_start_c ? tile_store_f : store_q;
-  assign mx_zero_c        = mx_start_spill ? 1'b0
+  // The tile map may downgrade a store over a shadow/invalid accumulator to a resident commit
+  // when the physical home pool is full, so the block is told the effective store.
+  assign mx_store_c       = (mx_start_spill || mx_start_recall) ? 1'b0 : tm_start_store;
+  assign mx_zero_c        = (mx_start_spill || mx_start_recall) ? 1'b0
                           : fast_start_c ? zero_f : zero_q;
-  assign mx_base_shadow_c = mx_start_spill ? 1'b0 : tm_base_shadow;
-  assign mx_preserve_c    = mx_start_spill ? 1'b0 : tm_preserve_base;
-  assign mx_acc_id_c      = mx_start_spill ? tm_evict_id
-                          : fast_start_c ? acc_id_f : acc_id_q;
-  assign mx_src_slot_c    = mx_start_spill ? tm_evict_slot : tm_base_slot;
+  assign mx_base_shadow_c = (mx_start_spill || mx_start_recall) ? 1'b0 : tm_base_shadow;
+  assign mx_preserve_c    = (mx_start_spill || mx_start_recall) ? 1'b0 : tm_preserve_base;
+  assign mx_home_id_c     = mx_start_spill ? tm_evict_home
+                          : mx_start_recall ? tm_recall_home : tm_start_home;
+  assign mx_base_zero_c   = (mx_start_spill || mx_start_recall) ? 1'b0 : tm_base_zero;
+  assign mx_recall_c      = mx_start_recall;
+  assign mx_src_slot_c    = mx_start_spill ? tm_evict_slot
+                          : mx_start_recall ? tm_recall_slot : tm_base_slot;
   assign mx_spill_c       = mx_start_spill;
   assign mx_k_c           = mx_start_spill ? 4'd1
+                          : mx_start_recall ? 4'd1
                           : fast_start_c ? 4'(k_f) : k_q;
 
   // Where a readback request's committed version lives, from the map lookup for its accumulator.
@@ -930,7 +1015,7 @@ module sxrv_mxu #(
   logic               blk_tile_rd_en;
   logic               blk_tile_rd_sel;
   logic [NB-1:0]      blk_tile_rd_idx;
-  logic [2:0]         blk_tile_rd_id;
+  logic [PID_W-1:0]   blk_tile_rd_id;
   logic [N-1:0][31:0] mx_rd_data_int;
   logic               br_active_bus;
 
@@ -938,7 +1023,7 @@ module sxrv_mxu #(
   assign blk_tile_rd_en  = br_active_bus ? br_row_rd_en  : tile_rd_en_i;
   assign blk_tile_rd_sel = br_active_bus ? 1'b0          : tile_rd_sel_i;
   assign blk_tile_rd_idx = br_active_bus ? NB'(br_row_rd_idx) : tile_rd_idx_i;
-  assign blk_tile_rd_id  = br_active_bus ? acc_id_q       : tile_rd_id_i;
+  assign blk_tile_rd_id  = tm_q_home;
 
   always_ff @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni)
@@ -966,7 +1051,8 @@ module sxrv_mxu #(
   sxrv_mx_block #(
       .RM (N),
       .RN (N),
-      .EPW(EPW)
+      .EPW(EPW),
+      .PHYS_TILES(PHYS_TILES)
   ) i_block (
       .clk_i        (clk_i),
       .rst_ni       (rst_ni),
@@ -976,14 +1062,17 @@ module sxrv_mxu #(
       .k_i          (mx_k_c),
       .load_i       (mx_load_c),
       .store_i      (mx_store_c),
-      .acc_id_i     (mx_acc_id_c),
+      .home_id_i    (mx_home_id_c),
       .zero_i       (mx_zero_c),
+      .base_zero_i  (mx_base_zero_c),
       .base_shadow_i(mx_base_shadow_c),
       .src_slot_i   (mx_src_slot_c),
-      .dst_slot_i   (tm_dst_slot),
+      .dst_slot_i   (mx_start_recall ? tm_recall_slot : tm_dst_slot),
       .preserve_base_i(mx_preserve_c),
       .base_saved_o (tm_base_saved),
       .spill_i      (mx_spill_c),
+      .recall_i     (mx_recall_c),
+      .recall_done_o(mx_recall_done),
       // The M window is the whole tile until the descriptor lands; 0 is the block's "all".
       .m_tail_i     ('0),
       .n_tail_i     (fast_start_c ? n_tail_f : n_tail_q),
@@ -1045,7 +1134,9 @@ module sxrv_mxu #(
       .LANES(LANES),
       .ELEMS(ELEMS),
       .REGS (REGS),
-      .NSLOT(NSLOT)
+      .NSLOT(NSLOT),
+      .NTILES(NTILES),
+      .PHYS_TILES(PHYS_TILES)
   ) i_bridge (
       .clk_i             (clk_i),
       .rst_ni            (rst_ni),
@@ -1054,6 +1145,7 @@ module sxrv_mxu #(
       .cmd_ready_o       (br_cmd_ready),
       .cmd_op_i          (br_cmd_op),
       .cmd_acc_id_i      (acc_id_q),
+      .cmd_home_id_i     (br_cmd_home),
       .cmd_half_i        (half_q),
       .cmd_layout_i      (layout_q),
       .cmd_vreg_i        (vreg_q),
@@ -1149,6 +1241,7 @@ module sxrv_mxu #(
   assign br_drain_reg_o  = (state_q == S_V2P) ? v2p_drain_reg  : br_drain_reg_int;
   assign br_drain_elem_o = (state_q == S_V2P) ? v2p_drain_elem : br_drain_elem_int;
 
+  assign perf_reload_o             = tm_reload_sink;
   assign perf_bridge_busy_o        = br_perf_busy_cycles;
   assign perf_bridge_fill_stall_o  = br_perf_fill_stall;
   assign perf_bridge_drain_stall_o = br_perf_drain_stall;
@@ -1185,7 +1278,7 @@ module sxrv_mxu #(
   sxrv_mx_acc_pool #(
       .N    (N),
       .DW   (32),
-      .TILES(8)
+      .TILES(PHYS_TILES)
   ) i_acc (
       .clk_i     (clk_i),
       .rst_ni    (rst_ni),
@@ -1256,6 +1349,7 @@ module sxrv_mxu #(
       load_q       <= 1'b1;
       store_q      <= 1'b1;
       acc_id_q     <= '0;
+      recall_ret_bridge_q <= 1'b0;
       zero_q       <= 1'b0;
       op_q         <= OP_NONE;
       half_q       <= 1'b0;
@@ -1294,6 +1388,21 @@ module sxrv_mxu #(
             state_q       <= is_br_cow_op_q ? S_BRIDGE_START : S_START;
           end
           evict_abort_q <= 1'b0;
+        end
+      end else if (state_q == S_RECALL) begin
+        // A recall is committed state movement (SRAM home -> shadow) that frees a home for a
+        // waiting flush. It is not cancelled by a kill; completion acknowledges the map and
+        // returns either to the waiting bridge start or aborts if a kill arrived meanwhile.
+        if (mx_recall_done) begin
+          if (flush_i || evict_abort_q) begin
+            state_q <= S_IDLE;
+            committed_q <= 1'b0;
+          end else begin
+            state_q <= recall_ret_bridge_q ? S_BRIDGE_START : S_START;
+          end
+          evict_abort_q <= 1'b0;
+        end else if (flush_i) begin
+          evict_abort_q <= 1'b1;
         end
       end else if (flush_i) begin
         // The pass in flight is abandoned whole. The block returns to S_IDLE without storing,
@@ -1337,6 +1446,7 @@ module sxrv_mxu #(
               vreg_q   <= br_vreg_f;
               committed_q  <= 1'b0;
               evict_abort_q <= 1'b0;
+              recall_ret_bridge_q <= 1'b0;
               // The pass's claim on its operands, taken once: which panel the producer committed
               // last, at which epoch, and whether it is there at all. A faulting or vl = 0 pass never
               // reaches the block, so its claim is irrelevant - but it is taken anyway, because the
@@ -1361,6 +1471,10 @@ module sxrv_mxu #(
           S_START: begin
             if (tm_start_ready) begin
               state_q <= S_RUN;
+            end else if (tm_recall_valid && mx_start_recall) begin
+              state_q <= S_RECALL;
+              recall_ret_bridge_q <= 1'b0;
+              evict_abort_q <= 1'b0;
             end else if (tm_evict_valid) begin
               state_q       <= S_EVICT;
               evict_abort_q <= 1'b0;
@@ -1378,12 +1492,20 @@ module sxrv_mxu #(
             if (is_br_cow_op_q) begin
               if (tm_start_valid && tm_start_ready)
                 state_q <= S_BRIDGE;
-              else if (tm_start_valid && !tm_start_ready && tm_evict_valid) begin
+              else if (tm_recall_valid && mx_start_recall) begin
+                state_q <= S_RECALL;
+                recall_ret_bridge_q <= 1'b1;
+                evict_abort_q <= 1'b0;
+              end else if (tm_start_valid && !tm_start_ready && tm_evict_valid) begin
                 state_q       <= S_EVICT;
                 evict_abort_q <= 1'b0;
               end
             end else if (br_cmd_valid) begin
               state_q <= S_BRIDGE;
+            end else if (tm_recall_valid && mx_start_recall) begin
+              state_q <= S_RECALL;
+              recall_ret_bridge_q <= 1'b1;
+              evict_abort_q <= 1'b0;
             end
           end
           S_BRIDGE: begin

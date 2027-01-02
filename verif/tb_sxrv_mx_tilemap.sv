@@ -34,20 +34,25 @@ module tb_sxrv_mx_tilemap;
   import sxrv_pkg::XID_W;
   import sxrv_mx_pkg::*;
 
-  localparam int unsigned NTILES = 8;
-  localparam int unsigned NSLOT  = 2;
-  localparam int unsigned SB     = $clog2(NSLOT);
+  localparam int unsigned NTILES     = 8;
+  localparam int unsigned PHYS_TILES = 8;
+  localparam int unsigned NSLOT      = 2;
+  localparam int unsigned AW         = $clog2(NTILES);
+  localparam int unsigned PW         = $clog2(PHYS_TILES);
+  localparam int unsigned SB         = $clog2(NSLOT);
 
   logic        clk, rst_n;
   logic        kill;
   logic        pin_valid;
-  logic [2:0]  pin_id;
+  logic [AW-1:0] pin_id;
   logic        flush_done;
-  logic [2:0]  flush_done_id;
-  logic [2:0]  q_id;
+  logic [AW-1:0] flush_done_id;
+  logic [AW-1:0] q_id;
   mx_tile_map_t q_map;
+  logic [PW-1:0] q_home;
+  logic        q_home_valid;
   logic        start_valid, start_ready;
-  logic [2:0]  start_id;
+  logic [AW-1:0] start_id;
   logic        start_load, start_store, start_zero;
   logic [IDX_W-1:0] start_idx;
   logic [XID_W-1:0] start_xid;
@@ -55,22 +60,36 @@ module tb_sxrv_mx_tilemap;
   logic [SB-1:0] base_slot;
   logic [SB-1:0] dst_slot;
   logic        preserve_base;
+  logic [PW-1:0] start_home;
   logic        base_saved;
+  logic        base_zero;
+  logic        store_eff;
   logic        auto_reload;
   logic        evict_valid;
-  logic [2:0]  evict_id;
+  logic [AW-1:0] evict_id;
+  logic [PW-1:0] evict_home;
   logic [SB-1:0] evict_slot;
   logic        evict_ack;
+  logic        recall_valid, recall_busy;
+  logic [AW-1:0] recall_id;
+  logic [PW-1:0] recall_home;
+  logic [SB-1:0] recall_slot;
+  logic        recall_ack;
+  logic        flush_start_valid, flush_start_ready;
+  logic [AW-1:0] flush_start_id;
+  logic [PW-1:0] flush_home;
   logic        done_valid, commit_valid;
   logic [IDX_W-1:0] done_idx, commit_idx;
   logic [XID_W-1:0] done_xid, commit_xid;
   logic        pending, pending_ready;
-  logic [2:0]  pending_id;
+  logic [AW-1:0] pending_id;
   logic [31:0] perf_publish, perf_rollback, perf_evict, perf_reload;
+  logic [31:0] perf_recall, perf_alloc_stall;
 
   sxrv_mx_tilemap #(
-      .NTILES(NTILES),
-      .NSLOT (NSLOT)
+      .NTILES    (NTILES),
+      .PHYS_TILES(PHYS_TILES),
+      .NSLOT     (NSLOT)
   ) i_dut (
       .clk_i           (clk),
       .rst_ni          (rst_n),
@@ -81,6 +100,8 @@ module tb_sxrv_mx_tilemap;
       .flush_done_id_i (flush_done_id),
       .q_id_i          (q_id),
       .q_map_o         (q_map),
+      .q_home_o        (q_home),
+      .q_home_valid_o  (q_home_valid),
       .start_valid_i   (start_valid),
       .start_ready_o   (start_ready),
       .start_id_i      (start_id),
@@ -93,13 +114,27 @@ module tb_sxrv_mx_tilemap;
       .base_slot_o     (base_slot),
       .dst_slot_o      (dst_slot),
       .preserve_base_o (preserve_base),
+      .start_home_o    (start_home),
       .base_saved_i    (base_saved),
+      .base_zero_o     (base_zero),
+      .store_eff_o     (store_eff),
       .auto_reload_o   (auto_reload),
       .evict_valid_o   (evict_valid),
       .evict_busy_o    (),
       .evict_id_o      (evict_id),
+      .evict_home_o    (evict_home),
       .evict_slot_o    (evict_slot),
       .evict_ack_i     (evict_ack),
+      .recall_valid_o  (recall_valid),
+      .recall_busy_o   (recall_busy),
+      .recall_id_o     (recall_id),
+      .recall_home_o   (recall_home),
+      .recall_slot_o   (recall_slot),
+      .recall_ack_i    (recall_ack),
+      .flush_start_valid_i(flush_start_valid),
+      .flush_start_ready_o(flush_start_ready),
+      .flush_start_id_i(flush_start_id),
+      .flush_home_o    (flush_home),
       .done_valid_i    (done_valid),
       .done_idx_i      (done_idx),
       .done_xid_i      (done_xid),
@@ -112,7 +147,9 @@ module tb_sxrv_mx_tilemap;
       .perf_publish_o  (perf_publish),
       .perf_rollback_o (perf_rollback),
       .perf_evict_o    (perf_evict),
-      .perf_reload_o   (perf_reload)
+      .perf_reload_o   (perf_reload),
+      .perf_recall_o   (perf_recall),
+      .perf_alloc_stall_o(perf_alloc_stall)
   );
 
   int unsigned checks;
@@ -236,6 +273,26 @@ module tb_sxrv_mx_tilemap;
     #0;
   endtask
 
+  task automatic do_recall_ack;
+    recall_ack = 1'b1;
+    @(negedge clk);
+    recall_ack = 1'b0;
+    #0;
+  endtask
+
+  task automatic do_flush_start(input logic [AW-1:0] id);
+    flush_start_valid = 1'b1;
+    flush_start_id    = id;
+    #0;
+    while (!flush_start_ready) begin
+      @(negedge clk);
+      #0;
+    end
+    @(negedge clk);
+    flush_start_valid = 1'b0;
+    #0;
+  endtask
+
   // Done and retirement publication on the same edge: the map must publish the completed version
   // directly rather than dropping the commit because the ready bit was still registered.
   task automatic do_done_commit(input logic [IDX_W-1:0] idx, input logic [XID_W-1:0] xid);
@@ -274,6 +331,9 @@ module tb_sxrv_mx_tilemap;
     done_valid   = 1'b0;
     commit_valid = 1'b0;
     evict_ack    = 1'b0;
+    recall_ack   = 1'b0;
+    flush_start_valid = 1'b0;
+    flush_start_id    = '0;
     base_saved   = 1'b0;
     rst_n        = 1'b0;
     @(negedge clk);
@@ -411,12 +471,15 @@ module tb_sxrv_mx_tilemap;
     rst_n  = 1'b0;
     kill   = 1'b0;
     pin_valid = 1'b0;
-    pin_id = 3'd0;
+    pin_id = '0;
     flush_done = 1'b0;
-    flush_done_id = 3'd0;
-    q_id   = 3'd0;
+    flush_done_id = '0;
+    q_id   = '0;
+    flush_start_valid = 1'b0;
+    flush_start_id = '0;
+    recall_ack = 1'b0;
     start_valid = 1'b0;
-    start_id    = 3'd0;
+    start_id    = '0;
     start_load  = 1'b0;
     start_store = 1'b0;
     start_zero  = 1'b0;
@@ -957,6 +1020,14 @@ module tb_sxrv_mx_tilemap;
     expect_map("T16 acc2 resident before flush", 3'd2, 1'b1, 1'b1, LOC_SH0);
     pin_valid     = 1'b1;
     pin_id        = 3'd2;
+    flush_start_valid = 1'b1;
+    flush_start_id    = 3'd2;
+    #0;
+    check_bit("T16 a shadow flush reserves a free home", flush_start_ready, 1'b1);
+    check_int("T16 ... the freed home is reused", longint'(flush_home), 2);
+    @(negedge clk);
+    flush_start_valid = 1'b0;
+    #0;
     flush_done    = 1'b1;
     flush_done_id = 3'd2;
     @(negedge clk);

@@ -7554,7 +7554,7 @@
     },
     {
       "name": "vmmacc.k32",
-      "mask": "0xFC00707F",
+      "mask": "0xF000707F",
       "match": "0x0000002B",
       "source": "sxrv_custom.opcodes",
       "op": "OP_VMMACC",
@@ -7563,7 +7563,8 @@
         "vm",
         "fmt",
         "k",
-        "tile"
+        "acc",
+        "zero"
       ]
     },
     {

@@ -60,6 +60,7 @@ module tb_sxrv_vmrb;
   logic               cmd_valid, cmd_ready;
   mx_br_op_e          cmd_op;
   logic [2:0]         cmd_acc;
+  logic [2:0]         cmd_home;
   logic               cmd_half;
   mx_layout_e         cmd_layout;
   mx_layout_e         next_layout;
@@ -120,6 +121,7 @@ module tb_sxrv_vmrb;
       .cmd_ready_o       (cmd_ready),
       .cmd_op_i          (cmd_op),
       .cmd_acc_id_i      (cmd_acc),
+      .cmd_home_id_i     (cmd_home),
       .cmd_half_i        (cmd_half),
       .cmd_layout_i      (cmd_layout),
       .cmd_vreg_i        (cmd_vreg),
@@ -312,9 +314,10 @@ module tb_sxrv_vmrb;
   // ------------------------------------------------------------------ helpers
   function automatic logic [31:0] enc_bridge(input logic [2:0] f3,
                                              input logic [4:0] vreg,
-                                             input logic [2:0] acc,
+                                             input logic [4:0] acc,
                                              input logic half);
-    return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, f3, vreg, 7'h2B};
+    // acc[4:3] in [19:18], acc[2:0] in [17:15]; zero for legacy 3-bit ids.
+    return {6'd0, 1'b0, 3'd0, 1'b0, half, acc[4:3], acc[2:0], f3, vreg, 7'h2B};
   endfunction
 
   task automatic clear_fill_mon;
@@ -332,6 +335,7 @@ module tb_sxrv_vmrb;
       cmd_valid = 1'b0;
       cmd_op = MXBR_READ;
       cmd_acc = '0;
+      cmd_home = '0;
       cmd_half = 1'b0;
       next_layout = MXLAY_NATIVE;
       cmd_layout = MXLAY_NATIVE;
@@ -370,6 +374,7 @@ module tb_sxrv_vmrb;
       cmd_valid = 1'b1;
       cmd_op = op;
       cmd_acc = acc;
+      cmd_home = acc;
       cmd_half = half;
       cmd_layout = next_layout;
       cmd_vreg = vreg;
@@ -847,6 +852,7 @@ module tb_sxrv_vmrb;
       cmd_valid = 1'b1;
       cmd_op = MXBR_READ;
       cmd_acc = 3'd2;
+      cmd_home = 3'd2;
       cmd_half = 1'b0;
       cmd_vreg = 6'd3;
       cmd_src_shadow = 1'b1;
@@ -891,6 +897,7 @@ module tb_sxrv_vmrb;
       cmd_valid = 1'b1;
       cmd_op = MXBR_READ;
       cmd_acc = 3'd6;
+      cmd_home = 3'd6;
       cmd_half = 1'b0;
       cmd_vreg = 6'd4;
       cmd_src_shadow = 1'b1;

@@ -551,11 +551,12 @@ module tb_sxrv_core32;
             {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
-  function automatic logic [31:0] enc_mmacc_tile(input logic [4:0] k, input logic [2:0] acc,
+  function automatic logic [31:0] enc_mmacc_tile(input logic [4:0] k, input logic [4:0] acc,
                                                  input logic store, input logic load,
                                                  input logic panel = 1'b0);
-    return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_INT8), 1'b0, panel, k,
-            sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
+    // Logical acc[4:3] in [27:26], acc[2:0] in tile[4:2]; zero for legacy 3-bit ids.
+    return {sxrv_pkg::F6_CUSTOM[5:2], acc[4:3], 1'b1, 3'(sxrv_mx_pkg::MXF_INT8), 1'b0, panel, k,
+            sxrv_pkg::C1_VMMACC, {acc[2:0], store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
   function automatic logic [31:0] enc_fence();
@@ -564,8 +565,9 @@ module tb_sxrv_core32;
   endfunction
 
   function automatic logic [31:0] enc_bridge(input logic [2:0] f3, input logic [4:0] vreg,
-                                             input logic [2:0] acc, input logic half);
-    return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, f3, vreg, 7'h2B};
+                                             input logic [4:0] acc, input logic half);
+    // acc[4:3] in [19:18], acc[2:0] in [17:15]; zero for legacy 3-bit ids.
+    return {6'd0, 1'b0, 3'd0, 1'b0, half, acc[4:3], acc[2:0], f3, vreg, 7'h2B};
   endfunction
 
   function automatic logic [31:0] enc_vld32(input logic [4:0] vd, input logic [4:0] rs1);

@@ -743,9 +743,10 @@ module tb_sxrv_diff;
   // accumulator id in [17:15], half-tile select in bit 20, reserved bits 0.
   function automatic logic [31:0] enc_bridge(input logic [2:0] f3,
                                              input logic [4:0] vreg,
-                                             input logic [2:0] acc,
+                                             input logic [4:0] acc,
                                              input logic half);
-    return {6'd0, 1'b0, 3'd0, 1'b0, half, 2'd0, acc, f3, vreg, 7'h2B};
+    // acc[4:3] in [19:18], acc[2:0] in [17:15]; zero for legacy 3-bit ids.
+    return {6'd0, 1'b0, 3'd0, 1'b0, half, acc[4:3], acc[2:0], f3, vreg, 7'h2B};
   endfunction
 
   function automatic logic [31:0] enc_csr(input logic [11:0] csr,

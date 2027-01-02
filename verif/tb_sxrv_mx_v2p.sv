@@ -517,11 +517,11 @@ module tb_sxrv_mx_v2p;
 
   // vmmacc: k in [19:15], fmt in [24:22], panel in [20], residency {acc, store, load} in
   // [11:7], vm in [25]. TF32 is format 0.
-  function automatic logic [31:0] enc_mmacc(input logic [4:0] k, input logic [2:0] acc,
+  function automatic logic [31:0] enc_mmacc(input logic [4:0] k, input logic [4:0] acc,
                                              input logic store, input logic load,
                                              input logic panel);
-    return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_TF32), 1'b0, panel, k,
-            sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
+    return {sxrv_pkg::F6_CUSTOM[5:2], acc[4:3], 1'b1, 3'(sxrv_mx_pkg::MXF_TF32), 1'b0, panel, k,
+            sxrv_pkg::C1_VMMACC, {acc[2:0], store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
   function automatic logic [31:0] enc_fence();

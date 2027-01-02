@@ -50,7 +50,9 @@ module sxrv_mx_bridge #(
     parameter int unsigned LANES = sxrv_pkg::SIM_LANES,
     parameter int unsigned ELEMS = sxrv_pkg::VL_ELEMS / LANES,
     parameter int unsigned REGS  = sxrv_pkg::VRF_REGS,
-    parameter int unsigned NSLOT = 2
+    parameter int unsigned NSLOT = 2,
+    parameter int unsigned NTILES = 8,
+    parameter int unsigned PHYS_TILES = 8
 ) (
     input  logic                        clk_i,
     input  logic                        rst_ni,
@@ -59,7 +61,8 @@ module sxrv_mx_bridge #(
     input  logic                        cmd_valid_i,
     output logic                        cmd_ready_o,
     input  sxrv_mx_pkg::mx_br_op_e      cmd_op_i,
-    input  logic [2:0]                  cmd_acc_id_i,
+    input  logic [$clog2(NTILES)-1:0]   cmd_acc_id_i,
+    input  logic [$clog2(PHYS_TILES)-1:0] cmd_home_id_i,
     input  logic                        cmd_half_i,
     input  sxrv_mx_pkg::mx_layout_e     cmd_layout_i,
     input  logic [$clog2(REGS)-1:0]     cmd_vreg_i,
@@ -80,7 +83,7 @@ module sxrv_mx_bridge #(
     output logic                        row_wr_en_o,
     output logic                        row_wr_sram_o,
     output logic [$clog2(NSLOT)-1:0]    row_wr_slot_o,
-    output logic [2:0]                  row_wr_id_o,
+    output logic [$clog2(PHYS_TILES)-1:0] row_wr_id_o,
     output logic [$clog2(RM)-1:0]       row_wr_idx_o,
     output logic [RN-1:0][31:0]         row_wr_data_o,
     // ------------------------------------------------------------------ VRF fill (vmread)
@@ -100,7 +103,7 @@ module sxrv_mx_bridge #(
     input  logic [LANES-1:0]            drain_win_ready_i,
     // ------------------------------------------------------------------ tile map / completion
     output logic                        flush_done_valid_o,
-    output logic [2:0]                  flush_done_id_o,
+    output logic [$clog2(NTILES)-1:0]   flush_done_id_o,
     output logic                        busy_o,
     output logic                        done_valid_o,
     output logic [sxrv_pkg::IDX_W-1:0]  done_idx_o,
@@ -137,6 +140,8 @@ module sxrv_mx_bridge #(
   localparam int unsigned SB         = $clog2(NSLOT);
   localparam int unsigned WIN_W      = (NWIN > 1) ? $clog2(NWIN) : 1;
   localparam int unsigned CNT_W      = $clog2(RM + 1);
+  localparam int unsigned AID_W      = $clog2(NTILES);
+  localparam int unsigned PID_W      = $clog2(PHYS_TILES);
 
   typedef enum logic [3:0] {
     ST_IDLE     = 4'd0,
@@ -152,7 +157,8 @@ module sxrv_mx_bridge #(
 
   state_e                    state_q;
   sxrv_mx_pkg::mx_br_op_e    op_q;
-  logic [2:0]                acc_q;
+  logic [AID_W-1:0]          acc_q;
+  logic [PID_W-1:0]          home_q;
   logic                      half_q;
   mx_layout_e                layout_q;
   logic [REG_W-1:0]          vreg_q;
@@ -319,7 +325,7 @@ module sxrv_mx_bridge #(
     row_wr_en_o    = 1'b0;
     row_wr_sram_o  = 1'b0;
     row_wr_slot_o  = dst_slot_q;
-    row_wr_id_o    = acc_q;
+    row_wr_id_o    = home_q;
     row_wr_idx_o   = '0;
     row_wr_data_o  = '0;
     drain_en_o     = '0;
@@ -441,6 +447,7 @@ module sxrv_mx_bridge #(
       state_q      <= ST_IDLE;
       op_q         <= MXBR_READ;
       acc_q        <= '0;
+      home_q       <= '0;
       half_q       <= 1'b0;
       layout_q     <= MXLAY_NATIVE;
       vreg_q       <= '0;
@@ -469,6 +476,7 @@ module sxrv_mx_bridge #(
       if (cmd_valid_i && cmd_ready_o) begin
         op_q         <= cmd_op_i;
         acc_q        <= cmd_acc_id_i;
+        home_q       <= cmd_home_id_i;
         half_q       <= cmd_half_i;
         layout_q     <= cmd_layout_i;
         vreg_q       <= cmd_vreg_i;

@@ -29,7 +29,10 @@ module sxrv_viq #(
     parameter int unsigned PORTS = sxrv_pkg::DISP_PORTS,
     // Physical registers tracked by the dependency bitmaps. 64 is the Phase-1
     // rename width (sxrv_pkg::VRF_PHYS_SIM); the die parameters raise it with the RAT.
-    parameter int unsigned PHYS  = sxrv_pkg::VRF_PHYS_SIM
+    parameter int unsigned PHYS  = sxrv_pkg::VRF_PHYS_SIM,
+    // Selection pipelining: entries are grouped into blocks of GROUP entries, each block
+    // computes its local oldest ready entry, and a global select picks the dispatch winners.
+    parameter int unsigned GROUP = 4
 ) (
     input  logic                    clk_i,
     input  logic                    rst_ni,
@@ -105,6 +108,7 @@ module sxrv_viq #(
 
   localparam int unsigned IDX_W = $clog2(DEPTH);
   localparam int unsigned CNT_W = $clog2(DEPTH + 1);
+  localparam int unsigned NGRP  = (DEPTH + GROUP - 1) / GROUP;
 
   sxrv_pkg::viq_entry_t ent [DEPTH];
   logic                 dispatched [DEPTH];
@@ -207,8 +211,12 @@ module sxrv_viq #(
   logic [DEPTH-1:0][PHYS-1:0]  wake_chain_c;
   logic [PHYS-1:0]             push_src_bm, push_dst_bm, push_wait_bm;
   logic [CNT_W-1:0]     age [DEPTH];
-  logic                 cand [DEPTH];
-  logic                 cand1 [DEPTH];
+  logic [DEPTH-1:0]     elig_c;
+  logic [DEPTH-1:0][PHYS-1:0] wait_next_c;
+  logic [DEPTH-1:0]     ready_q;
+  logic                 d0_valid_q [PORTS];
+  logic [IDX_W-1:0]     d0_idx_q [PORTS];
+  sxrv_pkg::disp_req_t  d0_req_q [PORTS];
   logic                 is_mx_start [DEPTH];
   logic                 is_mx_vmmacc [DEPTH];
   logic                 is_mx_wait [DEPTH];
@@ -219,9 +227,18 @@ module sxrv_viq #(
   logic [3:0]           mx_cause_c [DEPTH];
   logic                 mxwait_head_complete, mxwait_head_fault;
   logic [3:0]           mxwait_head_cause;
-  logic                 sel_valid [PORTS];
-  logic [IDX_W-1:0]     sel_idx [PORTS];
-  logic [CNT_W-1:0]     sel_age [PORTS];
+  logic                 grp_valid_c [NGRP];
+  logic [IDX_W-1:0]     grp_idx_c [NGRP];
+  logic [CNT_W-1:0]     grp_age_c [NGRP];
+  logic                 grp1_valid_c [NGRP];
+  logic [IDX_W-1:0]     grp1_idx_c [NGRP];
+  logic [CNT_W-1:0]     grp1_age_c [NGRP];
+  logic                 sel_new_valid [PORTS];
+  logic [IDX_W-1:0]     sel_new_idx [PORTS];
+  sxrv_pkg::disp_req_t  sel_new_req [PORTS];
+  logic                 d0_cancel_c [PORTS];
+  logic                 d0_held_c [PORTS];
+  logic                 d0_can_c [PORTS];
 
   // ---------------------------------------------------------------------------
   // Queue pointers
@@ -299,7 +316,7 @@ module sxrv_viq #(
         completed_now_c[done_i[f].idx] = 1'b1;
     end
     for (int unsigned p = 0; p < PORTS; p++)
-      if (disp_fire_o[p]) slot_disp_now[sel_idx[p]] = 1'b1;
+      if (disp_fire_o[p]) slot_disp_now[d0_idx_q[p]] = 1'b1;
 
     for (int unsigned i = 0; i < DEPTH; i++) begin
       for (int unsigned j = 0; j < DEPTH; j++) begin
@@ -325,6 +342,13 @@ module sxrv_viq #(
         if (pair_chain_c[i][j])
           wake_chain_c[i] = wake_chain_c[i] | dst_bm_q[j];
     end
+  end
+
+  // The dependency bitmap update is the W0 stage: completion and chain wakeups are
+  // applied to the registered wait bitmaps in the same edge that registers W1 ready.
+  always_comb begin
+    for (int unsigned i = 0; i < DEPTH; i++)
+      wait_next_c[i] = wait_bm_q[i] & ~(completed_bm_c | wake_chain_c[i]);
   end
 
   // Capture for the entry being pushed.  Only producers already in the queue
@@ -469,11 +493,15 @@ module sxrv_viq #(
   end
 
   // ---------------------------------------------------------------------------
-  // Eligibility
+  // W0/W1 eligibility: apply the dependency bitmap and register per-entry ready
   // ---------------------------------------------------------------------------
+  // Eligibility is evaluated against the *next* wait bitmap so that a completion or chain
+  // wakeup registered at the same edge as `ready_q` is visible in S0 the following cycle.
+  // The registered `ready_q` bitmap is the W1 stage boundary; S0/S1 only look at that bitmap
+  // plus the live-entry mask, which keeps the O(DEPTH^2) ordering scans out of the select path.
   always_comb begin
     for (int unsigned i = 0; i < DEPTH; i++) begin
-      cand[i] = ent[i].valid && !dispatched[i] && !completed[i] && (age[i] < count);
+      elig_c[i] = ent[i].valid && !dispatched[i] && !completed[i] && (age[i] < count);
       // Fences never dispatch to a unit; they complete in the retire path. An instruction that is
       // already known to be illegal does the same, for the same reason: there is nothing to dispatch.
       // A vsetvl is ineligible for the same reason but is *not* a fence: it has no unit, and it is
@@ -484,58 +512,22 @@ module sxrv_viq #(
       // what waits. The old gate here held it out of the candidates until `dma_done_i` was set and
       // then let it dispatch - to an FU slot it does not have (reports/16 section 16.11.2).
       if (ent[i].is_fence || ent[i].is_vsetvl || ent[i].is_dmawait ||
-          ent[i].is_mxwait || (ent[i].op == sxrv_pkg::OP_VCSR)) cand[i] = 1'b0;
-      if (ent[i].fault_imm) cand[i] = 1'b0;
+          ent[i].is_mxwait || (ent[i].op == sxrv_pkg::OP_VCSR)) elig_c[i] = 1'b0;
+      if (ent[i].fault_imm) elig_c[i] = 1'b0;
       // A stream consumer neither jumps the stream sequence nor enters the MXU while its logical
       // A/B pair is still being produced; a stream fault completes at the head as a precise fault.
-      if (is_mx_vmmacc[i] && (mx_hold_c[i] || mx_fault_c[i])) cand[i] = 1'b0;
+      if (is_mx_vmmacc[i] && (mx_hold_c[i] || mx_fault_c[i])) elig_c[i] = 1'b0;
       // Barrier: younger entries wait for the oldest live fence. Ages are unique within
       // the window [head, head+count), so this compares exactly - no wrap, no window
       // argument, and every fence in the queue is represented, not just the first.
-      if (cand[i] && barrier_valid && (age[i] > barrier_age)) cand[i] = 1'b0;
+      if (elig_c[i] && barrier_valid && (age[i] > barrier_age)) elig_c[i] = 1'b0;
       // A store, or a DMA launch, is dispatched only when it is the head of the queue.
-      //
-      // The mechanism, which this note used to say was unknown (reports/15 sections 15.44.1 and 15.46),
-      // is a cycle. A store that is dispatched takes the memory unit and holds it until the queue
-      // commits it; the commit names the head; so an older entry that has not been dispatched yet can
-      // never get the unit it needs to run, can never retire, the store can never become the head, and
-      // the unit is held for ever. The trace: with this rule off, the queue wedges with four entries
-      // live, the head among them eligible, and *both* dispatch ports reporting "unit not ready" for
-      // six thousand consecutive cycles - the unit is holding an uncommittable store, and the queue is
-      // refusing nothing.
-      //
-      // A DMA launch has the same commit gate and therefore the same rule: its unit will not take the
-      // launch until the grant names the head entry, so offering it while it is not the head only
-      // holds a port and leaves the descriptor untaken. Both side effects are irreversible, so both
-      // wait for the head rather than racing an older instruction that could still fault.
-      //
-      // The obvious relaxation - "no older entry still owes the unit a request" - is the exact negation
-      // of that cycle, and it is neither sufficient nor the reason this rule exists. It was measured
-      // twice. The first time it wedged tb_sxrv_core's T10 SEW-32 program while passing every other
-      // bench, and the trace showed the same store accepted twice under one tag: the tag was four bits
-      // of incarnation against a sixteen-slot queue and repeated every sixteen pushes, which is why the
-      // tag is now sxrv_pkg::XID_W. The second time - with the wide tag - T10 passed and the *bench*
-      // failed instead: T20's first half requires that a store does not start while an older entry is
-      // still in the queue, and a compute is not a memory operation, so the store starts at once. That
-      // is the relaxation behaving as defined, not a defect, and it is why this rule is a contract with
-      // a check rather than a hazard this comment could argue away.
-      //
-      // The rule stays because of what the relaxation buys, which is nothing yet: with one memory
-      // context at a time a store cannot overlap anything anyway, so `dual` is zero either way (section
-      // 15.47). It can be reopened with the store buffer, whose prerequisite is that second context -
-      // not another dispatch rule.
-      if (cand[i] && (sxrv_pkg::sxrv_is_store(ent[i].op) ||
-                      sxrv_pkg::sxrv_launches_dma(ent[i].op)) && (age[i] != '0)) cand[i] = 1'b0;
+      // The reasoning is in reports/15 sections 15.44.1, 15.46 and 15.47: the unit holds the
+      // request until the commit grant names the head, so offering it earlier wedges both ports.
+      if (elig_c[i] && (sxrv_pkg::sxrv_is_store(ent[i].op) ||
+                        sxrv_pkg::sxrv_launches_dma(ent[i].op)) && (age[i] != '0)) elig_c[i] = 1'b0;
       // RAW dependencies are held in the captured physical-register wait bitmap.
-      // A producer that is chainable with this consumer hands the dependency to
-      // the per-element groupscore frontier and clears its bits from this bitmap;
-      // a completed producer clears them as well.  The structural ordering rules
-      // that per-element readiness cannot express remain dynamic below:
-      //   * memory operations issue in order among themselves until the older one
-      //     has dispatched;
-      //   * matrix accumulator operations share one execution context/pool and wait
-      //     for every older matrix operation to complete.
-      if (cand[i] && (|wait_bm_q[i])) cand[i] = 1'b0;
+      if (elig_c[i] && (|wait_next_c[i])) elig_c[i] = 1'b0;
       begin : order_blocks
         logic mem_block, acc_block;
         mem_block = 1'b0;
@@ -554,7 +546,7 @@ module sxrv_viq #(
                       (older_live && sxrv_pkg::sxrv_is_acc(ent[i].op) &&
                        sxrv_pkg::sxrv_is_acc(ent[j].op) && !completed[j]);
         end
-        if (mem_block || acc_block) cand[i] = 1'b0;
+        if (mem_block || acc_block) elig_c[i] = 1'b0;
       end
     end
   end
@@ -575,95 +567,237 @@ module sxrv_viq #(
   assign perf_raw_stall_o = raw_stall_q;
 
   // ---------------------------------------------------------------------------
-  // Two-port selection: oldest eligible, then oldest eligible in a different unit
+  // W1/selection pipeline: S0 local oldest per group, S1 global select, D0 register
   // ---------------------------------------------------------------------------
-  logic [DEPTH-1:0] cand_mask, cand_rot, cand_first;
-  logic [DEPTH-1:0] cand1_mask, cand1_rot, cand1_first;
-  logic [IDX_W-1:0] sel_rot_idx [PORTS];
+  // The queue is split into NGRP groups of GROUP entries. S0 picks the oldest ready entry in
+  // each group from the registered W1 ready bitmap; S1 then picks port 0 (oldest group winner)
+  // and port 1 (oldest in a different function unit) from those group winners. The winning
+  // requests are held in the D0 dispatch registers, so the dispatch outputs and the request
+  // fields come from registers rather than the live queue state.
+  logic [DEPTH-1:0] d0_reserved_c;
+  logic [DEPTH-1:0] war_block_c;
   always_comb begin
-    for (int unsigned i = 0; i < DEPTH; i++) cand_mask[i] = cand[i];
-    cand_rot   = rot_mask(cand_mask, head);
-    cand_first = first1(cand_rot);
-    sel_rot_idx[0] = enc1hot(cand_first);
-    sel_valid[0] = |cand_first;
-    sel_idx[0]   = IDX_W'((int'(head) + int'(sel_rot_idx[0])) % DEPTH);
-    sel_age[0]   = CNT_W'(sel_rot_idx[0]);
-
     for (int unsigned i = 0; i < DEPTH; i++) begin
-      logic war_block;
-      war_block = 1'b0;
-      // A writeback instruction must not be dispatched on the same cycle as an older
-      // instruction that reads the same architectural register (WAR is free via
-      // renaming, but the operand read must have taken place; the queue keeps that
-      // safe by requiring completion of the older consumer).
+      d0_reserved_c[i] = 1'b0;
+      for (int unsigned p = 0; p < PORTS; p++)
+        if (d0_valid_q[p] && (int'(d0_idx_q[p]) == int'(i))) d0_reserved_c[i] = 1'b1;
+      war_block_c[i] = 1'b0;
       for (int unsigned j = 0; j < DEPTH; j++) begin
         logic war_term;
         war_term = ent[j].valid && !completed[j] && (age[j] < age[i]) &&
                    (ent[j].vd_arch == ent[i].vd_arch) && sxrv_pkg::sxrv_is_mem(ent[j].op);
-        war_block = war_block || war_term;
+        war_block_c[i] = war_block_c[i] || war_term;
       end
-      war_block = war_block && sel_valid[0];
-      cand1[i] = cand[i] &&
-                 !(sel_valid[0] && (i == int'(sel_idx[0]))) &&
-                 !(sel_valid[0] && (ent[i].fu == ent[sel_idx[0]].fu)) &&
-                 !war_block;
-      cand1_mask[i] = cand1[i];
+    end
+  end
+
+  // S0: each group of GROUP entries computes the local oldest ready entry for port 0
+  // (`grp_*`) and the local oldest ready entry in a different function unit for port 1
+  // (`grp1_*`). Keeping the second local winner is what lets two ready operations that happen
+  // to sit in the same slot group still dispatch on both ports in one cycle.
+  always_comb begin
+    for (int unsigned g = 0; g < NGRP; g++) begin
+      logic             found0, found1;
+      logic [CNT_W-1:0] best_age0, best_age1;
+      logic [IDX_W-1:0] best_idx0, best_idx1;
+      found0    = 1'b0;
+      best_age0 = '1;
+      best_idx0 = '0;
+      for (int unsigned k = 0; k < GROUP; k++) begin
+        int unsigned ii;
+        logic sel_ok;
+        ii = g * GROUP + k;
+        sel_ok = 1'b0;
+        if (ii < DEPTH) begin
+          sel_ok = ready_q[ii] && ent[ii].valid && !dispatched[ii] && !completed[ii] &&
+                   (age[ii] < count) && !d0_reserved_c[ii];
+        end
+        if (sel_ok && (!found0 || (age[ii] < best_age0))) begin
+          found0    = 1'b1;
+          best_age0 = age[ii];
+          best_idx0 = IDX_W'(ii);
+        end
+      end
+      found1    = 1'b0;
+      best_age1 = '1;
+      best_idx1 = '0;
+      for (int unsigned k = 0; k < GROUP; k++) begin
+        int unsigned ii;
+        logic sel_ok;
+        ii = g * GROUP + k;
+        sel_ok = 1'b0;
+        if (ii < DEPTH) begin
+          sel_ok = ready_q[ii] && ent[ii].valid && !dispatched[ii] && !completed[ii] &&
+                   (age[ii] < count) && !d0_reserved_c[ii] &&
+                   found0 && (ent[ii].fu != ent[best_idx0].fu);
+        end
+        if (sel_ok && (!found1 || (age[ii] < best_age1))) begin
+          found1    = 1'b1;
+          best_age1 = age[ii];
+          best_idx1 = IDX_W'(ii);
+        end
+      end
+      grp_valid_c[g]  = found0;
+      grp_idx_c[g]    = best_idx0;
+      grp_age_c[g]    = best_age0;
+      grp1_valid_c[g] = found1;
+      grp1_idx_c[g]   = best_idx1;
+      grp1_age_c[g]   = best_age1;
+    end
+  end
+
+  // D0 validity and cancel. Kept separate from the held/can terms so the cancel bit does not
+  // appear to feed back through `disp_fire_o` into its own combinational block.
+  always_comb begin
+    for (int unsigned p = 0; p < PORTS; p++) begin
+      d0_cancel_c[p] = 1'b0;
+      if (d0_valid_q[p]) begin
+        d0_cancel_c[p] = !ent[d0_idx_q[p]].valid || completed[d0_idx_q[p]] ||
+                         dispatched[d0_idx_q[p]] ||
+                         (is_mx_vmmacc[d0_idx_q[p]] &&
+                          (mx_hold_c[d0_idx_q[p]] || mx_fault_c[d0_idx_q[p]]));
+      end
+    end
+  end
+  always_comb begin
+    for (int unsigned p = 0; p < PORTS; p++) begin
+      d0_held_c[p] = d0_valid_q[p] && !disp_fire_o[p] && !d0_cancel_c[p];
+      d0_can_c[p]  = !d0_valid_q[p] || disp_fire_o[p] || d0_cancel_c[p];
+    end
+  end
+
+  // S1: global select from the per-group local winners into the D0 dispatch registers.
+  // For a group whose oldest entry is in the excluded function unit (the other port or a held
+  // request), the group's second local winner is its candidate; otherwise the oldest is.
+  always_comb begin
+    logic port0_any;
+    logic port0_any_n;
+    sxrv_pkg::fu_e port0_fu;
+    sxrv_pkg::fu_e port0_fu_n;
+    logic             found0, found1;
+    logic [CNT_W-1:0] best_age0, best_age1;
+    logic [IDX_W-1:0] best_idx0, best_idx1;
+    logic             cand_valid0, cand_valid1;
+    logic [IDX_W-1:0] cand_idx0, cand_idx1;
+    logic [CNT_W-1:0] cand_age0, cand_age1;
+    for (int unsigned p = 0; p < PORTS; p++) begin
+      sel_new_valid[p] = 1'b0;
+      sel_new_idx[p]   = '0;
+    end
+    port0_any   = d0_held_c[0];
+    port0_any_n = port0_any;
+    port0_fu    = d0_req_q[0].fu;
+    port0_fu_n  = port0_fu;
+    found0 = 1'b0; best_age0 = '1; best_idx0 = '0;
+    found1 = 1'b0; best_age1 = '1; best_idx1 = '0;
+    cand_valid0 = 1'b0; cand_idx0 = '0; cand_age0 = '0;
+    cand_valid1 = 1'b0; cand_idx1 = '0; cand_age1 = '0;
+
+    // Port 0: oldest local winner, avoiding the function unit of a still-held port 1.
+    if (d0_can_c[0]) begin
+      found0 = 1'b0; best_age0 = '1; best_idx0 = '0;
+      for (int unsigned g = 0; g < NGRP; g++) begin
+        cand_valid0 = grp_valid_c[g];
+        cand_idx0   = grp_idx_c[g];
+        cand_age0   = grp_age_c[g];
+        if (cand_valid0 && d0_held_c[1] && (ent[cand_idx0].fu == d0_req_q[1].fu)) begin
+          cand_valid0 = grp1_valid_c[g];
+          cand_idx0   = grp1_idx_c[g];
+          cand_age0   = grp1_age_c[g];
+        end
+        if (cand_valid0 && (!found0 || (cand_age0 < best_age0))) begin
+          found0    = 1'b1;
+          best_age0 = cand_age0;
+          best_idx0 = cand_idx0;
+        end
+      end
+      sel_new_valid[0] = found0;
+      sel_new_idx[0]   = best_idx0;
+    end
+    if (sel_new_valid[0]) begin
+      port0_any_n = 1'b1;
+      port0_fu_n  = ent[sel_new_idx[0]].fu;
     end
 
-    cand1_rot   = rot_mask(cand1_mask, head);
-    cand1_first = first1(cand1_rot);
-    sel_rot_idx[1] = enc1hot(cand1_first);
-    sel_valid[1] = |cand1_first;
-    sel_idx[1]   = IDX_W'((int'(head) + int'(sel_rot_idx[1])) % DEPTH);
-    sel_age[1]   = CNT_W'(sel_rot_idx[1]);
+    // Port 1: oldest local winner in a different function unit than port 0, and not a
+    // writeback WAR-blocked by an older memory consumer in the same dispatch window.
+    if (d0_can_c[1]) begin
+      found1 = 1'b0; best_age1 = '1; best_idx1 = '0;
+      for (int unsigned g = 0; g < NGRP; g++) begin
+        cand_valid1 = grp_valid_c[g];
+        cand_idx1   = grp_idx_c[g];
+        cand_age1   = grp_age_c[g];
+        if (cand_valid1 && port0_any_n && (ent[cand_idx1].fu == port0_fu_n)) begin
+          cand_valid1 = grp1_valid_c[g];
+          cand_idx1   = grp1_idx_c[g];
+          cand_age1   = grp1_age_c[g];
+        end
+        if (cand_valid1 && (d0_held_c[0] && (ent[cand_idx1].fu == d0_req_q[0].fu))) begin
+          cand_valid1 = 1'b0;
+        end
+        if (cand_valid1 && sel_new_valid[0] && (cand_idx1 == sel_new_idx[0])) begin
+          cand_valid1 = 1'b0;
+        end
+        if (cand_valid1 && port0_any_n && war_block_c[cand_idx1]) cand_valid1 = 1'b0;
+        if (cand_valid1 && (!found1 || (cand_age1 < best_age1))) begin
+          found1    = 1'b1;
+          best_age1 = cand_age1;
+          best_idx1 = cand_idx1;
+        end
+      end
+      sel_new_valid[1] = found1;
+      sel_new_idx[1]   = best_idx1;
+    end
+  end
+
+  // Build the request register payload for the selected winners. A stream vmmacc carries a
+  // logical group tag instead of a physical panel id; the group manager's expected consume_seq
+  // selects the panel, so present that panel to the MXU in the existing explicit-panel bit.
+  always_comb begin
+    for (int unsigned p = 0; p < PORTS; p++) begin
+      sel_new_req[p] = '0;
+      if (sel_new_valid[p]) begin
+        sel_new_req[p].idx         = IDX_W'(sel_new_idx[p]);
+        sel_new_req[p].instr       = ent[sel_new_idx[p]].instr;
+        if (ent[sel_new_idx[p]].valid && is_mx_vmmacc[sel_new_idx[p]])
+          sel_new_req[p].instr[20] = mx_panel_c[sel_new_idx[p]];
+        sel_new_req[p].fu          = ent[sel_new_idx[p]].fu;
+        sel_new_req[p].op          = ent[sel_new_idx[p]].op;
+        sel_new_req[p].id          = ent[sel_new_idx[p]].id;
+        sel_new_req[p].vd_arch     = ent[sel_new_idx[p]].vd_arch;
+        sel_new_req[p].vs1_arch    = ent[sel_new_idx[p]].vs1_arch;
+        sel_new_req[p].vs2_arch    = ent[sel_new_idx[p]].vs2_arch;
+        sel_new_req[p].pr_dst_g    = ent[sel_new_idx[p]].pr_dst_g;
+        sel_new_req[p].pr_old_g    = ent[sel_new_idx[p]].pr_old_g;
+        sel_new_req[p].pr_src1_g   = ent[sel_new_idx[p]].pr_src1_g;
+        sel_new_req[p].pr_src1     = ent[sel_new_idx[p]].pr_src1;
+        sel_new_req[p].pr_src2_g   = ent[sel_new_idx[p]].pr_src2_g;
+        sel_new_req[p].dst_pair    = ent[sel_new_idx[p]].dst_pair;
+        sel_new_req[p].src2_pair   = ent[sel_new_idx[p]].src2_pair;
+        sel_new_req[p].pr_mask     = ent[sel_new_idx[p]].pr_mask;
+        sel_new_req[p].uses_mask   = ent[sel_new_idx[p]].uses_mask;
+        sel_new_req[p].rs1         = ent[sel_new_idx[p]].rs1;
+        sel_new_req[p].rs2         = ent[sel_new_idx[p]].rs2;
+        sel_new_req[p].vl          = ent[sel_new_idx[p]].vl;
+        sel_new_req[p].vtype       = ent[sel_new_idx[p]].vtype;
+        sel_new_req[p].vstart      = ent[sel_new_idx[p]].vstart;
+        sel_new_req[p].wb          = ent[sel_new_idx[p]].wb;
+        sel_new_req[p].rd          = ent[sel_new_idx[p]].rd;
+        sel_new_req[p].xid         = ent[sel_new_idx[p]].xid;
+        sel_new_req[p].writes_vreg = ent[sel_new_idx[p]].writes_vreg;
+      end
+    end
   end
 
   // ---------------------------------------------------------------------------
-  // Dispatch request and fire
+  // D0 dispatch register outputs
   // ---------------------------------------------------------------------------
   for (genvar p = 0; p < PORTS; p++) begin : gen_disp
-    // No dispatch in a kill/flush cycle.  A speculative entry (or the head
-    // itself on a scalar trap) must not start in the same cycle the queue is
-    // emptied; in particular HBLSU's accept+flush path is only a safety net,
-    // not a normal handshake, and the queue's own contract is that a flushed
-    // entry never reaches a unit.
-    assign disp_valid_o[p] = sel_valid[p] && !flush_i;
-    assign disp_fire_o[p]  = sel_valid[p] && disp_ready_i[p] && !flush_i;
-
-    always_comb begin
-      disp_req_o[p]               = '0;
-      disp_req_o[p].idx           = IDX_W'(sel_idx[p]);
-      disp_req_o[p].instr         = ent[sel_idx[p]].instr;
-      // A stream vmmacc carries a logical group tag instead of a physical panel id; the group
-      // manager's expected consume_seq selects the panel, so present that panel to the MXU in
-      // the existing explicit-panel instruction bit.
-      if (ent[sel_idx[p]].valid && is_mx_vmmacc[sel_idx[p]])
-        disp_req_o[p].instr[20]   = mx_panel_c[sel_idx[p]];
-      disp_req_o[p].fu            = ent[sel_idx[p]].fu;
-      disp_req_o[p].op            = ent[sel_idx[p]].op;
-      disp_req_o[p].id            = ent[sel_idx[p]].id;
-      disp_req_o[p].vd_arch       = ent[sel_idx[p]].vd_arch;
-      disp_req_o[p].vs1_arch      = ent[sel_idx[p]].vs1_arch;
-      disp_req_o[p].vs2_arch      = ent[sel_idx[p]].vs2_arch;
-      disp_req_o[p].pr_dst_g      = ent[sel_idx[p]].pr_dst_g;
-      disp_req_o[p].pr_old_g      = ent[sel_idx[p]].pr_old_g;
-      disp_req_o[p].pr_src1_g     = ent[sel_idx[p]].pr_src1_g;
-      disp_req_o[p].pr_src1       = ent[sel_idx[p]].pr_src1;
-      disp_req_o[p].pr_src2_g     = ent[sel_idx[p]].pr_src2_g;
-      disp_req_o[p].dst_pair      = ent[sel_idx[p]].dst_pair;
-      disp_req_o[p].src2_pair     = ent[sel_idx[p]].src2_pair;
-      disp_req_o[p].pr_mask       = ent[sel_idx[p]].pr_mask;
-      disp_req_o[p].uses_mask     = ent[sel_idx[p]].uses_mask;
-      disp_req_o[p].rs1           = ent[sel_idx[p]].rs1;
-      disp_req_o[p].rs2           = ent[sel_idx[p]].rs2;
-      disp_req_o[p].vl            = ent[sel_idx[p]].vl;
-      disp_req_o[p].vtype         = ent[sel_idx[p]].vtype;
-      disp_req_o[p].vstart        = ent[sel_idx[p]].vstart;
-      disp_req_o[p].wb            = ent[sel_idx[p]].wb;
-      disp_req_o[p].rd            = ent[sel_idx[p]].rd;
-      disp_req_o[p].xid           = ent[sel_idx[p]].xid;
-      disp_req_o[p].writes_vreg   = ent[sel_idx[p]].writes_vreg;
-    end
+    // No dispatch in a kill/flush cycle. A speculative entry (or the head itself on a scalar
+    // trap) must not start in the same cycle the queue is emptied.
+    assign disp_valid_o[p] = d0_valid_q[p] && !d0_cancel_c[p] && !flush_i;
+    assign disp_fire_o[p]  = disp_valid_o[p] && disp_ready_i[p];
+    assign disp_req_o[p]   = d0_req_q[p];
   end
 
   assign dual_dispatch_o = disp_fire_o[0] && disp_fire_o[1];
@@ -718,6 +852,12 @@ module sxrv_viq #(
       // and which yosys reports as an unmapped cell with unknown area. The transaction
       // counter is bumped on push, not on reset.
       xid_ctr       <= '0;
+      ready_q       <= '0;
+      for (int unsigned p = 0; p < PORTS; p++) begin
+        d0_valid_q[p] <= 1'b0;
+        d0_idx_q[p]   <= '0;
+        d0_req_q[p]   <= '0;
+      end
       for (int unsigned i = 0; i < DEPTH; i++) begin
         ent[i].valid   <= 1'b0;
         dispatched[i]  <= 1'b0;
@@ -742,6 +882,12 @@ module sxrv_viq #(
       // different id, so a late completion finds the wrong id. Both rejections are the ones the
       // completion path already performs; a second mechanism for the same job is a second thing
       // to get wrong.
+      ready_q       <= '0;
+      for (int unsigned p = 0; p < PORTS; p++) begin
+        d0_valid_q[p] <= 1'b0;
+        d0_idx_q[p]   <= '0;
+        d0_req_q[p]   <= '0;
+      end
       for (int unsigned i = 0; i < DEPTH; i++) begin
         ent[i].valid  <= 1'b0;
         dispatched[i] <= 1'b0;
@@ -756,8 +902,12 @@ module sxrv_viq #(
       // per-element chaining contract.
       for (int unsigned i = 0; i < DEPTH; i++) begin
         if (ent[i].valid)
-          wait_bm_q[i] <= wait_bm_q[i] & ~(completed_bm_c | wake_chain_c[i]);
+          wait_bm_q[i] <= wait_next_c[i];
       end
+      // W1 ready registration: eligibility computed from the next wait bitmap and the
+      // current structural rules is captured once per edge into the per-entry ready bitmap.
+      for (int unsigned i = 0; i < DEPTH; i++)
+        ready_q[i] <= elig_c[i];
       // Completion
       for (int unsigned f = 0; f < sxrv_pkg::NUM_FU; f++) begin
         // A stale completion (flushed instruction, slot reused) is dropped by matching
@@ -775,9 +925,19 @@ module sxrv_viq #(
         end
       end
 
-      // Dispatch
+      // Dispatch: mark the entry that fired on the D0 register and load the next selected
+      // winner into any port whose D0 register is free after this edge.
       for (int unsigned p = 0; p < PORTS; p++) begin
-        if (disp_fire_o[p]) dispatched[sel_idx[p]] <= 1'b1;
+        if (disp_fire_o[p]) dispatched[d0_idx_q[p]] <= 1'b1;
+        if (!d0_held_c[p]) begin
+          if (sel_new_valid[p]) begin
+            d0_valid_q[p] <= 1'b1;
+            d0_idx_q[p]   <= sel_new_idx[p];
+            d0_req_q[p]   <= sel_new_req[p];
+          end else begin
+            d0_valid_q[p] <= 1'b0;
+          end
+        end
       end
 
       // Retire
@@ -981,19 +1141,19 @@ module sxrv_viq #(
       // recorded, so what sat behind it dispatched the cycle the first one retired.
       for (int unsigned p = 0; p < PORTS; p++) begin
         if (disp_fire_o[p])
-          assert (!(barrier_valid && (age[sel_idx[p]] > barrier_age)))
-            else $error("sxrv_viq: slot %0d dispatched past a live fence", sel_idx[p]);
+          assert (!(barrier_valid && (age[d0_idx_q[p]] > barrier_age)))
+            else $error("sxrv_viq: slot %0d dispatched past a live fence", d0_idx_q[p]);
       end
       // A store or a DMA launch is only dispatched when it is the head, because its unit will not
       // take it until the commit grant names the head entry. The candidate filter above enforces
       // the rule; this checks the rule that actually fired.
       for (int unsigned p = 0; p < PORTS; p++) begin
         if (disp_fire_o[p] &&
-            (sxrv_pkg::sxrv_is_store(ent[sel_idx[p]].op) ||
-             sxrv_pkg::sxrv_launches_dma(ent[sel_idx[p]].op)))
-          assert (age[sel_idx[p]] == '0)
+            (sxrv_pkg::sxrv_is_store(ent[d0_idx_q[p]].op) ||
+             sxrv_pkg::sxrv_launches_dma(ent[d0_idx_q[p]].op)))
+          assert (age[d0_idx_q[p]] == '0)
             else $error("sxrv_viq: irreversible slot %0d dispatched at age %0d, not at the head",
-                        sel_idx[p], age[sel_idx[p]]);
+                        d0_idx_q[p], age[d0_idx_q[p]]);
       end
       // The dependency bitmap is a physical-register ownership model: at most one
       // live producer may own each physical destination bit. Renaming is supposed

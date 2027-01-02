@@ -679,7 +679,7 @@ module tb_sxrv_encoding_manifest;
     cus_mask[19]  = 32'hFC00707F;  cus_match[19] = 32'h0000500B;  cus_name[19] = "vld.acc";
     cus_mask[20]  = 32'hFC00707F;  cus_match[20] = 32'h0000600B;  cus_name[20] = "vst.acc";
     cus_mask[21]  = 32'hFC00707F;  cus_match[21] = 32'h0000700B;  cus_name[21] = "fence.v";
-    cus_mask[22]  = 32'hFC00707F;  cus_match[22] = 32'h0000002B;  cus_name[22] = "vmmacc.k32";
+    cus_mask[22]  = 32'hF000707F;  cus_match[22] = 32'h0000002B;  cus_name[22] = "vmmacc.k32";
     cus_mask[23]  = 32'hFC00707F;  cus_match[23] = 32'h0000102B;  cus_name[23] = "dma.2d";
     cus_mask[24]  = 32'hFC00707F;  cus_match[24] = 32'h0000202B;  cus_name[24] = "dma.wait";
     cus_mask[25]  = 32'hFC00707F;  cus_match[25] = 32'h0000302B;  cus_name[25] = "vrgather.acc";

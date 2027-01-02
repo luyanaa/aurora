@@ -470,6 +470,14 @@ sim-mx:
 	  -o sim_tilemap $(PKG) rtl/sxrv/sxrv_mx_pkg.sv rtl/sxrv/sxrv_mx_tilemap.sv \
 	  verif/tb_sxrv_mx_tilemap.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_tilemap/sim_tilemap
+	$(VERILATOR) $(SIM_FLAGS) -GNTILES=16 -GPHYS_TILES=8 --top-module tb_sxrv_mx_tilemap_dc \
+	  --Mdir $(BUILD)/obj_tilemap_dc -o sim_tilemap_dc $(PKG) rtl/sxrv/sxrv_mx_pkg.sv \
+	  rtl/sxrv/sxrv_mx_tilemap.sv verif/tb_sxrv_mx_tilemap_dc.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_tilemap_dc/sim_tilemap_dc
+	$(VERILATOR) $(SIM_FLAGS) -GNTILES=32 -GPHYS_TILES=8 --top-module tb_sxrv_mx_tilemap_dc \
+	  --Mdir $(BUILD)/obj_tilemap_dc32 -o sim_tilemap_dc32 $(PKG) rtl/sxrv/sxrv_mx_pkg.sv \
+	  rtl/sxrv/sxrv_mx_tilemap.sv verif/tb_sxrv_mx_tilemap_dc.sv
+	./scripts/run_sim.sh ./$(BUILD)/obj_tilemap_dc32/sim_tilemap_dc32
 	$(VERILATOR) $(SIM_FLAGS) --top-module tb_sxrv_mxu --Mdir $(BUILD)/obj_mxu \
 	  -o sim_mxu $(MX) verif/tb_sxrv_mxu.sv
 	./scripts/run_sim.sh ./$(BUILD)/obj_mxu/sim_mxu

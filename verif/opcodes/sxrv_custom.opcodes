@@ -47,7 +47,7 @@ fence.v     31..26=0x00 14..12=0x7 6..0=0x0B                   -> OP_FENCE_V
 # ---------------------------------------------------------------------------
 # custom-1 (0x2B): matrix, DMA and VMRB forms
 # ---------------------------------------------------------------------------
-vmmacc.k32  31..26=0x00 14..12=0x0 6..0=0x2B  vm fmt k tile -> OP_VMMACC  FU_MXU
+vmmacc.k32  31..28=0x00 14..12=0x0 6..0=0x2B  vm fmt k acc zero -> OP_VMMACC  FU_MXU
 dma.2d      31..26=0x00 14..12=0x1 6..0=0x2B  fields       -> OP_DMA2D   FU_DMA
 dma.wait    31..26=0x00 14..12=0x2 6..0=0x2B  tag          -> OP_DMA_WAIT
 vrgather.acc 31..26=0x00 14..12=0x3 6..0=0x2B  vd vs2 rs1   -> OP_VGATHER FU_HOLSU

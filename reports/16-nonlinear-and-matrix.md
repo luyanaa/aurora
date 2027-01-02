@@ -3283,3 +3283,123 @@ used to fetch on its own comes out of the cache the VFU already keeps:
 
 The write-up, the measured check counts and the new unit bench are in
 [`21`](21-integer-shift-compare-mask.md) §21.46.
+
+## 16.26 Logical accumulator decoupling, value-dimension extension and MXU physical direction
+
+### 16.26.1 Logical ids and physical home tiles are separate
+
+The 3-bit accumulator id was the limit on the value dimension, not the compute array.  The map is
+now parameterised twice: `NTILES` is the number of architectural (logical) accumulators, whose id
+width is `$clog2(NTILES)` and whose state is only the map and completion bookkeeping; `PHYS_TILES`
+is the number of physical SRAM home tiles in the accumulator pool, whose width drives the block and
+bridge data ports and the home array.  `NSLOT = 2` PE-local shadow slots are unchanged.  The legacy
+`8/8` identity layout remains the default in `sxrv_mxu`, `sxrv_backend` and `sxrv_core`; the small
+configuration is `16/8` and the full Attention configuration is `32/16`.  The PE array, operand
+registers and comparator arrays are *not* expanded to 32 entries: only the logical map, decoder
+range check, request payload and completion tags carry the wider id.
+
+The logical `acc_id` is five bits in the existing free encoding space, so `acc_id < 8` remains
+bit-identical to the old encoding:
+
+* `vmmacc`: `{inst[27], inst[26], inst[11:9]}`; the acquire-zero bit is `inst[21]` (the old
+  `inst[12]` was funct3 bit 0); k, format, vm and tile fields keep their positions.
+* bridge (`vmread`/`vmwrite`/`vmzero`/`vmflush`): `{inst[19:18], inst[17:15]}`; layout mode stays
+  in `inst[22:21]`.
+
+Legality is checked against `NTILES` with a 6-bit compare (`6'(NTILES)`), because `5'(32)` truncates
+to zero and would reject every id when the logical map has all 32 entries.  The encoding window
+alternative --- keeping a 3-bit `acc_id` interpreted inside a CSR/descriptor accumulator window
+base --- was evaluated and not adopted: it would preserve the field but add per-window base state,
+context save/restore and descriptor coordination, and it does not change physical capacity.  The
+direct id uses otherwise-zero instruction bits, stays compatible with the existing programs, and
+leaves the physical pool a separate area decision.
+
+### 16.26.2 Decoupled residency, spill and recall
+
+When `NTILES == PHYS_TILES` the map keeps the legacy identity reset behavior (valid/SRAM reset
+like the old map).  When decoupled, every logical accumulator starts architecturally zero with no
+home; a home is allocated lazily when a value is materialized to SRAM.  `store_eff` is
+`~store_i || base_sram_i || free_home_count != 0`: a store over a resident shadow commits resident
+with no SRAM write when all homes are occupied (deferred spill), and eviction write-back still
+survives a kill.  Home pressure can trigger a reverse `recall` (committed home -> free shadow slot)
+from an explicit `vmflush` or a waiting start; the bridge pin keeps an accumulator out of both
+eviction and recall victims.  A bridge copy-on-write start carries the spill path across the
+bridge start state, fixing the multi-value-tile coherence failure.
+
+`verif/tb_sxrv_mx_tilemap_dc.sv` adds the decoupled map checks: lazy allocation, cold-store home
+allocation, eviction to a non-index home, deferred spill, recall under flush pressure, pin immunity
+and a counted allocation stall.  It passes **186 / 0 at 16/8 and 186 / 0 at 32/8**.  The identity
+bench is **10 759 / 0**, and `make sim-mx` now runs both decoupled maps plus the unit benches for
+**20 283 checks, 0 errors** (`mx_pe` 161, `mx_acc` 50, `mx_block` 699, `mx_operand` 69, tilemap
+10 759, tilemap-dc 16/8 186, tilemap-dc 32/8 186, `mxu` 7 988, `vmrb` 142, `mx_feed` 43).
+`tb_sxrv_mxu` adds the 5-bit id legality cases (`7 988 / 0`); `make enc-manifest` still reports
+613 standard entries, 39 SX custom entries, 0 intersections and `make sim-enc-manifest` is
+**670 / 0**; `make lint` is rc 0.
+
+### 16.26.3 Measured attention, NDV64 and NDV128
+
+`verif/tb_sxrv_mx_attn.sv` now takes 5-bit ids, `NVT` up to 16 and `NDV = 8 * NVT`; the two
+phases (plain + causal) are 36 / 0 each.  Geometry is NQ = 8, HD = 8, NKEY = 24, native layout,
+NKEY chunks in the plain path; all runs use the final RTL and `-O3` binaries.  `cycles` is plain +
+causal combined and tile-map counters are the final cumulative values.
+
+| logical / physical | NVT | NDV | cycles | `mxu_busy` | bridge bytes | commits | publish / evict / recall / alloc_stall | checks |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| 8 / 8 identity | 4 | 32 | 502 862 | 17 020 | 126 976 | 60 | 76 / 42 / 0 / 42 | 36 / 0 |
+| 16 / 8 small | 2 | 16 | 326 920 | 15 640 | 75 776 | 36 | 44 / 18 / 0 / 18 | 36 / 0 |
+| 16 / 8 small | 4 | 32 | 502 862 | 17 020 | 126 976 | 60 | 76 / 42 / 0 / 42 | 36 / 0 |
+| 16 / 8 small | 8 | 64 | 855 520 | 19 914 | 229 376 | 108 | 140 / 92 / 8 / 92 | 36 / 0 |
+| 32 / 16 full | 8 | 64 | 855 386 | 19 780 | 229 376 | 108 | 140 / 90 / 0 / 90 | 36 / 0 |
+| 32 / 16 full | 16 | 128 | 1 559 938 | 25 434 | 434 176 | 204 | 268 / 188 / 8 / 188 | 36 / 0 |
+
+NDV64 (NVT = 8, nine live logical accumulators: eight value tiles plus the score tile) passes in
+both maps.  The small 16/8 map pays only two extra evictions, eight recalls and 134 cycles
+(+0.016 %) over the full 32/16 map at the same geometry; `mxu_busy` is 19 914 against 19 780.
+The full 32/16 map carries NDV128 (NVT = 16, 17 live values) at 36 / 0, with 268 publications,
+188 evictions, 8 recalls and 188 allocation-stall cycles over 1 559 938 cycles.
+
+The small 16/8 map does **not** support NDV128 as a single-pass attention program: it has 16
+logical ids and 10 resident slots (8 homes + 2 shadows), while the kernel needs 17 live values
+(16 value tiles + score).  In the 16/8 binary `+NVT=16` the setup phase stops at the 11th resident
+`vmzero`: `wait_idle` reports `timed out after 200000 cycles (busy=1 empty=0)` and the run was
+stopped (log `attn_small_16x8_nvt16_final.log`).  NDV128 on the small map needs either a batching
+schedule that releases/flushes a group of value tiles and reuses ids before the score pass, or a
+physical pool large enough to hold the extra home/shadow; it is a measured capacity boundary, not
+a silent wrong result.  The 16 logical ids also cannot name the 17th live value simultaneously,
+so batching alone must reuse/free an id or the score must move into a freed value tile.
+
+### 16.26.4 MXU physical direction before enlarging the array
+
+The one measured full-MXU netlist remains the IHP sg13g2 area point of §21.58.6: `sxrv_mxu` maps
+only with the explicit no-share/fast-ABC flow, **724 678 cells, 35 282 FFs, 1 728 422.8 um2
+sequential, 9 009 555.9 um2 = 1 241.4 kGE at 7.2576 um2/NAND2**
+(`ppa/results/asic_ppa.csv`, log `ppa/logs/asic_ihp-sg13g2_sxrv_mxu.host.log`).  That run maps the
+operand buffers and the accumulator pool as **standard-cell registers, not SRAM macros**, and it is
+area only: no timing, repair, STA, capacitance extraction or power analysis has been run on the
+netlist.  The Sky130 run did not map, and the `SXRV_SRAM_IHP` macro path has not been simulated
+here, so no target-node frequency, power or macro timing is claimed.
+
+The physical direction therefore stays in the order below, before any enlargement of the Matrix
+Array:
+
+1. **Operand buffer SRAM-ization.**  Today both operand stores are flop storage (`PW = 2`,
+   `KM = 8` -> 4 KiB total, §16.15.2).  The streaming target `PW = 2, KM = 512` is 64 KiB per
+   operand pair, which is four times an accumulator tile and is not a flop design.  A real SRAM
+   macro would make the read registered and move prefetch into the feed (§16.15.2); the feed is the
+   place to adapt the interface, not the array.
+2. **Accumulator pool layering and banking.**  The decoupled map already separates the logical
+   namespace from the physical home pool: keep the two PE-local shadow slots as near-PE registers,
+   and implement the `PHYS_TILES` homes as banked storage (macros in a target flow) rather than
+   replicating every logical id.  One 32x32x32-bit tile is 32 768 bits; at the repository's
+   Sky130 DFF calibration (5.33 GE/bit) one more slot is about 175 kGE and eight slots about
+   1.2 MGE (§16.19.2), which is why the pool size is a macro decision.
+3. **FEDP/MAC pipeline and local interconnect.**  Keep accumulator feedback and C local to the PE
+   (no cross-PE fabric, §16.8.2) and pipeline the FEDP/MAC and operand broadcast locally before
+   widening the array.  Section 16.8.1's measured residency schedule already shows the tile loop
+   is dominated by operand delivery and control, not by adding more rows.
+
+All verification logs for this section: `attn_id8_8x8_nvt4_final.log`,
+`attn_small_16x8_nvt2_final.log`, `attn_small_16x8_nvt4_final.log`,
+`attn_small_16x8_nvt8_final.log`, `attn_full_32x16_nvt8_final.log`,
+`attn_full_32x16_nvt16_final.log`, `attn_small_16x8_nvt16_final.log`, and
+`sim_mx_settled.log` / `viq_settled.log` / `seq_settled_run.log` / `lint_settled.log`.

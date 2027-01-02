@@ -216,6 +216,36 @@ module tb_sxrv_viq;
     return dut.dispatched[idx];
   endfunction
 
+  // The selection path is pipelined (W1 ready registration -> S0 local oldest -> S1 global
+  // select -> D0 dispatch register), so a just-pushed operation reaches a unit a few cycles
+  // after acceptance rather than in the same cycle. Wait with an explicit budget so a queue
+  // that stops dispatching still fails the test instead of hanging.
+  task automatic wait_disp(input int unsigned idx, input int unsigned max_cycles,
+                           input string what);
+    int unsigned w;
+    begin
+      w = 0;
+      while (!dut.dispatched[idx] && w < max_cycles) begin
+        @(posedge clk); #1;
+        w++;
+      end
+      check(what, dut.dispatched[idx]);
+    end
+  endtask
+
+  task automatic wait_offer(input int unsigned idx, input int unsigned max_cycles,
+                            input string what);
+    int unsigned w;
+    begin
+      w = 0;
+      while (!(disp_valid_o[0] && (disp_req_o[0].idx == IDX_W'(idx))) && w < max_cycles) begin
+        @(posedge clk); #1;
+        w++;
+      end
+      check(what, disp_valid_o[0] && (disp_req_o[0].idx == IDX_W'(idx)));
+    end
+  endtask
+
   int unsigned t_dispatch [DEPTH];
   int unsigned i;
 
@@ -248,16 +278,16 @@ module tb_sxrv_viq;
     // -----------------------------------------------------------------------
     push(mk_entry(OP_VALU, FU_VFU, 5, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
     push(mk_entry(OP_VALU, FU_VFU, 6, 5, 1, 0, 1'b0, 1'b0, 0, 64'd16));
-    @(posedge clk); #1;
-    check("producer dispatched", dispatched(0));
+    wait_disp(0, 4, "producer dispatched");
+    repeat (3) begin @(posedge clk); #1; end
     check("consumer blocked while the producer is live", !dispatched(1));
 
-    // The producer completes.  The consumer must be free in the *next* cycle:
-    // one cycle of release, not two.
+    // The producer completes. The consumer is released through the W1 ready register, then
+    // S0/S1 selection and the D0 dispatch register: budget 4 cycles from the completion edge.
     complete(FU_VFU, 0);
     @(posedge clk); #1;
     clear_done();
-    check("consumer released one cycle after completion", disp_valid_o[0] === 1'b1);
+    wait_offer(1, 4, "consumer released after completion within pipeline budget");
     check("the released consumer is the one offered", disp_req_o[0].idx == 1);
     @(posedge clk); #1;
     check("consumer dispatched after the release", dispatched(1));
@@ -273,10 +303,8 @@ module tb_sxrv_viq;
 
     push(mk_entry(OP_VALU, FU_VFU, 8, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
     push(mk_entry(OP_VALU, FU_VFU, 9, 8, 1, 0, 1'b0, 1'b0, 0, 64'd8));
-    @(posedge clk); #1;
-    check("chainable producer dispatched", dispatched(0));
-    check("chainable consumer dispatched without the producer completing",
-          dispatched(1));
+    wait_disp(0, 4, "chainable producer dispatched");
+    wait_disp(1, 6, "chainable consumer dispatched without the producer completing");
 
     // A different vl may not chain: the consumer would walk past the
     // producer's last element and wait for ever.
@@ -284,8 +312,8 @@ module tb_sxrv_viq;
     @(posedge clk); #1;
     push(mk_entry(OP_VALU, FU_VFU, 8, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
     push(mk_entry(OP_VALU, FU_VFU, 9, 8, 1, 0, 1'b0, 1'b0, 0, 64'd16));
-    @(posedge clk); #1;
-    check("producer dispatched", dispatched(0));
+    wait_disp(0, 4, "producer dispatched");
+    repeat (6) begin @(posedge clk); #1; end
     check("consumer with a different vl does not chain", !dispatched(1));
 
     // -----------------------------------------------------------------------
@@ -296,14 +324,13 @@ module tb_sxrv_viq;
     @(posedge clk); #1;
     push(mk_entry(OP_VALU, FU_VFU, 3, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
     push(mk_entry(OP_VALU, FU_VFU, 12, 0, 0, 3, 1'b1, 1'b0, 0, 64'd8));
-    @(posedge clk); #1;
-    check("mask writer dispatched", dispatched(0));
+    wait_disp(0, 4, "mask writer dispatched");
+    repeat (3) begin @(posedge clk); #1; end
     check("masked consumer blocked on the mask writer", !dispatched(1));
     complete(FU_VFU, 0);
     @(posedge clk); #1;
     clear_done();
-    check("masked consumer released when the mask writer completes",
-          disp_valid_o[0] === 1'b1);
+    wait_offer(1, 4, "masked consumer released when the mask writer completes");
     @(posedge clk); #1;
 
     // -----------------------------------------------------------------------
@@ -314,10 +341,9 @@ module tb_sxrv_viq;
     @(posedge clk); #1;
     push(mk_entry(OP_VLD, FU_HBLSU, 0, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
     push(mk_entry(OP_VLD, FU_HBLSU, 0, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
-    check("older load dispatched", dispatched(0));
+    wait_disp(0, 4, "older load dispatched");
     check("younger load waits for the older one to dispatch", !dispatched(1));
-    @(posedge clk); #1;
-    check("younger load dispatched the cycle after the older one", dispatched(1));
+    wait_disp(1, 6, "younger load dispatched after the older one");
 
     // -----------------------------------------------------------------------
     // T5: matrix accumulator operations share one execution context, so a
@@ -327,14 +353,13 @@ module tb_sxrv_viq;
     @(posedge clk); #1;
     push(mk_entry(OP_VMMACC, FU_MXU, 0, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
     push(mk_entry(OP_VMMACC, FU_MXU, 0, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
-    @(posedge clk); #1;
-    check("older matrix op dispatched", dispatched(0));
+    wait_disp(0, 4, "older matrix op dispatched");
+    repeat (3) begin @(posedge clk); #1; end
     check("younger matrix op waits for the older one to complete", !dispatched(1));
     complete(FU_MXU, 0);
     @(posedge clk); #1;
     clear_done();
-    check("younger matrix op released when the older one completes",
-          disp_valid_o[0] === 1'b1);
+    wait_offer(1, 6, "younger matrix op released when the older one completes");
 
     // -----------------------------------------------------------------------
     // T6: a flush empties the queue and clears the bitmaps with it.
@@ -352,8 +377,8 @@ module tb_sxrv_viq;
     // -----------------------------------------------------------------------
     push(mk_entry(OP_VALU, FU_VFU, 20, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
     push(mk_entry(OP_VST, FU_HOLSU, 0, 0, 0, 0, 1'b0, 1'b0, 0, 64'd8));
-    @(posedge clk); #1;
-    check("older arithmetic dispatched", dispatched(0));
+    wait_disp(0, 4, "older arithmetic dispatched");
+    repeat (4) begin @(posedge clk); #1; end
     check("store is not dispatched while it is not the head", !dispatched(1));
 
     // -----------------------------------------------------------------------

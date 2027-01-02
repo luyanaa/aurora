@@ -59,7 +59,13 @@
 `ifndef TB_SXRV_MX_ATTN_SV
 `define TB_SXRV_MX_ATTN_SV
 
-module tb_sxrv_mx_attn;
+module tb_sxrv_mx_attn #(
+    // Accumulator map configuration, overridden on the Verilator command line.
+    // 8/8 is the legacy identity map; 32/16 is the full Attention map (17 live values);
+    // 16/8 is the small four-bit-id / eight-home map.
+    parameter int unsigned MX_NTILES     = 8,
+    parameter int unsigned MX_PHYS_TILES = 8
+);
 
   localparam int unsigned LANES  = 8;
   localparam int unsigned ELEMS  = sxrv_pkg::VL_ELEMS / LANES;  // 32
@@ -84,7 +90,10 @@ module tb_sxrv_mx_attn;
   // accumulator uses id nvt.  Four tiles (NDV = 32) is the largest default this bench
   // accepts because the memory model carries 4 MiB and the acc_id field is three bits.
   localparam int unsigned VTILE   = 8;   // value columns in one accumulator tile
-  localparam int unsigned NVT_MAX = 4;   // value tiles supported (nvt <= 4; score id = nvt)
+  // Five-bit logical accumulator ids: nvt value tiles 0..nvt-1 plus the score accumulator
+  // nvt, so NVT_MAX = 16 needs ids 0..16 and a 32-slot logical map (17 live values).
+  // NVT_MAX = 8 (NDV = 64) needs ids 0..8 and fits a 16-slot logical map.
+  localparam int unsigned NVT_MAX = 16;
   localparam int unsigned NDV_MAX = NVT_MAX * VTILE;
   int unsigned nvt;                       // number of value tiles, from +NVT=
   int unsigned ndv;                       // nvt * VTILE
@@ -184,18 +193,19 @@ module tb_sxrv_mx_attn;
   localparam logic [5:0] F6_VSLIDEUP   = 6'h0E; // OPIVX/OPIVI vd = vs2 shifted up
   localparam logic [5:0] F6_VMV        = 6'h17; // OPIVV vmv.v.v, and with vm = 0 a masked move
 
-  // Accumulator ids. Each output value tile owns one accumulator id (0..nvt-1); the score
-  // tile uses id nvt.  Four independent value tiles (NDV = 32) therefore own ids 0..3 and
-  // the score accumulator id 4, and the plain and causal phases reuse those ids: the end
-  // of each phase flushes every output tile to its SRAM home, and every chunk zeroes the
-  // score accumulator before its first K block.  `acc_id` is three bits, so the layout is
-  // legal for nvt <= 7; this bench bounds it at 4 by memory map and runtime.
-  function automatic logic [2:0] acc_out_id(input int unsigned t);
-    return 3'(t);
+  // Accumulator ids. Each output value tile owns one logical accumulator id (0..nvt-1); the
+  // score tile uses id nvt.  The 5-bit logical map supports up to NVT_MAX = 16 value tiles
+  // (NDV = 128) with score id 16; NDV = 64 uses ids 0..7 and score id 8.  The plain and
+  // causal phases reuse the same ids: the end of each phase flushes every output tile to its
+  // SRAM home, and every chunk zeroes the score accumulator before its first K block.  The
+  // logical-id legality check is against the configured MX_NTILES (16 for the small map,
+  // 32 for the full Attention map), not against the 3-bit legacy field.
+  function automatic logic [4:0] acc_out_id(input int unsigned t);
+    return 5'(t);
   endfunction
 
-  function automatic logic [2:0] acc_score_id();
-    return 3'(nvt);
+  function automatic logic [4:0] acc_score_id();
+    return 5'(nvt);
   endfunction
 
   // Memory map. Every block is 64-byte aligned; every panel source row is 64 bytes apart,
@@ -344,6 +354,49 @@ module tb_sxrv_mx_attn;
   int unsigned checks = 0;
   int unsigned errors = 0;
 
+  // Optional liveness heartbeat (`+HB=<cycles>`): prints the queue and MXU state periodically
+  // so a long Attention run can be distinguished from a stuck one without waiting for the
+  // phase's final summary line.
+  int unsigned hb_period;
+  initial begin
+    hb_period = 0;
+    void'($value$plusargs("HB=%d", hb_period));
+  end
+  always @(posedge clk) begin
+    if (rst_n && (hb_period != 0) && ((cyc % hb_period) == 0)) begin
+      $display("HB cyc=%0d viq=%0d busy=%b empty=%b iv=%b ia=%b iqto=%0d mxu=%0d op=%0d acc=%0d evict=%b rec=%b fl=%b pend=%b free_h=%0d dispv=%b dispr=%b d0v=%b d0i=%0d head=%0d bar=%b/%0d",
+               cyc, viq_count, busy, empty, i_valid, i_accept, issue_timeouts,
+               dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.state_q,
+               dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.op_q,
+               dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.acc_id_q,
+               dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.evict_q,
+               dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.rec_q.valid,
+               dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.fl_q.valid,
+               dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.pend_q.valid,
+               dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.free_home_count,
+               dut.i_seq.i_viq.disp_valid_o, dut.i_seq.i_viq.disp_ready_i,
+               dut.i_seq.i_viq.d0_valid_q[0], dut.i_seq.i_viq.d0_idx_q[0],
+               dut.i_seq.i_viq.head,
+               dut.i_seq.i_viq.barrier_valid, dut.i_seq.i_viq.barrier_idx);
+      if (viq_count == 16) begin
+        for (int unsigned k = 0; k < 16; k++) begin
+          if (dut.i_seq.i_viq.ent[k].valid) begin
+            $display("  Q[%0d] op=%0d fu=%0d done=%b disp=%b ready=%b age=%0d wait=%b retire=%b vd=%0d arch=%0d fence=%b",
+                     k, dut.i_seq.i_viq.ent[k].op, dut.i_seq.i_viq.ent[k].fu,
+                     dut.i_seq.i_viq.completed[k], dut.i_seq.i_viq.dispatched[k],
+                     dut.i_seq.i_viq.ready_q[k], dut.i_seq.i_viq.age[k],
+                     dut.i_seq.i_viq.wait_bm_q[k],
+                     (dut.i_seq.i_viq.retire_valid_o && dut.i_seq.i_viq.retire_ack_i &&
+                      (dut.i_seq.i_viq.head == k)),
+                     dut.i_seq.i_viq.ent[k].vd_arch,
+                     dut.i_seq.i_viq.ent[k].vd_arch,
+                     dut.i_seq.i_viq.ent[k].is_fence);
+          end
+        end
+      end
+    end
+  end
+
   task automatic check(input string name, input bit cond);
     checks++;
     if (!cond) begin
@@ -427,6 +480,8 @@ module tb_sxrv_mx_attn;
       .AXI_DATA_W (AXI_W),
       .AXI_ID_W   (AXI_ID),
       .MX_N       (MX),
+      .MX_NTILES  (MX_NTILES),
+      .MX_PHYS_TILES (MX_PHYS_TILES),
       .MX_EPW     (4)
   ) dut (
       .clk_i           (clk),
@@ -856,20 +911,20 @@ module tb_sxrv_mx_attn;
 
   // `vmmacc`: k in [19:15], the format in [24:22], the panel in bit 20, the residency mode
   // {acc, store, load} in [11:7], and vm in bit 25. TF32 is format 0.
-  function automatic logic [31:0] enc_mmacc(input logic [4:0] k, input logic [2:0] acc,
+  function automatic logic [31:0] enc_mmacc(input logic [4:0] k, input logic [4:0] acc,
                                              input logic store, input logic load,
                                              input logic panel);
-    return {sxrv_pkg::F6_CUSTOM, 1'b1, 3'(sxrv_mx_pkg::MXF_TF32), 1'b0, panel, k,
-            sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
+    return {sxrv_pkg::F6_CUSTOM[5:2], acc[4:3], 1'b1, 3'(sxrv_mx_pkg::MXF_TF32), 1'b0, panel, k,
+            sxrv_pkg::C1_VMMACC, {acc[2:0], store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
   // The same pass in a named format.  The format field is bits [24:22] and it is
   // the format of *both* operands: a pass has one format for its A and its B.
-  function automatic logic [31:0] enc_mmacc_fmt(input logic [4:0] k, input logic [2:0] acc,
+  function automatic logic [31:0] enc_mmacc_fmt(input logic [4:0] k, input logic [4:0] acc,
                                                  input logic store, input logic load,
                                                  input logic panel, input logic [2:0] fmt);
-    return {sxrv_pkg::F6_CUSTOM, 1'b1, fmt, 1'b0, panel, k,
-            sxrv_pkg::C1_VMMACC, {acc, store, load}, sxrv_pkg::OPC_CUSTOM1};
+    return {sxrv_pkg::F6_CUSTOM[5:2], acc[4:3], 1'b1, fmt, 1'b0, panel, k,
+            sxrv_pkg::C1_VMMACC, {acc[2:0], store, load}, sxrv_pkg::OPC_CUSTOM1};
   endfunction
 
   function automatic logic [31:0] enc_fence();
@@ -881,13 +936,14 @@ module tb_sxrv_mx_attn;
   // bit 20, the fixed layout mode in [22:21] (0 native, 1 8x8 block transpose, 2
   // query-major pack) and the vector register in [11:7].
   function automatic logic [31:0] enc_bridge_l(input logic [2:0] f3, input logic [4:0] vreg,
-                                               input logic [2:0] acc, input logic half,
+                                               input logic [4:0] acc, input logic half,
                                                input logic [1:0] layout);
-    return {6'd0, 1'b0, 2'd0, layout, half, 2'd0, acc, f3, vreg, 7'h2B};
+    // acc[4:3] in [19:18], acc[2:0] in [17:15]; zero for legacy 3-bit ids.
+    return {6'd0, 1'b0, 2'd0, layout, half, acc[4:3], acc[2:0], f3, vreg, 7'h2B};
   endfunction
 
   function automatic logic [31:0] enc_bridge(input logic [2:0] f3, input logic [4:0] vreg,
-                                             input logic [2:0] acc, input logic half);
+                                             input logic [4:0] acc, input logic half);
     return enc_bridge_l(f3, vreg, acc, half, 2'd0);
   endfunction
 
@@ -1388,7 +1444,7 @@ module tb_sxrv_mx_attn;
   //     fence between them is what lets the first one publish its version;
   //   * the value pass then takes the slot the first vmwrite released.
   task automatic run_chunk(input int unsigned p, input int unsigned ph);
-    logic [2:0] acc_sc;
+    logic [4:0] acc_sc;
     begin
       // One score accumulator per phase, reused by every chunk.  The accumulator's home
       // holds the previous chunk's tile, so a fresh chunk needs a zeroed base, and the
@@ -2311,16 +2367,16 @@ module tb_sxrv_mx_attn;
           issue(enc_dmawait(3'd1, 5'd0), 64'd0, 64'd0, 64'h0);
           wait_panel(PS_A0, 3'd2);
           wait_panel(PS_B0, 3'd2);
-          issue(enc_mmacc_fmt(5'd8, 3'(f),
+          issue(enc_mmacc_fmt(5'd8, 5'(f),
                               (nkb_f > 1) && (b == nkb_f - 1), (b == 0), 1'b0, 3'(f)),
                 64'd0, 64'(MX), VTYPE32);
           do_fence();
           wait_idle(200000);
         end
         // The tile back, out of the accumulator.
-        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC0, 3'(f), 1'b0),
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC0, 5'(f), 1'b0),
               64'd0, 64'(VL32), VTYPE32);
-        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC1, 3'(f), 1'b1),
+        issue(enc_bridge(sxrv_pkg::C1_VMREAD, R_SC1, 5'(f), 1'b1),
               64'd0, 64'(VL32), VTYPE32);
         do_fence();
         wait_idle(200000);
@@ -2330,7 +2386,7 @@ module tb_sxrv_mx_attn;
         do_fence();
         wait_idle(200000);
         // The accumulator goes home, which frees the shadow slot it held.
-        issue(enc_bridge(sxrv_pkg::C1_VMFLUSH, 5'd0, 3'(f), 1'b0),
+        issue(enc_bridge(sxrv_pkg::C1_VMFLUSH, 5'd0, 5'(f), 1'b0),
               64'd0, 64'(VL32), VTYPE32);
         do_fence();
         wait_idle(200000);
@@ -2713,6 +2769,13 @@ module tb_sxrv_mx_attn;
              perf_layout_gather_cycles, perf_layout_slide_cycles);
     $display("  T4: attribution: old_vd_fetch_cycles=%0d perm_source_wait=%0d perm_writeback_wait=%0d",
              perf_old_vd_fetch_cycles, perf_perm_source_wait, perf_perm_writeback_wait);
+    $display("  T4: tilemap: publish=%0d rollback=%0d evict=%0d reload=%0d recall=%0d alloc_stall=%0d",
+             dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.perf_publish_o,
+             dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.perf_rollback_o,
+             dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.perf_evict_o,
+             dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.perf_reload_o,
+             dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.perf_recall_o,
+             dut.i_backend.gen_reserved[1].gen_mxu.u_mxu.i_tilemap.perf_alloc_stall_o);
     $display("  T4: per-query chunk-max spread = %0.1f, %0.1f, %0.1f",
              ref_spread[0], ref_spread[1], ref_spread[2]);
     $display("  T4: the sequence is %0d keys in %0d chunks of %0d", nkey, nch, NCHUNK);

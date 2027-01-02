@@ -250,21 +250,23 @@ module tb_sxrv_mxu;
   // | 31:26 funct6 | 25 vm | 24:22 fmt | 21:20 - | 19:15 k | 14:12 f3 | 11:7 tile | 6:0 0x2B |
   function automatic logic [31:0] enc_vmmacc(input logic [4:0] k, input logic [2:0] fmt,
                                              input logic vm, input logic [4:0] tile,
-                                             input logic zero = 1'b0);
-    // `zero` is instr[12]: the two spare bits below the k field are 14:13 and 12, and the decoder
-    // reads bit 12.
-    return {6'd0, vm, fmt, 2'd0, k, 2'd0, zero, tile, 7'h2B};
+                                             input logic zero = 1'b0,
+                                             input logic [1:0] acc_hi = 2'd0);
+    // `zero` is instr[21], which was reserved in the original encoding; bit 12 belongs to funct3
+    // and cannot carry it. Fields: [31:28] 0, [27:26] acc[4:3], [25] vm, [24:22] fmt, [21] zero,
+    // [20] 0, [19:15] k, [14:12] funct3=000, [11:7] {acc[2:0], store, load}, [6:0] custom-1.
+    return {4'd0, acc_hi, vm, fmt, zero, 1'b0, k, 3'd0, tile, 7'h2B};
   endfunction
 
   // A VMRB bridge command for the unit-level bench. The row/fill/drain paths are not driven
   // here; vmzero exercises allocation, row zeroing, pending publication and rollback with no
   // VRF operand at all.
-  function automatic sxrv_pkg::disp_req_t mk_br_zero(input logic [2:0] acc,
+  function automatic sxrv_pkg::disp_req_t mk_br_zero(input logic [4:0] acc,
                                                       input int unsigned idx);
     sxrv_pkg::disp_req_t r;
     r            = '0;
     r.idx        = idx[IDX_W-1:0];
-    r.instr      = {6'd0, 1'b0, 3'd0, 1'b0, 1'b0, 2'd0, acc, sxrv_pkg::C1_VMZERO, 5'd0, 7'h2B};
+    r.instr      = {6'd0, 1'b0, 3'd0, 1'b0, 1'b0, acc[4:3], acc[2:0], sxrv_pkg::C1_VMZERO, 5'd0, 7'h2B};
     r.fu         = sxrv_pkg::FU_MXU;
     r.op         = sxrv_pkg::OP_VMZERO;
     r.vl         = 64'(N);
@@ -278,14 +280,14 @@ module tb_sxrv_mxu;
   // geometry in this bench has neither an 8 x 8 half-plane nor an 8 x 8 full tile.
   function automatic sxrv_pkg::disp_req_t mk_bridge(input sxrv_pkg::op_e op,
                                                     input logic [2:0] f3,
-                                                    input logic [2:0] acc,
+                                                    input logic [4:0] acc,
                                                     input logic half,
                                                     input logic [1:0] layout,
                                                     input int unsigned idx);
     sxrv_pkg::disp_req_t r;
     r            = '0;
     r.idx        = idx[IDX_W-1:0];
-    r.instr      = {6'd0, 1'b0, 2'd0, layout, half, 2'd0, acc, f3, 5'd0, 7'h2B};
+    r.instr      = {6'd0, 1'b0, 2'd0, layout, half, acc[4:3], acc[2:0], f3, 5'd0, 7'h2B};
     r.fu         = sxrv_pkg::FU_MXU;
     r.op         = op;
     r.vl         = 64'(N);

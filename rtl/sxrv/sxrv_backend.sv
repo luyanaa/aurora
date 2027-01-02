@@ -64,6 +64,10 @@ module sxrv_backend #(
     // ends are the same RTL - `make mx-elab` builds the 32 x 32 and `make sim-mx` the small one
     // (reports/16 section 16.6). Raising this is one line at the instantiation.
     parameter int unsigned MX_N       = 8,
+    // Logical accumulator ids and physical SRAM home tiles. NTILES > PHYS_TILES selects the
+    // decoupled accumulator map; the defaults keep the legacy 8-id identity configuration.
+    parameter int unsigned MX_NTILES  = 8,
+    parameter int unsigned MX_PHYS_TILES = 8,
     // Elements per word the array is built for: 4 is FP8/INT8, and a format that packs fewer
     // per word (bf16 at 2, tf32 at 1) leaves the spare slots zeroed by the unpack.
     parameter int unsigned MX_EPW     = 4,
@@ -1637,7 +1641,8 @@ module sxrv_backend #(
   logic                      mx_byp_start, mx_byp_commit, mx_byp1_valid, mx_byp_abort;
   logic [3:0][2:0]           mx_feed_panel_state;
   logic [31:0]               mx_feed_commits, mx_feed_aborts, mx_feed_stalls;
-  logic [2:0]                mxu_tile_rd_id;
+  localparam int unsigned MX_AID_W = (MX_NTILES > 1) ? $clog2(MX_NTILES) : 1;
+  logic [MX_AID_W-1:0]       mxu_tile_rd_id;
 
   // Matrix-stream producer/group sideband, declared here because the DMA generate below connects
   // the auxiliary descriptor engine port and the stream manager sits beside the feed.
@@ -1674,7 +1679,7 @@ module sxrv_backend #(
 
   // The tile readback names accumulator 0, which is what a `.h`/`.v` read of a one-tile program
   // wants; the field travels with `vld.acc` when that path is routed (§16.8).
-  assign mxu_tile_rd_id   = 3'd0;
+  assign mxu_tile_rd_id   = '0;
 
   // The matrix unit's observation ports - the tile readback, its busy flag, the active shadow and
   // its pass counter. None of them has a consumer in the backend: `perf_done_o` is what the perf
@@ -1708,7 +1713,9 @@ module sxrv_backend #(
           .EPW  (MX_EPW),
           .LANES(N_LANES),
           .ELEMS(ELEMS),
-          .REGS (REGS)
+          .REGS (REGS),
+          .NTILES(MX_NTILES),
+          .PHYS_TILES(MX_PHYS_TILES)
       ) u_mxu (
           .clk_i          (clk_i),
           .rst_ni         (rst_ni),

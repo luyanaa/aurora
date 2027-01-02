@@ -48,6 +48,9 @@ module sxrv_core #(
     // exposing it here is what lets a full 32 x 32 core be elaborated and simulated with the
     // same composition as the die. AXI_DATA_W is the streaming feed's row beat width.
     parameter int unsigned MX_N       = 8,
+    // Logical accumulator ids and physical SRAM home tiles of the matrix unit's tile map.
+    parameter int unsigned MX_NTILES  = 8,
+    parameter int unsigned MX_PHYS_TILES = 8,
     parameter int unsigned MX_EPW     = 4,
     // Translation enable, passed through to the backend. Off, the standalone core keeps the
     // physically-addressed Phase-2 behaviour for every existing testbench. On, the xlat ports
@@ -410,6 +413,8 @@ module sxrv_core #(
       .DISP_PORTS (DISP_PORTS),
       .NUM_FU     (NUM_FU),
       .MX_N       (MX_N),
+      .MX_NTILES  (MX_NTILES),
+      .MX_PHYS_TILES (MX_PHYS_TILES),
       .MX_EPW     (MX_EPW),
       .SFU_MODE   (SFU_MODE),
       .XLAT_EN    (XLAT_EN),
